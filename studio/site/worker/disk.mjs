@@ -1,0 +1,141 @@
+import { compile, invoke } from "./wasm.mjs";
+import { parent } from "./paths.mjs";
+
+const initial = {
+  "main.watt": `(module
+  ;; Square an integer.
+  (func $square (export "square") (param $x i32) (result i32)
+    (test (args 5) (expect 25))
+    (test (args -3) (expect 9))
+    (i32.mul (local.get $x) (local.get $x)))
+
+  ;; Run this export without arguments.
+  (func $main (export "main") (result i32)
+    (call $square (i32.const 12))))
+`,
+  "add.watt": `(module
+  (func $add (export "add") (param $a i32) (param $b i32) (result i32)
+    (test (args 4 5) (expect 9))
+    (i32.add (local.get $a) (local.get $b))))
+`,
+};
+export class DiskError extends Error {}
+function check(ok, message) {
+  if (!ok) throw new DiskError(message);
+}
+function pathOf(path, dir = false) {
+  check(
+    typeof path === "string" &&
+      path.length <= 128 &&
+      (dir || /\.watt?$/.test(path)) &&
+      path.split("/").every((p) => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(p)),
+    dir ? "Use a relative directory path." : "Use a relative .watt or .wat path.",
+  );
+  return path;
+}
+function parents(path, files, directories) {
+  for (let p = parent(path); p; p = parent(p)) {
+    check(!Object.hasOwn(files, p), "A file blocks this path.");
+    if (!directories.includes(p)) directories.push(p);
+  }
+}
+export async function snapshot(db, owner) {
+  const row = await db.prepare("SELECT revision, files FROM disks WHERE owner=?").bind(owner).first();
+  if (!row) return { revision: 0, files: { ...initial }, directories: [] };
+  // Older rows contain only a path-to-source map. Preserve their implicit
+  // directories on the first update, even after deleting the last file.
+  const data = JSON.parse(row.files);
+  if (Array.isArray(data.directories)) return { revision: row.revision, ...data };
+  const directories = [];
+  for (const path of Object.keys(data)) parents(path, data, directories);
+  return { revision: row.revision, files: data, directories };
+}
+
+async function commit(db, owner, { files, revision, directories }) {
+  check(directories.length <= 128, "Disk limit is 128 directories.");
+  const data = JSON.stringify({ files, directories });
+  check(
+    Object.keys(files).length <= 64 && new TextEncoder().encode(data).length <= 262144,
+    "Disk limit is 64 files and 256 KiB.",
+  );
+  const stmt =
+    revision === 0
+      ? db.prepare("INSERT OR IGNORE INTO disks(owner,revision,files) VALUES(?,1,?)").bind(owner, data)
+      : db
+          .prepare("UPDATE disks SET files=?, revision=revision+1 WHERE owner=? AND revision=?")
+          .bind(data, owner, revision);
+  check((await stmt.run()).meta.changes === 1, "Disk changed. Reload before saving.");
+  return { revision: revision + 1 };
+}
+
+export async function operate(env, owner, name, args, modules) {
+  const disk = await snapshot(env.DB, owner);
+  const { revision, files, directories } = disk;
+  if (name === "list_files")
+    return { revision, paths: Object.keys(files).sort(), directories: directories.sort() };
+  if (name === "mkdir" || name === "rmdir") {
+    check(revision === args.revision, "Disk changed. Reload before saving.");
+    const path = pathOf(args.path, true);
+    if (name === "mkdir") {
+      check(!directories.includes(path) && !Object.hasOwn(files, path), "Path already exists.");
+      check(!parent(path) || directories.includes(parent(path)), "Parent directory not found.");
+      directories.push(path);
+    } else {
+      check(directories.includes(path), "Directory not found.");
+      check(
+        ![...directories, ...Object.keys(files)].some((child) => parent(child) === path),
+        "Directory is not empty.",
+      );
+      directories.splice(directories.indexOf(path), 1);
+    }
+    return commit(env.DB, owner, disk);
+  }
+  const path = pathOf(args.path);
+  const exists = Object.hasOwn(files, path);
+  if (["write_source", "delete_source", "move_source", "copy_source"].includes(name)) {
+    check(revision === args.revision, "Disk changed. Reload before saving.");
+    if (name === "write_source") {
+      check(!directories.includes(path), "This path is a directory.");
+      parents(path, files, directories);
+      check(
+        typeof args.source === "string" &&
+          !args.source.includes("\0") &&
+          new TextEncoder().encode(args.source).length <= 65536,
+        "Use up to 64 KiB of text.",
+      );
+      files[path] = args.source;
+    } else {
+      check(exists, "File not found.");
+      if (name !== "delete_source") {
+        const to = pathOf(args.to);
+        check(!Object.hasOwn(files, to) && !directories.includes(to), "Destination exists.");
+        parents(to, files, directories);
+        files[to] = files[path];
+      }
+      if (name !== "copy_source") delete files[path];
+    }
+    return commit(env.DB, owner, disk);
+  }
+  check(exists, "File not found.");
+  if (name === "read_source") return { revision, path, source: files[path] };
+  check(["build", "test", "run"].includes(name), "Unknown operation.");
+  if (args.revision !== undefined) check(revision === args.revision, "Disk changed. Reload before running.");
+  const command = args.call ?? "main";
+  check(typeof command === "string" && command.length <= 256, "Invalid entry point.");
+  try {
+    const binary = compile(modules.compiler, files, path);
+    if (name === "build")
+      return {
+        revision,
+        path,
+        bytes: binary.length,
+        wasm: btoa(Array.from(binary, (v) => String.fromCharCode(v)).join("")),
+      };
+    const suite = name === "test" ? compile(modules.compiler, files, path, true) : undefined;
+    const output = invoke(modules.runtime, binary, suite, command);
+    return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
+  } catch (e) {
+    const message = e.message.startsWith("compiler:") ? e.message.slice(0, 600) : "Wasm execution failed.";
+    throw new DiskError(message);
+  }
+}

@@ -19,6 +19,8 @@ Change `i32.mul` to `i32.add` and run again. The function returns 10. The test s
 
 The Playground runs one file at a time with a pinned compiler. Build locally for the latest features and multi-file projects.
 
+For a persistent workspace, [open WATT Studio](https://studio.wattlang.site/) and sign in with ChatGPT. Edit files, run tests and download Wasm, or [connect an MCP agent](studio/README.md#connect-an-agent). You only need an OpenAI API key if you want to use **Ask AI**.
+
 ## Run locally
 
 Clone the repository. You need Git, Rust with Cargo and a native linker. Rustup reads the [pinned toolchain](rust-toolchain.toml). The first build downloads dependencies unless you use the [offline bundle](bootstrap/seed.md#verify-and-rebuild).

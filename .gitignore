@@ -158,6 +158,7 @@ vite.config.ts.timestamp-*
 
 # WATT build outputs
 /target/
+/studio/runtime/target/
 /vendor/
 *.wasm
 

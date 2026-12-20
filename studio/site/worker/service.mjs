@@ -1,0 +1,253 @@
+import { DiskError, operate, snapshot } from "./disk.mjs";
+import { seal, requestText, listModels, changeModel } from "./settings.mjs";
+import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
+import { ask } from "./wasm.mjs";
+
+const path = { type: "string", description: "Relative .watt or .wat path" };
+const folder = { type: "string", description: "Directory path relative to /home" };
+const revision = {
+  type: "integer",
+  minimum: 0,
+  description: "Current disk revision from list_files or read_source",
+};
+const tools = [
+  ["list_files", "List files, directories and the current revision of your WATT Studio disk.", {}],
+  ["read_source", "Read one WATT source file and the disk revision.", { path }],
+  [
+    "write_source",
+    "Create or replace one source file at the expected revision. Read the file before replacing it.",
+    { path, revision, source: { type: "string" } },
+  ],
+  ["build", "Compile source to WebAssembly. Returns a base64 module.", { path }],
+  ["test", "Compile and run the inline WATT tests. Check passed and output.", { path }],
+  [
+    "run",
+    "Call a pure scalar export under a fuel limit. Default is main.",
+    { path, call: { type: "string", description: "Export followed by scalar arguments, e.g. square 9" } },
+  ],
+  ["mkdir", "Create a directory under an existing directory.", { path: folder, revision }],
+  ["rmdir", "Remove an empty directory.", { path: folder, revision }],
+].map(([name, description, properties]) => ({
+  name,
+  description,
+  inputSchema: {
+    type: "object",
+    properties,
+    required: Object.keys(properties).filter((k) => k !== "call"),
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: !properties.revision,
+    destructiveHint: name === "write_source" || name === "rmdir",
+    openWorldHint: false,
+  },
+}));
+
+function json(body, status = 200) {
+  return Response.json(body, {
+    status,
+    headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" },
+  });
+}
+const message = (e) =>
+  e instanceof DiskError ? e.message : "Operation failed. Check your settings and try again.";
+
+const capped = () => json({ error: "Request limit reached. Try again later." }, 429);
+const compute = (name) => ["build", "run", "test"].includes(name);
+async function mcp(body, env, owner, modules, writable) {
+  const { id, method, params } = body;
+  const respond = (result) => json({ jsonrpc: "2.0", id, result });
+  const fail = (code, message) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+  if (body.jsonrpc !== "2.0") return fail(-32600, "Invalid request");
+  if (method === "initialize")
+    return respond({
+      protocolVersion: "2025-11-25",
+      capabilities: { tools: {} },
+      serverInfo: { name: "watt-studio", version: "1.0.0" },
+    });
+  if (method === "notifications/initialized") return new Response(null, { status: 202 });
+  if (method === "ping") return respond({});
+  if (method === "server/discover")
+    return respond({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} } });
+  if (method === "tools/list")
+    return respond({ tools: writable ? tools : tools.filter((t) => t.annotations.readOnlyHint) });
+  if (method !== "tools/call") return fail(-32601, "Unknown method");
+  if (!owner) return fail(-32001, "Sign in to WATT Studio");
+  const tool = tools.find((t) => t.name === params?.name);
+  const args = params?.arguments ?? {};
+  if (tool && !writable && !tool.annotations.readOnlyHint) return fail(-32003, "Read-only connection");
+  if (
+    !tool ||
+    typeof args !== "object" ||
+    Array.isArray(args) ||
+    Object.keys(args).some((k) => !Object.hasOwn(tool.inputSchema.properties, k)) ||
+    tool.inputSchema.required.some((k) => !Object.hasOwn(args, k))
+  )
+    return fail(-32602, "Invalid tool or arguments");
+  try {
+    if (!(await allowed(env.DB, owner, compute(tool.name) ? "compute" : "general")))
+      return fail(-32029, "Request limit reached");
+    const result = await operate(env, owner, tool.name, args, modules);
+    return respond({
+      content: [{ type: "text", text: JSON.stringify(result) }],
+      structuredContent: result,
+      isError: result.passed === false,
+    });
+  } catch (e) {
+    return respond({ content: [{ type: "text", text: message(e) }], isError: true });
+  }
+}
+
+async function browser(body, env, owner, modules, audience) {
+  const db = env.DB;
+  const { action } = body;
+  if (action === "workspace") {
+    const { revision, files, directories } = await snapshot(db, owner);
+    const row = await db.prepare("SELECT model FROM credentials WHERE owner=?").bind(owner).first();
+    return {
+      revision,
+      files,
+      directories,
+      connections: await grants(db, owner),
+      model: row?.model ?? null,
+      ready: /^[a-f0-9]{64}$/i.test(env.WATT_SETTINGS_KEY),
+    };
+  }
+  if (action === "connect") {
+    if (typeof body.label !== "string" || !body.label.trim()) throw new DiskError("Name your connection.");
+    return issue(db, owner, audience, body.label, body.writable === true);
+  }
+  if (action === "disconnect") {
+    await db.prepare("DELETE FROM grants WHERE owner=? AND id=?").bind(owner, body.id).run();
+    return { connected: false };
+  }
+  if (action === "erase") {
+    if (body.confirm !== "ERASE") throw new DiskError("Confirm erasure.");
+    await db.batch(
+      ["disks", "credentials", "connections", "grants"].map((table) =>
+        db.prepare("DELETE FROM " + table + " WHERE owner=?").bind(owner),
+      ),
+    );
+    return { erased: true };
+  }
+  if (action === "models" || action === "select_model") {
+    const row = await db.prepare("SELECT envelope,model FROM credentials WHERE owner=?").bind(owner).first();
+    if (action === "models") {
+      if (!row && body.key === undefined) throw new DiskError("Enter your OpenAI API key first.");
+      if (!(await allowed(db, owner, "catalog"))) throw new DiskError("Model list limit reached. Try later.");
+      try {
+        return { models: await listModels(env.WATT_SETTINGS_KEY, owner, row, body.key) };
+      } catch {
+        throw new DiskError(
+          "Cannot load models. Check the key and its model list permission, or enter a model ID.",
+        );
+      }
+    }
+    if (!row) throw new DiskError("Save your key first.");
+    const envelope = await changeModel(env.WATT_SETTINGS_KEY, owner, row, body.model);
+    // Never restore a removed or replaced key after a concurrent edit.
+    const result = await db
+      .prepare("UPDATE credentials SET model=?,envelope=? WHERE owner=? AND envelope=?")
+      .bind(body.model, envelope, owner, row.envelope)
+      .run();
+    if (result.meta.changes !== 1) throw new DiskError("Settings changed. Reload the page.");
+    return { configured: true };
+  }
+  if (action === "configure") {
+    if (body.accepted !== true) throw new DiskError("Confirm the optional key storage terms first.");
+    const model = body.model ?? "gpt-6.2-sol";
+    if (typeof body.key !== "string" || typeof model !== "string")
+      throw new DiskError("Enter a key and model ID.");
+    const envelope = await seal(env.WATT_SETTINGS_KEY, owner, model, body.key);
+    await db
+      .prepare(
+        "INSERT INTO credentials(owner,envelope,model) VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET envelope=excluded.envelope, model=excluded.model",
+      )
+      .bind(owner, envelope, model)
+      .run();
+    return { configured: true };
+  }
+  if (action === "forget") {
+    await db.prepare("DELETE FROM credentials WHERE owner=?").bind(owner).run();
+    return { configured: false };
+  }
+  if (action === "ask") {
+    const settings = await db
+      .prepare("SELECT envelope,model FROM credentials WHERE owner=?")
+      .bind(owner)
+      .first();
+    if (!settings || typeof body.question !== "string" || !body.question.trim())
+      throw new DiskError("Configure OpenAI and enter a question.");
+    if (!(await allowed(db, owner, "ai"))) throw new DiskError("Ask AI limit reached. Try later.");
+    const output = await ask(modules.ask, body.question, (text) =>
+      requestText(env.WATT_SETTINGS_KEY, owner, settings, text),
+    );
+    return { output };
+  }
+  return operate(env, owner, action, body, modules);
+}
+
+export async function serve(request, env, modules) {
+  const url = new URL(request.url);
+  const external = url.pathname === "/api/mcp";
+  const agent = external || url.pathname === "/mcp";
+  const owner = request.headers.get("oai-authenticated-user-id");
+  if (request.method !== "POST") return json({ error: "Use POST." }, 405);
+  if (!agent && !owner) return json({ error: "Sign in with ChatGPT." }, 401);
+  const origin = request.headers.get("origin");
+  if (!agent && (request.headers.get("x-watt-studio") !== "1" || origin !== url.origin))
+    return json({ error: "Same-origin requests only." }, 403);
+  if (agent && origin && origin !== url.origin) return json({ error: "Invalid origin." }, 403);
+  if (request.headers.get("sec-fetch-site") === "cross-site") return json({ error: "Invalid origin." }, 403);
+  if (request.headers.get("content-type")?.split(";")[0] !== "application/json")
+    return json({ error: "Use JSON." }, 415);
+  try {
+    if (!agent && request.headers.get("x-watt-profile") !== (await digest("profile:" + owner)))
+      return json({ error: "Account changed. Reload this page." }, 403);
+    const audience = url.origin + "/api/mcp";
+    const connection = external
+      ? await authenticate(env.DB, request.headers.get("authorization"), audience)
+      : null;
+    if (external && !connection) {
+      const response = json({ error: "Missing or expired MCP token." }, 401);
+      response.headers.set(
+        "WWW-Authenticate",
+        'Bearer resource_metadata="' +
+          url.origin +
+          '/.well-known/oauth-protected-resource/api/mcp", scope="watt.read"',
+      );
+      return response;
+    }
+    const reader = request.body.getReader();
+    let size = 0,
+      raw = "";
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 400000) {
+        await reader.cancel();
+        return json({ error: "Request too large." }, 413);
+      }
+      raw += decoder.decode(value, { stream: true });
+    }
+    const body = JSON.parse(raw + decoder.decode());
+    if (agent)
+      return await mcp(
+        body,
+        env,
+        external ? connection.owner : owner,
+        modules,
+        !external || connection.writable === 1,
+      );
+    if (
+      !["forget", "disconnect", "erase"].includes(body.action) &&
+      !(await allowed(env.DB, owner, compute(body.action) ? "compute" : "general"))
+    )
+      return capped();
+    return json(await browser(body, env, owner, modules, audience));
+  } catch (e) {
+    return json({ error: message(e) }, 400);
+  }
+}

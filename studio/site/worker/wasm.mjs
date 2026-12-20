@@ -1,0 +1,135 @@
+// The compiler can read a snapshot and write one temporary artifact. It has
+// no handles for D1, the network, settings, or the user's live disk.
+const utf8 = new TextEncoder();
+const decode = (bytes) => new TextDecoder().decode(bytes);
+
+function executeWasi(module, args, files, prompt, generate) {
+  const argv = args.map((s) => utf8.encode(s + "\0"));
+  const handles = new Map([[0, { bytes: utf8.encode(prompt), offset: 0 }]]);
+  const output = [];
+  let descriptor = 4,
+    artifact,
+    memory,
+    view;
+  const get = (p) => view.getUint32(p, true);
+  const put = (p, v) => view.setUint32(p, v, true);
+  const stop = {};
+  const wasi = {
+    args_sizes_get(n, p) {
+      put(n, argv.length);
+      put(
+        p,
+        argv.reduce((sum, v) => sum + v.length, 0),
+      );
+      return 0;
+    },
+    args_get(list, base) {
+      for (const arg of argv) {
+        put(list, base);
+        memory.set(arg, base);
+        list += 4;
+        base += arg.length;
+      }
+      return 0;
+    },
+    fd_prestat_get(fd, p) {
+      if (fd !== 3) return 8;
+      put(p, 0);
+      put(p + 4, 5);
+      return 0;
+    },
+    fd_prestat_dir_name(fd, p) {
+      memory.set(utf8.encode("/home"), p);
+      return 0;
+    },
+    path_open(fd, _, p, n, flags, rights, inherit, options, out) {
+      const name = decode(memory.subarray(p, p + n));
+      if (fd !== 3) return 8;
+      const write = name === "result.wasm" && flags !== 0;
+      if (!write && !Object.hasOwn(files, name)) return 44;
+      handles.set(++descriptor, { write, offset: 0, bytes: write ? null : utf8.encode(files[name]) });
+      put(out, descriptor);
+      return 0;
+    },
+    fd_read(fd, vec, count, done) {
+      const handle = handles.get(fd);
+      if (!handle?.bytes || count !== 1) return 8;
+      const bytes = handle.bytes.subarray(handle.offset, handle.offset + get(vec + 4));
+      memory.set(bytes, get(vec));
+      handle.offset += bytes.length;
+      put(done, bytes.length);
+      return 0;
+    },
+    fd_write(fd, vec, count, done) {
+      const file = handles.get(fd)?.write;
+      if (count !== 1 || (!file && fd !== 1 && fd !== 2)) return 8;
+      const bytes = memory.slice(get(vec), get(vec) + get(vec + 4));
+      if (file) artifact = bytes;
+      else output.push(decode(bytes));
+      put(done, bytes.length);
+      return 0;
+    },
+    fd_close(fd) {
+      handles.delete(fd);
+      return 0;
+    },
+    proc_exit(code) {
+      if (code) throw new Error(output.join("").trim() || "WASI exit " + code);
+      throw stop;
+    },
+  };
+  const instance = new WebAssembly.Instance(module, {
+    wasi_snapshot_preview1: wasi,
+    watt_ai_v1: {
+      generate: (p, n, to, max) => {
+        const bytes = utf8.encode(generate(decode(memory.subarray(p, p + n))));
+        if (bytes.length > max) return -2;
+        memory.set(bytes, to);
+        return bytes.length;
+      },
+    },
+  });
+  memory = new Uint8Array(instance.exports.memory.buffer);
+  view = new DataView(memory.buffer);
+  try {
+    instance.exports._start();
+  } catch (e) {
+    if (e !== stop) throw e;
+  }
+  return { artifact, output: output.join("") };
+}
+
+// Only the bundled ask.watt command gets this capability. Replay it with the
+// answer after the async host call. The guest never sees a key or a URL.
+export async function ask(module, prompt, send) {
+  let question;
+  const input = prompt.replace(/[\r\n]+/g, " ") + "\n";
+  if (utf8.encode(input).length > 8193) throw Error("Question exceeds 8192 bytes");
+  executeWasi(module, [], {}, input, (text) => {
+    question = text;
+    return "pending";
+  });
+  const reply = await send(question);
+  return executeWasi(module, [], {}, input, () => reply).output.trim();
+}
+
+export function compile(compiler, files, path, test = false) {
+  const args = ["watt", ...(test ? ["test", "--emit-wasm"] : ["build"]), path, "-o", "result.wasm"];
+  const { artifact } = executeWasi(compiler, args, files, "");
+  if (!artifact) throw Error("Compiler returned no module");
+  return artifact;
+}
+
+export function invoke(runtime, binary, suite = new Uint8Array(), call = "main") {
+  const vm = new WebAssembly.Instance(runtime, {}).exports;
+  const input = utf8.encode(call);
+  const size = binary.length + suite.length + input.length;
+  if (size > 1048576) throw Error("Module exceeds 1 MiB");
+  const start = vm.prepare(size);
+  const bytes = new Uint8Array(vm.memory.buffer, start, size);
+  bytes.set(binary);
+  bytes.set(suite, binary.length);
+  bytes.set(input, binary.length + suite.length);
+  const length = vm.execute(binary.length, suite.length);
+  return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
+}

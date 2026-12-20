@@ -1,0 +1,1056 @@
+"use client";
+import {
+  absolute,
+  directory,
+  entries,
+  parent,
+  resolvePath,
+} from "../worker/paths.mjs";
+import Privacy from "./privacy";
+import { useEffect, useRef, useState } from "react";
+import {
+  Braces,
+  Check,
+  ChevronDown,
+  CircleHelp,
+  Download,
+  FileCode2,
+  FilePlus2,
+  FlaskConical,
+  FolderOpen,
+  FolderPlus,
+  HardDrive,
+  KeyRound,
+  Menu,
+  Play,
+  RefreshCw,
+  Save,
+  Settings2,
+  Terminal,
+  X,
+} from "lucide-react";
+
+type Connection = {
+  id: string;
+  label: string;
+  expires: number;
+  writable: boolean;
+};
+type Disk = {
+  connections: Connection[];
+  directories: string[];
+  files: Record<string, string>;
+  revision: number;
+  model: string | null;
+  ready: boolean;
+};
+type Line = { label: string; text: string; bad?: boolean };
+const help =
+  "pwd · ls [DIR] · cd [DIR] · mkdir DIR · rmdir DIR\ncat FILE · open FILE · new FILE · cp FROM TO · mv FROM TO · rm FILE\nbuild [FILE] · test [FILE] · run [FILE] [EXPORT] [ARGS…] · clear · help";
+async function send<T = unknown>(
+  profile: string,
+  action: string,
+  params: Record<string, unknown> = {},
+) {
+  const response = await fetch("/api/studio", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Watt-Studio": "1",
+      "X-Watt-Profile": profile,
+    },
+    body: JSON.stringify({ action, ...params }),
+  });
+  if (response.status === 401) throw Error("Sign in again to continue.");
+  const data = (await response.json()) as T & { error?: string };
+  if (!response.ok) throw Error(data.error);
+  return data;
+}
+
+function highlight(source: string) {
+  return source
+    .split(
+      /(;;[^\n]*|"[^"\n]*"|\$[\w.-]+|\b(?:module|func|export|import|result|param|local|test|args|expect|call|if|then|else|loop|block)\b|\b(?:i32|i64|f32|f64|local|global)\.[\w_]+|\b-?\d+\b)/g,
+    )
+    .map((text, i) => {
+      if (i % 2 === 0) return text;
+      const cls = text.startsWith(";;")
+        ? "comment"
+        : text.startsWith('"')
+          ? "string"
+          : text.startsWith("$")
+            ? "symbol"
+            : /^\d/.test(text)
+              ? "number"
+              : text.includes(".")
+                ? "op"
+                : "keyword";
+      return (
+        <span key={i} className={cls}>
+          {text}
+        </span>
+      );
+    });
+}
+
+export default function Studio({
+  name,
+  profile,
+  signOut,
+}: {
+  name: string;
+  profile: string;
+  signOut: string;
+}) {
+  function request<T = unknown>(
+    action: string,
+    params: Record<string, unknown> = {},
+  ) {
+    return send<T>(profile, action, params);
+  }
+  const [token, setToken] = useState("");
+  const [disk, setDisk] = useState<Disk>({
+    connections: [],
+    directories: [],
+    files: {},
+    revision: 0,
+    model: null,
+    ready: false,
+  });
+  const [cwd, setCwd] = useState("");
+  const [path, setPath] = useState("");
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(true);
+  const [menu, setMenu] = useState(false);
+  const [lines, setLines] = useState<Line[]>([]);
+  const [cmd, setCmd] = useState("");
+  const [pos, setPos] = useState([1, 1]);
+  const [error, setError] = useState("");
+  const [dialog, setDialog] = useState("");
+  const [entry, setEntry] = useState("main");
+  const modal = useRef<HTMLDialogElement>(null);
+  const code = useRef<HTMLPreElement>(null);
+  const nums = useRef<HTMLDivElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const dirty = !!path && text !== disk.files[path];
+  function print(label: string, text: string, bad = false) {
+    setLines((old) => [...old.slice(-29), { label, text, bad }]);
+  }
+  function show(what: string) {
+    setDialog(what);
+    setError("");
+    modal.current?.showModal();
+  }
+  function close() {
+    modal.current?.close();
+    setToken("");
+    setDialog("");
+  }
+  function select(file: string, ws = disk) {
+    if (typeof file !== "string" || (!Object.hasOwn(ws.files, file) && file))
+      throw Error("File not found.");
+    setPath(file);
+    setText(ws.files[file] ?? "");
+    setMenu(false);
+    setEntry(file === "add.watt" ? "add 2 3" : "main");
+    setPos([1, 1]);
+    if (editor.current)
+      editor.current.scrollTop = editor.current.scrollLeft = 0;
+  }
+  async function reload(file?: string) {
+    const next: Disk = await request<Disk>("workspace");
+    setDisk(next);
+    if (cwd && !next.directories.includes(cwd)) setCwd("");
+    select(
+      file && Object.hasOwn(next.files, file)
+        ? file
+        : (Object.keys(next.files)[0] ?? ""),
+      next,
+    );
+  }
+  async function task(fn: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Request failed";
+      setError(msg);
+      print("Error", msg, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => {
+    void task(() => reload("main.watt"));
+  }, []);
+  useEffect(() => {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [lines]);
+  useEffect(() => {
+    function leave(e: BeforeUnloadEvent) {
+      if (dirty) {
+        e.preventDefault();
+        e.returnValue = true;
+      }
+    }
+    window.addEventListener("beforeunload", leave);
+    return () => window.removeEventListener("beforeunload", leave);
+  }, [dirty]);
+  async function save() {
+    if (!dirty) return disk.revision;
+    const { revision } = await request<{ revision: number }>("write_source", {
+      revision: disk.revision,
+      path,
+      source: text,
+    });
+    setDisk({ ...disk, revision, files: { ...disk.files, [path]: text } });
+    return revision;
+  }
+  async function execute(raw: string) {
+    const [verb, ...args] = raw.trim().split(/\s+/);
+    if (!verb) return;
+    if (verb === "clear") return setLines([]);
+    if (verb === "help") return print(raw, help);
+    const resolve = (arg: string) => resolvePath(disk, cwd, arg);
+    if (verb === "pwd") return print(raw, absolute(cwd));
+    if (verb === "ls" || verb === "cd") {
+      if (args.length > 1) throw Error("Expected one directory.");
+      const next = args.length
+        ? directory(disk, cwd, args[0])
+        : verb === "cd"
+          ? ""
+          : cwd;
+      if (verb === "ls")
+        return print(raw, entries(disk, next).join("  ") || "Empty directory");
+      setCwd(next);
+      return print(raw, absolute(next));
+    }
+    if (verb === "mkdir" || verb === "rmdir") {
+      if (args.length !== 1) throw Error("Expected one directory.");
+      const target = resolve(args[0]);
+      if (
+        !target ||
+        (verb === "rmdir" && (cwd === target || cwd.startsWith(target + "/")))
+      )
+        throw Error("Cannot change the root or remove the current directory.");
+      const { revision } = await request<{ revision: number }>(verb, {
+        path: target,
+        revision: disk.revision,
+      });
+      setDisk({
+        ...disk,
+        revision,
+        directories:
+          verb === "mkdir"
+            ? [...disk.directories, target]
+            : disk.directories.filter((d) => d !== target),
+      });
+      return print(raw, "Done");
+    }
+    if (verb === "cat") {
+      const file = resolve(args[0]);
+      if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
+      return print(raw, disk.files[file]);
+    }
+    if (["test", "build", "run"].includes(verb)) {
+      const file = /\.watt?$/.test(args[0]) ? resolve(args.shift()!) : path;
+      const revision = await save();
+      const result = await request<{
+        wasm: string;
+        bytes: number;
+        output: string;
+        passed: boolean;
+      }>(verb, { path: file, revision, call: args.join(" ") || "main" });
+      if (verb === "build") {
+        const link = document.createElement("a");
+        link.href = "data:application/wasm;base64," + result.wasm;
+        link.download = file.replace(/\.watt?$/, ".wasm");
+        link.click();
+        return print(
+          raw,
+          "Built " + link.download + " · " + result.bytes + " bytes",
+        );
+      }
+      return print(raw, result.output, !result.passed);
+    }
+    if (dirty) throw Error("Save the current file before changing files.");
+    if (["open", "new", "rm", "cp", "mv"].includes(verb)) {
+      if (args.length !== (["cp", "mv"].includes(verb) ? 2 : 1))
+        throw Error("Check command arguments with help.");
+      args[0] = resolve(args[0]);
+      if (args.length === 2) {
+        const to = resolve(args[1]);
+        args[1] =
+          !to || disk.directories.includes(to)
+            ? (to ? to + "/" : "") + args[0].split("/").pop()
+            : to;
+      }
+    }
+    if (verb === "open") return select(args[0]);
+    if (verb === "new") {
+      if (Object.hasOwn(disk.files, args[0]))
+        throw Error("File already exists.");
+      await request("write_source", {
+        path: args[0],
+        source:
+          '(module\n  (func $main (export "main") (result i32)\n    (i32.const 0)))\n',
+        revision: disk.revision,
+      });
+      await reload(args[0]);
+    } else if (["rm", "cp", "mv"].includes(verb)) {
+      if (verb === "rm" && !confirm("Delete " + args[0] + "?")) return;
+      await request(
+        verb === "rm"
+          ? "delete_source"
+          : verb === "mv"
+            ? "move_source"
+            : "copy_source",
+        { path: args[0], to: args[1], revision: disk.revision },
+      );
+      await reload(args[1] ?? path);
+    } else throw Error("Unknown command. Type help to see available commands.");
+    print(raw, "Done");
+  }
+  const action = (s: string) => void task(() => execute(s));
+  const run = () => action("run " + absolute(path) + " " + entry);
+  const disabled = busy || !path;
+  return (
+    <main className={menu ? "expanded" : ""}>
+      <header>
+        <button
+          className="mobile icon"
+          aria-label="Toggle files"
+          onClick={() => setMenu(!menu)}
+        >
+          <Menu />
+        </button>
+        <strong>
+          <svg viewBox="0 0 36 32" width="35" height="31" aria-hidden="true">
+            <path
+              fill="#58e2ae"
+              d="M1 4h7l5 16 4-10h5l4 10 4-16h6l-7 24h-6l-4-10-4 10H9z"
+            />
+          </svg>
+          WATT <span>Studio</span>
+        </strong>
+        <span className="spacer" />
+        <button
+          className="quiet"
+          onClick={() => action("help")}
+          title="Terminal help"
+        >
+          <CircleHelp />
+          <span>Help</span>
+        </button>
+        <button
+          className="quiet"
+          onClick={() => show("settings")}
+          title="Settings"
+        >
+          <Settings2 />
+          <span>Settings</span>
+        </button>
+        <button
+          className="avatar"
+          title={name}
+          onClick={() => show("settings")}
+        >
+          {name[0]?.toUpperCase()}
+        </button>
+      </header>
+      <aside>
+        <div className="bar">
+          <b>Explorer</b>
+          <span className="spacer" />
+          <button
+            className="icon"
+            title="Reload disk"
+            disabled={busy}
+            onClick={() => {
+              if (!dirty || confirm("Discard edits and reload?"))
+                void task(() => reload(path));
+            }}
+          >
+            <RefreshCw />
+          </button>
+          <button
+            className="icon"
+            title="New directory"
+            disabled={busy}
+            onClick={() => show("directory")}
+          >
+            <FolderPlus />
+          </button>
+          <button
+            className="icon"
+            title="New file"
+            disabled={busy || dirty}
+            onClick={() => show("file")}
+          >
+            <FilePlus2 />
+          </button>
+        </div>
+        <div className="folder">
+          <ChevronDown />
+          <FolderOpen /> <span title={absolute(cwd)}>{absolute(cwd)}</span>
+        </div>
+        <nav>
+          {cwd && (
+            <button
+              title="Parent directory"
+              disabled={busy}
+              onClick={() => setCwd(parent(cwd))}
+            >
+              <FolderOpen />
+              ..
+            </button>
+          )}
+          {disk.directories
+            .filter((d) => parent(d) === cwd)
+            .sort()
+            .map((d) => (
+              <button
+                key={d}
+                title={absolute(d)}
+                disabled={busy}
+                onClick={() => setCwd(d)}
+              >
+                <FolderOpen />
+                <span>{d.split("/").pop()}/</span>
+              </button>
+            ))}
+          {Object.keys(disk.files)
+            .filter((f) => parent(f) === cwd)
+            .sort()
+            .map((f) => (
+              <button
+                key={f}
+                title={f}
+                disabled={busy}
+                className={f === path ? "chosen" : ""}
+                onClick={() => {
+                  if (f !== path)
+                    void task(async () => {
+                      await save();
+                      select(f);
+                    });
+                  else setMenu(false);
+                }}
+              >
+                <FileCode2 />
+                <span>{f.split("/").pop()}</span>
+                {f === path && dirty ? "•" : ""}
+              </button>
+            ))}
+        </nav>
+        <div className="disk">
+          <HardDrive />
+          Private disk
+          <span className="spacer" />r{disk.revision}
+        </div>
+      </aside>
+      <section>
+        <div className="tools">
+          <div className="tab">
+            <FileCode2 />
+            <span>{path || "Workspace"}</span>
+            {dirty ? "•" : ""}
+          </div>
+          <span className="spacer" />
+          <button
+            disabled={!dirty || busy}
+            title="Save (Ctrl+S)"
+            onClick={() =>
+              void task(async () => {
+                await save();
+              })
+            }
+          >
+            <Save />
+            <span>Save</span>
+          </button>
+          <button
+            disabled={disabled}
+            title="Build and download Wasm"
+            onClick={() => action("build " + absolute(path))}
+          >
+            <Download />
+            <span>Build</span>
+          </button>
+          <button
+            disabled={disabled}
+            onClick={() => action("test " + absolute(path))}
+          >
+            <FlaskConical />
+            Test
+          </button>
+          <button className="primary" disabled={disabled} onClick={run}>
+            <Play fill="currentColor" />
+            Run
+          </button>
+        </div>
+        <div className="entry">
+          <Braces /> Export{" "}
+          <input
+            aria-label="Export and arguments"
+            value={entry}
+            onChange={(e) => setEntry(e.target.value)}
+          />
+          <small>Ctrl + Enter</small>
+        </div>
+        <div className="edit">
+          <div ref={nums} className="numbers" aria-hidden="true">
+            {text
+              .split("\n")
+              .map((_, i) => i + 1)
+              .join("\n")}
+          </div>
+          <div className="layers">
+            <pre aria-hidden="true" ref={code}>
+              {text && highlight(text + "\n")}
+            </pre>
+            <textarea
+              aria-label="WATT source"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              dir="ltr"
+              ref={editor}
+              value={text}
+              readOnly={disabled}
+              onChange={(e) => setText(e.target.value)}
+              wrap="off"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                if (code.current) {
+                  code.current.scrollTop = el.scrollTop;
+                  code.current.scrollLeft = el.scrollLeft;
+                }
+                if (nums.current) nums.current.scrollTop = el.scrollTop;
+              }}
+              onSelect={(e) => {
+                const el = e.currentTarget;
+                const before = el.value.slice(0, el.selectionStart);
+                setPos([
+                  before.split("\n").length,
+                  before.length - before.lastIndexOf("\n"),
+                ]);
+              }}
+              onKeyDown={(e) => {
+                if (disabled) return;
+                if (e.ctrlKey || e.metaKey) {
+                  if (e.key === "s") {
+                    e.preventDefault();
+                    void task(async () => {
+                      await save();
+                    });
+                  }
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    run();
+                  }
+                }
+              }}
+            />
+            {!path && !busy && (
+              <button className="empty" onClick={() => show("file")}>
+                Create a file
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="terminal">
+          <div className="bar">
+            <Terminal />
+            <b>Terminal</b>
+            <span className="spacer" />
+            <button
+              className="quiet"
+              disabled={busy}
+              onClick={() => show("settings")}
+            >
+              MCP
+            </button>
+            <button
+              className="quiet"
+              disabled={busy || !disk.model || !disk.ready}
+              title={
+                disk.model
+                  ? "Ask OpenAI"
+                  : "Optional. Use MCP or add your own key in Settings."
+              }
+              onClick={() => show("ask")}
+            >
+              <KeyRound />
+              Ask AI
+            </button>
+            <button className="quiet" onClick={() => setLines([])}>
+              Clear
+            </button>
+          </div>
+          <div ref={log} className="output" aria-live="polite">
+            {!lines.length && (
+              <div className="hint">
+                WATT shell · Type <em>help</em> for commands.
+              </div>
+            )}
+            {lines.map(({ label, text, bad }, i) => (
+              <div key={i}>
+                <em>$ {label}</em>
+                <pre className={bad ? "bad" : ""}>{text}</pre>
+              </div>
+            ))}
+          </div>
+          <form
+            className="prompt"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!busy) {
+                action(cmd);
+                setCmd("");
+              }
+            }}
+          >
+            <em title={absolute(cwd)}>{absolute(cwd)} $</em>
+            <input
+              aria-label="Terminal command"
+              placeholder="run main.watt square 9"
+              autoComplete="off"
+              spellCheck={false}
+              readOnly={busy}
+              value={cmd}
+              onChange={(e) => setCmd(e.target.value)}
+            />
+          </form>
+        </div>
+      </section>
+      <footer>
+        <span>
+          <Check />
+          {busy ? "Working…" : dirty ? "Unsaved changes" : "Ready"}
+        </span>
+        <span className="spacer" />
+        <span>
+          Ln {pos[0]}, Col {pos[1]}
+        </span>
+        <span>UTF-8</span>
+        <span>WATT</span>
+      </footer>
+      <dialog ref={modal} onCancel={close}>
+        <div className="bar">
+          <h2>
+            {dialog === "directory"
+              ? "New directory"
+              : dialog === "file"
+                ? "New file"
+                : dialog === "ask"
+                  ? "Ask AI"
+                  : "Settings"}
+          </h2>
+          <span className="spacer" />
+          <button
+            className="icon"
+            aria-label="Close"
+            disabled={busy}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </div>
+        {dialog === "settings" && (
+          <>
+            <p>
+              Signed in as {name} ·{" "}
+              <a href={signOut} target="_top">
+                Sign out
+              </a>
+            </p>
+            <Privacy />
+            <h3>MCP connections</h3>
+            <p>
+              Connect an agent without an OpenAI key. Use this URL in a remote
+              MCP client. For ChatGPT or Claude, choose OAuth with automatic
+              registration where supported. For a bearer client, create a named
+              token below.
+            </p>
+            <label>
+              Server URL
+              <input
+                readOnly
+                onFocus={(e) => e.target.select()}
+                value={window.location.origin + "/api/mcp"}
+              />
+            </label>
+            <p>
+              Each connection can read all source files and run code and tests
+              for 24 hours. Connect only trusted clients. Refresh the disk to
+              see new connections.
+            </p>
+            {disk.connections.map((c) => (
+              <div className="connection" key={c.id}>
+                <div>
+                  <strong>{c.label}</strong>
+                  <small>
+                    {c.writable ? "Read and write" : "Read only"} · Expires{" "}
+                    {new Date(c.expires).toLocaleString()}
+                  </small>
+                </div>
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    void task(async () => {
+                      await request("disconnect", { id: c.id });
+                      setDisk({
+                        ...disk,
+                        connections: disk.connections.filter(
+                          (item) => item.id !== c.id,
+                        ),
+                      });
+                      setToken("");
+                      print("MCP", c.label + " revoked.");
+                    })
+                  }
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+            {token && (
+              <label>
+                New bearer token · Copy now. Keep it private.
+                <input
+                  type="password"
+                  readOnly
+                  value={token}
+                  onFocus={(e) => e.target.select()}
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    void task(async () => {
+                      await navigator.clipboard.writeText(token);
+                      setToken("");
+                      print("MCP", "Token copied.");
+                    })
+                  }
+                >
+                  Copy token
+                </button>
+              </label>
+            )}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const form = e.currentTarget;
+                const data = new FormData(form);
+                const writable = data.has("write");
+                if (
+                  writable &&
+                  !confirm("Allow this client to replace files on your disk?")
+                )
+                  return;
+                void task(async () => {
+                  const { token, ...connection } = await request<
+                    Connection & { token: string }
+                  >("connect", { label: data.get("label"), writable });
+                  setToken(token);
+                  form.reset();
+                  setDisk({
+                    ...disk,
+                    connections: [...disk.connections, connection],
+                  });
+                });
+              }}
+            >
+              <label>
+                Connection name
+                <input
+                  name="label"
+                  placeholder="My coding agent"
+                  maxLength={50}
+                  required
+                />
+              </label>
+              <label className="choice">
+                <input name="write" type="checkbox" /> Allow this client to
+                create and replace source files, create directories and remove
+                empty directories
+              </label>
+              <button
+                type="submit"
+                disabled={busy || disk.connections.length >= 12}
+              >
+                Create token
+              </button>
+            </form>
+            <ModelSettings
+              saved={disk.model}
+              ready={disk.ready}
+              busy={busy}
+              task={task}
+              load={async (key) =>
+                (await request<{ models: string[] }>("models", { key })).models
+              }
+              save={async (model, key, accepted) => {
+                if (key) await request("configure", { key, model, accepted });
+                else await request("select_model", { model });
+                setDisk({ ...disk, model });
+                close();
+                print("Settings", "Ask AI model saved · " + model);
+              }}
+              remove={async () => {
+                await request("forget");
+                setDisk({ ...disk, model: null });
+                close();
+                print("Settings", "Key removed.");
+              }}
+            />
+            <h3>Workspace data</h3>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (
+                  prompt(
+                    "Delete all files, the API key and MCP connections for this account? Type ERASE to confirm.",
+                  ) === "ERASE"
+                )
+                  void task(async () => {
+                    await request("erase", { confirm: "ERASE" });
+                    window.location.reload();
+                  });
+              }}
+            >
+              Erase my workspace
+            </button>
+          </>
+        )}
+        {(dialog === "file" || dialog === "directory") && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const file = new FormData(e.currentTarget).get("path");
+              void task(async () => {
+                await execute((dialog === "file" ? "new " : "mkdir ") + file);
+                close();
+              });
+            }}
+          >
+            <label>
+              {dialog === "file" ? "File name" : "Directory name"} in{" "}
+              {absolute(cwd)}
+              <input
+                name="path"
+                autoFocus
+                required
+                pattern={
+                  dialog === "file"
+                    ? String.raw`[a-zA-Z0-9_][a-zA-Z0-9_.\-]*\.watt?`
+                    : String.raw`[a-zA-Z0-9_][a-zA-Z0-9_.\-]*`
+                }
+                placeholder={dialog === "file" ? "example.watt" : "src"}
+              />
+            </label>
+            <button className="primary" disabled={busy}>
+              {dialog === "file" ? "Create file" : "Create directory"}
+            </button>
+          </form>
+        )}
+        {dialog === "ask" && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const question = new FormData(e.currentTarget).get("question");
+              close();
+              void task(async () => {
+                const { output } = await request<{ output: string }>("ask", {
+                  question,
+                });
+                print("ask.wasm", output);
+              });
+            }}
+          >
+            <p>
+              The bundled ask.wasm sends only your message to OpenAI using{" "}
+              {disk.model}. API charges may apply.
+            </p>
+            <label>
+              Message
+              <textarea
+                name="question"
+                required
+                rows={5}
+                autoFocus
+                maxLength={8192}
+              />
+            </label>
+            <button className="primary" disabled={busy}>
+              Send message
+            </button>
+          </form>
+        )}
+        {error && (
+          <p role="alert" className="bad">
+            {error}
+          </p>
+        )}
+      </dialog>
+    </main>
+  );
+}
+
+function ModelSettings({
+  saved,
+  ready,
+  busy,
+  task,
+  load,
+  save,
+  remove,
+}: {
+  saved: string | null;
+  ready: boolean;
+  busy: boolean;
+  task: (fn: () => Promise<void>) => Promise<void>;
+  load: (key?: string) => Promise<string[]>;
+  save: (model: string, key: string, accepted: boolean) => Promise<void>;
+  remove: () => Promise<void>;
+}) {
+  const apiKey = useRef<HTMLInputElement>(null);
+  const [entered, setEntered] = useState(false);
+  const [model, setModel] = useState(saved ?? "gpt-6.2-sol");
+  const [models, setModels] = useState<string[] | null>(null);
+  const replace = !saved || entered;
+  return (
+    <>
+      <h3>OpenAI · Optional</h3>
+      <p>
+        {!ready
+          ? "Server encryption is unavailable."
+          : saved
+            ? "Key saved. Leave the key blank to change only the model."
+            : "Ask AI stays off without a saved key."}{" "}
+        MCP tools cannot access your key. Use a dedicated, restricted project
+        key and monitor spending.
+      </p>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const data = new FormData(e.currentTarget);
+          void task(() =>
+            save(
+              model.trim(),
+              String(data.get("key") ?? "").trim(),
+              data.has("accepted"),
+            ),
+          );
+        }}
+      >
+        <label>
+          {saved ? "Replace API key (optional)" : "API key"}
+          <input
+            ref={apiKey}
+            type="password"
+            autoComplete="new-password"
+            name="key"
+            required={!saved}
+            disabled={busy}
+            maxLength={515}
+            placeholder="sk-…"
+            onChange={(e) => {
+              setEntered(Boolean(e.currentTarget.value.trim()));
+              setModels(null);
+            }}
+          />
+        </label>
+        <button
+          type="button"
+          disabled={busy || (!entered && !saved)}
+          onClick={() => {
+            const key = apiKey.current?.value.trim() || undefined;
+            void task(async () => setModels(await load(key)));
+          }}
+        >
+          {models ? "Refresh models" : "Load models"}
+        </button>
+        <p>
+          Request model IDs from OpenAI using{" "}
+          {entered
+            ? "the entered key"
+            : saved
+              ? "your saved key"
+              : "the key above"}
+          . This does not save a new key. Choose a text model that supports the
+          Responses API.
+        </p>
+        {models &&
+          (models.length ? (
+            <label>
+              Available models ({models.length})
+              <select
+                disabled={busy}
+                value={models.includes(model) ? model : ""}
+                onChange={(e) => setModel(e.target.value)}
+              >
+                <option value="" disabled>
+                  Choose a model
+                </option>
+                {models.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p>No models returned. Check your key permissions.</p>
+          ))}
+        <label>
+          Model ID
+          <input
+            name="model"
+            disabled={busy}
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            required
+            maxLength={128}
+            placeholder="gpt-6.2-sol"
+          />
+        </label>
+        {models && !models.includes(model) && (
+          <p role="status">
+            This ID is missing from the list. Check model access before using
+            Ask AI.
+          </p>
+        )}
+        {replace && (
+          <label className="choice">
+            <input name="accepted" type="checkbox" required />I choose to store
+            my own encrypted key in this profile. I authorize this server to
+            decrypt it for model listing and Ask AI and accept responsibility
+            for API charges. I can remove it at any time.
+          </label>
+        )}
+        <button
+          className="primary"
+          disabled={!ready || busy || (!replace && model === saved)}
+        >
+          {replace ? "Save encrypted key" : "Save model"}
+        </button>
+        {saved && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (confirm("Delete your saved API key?")) void task(remove);
+            }}
+          >
+            Remove key
+          </button>
+        )}
+      </form>
+    </>
+  );
+}

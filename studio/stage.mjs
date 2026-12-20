@@ -1,0 +1,35 @@
+// Populate a private Sites Vinext checkout without copying Site identity or credentials.
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = fileURLToPath(new URL("../", import.meta.url));
+if (process.argv.length !== 3)
+  throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT");
+const site = resolve(process.argv[2]);
+const manifest = join(site, ".openai/hosting.json");
+const settings = JSON.parse(readFileSync(manifest));
+if (!settings.project_id || settings.static)
+  throw Error("Select a registered Worker checkout");
+settings.d1 = "DB";
+settings.capabilities = [...new Set([...(settings.capabilities ?? []), "mcp"])];
+writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
+cpSync(join(root, "studio/site"), site, { recursive: true });
+for (const [source, name] of [
+  ["bootstrap/compiler.watt", "compiler"],
+  ["examples/ask.watt", "ask"],
+]) {
+  execFileSync(join(root, "target/debug/watt"), [
+    "build",
+    join(root, source),
+    "-o",
+    join(site, "worker", name + ".wasm"),
+  ]);
+}
+cpSync(
+  join(
+    root,
+    "target/studio-runtime/wasm32-unknown-unknown/release/watt_studio_runtime.wasm",
+  ),
+  join(site, "worker/runtime.wasm"),
+);
