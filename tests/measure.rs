@@ -454,6 +454,78 @@ fn guest_profile(p: &Project, report: &Value) -> Vec<u8> {
     memory.data(&store)[2097152..2097152 + size as usize].to_vec()
 }
 
+// Compare each original byte offset, including instructions with zero hits.
+// The copy runs on a private store with no imports and a finite fuel grant.
+fn compare_counters(p: &Project, original: &[u8], report: &Value) {
+    use wasmtime::{Config, Engine, Instance, Module, Store};
+    let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(500_000_000).unwrap();
+    let driver = Instance::new(
+        &mut store,
+        &Module::new(&engine, p.read("meter.wasm")).unwrap(),
+        &[],
+    )
+    .unwrap();
+    let memory = driver.get_memory(&mut store, "memory").unwrap();
+    memory.write(&mut store, 0, original).unwrap();
+    let size = driver
+        .get_typed_func::<u32, u32>(&mut store, "instrument")
+        .unwrap()
+        .call(&mut store, original.len() as u32)
+        .unwrap() as usize;
+    let data = memory.data(&store);
+    assert_eq!(&data[..original.len()], original);
+    let module = Module::new(&engine, &data[2097152..2097152 + size]).unwrap();
+    let word = |offset: usize| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+    let sites = report["sites"].as_array().unwrap();
+    // The binary includes generated contract wrappers, which the native
+    // source profiler omits. Validate the full binary map independently.
+    let mut index = 0;
+    let mut function = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(original) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            use wasmparser::Operator::{Else, End, MemoryGrow};
+            let mut reader = body.get_operators_reader().unwrap();
+            while !reader.eof() {
+                let at = reader.original_position();
+                let op = reader.read().unwrap();
+                if matches!(op, Else | End) {
+                    continue;
+                }
+                let start = 1048576 + index * 16;
+                assert_eq!(word(start), function);
+                assert_eq!(word(start + 4) as usize, at);
+                assert_eq!(word(start + 12) != 0, matches!(op, MemoryGrow { .. }));
+                index += 1;
+            }
+            function += 1;
+        }
+    }
+    assert_eq!(word(4001200) as usize, index);
+    let prefix = format!("__watt{}", "x".repeat(word(4001204) as usize - 6));
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let run = instance
+        .get_typed_func::<(), i32>(&mut store, report["export"].as_str().unwrap())
+        .unwrap();
+    for value in report["results"].as_array().unwrap() {
+        assert_eq!(run.call(&mut store, ()).unwrap(), *value);
+    }
+    for site in sites {
+        for (kind, field) in [("hits", "hits"), ("pages", "growth_pages")] {
+            if let Some(expected) = site[field].as_u64() {
+                let name = format!("{prefix}_{kind}_{}", site["offset"]);
+                let counter = instance.get_global(&mut store, &name).unwrap();
+                assert_eq!(
+                    counter.get(&mut store).i64().unwrap() as u64,
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
 fn check_pprof(bytes: &[u8], report: &Value) {
     let profile = fields(bytes);
     let string = |id: u64| std::str::from_utf8(profile.data[&6][id as usize]).unwrap();
@@ -586,6 +658,7 @@ fn cpu_stacks_growth_and_original_bytes() {
         assert!(s["inclusive"].as_u64() >= s["exclusive"].as_u64());
     }
     let guest = guest_profile(&p, &r);
+    compare_counters(&p, &p.read("prod.wasm"), &r);
     assert_eq!(guest, p.read("hot.pb"));
     check_pprof(&guest, &r);
     let log = p.cli(&["profile", "profile.watt", "--iterations", "4"], 0);
@@ -643,6 +716,8 @@ fn maps_linking_expansion_guards_and_failed_growth() {
         ],
     );
     let guest = guest_profile(&p, &r);
+    p.cli(&["build", "guard.watt", "-o", "guard.wasm"], 0);
+    compare_counters(&p, &p.read("guard.wasm"), &r);
     assert_eq!(guest, p.read("counts.pb"));
     check_pprof(&guest, &r);
     assert_eq!(r["results"][0], -1);

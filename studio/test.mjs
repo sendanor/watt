@@ -1146,6 +1146,35 @@ test("WATT benchmark harnesses match across inline, independent and private buil
   assert.equal((await cmd(standalone, 7)).download.wasm, first.download.wasm);
 });
 
+test("the bundled WATT driver counts a private copy and only successful growth", () => {
+  // Only instantiate this fixed, trusted fixture directly in the offline test.
+  const source = `(module (memory 1 2)
+    (func (export "__watt_hits_1") (result i32) (i32.const 7))
+    (func (export "__wattx_hits_2") (result i32) (i32.const 8))
+    (func (export "main") (result i32) (memory.grow (i32.const 1))))`;
+  const code = compile(modules.compiler, { "main.watt": source }, "main.watt");
+  const driver = new WebAssembly.Instance(modules.measure).exports;
+  const bytes = new Uint8Array(driver.memory.buffer);
+  bytes.set(code);
+  const size = driver.instrument(code.length);
+  assert.deepEqual(bytes.slice(0, code.length), new Uint8Array(code));
+  const copy = bytes.slice(2097152, 2097152 + size);
+  const vm = new WebAssembly.Instance(new WebAssembly.Module(copy)).exports;
+  assert.equal(vm.__watt_hits_1(), 7);
+  assert.equal(vm.__wattx_hits_2(), 8);
+  assert.equal(vm.main(), 1);
+  assert.equal(vm.main(), -1);
+  const word = at => new DataView(bytes.buffer).getUint32(at, true);
+  assert.equal(word(4001204), 8);
+  const offsets = Array.from({ length: word(4001200) }, (_, i) => 1048576 + i * 16)
+    .filter(at => word(at + 12)).map(at => word(at + 4));
+  assert.equal(offsets.length, 1);
+  assert.equal(code[offsets[0]], 0x40);
+  assert.equal(vm["__wattxx_hits_" + offsets[0]].value, 2n);
+  assert.equal(vm["__wattxx_pages_" + offsets[0]].value, 1n);
+  assert.throws(() => driver.instrument(1048577), WebAssembly.RuntimeError);
+});
+
 test("the Studio driver emits canonical pprof bytes and checks profile bounds", () => {
   // Native fixture from profile x.wat --no-sampling --pprof tiny.pb
   // (module (func (export "main") (result i32) i32.const 1))

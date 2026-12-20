@@ -1644,6 +1644,40 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     arena.write(&mut store, 0, &2000000u32.to_le_bytes())?;
     assert!(encode.call(&mut store, (2000008, 0, 0, 0)).is_err());
+    let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
+    for text in [
+        include_str!("../examples/measure/profile.watt"),
+        r#"(module (func nop))"#,
+        r#"(module (global (mut i32) (i32.const 0)) (memory 1)
+          (func (export "__watt_hits_1") (export "__wattx_pages_2") (export "__wattz")
+            (export "another") (export "__wattxx") (export "__watte")
+            (param i32)
+            local.get 0 if nop else nop end
+            block i32.const 0 br_table 0 0 end
+            i32.const 0 i32.load drop
+            f64.const 4 drop f32.const 2 drop
+            f32.const 2 i32.trunc_sat_f32_s drop
+            i32.const 0 i32.const 1 i32.const 0 select (result i32) drop
+            i32.const 0 i32.const 0 i32.const 0 memory.fill))"#,
+    ] {
+        let bytes = wat::parse_str(text)?;
+        arena.write(&mut store, 0, &bytes)?;
+        let n = instrument.call(&mut store, bytes.len() as u32)? as usize;
+        assert_eq!(&arena.data(&store)[..bytes.len()], bytes);
+        Validator::new().validate_all(&arena.data(&store)[2097152..2097152 + n])?;
+    }
+    let long = wat::parse_str(format!(
+        r#"(module (func (export "__watt{}") nop))"#,
+        "x".repeat(16384)
+    ))?;
+    arena.write(&mut store, 0, &long)?;
+    instrument.call(&mut store, long.len() as u32)?;
+    for text in ["(module)", r#"(module (import "a" "b" (func)))"#] {
+        let bytes = wat::parse_str(text)?;
+        arena.write(&mut store, 0, &bytes)?;
+        assert!(instrument.call(&mut store, bytes.len() as u32).is_err());
+    }
+    assert!(instrument.call(&mut store, 1048577).is_err());
     let memory = driver.get_memory(&mut store, "memory").unwrap();
     let missing = lines
         .iter()

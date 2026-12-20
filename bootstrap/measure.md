@@ -162,6 +162,17 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. The separate typed guest frontend and arbitrary prebuilt binaries lack these source maps. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and 500 million fuel units per run. Both tools use the host's 16 MiB linear memory limit.
 
+## Portable instruction counters
+
+The WATT measurement module can instrument a private copy of a closed Wasm binary. Use the native CLI for end-to-end profiling while the shell integration is in progress.
+
+1. Validate the original module in the host using the supported scalar Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
+2. Call `instrument(size)`. Read the returned number of bytes at 2097152. Validate and run this copy with the normal sandbox limits. Keep the original bytes for publication and digests.
+3. Read three little-endian u32 values starting at 4001200 for site count, export prefix length and counter count. Site records start at 1048576. Each contains four little-endian u32 values for function index, original instruction byte offset, absolute hit global index and a memory growth flag.
+4. Start the prefix with `__watt` and append `x` to the reported length to avoid existing exports. Read the exported i64 global `<prefix>_hits_<offset>` for each site. A flagged site also exports `<prefix>_pages_<offset>` at the next global index. It counts pages actually added, including zero on failed growth.
+
+Offsets are decimal positions in the original binary. Counters include generated instructions without source locations and exclude `else` and `end`. Match locations against the original source map before comparing mapped counts with a native report. Counter totals alone cannot reconstruct sampled stacks.
+
 ## Portable pprof encoder
 
 The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. The native CLI still collects these observations. The virtual shell and Studio do not yet expose a `profile` command.
