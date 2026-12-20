@@ -1146,7 +1146,9 @@ test("WATT benchmark harnesses match across inline, independent and private buil
   assert.equal((await cmd(standalone, 7)).download.wasm, first.download.wasm);
 });
 
-test("the bundled WATT driver counts a private copy and only successful growth", () => {
+test("the bundled WATT driver counts a private copy and only successful growth", t => {
+  let tick = 0;
+  t.mock.method(performance, "now", () => ++tick);
   // Only instantiate this fixed, trusted fixture directly in the offline test.
   const source = `(module (memory 1 2)
     (func (export "__watt_hits_1") (result i32) (i32.const 7))
@@ -1157,9 +1159,13 @@ test("the bundled WATT driver counts a private copy and only successful growth",
   const report = collect();
   assert.deepEqual(report.results, [1, -1]);
   assert.deepEqual(collect(), report);
+  assert.equal(report.timing.plain_ns, 1000000);
+  assert.equal(report.timing.instrumented_ratio, 1);
   assert.deepEqual(report.sites.filter(s => s.growth_pages).map(s => [s.hits, s.growth_pages]), [[2, 1]]);
   assert.throws(() => collectCounters(modules, code, "missing", 1));
   assert.throws(() => collectCounters(modules, new Uint8Array(1048576), "main", 1), /1 MiB/);
+  const trap = compile(modules.compiler, { "trap.watt": '(module (func (export "main") (result i32) unreachable))' }, "trap.watt");
+  assert.throws(() => collectCounters(modules, trap, "main", 1), /unreachable/);
   const grow = report.sites.find(s => s.growth_pages).offset;
   const fake = { ...modules, measure: new WebAssembly.Module(compile(modules.compiler, {
     "fake.watt": `(module (memory (export "memory") 64)
@@ -1314,7 +1320,9 @@ test("typed operations preserve source locations for generated instructions", as
   }
 });
 
-test("the shared profile command counts source and binary instructions and saves only successful reports", async () => {
+test("the shared profile command counts source and binary instructions and saves only successful reports", async t => {
+  let tick = 0;
+  t.mock.method(performance, "now", () => tick ? ++tick : 1);
   const owner = "profile-counts";
   const cmd = (raw, revision = 1) => post({ action: "shell", raw, revision }, owner);
   const entries = [["count.watt", '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))']];
@@ -1323,6 +1331,9 @@ test("the shared profile command counts source and binary instructions and saves
   await post({ action: "install", entries, revision: 0 }, owner);
   const report = JSON.parse((await cmd("profile count.watt --iterations 2 --no-sampling --json")).output);
   assert.equal(report.cpu.requested, false);
+  assert.equal(report.timing.plain_ns, null);
+  assert.equal(report.timing.instrumented_ratio, null);
+  assert.ok(report.unavailable.includes("timing"));
   assert.match((await cmd("profile count.watt --no-sampling")).output, /sampling disabled/);
   const automatic = JSON.parse((await cmd("profile count.watt --json")).output);
   assert.equal(automatic.cpu.requested, true);
@@ -1364,6 +1375,13 @@ test("the shared profile command counts source and binary instructions and saves
   assert.equal(only.revision, 4, only.error);
   assert.equal(createHash("sha256").update(Buffer.from(only.download.wasm,"base64")).digest("hex"),
     "610d23ef1ca2d97cebe40266cef3c3c2c82191ae7a1f72f9c0b137d1f23f08b4");
+  tick = 1;
+  const timed = await cmd("profile pkg/count.watt --no-sampling --root pkg --iterations 2 --json --pprof timed.pb", 4);
+  const timedReport = JSON.parse(timed.output);
+  assert.ok(!timedReport.unavailable.includes("timing"));
+  assert.equal(timedReport.timing.instrumented_ratio, 1);
+  assert.equal(createHash("sha256").update(Buffer.from(timed.download.wasm, "base64")).digest("hex"),
+    "e24ad6f1474661c17d10c22c63c6fe2c710c11c49927bead432a5ee89e45368e");
 });
 
 test("WATT measurements preserve names, checksums and the last passing report", async t => {

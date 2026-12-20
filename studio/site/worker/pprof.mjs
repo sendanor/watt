@@ -30,12 +30,20 @@ export function collectCounters(modules, binary, name, iterations) {
     const input = new Uint8Array(vm.memory.buffer, start, size);
     input.set(code);
     input.set(label, code.length);
-    const length = vm.profile(code.length, iterations, prefix);
+    let length = vm.profile(code.length, iterations, prefix);
+    let elapsed = null;
+    if (!length) {
+      const before = performance.now();
+      length = vm.profile_run();
+      const ns = Math.round((performance.now() - before) * 1e6);
+      if (Number.isSafeInteger(ns) && ns > 0) elapsed = ns;
+      if (!length) length = vm.profile_finish();
+    }
     const result = JSON.parse(new TextDecoder().decode(new Uint8Array(vm.memory.buffer, vm.output(), length)));
     if (result.error) throw Error(result.error);
-    return result;
+    return { ...result, elapsed };
   }
-  const { results } = run(binary, 0);
+  const { results, elapsed: plain_ns } = run(binary, 0);
   const meter = new WebAssembly.Instance(modules.measure).exports;
   const bytes = new Uint8Array(meter.memory.buffer);
   bytes.set(binary);
@@ -50,7 +58,10 @@ export function collectCounters(modules, binary, name, iterations) {
     return { function: word(at), offset, hits: measured.counters["hits_" + offset],
       growth_pages: word(at + 12) ? measured.counters["pages_" + offset] : 0 };
   });
-  return { results, sites };
+  const instrumented_ns = measured.elapsed;
+  const instrumented_ratio = plain_ns && instrumented_ns ? instrumented_ns / plain_ns : null;
+  return { results, sites, timing: { plain_ns, instrumented_ns, instrumented_ratio,
+    sampled_ns: null, sampled_ratio: null } };
 }
 
 // Adapt trusted runtime observations to the WATT measurement ABI. Use a

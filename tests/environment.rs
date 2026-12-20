@@ -2333,8 +2333,22 @@ fn profile_counts_on_the_virtual_disk() {
         0,
     );
     shell(&p, &["cp", "compiler.wasm", "work.wasm"], 0);
+    // Durations vary across runs. Compare every deterministic field and
+    // verify the ratios independently before discarding the timing object.
+    let stable = |text: &str| {
+        let mut report: serde_json::Value = serde_json::from_str(text).unwrap();
+        let times = report["timing"].take();
+        let plain = times["plain_ns"].as_f64().unwrap();
+        let counted = times["instrumented_ns"].as_f64().unwrap();
+        assert!(plain > 0. && counted > 0.);
+        assert!((times["instrumented_ratio"].as_f64().unwrap() - counted / plain).abs() < 1e-8);
+        assert!(times["sampled_ns"].is_null());
+        assert!(times["sampled_ratio"].is_null());
+        report
+    };
+    let mut r = stable(&data);
     assert_eq!(
-        shell(
+        stable(&shell(
             &p,
             &[
                 "--compiler",
@@ -2347,10 +2361,9 @@ fn profile_counts_on_the_virtual_disk() {
                 "--json"
             ],
             0
-        ),
-        data
+        )),
+        r
     );
-    let mut r: serde_json::Value = serde_json::from_str(&data).unwrap();
     assert_eq!(r["results"], serde_json::json!([1, -1]));
     assert_eq!(r["cpu"]["enabled"], false);
     assert_eq!(r["cpu"]["samples"], 0);
@@ -2373,6 +2386,8 @@ fn profile_counts_on_the_virtual_disk() {
         0,
     ))
     .unwrap();
+    assert!(hot["timing"]["sampled_ns"].as_u64().unwrap() > 0);
+    assert!(hot["timing"]["sampled_ratio"].as_f64().unwrap() > 0.);
     let cpu = &hot["cpu"];
     assert_eq!(cpu["enabled"], true);
     let stacks = cpu["stacks"].as_array().unwrap();
@@ -2469,7 +2484,7 @@ fn profile_counts_on_the_virtual_disk() {
     use sha2::Digest;
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(&original)),
-        "2e666d6c23404263e2a922046106b55e9aa940058b1d5ce605f8e1e0217d2b2b"
+        "e24ad6f1474661c17d10c22c63c6fe2c710c11c49927bead432a5ee89e45368e"
     );
     assert!(original.windows(14).any(|s| s == b"pkg/count.watt"));
     assert!(original.starts_with(&[112, 1]));
@@ -2489,10 +2504,7 @@ fn profile_counts_on_the_virtual_disk() {
     );
     assert_eq!(encoded(), original);
     let read = || p.cli(&["disk", "cat", "dev", "log.json"], 0);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&read()).unwrap(),
-        r
-    );
+    assert_eq!(stable(&read()), r);
     shell(
         &p,
         &[
@@ -2505,10 +2517,7 @@ fn profile_counts_on_the_virtual_disk() {
         ],
         2,
     );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&read()).unwrap(),
-        r
-    );
+    assert_eq!(stable(&read()), r);
     for bad in [
         "--root pkg",
         "--root missing",

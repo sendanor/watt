@@ -101,6 +101,12 @@ fn execute(
     Ok((results, elapsed, data))
 }
 
+// Both frontends measure only calls on prepared instances.
+fn durations(plain: u64, counted: u64, sampling: Option<u64>) -> Value {
+    json!({"plain_ns":plain,"instrumented_ns":counted,"instrumented_ratio":counted as f64/plain as f64,
+        "sampled_ns":sampling,"sampled_ratio":sampling.map(|s|s as f64/plain as f64)})
+}
+
 pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
@@ -147,8 +153,7 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     }
     let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":PERIOD_US,
         "sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
-    let timing = json!({"plain_ns":plain,"instrumented_ns":counted,"instrumented_ratio":counted as f64/plain as f64,
-        "sampled_ns":sampling,"sampled_ratio":sampling.map(|s|s as f64/plain as f64)});
+    let timing = durations(plain, counted, sampling);
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
     o.print(&json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,"results":results,
@@ -228,7 +233,7 @@ pub(crate) fn profile_guest(
             "profile disallows start functions"
         );
     }
-    let (results, _, _) = execute(bytes, name, n, &mut [], false, "")?;
+    let (results, plain, _) = execute(bytes, name, n, &mut [], false, "")?;
     let mut store = host::store(&engine)?;
     store.set_fuel(100_000_000)?;
     let meter = Instance::new(&mut store, &module, &[])?;
@@ -261,19 +266,20 @@ pub(crate) fn profile_guest(
         });
     }
     let copy = &data[2097152..2097152 + size];
-    let (observed, _, _) = execute(copy, name, n, &mut sites, false, &prefix)?;
+    let (observed, counted, _) = execute(copy, name, n, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
     let digest = sha(bytes);
     // Only the original module is sampled. Never sample the inserted probes.
-    let stacks = if sample {
-        let (actual, _, frames) = execute(bytes, name, n, &mut sites, true, &prefix)?;
+    let (sampling, stacks) = if sample {
+        let (actual, time, frames) = execute(bytes, name, n, &mut sites, true, &prefix)?;
         ensure!(actual == results, "sampling changed results");
-        frames
+        (Some(time), frames)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
+    let timing = durations(plain, counted, sampling);
     let mut frames = Vec::new();
     for stack in &stacks {
         frames.extend((stack.len() as u32).to_le_bytes());
@@ -300,7 +306,6 @@ pub(crate) fn profile_guest(
     if sites.iter().any(|s| s.line == 0) {
         unavailable.push("source_locations");
     }
-    unavailable.push("timing");
     let encoded = if pprof {
         encode_counters(
             &engine,
@@ -324,14 +329,14 @@ pub(crate) fn profile_guest(
         .collect();
     let report =
         json!({"wasm_sha256":digest,"export":name,"results":results,"instructions":instructions,
-        "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,
+        "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,"timing":timing,
         "unavailable":unavailable})
         .to_string();
     if format == "json" {
         println!("{report}");
     } else {
         println!(
-            "{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes}"
+            "{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}"
         );
         println!("CPU samples={} unattributed={missing}", stacks.len());
     }

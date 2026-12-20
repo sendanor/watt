@@ -218,12 +218,35 @@ fn fresh(
     Ok((store, instance, linker))
 }
 
+// Keep preparation and counter extraction outside the timed interval.
+// The private session is single-use, including on traps and invalid loads.
+struct Profile {
+    store: Store<wasmi::StoreLimits>,
+    instance: wasmi::Instance,
+    module: Module,
+    call: wasmi::TypedFunc<(), i32>,
+    prefix: usize,
+    iterations: u32,
+    results: Vec<i32>,
+}
+
+thread_local! {
+    static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
+}
+
+fn profile_error(error: impl std::fmt::Display) -> usize {
+    OUTPUT.with_borrow_mut(|out| {
+        *out = serde_json::json!({"error":error.to_string()}).to_string();
+        out.len()
+    })
+}
+
 // Input is a closed module followed by the UTF-8 export name. A zero
 // prefix length runs the original without interpreting any user exports
 // as counters. Each call creates a private instance with one shared budget.
 #[no_mangle]
 pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize {
-    use serde_json::json;
+    PROFILE.take();
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         if size > bytes.len()
             || !(1..=100).contains(&iterations)
@@ -236,11 +259,59 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
         config.consume_fuel(true);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, binary)?;
-        let (mut store, instance, _) = fresh(&engine, &module, 2_000_000)?;
+        let (store, instance, _) = fresh(&engine, &module, 2_000_000)?;
         let call = instance.get_typed_func::<(), i32>(&store, std::str::from_utf8(name)?)?;
-        let mut results = Vec::new();
-        for _ in 0..iterations {
-            results.push(call.call(&mut store, ())?);
+        Ok(Profile {
+            store,
+            instance,
+            module,
+            call,
+            prefix,
+            iterations,
+            results: Vec::with_capacity(iterations as usize),
+        })
+    });
+    match result {
+        Err(error) => profile_error(error),
+        Ok(session) => {
+            PROFILE.set(Some(session));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn profile_run() -> usize {
+    let Some(mut session) = PROFILE.take() else {
+        return profile_error("Missing profile");
+    };
+    if !session.results.is_empty() {
+        return profile_error("Profile already executed");
+    }
+    for _ in 0..session.iterations {
+        match session.call.call(&mut session.store, ()) {
+            Ok(value) => session.results.push(value),
+            Err(error) => return profile_error(error),
+        }
+    }
+    PROFILE.set(Some(session));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn profile_finish() -> usize {
+    use serde_json::json;
+    let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let Profile {
+            store,
+            module,
+            instance,
+            results,
+            prefix,
+            ..
+        } = PROFILE.take().ok_or("Missing profile")?;
+        if results.is_empty() {
+            return Err("Profile was not executed".into());
         }
         let mut counters = std::collections::BTreeMap::new();
         if prefix != 0 {
@@ -256,7 +327,7 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
             }
         }
         Ok(json!({"results":results,"counters":counters}))
-    });
+    })();
     OUTPUT.with_borrow_mut(|out| {
         *out = result
             .unwrap_or_else(|e| json!({"error":e.to_string()}))
@@ -273,7 +344,9 @@ fn isolated_profiles() {
             bytes.clone_from(&binary);
             bytes.extend_from_slice(b"main");
         });
-        profile(binary.len(), n, prefix);
+        if profile(binary.len(), n, prefix) == 0 && profile_run() == 0 {
+            profile_finish();
+        }
         OUTPUT.with_borrow(|out| serde_json::from_str::<serde_json::Value>(out).unwrap())
     };
     let body = r#"(global $g (export "__watt_hits_9") (mut i64) (i64.const 0))
@@ -287,6 +360,15 @@ fn isolated_profiles() {
         run_profile(body, 1, 0),
         serde_json::json!({"results":[1],"counters":{}})
     );
+    assert_ne!(profile_run(), 0);
+    assert_ne!(profile_finish(), 0);
+    let size = INPUT.with_borrow(|bytes| bytes.len() - 4);
+    assert_eq!(profile(size, 1, 0), 0);
+    assert_ne!(profile_finish(), 0);
+    assert_eq!(profile(size, 1, 0), 0);
+    assert_eq!(profile_run(), 0);
+    assert_ne!(profile_run(), 0);
+    assert_ne!(profile_finish(), 0);
     for (source, n, prefix) in [
         (body, 101, 0),
         (body, 1, 1),
