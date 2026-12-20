@@ -427,6 +427,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));
             assert_eq!(help, run(&["--help"], "", 0)?);
             assert_eq!(help, run(&["-h"], "", 0)?);
+            run(&["--compiler", "dev.wasm", "test", "x"], "", 0)?;
+            run(&["--compiler", "dev.wasm"], "", 2)?;
+            run(&["--compiler", "dev.wasm", "exec"], "", 2)?;
             run(&["run", "a.wasm"], "", 1)?;
             run(&[], "watt check 'a b'\nbuild x -o y\nwatt run x --invoke f 1\ntest x\ncd dir\nrun\nbuild\n",0)?;
             run(&["--editor", "a.watt"], "test\n", 0)?;

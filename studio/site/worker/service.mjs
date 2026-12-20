@@ -6,6 +6,7 @@ import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
 import { ask, compile, invoke } from "./wasm.mjs";
 
 const path = { type: "string", description: "Relative .watt or .wat path" };
+const compiler = { type: "string", description: "Optional compiler source on this disk for this call only." };
 const folder = { type: "string", description: "Directory path relative to /home" };
 const revision = {
   type: "integer",
@@ -20,12 +21,16 @@ const tools = [
     "Create or replace one source file at the expected revision. Read the file before replacing it.",
     { path, revision, source: { type: "string" } },
   ],
-  ["build", "Compile source to WebAssembly. Returns a base64 module.", { path }],
-  ["test", "Compile and run the inline WATT tests. Check passed and output.", { path }],
+  ["build", "Compile source to WebAssembly. Returns a base64 module.", { path, compiler }],
+  ["test", "Compile and run the inline WATT tests. Check passed and output.", { path, compiler }],
   [
     "run",
     "Call a pure scalar export under a fuel limit. Default is main.",
-    { path, call: { type: "string", description: "Export followed by scalar arguments, e.g. square 9" } },
+    {
+      path,
+      compiler,
+      call: { type: "string", description: "Export followed by scalar arguments, e.g. square 9" },
+    },
   ],
   ["mkdir", "Create a directory under an existing directory.", { path: folder, revision }],
   ["rmdir", "Remove an empty directory.", { path: folder, revision }],
@@ -35,7 +40,7 @@ const tools = [
   inputSchema: {
     type: "object",
     properties,
-    required: Object.keys(properties).filter((k) => k !== "call"),
+    required: Object.keys(properties).filter((k) => k !== "call" && k !== "compiler"),
     additionalProperties: false,
   },
   annotations: {
@@ -105,13 +110,14 @@ async function browser(body, env, owner, modules, audience) {
   const { action } = body;
   if (action === "shell") return shell(env, owner, body, modules);
   if (action === "workspace") {
-    const { revision, files, directories, artifacts = {} } = await snapshot(db, owner);
+    const { revision, files, directories, artifacts = {}, toolset } = await snapshot(db, owner);
     const row = await db.prepare("SELECT model FROM credentials WHERE owner=?").bind(owner).first();
     return {
       revision,
       files,
       directories,
       artifacts,
+      toolset: toolset ? { folder: toolset.folder, revision: toolset.revision } : null,
       connections: await grants(db, owner),
       model: row?.model ?? null,
       ready: /^[a-f0-9]{64}$/i.test(env.WATT_SETTINGS_KEY),
@@ -261,7 +267,13 @@ export async function serve(request, env, modules) {
       );
     if (
       !["forget", "disconnect", "erase"].includes(body.action) &&
-      !(await allowed(env.DB, owner, compute(body.action) ? "compute" : "general"))
+      !(await allowed(
+        env.DB,
+        owner,
+        compute(body.action) || (body.action === "set_toolset" && body.folder !== null)
+          ? "compute"
+          : "general",
+      ))
     )
       return capped();
     return json(await browser(body, env, owner, modules, audience));

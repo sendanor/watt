@@ -40,6 +40,8 @@ Run `target/debug/watt --help` to find a command. Try `target/debug/watt help te
 
 The [WATT CLI](bootstrap/shell.watt) runs as `watt.wasm` in both [Studio](https://studio.wattlang.site/) and the [virtual workspace](bootstrap/mvp2.md). It handles single commands and shell input. The local Rust executable supplies the runtime and disk. Studio supplies a browser terminal and a hosted runtime.
 
+[Develop the compiler inside WATT](docs/develop-toolchain.md). Try a build with `watt --compiler next.wasm test main.watt`, activate your own tools in Studio Settings, or give one ticket a private worktree and MCP disk.
+
 After building locally, create a fresh workspace and run the WATT CLI inside it.
 
 ```sh

@@ -1,0 +1,371 @@
+//! Narrow WASI adapter for an untrusted, user-built tool. No imports
+//! from the Worker. Only the trusted Worker frames the input and outputs.
+use super::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, INPUT, OUTPUT};
+use wasmi::{Caller, Error, StoreLimits};
+
+const WASI: &str = "wasi_snapshot_preview1";
+const LIMIT: usize = 1 << 20;
+type Result<T> = std::result::Result<T, Error>;
+
+struct Workspace {
+    limits: StoreLimits,
+    args: Vec<Vec<u8>>,
+    files: Vec<(Vec<u8>, Vec<u8>)>,
+    outputs: Vec<(Vec<u8>, Vec<u8>)>,
+    opened: [bool; 2],
+    log: Vec<u8>,
+    names: Vec<Vec<u8>>,
+    stdin: Vec<u8>,
+    cursor: usize,
+    launches: Vec<u8>,
+    // File tools may keep one reader and one writer open simultaneously.
+    input: Option<(usize, usize)>,
+    output: Option<usize>,
+    budget: usize,
+}
+
+fn require(condition: bool) -> Result<()> {
+    condition
+        .then_some(())
+        .ok_or_else(|| Error::new("Tool I/O limit or invalid request"))
+}
+
+fn slice(bytes: &mut [u8], start: u32, length: usize) -> Result<&mut [u8]> {
+    bytes
+        .get_mut(start as usize..)
+        .and_then(|tail| tail.get_mut(..length))
+        .ok_or_else(|| Error::new("Invalid guest pointer"))
+}
+
+fn put(bytes: &mut [u8], start: u32, value: usize) -> Result<()> {
+    slice(bytes, start, 4)?.copy_from_slice(&(value as u32).to_le_bytes());
+    Ok(())
+}
+
+type Guest<'a> = Caller<'a, Workspace>;
+fn access<'a>(caller: &'a mut Guest<'_>) -> Result<(&'a mut [u8], &'a mut Workspace)> {
+    let memory = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| Error::new("Missing tool memory"))?;
+    let (bytes, state) = memory.data_and_store_mut(caller);
+    // Fuel bounds Wasm instructions. Charge host calls and copied bytes
+    // separately so short loops cannot request unbounded host work.
+    state.charge(1024)?;
+    Ok((bytes, state))
+}
+
+impl Workspace {
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.budget = self
+            .budget
+            .checked_sub(n)
+            .ok_or_else(|| Error::new("Tool I/O budget exhausted"))?;
+        Ok(())
+    }
+}
+
+fn transfer(
+    mut caller: Guest<'_>,
+    fd: u32,
+    vec: u32,
+    count: u32,
+    done: u32,
+    write: bool,
+) -> Result<i32> {
+    let (mem, state) = access(&mut caller)?;
+    require(count == 1)?;
+    let v = slice(mem, vec, 8)?;
+    let start = u32::from_le_bytes(v[..4].try_into().unwrap());
+    let length = u32::from_le_bytes(v[4..].try_into().unwrap()) as usize;
+    let buf = slice(mem, start, length)?;
+    let n = if write {
+        state.charge(length)?;
+        let dest = match (fd, state.output) {
+            (1 | 2, _) => &mut state.log,
+            (5, Some(index)) => &mut state.outputs[index].1,
+            _ => return Ok(8),
+        };
+        require(dest.len() + length <= LIMIT)?;
+        dest.extend_from_slice(buf);
+        length
+    } else if fd == 0 {
+        let n = length.min(state.stdin.len() - state.cursor);
+        state.charge(n)?;
+        buf[..n].copy_from_slice(&state.stdin[state.cursor..state.cursor + n]);
+        state.cursor += n;
+        n
+    } else {
+        let (4, Some((index, pos))) = (fd, state.input) else {
+            return Ok(8);
+        };
+        let n = length.min(state.files[index].1.len() - pos);
+        state.charge(n)?;
+        buf[..n].copy_from_slice(&state.files[index].1[pos..pos + n]);
+        state.input = Some((index, pos + n));
+        n
+    };
+    put(mem, done, n)?;
+    Ok(0)
+}
+
+fn entry_name(mut c: Guest, i: u32, p: u32) -> Result<i32> {
+    let (mem, s) = access(&mut c)?;
+    let Some(name) = s.names.get(i as usize) else {
+        return Ok(0);
+    };
+    slice(mem, p, name.len())?.copy_from_slice(name);
+    Ok(name.len() as i32)
+}
+
+fn launch(mut c: Guest, mode: u32, count: u32, p: u32) -> Result<i32> {
+    let (mem, s) = access(&mut c)?;
+    require(mode <= 12 && (1..=64).contains(&count) && s.launches.len() < 16384)?;
+    s.launches.extend([mode as u8, count as u8]);
+    let mut left = 3584;
+    for i in 0..count {
+        let ptr = u32::from_le_bytes(slice(mem, p.saturating_add(i * 4), 4)?.try_into().unwrap());
+        let arg = mem.get(ptr as usize..).unwrap_or_default();
+        let n = arg
+            .iter()
+            .take(left)
+            .position(|v| *v == 0)
+            .ok_or_else(|| Error::new("Invalid launch"))?
+            + 1;
+        left -= n;
+        s.launches.extend_from_slice(&arg[..n]);
+    }
+    Ok(0)
+}
+
+fn args_sizes_get(mut c: Guest, n: u32, size: u32) -> Result<i32> {
+    let (mem, s) = access(&mut c)?;
+    put(mem, n, s.args.len())?;
+    put(mem, size, s.args.iter().map(Vec::len).sum())?;
+    Ok(0)
+}
+
+fn args_get(mut c: Guest, table: u32, mut dest: u32) -> Result<i32> {
+    let (mem, s) = access(&mut c)?;
+    s.charge(s.args.iter().map(Vec::len).sum())?;
+    for (i, arg) in s.args.iter().enumerate() {
+        put(mem, table.saturating_add(i as u32 * 4), dest as usize)?;
+        slice(mem, dest, arg.len())?.copy_from_slice(arg);
+        dest += arg.len() as u32;
+    }
+    Ok(0)
+}
+
+fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
+    require(fd == 3)?;
+    let (mem, _) = access(&mut c)?;
+    put(mem, p, 0)?;
+    put(mem, p.saturating_add(4), 5)?;
+    Ok(0)
+}
+
+fn fd_prestat_dir_name(mut c: Guest, fd: u32, p: u32, n: u32) -> Result<i32> {
+    require(fd == 3 && n == 5)?;
+    slice(access(&mut c)?.0, p, 5)?.copy_from_slice(b"/home");
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn path_open(
+    mut c: Guest,
+    fd: u32,
+    _: u32,
+    p: u32,
+    n: u32,
+    flags: u32,
+    rights: u64,
+    _: u64,
+    _: u32,
+    out: u32,
+) -> Result<i32> {
+    let (mem, s) = access(&mut c)?;
+    require(fd == 3)?;
+    let path = slice(mem, p, n as usize)?;
+    match (flags, rights) {
+        (0, 2) if s.input.is_none() => {
+            let Some(i) = s.files.iter().position(|(name, _)| name == path) else {
+                return Ok(44);
+            };
+            s.input = Some((i, 0));
+        }
+        (9, 64) if s.output.is_none() => {
+            let Some(i) = s.outputs.iter().position(|(name, _)| name == path) else {
+                return Ok(76);
+            };
+            s.opened[i] = true;
+            s.outputs[i].1.clear();
+            s.output = Some(i);
+        }
+        _ => return Ok(76),
+    }
+    put(mem, out, if flags == 0 { 4 } else { 5 })?;
+    Ok(0)
+}
+
+fn fd_close(mut c: Guest, fd: u32) -> Result<i32> {
+    let (_, s) = access(&mut c)?;
+    require(fd == 4 || fd == 5)?;
+    if fd == 4 {
+        s.input = None;
+    } else {
+        s.output = None;
+    }
+    Ok(0)
+}
+fn fd_read(c: Guest, a: u32, b: u32, d: u32, e: u32) -> Result<i32> {
+    transfer(c, a, b, d, e, false)
+}
+
+fn fd_write(c: Guest, a: u32, b: u32, d: u32, e: u32) -> Result<i32> {
+    transfer(c, a, b, d, e, true)
+}
+
+fn exit(code: i32) -> Result<()> {
+    Err(Error::i32_exit(code))
+}
+
+fn install(linker: &mut Linker<Workspace>, role: u32) -> Result<()> {
+    if role == 1 {
+        linker.func_wrap("watt_host_v1", "name", entry_name)?;
+    }
+    if role == 3 {
+        // Record requests, never execute them here. The trusted shell must
+        // independently authorize the entire sequence before any effect.
+        linker.func_wrap("watt_host_v1", "launch", launch)?;
+    }
+    linker.func_wrap(WASI, "args_sizes_get", args_sizes_get)?;
+    linker.func_wrap(WASI, "args_get", args_get)?;
+    linker.func_wrap(WASI, "fd_prestat_get", fd_prestat_get)?;
+    linker.func_wrap(WASI, "fd_prestat_dir_name", fd_prestat_dir_name)?;
+    linker.func_wrap(WASI, "path_open", path_open)?;
+    linker.func_wrap(WASI, "fd_close", fd_close)?;
+    linker.func_wrap(WASI, "fd_read", fd_read)?;
+    linker.func_wrap(WASI, "fd_write", fd_write)?;
+    linker.func_wrap(WASI, "proc_exit", exit)?;
+    Ok(())
+}
+
+// The trusted adapter sends length-prefixed byte strings. Only the first
+// string is executable. Remaining strings are stdin, argv, outputs, names and file pairs.
+fn execute(
+    mut frame: &[u8],
+    argc: usize,
+    count: usize,
+    names: usize,
+    role: u32,
+) -> Result<Vec<u8>> {
+    let take = |data: &mut &[u8]| -> Result<Vec<u8>> {
+        let n = u32::from_le_bytes(
+            data.split_off(..4)
+                .ok_or_else(|| Error::new("Missing size"))?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        Ok(data
+            .split_off(..n)
+            .ok_or_else(|| Error::new("Missing bytes"))?
+            .to_vec())
+    };
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+    let code = take(&mut frame)?;
+    require(code.len() <= 128 * 1024 && argc <= 64 && count <= 2 && role <= 3)?;
+    let module = Module::new(&engine, &code[..])?;
+    let mut state = Workspace {
+        limits: StoreLimitsBuilder::new()
+            .memory_size(16 << 20)
+            .table_elements(4096)
+            .memories(1)
+            .tables(1)
+            .instances(1)
+            .build(),
+        args: vec![],
+        stdin: take(&mut frame)?,
+        cursor: 0,
+        names: vec![],
+        launches: vec![],
+        files: vec![],
+        outputs: vec![],
+        opened: [false; 2],
+        log: vec![],
+        input: None,
+        output: None,
+        budget: 8 << 20,
+    };
+    for _ in 0..argc {
+        let mut arg = take(&mut frame)?;
+        arg.push(0);
+        state.args.push(arg);
+    }
+    for _ in 0..count {
+        state.outputs.push((take(&mut frame)?, vec![]));
+    }
+    for _ in 0..names {
+        state.names.push(take(&mut frame)?);
+    }
+    while !frame.is_empty() {
+        state.files.push((take(&mut frame)?, take(&mut frame)?));
+    }
+    let mut store = Store::new(&engine, state);
+    store.limiter(|s| &mut s.limits);
+    let fuel = if role == 0 || role == 2 {
+        200_000_000
+    } else {
+        10_000_000
+    };
+    store.set_fuel(fuel)?;
+    let mut linker = Linker::new(&engine);
+    install(&mut linker, role)?;
+    let instance = linker
+        .instantiate(&mut store, &module)?
+        .ensure_no_start(&mut store)?;
+    let start = instance.get_typed_func::<(), ()>(&store, "_start")?;
+    if let Err(error) = start.call(&mut store, ()) {
+        if error.i32_exit_status() != Some(0) {
+            let text = String::from_utf8_lossy(&store.data().log);
+            return Err(Error::new(format!("{error} {text}")));
+        }
+    }
+    let mut result = Vec::new();
+    let state = store.into_data();
+    require(state.opened[..count].iter().all(|opened| *opened))?;
+    let parts = state
+        .outputs
+        .into_iter()
+        .map(|(_, data)| data)
+        .chain([state.log, state.launches]);
+    for (index, bytes) in parts.enumerate() {
+        require(result.len() + 4 + bytes.len() <= LIMIT)?;
+        if role == 0 && index == 0 {
+            Module::new(&engine, &bytes[..])?;
+        }
+        result.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        result.extend(bytes);
+    }
+    Ok(result)
+}
+
+#[no_mangle]
+pub extern "C" fn candidate(argc: usize, outputs: usize, names: usize, role: u32) -> i32 {
+    INPUT.with_borrow_mut(|frame| match execute(frame, argc, outputs, names, role) {
+        Ok(result) => {
+            *frame = result;
+            frame.len() as i32
+        }
+        Err(e) => OUTPUT.with_borrow_mut(|out| {
+            *out = e.to_string();
+            -(out.len() as i32)
+        }),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn artifact() -> *const u8 {
+    INPUT.with_borrow(|bytes| bytes.as_ptr())
+}

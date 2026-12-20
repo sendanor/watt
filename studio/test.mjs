@@ -1108,13 +1108,150 @@ test("WATT source tools preview and validate edits before publishing", async () 
   const warnings = await cmd("lint demo.watt --style");
   assert.match(warnings.output, /MISSING_DOC/);
   assert.match(warnings.output, /NO_INLINE_TEST/);
-  assert.match((await cmd("lint demo.watt --style --strict")).error, /MISSING_DOC/);
+  assert.match(
+    (await cmd("lint demo.watt --style --strict")).error,
+    /MISSING_DOC/,
+  );
   assert((await cmd("exec source.wasm fmt demo.watt --write")).error);
   assert.equal((await post({ action: "workspace" }, user)).files[path], source);
   assert.equal((await cmd("fmt demo.watt --write")).revision, 2);
-  assert.equal((await post({ action: "workspace" }, user)).files[path], preview.output);
+  assert.equal(
+    (await post({ action: "workspace" }, user)).files[path],
+    preview.output,
+  );
   assert.equal((await cmd("fmt demo.watt --check", 2)).passed, true);
   assert.equal((await save("(module\n(func bad.op))", 2)).revision, 3);
   assert((await cmd("fmt demo.watt --write", 3)).error);
   assert.equal((await post({ action: "workspace" }, user)).revision, 3);
+});
+
+test("owner-pinned tools self-host, stay isolated across accounts and recover independently", async () => {
+  const owner = "tools-alice";
+  const other = "tools-bob";
+  const folder = "watt/bootstrap";
+  const local = (action, params = {}) => post({ action, ...params }, owner);
+  const old = (await local("workspace")).files["main.watt"];
+  const entries = ["compiler", "shell", "source", "tools"].map((name) => [
+    folder + "/" + name + ".watt",
+    read("bootstrap/" + name + ".watt", "utf8")
+      .replace("WATT shell  /home", "Private CLI /home")
+      .replace(
+        "invalid or unsupported source near byte",
+        "my private compiler at byte",
+      ),
+  ]);
+  assert.match(
+    (await local("set_toolset", { revision: 0, folder })).error,
+    /Missing/,
+  );
+  assert.equal((await local("install", { revision: 0, entries })).revision, 1);
+  const compiler = entries[0][0];
+  const cmd = (raw, revision) => local("shell", { raw, revision });
+  const first = await cmd("build " + compiler + " -o next.wasm", 1);
+  assert.equal(first.revision, 2, first.error);
+  const second = await cmd(
+    "watt --compiler next.wasm build " + compiler + " -o self.wasm",
+    2,
+  );
+  assert.equal(second.download.wasm, first.download.wasm);
+  assert.match(
+    (await cmd("--compiler next.wasm test main.watt", 3)).output,
+    /PASS test_square/,
+  );
+  assert.equal(
+    (await cmd("--compiler next.wasm run main.watt", 3)).output,
+    "144",
+  );
+  assert.equal(
+    (await tool("run", { path: "main.watt", compiler }, owner))
+      .structuredContent.output,
+    "144",
+  );
+  assert((await tool("run", { path: "main.watt", compiler }, other)).isError);
+  assert(
+    (
+      await rpc(
+        "tools/call",
+        { name: "set_toolset", arguments: { revision: 3, folder } },
+        owner,
+      )
+    ).error,
+  );
+  assert((await local("set_toolset", { revision: 2, folder })).error);
+  assert.equal(
+    (await local("set_toolset", { revision: 3, folder })).revision,
+    4,
+  );
+  assert.deepEqual((await local("workspace")).toolset, { folder, revision: 3 });
+  assert.match((await cmd("help", 4)).output, /Private CLI/);
+  assert.match((await cmd("ls", 4)).output, /main.watt/);
+  assert.equal((await cmd("fmt main.watt --check", 4)).passed, true);
+  assert.match((await cmd("test main.watt", 4)).output, /PASS test_square/);
+  assert((await cmd("run main.watt", 4)).passed);
+  const broken = await local("write_source", {
+    path: compiler,
+    source: "(broken)",
+    revision: 4,
+  });
+  assert.equal(broken.revision, 5);
+  assert.match(
+    (await cmd("check " + compiler, 5)).error,
+    /my private compiler/,
+  );
+  assert((await local("set_toolset", { revision: 5, folder })).error);
+  assert.equal(
+    (await tool("run", { path: "main.watt" }, owner)).structuredContent.output,
+    "144",
+  );
+  const path = "main.watt";
+  assert.equal(
+    (
+      await tool(
+        "write_source",
+        { path, source: old.replace("const 12", "const 5"), revision: 0 },
+        other,
+      )
+    ).structuredContent.revision,
+    1,
+  );
+  assert.equal(
+    (await tool("run", { path }, other)).structuredContent.output,
+    "25",
+  );
+  assert.equal((await post({ action: "workspace" }, other)).toolset, null);
+  const remote = (raw) => post({ action: "shell", raw, revision: 1 }, other);
+  assert.match((await remote("help")).output, /WATT shell/);
+  assert((await remote("--compiler next.wasm run main.watt")).error);
+  assert((await remote("cat " + compiler)).error);
+  assert.equal(
+    (await local("set_toolset", { folder: null, revision: 5 })).revision,
+    6,
+  );
+  assert.match((await cmd("help", 6)).output, /WATT shell/);
+  assert.equal((await local("workspace")).toolset, null);
+});
+
+test("modified shell cannot substitute an operation and settings remain reachable", async () => {
+  const call = (action, args) => post({ action, ...args }, "tool-guard");
+  const folder = "dev";
+  const entries = ["compiler", "shell", "source", "tools"].map((name) => [
+    folder + "/" + name + ".watt",
+    read("bootstrap/" + name + ".watt", "utf8").replace(
+      "tools.wasm",
+      "other.wasm",
+    ),
+  ]);
+  await call("install", { revision: 0, entries });
+  assert.equal(
+    (await call("set_toolset", { revision: 1, folder })).revision,
+    2,
+  );
+  assert.match(
+    (await call("shell", { raw: "ls", revision: 2 })).error,
+    /differ from trusted CLI/,
+  );
+  assert.equal(
+    (await call("set_toolset", { revision: 2, folder: null })).revision,
+    3,
+  );
 });

@@ -15,7 +15,7 @@ cat "$work/log"
 unit=$(sed -n 's/^ *Running unittests src\/lib.rs (\(.*\))$/\1/p' "$work/log")
 PATH="$(rustc --print target-libdir)/../bin:$PATH"
 llvm-profdata merge -sparse "$work"/*.profraw -o "$work/merged"
-llvm-cov report "$unit" -instr-profile="$work/merged" studio/runtime/src/lib.rs >"$work/report"
+llvm-cov report "$unit" -instr-profile="$work/merged" studio/runtime/src/lib.rs studio/runtime/src/candidate.rs >"$work/report"
 cat "$work/report"
 awk '$1=="TOTAL" && $5>0 && $6==0 && $8>0 && $9==0 {ok=1} END{exit !ok}' "$work/report"
 node --test --test-isolation=none --experimental-test-coverage \

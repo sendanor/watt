@@ -165,3 +165,50 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main")
   const length = vm.execute(binary.length, suite.length);
   return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
 }
+
+// Never instantiate a user compiler in the Worker. Only the prebuilt
+// interpreter sees its bytes. Frame lengths are little-endian u32 values.
+export function candidate(runtime, code, args, files, outputs, role = 0, stdin = "", names = []) {
+  const fields = [
+    code,
+    ...[stdin, ...args, ...outputs, ...names, ...Object.entries(files).flat()].map((s) => utf8.encode(s)),
+  ];
+  const size = fields.reduce((n, field) => n + 4 + field.length, 0);
+  if (size > 1048576) throw Error("compiler: snapshot exceeds 1 MiB");
+  const vm = new WebAssembly.Instance(runtime, {}).exports;
+  let p = vm.prepare(size);
+  const bytes = new Uint8Array(vm.memory.buffer);
+  const view = new DataView(bytes.buffer);
+  for (const field of fields) {
+    view.setUint32(p, field.length, true);
+    bytes.set(field, p + 4);
+    p += 4 + field.length;
+  }
+  const length = vm.candidate(args.length, outputs.length, names.length, role);
+  if (length < 0) throw Error("compiler: " + decode(new Uint8Array(vm.memory.buffer, vm.output(), -length)));
+  const result = new DataView(vm.memory.buffer, vm.artifact(), length);
+  const writes = new Map();
+  p = 0;
+  function next() {
+    const n = result.getUint32(p, true);
+    const field = new Uint8Array(result.buffer, result.byteOffset + p + 4, n).slice();
+    p += 4 + n;
+    return field;
+  }
+  for (const path of outputs) writes.set(path, next());
+  const output = decode(next());
+  const data = next();
+  const calls = [];
+  for (let i = 0; i < data.length; ) {
+    const mode = data[i++],
+      count = data[i++];
+    const argv = [];
+    for (let j = 0; j < count; j++) {
+      const end = data.indexOf(0, i);
+      argv.push(decode(data.subarray(i, end)));
+      i = end + 1;
+    }
+    calls.push([mode, argv]);
+  }
+  return { writes, output, calls };
+}

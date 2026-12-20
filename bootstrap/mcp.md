@@ -1,6 +1,6 @@
 # Give an MCP client a WATT workspace
 
-The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project on a private [WATT disk](mvp2.md). The owner chooses the disk and permissions when starting the server. The default tools need no model API key. The server uses Node.js built-ins and the local Rust CLI. Neither the guest shell nor the agent can choose the compiler executable.
+The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project on a private [WATT disk](mvp2.md). The owner chooses the disk and permissions when starting the server. The default tools need no model API key. The server uses Node.js built-ins and the local Rust CLI. The server pins the host executable. An agent with execution permission can [try a guest compiler](../docs/develop-toolchain.md) from the selected disk.
 
 ## Try a local project
 
@@ -60,7 +60,9 @@ Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.wa
 
 A preview checks the edited file with `watt check`. Test the entry again after changing a dependency. The host compares the revision of the entire disk before saving and at publication. A stale preview fails. Read again and review a new diff. A preview is an opportunity for review. The client can apply it without a separate human confirmation.
 
-Builds and tests use a private temporary copy. They never publish changes. The host invokes fixed CLI operations without a shell or inherited credentials. Clients cannot request WASI, host paths or command-line options. The server accepts one active tool per session and messages up to 5 MiB. The default deadline is 10 seconds. Choose 1 to 60000 milliseconds with `--timeout`. The client can send `notifications/cancelled` with the request ID. Cancellation stops pending work. A disk publication that has already started finishes under the [disk transaction rules](mvp2.md). Read the revision after a lost response. As with the CLI, run the service on a trusted host and use operating system limits for compiler CPU and memory. Wasm fuel limits apply to guest execution.
+For `build`, `run` or `test`, set the optional `compiler` argument to a relative WATT source path. The server builds a disposable disk with its own trusted shell and compiler, compiles the candidate and runs it through `--compiler`. Only inline guest tests are available in this mode. Read `exitStatus`, `stdout` and `stderr` for their results. Omit the argument for the native reports and external suites. A compiler can change test results, so retain independent checks.
+
+Builds and tests use a private temporary copy. They never publish changes. The host invokes fixed CLI operations without a shell or inherited credentials. Clients cannot request arbitrary WASI commands, host paths or command-line options. The server accepts one active tool per session and messages up to 5 MiB. The default deadline is 10 seconds. Choose 1 to 60000 milliseconds with `--timeout`. The client can send `notifications/cancelled` with the request ID. Cancellation stops pending work. A disk publication that has already started finishes under the [disk transaction rules](mvp2.md). Read the revision after a lost response. As with the CLI, run the service on a trusted host and use operating system limits for compiler CPU and memory. Wasm fuel limits apply to guest execution.
 
 ## Connect over Streamable HTTP
 

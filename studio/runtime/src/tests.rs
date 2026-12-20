@@ -65,3 +65,137 @@ fn reset_target_and_suite_for_every_case() {
     assert_eq!(results.matches("PASS ").count(), 2);
     assert!(invoke(source, &suite.replace("test_b", "bad"), "").starts_with("Error:"));
 }
+
+fn tool(
+    code: &str,
+    role: u32,
+    args: &[&str],
+    outputs: &[&str],
+    stdin: &str,
+    files: &[(&str, &str)],
+) -> std::result::Result<Vec<u8>, String> {
+    let binary = wat::parse_str(code).unwrap();
+    let mut frame = vec![];
+    let mut push = |data: &[u8]| {
+        frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(data);
+    };
+    push(&binary);
+    push(stdin.as_bytes());
+    for name in args.iter().chain(outputs) {
+        push(name.as_bytes());
+    }
+    push(b"main.watt");
+    for (name, src) in files {
+        push(name.as_bytes());
+        push(src.as_bytes());
+    }
+    INPUT.with_borrow_mut(|mem| *mem = frame);
+    let len = candidate::candidate(args.len(), outputs.len(), 1, role);
+    if len < 0 {
+        return Err(OUTPUT.with_borrow(Clone::clone));
+    }
+    Ok(INPUT.with_borrow(|mem| {
+        assert_eq!(candidate::artifact(), mem.as_ptr());
+        assert_eq!(len as usize, mem.len());
+        mem.clone()
+    }))
+}
+
+#[test]
+fn private_tools_use_only_the_supplied_snapshot() {
+    let compiler = include_str!("../../../bootstrap/compiler.watt");
+    let source = include_str!("../../../bootstrap/source.watt");
+    let shell = include_str!("../../../bootstrap/shell.watt");
+    let tools = include_str!("../../../bootstrap/tools.watt");
+    let files = [("main.watt", "(module)")];
+    let compile = |files: &[(&str, &str)], out: &str| {
+        tool(
+            compiler,
+            0,
+            &["c", "build", "main.watt", "-o", out],
+            &["out.wasm"],
+            "",
+            files,
+        )
+    };
+    let result = compile(&files, "out.wasm").unwrap();
+    assert_eq!(&result[4..8], b"\0asm");
+    assert!(compile(&files, "elsewhere.wasm").is_err());
+    assert!(compile(&[], "out.wasm").is_err());
+    assert!(tool(shell, 3, &["watt"], &[], "test main.watt\n", &[])
+        .unwrap()
+        .windows(13)
+        .any(|s| s == b"compiler.wasm"));
+    assert!(tool(shell, 0, &["watt"], &[], "help\n", &[]).is_err());
+    assert!(
+        tool(source, 2, &["source", "fmt", "main.watt"], &[], "", &files)
+            .unwrap()
+            .windows(8)
+            .any(|s| s == b"(module)")
+    );
+    assert!(tool(tools, 1, &["tools", "ls"], &[], "", &files)
+        .unwrap()
+        .windows(9)
+        .any(|s| s == b"main.watt"));
+    assert_eq!(
+        &tool(
+            tools,
+            1,
+            &["tools", "cp", "main.watt", "copy.watt"],
+            &["copy.watt"],
+            "",
+            &files
+        )
+        .unwrap()[4..12],
+        b"(module)"
+    );
+}
+
+#[test]
+fn malformed_tool_requests_are_bounded() {
+    let exit = r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (func (export "_start") i32.const 0 call $exit))"#;
+    tool(exit, 1, &[], &[], "", &[]).unwrap();
+    assert!(tool(exit, 1, &[], &["missing"], "", &[]).is_err());
+    for frame in [vec![], vec![3, 0, 0, 0]] {
+        INPUT.with_borrow_mut(|mem| *mem = frame);
+        assert!(candidate::candidate(0, 0, 0, 0) < 0);
+    }
+    let code = r#"(module
+        (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32)(result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32)(result i32)))
+        (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32)(result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start") BODY))"#;
+    let probe = |body: &str| tool(&code.replace("BODY", body), 1, &[], &[], "", &[]);
+    let read = "i32.const 77 i32.const 0 i32.const 1 i32.const 8 call $read drop";
+    let write = "i32.const 77 i32.const 0 i32.const 1 i32.const 8 call $write drop";
+    let open = "i32.const 3 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i64.const 64 i64.const 0 i32.const 0 i32.const 8 call $open drop";
+    probe(&format!("{read} {write} {open}")).unwrap();
+    assert!(probe(&format!("loop {read} br 0 end"))
+        .unwrap_err()
+        .contains("budget"));
+    assert!(probe(&read.replace("const 0", "const -1"))
+        .unwrap_err()
+        .contains("pointer"));
+    assert!(probe(&read.replace("const 1", "const 2")).is_err());
+    assert!(tool(
+        &code
+            .replace("BODY", read)
+            .replace("(memory (export \"memory\") 1)", ""),
+        1,
+        &[],
+        &[],
+        "",
+        &[]
+    )
+    .is_err());
+    let bad_launch = r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start") i32.const 0 i32.const -1 i32.store
+        i32.const 1 i32.const 1 i32.const 0 call $launch drop))"#;
+    assert!(tool(bad_launch, 3, &[], &[], "", &[])
+        .unwrap_err()
+        .contains("Invalid launch"));
+}

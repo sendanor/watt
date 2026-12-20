@@ -1,5 +1,6 @@
 //! Run untrusted WATT output on hosts that cannot instantiate dynamic Wasm.
 //! The Worker creates a new interpreter instance per request. No host imports.
+mod candidate;
 use std::cell::RefCell;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, Val};
 

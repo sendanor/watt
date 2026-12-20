@@ -177,7 +177,7 @@ fn guest_linker_resolves_a_diamond_and_preserves_native_imports() {
 #[test]
 fn malformed_loader_requests_and_stream_quota_fail_closed() {
     let p = workspace("bad-loader", false);
-    for (mode, count, ptr) in [(0, 0, 0), (0, 1, 65535), (9, 1, 0), (2, 1, 0)] {
+    for (mode, count, ptr) in [(0, 0, 0), (0, 1, 65535), (9, 1, 0), (8, 1, 0), (2, 1, 0)] {
         command(
             &p,
             "probe",
@@ -405,4 +405,53 @@ fn warm_shell_reloads_bytes_and_never_reuses_mutable_state() {
         ),
         "1\n1\n2\n"
     );
+}
+
+#[test]
+fn try_a_modified_compiler_without_replacing_the_workspace_tools() {
+    let p = workspace("private-compiler", true);
+    let code = include_str!("../bootstrap/compiler.watt").replace(
+        "invalid or unsupported source near byte",
+        "custom compiler at byte",
+    );
+    put(&p, "next.watt", &code);
+    put(
+        &p,
+        "main.watt",
+        include_str!("../examples/square/square.watt"),
+    );
+    put(&p, "bad.watt", "(broken)");
+    let before = std::fs::read(p.0.join("dev/files/compiler.wasm")).unwrap();
+    let log=script(&p,"build next.watt next.wasm\n--compiler next.wasm build next.watt copy.wasm\n--compiler next.wasm test main.watt\n--compiler next.wasm run main.watt square 3\n--compiler next.wasm test main.watt prod.wasm suite.wasm report.json\n",0);
+    assert!(log.contains("PASS test_square") && log.contains("9\n"));
+    let files = p.0.join("dev/files");
+    assert_eq!(
+        std::fs::read(files.join("next.wasm")).unwrap(),
+        std::fs::read(files.join("copy.wasm")).unwrap()
+    );
+    assert!(files.join("report.json").is_file());
+    assert!(!files.join("out.wasm").exists());
+    assert!(
+        shell(&p, &["--compiler", "next.wasm", "check", "bad.watt"], 2).contains("custom compiler")
+    );
+    assert!(!shell(&p, &["check", "bad.watt"], 2).contains("custom compiler"));
+    for dest in ["next.wasm", "compiler.wasm", "main.watt", "../x.wasm"] {
+        shell(
+            &p,
+            &["--compiler", "next.wasm", "build", "main.watt", dest],
+            2,
+        );
+    }
+    assert_eq!(std::fs::read(files.join("compiler.wasm")).unwrap(), before);
+    command(
+        &p,
+        "noop",
+        r#"(module (memory (export "memory") 1) (func (export "_start")))"#,
+    );
+    shell(
+        &p,
+        &["--compiler", "noop.wasm", "build", "main.watt", "prod.wasm"],
+        2,
+    );
+    shell(&p, &["--compiler", "shell.wasm", "check", "main.watt"], 2);
 }

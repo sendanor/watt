@@ -43,7 +43,19 @@ Expect 81, two passing tests on both runs and a final program result of 144. The
 
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file. Run `lint main.watt --style` to find functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.
 
-The local host can launch WASI children from a mounted disk. Studio restricts WASI child launches to the bundled compiler, file tools and source tools. It runs user modules inside a bounded interpreter. Studio's editor, library and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
+The local host can launch WASI children from a mounted disk. Studio runs bundled commands directly and custom tools inside a bounded interpreter. Studio's editor, library and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
+
+## Use your own toolset
+
+1. Select **Library → Copy WATT toolchain**. Edit and save the four sources under `watt/bootstrap`. [Try a compiler for one command](../docs/develop-toolchain.md) before changing the profile.
+2. Open **Settings → WATT toolset → Use a local toolset**. Review the folder and choose **Build and activate**. The bundled compiler builds all four tools. A failed build, failed startup check, stale revision or full disk leaves the previous selection intact.
+3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its storage quota. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
+
+The profile covers the shell, file tools, formatter, linter and compiler used for editor builds, runs, tests and MCP compilation. The bundled shell independently checks the exact launch sequence. A custom shell can change help and output. New host actions or different argument lists require a trusted host update. The REPL and AI draft checks retain the bundled compiler. The settings and provider controls remain on the host.
+
+Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. This is separate from the smaller limits on scalar programs.
+
+MCP clients can pass a `compiler` source path to `build`, `run` and `test` to try an alternative for one call. They cannot change the active toolset. Every folder on the same disk is readable by authorized clients. Use [separate local ticket disks](../docs/develop-toolchain.md#assign-one-disk-to-each-ticket) for independent access grants.
 
 ## Source library
 

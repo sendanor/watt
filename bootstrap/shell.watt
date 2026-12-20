@@ -70,7 +70,7 @@
   (data (i32.const 4490) "--help\00")
   (data (i32.const 4550) "--report\00")
   ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  [watt] COMMAND  |  help  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt FILE [--check|--write] | lint FILE [--style] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library [orgs | projects [ORG] | list | search TEXT | show PATH | install PATH]\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt FILE [--check|--write] | lint FILE [--style] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library [orgs | projects [ORG] | list | search TEXT | show PATH | install PATH]\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 6040) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -88,6 +88,10 @@
   (data (i32.const 6720) "fmt\00")
   (data (i32.const 6730) "lint\00")
   (data (i32.const 6740) "--write\00")
+  (data (i32.const 6750) "--compiler\00")
+  (data (i32.const 6770) "build\00test\00run\00check\00\00")
+  (global $compiler (mut i32) (i32.const 4200))
+  (global $compile-mode (mut i32) (i32.const 0))
   (global $current (mut i32) (i32.const 6050))
   (global $scratch (mut i32) (i32.const 0))
 
@@ -125,12 +129,12 @@
   ;; Bytes 6000..6031 hold eight child pointers. Keep the shell's argv live
   ;; until the last child returns. The test command reuses slot zero.
   (func $build (param $src i32) (param $out i32)
-    (i32.store (i32.const 6000) (i32.const 4200))
+    (i32.store (i32.const 6000) (global.get $compiler))
     (i32.store (i32.const 6004) (i32.const 4240))
     (i32.store (i32.const 6008) (local.get $src))
     (i32.store (i32.const 6012) (i32.const 4250))
     (i32.store (i32.const 6016) (local.get $out))
-    (call $invoke (i32.const 0) (i32.const 5) (i32.const 6000)))
+    (call $invoke (global.get $compile-mode) (i32.const 5) (i32.const 6000)))
 
   ;; Build implementation and suite separately, then test the exact output.
   (func $test (param $src i32) (param $out i32) (param $suite i32) (param $report i32)
@@ -146,8 +150,8 @@
         (call $check (call $same (local.get $out) (local.get $report)))
         (i32.store (i32.const 6024) (i32.const 4550))
         (i32.store (i32.const 6028) (local.get $report))
-        (call $invoke (i32.const 0) (i32.const 8) (i32.const 6000)))
-      (else (call $invoke (i32.const 0) (i32.const 6) (i32.const 6000))))
+        (call $invoke (global.get $compile-mode) (i32.const 8) (i32.const 6000)))
+      (else (call $invoke (global.get $compile-mode) (i32.const 6) (i32.const 6000))))
     (i32.store (i32.const 6024) (local.get $out))
     (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020)))
 
@@ -187,6 +191,19 @@
       (then
         (local.set $argc (i32.sub (local.get $argc) (i32.const 1)))
         (local.set $argv (i32.add (local.get $argv) (i32.const 4)))))
+    ;; A candidate applies only to this command. Bit 3 asks for the
+    ;; restricted compiler adapter, even for a file named compiler.wasm.
+    (global.set $compiler (i32.const 4200))
+    (global.set $compile-mode (i32.const 0))
+    (if (i32.and (i32.gt_u (local.get $argc) (i32.const 0))
+        (call $same (i32.load (local.get $argv)) (i32.const 6750)))
+      (then
+        (if (i32.lt_u (local.get $argc) (i32.const 3)) (then (call $usage)))
+        (if (i32.eqz (call $listed (i32.load offset=8 (local.get $argv)) (i32.const 6770))) (then (call $usage)))
+        (global.set $compiler (i32.load offset=4 (local.get $argv)))
+        (global.set $compile-mode (i32.const 8))
+        (local.set $argc (i32.sub (local.get $argc) (i32.const 2)))
+        (local.set $argv (i32.add (local.get $argv) (i32.const 8)))))
     (local.set $command (i32.load (local.get $argv)))
     (local.set $operands (i32.add (local.get $argv) (i32.const 4)))
     (if (i32.or (i32.eqz (local.get $argc))

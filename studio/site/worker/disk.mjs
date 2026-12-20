@@ -1,4 +1,5 @@
 import { compile, invoke } from "./wasm.mjs";
+import { build, buildTools } from "./toolset.mjs";
 import { parent } from "./paths.mjs";
 
 const initial = {
@@ -29,7 +30,7 @@ export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
-function validateText(source) {
+export function validateText(source) {
   check(
     typeof source === "string" && !source.includes("\0") && new TextEncoder().encode(source).length <= 196608,
     "Use up to 192 KiB of text.",
@@ -63,11 +64,11 @@ export async function snapshot(db, owner) {
   return { revision: row.revision, files: data, directories };
 }
 
-export async function commit(db, owner, { files, revision, directories, artifacts = {} }) {
+export async function commit(db, owner, { files, revision, directories, artifacts = {}, toolset }) {
   check(directories.length <= 128, "Disk limit is 128 directories.");
   for (const name of Object.keys(artifacts))
     check(!directories.includes(name), "An artifact blocks this directory.");
-  const data = JSON.stringify({ files, directories, artifacts });
+  const data = JSON.stringify({ files, directories, artifacts, toolset });
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
       new TextEncoder().encode(data).length <= 524288,
@@ -86,6 +87,19 @@ export async function commit(db, owner, { files, revision, directories, artifact
 export async function operate(env, owner, name, args, modules) {
   const disk = await snapshot(env.DB, owner);
   const { revision, files, directories, artifacts = {} } = disk;
+  if (name === "set_toolset") {
+    check(revision === args.revision, "Disk changed. Reload before switching tools.");
+    if (args.folder === null) delete disk.toolset;
+    else {
+      const folder = pathOf(args.folder, true);
+      try {
+        disk.toolset = buildTools(modules, files, folder, revision);
+      } catch (e) {
+        throw new DiskError(e.message.slice(0, 600));
+      }
+    }
+    return commit(env.DB, owner, disk);
+  }
   if (name === "list_files")
     return { revision, paths: Object.keys(files).sort(), directories: directories.sort() };
   if (name === "mkdir" || name === "rmdir") {
@@ -158,7 +172,11 @@ export async function operate(env, owner, name, args, modules) {
   const command = args.call ?? "main";
   check(typeof command === "string" && command.length <= 256, "Invalid entry point.");
   try {
-    const binary = compile(modules.compiler, files, path);
+    // A one-shot MCP experiment is compiled from source by the bundled
+    // compiler. It cannot change the active toolset or persist a binary.
+    const override =
+      args.compiler === undefined ? undefined : compile(modules.compiler, files, pathOf(args.compiler));
+    const binary = build(modules, disk.toolset, files, path, false, override);
     if (name === "check") return { output: "OK · " + binary.length + " bytes", passed: true };
     if (name === "build")
       return {
@@ -167,7 +185,7 @@ export async function operate(env, owner, name, args, modules) {
         bytes: binary.length,
         wasm: btoa(Array.from(binary, (v) => String.fromCharCode(v)).join("")),
       };
-    const suite = name === "test" ? compile(modules.compiler, files, path, true) : undefined;
+    const suite = name === "test" ? build(modules, disk.toolset, files, path, true, override) : undefined;
     const output = invoke(modules.runtime, binary, suite, command);
     return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
   } catch (e) {

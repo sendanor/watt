@@ -121,7 +121,8 @@ impl Mount {
 
     fn transfer(&mut self, fd: u32, right: u64, buf: &mut [u8]) -> Wasi<usize> {
         if fd < 4 {
-            if self.closed[fd as usize] {
+            // Checkers never inherit a terminal or the parent shell's input.
+            if self.closed[fd as usize] || (self.diagnostics.is_some() && fd < 2) {
                 return Err(BADF);
             }
             if right == WRITE && buf.len() > self.output_left {

@@ -151,6 +151,19 @@ impl Disk {
         valid(name) && (!self.directory || directory::allowed(name))
     }
 
+    // A user-built compiler receives source text and its own executable.
+    // Keep stale artifacts, unrelated files and publication metadata out.
+    pub(crate) fn compiler_snapshot(&self, program: &str) -> Result<Self> {
+        let mut copy = Self::new(Path::new(""));
+        for (name, bytes) in &self.files {
+            if name.ends_with(".watt") || name.ends_with(".wat") {
+                copy.insert(name, bytes.clone())?;
+            }
+        }
+        copy.insert(program, self.get(program)?.to_vec())?;
+        Ok(copy)
+    }
+
     pub fn entries(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.is_empty() {
             String::new()

@@ -35,6 +35,7 @@ type Connection = {
   writable: boolean;
 };
 type Disk = {
+  toolset: { folder: string; revision: number } | null;
   connections: Connection[];
   directories: string[];
   files: Record<string, string>;
@@ -112,6 +113,7 @@ export default function Studio({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [token, setToken] = useState("");
   const [disk, setDisk] = useState<Disk>({
+    toolset: null,
     connections: [],
     directories: [],
     files: {},
@@ -172,6 +174,24 @@ export default function Studio({
         : (Object.keys(next.files)[0] ?? ""),
       next,
     );
+  }
+  function switchTools(folder: string | null) {
+    void task(async () => {
+      const { revision } = await request<{ revision: number }>("set_toolset", {
+        revision: disk.revision,
+        folder,
+      });
+      setDisk({
+        ...disk,
+        revision,
+        toolset: folder ? { folder, revision: disk.revision } : null,
+      });
+      print(
+        "Settings",
+        folder ? "Using private tools from " + folder : "Using bundled tools.",
+      );
+      close();
+    });
   }
   async function task(fn: () => Promise<void>) {
     setBusy(true);
@@ -772,7 +792,7 @@ export default function Studio({
           Ln {pos[0]}, Col {pos[1]}
         </span>
         <span>UTF-8</span>
-        <span>WATT</span>
+        <span>{disk.toolset ? "Local tools" : "WATT"}</span>
       </footer>
       <dialog ref={modal} onCancel={close}>
         <div className="bar">
@@ -806,6 +826,54 @@ export default function Studio({
               </a>
             </p>
             <Privacy />
+            <h3>WATT toolset</h3>
+            <p>
+              {disk.toolset
+                ? `Local · ${disk.toolset.folder} · built from revision ${disk.toolset.revision}`
+                : "Bundled tools are active."}
+            </p>
+            {disk.toolset && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => switchTools(null)}
+              >
+                Restore bundled tools
+              </button>
+            )}
+            <details>
+              <summary>
+                {disk.toolset ? "Rebuild local tools" : "Use a local toolset"}
+              </summary>
+              <p>
+                In Library, choose Copy WATT toolchain. Review compiler.watt,
+                shell.watt, source.watt and tools.watt before activating them.
+                They can read this disk’s source files and change build and test
+                results, including those returned to MCP clients. Later edits
+                take effect only after you rebuild.
+              </p>
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const data = new FormData(event.currentTarget);
+                  switchTools(String(data.get("folder")).trim());
+                }}
+              >
+                <label>
+                  Source folder under /home
+                  <input
+                    name="folder"
+                    required
+                    maxLength={110}
+                    defaultValue={disk.toolset?.folder ?? "watt/bootstrap"}
+                  />
+                </label>
+                {dirty && <p>Save your changes before building tools.</p>}
+                <button disabled={busy || dirty} type="submit">
+                  Build and activate
+                </button>
+              </form>
+            </details>
             <h3>MCP connections</h3>
             <p>
               Connect an agent without an OpenAI key. Use this URL in a remote

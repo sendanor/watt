@@ -285,3 +285,20 @@ test('explain reads only requested lines without parsing or writing, even for br
     assert(!line.explanation.includes('broken'));
     assert.equal(cli('snapshot',disk),original);
 });
+
+test('agent can rebuild and try a private compiler without changing the project', async t => {
+    const {disk,cli}=project(t,true);
+    const compiler='local/compiler.watt';
+    cli('put',disk,compiler,'bootstrap/compiler.watt');
+    const {call}=await stdio(t,disk,'--execute','--timeout','30000');
+    const before=await call('list_files');
+    assert.equal((await call('run',{path:main, compiler})).stdout,'8\n');
+    assert.match((await call('test',{path:main, compiler})).stdout,/PASS test_main/);
+    const result=await call('build',{path:compiler, compiler});
+    assert.ok(result.bytes>20000);
+    assert.equal((await call('get_artifact',{artifact:result.artifact})).bytes,result.bytes);
+    await call('test',{path:main, compiler, suite:main},true);
+    await call('run',{path:main, compiler:'../outside.watt'},true);
+    await call('run',{path:main, compiler:lib},true);
+    assert.deepEqual(await call('list_files'),before);
+});

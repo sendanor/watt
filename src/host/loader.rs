@@ -170,6 +170,66 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Mode bit 3 selects an untrusted compiler for this launch only. Use
+// checker permissions, discard the child disk and copy out only the named
+// artifacts. Never carry a provider grant or a loader into the candidate.
+fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
+    let source = match args.get(1).map(String::as_str) {
+        Some("build") if args.len() == 5 => 2,
+        Some("test") if matches!(args.len(), 6 | 8) => 3,
+        _ => bail!("invalid compiler request"),
+    };
+    args[0] = resolve(&mount.disk, &mount.cwd, &args[0])?;
+    crate::module_name(args[0].as_ref())?;
+    for index in (source..args.len()).step_by(2) {
+        args[index] = resolve(&mount.disk, &mount.cwd, &args[index])?;
+    }
+    let out = &args[source + 2];
+    let report = args.get(source + 4);
+    ensure!(
+        out.ends_with(".wasm") && report.is_none_or(|name| name.ends_with(".json")),
+        "expected .wasm output and optional .json report"
+    );
+    const RESERVED: &[&str] = &[
+        "compiler.wasm",
+        "tools.wasm",
+        "source.wasm",
+        "shell.wasm",
+        "watt.wasm",
+        "seed.wasm",
+        "c2.wasm",
+    ];
+    ensure!(
+        out != &args[0] && !RESERVED.contains(&out.as_str()),
+        "choose a separate output for the candidate"
+    );
+    if temporary && source == 2 {
+        mount.scratch = Some(mount.disk.clone());
+    }
+    let disk = if temporary {
+        mount.scratch.as_mut().context("missing temporary build")?
+    } else {
+        &mut mount.disk
+    };
+    let copy = disk.compiler_snapshot(&args[0])?;
+    let program = args[0].as_ref();
+    let workspace = Workspace::Image(copy);
+    let (status, child) = execute(program, &args[1..], workspace, Role::Checker, None)?;
+    let child = child.context("missing candidate disk")?;
+    if status != 0 {
+        let bytes = child.diagnostics.unwrap_or_default();
+        let detail = String::from_utf8_lossy(&bytes);
+        bail!("candidate failed: {}", detail.escape_default());
+    }
+    let bytes = child.disk.get(out)?;
+    super::validate(bytes)?;
+    disk.insert(out, bytes.to_vec())?;
+    if let Some(name) = report {
+        disk.insert(name, child.disk.get(name)?.to_vec())?;
+    }
+    Ok(0)
+}
+
 fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> Result<u32> {
     let memory = memory(&mut caller)?;
     let mut args = arguments(memory.data(&caller), argc, argv)?;
@@ -177,6 +237,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let mount = state.mount.as_mut().context("missing disk")?;
     ensure!(mount.launches < 32, "shell launch limit exceeded");
     mount.launches += 1;
+    if matches!(mode, 8 | 12) {
+        return candidate(mount, args, mode == 12);
+    }
     if mode == 3 {
         return capability(mount, &args);
     }

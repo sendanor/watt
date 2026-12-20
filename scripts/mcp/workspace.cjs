@@ -18,9 +18,9 @@ const definitions = [
     ['explain', 'Send the selected source to the configured AI for a read-only explanation. Optional lines is N or N-M (1-based, inclusive). No compilation.', 'explain', ['path'], ['lines', 'question']],
     ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts, coverage and workloads before applying.', 'write', ['path', 'revision', 'text']],
     ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
-    ['build', 'Build a source entry. Keep its Wasm for get_artifact.', 'execute', ['path']],
-    ['test', 'Run inline tests, optionally combined with an external suite.', 'execute', ['path'], ['suite']],
-    ['run', 'Run the pure zero-argument i32 main without WASI.', 'execute', ['path']],
+    ['build', 'Build a source entry. Keep its Wasm for get_artifact.', 'execute', ['path'], ['compiler']],
+    ['test', 'Run inline tests, optionally combined with an external suite.', 'execute', ['path'], ['suite', 'compiler']],
+    ['run', 'Run the pure zero-argument i32 main without WASI.', 'execute', ['path'], ['compiler']],
     ['get_artifact', 'Read the most recent build from this session as base64 Wasm.', 'execute', ['artifact']],
 ];
 
@@ -45,7 +45,7 @@ function validate(list, name, args) {
         || required.some(key => !Object.hasOwn(args, key))
         || Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key)
             || typeof value !== 'string' || !value.isWellFormed()
-            || (['path', 'suite'].includes(key) && !source(value)))) {
+            || (['path', 'suite', 'compiler'].includes(key) && !source(value)))) {
         throw new ToolError('Invalid tool arguments or source path.');
     }
 }
@@ -130,7 +130,7 @@ async function call(session, name, args, signal) {
             return {path: edit.path, saved: true};
         }
 
-        const {path, suite} = args;
+        const {path, suite, compiler} = args;
         if ((!entries.has(path) && name !== 'preview_edit') || (suite !== undefined && !entries.has(suite))) {
             throw new ToolError('Source file not found.');
         }
@@ -169,6 +169,27 @@ async function call(session, name, args, signal) {
             session.edit = {preview, revision, path, text: args.text};
             return {preview, revision, path, changes, diff: diff(original, args.text)};
         }
+        if (compiler !== undefined) {
+            if (suite !== undefined || !entries.has(compiler)) throw new ToolError('Choose a compiler source and inline tests.');
+            // The operator's checkout supplies both trusted bootstrap programs.
+            // No executable, mount, option or command string comes from the client.
+            const scratch = join(temp, 'sandbox');
+            const home = join(scratch, 'files');
+            const bootstrap = join(__dirname, '..', '..', 'bootstrap');
+            const seed = ['shell', 'compiler'].map(tool =>
+                ['build', '--root', bootstrap, join(bootstrap, tool + '.watt'), '-o', join(home, tool + '.wasm')]);
+            const shell = ['run', '--shell', '--disk', scratch, 'shell.wasm', '--'];
+            const command = [...shell, '--compiler', 'candidate.wasm', name, input];
+            if (name === 'build') command.push('result.wasm');
+            const created = await cli(['disk', 'create', '--dir', scratch]);
+            if (created.exitStatus) return {revision, ...created};
+            await fs.cp(root, home, {recursive: true});
+            for (const argv of [...seed, [...shell, 'build', './' + compiler, '-o', 'candidate.wasm'], command]) {
+                const result = await cli(argv);
+                if (result.exitStatus || (argv === command && name !== 'build')) return {revision, ...result};
+            }
+            return remember(await fs.readFile(join(home, 'result.wasm')), {exitStatus:0, stdout:'', stderr:''});
+        }
         if (name === 'run') return {revision, ...await cli(['run', input])};
         if (name === 'test') {
             const report = join(temp, 'report.json');
@@ -185,11 +206,14 @@ async function call(session, name, args, signal) {
         const output = join(temp, 'out.wasm');
         const result = await cli(['build', input, '-o', output]);
         if (result.exitStatus) return {revision, ...result};
-        const data = await fs.readFile(output);
-        if (data.length > 4 << 20) throw new ToolError('Artifact exceeds 4 MiB.');
-        const info = {revision, artifact: digest(data), bytes: data.length};
-        session.build = {...info, wasm: data.toString('base64')};
-        return {...info, ...result};
+        return remember(await fs.readFile(output), result);
+
+        function remember(data, status) {
+            if (data.length > 4 << 20) throw new ToolError('Artifact exceeds 4 MiB.');
+            const info = {revision, artifact: digest(data), bytes: data.length};
+            session.build = {...info, wasm: data.toString('base64')};
+            return {...info, ...status};
+        }
     } finally {
         await fs.rm(temp, {recursive: true, force: true});
     }

@@ -35,6 +35,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 
 | Command | Effect |
 | --- | --- |
+| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test or run. The next command returns to the default. |
 | `help`, `-h`, `--help` | Show shell commands on stdout and continue the session. |
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
@@ -113,7 +114,7 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 
 | Import | Contract |
 | --- | --- |
-| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. A temporary compiler build starts a new snapshot. Bad requests trap. |
+| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Bad requests trap. |
 | `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
 
 Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
@@ -127,6 +128,8 @@ Both backends start with only the seed and sources. The guest rebuilds the compi
 ## Offline source editing
 
 `watt tool PROGRAM.wasm FILE --disk DISK` reads both paths from the disk. Only this command provides the [source editing imports](source-tools.md#write-a-tool-in-watt). The program sees one source snapshot through handles. It has no WASI filesystem access and cannot publish changes. The host checks a proposed edit on a private copy using the WATT compiler. Pass `--write` to publish the checked source through the existing disk transaction. Both disk formats retain their current layout.
+
+A candidate runs with a copy of the source files and its own binary. It cannot consume shell input, launch programs or inherit AI permissions. Only its requested validated Wasm and optional JSON report can return to the parent. Use a separate output path. On a local disk, ordinary `exec` and the default disk tools have broader access. Retain the trusted binaries on that disk.
 
 ## Keep a compiler warm
 

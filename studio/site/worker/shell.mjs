@@ -1,12 +1,9 @@
-// The CLI owns parsing and dispatch. Only these precompiled modules are
-// trusted WASI commands. User binaries run exclusively inside the interpreter.
-import { executeWasi, invoke } from "./wasm.mjs";
-import { snapshot, commit, parents, pathOf, DiskError, operate } from "./disk.mjs";
+import { invoke } from "./wasm.mjs";
+import { dispatch, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
+import { snapshot, commit, parents, pathOf, DiskError, operate, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { allowed } from "./access.mjs";
 
-const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCode(v)).join(""));
-const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 const utf8 = new TextEncoder();
 function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
@@ -19,7 +16,7 @@ export async function shell(env, owner, body, modules) {
     "Enter one command of up to 3583 bytes.",
   );
   const disk = await snapshot(env.DB, owner);
-  const { revision, files, directories } = disk;
+  const { revision, files, directories, toolset } = disk;
   requireInput(revision === body.revision, "Disk changed. Reload before running.");
   requireInput(cwd === "" || directories.includes(cwd), "Directory not found.");
   if (current) pathOf(current);
@@ -60,20 +57,18 @@ export async function shell(env, owner, body, modules) {
       op === "cat" && source?.endsWith(".json") && Object.hasOwn(artifacts, source)
         ? { [source]: new TextDecoder().decode(decode(artifacts[source])) }
         : files;
-    const run = executeWasi(modules.tools, args, input, "", null, {
-      names,
-      outputs: op === "cp" ? [to] : [],
-    });
+    const run = tool(modules, toolset, "tools", args, input, op === "cp" ? [to] : [], names);
     result.output = run.output;
     if (op === "cp") {
       parents(to, files, directories);
-      files[to] = new TextDecoder().decode(run.writes.get(to));
+      files[to] = new TextDecoder("utf-8", { fatal: true }).decode(run.writes.get(to));
+      validateText(files[to]);
       result.open = to;
       changed = true;
     }
   }
 
-  function compiler(args, temporary) {
+  function compiler(args, temporary, override) {
     const test = args[1] === "test";
     const i = test ? 3 : 2;
     const src = pathOf(resolve(args[i]));
@@ -88,7 +83,7 @@ export async function shell(env, owner, body, modules) {
       outputs.push(report);
       args[i + 4] = report;
     }
-    const { writes } = executeWasi(modules.compiler, args, files, "", null, { outputs });
+    const { writes } = compileWith(modules, toolset, args, files, outputs, override);
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
       pending.set(path, bytes);
@@ -104,12 +99,15 @@ export async function shell(env, owner, body, modules) {
 
   // First collect the bounded launch sequence. This lets the async host
   // reserve compute quota before starting any child or publishing changes.
-  const calls = [];
+
   try {
     const args = current ? ["watt.wasm", "--editor", "/home/" + current] : ["watt.wasm"];
-    result.output = executeWasi(modules.watt, args, {}, raw + "\n", null, {
-      launch: (mode, args) => calls.push([mode, args]),
-    }).output;
+    if (toolset) {
+      requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+      compute = true;
+    }
+    const { output, calls } = dispatch(modules, toolset, args, raw + "\n");
+    result.output = output;
     for (const [mode, args] of calls) {
       const kind = mode & 3;
       if (kind === 3) {
@@ -131,35 +129,38 @@ export async function shell(env, owner, body, modules) {
         result.intent = args;
         continue;
       }
-      if (kind === 0 && args[0] === "tools.wasm") {
+      if (mode === 0 && args[0] === "tools.wasm") {
         tools(args);
         continue;
       }
+      if (body.dirty) return { save: true };
       if (!compute) {
-        if (body.dirty) return { save: true };
         requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
         compute = true;
       }
-      if (kind === 0 && args[0] === "source.wasm") {
+      if (mode === 0 && args[0] === "source.wasm") {
         const path = pathOf(resolve(args[2]));
         args[2] = path;
         // Only a formatter followed by a validation build can write.
         // Direct exec gets a read-only snapshot.
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
-        const run = executeWasi(modules.source, args, files, "", null, { outputs });
+        const run = tool(modules, toolset, "source", args, files, outputs);
         result.output = run.output;
         if (run.writes.has(path)) {
           const bytes = run.writes.get(path);
           requireInput(bytes.length <= 196608, "Formatted source exceeds 192 KiB.");
           files[path] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          validateText(files[path]);
           result.open = path;
           changed = true;
         }
         continue;
       }
       if (kind === 0) {
-        requireInput(args[0] === "compiler.wasm", "This host only launches the bundled compiler and tools.");
-        compiler(args, mode >= 4);
+        const path = mode & 8 ? resolve(args[0]) : null;
+        requireInput(path || args[0] === "compiler.wasm", "Use --compiler FILE.wasm for a local compiler.");
+        if (path) requireInput(Object.hasOwn(artifacts, path), "Compiler not found.");
+        compiler(args, (mode & 4) !== 0, path ? decode(artifacts[path]) : undefined);
       } else {
         const path = resolve(args[0]);
         if (kind === 2) delete result.download;
