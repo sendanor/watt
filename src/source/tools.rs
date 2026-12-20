@@ -451,7 +451,6 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
     };
     let tree = Tree::parse(&text)?;
-    let mut view = tree.analyze(file)?;
     let check = |src: &str| -> Result<()> {
         if super::spec::is_suite(src)? {
             super::spec::check(src, file)?;
@@ -493,6 +492,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                 return Ok(0);
             }
             ensure!(format == "json", "unknown query format");
+            let mut view = tree.analyze(file)?;
             if let Err(e) = check(&text) {
                 view.compile_error(&text, &e);
             }
@@ -514,6 +514,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                 check(&text)?;
                 return host::style(file, &text, strict);
             }
+            let mut view = tree.analyze(file)?;
             if let Some(p) = external {
                 doc::merge(&mut view, &p)?;
             }
@@ -530,6 +531,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             ));
         }
         _ => {
+            let view = tree.analyze(file)?;
             let patch = if command == "tool" {
                 let bytes = match &disk {
                     Some(d) => d.get(&args[0])?.to_vec(),

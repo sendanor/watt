@@ -127,3 +127,9 @@ Both backends start with only the seed and sources. The guest rebuilds the compi
 ## Offline source editing
 
 `watt tool PROGRAM.wasm FILE --disk DISK` reads both paths from the disk. Only this command provides the [source editing imports](source-tools.md#write-a-tool-in-watt). The program sees one source snapshot through handles. It has no WASI filesystem access and cannot publish changes. The host checks a proposed edit on a private copy using the WATT compiler. Pass `--write` to publish the checked source through the existing disk transaction. Both disk formats retain their current layout.
+
+## Keep a compiler warm
+
+Feed successive commands to one shell on stdin. Each host thread keeps up to 16 compiled modules with a combined 32 MiB budget for input bytes and compiled images. A cache hit needs the same engine and identical Wasm bytes. Rebuilding the compiler at the same path takes effect on the next launch. Every call gets fresh memory, globals, handles, grants, fuel and a deadline. Nothing is cached on disk or shared with a later process.
+
+To measure two optimized host binaries against one unchanged development disk, run `python3 scripts/runtime-bench.py BEFORE AFTER DISK bootstrap/compiler.watt > timings.csv`. The script takes 15 samples per operation and reports median milliseconds. A cold sample starts a process. Warm samples include a `pwd` acknowledgement after each command and exclude the first command in each session. The formatter runs in a new process each time.

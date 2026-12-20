@@ -387,3 +387,22 @@ fn shared_formatter_and_style_checks_keep_edits_transactional() {
         0,
     );
 }
+
+#[test]
+fn warm_shell_reloads_bytes_and_never_reuses_mutable_state() {
+    let p = workspace("warm", false);
+    let code = r#"(module (global $n (mut i32) (i32.const 0))
+        (func (export "main") (result i32)
+          global.get $n i32.const 1 i32.add global.set $n global.get $n))"#;
+    command(&p, "one", code);
+    command(&p, "two", &code.replace("const 1", "const 2"));
+    put(&p, "two.wat", &code.replace("const 1", "const 2"));
+    assert_eq!(
+        script(
+            &p,
+            "run one.wasm\nrun one.wasm\nbuild two.wat one.wasm\nrun one.wasm\n",
+            0
+        ),
+        "1\n1\n2\n"
+    );
+}

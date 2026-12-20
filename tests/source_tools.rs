@@ -204,6 +204,11 @@ fn flat_control_indentation() {
 #[test]
 fn formatting_and_lint() {
     let p = Project::new("format");
+    // Formatting needs only syntax. Saving still requires a valid module.
+    p.put("draft.wat", "(module (func (export)))");
+    p.cli(&["fmt", "draft.wat", "--check"], 0);
+    p.cli(&["fmt", "draft.wat", "--write"], 2);
+    p.cli(&["query", "draft.wat"], 2);
     let text="  ( module  ;; 🎵 \r\n(func    (param i32)(local $x i32)(local $y i32)\r\nlocal.get 0   local.set $x local.get $x i32.const 0 i32.add drop)\r\n (data \"a  b\")  )\r\n";
     p.put("a.wat", text);
     p.cli(&["fmt", "a.wat", "--check"], 1);

@@ -15,6 +15,8 @@ use wasmtime::{
 use wasmtime_wasi::preview1;
 
 mod ai;
+mod cache;
+use cache::load;
 mod loader;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,7 +40,7 @@ pub enum Workspace<'a> {
 }
 
 pub(crate) fn engine() -> Result<Engine> {
-    Engine::new(Config::new().consume_fuel(true))
+    cache::engine(false)
 }
 
 pub(crate) fn limits() -> StoreLimits {
@@ -56,11 +58,6 @@ pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
     store.limiter(|limits| limits);
     store.set_fuel(1_000_000)?;
     Ok(store)
-}
-
-fn load(engine: &Engine, bytes: &[u8]) -> Result<Module> {
-    validate(bytes)?;
-    Module::from_binary(engine, bytes)
 }
 
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
@@ -301,10 +298,10 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
     let output = format!("{prefix}module.wasm");
     let suite = format!("{prefix}tests.wasm");
     let report = format!("{prefix}tests.json");
-    disk.insert(
-        &executable,
-        wat::parse_str(include_str!("../bootstrap/compiler.watt"))?,
-    )?;
+    static SEED: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
+        std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/compiler.watt")));
+    let seed = SEED.as_ref().map_err(anyhow::Error::msg)?;
+    disk.insert(&executable, seed.clone())?;
     let run = |disk, args: &[&str]| -> Result<Disk> {
         let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         let (status, mount) = execute(
@@ -366,7 +363,7 @@ fn execute(
     grant: Option<ai::Grant>,
 ) -> Result<(u8, Option<Mount>)> {
     use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
-    let engine = Engine::new(Config::new().consume_fuel(true).epoch_interruption(true))?;
+    let engine = cache::engine(true)?;
     let name = path
         .file_name()
         .context("missing module name")?
@@ -453,8 +450,7 @@ fn execute(
     }
     // Include the single provider wait in both the shell and child deadline.
     let seconds = if store.data().ai.is_some() { 125 } else { 30 };
-    store.set_epoch_deadline(1);
-    let _cancel = start_timer(&engine, std::time::Duration::from_secs(seconds))?;
+    let _cancel = deadline(&mut store, std::time::Duration::from_secs(seconds))?;
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
     let status = match start.call(&mut store, ()) {
@@ -467,12 +463,23 @@ fn execute(
     Ok((status, store.into_data().mount))
 }
 
-fn start_timer(
-    engine: &Engine,
+// Epoch ticks are shared by all stores on this engine. A nested launch
+// can expire first. Only the store whose own deadline passed must trap.
+fn deadline(
+    store: &mut Store<Command>,
     timeout: std::time::Duration,
 ) -> Result<std::sync::mpsc::Sender<()>> {
     let (cancel, timer) = std::sync::mpsc::channel::<()>();
-    let clock = engine.clone();
+    let end = std::time::Instant::now() + timeout;
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        if std::time::Instant::now() >= end {
+            Err(wasmtime::Trap::Interrupt.into())
+        } else {
+            Ok(wasmtime::UpdateDeadline::Continue(1))
+        }
+    });
+    let clock = store.engine().clone();
     let interrupt = move || {
         if timer.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
             clock.increment_epoch();
