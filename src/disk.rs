@@ -164,6 +164,15 @@ impl Disk {
         Ok(copy)
     }
 
+    pub(crate) fn sources(&self, prefix: &str) -> Vec<String> {
+        self.files
+            .keys()
+            .filter_map(|path| path.strip_prefix(prefix))
+            .filter(|file| file.ends_with(".watt") || file.ends_with(".wat"))
+            .map(String::from)
+            .collect()
+    }
+
     pub fn entries(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.is_empty() {
             String::new()

@@ -138,7 +138,9 @@ watt optimize main.watt
 
 Use `model ID` to change the selection. `ask "Question"` sends a question without a file. `explain` reads saved text, including incomplete code. It never compiles or edits the file. The agent input limit is 8 KiB including instructions. Select a smaller range for large files.
 
-`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for inline tests in a separate module or a [standalone numeric test suite](../examples/agent/checks.watt). Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving. `index` lists file sizes and digests locally. Use the native CLI for CPU benchmarks, full project indexing, generated cases, coverage and contracts.
+`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for inline tests in a separate module or a [standalone numeric test suite](../examples/agent/checks.watt). Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving.
+
+Run `index` to list saved files and digests below the current directory. Use `index main.watt --json` for a [checked report](../bootstrap/agent.md#index-saved-sources) with source text, symbols and test rules. Name all imported files in the command. Unsaved editor changes stay out of the report. Indexing uses compute quota and works without an API key. Profiles pinned before this command use the bundled tools for indexing. Use the native CLI for CPU benchmarks, generated cases and contracts.
 
 **Remove key** disables the AI commands. Revoke a compromised key separately at OpenAI. **Erase my workspace** removes stored files, directories, credentials and connections. Rate counters and provider backups may outlive deletion.
 

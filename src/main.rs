@@ -119,7 +119,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     ) {
         return source::tools::cli(&command, args.collect());
     }
-    // TODO(portability): Replace the Node authoring loop with WATT commands for index, explain, generate and optimize using only the scoped AI capability.
+    // TODO(portability): Use the shared WATT index for explain, generate and optimize in a WATT authoring loop with scoped AI access.
     if matches!(
         command.as_str(),
         "index" | "generate" | "optimize" | "explain"

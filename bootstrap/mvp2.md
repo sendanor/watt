@@ -47,6 +47,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
 | `fmt [FILE] [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
+| `index [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]` | List saved sources or [check the selected sources](agent.md#index-saved-sources) and print symbols, digests and optional JSON. |
 | `review [FILE] [--root DIR]` | List [acceptance rules and dependencies](source-tools.md#review-test-changes) separately from the implementation digest. As in the Rust CLI, `--root` has no effect because review never opens dependencies. |
 | `query [FILE] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
 | `doc [FILE] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
@@ -125,6 +126,8 @@ For numeric expressions, mode 3 accepts `eval value SOURCE` or `eval type SOURCE
 
 Mode 3 accepts `eval doc SOURCE` for a one-line module. The local host starts `source.wasm repl repl` on a temporary disk containing the source tool and the supplied text. The child has no shell input or loader permission. Studio supplies the text to its bundled source tool. Neither host saves changes from this command.
 
+Mode 3 accepts `index MODE ROOT SELECTION`. The shell packs the relative names and optional pins into one LF-separated argument. An empty selection uses `list` mode. For `text` and `json` the compiler can read only the named files under the selected root. The host validates each scratch build and discards it. Each `source.wasm index-entry FILE MODE PIN` invocation reads one file, with an empty final argument for an unpinned revision. The host buffers up to 4 MiB of records. In JSON mode, `source.wasm index-join parts` reads alternating pin and entry lines from a temporary file. No child receives terminal input, an AI grant or a persistent output path. Update the shell, compiler and source tool together.
+
 Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
 
 An optional [host text request](ai.md#use-the-virtual-shell) requires both `--allow-ai PROVIDER` and `--ai-command CHILD.wasm` in shell mode. Only that exact child at its original revision can import `watt_ai_v1.generate`. All launches share one call. Grant it only on disks whose contents you are willing to send. There is no disk format change.
@@ -140,7 +143,7 @@ For an automatic measurement, modes 2 and 6 accept `SUITE TARGET COMPILER cover 
 
 With `--coverage`, the shell launches `cover SRC -o COPY` before the suite runner. It reserves a scratch name distinct from the suite, production and compiler paths. Only the original program, suite and optional compilation report can persist. The measurement appears in terminal output.
 
-Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
+Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
 
 ## Offline acceptance
 

@@ -8,7 +8,7 @@
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   ;; Byte ranges in this private memory. WASI outputs and iovecs use
-  ;; 32..99, argv uses 256..4095 and command strings start at 4096.
+  ;; 32..99, argv pointers use 256..559 and command strings start at 4096.
   (memory (export "memory") 1)
   (data (i32.const 4096) "ls\00")
   (data (i32.const 4100) "cat\00")
@@ -45,13 +45,13 @@
         (drop (call $write (i32.const 2) (i32.const 80) (i32.const 1) (i32.const 88)))
         (call $exit (i32.const 2)))))
 
-  ;; Offsets 256..511 hold argv pointers and 512..4095 hold strings.
+  ;; Reserve 32768..36351 for argv strings. Index accepts 64 file names plus flags.
   ;; @returns {i32} Argument count including the program name.
   (func $arguments (result i32)
     (call $check (call $sizes (i32.const 32) (i32.const 36)))
-    (call $check (i32.gt_u (i32.load (i32.const 32)) (i32.const 64)))
+    (call $check (i32.gt_u (i32.load (i32.const 32)) (i32.const 76)))
     (call $check (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)))
-    (call $check (call $args (i32.const 256) (i32.const 512)))
+    (call $check (call $args (i32.const 256) (i32.const 32768)))
     (i32.load (i32.const 32)))
 
   (data (i32.const 4200) "compiler.wasm\00")
@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -90,7 +90,7 @@
   (data (i32.const 6190) "requires the native CLI\0a\00")
   ;; Double NUL terminates each command table. Host extensions never fall
   ;; through to exec. A host may refuse any capability it does not offer.
-  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00index\00explain\00generate\00optimize\00ask\00model\00models\00\00")
+  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00explain\00generate\00optimize\00ask\00model\00models\00\00")
   (data (i32.const 6700) "source.wasm\00")
   (data (i32.const 6720) "fmt\00")
   (data (i32.const 6730) "lint\00")
@@ -364,7 +364,7 @@
     "disk list\00\0a\0aList workspace files in Studio.\0a\0aExample\0a  watt disk list\0a\00"
     "disk cat\00 FILE\0a\0aRead one source file in Studio.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
     "explain\00 [FILE] [--lines N-M] [--question TEXT]\0a\0aSend the selected code to the configured provider without modifying it.\0a\0aExample\0a  watt explain main.watt --lines 2-5\0a\00"
-    "index\00 [FILE...]\0a\0aInspect source files using the host index.\0a\0aExample\0a  watt index main.watt\0a\00"
+    "index\00 [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]\0a\0aList saved sources or check up to 64 selected files. Include all imports. JSON includes full source and acceptance rules.\0a\0aExample\0a  watt index main.watt --json\0a\00"
     "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aAsk the configured provider for a new program. Choose an unused path.\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
     "optimize\00 [FILE] [--suite FILE]\0a\0aAsk the configured provider for a tested candidate.\0a\0aExample\0a  watt optimize main.watt\0a\00"
     "help\00 [COMMAND]\0a\0aShow help without executing a command. Flags after -- belong to the child.\0a\0aExample\0a  watt help run\0a\00"
@@ -587,6 +587,99 @@
             (global.set $scratch (i32.const 4))
             (call $build (local.get $file) (i32.const 6060)))))))
 
+  (data (i32.const 18500) "index\00--json\00--claims\00--benchmark\00")
+  (data (i32.const 18540) "text\00json\00list\00.\00")
+
+  ;; Pack one selection per line at 36864..40447. The combined arguments
+  ;; fit because each original word already occupied a terminator byte.
+  ;; @returns {i32} First free byte after this selection.
+  (func $index_file (param $dest i32) (param $file i32) (result i32) (local $size i32)
+    (local.set $size (call $len (local.get $file)))
+    (if (i32.or (i32.eqz (local.get $size)) (i32.eqz (call $single_line (local.get $file))))
+      (then (call $usage)))
+    (if (i32.ne (local.get $dest) (i32.const 36864))
+      (then
+        (i32.store8 (local.get $dest) (i32.const 10))
+        (local.set $dest (i32.add (local.get $dest) (i32.const 1)))))
+    (memory.copy (local.get $dest) (local.get $file) (local.get $size))
+    (i32.add (local.get $dest) (local.get $size)))
+
+  ;; Split a writable --name=value argument at the first equals sign.
+  ;; @returns {i32} A pointer into the same argument, or zero for a separate value.
+  (func $attached_value (param $arg i32) (result i32)
+    (loop $scan
+      (if (i32.eq (i32.load8_u (local.get $arg)) (i32.const 61))
+        (then
+          (i32.store8 (local.get $arg) (i32.const 0))
+          (return (i32.add (local.get $arg) (i32.const 1)))))
+      (local.set $arg (i32.add (local.get $arg) (i32.const 1)))
+      (br_if $scan (i32.load8_u (local.get $arg))))
+    i32.const 0)
+
+  ;; Keep the reference adapter's order. Explicit files come first,
+  ;; followed by claims and benchmark inputs regardless of flag position.
+  (func $index_command (param $count i32) (param $args i32)
+    (local $arg i32) (local $value i32) (local $mode i32) (local $root i32)
+    (local $claims i32) (local $bench i32) (local $end i32) (local $plain i32) (local $files i32)
+    (local.set $end (i32.const 36864))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $count)))
+        (local.set $arg (i32.load (local.get $args)))
+        (local.set $args (i32.add (local.get $args) (i32.const 4)))
+        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+        (if (i32.or (local.get $plain) (i32.ne (i32.load8_u (local.get $arg)) (i32.const 45)))
+          (then
+            (local.set $end (call $index_file (local.get $end) (local.get $arg)))
+            (local.set $files (i32.add (local.get $files) (i32.const 1)))
+            (br $more)))
+        (if (call $same (local.get $arg) (i32.const 11888))
+          (then (local.set $plain (i32.const 1)) (br $more)))
+        (if (call $same (local.get $arg) (i32.const 18506))
+          (then
+            (if (local.get $mode) (then (call $usage)))
+            (local.set $mode (i32.const 18545))
+            (br $more)))
+        (local.set $value (call $attached_value (local.get $arg)))
+        (if (i32.eqz (local.get $value))
+          (then
+            (if (i32.eqz (local.get $count)) (then (call $usage)))
+            (local.set $value (i32.load (local.get $args)))
+            (local.set $args (i32.add (local.get $args) (i32.const 4)))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))))
+        (if (i32.or (i32.eqz (i32.load8_u (local.get $value))) (i32.eq (i32.load8_u (local.get $value)) (i32.const 45)))
+          (then (call $usage)))
+        (if (call $same (local.get $arg) (i32.const 18310))
+          (then
+            (if (local.get $root) (then (call $usage)))
+            (local.set $root (local.get $value))
+            (br $more)))
+        (if (call $same (local.get $arg) (i32.const 18513))
+          (then
+            (if (local.get $claims) (then (call $usage)))
+            (local.set $claims (local.get $value))
+            (br $more)))
+        (if (i32.or (local.get $bench) (i32.eqz (call $same (local.get $arg) (i32.const 18522))))
+          (then (call $usage)))
+        (local.set $bench (local.get $value))
+        (br $more)))
+    (if (i32.gt_u (local.get $files) (i32.const 64)) (then (call $usage)))
+    (if (i32.eqz (local.get $files))
+      (then
+        (if (i32.or (local.get $mode) (i32.or (local.get $claims) (local.get $bench))) (then (call $usage)))
+        (local.set $mode (i32.const 18550))))
+    (if (local.get $claims) (then (local.set $end (call $index_file (local.get $end) (local.get $claims)))))
+    (if (local.get $bench) (then (local.set $end (call $index_file (local.get $end) (local.get $bench)))))
+    (i32.store8 (local.get $end) (i32.const 0))
+    (i32.store (i32.const 6000) (i32.const 18500))
+    (i32.store (i32.const 6004) (select (local.get $mode) (i32.const 18540) (local.get $mode)))
+    (i32.store (i32.const 6008) (select (local.get $root) (i32.const 18555) (local.get $root)))
+    ;; The launch also needs "index", the mode and four NUL bytes.
+    (if (i32.gt_u (i32.add (local.get $end) (call $len (i32.load (i32.const 6008)))) (i32.const 40435))
+      (then (call $usage)))
+    (i32.store (i32.const 6012) (i32.const 36864))
+    (call $invoke (i32.const 3) (i32.const 4) (i32.const 6000)))
+
   ;; Keep session state inside the shell. A direct argv session ends at
   ;; :quit even if the remaining stdin contains valid disk commands.
   (global $session (mut i32) (i32.const 0))
@@ -805,6 +898,8 @@
       (then (call $invoke (i32.const 0) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18000))
       (then (call $expression (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (call $same (local.get $command) (i32.const 18500))
+      (then (call $index_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $listed (local.get $command) (i32.const 6300))
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
     (if (i32.or (i32.or (call $same (local.get $command) (i32.const 6720)) (call $same (local.get $command) (i32.const 18260)))
@@ -859,7 +954,7 @@
       (call $same (i32.load (i32.const 7004)) (i32.const 18000))))
 
   ;; Consume a byte at a time so an exec command can inherit unread stdin.
-  ;; Bytes 6996..7251 hold the reserved slot and 63 argument pointers.
+  ;; Bytes 6996..7299 hold the reserved slot and 75 argument pointers.
   ;; The line occupies 8192..11775 including its final NUL byte.
   (func (export "_start") (local $argc i32) (local $cursor i32) (local $byte i32) (local $in_word i32) (local $quote i32)
     (local $raw i32)
@@ -917,7 +1012,7 @@
             (else
               (if (i32.eqz (local.get $in_word))
                 (then
-                  (call $check (i32.ge_u (local.get $argc) (i32.const 63)))
+                  (call $check (i32.ge_u (local.get $argc) (i32.const 75)))
                   (i32.store offset=7000 (i32.mul (local.get $argc) (i32.const 4)) (local.get $cursor))
                   (local.set $raw (call $repl_input (local.get $argc)))
                   (local.set $in_word (i32.const 1))

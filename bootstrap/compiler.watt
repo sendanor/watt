@@ -229,6 +229,10 @@
   ;; requested 0% still requires a measurable source implementation.
   (global $minimum (mut i32) (i32.const 0))
   (global $file-minimum (mut i32) (i32.const 0))
+  ;; The index checks either a module or an independent suite on a
+  ;; disposable disk. Wait for the first form before choosing the output.
+  (data (i32.const 7180) "check\00")
+  (global $checking (mut i32) (i32.const 0))
   (global $test-target (mut i32) (i32.const 0))
   (data (i32.const 6700) "lines")
   (data (i32.const 6710) "invalid @coverage lines >= N% at byte \00")
@@ -3415,6 +3419,7 @@
     (local.set $root (call $scan (i32.const 0)))
     (if (call $form (local.get $root) (i32.const 6100))
       (then
+        (if (global.get $checking) (then (global.set $suite (i32.const 1))))
         (call $require (global.get $suite) (local.get $root))
         (if (i32.eqz (global.get $merging))
           (then (call $require (i32.eqz (i32.or (local.get $via) (i32.or (global.get $extra) (global.get $production)))) (local.get $root))))
@@ -3860,7 +3865,8 @@
       (if (i32.eq (local.get $argc) (i32.const 5))
         (then
           (local.set $src (i32.const 264))
-          (global.set $test-target (call $same (i32.load (i32.const 260)) (i32.const 4176)))
+          (global.set $checking (call $same (i32.load (i32.const 260)) (i32.const 7180)))
+          (global.set $test-target (i32.or (global.get $checking) (call $same (i32.load (i32.const 260)) (i32.const 4176))))
           (br_if $ok (global.get $test-target))
           (global.set $coverage (call $same (i32.load (i32.const 260)) (i32.const 6600)))
           (br_if $ok (i32.or (global.get $coverage) (call $same (i32.load (i32.const 260)) (i32.const 4096))))))

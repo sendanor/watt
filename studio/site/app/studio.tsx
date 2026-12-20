@@ -2,7 +2,6 @@
 import { absolute, parent, resolvePath } from "../worker/paths.mjs";
 import { agentArgs } from "../worker/terminal.mjs";
 import { catalog, Library, type Organization } from "./library";
-import { digest } from "../worker/access.mjs";
 import Privacy from "./privacy";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -300,25 +299,6 @@ export default function Studio({
       const organizations = library.length ? library : await catalog();
       setLibrary(organizations);
       return show("library");
-    }
-    if (verb === "index") {
-      const files = args.length
-        ? args.map(resolve)
-        : Object.keys(disk.files).sort();
-      const lines = await Promise.all(
-        files.map(async (file) => {
-          if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
-          const source = disk.files[file];
-          return (
-            file +
-            "  " +
-            new TextEncoder().encode(source).length +
-            " bytes  " +
-            (await digest(source))
-          );
-        }),
-      );
-      return print(raw, lines.join("\n"));
     }
     if (verb === "repl") {
       const active = args[0] === "enter";

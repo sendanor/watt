@@ -27,6 +27,7 @@ enum Role {
     Child,
     Checker,
     Inspector,
+    Record,
     Library,
 }
 
@@ -419,8 +420,11 @@ fn execute(
                     mount.listing = crate::library::destinations();
                 }
             }
-            if role == Role::Inspector {
-                // A :doc tool may print a snapshot but must never consume the
+            if role == Role::Record {
+                mount.capture = Some(Vec::new());
+            }
+            if matches!(role, Role::Inspector | Role::Record) {
+                // An inspector may print a snapshot but must never consume the
                 // following commands in the parent shell.
                 mount.disconnect_input();
             }

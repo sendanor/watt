@@ -44,6 +44,7 @@ pub struct Mount {
     pub catalog: Option<io::Cursor<Vec<u8>>>,
     handles: Vec<Option<Handle>>,
     closed: [bool; 4],
+    pub capture: Option<Vec<u8>>,
     pub diagnostics: Option<Vec<u8>>,
     output_left: usize,
 }
@@ -59,6 +60,7 @@ impl Mount {
             catalog: None,
             handles: (0..64).map(|_| None).collect(),
             closed: [false; 4],
+            capture: None,
             diagnostics: None,
             output_left: 8 << 20,
         }
@@ -148,7 +150,10 @@ impl Mount {
                     Some(input) => input.read(buf),
                     None => io::stdin().read(buf),
                 },
-                (1, WRITE) => io::stdout().write(buf),
+                (1, WRITE) => match &mut self.capture {
+                    Some(bytes) => bytes.write(buf),
+                    None => io::stdout().write(buf),
+                },
                 (2, WRITE) => match &mut self.diagnostics {
                     Some(bytes) => bytes.write(buf),
                     None => io::stderr().write(buf),

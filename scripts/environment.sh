@@ -84,6 +84,12 @@ COMMANDS
     shell doc --format markdown source.watt --strict > "$work/guest.md"
     "$watt" doc bootstrap/source.watt --strict > "$work/reference.md"
     cmp "$work/guest.md" "$work/reference.md"
+    # Check every tool with the disk's own compiler, without a Node host.
+    shell index compiler.watt shell.watt tools.watt source.watt library.watt --json > "$work/index.json"
+    for name in compiler shell tools source library; do
+        digest=$(sha256sum "bootstrap/$name.watt" | cut -d' ' -f1)
+        grep -Fq "\"$name.watt\":\"$digest\"" "$work/index.json"
+    done
     shell test checks.watt --impl math.watt | grep -Fx 'PASS test_add#2 (1)'
     shell test --emit-wasm checks.watt -o checks.wasm
     "$watt" disk cat "$disk" checks.wasm > "$work/checks.wasm"

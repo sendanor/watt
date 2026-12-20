@@ -1631,3 +1631,117 @@ fn shared_review_matches_native_without_opening_imports_or_running_code() {
     shell(&p, &["review", "--root", "a", "--root", "b"], 2);
     shell(&p, &["review", "--json"], 2);
 }
+
+#[test]
+fn scoped_index_matches_the_reference_and_never_partially_publishes() {
+    let p = workspace("index", false);
+    for (name, source) in [
+        (
+            "src/main.watt",
+            include_str!("../examples/link/src/main.watt"),
+        ),
+        (
+            "lib/math.watt",
+            include_str!("../examples/link/lib/math.watt"),
+        ),
+        ("checks.watt", include_str!("../examples/agent/checks.watt")),
+    ] {
+        let path = format!("pkg/{name}");
+        p.put(&path, source);
+        put(&p, &path, source);
+    }
+    put(&p, "draft.wat", "(module");
+    let before = p.read("dev");
+    let list = shell(&p, &["index"], 0);
+    assert_eq!(list.lines().count(), 4);
+    assert!(list.starts_with("draft.wat  7 bytes  "));
+    let args = [
+        "index",
+        "--root",
+        "pkg",
+        "src/main.watt",
+        "--benchmark",
+        "checks.watt",
+        "--claims",
+        "lib/math.watt",
+    ];
+    let text = shell(&p, &args, 0);
+    assert_eq!(text, p.cli(&args, 0));
+    assert_eq!(
+        shell(
+            &p,
+            &[
+                "index",
+                "--root=pkg",
+                "src/main.watt",
+                "--claims=lib/math.watt",
+                "--benchmark=checks.watt"
+            ],
+            0
+        ),
+        text
+    );
+    let mut many = vec!["index", "--root=pkg"];
+    many.extend(["checks.watt"; 64]);
+    assert_eq!(shell(&p, &many, 0).lines().count(), 1);
+    many.push("checks.watt");
+    shell(&p, &many, 2);
+    let spec = text.split_whitespace().next().unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&p.cli(&[args.as_slice(), &["--json"]].concat(), 0)).unwrap();
+    let lines = format!(
+        "cd pkg\nindex --json src/main.watt {spec} lib/math.watt checks.watt checks.watt\n"
+    );
+    let actual: serde_json::Value = serde_json::from_str(&script(&p, &lines, 0)).unwrap();
+    assert_eq!(actual, json);
+    for name in [
+        "checks.watt@",
+        "checks.watt@bad",
+        "../draft.wat",
+        "/home/draft.wat",
+        "missing.wat",
+        "lib",
+        "src/main.watt",
+    ] {
+        let err = shell(&p, &["index", "--root", "pkg", "checks.watt", name], 2);
+        assert!(
+            !err.contains("checks.watt@") && !err.contains("wasm2-scalar"),
+            "{err}"
+        );
+    }
+    assert!(shell(
+        &p,
+        &["index", "--root", "pkg", spec, "src/main.watt@bad"],
+        2
+    )
+    .contains("PIN_MISMATCH"));
+    shell(&p, &["index", "draft.wat"], 2);
+    shell(&p, &["index", "--root", "missing"], 2);
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn index_discards_failed_record_and_join_snapshots() {
+    let p = workspace("index-abort", true);
+    put(&p, "a.watt", "(module)");
+    put(&p, "big.watt", &" ".repeat(1 << 20));
+    assert!(shell(&p, &["index", "big.watt", "a.watt"], 2).contains("exceeds 1 MiB"));
+    // A user can replace either pass on a developer disk. Each trap must
+    // abort the transaction, including an earlier edit in the same shell.
+    for pass in ["index_entry", "index_join"] {
+        let source = include_str!("../bootstrap/source.watt");
+        let body = source.replacen(
+            &format!("(call ${pass}"),
+            &format!("unreachable (call ${pass}"),
+            1,
+        );
+        assert_ne!(source, body);
+        command(&p, "source", &body);
+        let err = script(&p, "cp a.watt b.watt\nindex --json b.watt\n", 2);
+        assert!(
+            err.contains("command trapped") && !err.contains("wasm2-scalar"),
+            "{err}"
+        );
+        assert!(!p.0.join("dev/b.watt").exists());
+    }
+}

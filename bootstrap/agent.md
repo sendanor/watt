@@ -4,6 +4,21 @@ Use [MVP 9](https://wattlang.site/docs/agentic-compiler) when you want WATT to a
 
 Build the [Rust CLI](seed.md#build-c0) and install Node.js 24. The CLI embeds the adapter. It needs no npm packages. Only the optional authoring commands start Node. The examples below run from the repository root without an API key.
 
+## Index saved sources
+
+In Studio or the virtual shell, run `index` to list the saved sources below your working directory. Use `index --root /home` for the entire disk. The list includes unfinished files. It shows each relative path, byte count and SHA-256 digest. The native CLI requires named inputs.
+
+For a checked report, name every input including indirect imports. In a workspace containing the [linked example](../examples/link/src/main.watt), run these commands from its project folder.
+
+```sh
+watt index src/main.watt lib/math.watt
+watt index --json src/main.watt lib/math.watt
+```
+
+The first command prints `FILE@SHA256` and a symbol list for each file. Copy the full `FILE@SHA256` into a later command to require that revision. A stale pin or missing dependency stops the report. The JSON form includes **the complete saved source**. Review it before sharing. Neither shell runs the selected programs or contacts a provider.
+
+Use `--root DIR` to set the base directory. Supply up to 64 relative `.wat` or `.watt` paths. Each path component starts with an ASCII letter, digit or underscore. Subsequent characters may also include dots and hyphens. The command appends `--claims FILE` and `--benchmark FILE` in that order. Repeated paths keep their first position and must satisfy every pin. The native and virtual workspaces accept 1 MiB of selected source. Studio's [disk limits](../studio/README.md) also apply. The guest checks the [shared compiler profile](compatibility.md#shared-source-profile).
+
 ## Reuse a local function offline
 
 The [library](../examples/agent/math.watt) already exports `add`. The [independent suite](../examples/agent/checks.watt) checks two sums, including `add(2, 3) = 5`. Use a disposable project so you can inspect the resulting file.

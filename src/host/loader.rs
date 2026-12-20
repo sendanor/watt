@@ -3,6 +3,8 @@ use super::{execute, Command, Disk, Mount, Role, Workspace};
 use anyhow::{bail, ensure, Context, Result};
 use wasmtime::{Caller, Linker, Memory};
 
+mod index;
+
 const ABI: &str = "watt_host_v1";
 
 pub(super) fn allows(role: Role, module: &str, name: &str) -> bool {
@@ -136,6 +138,7 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
                 .unwrap_or_else(super::expression::failure);
             println!("{result}");
         }
+        ("index", [mode, root, selection]) => return index::run(mount, mode, root, selection),
         ("library", ops) => {
             let workspace = Workspace::Image(disk.clone());
             let module = std::path::Path::new("library.wasm");
@@ -454,7 +457,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
 
 pub(super) fn install(linker: &mut Linker<Command>, role: Role) -> Result<()> {
     match role {
-        Role::Plain | Role::Checker | Role::Inspector | Role::Library => {}
+        Role::Plain | Role::Checker | Role::Inspector | Role::Record | Role::Library => {}
         Role::Shell => {
             // Store-local counter, shared by every launch from this shell.
             linker.func_wrap(ABI, "launch", launch)?;

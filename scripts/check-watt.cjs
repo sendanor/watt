@@ -2,7 +2,7 @@
 const { execFileSync } = require("node:child_process")
 const assert = require("node:assert/strict")
 const { resolve } = require("node:path")
-const { mkdtempSync, rmSync } = require("node:fs")
+const { mkdtempSync, rmSync, writeFileSync } = require("node:fs")
 
 process.chdir(resolve(__dirname, ".."))
 const watt = process.env.WATT || "target/debug/watt"
@@ -64,5 +64,11 @@ for (const file of files) {
   assert.match(result, /^PASS coverage \d+\/\d+ lines, missing \[\]$/m, file)
   tested++
 }
-run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "bootstrap/source.watt", "bootstrap/library.watt", "--json")
+const inputs = files.filter(file => file.startsWith("bootstrap/"))
+const parts = inputs.map(file =>
+  run("run", "--wasi", "--root", ".", sourceTool, "--", "index-entry", file, "json", "")
+)
+writeFileSync(resolve(tmp, "parts"), parts.join(""))
+const report = run("run", "--wasi", "--root", tmp, sourceTool, "--", "index-join", "parts")
+assert.deepEqual(JSON.parse(report), JSON.parse(run("index", ...inputs, "--json")), "bootstrap index")
 console.log(`PASS checked ${files.length} sources and ran ${tested} test suites`)

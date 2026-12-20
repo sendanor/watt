@@ -60,7 +60,7 @@ Use [benchmarks and profiles](measure.md) to time exported functions, compare wo
 
 ## Draft a source change
 
-The [optional authoring agent](agent.md) runs for `index`, `explain`, `generate` and `optimize`. These commands and the full CLI test suite need Node.js 24. Accepted source builds offline with C0 alone.
+The [optional authoring agent](agent.md) runs for `index`, `explain`, `generate` and `optimize`. These native commands and the full CLI test suite need Node.js 24. Both WATT shells also provide a [guest index](agent.md#index-saved-sources) that runs without Node. Accepted source builds offline with C0 alone.
 
 ## Self-hosting
 

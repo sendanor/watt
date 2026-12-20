@@ -248,6 +248,9 @@ fn compiler_source_lines() -> Result<()> {
         run(numbers, &combined_numbers, status, Host::Normal)?;
     }
     let external = include_str!("../examples/agent/checks.watt");
+    let check = ["check", "input.watt", "-o", "output.wasm"];
+    run(external, &check, 0, Host::Normal)?;
+    run("(module)", &check, 0, Host::Normal)?;
     run(external, &tests, 0, Host::Normal)?;
     run(external, &build, 2, Host::Normal)?;
     let module = r#"(module (func (export "add") (param i32 i32) (result i32)
@@ -735,6 +738,41 @@ fn shell_and_tools_source_lines() -> Result<()> {
             ] {
                 assert!(String::from_utf8(run(&["repl", bad], "", 0)?)?.contains("diagnostic"));
             }
+            run(&["index"], "", 0)?;
+            run(&["index", "a.watt"], "", 0)?;
+            run(&["index", "a.watt", "--root=dir", "--claims=b.watt"], "", 0)?;
+            run(&[], &format!("index {}", "x".repeat(3575)), 2)?;
+            run(
+                &[
+                    "index",
+                    "a.watt",
+                    "--claims",
+                    "b.watt",
+                    "--benchmark",
+                    "c.watt",
+                    "--json",
+                    "--root",
+                    "dir",
+                    "--",
+                    "d.watt",
+                ],
+                "",
+                0,
+            )?;
+            for args in [
+                vec!["index", "--json"],
+                vec!["index", "a.watt", "--json", "--json"],
+                vec!["index", "--claims", "a", "--claims", "b"],
+                vec!["index", "--root", "a", "--root", "b"],
+                vec!["index", "--benchmark", "a", "--benchmark", "b"],
+                vec!["index", "--root", "--json"],
+                vec!["index", "--bad", "file"],
+                vec!["index", "--root"],
+                vec!["index", ""],
+                vec!["index", "a\nb"],
+            ] {
+                run(&args, "", 2)?;
+            }
             run(&["ls"], "", 0)?;
             let help = run(&["help"], "", 0)?;
             assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));
@@ -890,6 +928,22 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
         } else if name == "source.watt" {
             let file = dir.0.join("example");
+            fs::write(&file, "(module)")?;
+            let list = String::from_utf8(run(&["index-entry", "example", "list", ""], "", 0)?)?;
+            let pin = list.split_whitespace().last().unwrap();
+            let text = run(&["index-entry", "example", "text", pin], "", 0)?;
+            assert_eq!(text, format!("example@{pin} []\n").as_bytes());
+            run(&["index-entry", "example", "text", "bad"], "", 2)?;
+            run(&["index-entry", "example", "bad", ""], "", 2)?;
+            let record = run(&["index-entry", "example", "json", ""], "", 0)?;
+            fs::write(dir.0.join("parts"), record)?;
+            let index: serde_json::Value =
+                serde_json::from_slice(&run(&["index-join", "parts"], "", 0)?)?;
+            assert_eq!(index["entries"][0]["source"], "(module)");
+            for bad in ["only\n", "\n\n"] {
+                fs::write(dir.0.join("parts"), bad)?;
+                run(&["index-join", "parts"], "", 2)?;
+            }
             let rules = r#";; @coverageX
   ;; @coverage lines >= 00%
 (module $m

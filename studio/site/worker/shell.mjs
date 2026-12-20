@@ -2,6 +2,7 @@ import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
+import { indexSources } from "./index-sources.mjs";
 import { allowed } from "./access.mjs";
 
 const utf8 = new TextEncoder();
@@ -141,6 +142,10 @@ export async function shell(env, owner, body, modules) {
             "Cannot remove working directory.",
           );
           return { ...result, ...(await operate(env, owner, op, { path, revision }, modules)) };
+        }
+        if (op === "index") {
+          if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          return { ...result, output: indexSources(modules, disk, cwd, args) };
         }
         if (op === "library" && args.length > 1) {
           requireInput(!body.dirty || name !== "install", "Save edits before importing files.");

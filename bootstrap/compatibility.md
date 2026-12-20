@@ -6,6 +6,8 @@ The [numeric REPL](source-tools.md#evaluate-a-line) accepts flat and folded inst
 
 The [source tools](source-tools.md) compare `query`, `doc --format json` and `lint --format json` snapshots with the native versions across tracked files. Each tracked source also gets a [review report](source-tools.md#review-test-changes) from both implementations. The comparison includes the implementation digest, the raw declarations and their owners. The guest can inspect syntax before compilation. Run `check FILE` separately to test the guest compiler’s acceptance. External documentation, configurable roots and the complete native set of compiler diagnostics remain outside this comparison.
 
+The [source index](agent.md#index-saved-sources) uses the same revision, symbols, tasks and rules as `query` and `review`. The repository check compares the combined JSON report for all bootstrap programs against the native CLI. The shell tests also compare text output, source imports, pins and an independent suite. Files must compile with the selected guest compiler to appear in a checked report.
+
 ## Reproduce the comparison
 
 Build C0, then run these checks from the repository root with WABT 1.0.41 and Node.js 24 on PATH. The [offline build](seed.md#verify-and-rebuild) uses the same scripts after vendoring.

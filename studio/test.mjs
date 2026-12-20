@@ -942,6 +942,81 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert.equal((await cmd("mkdir src")).revision, 1);
 });
 
+test("index checks only selected saved sources and publishes complete reports", async () => {
+  const local = (action, params = {}) => post({ action, ...params }, "index");
+  const entries = [
+    ["pkg/src/main.watt", read("examples/link/src/main.watt", "utf8")],
+    ["pkg/lib/math.watt", read("examples/link/lib/math.watt", "utf8")],
+    ["pkg/test.watt", read("examples/agent/checks.watt", "utf8")],
+  ];
+  assert.equal((await local("install", { revision: 0, entries })).revision, 1);
+  const before = await local("workspace");
+  const cmd = (raw, cwd = "pkg") =>
+    local("shell", { raw, cwd, revision: 1, dirty: true });
+  const sha = await digest(entries[0][1]);
+  const list = (await cmd("index")).output;
+  assert.equal(list.trim().split("\n").length, 3);
+  assert(list.includes(" bytes  " + sha));
+  const spec = "src/main.watt@" + sha;
+  const text = await cmd("index " + spec + " lib/math.watt");
+  assert(text.output.startsWith(spec + " ["), text.error);
+  const result = await cmd(
+    "watt index --root=pkg --json --benchmark test.watt " +
+      "src/main.watt --claims=lib/math.watt " + spec,
+    "",
+  );
+  assert.equal(result.passed, true, result.error);
+  const report = JSON.parse(result.output);
+  assert.equal(report.pins["src/main.watt"], sha);
+  assert.deepEqual(
+    report.entries.map(({ file, source }) => ["pkg/" + file, source]),
+    entries,
+  );
+  assert.deepEqual(report.entries[0].rules.dependencies, ["../lib/math.watt"]);
+  for (const arg of [
+    "src/main.watt",
+    "../main.watt",
+    "missing.watt",
+    "test.watt@",
+    "test.watt@bad",
+    "test.watt@a@b",
+    "test.watt@abc test.watt@bad",
+    "--root missing",
+    "--json --json",
+  ]) {
+    const failed = await cmd("index test.watt " + arg);
+    assert(failed.error && !failed.output, arg);
+    if (arg.includes("@")) assert.match(failed.error, /PIN_MISMATCH/);
+  }
+  assert.deepEqual(await local("workspace"), before);
+});
+
+test("a private toolset indexes the entire bootstrap across the per-call output limit", async () => {
+  const folder = "watt/bootstrap";
+  const local = (action, params) => post({ action, ...params }, "big-index");
+  const names = ["compiler", "shell", "source", "tools", "library"].map(
+    (name) => name + ".watt",
+  );
+  const entries = names.map((name) => [
+    folder + "/" + name,
+    read("bootstrap/" + name, "utf8"),
+  ]);
+  assert.equal((await local("install", { revision: 0, entries })).revision, 1);
+  const active = await local("set_toolset", { revision: 1, folder });
+  assert.equal(active.revision, 2, active.error);
+  const result = await local("shell", {
+    raw: "index --json --root " + folder + " " + names.join(" "),
+    revision: 2,
+  });
+  assert.equal(result.passed, true, result.error);
+  assert(Buffer.byteLength(result.output) > 1 << 20);
+  const report = JSON.parse(result.output);
+  assert.deepEqual(report.entries.map((entry) => entry.file), names);
+  for (const entry of report.entries)
+    assert.equal(report.pins[entry.file], await digest(entry.source));
+  assert.equal((await local("workspace")).revision, 2);
+});
+
 test("previously pinned tools retain only the original two compiler grants", () => {
   const shell = read("bootstrap/shell.watt", "utf8");
   // Model the previous shell ABI using the current suite-only path.
@@ -978,6 +1053,12 @@ test("previously pinned tools retain only the original two compiler grants", () 
   assert.equal(plan("test a.wasm --target b.watt").calls[0][1][1], "build");
   assert.equal(plan("help").calls.length, 0);
   assert.equal(plan("repl i32.const 5").calls[0][1][0], "eval");
+  const oldShell = profile.shell;
+  profile.shell = "";
+  assert.deepEqual(plan("index a.watt").calls, [
+    [3, ["index", "text", ".", "a.watt"]],
+  ]);
+  profile.shell = oldShell;
   profile.repl = true;
   profile.inspect = true;
   profile.shell = asTool(older.replace("0x0029290a", "10537"));

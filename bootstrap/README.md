@@ -27,6 +27,7 @@ The last command prints `Hello world!` and a newline.
 ## Guest commands
 
 - `build SOURCE -o MODULE.wasm` emits production code.
+- `check SOURCE -o TEMP.wasm` emits a disposable module or standalone numeric suite for the [source index](agent.md#index-saved-sources). The host validates the bytes and discards them.
 - `target SOURCE -o TEMP.wasm` builds an implementation for independent tests. It retains any required coverage minimum. The shell uses this command only for temporary builds.
 - `cover SOURCE -o COPY.wasm` adds [line probes](compatibility.md#line-coverage) for the test runner. For a complete measurement, use `test SOURCE --coverage` in the shell.
 - `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON] [--suite FILE]` emits a separate numeric suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it. If the suite has a minimum, supply the source with `--target SOURCE` instead.
