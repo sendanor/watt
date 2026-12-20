@@ -44,11 +44,13 @@ Keep both successful and rejected cases in CLI and Studio tests. Remove the corr
 
 ## Studio counter collection
 
-The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection and [pprof export](../bootstrap/measure.md#export-a-counter-profile). The [guest source map](../bootstrap/measure.md#guest-source-map) covers explicit Wasm opcodes, generated bounds checks, record accesses and immutable bindings in entry files and linked sources. The local virtual shell passes sampled stacks to the WATT driver for attribution and pprof encoding. Studio lacks a timed stack interrupt. CPU stack sampling in Studio remains open.
+The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection and [pprof export](../bootstrap/measure.md#export-a-counter-profile). The [guest source map](../bootstrap/measure.md#guest-source-map) covers explicit Wasm opcodes, generated bounds checks, record accesses and immutable bindings in entry files and linked sources. The local virtual shell passes sampled stacks to the WATT driver for attribution and pprof encoding. Studio uses [cooperative sampling](../bootstrap/measure.md#studio-stack-sampling). Remapping element segments remains open.
 
 The runtime input contains Wasm bytes followed by a UTF-8 export name, at most 1 MiB combined. Call `profile(binary_size, iterations, prefix_length)` for a no-argument i32 export. A zero prefix length disables counter collection. The counted copy uses the [driver's namespace](../bootstrap/measure.md#portable-instruction-counters). Time only `profile_run()`. Preparation and execution each return zero on success or the byte length of a JSON error on failure. After successful execution, call `profile_finish()` once to collect counters and consume the instance. Its return value is the JSON byte length. Read the bytes at `output()`. A failed run discards its state.
 
-Each binary gets a separate instance with a two-million-unit fuel budget shared across 1 to 100 calls. Instrumentation consumes fuel too. Discard both runs on failure or mismatched return values. The [offline tests](test.mjs) exercise this boundary without exposing a new network endpoint.
+Prefix value 2 selects the private trace copy. Only this copy can emit `watt.tick` events. On a full batch `profile_run()` returns -1 to the Worker. Read `trace_length()` i32 events at `trace_events()` before resuming with `profile_run()`. A pause preserves the fuel budget. The Worker feeds complete batches to WATT for stack reconstruction and uses the host clock to request snapshots. A final partial batch has no pause and contributes no sample. Finish only after all iterations return. Compare every result against the unmodified program.
+
+Each binary gets a separate instance with a two-million-unit fuel budget shared across 1 to 100 calls. Instrumentation consumes fuel too. Discard all runs on failure or mismatched return values. The [offline tests](test.mjs) exercise this boundary without exposing a new network endpoint.
 
 ## Migration goal and definition of done
 

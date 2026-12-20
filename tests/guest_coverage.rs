@@ -1712,7 +1712,65 @@ fn measurement_driver_source_lines() -> Result<()> {
             "{at}"
         );
     }
+    let capture = driver.get_typed_func::<(u32, u32), u32>(&mut store, "capture")?;
+    for bad in [32768, 32769] {
+        assert!(capture.call(&mut store, (bad, 1)).is_err());
+    }
+    for i in 0..70 {
+        assert_eq!(capture.call(&mut store, (16384 + i, 0))?, 0);
+    }
+    assert_eq!(capture.call(&mut store, (3, 1))?, 64);
+    assert_eq!(&arena.data(&store)[..8], &[3, 0, 0, 0, 69, 0, 0, 0]);
+    for _ in 0..70 {
+        assert_eq!(capture.call(&mut store, (32768, 1))?, 0);
+    }
+    assert_eq!(capture.call(&mut store, (3, 1))?, 1);
+    let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
+    let recursive = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1)
+        (func $down (param i32) (result i32)
+          local.get 0 if
+            local.get 0 i32.const 1 i32.sub call $down return
+          end i32.const 42)
+        (func (export "main") (result i32) i32.const 2 call $down))"#,
+    )?;
+    arena.write(&mut store, 0, &recursive)?;
+    let length = trace.call(&mut store, recursive.len() as u32)? as usize;
+    let traced = Module::new(&engine, &arena.data(&store)[2097152..2097152 + length])?;
+    let mut observer = Store::new(&engine, Vec::<i32>::new());
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap(
+        "watt",
+        "tick",
+        |mut caller: wasmtime::Caller<'_, Vec<i32>>, id: i32| {
+            caller.data_mut().push(id);
+        },
+    )?;
+    let copy = linker.instantiate(&mut observer, &traced)?;
+    assert!(copy.get_memory(&mut observer, "memory").is_some());
+    assert_eq!(
+        copy.get_typed_func::<(), i32>(&mut observer, "main")?
+            .call(&mut observer, ())?,
+        42
+    );
+    assert_eq!(
+        observer.data(),
+        &[
+            8, 16393, 0, 1, 2, 3, 4, 16389, 0, 1, 2, 3, 4, 16389, 0, 1, 7, 32768, 6, 32768, 6,
+            32768
+        ]
+    );
+    assert_eq!(&arena.data(&store)[..recursive.len()], recursive);
+    for text in [
+        r#"(module (func $f nop) (start $f))"#,
+        r#"(module (table 1 funcref) (func $f nop) (elem (i32.const 0) $f))"#,
+    ] {
+        let bytes = wat::parse_str(text)?;
+        arena.write(&mut store, 0, &bytes)?;
+        assert!(trace.call(&mut store, bytes.len() as u32).is_err());
+    }
     for text in [
         include_str!("../examples/measure/profile.watt"),
         r#"(module (func nop))"#,

@@ -201,6 +201,28 @@ fn fresh(
     module: &Module,
     fuel: u64,
 ) -> Result<Session, Box<dyn std::error::Error>> {
+    instantiate(engine, module, fuel, false)
+}
+
+// A resumable host error transfers a full batch back to the Worker.
+fn record_event(event: i32) -> Result<(), wasmi::Error> {
+    EVENTS.with_borrow_mut(|events| {
+        events.push(event);
+        if events.len() == 64 {
+            return Err(wasmi::Error::new("Trace batch"));
+        }
+        Ok(())
+    })
+}
+
+// Only the private trace copy gets a write-only event sink. The production
+// instance must have already passed the closed-module check.
+fn instantiate(
+    engine: &Engine,
+    module: &Module,
+    fuel: u64,
+    trace: bool,
+) -> Result<Session, Box<dyn std::error::Error>> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(8 << 20)
         .table_elements(4096)
@@ -211,7 +233,10 @@ fn fresh(
     let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
     store.set_fuel(fuel)?;
-    let linker = Linker::new(engine);
+    let mut linker = Linker::new(engine);
+    if trace {
+        linker.func_wrap("watt", "tick", record_event)?;
+    }
     let instance = linker
         .instantiate(&mut store, module)?
         .ensure_no_start(&mut store)?;
@@ -221,6 +246,7 @@ fn fresh(
 // Keep preparation and counter extraction outside the timed interval.
 // The private session is single-use, including on traps and invalid loads.
 struct Profile {
+    paused: Option<wasmi::TypedResumableCallHostTrap<i32>>,
     store: Store<wasmi::StoreLimits>,
     instance: wasmi::Instance,
     module: Module,
@@ -231,6 +257,7 @@ struct Profile {
 }
 
 thread_local! {
+    static EVENTS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
 }
 
@@ -247,10 +274,11 @@ fn profile_error(error: impl std::fmt::Display) -> usize {
 #[no_mangle]
 pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize {
     PROFILE.take();
+    EVENTS.with_borrow_mut(Vec::clear);
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         if size > bytes.len()
             || !(1..=100).contains(&iterations)
-            || !(prefix == 0 || (6..=16384).contains(&prefix))
+            || !(prefix == 0 || prefix == 2 || (6..=16384).contains(&prefix))
         {
             return Err("Invalid profile request".into());
         }
@@ -259,9 +287,10 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
         config.consume_fuel(true);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, binary)?;
-        let (store, instance, _) = fresh(&engine, &module, 2_000_000)?;
+        let (store, instance, _) = instantiate(&engine, &module, 2_000_000, prefix == 2)?;
         let call = instance.get_typed_func::<(), i32>(&store, std::str::from_utf8(name)?)?;
         Ok(Profile {
+            paused: None,
             store,
             instance,
             module,
@@ -280,11 +309,51 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
     }
 }
 
+// The host copies this batch before resuming. No allocation or guest
+// execution occurs between reading its length and accessing the pointer.
+#[no_mangle]
+pub extern "C" fn trace_length() -> usize {
+    EVENTS.with_borrow(Vec::len)
+}
+
+#[no_mangle]
+pub extern "C" fn trace_events() -> *const i32 {
+    EVENTS.with_borrow(|events| events.as_ptr())
+}
+
+// The only possible resumable host error is a full event batch. Never
+// replenish fuel on a pause or resume a guest trap.
+fn trace_run(mut session: Profile) -> usize {
+    use wasmi::TypedResumableCall;
+    EVENTS.with_borrow_mut(Vec::clear);
+    while session.results.len() < session.iterations as usize {
+        let result = match session.paused.take() {
+            Some(pause) => pause.resume(&mut session.store, &[]),
+            None => session.call.call_resumable(&mut session.store, ()),
+        };
+        match result {
+            Ok(TypedResumableCall::Finished(value)) => session.results.push(value),
+            Ok(TypedResumableCall::HostTrap(pause)) => {
+                session.paused = Some(pause);
+                PROFILE.set(Some(session));
+                return usize::MAX;
+            }
+            Ok(TypedResumableCall::OutOfFuel(_)) => return profile_error("Trace fuel exhausted"),
+            Err(error) => return profile_error(error),
+        }
+    }
+    PROFILE.set(Some(session));
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn profile_run() -> usize {
     let Some(mut session) = PROFILE.take() else {
         return profile_error("Missing profile");
     };
+    if session.prefix == 2 && session.results.len() < session.iterations as usize {
+        return trace_run(session);
+    }
     if !session.results.is_empty() {
         return profile_error("Profile already executed");
     }
@@ -307,14 +376,15 @@ pub extern "C" fn profile_finish() -> usize {
             module,
             instance,
             results,
+            iterations,
             prefix,
             ..
         } = PROFILE.take().ok_or("Missing profile")?;
-        if results.is_empty() {
+        if results.len() != iterations as usize {
             return Err("Profile was not executed".into());
         }
         let mut counters = std::collections::BTreeMap::new();
-        if prefix != 0 {
+        if prefix >= 6 {
             let namespace = format!("__watt{}_", "x".repeat(prefix - 6));
             for export in module.exports() {
                 if let Some(key) = export.name().strip_prefix(&namespace) {
@@ -349,6 +419,23 @@ fn isolated_profiles() {
         }
         OUTPUT.with_borrow(|out| serde_json::from_str::<serde_json::Value>(out).unwrap())
     };
+    let traced = r#"(import "watt" "tick" (func $t (param i32)))
+        (func (export "main") (result i32) i32.const 5 call $t i32.const 42)"#;
+    assert!(run_profile(traced, 1, 0)["error"].is_string());
+    run_profile(traced, 100, 2);
+    assert_eq!(trace_length(), 64);
+    assert!(!trace_events().is_null());
+    assert_eq!(profile_run(), 0);
+    assert_eq!(trace_length(), 36);
+    assert_ne!(profile_finish(), 0);
+    assert!(OUTPUT.with_borrow(|s| s.contains("[42,42")));
+    run_profile(traced, 100, 2);
+    assert_ne!(profile_finish(), 0);
+    assert_ne!(profile_run(), 0);
+    for body in ["unreachable", "(loop br 0) unreachable"] {
+        let source = format!("(func (export \"main\") (result i32) {body})");
+        assert!(run_profile(&source, 1, 2)["error"].is_string());
+    }
     let body = r#"(global $g (export "__watt_hits_9") (mut i64) (i64.const 0))
         (func (export "main") (result i32)
           global.get $g i64.const 1 i64.add global.set $g global.get $g i32.wrap_i64)"#;

@@ -20,10 +20,11 @@ export function readLocations(measure, mapped) {
 
 // Instantiate only the bundled driver and interpreter in the Worker.
 // The interpreter validates and executes both binaries without capabilities.
-export function collectCounters(modules, binary, name, iterations) {
+export function collectCounters(modules, binary, name, iterations, requested = false) {
   const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
   const label = new TextEncoder().encode(name);
-  function run(code, prefix) {
+  const stacks = [];
+  function run(code, prefix, sampler) {
     const size = code.length + label.length;
     if (size > 1048576) throw Error("Profile input exceeds 1 MiB.");
     const start = vm.prepare(size);
@@ -34,7 +35,24 @@ export function collectCounters(modules, binary, name, iterations) {
     let elapsed = null;
     if (!length) {
       const before = performance.now();
-      length = vm.profile_run();
+      let next = before + 0.2;
+      do {
+        length = vm.profile_run();
+        if (sampler && length === -1) {
+          // Wasmi pauses before the last operation in each full batch.
+          // Never fabricate missed samples or count a return as a leaf.
+          const now = performance.now();
+          const events = new Int32Array(vm.memory.buffer, vm.trace_events(), vm.trace_length());
+          for (let i = 0; i < events.length; ++i) {
+            const due = i === events.length - 1 && now >= next && stacks.length < 4096;
+            const depth = sampler.capture(events[i], Number(due));
+            if (depth) {
+              stacks.push(Array.from(new Uint32Array(sampler.memory.buffer, 0, depth)));
+              next = now + 0.2;
+            }
+          }
+        }
+      } while (length === -1);
       const ns = Math.round((performance.now() - before) * 1e6);
       if (Number.isSafeInteger(ns) && ns > 0) elapsed = ns;
       if (!length) length = vm.profile_finish();
@@ -62,8 +80,41 @@ export function collectCounters(modules, binary, name, iterations) {
   });
   const instrumented_ns = measured.elapsed;
   const instrumented_ratio = plain_ns && instrumented_ns ? instrumented_ns / plain_ns : null;
-  return { results, sites, instrumented, timing: { plain_ns, instrumented_ns, instrumented_ratio,
-    sampled_ns: null, sampled_ratio: null } };
+  const cpu = { requested, enabled: false, period_us: 200, stacks, samples: 0,
+    unattributed: 0, sample_limit_reached: false };
+  const timing = { plain_ns, instrumented_ns, instrumented_ratio, sampled_ns: null, sampled_ratio: null };
+  const report = { results, sites, instrumented, timing, cpu };
+  if (!requested) return report;
+  const sampler = new WebAssembly.Instance(modules.measure).exports;
+  const memory = new Uint8Array(sampler.memory.buffer);
+  memory.set(binary);
+  let length;
+  try {
+    length = sampler.trace(binary.length);
+  } catch {
+    // A module with element segments cannot safely shift function indices.
+    return report;
+  }
+  const sampled = run(memory.subarray(2097152, 2097152 + length), 2, sampler);
+  if (results.some((n, i) => sampled.results[i] !== n)) throw Error("Sampled results differ.");
+  cpu.enabled = true;
+  cpu.samples = stacks.length;
+  cpu.sample_limit_reached = stacks.length === 4096;
+  timing.sampled_ns = sampled.elapsed;
+  timing.sampled_ratio = plain_ns && sampled.elapsed ? sampled.elapsed / plain_ns : null;
+  const words = new Uint32Array(memory.buffer);
+  let end = 0;
+  for (const stack of stacks) {
+    words[end++] = stack.length;
+    words.set(stack, end);
+    end += stack.length;
+  }
+  cpu.unattributed = sampler.attribute(end * 4, sites.length, stacks.length);
+  sites.forEach((site, i) => {
+    site.exclusive = words[524288 + 3 * i];
+    site.inclusive = words[524289 + 3 * i];
+  });
+  return report;
 }
 
 // Adapt trusted runtime observations to the WATT measurement ABI. Use a

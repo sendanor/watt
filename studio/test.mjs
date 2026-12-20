@@ -1321,6 +1321,42 @@ test("typed operations preserve source locations for generated instructions", as
   }
 });
 
+test("Studio samples recursive WATT calls only at timed interpreter pauses", async t => {
+  let clock = 0;
+  let moving = true;
+  t.mock.method(performance, "now", () => moving ? ++clock : clock);
+  const source = `(module
+    (func $down (param i32) (result i32)
+      (if (local.get 0) (then (return (call $down (i32.sub (local.get 0) (i32.const 1))))))
+      (i32.const 42))
+    (func (export "main") (result i32) (call $down (i32.const 32))))`;
+  const binary = compile(modules.compiler, { "main.watt": source }, "main.watt");
+  const sample = () => collectCounters(modules, binary, "main", 2, true);
+  const report = sample();
+  assert.deepEqual(report.results, [42, 42]);
+  assert.ok(report.cpu.samples >= 2);
+  assert.ok(report.cpu.stacks.some(stack => stack.length > 2));
+  assert.equal(report.sites.reduce((n, site) => n + site.exclusive, 0), report.cpu.samples);
+  for (const [id, site] of report.sites.entries()) {
+    assert.equal(site.inclusive, report.cpu.stacks.filter(s => s.includes(id)).length);
+  }
+  assert.equal(collectCounters(modules, binary, "main", 2).cpu.samples, 0);
+  const owner = "profile-trace";
+  await post({ action: "install", entries: [["recur.watt",source]], revision: 0 }, owner);
+  const saved = await post({ action: "shell", raw: "profile recur.watt --iterations 2 --json --pprof sample.pb", revision: 1 }, owner);
+  assert.ok(saved.output, saved.error);
+  const json = JSON.parse(saved.output);
+  assert.deepEqual(json.cpu.stacks, report.cpu.stacks);
+  assert.equal(json.timing.sampled_ratio > 0, true);
+  assert.ok(!json.unavailable.includes("cpu_samples"));
+  assert.ok(Buffer.from(saved.download.wasm, "base64").includes("samples"));
+  moving = false;
+  assert.equal(sample().cpu.samples, 0);
+  const table = compile(modules.compiler, { "main.watt":
+    '(module (table 1 funcref) (elem (i32.const 0) $f) (func $f (export "main") (result i32) (i32.const 8)))' }, "main.watt");
+  assert.equal(collectCounters(modules, table, "main", 1, true).cpu.enabled, false);
+});
+
 test("the shared profile command counts source and binary instructions and saves only successful reports", async t => {
   let tick = 0;
   t.mock.method(performance, "now", () => tick ? ++tick : 1);
@@ -1338,7 +1374,7 @@ test("the shared profile command counts source and binary instructions and saves
   assert.match((await cmd("profile count.watt --no-sampling")).output, /sampling disabled/);
   const automatic = JSON.parse((await cmd("profile count.watt --json")).output);
   assert.equal(automatic.cpu.requested, true);
-  assert.equal(automatic.cpu.enabled, false);
+  assert.equal(automatic.cpu.enabled, true);
   assert.ok(automatic.unavailable.includes("cpu_samples"));
   assert.deepEqual(report.results, [1, -1]);
   assert.equal(report.instructions, 4);

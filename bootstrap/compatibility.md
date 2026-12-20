@@ -82,7 +82,7 @@ The [native CLI](contracts.md) also supports contracts, generated cases and repo
 
 The [MVP 7 checker](proof.md) runs in the Rust CLI. C3 still compiles the shared WAT profile. The compatibility script builds the same identity function with C3 and WABT and checks each final artifact against the same external contract. Certificates bind to the exact bytes produced by each assembler.
 
-The virtual shell and Studio use the same WATT measurement driver. Check the fixture results, workload and harness digests, seed and checksums across hosts. A given target can have different runtime costs in Wasmtime and Wasmi. Compare timings only within the same environment. Both shells [compare baselines and recheck saved samples](measure.md#recheck-or-compare-in-either-shell). Profiling still requires the Rust CLI.
+The virtual shell and Studio use the same WATT measurement driver. Check the fixture results, workload and harness digests, seed and checksums across hosts. A given target can have different runtime costs in Wasmtime and Wasmi. Compare timings only within the same environment. Both shells [compare baselines and recheck saved samples](measure.md#recheck-or-compare-in-either-shell). Both shells produce [profiles](measure.md#portable-instruction-counters) and pprof files. Wasmtime samples the original binary at epoch interrupts. Studio samples a private trace copy at interpreter pauses. Compare deterministic counts across hosts and interpret sampled stacks within their own environment.
 
 C3 provides a separate [mapped build](measure.md#guest-source-map) for source profiles. C0 collects locations internally. Both shells keep maps out of production binaries and report original byte offsets. Binary profiles keep offsets without inferring a source path.
 

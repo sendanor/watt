@@ -170,7 +170,8 @@ export async function shell(env, owner, body, modules) {
               : readLocations(modules.measure, compileWith(modules, toolset,
               ["compiler.wasm", "mapped", pathOf(input), "-o", "work.wasm"], sources, ["work.wasm"],
               program ? binary(resolve(program)) : undefined).writes.get("work.wasm"));
-            const { results, sites, instrumented, timing } = collectCounters(modules, bytes, entry, Number(count));
+            const requested = sampling === "";
+            const { results, sites, instrumented, timing, cpu } = collectCounters(modules, bytes, entry, Number(count), requested);
             for (const site of sites) {
               Object.assign(site, locations.get(site.offset) ?? { file: "", line: 0, column: 0 });
             }
@@ -182,12 +183,10 @@ export async function shell(env, owner, body, modules) {
             }
             const wasm_sha256 = await digest(bytes);
             const instrumented_sha256 = await digest(instrumented);
-            // The interpreter exposes no timed stack interrupt. Preserve
-            // the request separately from the capability actually used.
-            const requested = sampling === "";
             const data = { wasm_sha256, instrumented_sha256, export: entry, results, timing, instructions,
-              growth_bytes, sites, cpu: { requested, enabled: false, samples: 0, stacks: [], unattributed: 0, sample_limit_reached: false },
-              unavailable: sites.some(s => !s.line) ? ["cpu_samples", "source_locations"] : ["cpu_samples"] };
+              growth_bytes, sites, cpu, unavailable: [] };
+            if (!cpu.samples) data.unavailable.push("cpu_samples");
+            if (sites.some(s => !s.line)) data.unavailable.push("source_locations");
             if (timing.instrumented_ratio === null) data.unavailable.push("timing");
             if (pb) {
               const mapped = sites.map(site => ({ ...site,
@@ -198,7 +197,7 @@ export async function shell(env, owner, body, modules) {
             }
             const json = JSON.stringify(data);
             const output = format === "json" ? json :
-              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${requested ? "unavailable" : "disabled"}`;
+              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}`;
             // Stage both artifacts in one revision, even if only pprof was requested.
             report = { path, json, output, passed: true };
             if (pb && !path) Object.assign(result, await commit(env.DB, owner, disk));
