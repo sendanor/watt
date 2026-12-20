@@ -126,6 +126,15 @@ src=examples/square/square.watt
 
 Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs, expected values, source locations and hashes of both modules.
 
+In [Studio](https://studio.wattlang.site/) or the [virtual shell](bootstrap/mvp2.md), produce both files and run the tests in one command. With a tested `main.watt`, try the following.
+
+```sh
+test main.watt app.wasm tests.wasm report.json
+test tests.wasm --target app.wasm
+```
+
+The first command compiles the source once. The second runs the saved suite without compiling anything. To save only the suite, use `test --emit-wasm main.watt -o tests.wasm`.
+
 ## Catch a faulty implementation
 
 The [percentage tests](examples/contracts/percentage-tests.watt) generate inputs from seed 42 and compute the expected answers independently. Run the same suite twice.

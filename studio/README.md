@@ -41,6 +41,8 @@ cat report.json
 
 Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
 
+The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
+
 Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for the CLI version. Try `generate --help` to inspect the syntax without sending a request to a provider. If you mistype a command, check the suggestion before entering it yourself.
 
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file.
@@ -56,6 +58,8 @@ The local host can launch WASI children from a mounted disk. Studio runs bundled
 3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its storage quota. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
 
 The profile covers the library command, shell, file tools, formatter, linter, documentation generator and compiler used for editor builds, runs, tests and MCP compilation. The bundled shell independently checks the exact launch sequence. A custom shell can change help and output. New host actions or different argument lists require a trusted host update. The REPL and AI draft checks retain the bundled compiler. The settings and provider controls remain on the host.
+
+Older profiles keep their original two compiler calls until you update both `compiler.watt` and `shell.watt` and reactivate the toolset. The startup check requires the [paired test command](../bootstrap/README.md#guest-commands) for new profiles. An incompatible update leaves the previous selection intact.
 
 Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler, library command and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. This is separate from the smaller limits on scalar programs.
 
@@ -136,6 +140,8 @@ node studio/stage.mjs target/sites/watt-studio
 studio/check.sh
 (cd target/sites/watt-studio && node node_modules/typescript/bin/tsc --noEmit)
 ```
+
+To compare separate and paired compilation, run `node studio/bench-compiler.mjs > target/compiler-samples.csv` after staging. Each mode gets 15 fresh Node processes per example. The script compares the first invocation and the average time per compilation in a batch of 16 after six warmups. It checks both binaries against the other mode. Timings exclude process startup, loading the compiler, running the generated tests, storage and network requests.
 
 The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [WATT prompt command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The WATT compiler builds `watt.wasm`, `tools.wasm`, `source.wasm` and `library.wasm` from the workspace sources during staging. The browser UI and the Sites host adapter use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
 

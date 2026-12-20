@@ -327,9 +327,7 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
         }
         Ok(mount.disk)
     };
-    disk = run(disk, &["build", source, "-o", &output])?;
-    let wasm = disk.get(&output)?.to_vec();
-    validate(&wasm)?;
+    // Keep the implementation and test report tied to one source traversal.
     let tests = if cases {
         disk = run(
             disk,
@@ -339,14 +337,19 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
                 source,
                 "-o",
                 &suite,
+                "--module",
+                &output,
                 "--report",
                 &report,
             ],
         )?;
         serde_json::from_slice::<crate::suite::Report>(disk.get(&report)?)?.tests
     } else {
+        disk = run(disk, &["build", source, "-o", &output])?;
         Vec::new()
     };
+    let wasm = disk.get(&output)?.to_vec();
+    validate(&wasm)?;
     Ok(crate::compiler::Build {
         benchmarks: vec![],
         code_sha256: format!("{:x}", Sha256::digest(&wasm)),

@@ -176,7 +176,7 @@ export async function operate(env, owner, name, args, modules) {
     // compiler. It cannot change the active toolset or persist a binary.
     const override =
       args.compiler === undefined ? undefined : compile(modules.compiler, files, pathOf(args.compiler));
-    const binary = build(modules, disk.toolset, files, path, false, override);
+    const { binary, suite } = build(modules, disk.toolset, files, path, name === "test", override);
     if (name === "check") return { output: "OK · " + binary.length + " bytes", passed: true };
     if (name === "build")
       return {
@@ -185,7 +185,6 @@ export async function operate(env, owner, name, args, modules) {
         bytes: binary.length,
         wasm: btoa(Array.from(binary, (v) => String.fromCharCode(v)).join("")),
       };
-    const suite = name === "test" ? build(modules, disk.toolset, files, path, true, override) : undefined;
     const output = invoke(modules.runtime, binary, suite, command);
     return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
   } catch (e) {

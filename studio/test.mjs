@@ -7,6 +7,7 @@ import { readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, compile, executeWasi } from "./site/worker/wasm.mjs";
+import { build, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
@@ -911,6 +912,99 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert((await cmd("exec tools.wasm cp main.watt main.watt")).error);
   assert.deepEqual((await cmd("library")).intent, ["library"]);
   assert.equal((await cmd("mkdir src")).revision, 1);
+});
+
+test("previously pinned tools retain only the original two compiler grants", () => {
+  const shell = read("bootstrap/shell.watt", "utf8");
+  // Model the previous shell ABI using the current suite-only path.
+  const older = shell.replace(
+    "    (i32.store (i32.const 6004) (i32.const 4260))",
+    `    (if (local.get $out)
+      (then
+        (call $build (local.get $src) (local.get $out))
+        (call $test (local.get $src) (i32.const 0) (local.get $suite) (local.get $report))
+        (i32.store (i32.const 6024) (local.get $out))
+        (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020))
+        (return)))
+    (i32.store (i32.const 6004) (i32.const 4260))`,
+  );
+  const asTool = (source) =>
+    encode(compile(modules.compiler, { "tool.watt": source }, "tool.watt"));
+  const profile = {
+    shell: asTool(older),
+    compiler: asTool(read("bootstrap/compiler.watt", "utf8")),
+  };
+  const plan = (raw) => dispatch(modules, profile, ["watt.wasm"], raw + "\n");
+  assert.equal(plan("test a.watt a.wasm b.wasm r.json").calls.length, 3);
+  assert.equal(plan("test a.watt").calls.length, 3);
+  assert.equal(plan("run a.watt").calls.length, 2);
+  assert.equal(plan("help").calls.length, 0);
+  const files = { "a.watt": read("examples/square/square.watt", "utf8") };
+  assert.deepEqual(
+    build(modules, profile, files, "a.watt", true),
+    build(modules, null, files, "a.watt", true),
+  );
+  profile.shell = asTool(older.replace("out.wasm", "bad.wasm"));
+  assert.throws(() => plan("test a.watt"), /differ from trusted CLI/);
+});
+
+test("one compilation produces a reusable suite, matching binary and report", async () => {
+  const owner = "paired";
+  const cmd = (raw, revision) =>
+    post({ action: "shell", raw, revision }, owner);
+  const test = "test main.watt app.wasm cases.wasm report.json";
+  const { calls } = dispatch(modules, null, ["watt.wasm"], test + "\n");
+  assert.deepEqual(calls, [
+    [
+      0,
+      [
+        "compiler.wasm",
+        "test",
+        "--emit-wasm",
+        "main.watt",
+        "-o",
+        "cases.wasm",
+        "--module",
+        "app.wasm",
+        "--report",
+        "report.json",
+      ],
+    ],
+    [2, ["cases.wasm", "app.wasm"]],
+  ]);
+  assert.equal((await cmd(test, 0)).revision, 1);
+  const suite = await cmd(
+    "test -o reuse.wasm main.watt --report check.json --emit-wasm",
+    1,
+  );
+  assert.equal(suite.download.path, "reuse.wasm");
+  const { artifacts } = await post({ action: "workspace" }, owner);
+  assert.equal(suite.download.wasm, artifacts["cases.wasm"]);
+  assert.equal(artifacts["report.json"], artifacts["check.json"]);
+  const report = JSON.parse((await cmd("cat report.json", 2)).output);
+  for (const [file, hash] of [
+    ["cases.wasm", report.suite_sha256],
+    ["app.wasm", report.implementation_sha256],
+  ]) {
+    const bytes = Buffer.from(artifacts[file], "base64");
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    assert.equal(Buffer.from(digest).toString("hex"), hash);
+  }
+  assert.match(
+    (await cmd("test reuse.wasm --target app.wasm", 2)).output,
+    /PASS test_square/,
+  );
+  for (const raw of [
+    "test --emit-wasm main.watt -o cases.wasm -o extra.wasm",
+    "test --emit-wasm main.watt -o cases.wasm --report app.wasm",
+    "test main.watt app.wasm ./app.wasm",
+    "test main.watt app.wasm cases.wasm --report one.json --report two.json",
+    "test main.watt --target app.wasm --emit-wasm",
+  ])
+    assert((await cmd(raw, 2)).error, raw);
+  const unchanged = await post({ action: "workspace" }, owner);
+  assert.equal(unchanged.revision, 2);
+  assert.deepEqual(unchanged.artifacts, artifacts);
 });
 
 test("shared WATT CLI builds and tests programs, preserving disk artifacts across requests", async () => {

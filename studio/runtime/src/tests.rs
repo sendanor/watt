@@ -103,6 +103,42 @@ fn tool(
 }
 
 #[test]
+fn private_compiler_must_return_both_modules_and_only_named_outputs() {
+    let compiler = include_str!("../../../bootstrap/compiler.watt");
+    let args = [
+        "c",
+        "test",
+        "--emit-wasm",
+        "main.watt",
+        "-o",
+        "suite.wasm",
+        "--module",
+        "out.wasm",
+        "--report",
+        "tests.json",
+    ];
+    let outputs = ["suite.wasm", "out.wasm", "tests.json"];
+    let files = [(
+        "main.watt",
+        include_str!("../../../examples/square/square.watt"),
+    )];
+    let result = tool(compiler, 0, &args, &outputs, "", &files).unwrap();
+    assert_eq!(
+        result.windows(4).filter(|bytes| *bytes == b"\0asm").count(),
+        2
+    );
+    assert!(result.windows(11).any(|s| s == b"test_square"));
+    // Swapping the second binary for report text must fail validation.
+    let invalid = compiler.replace(
+        "(call $publish (global.get $production) (i32.const 8388608)",
+        "(call $publish (global.get $production) (i32.const 4096)",
+    );
+    assert!(tool(&invalid, 0, &args, &outputs, "", &files).is_err());
+    assert!(tool(compiler, 0, &args, &outputs[..2], "", &files).is_err());
+    assert!(tool(compiler, 2, &args, &outputs, "", &files).is_err());
+}
+
+#[test]
 fn private_tools_use_only_the_supplied_snapshot() {
     let compiler = include_str!("../../../bootstrap/compiler.watt");
     let source = include_str!("../../../bootstrap/source.watt");

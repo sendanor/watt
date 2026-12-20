@@ -51,8 +51,9 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `lint [FILE] [--style\|--format markdown\|tasks] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
 | `build SRC [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
 | `test SRC`, `check SRC` | Build and test or compile a source on a disposable disk snapshot. |
-| `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build, extract the suite, optionally write the [report](compatibility.md#guest-reports) and run the suite against the output. |
-| `check SUITE.wasm TARGET.wasm` | Run an existing suite against another implementation. |
+| `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build the module, suite and optional [report](compatibility.md#guest-reports) together. Run the tests and keep the artifacts on success. |
+| `test --emit-wasm SRC -o SUITE.wasm [--report FILE.json]` | Save the suite and optional report without running any tests. |
+| `test SUITE.wasm --target TARGET.wasm`, `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
 | `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
 | `exec COMMAND.wasm [ARGS...]` | Start a WASI command with arguments and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
@@ -123,6 +124,8 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 | `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Bad requests trap. |
 | `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
 
+A source test needs two launches. The first runs `compiler.wasm test --emit-wasm SRC -o SUITE --module OUT` with an optional `--report FILE`. The second runs the suite against that exact output. A saved suite needs only the second launch. Update the shell and compiler together when rebuilding an older development disk.
+
 Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
 
 ## Offline acceptance
@@ -135,7 +138,7 @@ Both backends start with only the seed and sources. The guest rebuilds the compi
 
 `watt tool PROGRAM.wasm FILE --disk DISK` reads both paths from the disk. Only this command provides the [source editing imports](source-tools.md#write-a-tool-in-watt). The program sees one source snapshot through handles. It has no WASI filesystem access and cannot publish changes. The host checks a proposed edit on a private copy using the WATT compiler. Pass `--write` to publish the checked source through the existing disk transaction. Both disk formats retain their current layout.
 
-A candidate runs with a copy of the source files and its own binary. It cannot consume shell input, launch programs or inherit AI permissions. Only its requested validated Wasm and optional JSON report can return to the parent. Use a separate output path. On a local disk, ordinary `exec` and the default disk tools have broader access. Retain the trusted binaries on that disk.
+A candidate runs with a copy of the source files and its own binary. It cannot consume shell input, launch programs or inherit AI permissions. Only the requested Wasm modules and optional JSON report can return to the parent. The host validates each binary. Use a separate output path. On a local disk, ordinary `exec` and the default disk tools have broader access. Retain the trusted binaries on that disk.
 
 ## Keep a compiler warm
 

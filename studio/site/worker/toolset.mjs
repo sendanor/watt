@@ -7,7 +7,7 @@ export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCo
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function buildTools(modules, files, folder, revision) {
-  const snapshot = { folder, revision };
+  const snapshot = { folder, revision, paired: true };
   for (const name of ["compiler", "tools", "source", "shell"]) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
@@ -21,12 +21,28 @@ export function buildTools(modules, files, folder, revision) {
   }
   // Reject broken ABIs before switching. The checks use a synthetic disk,
   // with no owner data, launch grants, settings or network access.
-  const input = { "probe.watt": "(module)" };
+  const input = { "probe.watt": '(module (func (export "f") (result i32) (test (args) (expect 1)) i32.const 1))' };
   build(modules, snapshot, input, "probe.watt");
+  build(modules, snapshot, input, "probe.watt", true);
   tool(modules, snapshot, "tools", ["tools.wasm", "ls"], {}, [], ["probe.watt"]);
   tool(modules, snapshot, "source", ["source.wasm", "fmt", "probe.watt"], input, []);
   dispatch(modules, snapshot, ["watt.wasm"], "help\n");
+  dispatch(modules, snapshot, ["watt.wasm"], "test probe.watt\n");
   return snapshot;
+}
+
+// Profiles pinned before paired emission issued a build, then a suite
+// extraction. Derive both grants from the trusted plan. Never accept a
+// different filename, mode, invocation order or additional launch.
+function legacyCalls(calls) {
+  if (calls.length !== 2 || (calls[1][0] & 3) !== 2 || calls[0][1][6] !== "--module") return calls;
+  const [mode, args] = calls[0];
+  const [program, , , source, , , , out] = args;
+  return [
+    [mode, [program, "build", source, "-o", out]],
+    [mode, [...args.slice(0, 6), ...args.slice(8)]],
+    calls[1],
+  ];
 }
 
 export function dispatch(modules, snapshot, args, stdin) {
@@ -38,8 +54,9 @@ export function dispatch(modules, snapshot, args, stdin) {
   const plan = candidate(modules.runtime, decode(snapshot.shell), args, {}, [], 3, stdin);
   // A modified shell may change its display, but cannot silently substitute
   // a write, an AI request, different arguments or an extra child launch.
-  if (JSON.stringify(plan.calls) !== JSON.stringify(calls))
-    throw Error("Shell requests differ from trusted CLI.");
+  const expected = snapshot.paired ? calls : legacyCalls(calls);
+  if (JSON.stringify(plan.calls) !== JSON.stringify(expected))
+    throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");
   return plan;
 }
 
@@ -65,8 +82,18 @@ export function compiler(modules, snapshot, args, files, outputs, override) {
 }
 
 export function build(modules, snapshot, files, path, test = false, override) {
-  const args = ["compiler.wasm", ...(test ? ["test", "--emit-wasm"] : ["build"]), path, "-o", "result.wasm"];
-  return compiler(modules, snapshot, args, files, ["result.wasm"], override).writes.get("result.wasm");
+  if (test && snapshot && !snapshot.paired && !override) {
+    const { binary } = build(modules, snapshot, files, path);
+    const args = ["compiler.wasm", "test", "--emit-wasm", path, "-o", "tests.wasm"];
+    const { writes } = compiler(modules, snapshot, args, files, ["tests.wasm"]);
+    return { binary, suite: writes.get("tests.wasm") };
+  }
+  const args = test
+    ? ["compiler.wasm", "test", "--emit-wasm", path, "-o", "tests.wasm", "--module", "result.wasm"]
+    : ["compiler.wasm", "build", path, "-o", "result.wasm"];
+  const outputs = test ? ["tests.wasm", "result.wasm"] : ["result.wasm"];
+  const { writes } = compiler(modules, snapshot, args, files, outputs, override);
+  return { binary: writes.get("result.wasm"), suite: writes.get("tests.wasm") };
 }
 
 // Neither reader receives private files. The reviewed guest authorizes an

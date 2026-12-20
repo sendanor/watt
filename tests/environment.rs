@@ -413,6 +413,94 @@ fn warm_shell_reloads_bytes_and_never_reuses_mutable_state() {
 }
 
 #[test]
+fn shell_tests_compile_once_and_export_the_same_reusable_suite() {
+    let p = workspace("paired", true);
+    let files = p.0.join("dev/files");
+    put(
+        &p,
+        "src/main.watt",
+        include_str!("../examples/link/src/main.watt"),
+    );
+    let lib = include_str!("../examples/link/lib/math.watt");
+    put(&p, "lib/math.watt", lib);
+    let pass = "PASS test_main (1)\n";
+    // The shell allows 32 launches. Sixteen tests fit only when each
+    // command starts one compiler and one isolated test runner.
+    assert_eq!(
+        script(&p, &"test src/main.watt\n".repeat(16), 0),
+        pass.repeat(16)
+    );
+    assert!(!files.join("out.wasm").exists() && !files.join("tests.wasm").exists());
+    assert_eq!(
+        script(&p,"cd src\ntest main.watt prod.wasm suite.wasm --report log.json\ntest --emit-wasm main.watt -o cases.wasm --report saved.json\ntest --target prod.wasm cases.wasm\n",0),
+        pass.repeat(2)
+    );
+    for (a, b) in [("suite.wasm", "cases.wasm"), ("log.json", "saved.json")] {
+        assert_eq!(
+            p.read(&format!("dev/files/src/{a}")),
+            p.read(&format!("dev/files/src/{b}"))
+        );
+    }
+    let original = p.read("dev/files/src/prod.wasm");
+    shell(&p, &["build", "src/main.watt", "reference.wasm"], 0);
+    assert_eq!(original, p.read("dev/files/reference.wasm"));
+    for args in [
+        vec!["test", "src/main.watt", "lib/math.watt", "new.wasm"],
+        vec![
+            "test",
+            "src/main.watt",
+            "src/prod.wasm",
+            "new.wasm",
+            "/home/src/prod.wasm",
+        ],
+        vec!["test", "src/main.watt", "src/prod.wasm", "./src/prod.wasm"],
+        vec![
+            "test",
+            "--emit-wasm",
+            "src/main.watt",
+            "-o",
+            "new.wasm",
+            "--report",
+            "lib/math.watt",
+        ],
+        vec![
+            "test",
+            "src/main.watt",
+            "--emit-wasm",
+            "-o",
+            "new.wasm",
+            "-o",
+            "again.wasm",
+        ],
+        vec![
+            "test",
+            "src/main.watt",
+            "--target",
+            "src/prod.wasm",
+            "--emit-wasm",
+        ],
+        vec!["test", "--emit-wasm", "src/main.watt"],
+        vec![
+            "test",
+            "--emit-wasm",
+            "src/main.watt",
+            "-o",
+            "new.wasm",
+            "--report",
+            "a.json",
+            "--report",
+            "b.json",
+        ],
+        vec!["test", "src/suite.wasm", "--target", "missing.wasm"],
+    ] {
+        shell(&p, &args, 2);
+        assert_eq!(p.read("dev/files/lib/math.watt"), lib.as_bytes());
+        assert_eq!(p.read("dev/files/src/prod.wasm"), original);
+        assert!(!files.join("new.wasm").exists());
+    }
+}
+
+#[test]
 fn try_a_modified_compiler_without_replacing_the_workspace_tools() {
     let p = workspace("private-compiler", true);
     let code = include_str!("../bootstrap/compiler.watt").replace(
@@ -435,6 +523,47 @@ fn try_a_modified_compiler_without_replacing_the_workspace_tools() {
         std::fs::read(files.join("copy.wasm")).unwrap()
     );
     assert!(files.join("report.json").is_file());
+    shell(
+        &p,
+        &[
+            "--compiler",
+            "next.wasm",
+            "test",
+            "--emit-wasm",
+            "main.watt",
+            "-o",
+            "saved.wasm",
+            "--report",
+            "saved.json",
+        ],
+        0,
+    );
+    assert_eq!(
+        p.read("dev/files/saved.wasm"),
+        p.read("dev/files/suite.wasm")
+    );
+    for (target, suite, report) in [
+        ("compiler.wasm", "cases.wasm", "a.json"),
+        ("next.wasm", "cases.wasm", "a.json"),
+        ("app.wasm", "compiler.wasm", "a.json"),
+        ("app.wasm", "./app.wasm", "a.json"),
+        ("app.wasm", "cases.wasm", "main.watt"),
+    ] {
+        shell(
+            &p,
+            &[
+                "--compiler",
+                "next.wasm",
+                "test",
+                "main.watt",
+                target,
+                suite,
+                report,
+            ],
+            2,
+        );
+    }
+    assert!(!files.join("cases.wasm").exists());
     assert!(!files.join("out.wasm").exists());
     assert!(
         shell(&p, &["--compiler", "next.wasm", "check", "bad.watt"], 2).contains("custom compiler")

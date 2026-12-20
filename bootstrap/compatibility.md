@@ -80,13 +80,12 @@ After the bootstrap check, run the following in a fresh workspace.
 watt=target/debug/watt
 work=$(mktemp -d target/reports.XXXXXXXX)
 cp examples/compat/*.watt "$work/"
-"$watt" run --wasi --root "$work" target/bootstrap/c3.wasm -- build type-only.watt -o main.wasm
-"$watt" run --wasi --root "$work" target/bootstrap/c3.wasm -- test --emit-wasm type-only.watt -o tests.wasm --report tests.json
+"$watt" run --wasi --root "$work" target/bootstrap/c3.wasm -- test --emit-wasm type-only.watt -o tests.wasm --module main.wasm --report tests.json
 "$watt" test "$work/tests.wasm" --target "$work/main.wasm"
 cat "$work/tests.json"
 ```
 
-The guest writes `generator` as `watt-guest/1`. Its `id` holds the positional Wasm export. The CLI derives stable case IDs when importing guest records. Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts, write the report and run the suite in one disk session.
+The guest writes `generator` as `watt-guest/1`. Its `id` holds the positional Wasm export. The CLI derives stable case IDs when importing guest records. Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts and the report in one compiler invocation, then run the suite. The compatibility checks compare all three outputs byte for byte with separate compilation and extraction.
 
 ## Source tools
 

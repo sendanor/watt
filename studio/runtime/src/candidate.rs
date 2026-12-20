@@ -279,9 +279,14 @@ fn execute(
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let code = take(&mut frame)?;
-    // A library install may create one file per virtual disk slot.
+    // A compiler may produce two Wasm modules and a JSON report. A
+    // library install may create one file per virtual disk slot.
     let exclusive = role == 4;
-    let max_outputs = if exclusive { 128 } else { 2 };
+    let max_outputs = match role {
+        4 => 128,
+        0 => 3,
+        _ => 2,
+    };
     require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 4)?;
     let module = Module::new(&engine, &code[..])?;
     let mut state = Workspace {
@@ -343,16 +348,20 @@ fn execute(
     let mut result = Vec::new();
     let state = store.into_data();
     require(state.opened[..count].iter().all(|opened| *opened))?;
+    if role == 0 {
+        for (index, (name, data)) in state.outputs.iter().enumerate() {
+            if index == 0 || !name.ends_with(b".json") {
+                Module::new(&engine, &data[..])?;
+            }
+        }
+    }
     let parts = state
         .outputs
         .into_iter()
         .map(|(_, data)| data)
         .chain([state.log, state.launches]);
-    for (index, bytes) in parts.enumerate() {
+    for bytes in parts {
         require(result.len() + 4 + bytes.len() <= LIMIT)?;
-        if role == 0 && index == 0 {
-            Module::new(&engine, &bytes[..])?;
-        }
         result.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         result.extend(bytes);
     }

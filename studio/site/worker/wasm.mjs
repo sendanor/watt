@@ -1,4 +1,4 @@
-// The compiler can read a snapshot and write one temporary artifact. It has
+// The compiler can read a snapshot and write only the requested artifacts. It has
 // no handles for D1, the network, settings, or the user's live disk.
 const utf8 = new TextEncoder();
 const decode = (bytes) => new TextDecoder().decode(bytes);

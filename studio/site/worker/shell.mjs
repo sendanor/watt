@@ -68,7 +68,7 @@ export async function shell(env, owner, body, modules) {
     }
   }
 
-  function compiler(args, temporary, override) {
+  function compiler(args, temporary, candidatePath) {
     const test = args[1] === "test";
     const i = test ? 3 : 2;
     const src = pathOf(resolve(args[i]));
@@ -77,12 +77,16 @@ export async function shell(env, owner, body, modules) {
     const outputs = [out];
     args[i] = src;
     args[i + 2] = out;
-    if (args[i + 4]) {
-      const report = pathOf(resolve(args[i + 4]), true);
-      requireInput(report.endsWith(".json"), "Choose a .json report.");
-      outputs.push(report);
-      args[i + 4] = report;
+    for (let j = i + 3; j < args.length; j += 2) {
+      const path = pathOf(resolve(args[j + 1]), true);
+      const extension = args[j] === "--module" ? ".wasm" : ".json";
+      requireInput(path.endsWith(extension), "Choose a " + extension + " output.");
+      requireInput(!outputs.includes(path), "Outputs must be distinct.");
+      outputs.push(path);
+      args[j + 1] = path;
     }
+    requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
+    const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
     const { writes } = compileWith(modules, toolset, args, files, outputs, override);
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
@@ -94,7 +98,7 @@ export async function shell(env, owner, body, modules) {
       }
     }
     result.output = "OK · " + pending.get(out).length + " bytes";
-    if (!temporary && !test) result.download = { path: out, wasm: artifacts[out] };
+    if (!temporary) result.download = { path: out, wasm: artifacts[out] };
   }
 
   // First collect the bounded launch sequence. This lets the async host
@@ -172,7 +176,7 @@ export async function shell(env, owner, body, modules) {
         const path = mode & 8 ? resolve(args[0]) : null;
         requireInput(path || args[0] === "compiler.wasm", "Use --compiler FILE.wasm for a local compiler.");
         if (path) requireInput(Object.hasOwn(artifacts, path), "Compiler not found.");
-        compiler(args, (mode & 4) !== 0, path ? decode(artifacts[path]) : undefined);
+        compiler(args, (mode & 4) !== 0, path);
       } else {
         const path = resolve(args[0]);
         if (kind === 2) delete result.download;

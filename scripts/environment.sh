@@ -67,6 +67,13 @@ COMMANDS
     cmp "$work/guest.md" "$work/reference.md"
     shell cat square.json > "$work/report.json"
     grep -Fq '"test_square"' "$work/report.json"
+    shell test --emit-wasm copy.watt -o separate.wasm --report separate.json
+    shell test separate.wasm --target square.wasm | grep -Fx 'PASS test_square (1)'
+    shell cat separate.json > "$work/separate.json"
+    cmp "$work/report.json" "$work/separate.json"
+    "$watt" disk cat "$disk" square-tests.wasm > "$work/paired.wasm"
+    "$watt" disk cat "$disk" separate.wasm > "$work/separate.wasm"
+    cmp "$work/paired.wasm" "$work/separate.wasm"
     grep -Fx 'PASS test_square (1)' "$work/session"
     grep -Fx 'PASS test_main (1)' "$work/session"
     grep -Fx 'PASS test_age (1)' "$work/session"

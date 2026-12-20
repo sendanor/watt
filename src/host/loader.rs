@@ -184,7 +184,7 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
 fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
     let source = match args.get(1).map(String::as_str) {
         Some("build") if args.len() == 5 => 2,
-        Some("test") if matches!(args.len(), 6 | 8) => 3,
+        Some("test") if matches!(args.len(), 6 | 8 | 10) => 3,
         _ => bail!("invalid compiler request"),
     };
     args[0] = resolve(&mount.disk, &mount.cwd, &args[0])?;
@@ -193,10 +193,22 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
         args[index] = resolve(&mount.disk, &mount.cwd, &args[index])?;
     }
     let out = &args[source + 2];
-    let report = args.get(source + 4);
+    let mut extra = &args[source + 3..];
+    let implementation = if extra.first().is_some_and(|s| s == "--module") {
+        let name = &extra[1];
+        extra = &extra[2..];
+        Some(name)
+    } else {
+        None
+    };
+    let report = match extra {
+        [] => None,
+        [flag, name] if flag == "--report" && name.ends_with(".json") => Some(name),
+        _ => bail!("expected --report FILE.json"),
+    };
     ensure!(
-        out.ends_with(".wasm") && report.is_none_or(|name| name.ends_with(".json")),
-        "expected .wasm output and optional .json report"
+        implementation != Some(out),
+        "choose distinct module and suite paths"
     );
     const RESERVED: &[&str] = &[
         "compiler.wasm",
@@ -208,11 +220,15 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
         "c2.wasm",
         "library.wasm",
     ];
-    ensure!(
-        out != &args[0] && !RESERVED.contains(&out.as_str()),
-        "choose a separate output for the candidate"
-    );
-    if temporary && source == 2 {
+    let binaries = std::iter::once(out).chain(implementation);
+    for path in binaries.clone() {
+        ensure!(path.ends_with(".wasm"), "expected .wasm output");
+        ensure!(
+            path != &args[0] && !RESERVED.contains(&path.as_str()),
+            "choose a separate output for the candidate"
+        );
+    }
+    if temporary && (source == 2 || implementation.is_some()) {
         mount.scratch = Some(mount.disk.clone());
     }
     let disk = if temporary {
@@ -230,9 +246,11 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
         let detail = String::from_utf8_lossy(&bytes);
         bail!("candidate failed: {}", detail.escape_default());
     }
-    let bytes = child.disk.get(out)?;
-    super::validate(bytes)?;
-    disk.insert(out, bytes.to_vec())?;
+    for path in binaries {
+        let bytes = child.disk.get(path)?;
+        super::validate(bytes)?;
+        disk.insert(path, bytes.to_vec())?;
+    }
     if let Some(name) = report {
         disk.insert(name, child.disk.get(name)?.to_vec())?;
     }
@@ -295,7 +313,13 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             }
         }
     }
-    if temporary && kind == 0 && args.get(1).is_some_and(|s| s == "build") {
+    // Paired test extraction is the first child of a temporary transaction.
+    // Older shells launch a build followed by a suite-only extraction.
+    if temporary
+        && kind == 0
+        && (args.get(1).is_some_and(|s| s == "build")
+            || (args[0] == "compiler.wasm" && args.get(6).is_some_and(|s| s == "--module")))
+    {
         mount.scratch = Some(mount.disk.clone());
     }
     let disk = if temporary {

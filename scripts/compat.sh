@@ -31,6 +31,10 @@ done
 for name in aliases bindings linked-pair report type-only branches identity records generics immutable link; do
     "$watt" test --emit-wasm "$work/$name.watt" -o "$work/c0-$name-tests.wasm" --report "$work/c0-$name.json"
     guest c3 test --emit-wasm "$name.watt" -o "c3-$name-tests.wasm" --report "c3-$name.json"
+    guest c3 test --emit-wasm "$name.watt" -o paired-tests.wasm --module paired.wasm --report paired.json
+    cmp "$work/c3-$name.wasm" "$work/paired.wasm"
+    cmp "$work/c3-$name-tests.wasm" "$work/paired-tests.wasm"
+    cmp "$work/c3-$name.json" "$work/paired.json"
 done
 validate() {
     wasm-validate --disable-reference-types --disable-simd "$1"

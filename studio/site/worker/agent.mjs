@@ -1,6 +1,7 @@
 // Studio sends only the named inputs, never a disk snapshot, to the provider.
 import { DiskError, snapshot } from "./disk.mjs";
 import { ask, compile, invoke } from "./wasm.mjs";
+import { build } from "./toolset.mjs";
 
 function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
@@ -63,20 +64,21 @@ export async function author(db, owner, body, modules, send) {
       .replace(/^```(?:watt?|wasm)?\s*/i, "")
       .replace(/\s*```$/, "") + "\n";
   const draft = { ...files, [path]: source };
-  const binary = compile(modules.compiler, draft, path);
-  const results = [];
   // Always evaluate the original tests against an optimization. A model
   // cannot make those checks pass by editing its own expectations.
-  const checks = optimize ? [path] : [];
-  if (suite) checks.push(suite);
-  if (!checks.length) checks.push(path);
-  for (const name of checks) {
-    const test = compile(modules.compiler, name === path && !optimize ? draft : files, name, true);
+  const original = optimize ? build(modules, null, files, path, true) : null;
+  const { binary, suite: inline } = build(modules, null, draft, path, !optimize && !suite);
+  const checks = [];
+  if (original) checks.push(original.suite);
+  if (inline) checks.push(inline);
+  if (suite) checks.push(compile(modules.compiler, files, suite, true));
+  const results = [];
+  for (const test of checks) {
     const log = invoke(modules.runtime, binary, test);
     requireInput(/^PASS /.test(log) && !/^FAIL /m.test(log), "Draft rejected by tests. " + log.slice(0, 400));
     results.push(log);
   }
-  const before = optimize ? compile(modules.compiler, files, path).length + " → " : "";
+  const before = original ? original.binary.length + " → " : "";
   return {
     source,
     path,

@@ -299,6 +299,36 @@ fn compiler_source_lines() -> Result<()> {
     let json: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join("out.json"))?)?;
     assert_eq!(json["tests"][0]["args"][0], i64::MIN);
     assert_eq!(json["tests"][1]["expect"], i64::MAX);
+    let suite = fs::read(&output)?;
+    let expected_report = fs::read(dir.0.join("out.json"))?;
+    run(report_source, &build, 0, Host::Normal)?;
+    let binary = fs::read(&output)?;
+    for (options, status) in [
+        (vec!["--module", "input.watt"], 2),
+        (vec!["--module", "output.wasm"], 2),
+        (
+            vec!["--module", "paired.wasm", "--report", "paired.wasm"],
+            2,
+        ),
+        (vec!["--report", "paired.json", "--report", "more.json"], 2),
+        (vec!["--module", "paired.wasm", "--module", "more.wasm"], 2),
+        (vec!["--module", "paired.wasm"], 0),
+        (
+            vec!["--module", "paired.wasm", "--report", "paired.json"],
+            0,
+        ),
+    ] {
+        let mut args = tests.to_vec();
+        args.extend(options);
+        run(report_source, &args, status, Host::Normal)?;
+        if status == 0 {
+            assert_eq!(fs::read(&output)?, suite);
+            assert_eq!(fs::read(dir.0.join("paired.wasm"))?, binary);
+        } else {
+            assert!(!dir.0.join("paired.wasm").exists());
+        }
+    }
+    assert_eq!(fs::read(dir.0.join("paired.json"))?, expected_report);
     let cases = "(test (args) (expect 1))".repeat(10);
     let ten = format!(r#"(module (func (export "f") (result i32) {cases} i32.const 1))"#);
     run(&ten, &tests, 0, Host::Normal)?;
@@ -473,6 +503,26 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&[], "cat 'broken\n", 2)?;
             run(&["bad"], "", 2)?;
             run(&["test", "a", "b", "b"], "", 2)?;
+            run(
+                &["test", "--emit-wasm", "a", "-o", "b", "--report", "c"],
+                "",
+                0,
+            )?;
+            run(&["test", "a", "--target", "b"], "", 0)?;
+            for args in [
+                vec!["test", "a", "-o", "b"],
+                vec!["test", "a", "--emit-wasm"],
+                vec!["test", "a", "--emit-wasm", "--emit-wasm"],
+                vec!["test", "a", "--target"],
+                vec!["test", "a", "--target", "--report"],
+                vec!["test", "a", "--target", "b", "--target", "c"],
+                vec!["test", "a", "--report", "b", "--report", "c"],
+                vec!["test", "a", "-o", "b", "-o", "c"],
+                vec!["test", "--emit-wasm", "a", "b", "c"],
+                vec!["test", "a", "b", "c", "d", "--report", "e"],
+            ] {
+                run(&args, "", 2)?;
+            }
         } else if name == "library.watt" {
             let catalog = r#"[{"id":"a","owner":"A","projects":[{"id":"p","files":[["f.watt","ÄÖΛ ababa\n\"\\\r\t"],["x.watt","two"]]}]},{"id":"b","owner":"B","projects":[{"id":"p","files":[["z","three"]]}]}]"#;
             assert_eq!(run(&["orgs"], catalog, 0)?, b"a  A\nb  B\n");
