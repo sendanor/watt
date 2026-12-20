@@ -1,3 +1,4 @@
+import { collectCounters } from "./pprof.mjs";
 import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
@@ -148,9 +149,24 @@ export async function shell(env, owner, body, modules) {
           requireInput(!args[5], "Use --mcp-port in a local shell. Studio uses your profile.");
           requireInput(Object.hasOwn(files, pathOf(resolve(name))), "Source file not found.");
         }
-        if (op === "bench") {
+        if (op === "bench" || op === "profile") {
           if (body.dirty) return { save: true };
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          if (op === "profile") {
+            const [, program, source, entry, count, format] = args;
+            const input = resolve(source);
+            const bytes = input.endsWith(".wasm") ? binary(input) : compileWith(modules, toolset,
+              ["compiler.wasm", "build", pathOf(input), "-o", "work.wasm"], files, ["work.wasm"],
+              program ? binary(resolve(program)) : undefined).writes.get("work.wasm");
+            const { results, sites } = collectCounters(modules, bytes, entry, Number(count));
+            const instructions = sites.reduce((sum, s) => sum + s.hits, 0);
+            const growth_bytes = sites.reduce((sum, s) => sum + s.growth_pages * 65536, 0);
+            const output = format === "json" ? JSON.stringify({ export: entry, results, instructions,
+              growth_bytes, sites, cpu: { enabled: false, samples: 0, stacks: [] },
+              unavailable: ["cpu_samples", "source_locations", "timing"] }) :
+              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes}\nCPU samples unavailable`;
+            return { ...result, output, passed: true };
+          }
           const report = await benchmark(modules, disk, args, resolve, binary);
           if (report.path && report.passed) {
             parents(report.path, files, directories);

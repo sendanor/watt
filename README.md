@@ -59,7 +59,7 @@ COMMANDS
 
 Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file.
 
-Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
+Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `verify`. See [command support](studio/PORTABILITY.md).
 
 ### Check a file in either shell
 
@@ -218,7 +218,7 @@ target/debug/watt profile examples/measure/profile.watt --report target/profile.
 
 The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. With Go’s pprof installed, run `go tool pprof -top -lines target/profile.pb`. The [measurement guide](bootstrap/measure.md) shows how to compare implementations and inspect memory growth.
 
-In Studio or the virtual shell, run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --json`. You can [save and replay a Wasm harness](bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell) with the same workload in either shell. Studio reports missing timings when its clock stays still. [Compare runs or recheck a limit](bootstrap/measure.md#recheck-or-compare-in-either-shell) with `bench --baseline` or `bench --recheck`. Use the Rust CLI to collect profiles. The WATT measurement module can [add counters to a private Wasm copy](bootstrap/measure.md#portable-instruction-counters) and [encode pprof reports](bootstrap/measure.md#portable-pprof-encoder).
+In Studio or the virtual shell, run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --json`. You can [save and replay a Wasm harness](bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell) with the same workload in either shell. Studio reports missing timings when its clock stays still. [Compare runs or recheck a limit](bootstrap/measure.md#recheck-or-compare-in-either-shell) with `bench --baseline` or `bench --recheck`. Run `profile main.watt --no-sampling --json` on a closed program exporting a zero-argument `main` returning i32. Both shells show [instruction counts and memory growth](bootstrap/measure.md#portable-instruction-counters). Use the Rust CLI for source locations, CPU samples and pprof files. The WATT measurement module can [add counters to a private Wasm copy](bootstrap/measure.md#portable-instruction-counters) and [encode pprof reports](bootstrap/measure.md#portable-pprof-encoder).
 
 ## Read and edit source
 

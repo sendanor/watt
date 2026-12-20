@@ -180,3 +180,24 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
     }
     Ok(status)
 }
+
+pub(super) fn profile(mount: &Mount, args: &[String]) -> Result<u32> {
+    let [_, program, file, name, count, format] = args else {
+        bail!("invalid profile request")
+    };
+    let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
+    let compiler = if program.is_empty() {
+        "compiler.wasm".into()
+    } else {
+        local(program)?
+    };
+    crate::module_name(compiler.as_ref())?;
+    let file = local(file)?;
+    ensure!(
+        file.ends_with(".watt") || file.ends_with(".wat") || file.ends_with(".wasm"),
+        "expected source or Wasm"
+    );
+    let bytes = artifact(&mount.disk, &compiler, &file, false, "")?;
+    crate::measure::profile_guest(&bytes, name, count.parse()?, format)?;
+    Ok(0)
+}

@@ -348,6 +348,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         return candidate(mount, args, mode == 12);
     }
     if mode == 3 {
+        if args[0] == "profile" {
+            return benchmark::profile(mount, &args);
+        }
         if args[0] == "bench" {
             return benchmark::run(mount, &args);
         }

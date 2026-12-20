@@ -37,7 +37,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 
 | Command | Effect |
 | --- | --- |
-| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test, run or benchmark. The next command returns to the default. |
+| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test, run, benchmark or profile. The next command returns to the default. |
 | `help [COMMAND]`, `-h`, `--help` | Show the overview or one topic. Try `help disk cat` or `build -h`. Help flags before `--` stop the command before launch. A spelling suggestion never runs a command. |
 | `--version`, `-V` | Print the WATT CLI version. |
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
@@ -50,6 +50,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `generate TASK --output NEW.watt [--use FILE] [--suite FILE]` | [Preview a program](ai.md#preview-a-tested-program) and check it against an independent suite or inline tests. |
 | `optimize [FILE] [--use FILE] [--suite FILE]` | Test a candidate against the original suite and compare Wasm sizes. |
 | `explain [FILE] [--lines N or N-M] [--question TEXT] [--json] [--mcp-port PORT]` | [Explain raw saved text](ai.md#explain-selected-lines) with a host grant. The port option confirms a local MCP endpoint. Studio uses its own profile settings. |
+| `profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json]` | [Count instructions and memory growth](measure.md#portable-instruction-counters) without writing disk files. Mode 3 sends six strings for command, optional compiler, input, export, decimal repetitions and format (`json` or empty). |
 | `index [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]` | List saved sources or [check the selected sources](agent.md#index-saved-sources) and print symbols, digests and optional JSON. |
 | `review [FILE] [--root DIR]` | List [acceptance rules and dependencies](source-tools.md#review-test-changes) separately from the implementation digest. As in the Rust CLI, `--root` has no effect because review never opens dependencies. |
 | `query [FILE] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |

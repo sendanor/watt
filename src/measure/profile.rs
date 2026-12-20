@@ -178,3 +178,63 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     }
     Ok(0)
 }
+
+// Run the trusted rewriter in its own store. Only original offsets are
+// available for a binary, so never synthesize source positions.
+pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> Result<()> {
+    ensure!(
+        bytes.len() <= 1048576 && (1..=100).contains(&n),
+        "invalid profile size or iterations"
+    );
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        ensure!(
+            !matches!(payload?, wasmparser::Payload::StartSection { .. }),
+            "profile disallows start functions"
+        );
+    }
+    let (results, _, _) = execute(bytes, name, n, &mut [], false, "")?;
+    let engine = host::engine()?;
+    let mut store = host::store(&engine)?;
+    store.set_fuel(100_000_000)?;
+    let code = wat::parse_str(include_str!("../../bootstrap/measure.watt"))?;
+    let meter = Instance::new(&mut store, &Module::from_binary(&engine, &code)?, &[])?;
+    let memory = meter
+        .get_memory(&mut store, "memory")
+        .context("missing driver memory")?;
+    memory.write(&mut store, 0, bytes)?;
+    let size = meter
+        .get_typed_func::<u32, u32>(&mut store, "instrument")?
+        .call(&mut store, bytes.len() as u32)? as usize;
+    let data = memory.data(&store);
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let prefix = format!("__watt{}_", "x".repeat(word(4001204) as usize - 6));
+    let mut sites = Vec::new();
+    for i in 0..word(4001200) as usize {
+        let at = 1048576 + i * 16;
+        sites.push(Site {
+            file: String::new(),
+            name: String::new(),
+            function: word(at),
+            offset: word(at + 4) as usize,
+            growth_pages: (word(at + 12) != 0).then_some(0),
+            hits: 0,
+            line: 0,
+            column: 0,
+            exclusive: 0,
+            inclusive: 0,
+        });
+    }
+    let copy = &data[2097152..2097152 + size];
+    let (observed, _, _) = execute(copy, name, n, &mut sites, false, &prefix)?;
+    ensure!(results == observed, "instrumentation changed results");
+    let instructions: u64 = sites.iter().map(|s| s.hits).sum();
+    let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
+    if format == "json" {
+        let sites:Vec<_> = sites.iter().map(|s|json!({"function":s.function,"offset":s.offset,"hits":s.hits,"growth_pages":s.growth_pages.unwrap_or(0)})).collect();
+        let report = json!({"export":name,"results":results,"instructions":instructions,"growth_bytes":growth_bytes,"sites":sites,"cpu":{"enabled":false,"samples":0,"stacks":[]},"unavailable":["cpu_samples","source_locations","timing"]});
+        println!("{report}");
+    } else {
+        println!("{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes}\nCPU samples unavailable");
+    }
+    Ok(())
+}

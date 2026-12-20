@@ -1278,6 +1278,19 @@ test("each benchmark command starts fresh and warms up exactly 32 calls per case
   }
 });
 
+test("the shared profile command counts source and binary instructions without saving", async () => {
+  const owner = "profile-counts";
+  const cmd = (raw, revision = 1) => post({ action: "shell", raw, revision }, owner);
+  const entries = [["count.watt", '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))']];
+  await post({ action: "install", entries, revision: 0 }, owner);
+  const report = JSON.parse((await cmd("profile count.watt --iterations 2 --no-sampling --json")).output);
+  assert.deepEqual(report.results, [1, -1]);
+  assert.equal(report.instructions, 4);
+  assert.equal(report.growth_bytes, 65536);
+  await cmd("build count.watt count.wasm");
+  assert.match((await cmd("profile count.wasm --invoke main", 2)).output, /instructions=2/);
+});
+
 test("WATT measurements preserve names, checksums and the last passing report", async t => {
   const owner = "timed";
   const cmd = (raw, revision = 4, extra = {}) => post({ action: "shell", raw, revision, cwd: "pkg", ...extra }, owner);

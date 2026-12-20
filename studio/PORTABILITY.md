@@ -20,7 +20,7 @@ Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and
 | [x] `bench --emit-wasm` from source | [WATT workload extraction](../bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell) for inline and standalone benchmarks | Match C0 bytes, run C3 harnesses in Wasmtime and Node, check explicit suites, private compilers, limits, aliases and failed writes. |
 | [x] Bounded `bench` execution | [WATT measurement driver](../bootstrap/measure.watt) in both shells | Check inline, independent and saved workloads, private compilers, fixture order, precise seeds and checksums, statistics, missing timing, traps and report rollback. |
 | [x] Benchmark comparisons and rechecks | [WATT policy](../bootstrap/measure.watt) in both shells | Validate saved observations, root restrictions, thresholds, changed workloads and reruns. Preserve unknown timing and CPU status. |
-| [x] Private Wasm counter instrumentation | [WATT binary rewriter](../bootstrap/measure.md#portable-instruction-counters) | Compare mapped counts with native reports. Check original bytes, export collisions and failed growth in offline tests. Shell collection remains open below. |
+| [x] Private Wasm counter instrumentation | [WATT binary rewriter](../bootstrap/measure.md#portable-instruction-counters) | Compare mapped counts with native reports. Check original bytes, export collisions and failed growth in offline tests. Both shells collect counters with `profile` on source and binary inputs. |
 | [x] Portable pprof encoding | [WATT profile encoder](../bootstrap/measure.md#portable-pprof-encoder) | Match native bytes with and without stacks. Verify growth, function and location IDs, stack limits and independent decoding. |
 | [ ] Full `bench`, `profile` | [Native measurement](../src/measure.rs) | Audit remaining report and diagnostic differences. Port profiling with clock and counter capabilities. Export pprof. |
 | [ ] `disk`, `run` | [Native mounts](../src/disk.rs), WASI and child commands | Support scoped virtual mounts, bounded guest command execution and transactional updates. Keep host paths inaccessible. |
@@ -44,7 +44,7 @@ Keep both successful and rejected cases in CLI and Studio tests. Remove the corr
 
 ## Studio counter collection
 
-The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell still needs command routing, source mapping and sampling. Use the native CLI for complete profiles.
+The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection. Source mapping and sampling remain open. Use the native CLI for complete profiles.
 
 The runtime input contains Wasm bytes followed by a UTF-8 export name, at most 1 MiB combined. Call `profile(binary_size, iterations, prefix_length)` for a no-argument i32 export. A zero prefix length disables counter collection. The counted copy uses the [driver's namespace](../bootstrap/measure.md#portable-instruction-counters). Read the returned byte count from `output()` as JSON with either an error or results and counters.
 

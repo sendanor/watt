@@ -2250,3 +2250,68 @@ fn recheck_full_workload_without_a_compiler_or_target() {
     );
     assert_eq!(result.matches("median=16.00 ns/op MAD=8.00").count(), 32);
 }
+
+#[test]
+fn profile_counts_on_the_virtual_disk() {
+    let p = workspace("counter-shell", false);
+    put(
+        &p,
+        "count.watt",
+        r#"(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))"#,
+    );
+    let data = shell(
+        &p,
+        &[
+            "profile",
+            "count.watt",
+            "--iterations",
+            "2",
+            "--no-sampling",
+            "--json",
+        ],
+        0,
+    );
+    let r: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(r["results"], serde_json::json!([1, -1]));
+    assert_eq!(r["growth_bytes"], 65536);
+    assert_eq!(r["instructions"], 4);
+    shell(&p, &["build", "count.watt", "count.wasm"], 0);
+    assert!(shell(
+        &p,
+        &[
+            "--compiler",
+            "compiler.wasm",
+            "profile",
+            "count.wasm",
+            "--invoke",
+            "main"
+        ],
+        0
+    )
+    .contains("instructions=2"));
+    for bad in [
+        "--iterations 101",
+        "--iterations 0",
+        "--invoke main --invoke main",
+        "--json --json",
+        "--no-sampling --no-sampling",
+        "--iterations",
+        "--foo 3",
+        "other.watt",
+    ] {
+        let line = format!("profile count.watt {bad}");
+        shell(&p, &line.split_whitespace().collect::<Vec<_>>(), 2);
+    }
+    shell(&p, &["profile", "count.watt", "--invoke", "absent"], 2);
+    command(
+        &p,
+        "shortprofile",
+        r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1) (data (i32.const 0) "\40") (data (i32.const 64) "profile")
+        (func (export "_start") i32.const 3 i32.const 1 i32.const 0 call $launch drop))"#,
+    );
+    assert!(p
+        .cli(&["run", "--shell", "--disk", "dev", "shortprofile.wasm"], 2)
+        .contains("invalid profile request"));
+}

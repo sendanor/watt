@@ -164,7 +164,20 @@ Profiling accepts C0 text modules with no remaining imports and a `() -> i32` ex
 
 ## Portable instruction counters
 
-The WATT measurement module can instrument a private copy of a closed Wasm binary. Use the native CLI for end-to-end profiling while the shell integration is in progress.
+The WATT measurement module can instrument a private copy of a closed Wasm binary. In either shell, save this program as `grow.watt`.
+
+```wat
+(module
+  (memory 1 2)
+  (func (export "main") (result i32)
+    (memory.grow (i32.const 1))))
+```
+
+Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls return 1 and -1. Only the first grows memory, so the report counts four instructions and 65,536 bytes of growth. Use `--invoke NAME` for another zero-argument i32 export. A saved Wasm binary works too. Each run starts fresh and repeats 1 to 100 times. Both the original and the counted copy must finish within their respective execution limits and agree on every result.
+
+Both shells currently collect counters only. JSON lists CPU samples, timing and source positions as unavailable. Use the native CLI for those fields, report files and pprof output.
+
+### Driver ABI
 
 1. Validate the original module in the host using the supported scalar Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
 2. Call `instrument(size)`. Read the returned number of bytes at 2097152. Validate and run this copy with the normal sandbox limits. Keep the original bytes for publication and digests.
