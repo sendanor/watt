@@ -45,6 +45,7 @@ const { compile } = await import("./site/worker/wasm.mjs");
 const compiler = new WebAssembly.Module(readFileSync(join(site, "worker/compiler.wasm")));
 for (const [source, name] of [
   ["shell.watt", "watt"],
+  ["measure.watt", "measure"],
   ["tools.watt", "tools"],
   ["source.watt", "source"],
   ["library.watt", "library"],

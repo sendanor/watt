@@ -1,6 +1,7 @@
 //! Offline measurements are host operations. Never link a timer or profiler
 //! into the module being shipped.
 mod bench;
+pub(crate) use bench::guest::measure_guest;
 mod pprof;
 mod probes;
 mod profile;

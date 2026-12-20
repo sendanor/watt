@@ -48,10 +48,16 @@ pub(crate) fn engine() -> Result<Engine> {
 }
 
 pub(crate) fn limits() -> StoreLimits {
+    execution_limits(2)
+}
+
+// A measured invocation adds a trusted WATT driver to the two guest
+// instances. Other execution grants retain their original limit.
+pub(crate) fn execution_limits(instances: usize) -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(16 * 1024 * 1024)
         .table_elements(10_000)
-        .instances(2)
+        .instances(instances)
         .memories(2)
         .tables(2)
         .build()

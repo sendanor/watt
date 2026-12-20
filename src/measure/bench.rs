@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod guest;
 use wasmtime::{Instance, Module};
 
 const SECTION: &str = "watt.bench.v1";
@@ -44,8 +45,11 @@ fn harness(cases: &[Case]) -> Result<Vec<u8>> {
 }
 
 fn extract(path: &Path) -> Result<Vec<Case>> {
-    let bytes = read(path)?;
-    for item in wasmparser::Parser::new(0).parse_all(&bytes) {
+    decode(&read(path)?)
+}
+
+fn decode(bytes: &[u8]) -> Result<Vec<Case>> {
+    for item in wasmparser::Parser::new(0).parse_all(bytes) {
         if let wasmparser::Payload::CustomSection(section) = item? {
             if section.name() == SECTION {
                 let cases: Vec<Case> = serde_json::from_slice(section.data())?;
@@ -159,6 +163,16 @@ impl Workload {
 
     fn measure(&self, bytes: &[u8], build_ns: Option<u64>, limit: Option<u64>) -> Result<Report> {
         self.check()?;
+        self.execute(bytes, build_ns, limit, false)
+    }
+
+    fn execute(
+        &self,
+        bytes: &[u8],
+        build_ns: Option<u64>,
+        limit: Option<u64>,
+        guest: bool,
+    ) -> Result<Report> {
         compiler::validate(bytes)?;
         let bench = harness(&self.cases)?;
         let engine = host::engine()?;
@@ -166,7 +180,16 @@ impl Workload {
         let target = Module::from_binary(&engine, bytes)?;
         let compile = start.elapsed().as_nanos() as u64;
         let wrapper = Module::from_binary(&engine, &bench)?;
-        let mut store = host::store(&engine)?;
+        let mut store =
+            wasmtime::Store::new(&engine, host::execution_limits(if guest { 3 } else { 2 }));
+        store.limiter(|limits| limits);
+        store.set_fuel(1_000_000)?;
+        let driver = if guest {
+            Some(guest::driver(&mut store, self)?)
+        } else {
+            None
+        };
+        let mut passed = true;
         let start = Instant::now();
         let instance = Instance::new(&mut store, &target, &[])?;
         let instantiate = start.elapsed().as_nanos() as u64;
@@ -191,6 +214,13 @@ impl Workload {
                 case.name,
                 case.expected
             );
+            if let Some(driver) = driver {
+                let (timing, ok) =
+                    guest::sample(&mut store, driver, func, self, case, result, limit)?;
+                runtime.push(timing);
+                passed &= ok;
+                continue;
+            }
             let arguments = inputs(case, self);
             for i in 0..32 {
                 func.call(&mut store, arguments[i % arguments.len()])?;
@@ -223,7 +253,12 @@ impl Workload {
             changes: vec![],
             comparisons: vec![],
         };
-        report.evaluate();
+        if guest {
+            report.environment["driver"] = json!("watt.measure.v1");
+            report.passed = passed;
+        } else {
+            report.evaluate();
+        }
         Ok(report)
     }
 }

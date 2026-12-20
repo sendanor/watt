@@ -1,0 +1,155 @@
+;; A harness exposes one (i32) -> i32 wrapper per benchmark.
+;; Bind just the selected wrapper. Keep the timer and the target memory
+;; outside this module. The runner times one batch per call to sample.
+(module
+  (type $unary (func (param i32) (result i32)))
+  (table (export "workload") 1 1 funcref)
+  ;; One stateful ABI, exercised as a sequence with a bound target by
+  ;; tests/guest_coverage.rs. A fresh instance per expression cannot
+  ;; warm up a workload, collect samples and inspect their distribution.
+  (export "allowed" (func $allowed))
+  (export "prepare" (func $prepare))
+  (export "sample" (func $sample))
+  (export "observe" (func $observe))
+  (export "median" (func $median))
+  (export "mad" (func $mad))
+  (export "rate" (func $rate))
+  (export "passes" (func $passes))
+  ;; Space for at most 1,000,000 precomputed i32 inputs.
+  (memory (export "memory") 62)
+  (global $count (mut i32) (i32.const 0))
+  (global $checksum (mut i64) (i64.const 0))
+
+  ;; At most 31 f64 observations at 4000000. The second array at
+  ;; 4000256 is scratch for the sorted samples and absolute deviations.
+  (global $size (mut i32) (i32.const 0))
+  (global $largest (mut f64) (f64.const 0))
+  (global $timed (mut i32) (i32.const 0))
+
+  ;; Validate work before calling any fixture. The product fits in i32
+  ;; once each dimension has passed its own limit.
+  ;; @param cases Number of fixtures in the harness.
+  ;; @param iterations Calls per sample.
+  ;; @param samples Repeated batches per case.
+  ;; @returns {i32} One if the complete workload fits.
+  (func $allowed (param $cases i32) (param $iterations i32) (param $samples i32) (result i32)
+    (if (i32.gt_u (i32.sub (local.get $cases) (i32.const 1)) (i32.const 31)) (then (return (i32.const 0))))
+    (if (i32.gt_u (i32.sub (local.get $iterations) (i32.const 1)) (i32.const 999999)) (then (return (i32.const 0))))
+    (if (i32.gt_u (i32.sub (local.get $samples) (i32.const 1)) (i32.const 30)) (then (return (i32.const 0))))
+    (i32.le_u (i32.mul (local.get $cases) (i32.mul (local.get $iterations) (local.get $samples))) (i32.const 10000000)))
+
+  ;; Return the next lcg64-v1 state with unsigned wraparound.
+  (func $next (param $state i64) (result i64)
+    (i64.add (i64.mul (local.get $state) (i64.const 6364136223846793005))
+      (i64.const 1442695040888963407)))
+
+  ;; Call the harness with one precomputed input.
+  (func $call_at (param $index i32) (result i32)
+    (call_indirect (type $unary) (i32.load (i32.mul (local.get $index) (i32.const 4))) (i32.const 0)))
+
+  ;; Prepare an inclusive i32 interval in i64 so its width may be 2^32.
+  ;; The host has already called the fixture and checked its result.
+  ;; @param iterations Number of timed calls per sample.
+  ;; @param seed Starting state, reset for each case.
+  ;; @param low Smallest signed input.
+  ;; @param high Largest signed input.
+  (func $prepare (param $iterations i32) (param $seed i64) (param $low i32) (param $high i32)
+    (local $width i64) (local $i i32) (local $value i64)
+    (if (i32.gt_u (i32.sub (local.get $iterations) (i32.const 1)) (i32.const 999999)) (then unreachable))
+    (if (i32.gt_s (local.get $low) (local.get $high)) (then unreachable))
+    (local.set $width (i64.add (i64.const 1)
+        (i64.sub (i64.extend_i32_s (local.get $high)) (i64.extend_i32_s (local.get $low)))))
+    (loop $fill
+      (local.set $seed (call $next (local.get $seed)))
+      (local.set $value (i64.rem_u (i64.shr_u (local.get $seed) (i64.const 32)) (local.get $width)))
+      (i32.store (i32.mul (local.get $i) (i32.const 4))
+        (i32.add (local.get $low) (i32.wrap_i64 (local.get $value))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $fill (i32.lt_u (local.get $i) (local.get $iterations))))
+    (local.set $i (i32.const 0))
+    (loop $warm
+      (drop (call $call_at (i32.rem_u (local.get $i) (local.get $iterations))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $warm (i32.lt_u (local.get $i) (i32.const 32))))
+    (global.set $size (i32.const 0))
+    (global.set $largest (f64.const 0))
+    (global.set $timed (i32.const 1))
+    (global.set $checksum (i64.const 0))
+    (global.set $count (local.get $iterations)))
+
+  ;; Repeat the same inputs while retaining the checksum across batches.
+  ;; @returns {i64} Cumulative wrapping checksum.
+  (func $sample (result i64) (local $i i32)
+    (if (i32.eqz (global.get $count)) (then unreachable))
+    (loop $calls
+      (global.set $checksum
+        (i64.add (i64.mul (global.get $checksum) (i64.const 31))
+          (i64.extend_i32_s (call $call_at (local.get $i)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $calls (i32.lt_u (local.get $i) (global.get $count))))
+    (global.get $checksum))
+
+  ;; A clock that did not advance cannot establish a positive rate.
+  ;; @param ns Elapsed nanoseconds for the complete batch or zero.
+  ;; @returns {f64} Average nanoseconds per operation in this batch.
+  (func $observe (param $ns i64) (result f64) (local $value f64)
+    (if (i32.ge_u (global.get $size) (i32.const 248)) (then unreachable))
+    (if (i64.eqz (local.get $ns)) (then (global.set $timed (i32.const 0))))
+    (local.set $value (f64.div (f64.convert_i64_u (local.get $ns)) (f64.convert_i32_u (global.get $count))))
+    (f64.store offset=4000000 (global.get $size) (local.get $value))
+    (global.set $size (i32.add (global.get $size) (i32.const 8)))
+    (global.set $largest (f64.max (global.get $largest) (local.get $value)))
+    (local.get $value))
+
+  ;; Insertion sort is bounded to 31 samples. Subtract the center on the
+  ;; second pass to compute the median absolute deviation without losing
+  ;; the chronological sample order in the first array.
+  (func $middle (param $center f64) (result f64)
+    (local $i i32) (local $j i32) (local $x f64) (local $previous f64)
+    (if (i32.eqz (global.get $size)) (then unreachable))
+    (loop $values
+      (local.set $x (f64.abs (f64.sub (f64.load offset=4000000 (local.get $i)) (local.get $center))))
+      (local.set $j (local.get $i))
+      (block $insert
+        (loop $shift
+          (br_if $insert (i32.eqz (local.get $j)))
+          (local.set $previous (f64.load offset=4000248 (local.get $j)))
+          (br_if $insert (f64.le (local.get $previous) (local.get $x)))
+          (f64.store offset=4000256 (local.get $j) (local.get $previous))
+          (local.set $j (i32.sub (local.get $j) (i32.const 8)))
+          (br $shift)))
+      (f64.store offset=4000256 (local.get $j) (local.get $x))
+      (local.set $i (i32.add (local.get $i) (i32.const 8)))
+      (br_if $values (i32.lt_u (local.get $i) (global.get $size))))
+    (local.set $i (i32.shr_u (global.get $size) (i32.const 1)))
+    (local.set $j (i32.and (local.get $i) (i32.const -8)))
+    (local.set $i (i32.and (i32.sub (local.get $i) (i32.const 4)) (i32.const -8)))
+    (f64.mul (f64.const 0.5)
+      (f64.add (f64.load offset=4000256 (local.get $i)) (f64.load offset=4000256 (local.get $j)))))
+
+  ;; Return the median cost of one invocation.
+  ;; @returns {f64} Nanoseconds per operation.
+  (func $median (result f64)
+    (call $middle (f64.const 0)))
+
+  ;; Report variation in the same units as the center.
+  ;; @returns {f64} Median absolute deviation.
+  (func $mad (result f64)
+    (call $middle (call $median)))
+
+  ;; Convert the median cost to throughput.
+  ;; @returns {f64} Operations per second.
+  (func $rate (result f64)
+    (f64.div (f64.const 1000000000) (call $median)))
+
+  ;; All samples must be measurable and strictly below the threshold.
+  ;; @param limit Unsigned nanosecond limit, ignored when checking the clock.
+  ;; @param enforce One to check the threshold as well as the clock.
+  ;; @returns {i32} One on success.
+  (func $passes (param $limit i64) (param $enforce i32) (result i32)
+    (i32.and (global.get $timed)
+      (i32.or (i32.eqz (local.get $enforce))
+        (f64.lt (global.get $largest) (f64.convert_i64_u (local.get $limit)))))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

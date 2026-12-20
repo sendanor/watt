@@ -755,7 +755,21 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "",
                 0,
             )?;
+            for line in [
+                "bench x --json --iterations 7 --samples 3 --seed 18446744073709551615 --max-ns 0 --report a.json",
+                "--compiler private.wasm bench x --target app.wasm",
+                "bench x --suite s",
+            ] { run(&[], &format!("{line}\n"),0)?; }
             for command in [
+                "bench x --json --json",
+                "bench x --seed 18446744073709551616",
+                "bench x --iterations 0",
+                "bench x --samples 32",
+                "bench x --samples 2 --samples 3",
+                "bench x --seed invalid",
+                "bench x --target y --suite s",
+                "bench x --report x.watt",
+                "bench x --iterations 5 --emit-wasm -o x.wasm",
                 "bench x -o y.wasm",
                 "bench x --emit-wasm",
                 "bench x --emit-wasm -o a.json",
@@ -1500,5 +1514,69 @@ i32.add))"#
         }
         report(name, source, &missing, lines.len());
     }
+    Ok(())
+}
+
+#[test]
+fn measurement_driver_source_lines() -> Result<()> {
+    let source = include_str!("../bootstrap/measure.watt");
+    let (bytes, base, lines) = instrument(source)?;
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    let module = Module::new(&engine, bytes)?;
+    let driver = wasmtime::Instance::new(&mut store, &module, &[])?;
+    let identity = wasmtime::Func::wrap(&mut store, |x: i32| x);
+    driver.get_table(&mut store, "workload").unwrap().set(
+        &mut store,
+        0,
+        wasmtime::Ref::Func(Some(identity)),
+    )?;
+    let allowed = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "allowed")?;
+    for (dims, expected) in [
+        ((1, 1, 1), 1),
+        ((1, 1_000_000, 10), 1),
+        ((1, 1_000_000, 11), 0),
+        ((33, 1, 1), 0),
+        ((1, 0, 1), 0),
+        ((1, 1, 32), 0),
+    ] {
+        assert_eq!(allowed.call(&mut store, dims)?, expected);
+    }
+    let prepare = driver.get_typed_func::<(u32, u64, i32, i32), ()>(&mut store, "prepare")?;
+    let sample = driver.get_typed_func::<(), i64>(&mut store, "sample")?;
+    let observe = driver.get_typed_func::<u64, f64>(&mut store, "observe")?;
+    let median = driver.get_typed_func::<(), f64>(&mut store, "median")?;
+    let mad = driver.get_typed_func::<(), f64>(&mut store, "mad")?;
+    let rate = driver.get_typed_func::<(), f64>(&mut store, "rate")?;
+    let passes = driver.get_typed_func::<(u64, u32), u32>(&mut store, "passes")?;
+    assert!(sample.call(&mut store, ()).is_err());
+    assert!(median.call(&mut store, ()).is_err());
+    for dims in [(0, 0, 1, 1), (1, 0, 1, 0)] {
+        assert!(prepare.call(&mut store, dims).is_err());
+    }
+    prepare.call(&mut store, (2, 42, -5, -5))?;
+    assert_eq!(sample.call(&mut store, ())?, -160);
+    for ns in [6, 2, 4] {
+        assert_eq!(observe.call(&mut store, ns)?, ns as f64 / 2.0);
+    }
+    assert_eq!(median.call(&mut store, ())?, 2.0);
+    assert_eq!(mad.call(&mut store, ())?, 1.0);
+    assert_eq!(rate.call(&mut store, ())?, 500_000_000.0);
+    assert_eq!(passes.call(&mut store, (3, 1))?, 0);
+    assert_eq!(passes.call(&mut store, (4, 1))?, 1);
+    observe.call(&mut store, 10)?;
+    assert_eq!(median.call(&mut store, ())?, 2.5);
+    for _ in 4..31 {
+        observe.call(&mut store, 0)?;
+    }
+    assert_eq!(passes.call(&mut store, (4, 1))?, 0);
+    assert!(observe.call(&mut store, 1).is_err());
+    let memory = driver.get_memory(&mut store, "memory").unwrap();
+    let missing = lines
+        .iter()
+        .copied()
+        .filter(|line| memory.data(&store)[base + line] == 0)
+        .collect();
+    report("measure.watt", source, &missing, lines.len());
     Ok(())
 }

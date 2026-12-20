@@ -37,7 +37,7 @@ From `/home`, install the measurement examples once. Run these commands in the [
 
 ```sh
 library install watt/examples/measure
-cd watt/examples/measure
+cd /home/watt/examples/measure
 test square.watt
 bench square.watt --emit-wasm -o inline.wasm
 bench square-bench.watt --emit-wasm -o independent.wasm
@@ -46,19 +46,33 @@ bench square.watt --suite square-bench.watt --emit-wasm -o selected.wasm
 
 All three harnesses have identical bytes. The first uses the entry module's own declarations. The second uses a standalone interface and suite. With `--suite`, the compiler reads only the separate specification and protects both input paths. Inside an implementation, imported libraries keep their own cases. Names must be unique within a module, use 1 to 128 UTF-8 bytes and contain no control characters. Up to 32 cases fit in one harness.
 
-Extraction checks the declarations and writes the Wasm file without executing any workload. Run the saved file with the Rust CLI to check the fixture results, collect timings or compare a baseline. For example, download `inline.wasm` from Studio into the repository's `target` directory and run the following command on the host.
+Extraction checks the declarations without running the workload. To run it in either shell, stay in the example directory and try these commands.
+
+```sh
+bench square.watt --report run.json
+cat run.json
+build square.watt app.wasm
+bench app.wasm --suite square-bench.watt --iterations 1000 --samples 7 --seed 42 --json
+bench inline.wasm --target app.wasm
+```
+
+The [WATT driver](measure.watt) generates inputs, warms up each case, computes a rolling checksum and summarizes the samples. The host links the harness and measures elapsed time around each batch. Each command creates a fresh target. Cases and batches within that command share its state. Keep benchmarks deterministic. A wrong fixture result, trap or failed limit leaves the previous report untouched. Use `--max-ns N` to require every sample to take strictly less than N nanoseconds per operation.
+
+Studio runs the target and harness in Wasmi with a combined 1 MiB module limit and two million fuel units per command. A clock that stays still during any batch makes that case's timing unavailable. Studio keeps the result and checksum, returns an empty sample list and null statistics, and fails any requested time limit. Its report also marks build times unavailable.
+
+Use the Rust CLI for baseline comparisons, rechecks and profiling. Time both candidates in the same environment. The two shells identify their driver as `watt.measure.v1` and use different engines. To time a Studio harness with the native runner, download `inline.wasm` into the repository's `target` directory and run the following command.
 
 ```sh
 target/debug/watt bench target/inline.wasm --target examples/measure/square.watt
 ```
 
-### Interpret the timings
+### Interpret the native timings
 
 - **Build** records the source build when applicable, target Wasm size, cold Wasmtime compilation and target instantiation separately. A prebuilt target has a null source build time.
 - **Runtime** records each warmed sample in nanoseconds per operation. The default is seven batches of 1,000 calls after 32 warmup calls per case. The host generates inputs from seed 42 with a 64-bit linear congruential generator. Every batch reuses the same sequence. The timer includes the host call, Wasm wrapper, target, return and rolling checksum. It excludes input generation, warmup and reporting.
 - **Variation** includes the median, median absolute deviation (MAD) and operations per second based on the median. MAD describes spread. Tiny functions can spend most of their time crossing the host boundary. Repeat runs on an idle machine before drawing conclusions.
 - **Environment** records runtime, engine, fuel, architecture, OS and available CPU model and flags. Compare the same host executable and machine settings. Keep the report and exact target together. A report is an observation supplied by its author and can be edited.
-- **Limits** allow up to 32 cases, 1 to 31 samples, 1 to 1,000,000 iterations and 10 million timed calls overall. Each case has a 500 million fuel budget. The host supplies no imports to the target. Missing allocator hooks leave allocations and bytes per operation unavailable.
+- **Limits** allow up to 32 cases, 1 to 31 samples, 1 to 1,000,000 iterations and 10 million timed calls overall. Wasmtime gives each case 500 million fuel units. The host supplies no imports to the target. Missing allocator hooks leave allocations and bytes per operation unavailable.
 
 ## Compare the same work
 

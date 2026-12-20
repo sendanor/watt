@@ -49,7 +49,7 @@ Add `;; @coverage lines >= 100%` on a separate line to require every executable 
 
 The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
 
-To [export a benchmark](../bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell), run `library install watt/examples/measure` from `/home`, then `bench watt/examples/measure/square.watt --emit-wasm -o cases.wasm`. The output is a downloadable Wasm harness. Use the Rust CLI for timing. Profiles saved before benchmark support use the bundled shell and compiler for this command until you rebuild your tools.
+To [run a benchmark](../bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell), run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --report run.json`. Read the report with `cat run.json`. Use `--emit-wasm -o cases.wasm` instead of `--report run.json` for a downloadable harness. Studio checks the workload even when timing is unavailable. Older profiles use the bundled shell for missing commands until you rebuild your tools.
 
 To test a separate implementation, run `library install watt/examples/agent` and `cd /home/watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. To [combine tests](../bootstrap/compatibility.md#combined-tests), run `test /home/add.watt --suite checks.watt`. This includes the starter file's inline test and both external cases. Save all three with `test /home/add.watt --suite checks.watt --emit-wasm -o all.wasm`. Run `cd` to return to `/home`.
 
@@ -70,7 +70,7 @@ The local host can launch WASI children from a mounted disk. Studio runs bundled
 ## Use your own toolset
 
 1. Select **Library → Copy WATT toolchain**. Edit and save the five sources under `watt/bootstrap`. [Try a compiler for one command](../docs/develop-toolchain.md) before changing the profile.
-2. Open **Settings → WATT toolset → Use a local toolset**. Review the folder and choose **Build and activate**. The bundled compiler builds all five tools. A failed build, failed startup check, stale revision or full disk leaves the previous selection intact.
+2. Open **Settings → WATT toolset → Use a local toolset**. Review the folder and choose **Build and activate**. The bundled compiler builds the five customizable tools. A failed build, failed startup check, stale revision or full disk leaves the previous selection intact.
 3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its toolset allowance. Identical Wasm artifacts can share storage within one saved disk revision. Studio restores at most 128 KiB from duplicate references. Each path still counts toward the file limit and can be changed independently. A pinned compiler can also reference an identical saved artifact. Editing or deleting the artifact leaves the selected compiler unchanged. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
 
 The profile covers the library command, shell, file tools, formatter, linter, documentation generator and compiler used for editor builds, runs, tests and MCP compilation. The bundled shell independently checks the exact launch sequence. A custom shell can change help and output. New host actions or different argument lists require a trusted host update. The REPL and AI draft checks retain the bundled compiler. The settings and provider controls remain on the host.
@@ -87,7 +87,7 @@ MCP clients can pass a `compiler` source path to `build`, `run` and `test` to tr
 
 ## Source library
 
-Open **Library** to search paths and source text. Choose a project or folder in the first menu. **Copy file** copies the preview. The folder button shows the number of files it copies, including nested directories and files hidden by a search. **Copy WATT toolchain** installs all five bootstrap sources.
+Open **Library** to search paths and source text. Choose a project or folder in the first menu. **Copy file** copies the preview. The folder button shows the number of files it copies, including nested directories and files hidden by a search. **Copy WATT toolchain** installs all six bootstrap sources. The measurement driver always runs from the trusted bundle.
 
 Try the same operations in the terminal. The `watt` prefix is optional in Studio.
 

@@ -202,6 +202,16 @@ fn malformed_loader_requests_and_stream_quota_fail_closed() {
         );
         p.cli(&["run", "--shell", "--disk", "dev", "probe.wasm"], 2);
     }
+    command(
+        &p,
+        "bad-bench",
+        r#"(module
+          (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1) (data (i32.const 0) "\04\00\00\00bench\00")
+          (func (export "_start") i32.const 3 i32.const 1 i32.const 0 call $launch drop))"#,
+    );
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "bad-bench.wasm"], 2);
+    assert!(error.contains("invalid measurement request"), "{error}");
     // A caller cannot attach an arbitrary command to a suite launch.
     command(
         &p,
@@ -270,6 +280,7 @@ fn writing_guide_and_guest_utilities_stay_checked() {
         .0;
     for (name, src) in [
         ("count.watt", example),
+        ("measure.watt", include_str!("../bootstrap/measure.watt")),
         ("shell.watt", include_str!("../bootstrap/shell.watt")),
         ("tools.watt", include_str!("../bootstrap/tools.watt")),
         ("source.watt", include_str!("../bootstrap/source.watt")),
@@ -668,7 +679,7 @@ fn guest_library_matches_reference_and_rolls_back_a_late_conflict() {
             "mkdir sub\ncd sub\nlibrary install watt/bootstrap\npwd\n",
             0
         ),
-        "Installed 5 file(s) under watt/bootstrap\n/home/sub\n"
+        "Installed 6 file(s) under watt/bootstrap\n/home/sub\n"
     );
     assert_eq!(
         shell(&p, &["cat", "/home/watt/bootstrap/source.watt"], 0),
@@ -1873,7 +1884,7 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
         );
     }
     for raw in [
-        "bench pkg/square.watt",
+        "bench pkg/square.watt --iterations 0",
         "bench pkg/cases.wasm --emit-wasm --suite pkg/suite.watt -o pkg/cases.wasm",
         "bench pkg/square.watt --emit-wasm --suite pkg/square.watt -o a.wasm",
         "bench --emit-wasm pkg/square.watt -o a.wasm -o b.wasm",
@@ -1884,4 +1895,124 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
     }
     assert_eq!(p.read("dev/files/pkg/cases.wasm"), reference);
     assert!(!p.0.join("dev/files/a.wasm").exists());
+}
+
+#[test]
+fn watt_benchmark_driver_runs_in_both_disk_formats() {
+    for directory in [true, false] {
+        let p = workspace("measure", directory);
+        let source = include_str!("../examples/measure/square.watt");
+        let suite = include_str!("../examples/measure/square-bench.watt");
+        put(&p, "pkg/square.watt", source);
+        put(&p, "pkg/spec.watt", suite);
+        p.put("square.watt", source);
+        // The selected compiler can occupy the default scratch path.
+        p.cli(&["disk", "put", "dev", "work.wasm", "compiler.wasm"], 0);
+        let opts = [
+            "--iterations",
+            "7",
+            "--samples",
+            "5",
+            "--seed",
+            "18446744073709551615",
+            "--json",
+        ];
+        let run = |args: &[&str]| -> serde_json::Value {
+            let text = shell(&p, &[args, &opts].concat(), 0);
+            serde_json::from_str(&text).unwrap()
+        };
+        let reference: serde_json::Value =
+            serde_json::from_str(&p.cli(&[&["bench", "square.watt"][..], &opts].concat(), 0))
+                .unwrap();
+        let log=script(&p,"cd pkg\nbuild square.watt app.wasm\nbench spec.watt --emit-wasm -o harness.wasm\nbench square.watt --report saved.json\n",0);
+        assert!(log.contains("small result=1764"));
+        let saved = p.cli(&["disk", "cat", "dev", "pkg/saved.json"], 0);
+        let report: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(report["runtime"][0]["checksum"], -2596626445422087832i64);
+        p.put("replay.json", &saved);
+        p.cli(
+            &[
+                "bench",
+                "--recheck",
+                "replay.json",
+                "--max-ns",
+                "18446744073709551615",
+            ],
+            0,
+        );
+        for guest in [
+            run(&["bench", "pkg/square.watt"]),
+            run(&["bench", "pkg/spec.watt", "--impl", "pkg/app.wasm"]),
+            run(&[
+                "--compiler",
+                "work.wasm",
+                "bench",
+                "pkg/app.wasm",
+                "--suite",
+                "pkg/spec.watt",
+            ]),
+            run(&[
+                "bench",
+                "pkg/harness.wasm",
+                "--target",
+                "pkg/square.watt",
+                "--max-ns",
+                "18446744073709551615",
+            ]),
+        ] {
+            for field in ["workload", "harness_sha256", "workload_sha256"] {
+                assert_eq!(guest[field], reference[field]);
+            }
+            assert_eq!(guest["passed"], true);
+            for i in 0..2 {
+                let t = &guest["runtime"][i];
+                assert_eq!(t["checksum"], reference["runtime"][i]["checksum"]);
+                assert_eq!(t["samples_ns_per_op"].as_array().unwrap().len(), 5);
+                assert!(t["median_ns_per_op"].as_f64().unwrap() > 0.0);
+            }
+        }
+        let failure = shell(
+            &p,
+            &[
+                "bench",
+                "pkg/harness.wasm",
+                "--target",
+                "pkg/app.wasm",
+                "--max-ns",
+                "0",
+                "--report",
+                "pkg/saved.json",
+            ],
+            1,
+        );
+        assert!(failure.contains("FAIL"));
+        put(&p, "wrong.watt", &source.replace("1764", "1763"));
+        // Accept the fixture but trap on the first warmup call.
+        put(
+            &p,
+            "warmup.watt",
+            r#"(module
+            (func $f (export "f") (param i32) (result i32)
+              (benchmark "warmup" (args 1) (expect 1) (range 0 0))
+              (if (i32.eqz (local.get 0)) (then unreachable))
+              local.get 0))"#,
+        );
+        let error = shell(
+            &p,
+            &["bench", "warmup.watt", "--report", "pkg/saved.json"],
+            2,
+        );
+        assert!(error.contains("unreachable"), "{error}");
+        for line in [
+            "bench wrong.watt --report pkg/saved.json",
+            "bench pkg/app.wasm --target pkg/app.wasm",
+            "bench pkg/square.watt --iterations 1000000 --samples 6",
+            "bench pkg/square.watt --suite pkg/harness.wasm",
+            "bench pkg/saved.json",
+            "bench pkg/square.watt --report pkg/square.watt",
+        ] {
+            script(&p, line, 2);
+        }
+        assert_eq!(p.cli(&["disk", "cat", "dev", "pkg/saved.json"], 0), saved);
+    }
 }

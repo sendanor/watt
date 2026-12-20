@@ -1,5 +1,6 @@
 //! Run untrusted WATT output on hosts that cannot instantiate dynamic Wasm.
 //! The Worker creates a new interpreter instance per request. No host imports.
+mod benchmark;
 mod candidate;
 use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use std::cell::RefCell;

@@ -1,3 +1,4 @@
+import { benchmark } from "./site/worker/benchmark.mjs";
 import { sources, folders, group, search } from "./site/worker/library.mjs";
 import { pathToFileURL } from "node:url";
 import { beforeEach, test } from "node:test";
@@ -13,7 +14,7 @@ import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
 const modules = Object.fromEntries(
-  ["compiler", "runtime", "ask", "watt", "tools", "source", "library"].map(
+  ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure"].map(
     (name) => [
       name,
       new WebAssembly.Module(read(dir + "/worker/" + name + ".wasm")),
@@ -1129,6 +1130,8 @@ test("WATT benchmark harnesses match across inline, independent and private buil
   assert.equal((await cmd("build ../dev/compiler.watt next.wasm", 3)).revision, 4);
   assert.equal((await cmd("--compiler next.wasm " + raw, 4)).download.wasm, first.download.wasm);
   assert.equal((await send("set_toolset", { revision: 5, folder: "dev" })).revision, 6);
+  assert.match((await cmd("--compiler next.wasm bench square.watt", 6)).output, /PASS/);
+  assert.match((await cmd("bench square.watt", 6)).output, /PASS/);
   assert.equal((await cmd("bench square.watt --suite square-bench.watt --emit-wasm -o local.wasm", 6)).download.wasm,
     first.download.wasm);
   // A pre-bench profile must use the bundled plan and compiler together.
@@ -1139,6 +1142,107 @@ test("WATT benchmark harnesses match across inline, independent and private buil
   delete stored.toolset.compilerArtifact;
   db.prepare("UPDATE disks SET files=? WHERE owner=?").run(JSON.stringify(stored), owner);
   assert.equal((await cmd(standalone, 7)).download.wasm, first.download.wasm);
+});
+
+test("the bundled WATT driver matches a sorted reference for every sample count", () => {
+  const meter = new WebAssembly.Instance(modules.measure).exports;
+  const source = read("examples/measure/square.watt", "utf8");
+  const code = compile(modules.compiler, { "square.watt": source }, "square.watt");
+  const { square } = new WebAssembly.Instance(new WebAssembly.Module(code)).exports;
+  meter.workload.set(0, square);
+  function median(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    return (sorted[(sorted.length - 1) >> 1] + sorted[sorted.length >> 1]) / 2;
+  }
+  const min = -2147483648, max = 2147483647;
+  for (const seed of [0n, 42n, 2n ** 64n - 1n]) {
+    for (const [low, high] of [[min, max], [min, min], [max, max], [-199, 2], [0, 255]]) {
+      const iterations = 41;
+      meter.prepare(iterations, seed, low, high);
+      const times = [];
+      let checksum = 0n;
+      for (let n = 1; n <= 31; n++) {
+        let state = seed;
+        for (let i = 0; i < iterations; i++) {
+          state = BigInt.asUintN(64, state * 6364136223846793005n + 1442695040888963407n);
+          const input = low + Number((state >> 32n) % BigInt(high - low + 1));
+          checksum = BigInt.asIntN(64, checksum * 31n + BigInt(Math.imul(input, input)));
+        }
+        assert.equal(meter.sample(), checksum);
+        const elapsed = 1 + (n * 7) % 29;
+        times.push(elapsed / iterations);
+        meter.observe(BigInt(elapsed));
+        const center = median(times);
+        assert.equal(meter.median(), center);
+        assert.equal(meter.mad(), median(times.map(t => Math.abs(t - center))));
+      }
+    }
+  }
+});
+
+test("each benchmark command starts fresh and warms up exactly 32 calls per case", async () => {
+  const owner = "counted";
+  // At the second fixture we expect two fixture calls, 32 warmups and two batches of 41.
+  const source = `(module
+    (global $n (mut i32) (i32.const 0))
+    (func $count (export "count") (param i32) (result i32)
+      (benchmark "first" (args 0) (expect 1))
+      (benchmark "second" (args 0) (expect 116))
+      (global.set $n (i32.add (global.get $n) (i32.const 1)))
+      (global.get $n)))`;
+  const entries = [["count.watt", source]];
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const raw = "bench count.watt --iterations 41 --samples 2";
+  for (let i = 0; i < 2; i++) {
+    const run = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.equal(run.passed, true, run.error);
+    assert.match(run.output, /second result=116/);
+  }
+});
+
+test("WATT measurements preserve names, checksums and the last passing report", async t => {
+  const owner = "timed";
+  const cmd = (raw, revision = 4, extra = {}) => post({ action: "shell", raw, revision, cwd: "pkg", ...extra }, owner);
+  const entries = ["square", "square-bench"].map(n => ["pkg/" + n + ".watt", read("examples/measure/" + n + ".watt", "utf8")]);
+  entries.push(["pkg/fault.watt", entries[0][1].replaceAll("1764", "1763")],
+    ["pkg/trap.watt", entries[0][1].replace("(i32.mul (local.get $x) (local.get $x))", "unreachable")],
+    ["pkg/order.watt", '(module (func $z (export "z") (param i32) (result i32) (benchmark "z" (args 1)) i32.const 5)' +
+      '(func $a (export "a") (param i32) (result i32) (benchmark "a" (args 1) (expect 8)) i32.const 8))']);
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const report = await cmd("bench square.watt --json --report log.json", 1);
+  assert.equal(report.revision, 2, report.error);
+  assert.match(report.output, /"checksum":-2596626445422087832/);
+  const parsed = JSON.parse(report.output);
+  assert.equal(parsed.workload_sha256, "54a0d7c0684a2a643d4bf15eeccd2fd83ea8bda087c70ec9ba96e6f31da36176");
+  assert.equal(parsed.harness_sha256, "81954ca43925a2056abad18940c8d69ea7541881677224b7e3c9d9e4f207c55a");
+  const target = Buffer.from((await cmd("build square.watt app.wasm", 2)).download.wasm, "base64");
+  const suite = Buffer.from((await cmd("bench square-bench.watt --emit-wasm -o cases.wasm", 3)).download.wasm, "base64");
+  const before = await snapshot(env.DB, owner);
+  const failed = await cmd("bench cases.wasm --target app.wasm --max-ns 0 --report log.json");
+  assert.equal(failed.passed, false, failed.error);
+  assert.match(failed.output, /FAIL/);
+  const run = await cmd("bench app.wasm --suite square-bench.watt --iterations 7 --samples 5 --seed 18446744073709551615 --max-ns 18446744073709551615 --json");
+  assert.equal(run.passed, true, run.error);
+  assert.match(run.output, /"seed":18446744073709551615/);
+  assert.match((await cmd("bench order.watt")).output, /z result=5.*\na result=8/);
+  assert((await cmd("bench square.watt", 4, { dirty: true })).save);
+  for (const raw of ["bench fault.watt", "bench trap.watt", "bench app.wasm --target app.wasm",
+    "bench square.watt --iterations 1000000 --samples 6", "bench square.watt --report square.watt"])
+    assert((await cmd(raw)).error, raw);
+  t.mock.method(performance, "now", () => 100);
+  assert.match((await cmd("bench square.watt")).output, /timing unavailable/);
+  assert.equal((await cmd("bench square.watt --max-ns 100")).passed, false);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+
+  const inspect = bytes => benchmark(modules, { files: {} },
+    ["bench", "", "cases.wasm", "app.wasm", "", "1", "1", "42", "", "text", ""],
+    x => x, x => x === "app.wasm" ? target : bytes);
+  await assert.rejects(inspect(new Uint8Array(1048576)), /exceed/);
+  const altered = Buffer.from(suite);
+  altered.write('"input":{}', altered.indexOf('"input":42'));
+  await assert.rejects(inspect(altered), /Invalid benchmark metadata/);
+  altered.write('"input": 1', altered.indexOf('"input":{}'));
+  await assert.rejects(inspect(altered), /does not match declarations/);
 });
 
 test("one compilation produces a reusable suite, matching binary and report", async () => {

@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use wasmtime::{Caller, Linker, Memory};
 
 mod author;
+mod benchmark;
 mod explain;
 mod index;
 
@@ -347,6 +348,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         return candidate(mount, args, mode == 12);
     }
     if mode == 3 {
+        if args[0] == "bench" {
+            return benchmark::run(mount, &args);
+        }
         if matches!(args[0].as_str(), "generate" | "optimize") {
             return author::run(mount, state.ai.as_ref(), &args);
         }

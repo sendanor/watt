@@ -7,7 +7,7 @@ export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCo
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function buildTools(modules, files, folder, revision) {
-  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true, quoted: true, index: true, explain: true, turns: true, bench: true };
+  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true, quoted: true, index: true, explain: true, turns: true, bench: true, measure: true };
   for (const name of ["compiler", "tools", "source", "shell"]) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
@@ -54,6 +54,7 @@ export function dispatch(modules, snapshot, args, stdin) {
   // bundled plan for them, never the older shell's unverified arguments.
   const [mode, request] = calls[0] ?? [];
   if (!snapshot || (!snapshot.bench && (mode & 3) === 0 && request?.[1] === "bench") || (mode === 3 && (
+    (!snapshot.measure && request[0] === "bench") ||
     (!snapshot.turns && ["generate", "optimize"].includes(request[0])) ||
     (!snapshot.explain && request[0] === "explain") ||
     (!snapshot.index && request[0] === "index") ||

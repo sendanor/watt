@@ -37,7 +37,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 
 | Command | Effect |
 | --- | --- |
-| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test, run or benchmark extraction. The next command returns to the default. |
+| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test, run or benchmark. The next command returns to the default. |
 | `help [COMMAND]`, `-h`, `--help` | Show the overview or one topic. Try `help disk cat` or `build -h`. Help flags before `--` stop the command before launch. A spelling suggestion never runs a command. |
 | `--version`, `-V` | Print the WATT CLI version. |
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
@@ -60,6 +60,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `test SRC --coverage` | Measure [executable lines](compatibility.md#line-coverage) in a temporary copy. Works with `--suite` and source targets. |
 | `test SRC --suite CHECKS.watt` | [Combine inline and external tests](compatibility.md#combined-tests) on the current disk. Add `--suite` to the artifact forms below to keep the combined suite. |
 | `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build the module, suite and optional [report](compatibility.md#guest-reports) together. Run the tests and keep the artifacts on success. |
+| `bench FILE [--suite FILE] [--iterations N] [--samples N] [--seed N] [--max-ns N] [--json] [--report FILE.json]` | [Run a workload](measure.md#save-a-harness-in-studio-or-the-virtual-shell) against source or Wasm. Use `bench HARNESS.wasm --target FILE` to replay it. |
 | `bench SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm` | [Save a reusable workload](measure.md#save-a-harness-in-studio-or-the-virtual-shell) with no clock or runtime imports beyond the target functions. |
 | `test --emit-wasm SRC -o SUITE.wasm [--report FILE.json]` | Save the suite and optional report without running any tests. |
 | `test SUITE --target TARGET`, `test SUITE --impl TARGET` | Run just the selected suite against another implementation. Either path may point to source or a saved `.wasm` binary. Compile source on a disposable snapshot. |
@@ -146,6 +147,8 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 | --- | --- |
 | `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Mode 6 accepts an optional third path to an instrumented copy. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Modes 20 and 28 add bit 4 to modes 4 and 12 to start a fresh snapshot for suite extraction against a saved target or measurement after a persistent build. Bad requests trap. |
 | `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
+
+Mode 3 accepts `bench COMPILER FILE TARGET SUITE ITERATIONS SAMPLES SEED LIMIT FORMAT REPORT`. An empty string omits an optional path or limit. The shell supplies decimal counts and seed, plus `text` or `json`. Only a successful command with an explicit report path can persist JSON. The host compiles temporary inputs on disposable snapshots. The bundled [measurement driver](measure.watt) receives one typed function through slot zero of its private `workload` table. The target receives no disk, clock or host imports.
 
 An inline source test needs two launches. The first runs `compiler.wasm test --emit-wasm SRC -o SUITE --module OUT` with an optional `--report FILE`. An optional final `--suite FILE` on the compiler command adds a read-only input. The second launch runs the suite against that exact output. A saved suite and saved target need only the second launch. For `test checks.watt --impl math.watt`, the shell uses `target math.watt -o TEMP.wasm` to preserve the implementation's coverage minimum, extracts the independent suite and runs it against that target. The two compiler launches share a temporary snapshot. Each binary operand skips one compiler launch. Update the shell and compiler together when rebuilding an older development disk.
 

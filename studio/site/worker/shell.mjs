@@ -3,6 +3,7 @@ import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
+import { benchmark } from "./benchmark.mjs";
 import { allowed } from "./access.mjs";
 
 const utf8 = new TextEncoder();
@@ -146,6 +147,17 @@ export async function shell(env, owner, body, modules) {
         if (op === "explain") {
           requireInput(!args[5], "Use --mcp-port in a local shell. Studio uses your profile.");
           requireInput(Object.hasOwn(files, pathOf(resolve(name))), "Source file not found.");
+        }
+        if (op === "bench") {
+          if (body.dirty) return { save: true };
+          if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          const report = await benchmark(modules, disk, args, resolve, binary);
+          if (report.path && report.passed) {
+            parents(report.path, files, directories);
+            artifacts[report.path] = encode(utf8.encode(report.json));
+            Object.assign(result, await commit(env.DB, owner, disk));
+          }
+          return { ...result, output: report.output, passed: report.passed };
         }
         if (op === "index") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
