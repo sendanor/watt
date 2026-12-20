@@ -36,6 +36,27 @@ Expect `PASS test_square (1)`. The 1 means the test passed.
 
 Run `target/debug/watt --help` to find a command. Try `target/debug/watt help test` or `target/debug/watt disk put --help` for examples. The [CLI guide](docs/cli.md) walks through a safe first edit and shows how to use the output in scripts.
 
+## Use the CLI written in WATT
+
+The [WATT CLI](bootstrap/shell.watt) runs as `watt.wasm` in both [Studio](https://studio.wattlang.site/) and the [virtual workspace](bootstrap/mvp2.md). It handles single commands and shell input. The local Rust executable supplies the runtime and disk. Studio supplies a browser terminal and a hosted runtime.
+
+After building locally, create a fresh workspace and run the WATT CLI inside it.
+
+```sh
+scripts/workspace.sh --dir my-disk
+target/debug/watt run --shell --disk my-disk watt.wasm -- run square.watt --invoke square 9
+target/debug/watt run --shell --disk my-disk watt.wasm -- <<'COMMANDS'
+mkdir demo
+cd demo
+cp ../square.watt main.watt
+test main.watt
+run main.watt square 9
+exit
+COMMANDS
+```
+
+Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. Type `help` in either shell for syntax. The Rust CLI still provides additional commands such as `lint`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
+
 ## Copy a working example
 
 In Studio, open **Library** and select **watt/examples/link/**. Copy the folder and run `main.watt`. It imports a function from a sibling directory and returns 8.
@@ -197,7 +218,7 @@ WATT is experimental. Check [what this checkout supports](bootstrap/milestones.m
 
 ## Feedback
 
-We welcome bug reports and improvement proposals. The WATT development team handles all implementation. We do not accept external code or pull requests. See [Contributing to WATT](CONTRIBUTING.md) for how to share an idea, including one you have tried in your own fork.
+We welcome bug reports and improvement proposals through [GitHub Issues](https://github.com/sendanor/watt/issues). The WATT development team handles all implementation. We do not accept external code or pull requests. See [Contributing to WATT](CONTRIBUTING.md) for how to share an idea, including one you have tried in your own fork.
 
 ## License
 

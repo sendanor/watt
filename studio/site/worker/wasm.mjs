@@ -3,12 +3,12 @@
 const utf8 = new TextEncoder();
 const decode = (bytes) => new TextDecoder().decode(bytes);
 
-function executeWasi(module, args, files, prompt, generate) {
+export function executeWasi(module, args, files, prompt, generate, host = {}) {
   const argv = args.map((s) => utf8.encode(s + "\0"));
   const handles = new Map([[0, { bytes: utf8.encode(prompt), offset: 0 }]]);
   const output = [];
+  const writes = new Map();
   let descriptor = 4,
-    artifact,
     memory,
     view;
   const get = (p) => view.getUint32(p, true);
@@ -45,9 +45,15 @@ function executeWasi(module, args, files, prompt, generate) {
     path_open(fd, _, p, n, flags, rights, inherit, options, out) {
       const name = decode(memory.subarray(p, p + n));
       if (fd !== 3) return 8;
-      const write = name === "result.wasm" && flags !== 0;
+      const write = flags !== 0;
+      if (write && !(host.outputs ?? ["result.wasm"]).includes(name)) return 76;
+      if (write) writes.set(name, new Uint8Array());
       if (!write && !Object.hasOwn(files, name)) return 44;
-      handles.set(++descriptor, { write, offset: 0, bytes: write ? null : utf8.encode(files[name]) });
+      handles.set(++descriptor, {
+        write: write ? name : null,
+        offset: 0,
+        bytes: write ? null : utf8.encode(files[name]),
+      });
       put(out, descriptor);
       return 0;
     },
@@ -64,8 +70,13 @@ function executeWasi(module, args, files, prompt, generate) {
       const file = handles.get(fd)?.write;
       if (count !== 1 || (!file && fd !== 1 && fd !== 2)) return 8;
       const bytes = memory.slice(get(vec), get(vec) + get(vec + 4));
-      if (file) artifact = bytes;
-      else output.push(decode(bytes));
+      if (file) {
+        const previous = writes.get(file);
+        const next = new Uint8Array(previous.length + bytes.length);
+        next.set(previous);
+        next.set(bytes, previous.length);
+        writes.set(file, next);
+      } else output.push(bytes);
       put(done, bytes.length);
       return 0;
     },
@@ -74,11 +85,32 @@ function executeWasi(module, args, files, prompt, generate) {
       return 0;
     },
     proc_exit(code) {
-      if (code) throw new Error(output.join("").trim() || "WASI exit " + code);
+      if (code) throw new Error(stdout().trim() || "WASI exit " + code);
       throw stop;
     },
   };
+  // A UTF-8 character may straddle successive writes from tools.wasm.
+  function stdout() {
+    const decoder = new TextDecoder();
+    return output.map((bytes) => decoder.decode(bytes, { stream: true })).join("") + decoder.decode();
+  }
   const instance = new WebAssembly.Instance(module, {
+    watt_host_v1: {
+      launch(mode, count, table) {
+        const args = [];
+        for (let i = 0; i < count; i++) {
+          const start = get(table + i * 4);
+          args.push(decode(memory.subarray(start, memory.indexOf(0, start))));
+        }
+        host.launch(mode, args);
+        return 0;
+      },
+      name(index, pointer) {
+        const bytes = utf8.encode(host.names[index] ?? "");
+        memory.set(bytes, pointer);
+        return bytes.length;
+      },
+    },
     wasi_snapshot_preview1: wasi,
     watt_ai_v1: {
       generate: (p, n, to, max) => {
@@ -96,7 +128,7 @@ function executeWasi(module, args, files, prompt, generate) {
   } catch (e) {
     if (e !== stop) throw e;
   }
-  return { artifact, output: output.join("") };
+  return { artifact: writes.get("result.wasm"), writes, output: stdout() };
 }
 
 // Only the bundled ask.watt command gets this capability. Replay it with the

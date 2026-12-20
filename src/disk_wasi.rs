@@ -38,6 +38,9 @@ struct Handle {
 pub struct Mount {
     pub disk: Disk,
     pub launches: u32,
+    pub cwd: String,
+    pub scratch: Option<Disk>,
+    pub listing: Vec<String>,
     handles: Vec<Option<Handle>>,
     closed: [bool; 4],
     pub diagnostics: Option<Vec<u8>>,
@@ -49,6 +52,9 @@ impl Mount {
         Self {
             disk,
             launches: 0,
+            cwd: String::new(),
+            scratch: None,
+            listing: Vec::new(),
             handles: (0..64).map(|_| None).collect(),
             closed: [false; 4],
             diagnostics: None,

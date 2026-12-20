@@ -35,3 +35,15 @@ writeFileSync(
 );
 cpSync(join(root, "LICENSE"), join(site, "public/LICENSE.txt"));
 cpSync(join(root, "studio/LICENSE.md"), join(site, "public/STUDIO-LICENSE.txt"));
+
+// Compile the CLI and the disk tools with WATT itself. Developer disks
+// build the same sources through scripts/workspace.sh.
+const { compile } = await import("./site/worker/wasm.mjs");
+const compiler = new WebAssembly.Module(readFileSync(join(site, "worker/compiler.wasm")));
+for (const [source, name] of [
+  ["shell.watt", "watt"],
+  ["tools.watt", "tools"],
+]) {
+  const files = { [source]: readFileSync(join(root, "bootstrap", source), "utf8") };
+  writeFileSync(join(site, "worker", name + ".wasm"), compile(compiler, files, source));
+}

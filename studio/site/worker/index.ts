@@ -1,4 +1,6 @@
 import handler from "vinext/server/fetch-handler";
+import watt from "./watt.wasm";
+import tools from "./tools.wasm";
 import compiler from "./compiler.wasm";
 import runtime from "./runtime.wasm";
 import ask from "./ask.wasm";
@@ -13,7 +15,7 @@ export default {
       path.startsWith("/oauth/") || path.startsWith("/.well-known/oauth-")
         ? await oauth(request, env)
         : api
-          ? await serve(request, env, { compiler, runtime, ask })
+          ? await serve(request, env, { compiler, runtime, ask, watt, tools })
           : await handler.fetch(request, env, ctx);
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", "private, no-store");

@@ -462,6 +462,15 @@ fn directory_recovers_only_committed_verified_changes() {
     }
     assert_eq!(p.read("dev/files/dir/b"), b"b");
     assert!(!p.0.join("dev/.watt-stage").exists());
+    // A restart after the directory operations but before removal of
+    // the journal must not create or remove the same directory twice.
+    let replay = serde_json::json!([
+        {"name":"dir","before":null,"after":hash(""),"directory":true},
+        {"name":"empty","before":null,"after":hash(""),"directory":false}
+    ]);
+    p.put("dev/.watt-stage/pending", &replay.to_string());
+    p.cli(&["disk", "list", "dev"], 0);
+    assert!(!p.0.join("dev/.watt-stage").exists());
     let mut forged = plan;
     forged[0]["name"] = "../outside".into();
     p.put("dev/.watt-stage/pending", &forged.to_string());

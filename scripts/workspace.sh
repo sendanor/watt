@@ -36,3 +36,6 @@ done
 cmp "$work/c2.wasm" "$work/compiler.wasm"
 build compiler.wasm shell.watt shell.wasm
 build compiler.wasm tools.watt tools.wasm
+# The CLI and the interactive shell are the same guest, including its parser.
+"$watt" disk cat "$disk" shell.wasm > "$work/watt.wasm"
+"$watt" disk put "$disk" watt.wasm "$work/watt.wasm"

@@ -4,7 +4,7 @@
 mod directory;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ const MAX_FILES: usize = 1024;
 pub const MAX_PATH: usize = 512;
 const MAX_FILE: usize = 4 << 20;
 const MAX_DATA: usize = 16 << 20;
-const MAX_IMAGE: usize = MAGIC.len() + 4 + MAX_FILES * (6 + MAX_PATH) + MAX_DATA + 32;
+const MAX_IMAGE: usize = MAGIC.len() + 12 + MAX_FILES * (8 + 2 * MAX_PATH) + MAX_DATA + 32;
 
 #[derive(Clone)]
 pub struct Disk {
@@ -22,6 +22,7 @@ pub struct Disk {
     original: Option<[u8; 32]>,
     directory: bool,
     files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
     used: usize,
     dirty: bool,
 }
@@ -63,6 +64,7 @@ impl Disk {
             original: None,
             directory: false,
             files: BTreeMap::new(),
+            dirs: BTreeSet::new(),
             used: 0,
             dirty: true,
         }
@@ -103,6 +105,26 @@ impl Disk {
             ensure!(size <= MAX_FILE, "disk file too large");
             disk.insert(name, take(&mut input, size)?.to_vec())?;
         }
+        // Old images end after the file table. Only explicit directories
+        // need extra records. File parents still work without metadata.
+        if let Some(tail) = input.strip_prefix(b"DIRS") {
+            input = tail;
+            let count = u32_field(&mut input)?;
+            ensure!(count <= MAX_FILES, "too many directories");
+            for _ in 0..count {
+                let n = u16::from_le_bytes(take(&mut input, 2)?.try_into()?) as usize;
+                let path = std::str::from_utf8(take(&mut input, n)?)?;
+                ensure!(
+                    disk.accepts(path)
+                        && !disk.exists(path)
+                        && !path
+                            .match_indices('/')
+                            .any(|(i, _)| disk.exists(&path[..i]))
+                        && disk.dirs.insert(path.to_owned()),
+                    "invalid disk directory"
+                );
+            }
+        }
         ensure!(input.is_empty(), "trailing disk content");
         disk.dirty = false;
         Ok(disk)
@@ -129,25 +151,80 @@ impl Disk {
         valid(name) && (!self.directory || directory::allowed(name))
     }
 
-    pub fn name(&self, index: usize) -> Option<&str> {
-        self.files.keys().nth(index).map(String::as_str)
+    pub fn entries(&self, dir: &str) -> Vec<String> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut names = BTreeSet::new();
+        for (file, is_dir) in self
+            .files
+            .keys()
+            .map(|n| (n, false))
+            .chain(self.dirs.iter().map(|n| (n, true)))
+        {
+            if let Some(rest) = file.strip_prefix(&prefix) {
+                if let Some((child, _)) = rest.split_once('/') {
+                    names.insert(format!("{child}/"));
+                } else if is_dir {
+                    names.insert(format!("{rest}/"));
+                } else {
+                    names.insert(rest.to_string());
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    pub fn is_dir(&self, path: &str) -> bool {
+        path.is_empty() || self.dirs.contains(path) || self.has_children(path)
+    }
+
+    fn has_children(&self, path: &str) -> bool {
+        let prefix = format!("{path}/");
+        self.files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(&prefix))
+            || self
+                .dirs
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|key| key.starts_with(&prefix))
+    }
+
+    pub fn directory_change(&mut self, path: &str, create: bool) -> Result<()> {
+        ensure!(
+            self.accepts(path) && !self.exists(path),
+            "invalid directory path"
+        );
+        if create {
+            ensure!(
+                !self.is_dir(path) && self.dirs.len() < MAX_FILES,
+                "directory already exists or limit reached"
+            );
+            self.dirs.insert(path.into());
+        } else {
+            ensure!(
+                !self.has_children(path) && self.dirs.remove(path),
+                "directory missing or not empty"
+            );
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     pub fn exists(&self, name: &str) -> bool {
         self.files.contains_key(name)
     }
 
-    // Directories are implicit. Reject a file that would hide a subtree or
-    // require another file to act as its parent.
+    // A file cannot hide a directory or have a file as an ancestor.
     pub fn conflicts(&self, name: &str) -> bool {
-        let prefix = format!("{name}/");
-        name.match_indices('/')
-            .any(|(i, _)| self.exists(&name[..i]))
-            || self
-                .files
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|(key, _)| key.starts_with(&prefix))
+        self.is_dir(name)
+            || name
+                .match_indices('/')
+                .any(|(i, _)| self.exists(&name[..i]))
     }
 
     pub fn insert(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
@@ -198,6 +275,14 @@ impl Disk {
             bytes.extend((data.len() as u32).to_le_bytes());
             bytes.extend(name.as_bytes());
             bytes.extend(data);
+        }
+        if !self.dirs.is_empty() {
+            bytes.extend(b"DIRS");
+            bytes.extend((self.dirs.len() as u32).to_le_bytes());
+            for path in &self.dirs {
+                bytes.extend((path.len() as u16).to_le_bytes());
+                bytes.extend(path.as_bytes());
+            }
         }
         bytes.extend(Sha256::digest(&bytes));
         bytes

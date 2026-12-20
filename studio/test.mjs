@@ -10,7 +10,7 @@ import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
 const modules = Object.fromEntries(
-  ["compiler", "runtime", "ask"].map((name) => [
+  ["compiler", "runtime", "ask", "watt", "tools"].map((name) => [
     name,
     new WebAssembly.Module(read(dir + "/worker/" + name + ".wasm")),
   ]),
@@ -724,7 +724,7 @@ test("each inline case starts with a fresh mutable global", async () => {
   assert.equal(result.output.match(/PASS /g).length, 2);
 });
 
-import { words, agentArgs, help } from "./site/worker/terminal.mjs";
+import { agentArgs } from "./site/worker/terminal.mjs";
 import { author } from "./site/worker/agent.mjs";
 
 test("install the exact public CLI catalog atomically, including compiler sources", async () => {
@@ -821,10 +821,14 @@ test("install the exact public CLI catalog atomically, including compiler source
   assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
 });
 
-test("terminal preserves quotes, blocks repeated options and resolves relative agent inputs", () => {
-  const [verb, ...args] = words(
-    'watt generate "Add two" --output sum.watt --use math.watt --suite test.watt',
-  );
+test("the WATT CLI parses host requests and quoted strings without invoking providers", async () => {
+  const cmd = (raw) =>
+    post({ action: "shell", raw, revision: 0 }, "cli-parser");
+  const [verb, ...args] = (
+    await cmd(
+      'watt generate "Add two" --output sum.watt --use math.watt --suite test.watt',
+    )
+  ).intent;
   const resolve = (path) => "src/" + path;
   const { path, question, suite, use } = agentArgs(verb, args, resolve, "");
   assert.deepEqual(
@@ -836,26 +840,155 @@ test("terminal preserves quotes, blocks repeated options and resolves relative a
       use: ["src/math.watt"],
     },
   );
-  assert.equal(
-    agentArgs(
-      "explain",
-      words("a.watt --lines 2-3 --question 'why?'"),
-      resolve,
-      "",
-    ).question,
-    "why?",
-  );
+  const [, ...explain] = (
+    await cmd("explain a.watt --lines 2-3 --question 'why?'")
+  ).intent;
+  assert.equal(agentArgs("explain", explain, resolve, "").question, "why?");
   assert.equal(
     agentArgs("optimize", [], resolve, "main.watt").path,
     "main.watt",
   );
-  assert.throws(() => words("explain 'unfinished"));
+  assert.match((await cmd("explain 'unfinished")).error, /quoted/);
   assert.throws(() =>
     agentArgs("generate", [...args, "--output", "b.watt"], resolve, ""),
   );
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
-  assert.match(help, /explain/);
+  assert.match((await cmd("help")).output, /explain/);
+  assert.match((await cmd("watt lint x")).error, /native CLI/);
+  assert.match((await cmd("unknown")).error, /usage/);
+  for (const raw of ["pwd\nrm main.watt", "x".repeat(3584), "ls\0other"])
+    assert((await cmd(raw)).error);
+  assert((await cmd("exec evil.wasm")).error);
+  assert((await cmd("exec tools.wasm cp main.watt main.watt")).error);
+  assert.deepEqual((await cmd("library install watt/examples/link")).intent, [
+    "library",
+    "install",
+    "watt/examples/link",
+  ]);
+  assert.equal((await cmd("mkdir src")).revision, 1);
+});
+
+test("shared WATT CLI builds and tests programs, preserving disk artifacts across requests", async () => {
+  const user = "cli-vm";
+  let revision = 0;
+  const cmd = async (raw, options = {}) => {
+    const data = await post(
+      { action: "shell", raw, revision, ...options },
+      user,
+    );
+    if (data.revision !== undefined) revision = data.revision;
+    return data;
+  };
+  assert.equal(
+    (await cmd("watt run main.watt --invoke square 9")).output,
+    "81",
+  );
+  assert.equal((await cmd("run")).output, "144");
+  assert.equal(
+    (await cmd("run", { current: "add.watt", dirty: true })).save,
+    true,
+  );
+  assert.match((await cmd("check main.watt")).output, /OK/);
+  assert.match(
+    (await cmd("test", { current: "add.watt" })).output,
+    /PASS test_add/,
+  );
+  assert.equal(revision, 0);
+  assert.equal((await cmd("ls")).output, "add.watt\nmain.watt\n");
+  assert.equal((await cmd("pwd")).output, "/home");
+  assert.equal((await cmd("mkdir nested")).revision, 1);
+  assert.equal((await cmd("cd nested")).cwd, "nested");
+  assert.equal((await cmd("cd", { cwd: "nested" })).cwd, "");
+  assert((await cmd("rmdir .", { cwd: "nested" })).error);
+  assert((await cmd("cp main.watt other.watt", { dirty: true })).error);
+  assert.equal(
+    (await cmd("cp main.watt nested/example.watt")).open,
+    "nested/example.watt",
+  );
+  assert.equal(revision, 2);
+  assert.equal((await cmd("ls nested")).output, "example.watt\n");
+  assert.match(
+    (await cmd("cat example.watt", { cwd: "nested" })).output,
+    /square/,
+  );
+  assert((await cmd("cp main.watt nested/example.watt")).error);
+  const compiled = await cmd("build example.watt -o app.wasm", {
+    cwd: "nested",
+  });
+  assert.equal(compiled.download.path, "nested/app.wasm");
+  assert.equal((await cmd("run nested/app.wasm")).output, "144");
+  assert.equal((await cmd("run nested/app.wasm square 5")).output, "25");
+  const tests = await cmd("test main.watt prog.wasm suite.wasm report.json");
+  assert.match(tests.output, /PASS test_square/);
+  assert(!tests.download);
+  assert.match((await cmd("cat report.json")).output, /test_square/);
+  assert.match((await cmd("check suite.wasm nested/app.wasm")).output, /PASS/);
+  assert.match((await cmd("ls")).output, /suite.wasm/);
+  assert.equal((await cmd("build add.watt")).download.path, "out.wasm");
+  assert.equal((await cmd("check suite.wasm out.wasm")).passed, false);
+  assert.equal((await cmd("run out.wasm add 2 3")).output, "5");
+  for (const raw of [
+    "run missing.wasm",
+    "build main.watt main.watt",
+    "test main.watt a.wasm b.wasm main.watt",
+    "test main.watt x.wasm ./x.wasm",
+    "cd bad\nls",
+    "cat ../outside",
+  ]) {
+    assert((await cmd(raw)).error, raw);
+  }
+  assert((await cmd("run", { revision: 0 })).error);
+  assert((await cmd("ls", { cwd: "missing" })).error);
+  assert.equal(revision, 5);
+  assert(
+    (
+      await post(
+        { action: "shell", raw: "run prog.wasm", revision: 0 },
+        "different",
+      )
+    ).error,
+  );
+  assert(
+    (await post({ action: "mkdir", revision, path: "prog.wasm" }, user)).error,
+  );
+  assert(
+    (
+      await post(
+        {
+          action: "write_source",
+          revision,
+          path: "prog.wasm/main.watt",
+          source: "x",
+        },
+        user,
+      )
+    ).error,
+  );
+  assert(
+    (await post({ action: "rmdir", revision, path: "nested" }, user)).error,
+  );
+  const workspace = await post({ action: "workspace" }, user);
+  assert.equal(workspace.artifacts["nested/app.wasm"], compiled.download.wasm);
+  assert(
+    (
+      await post(
+        { action: "delete_source", revision: 0, path: "out.wasm" },
+        user,
+      )
+    ).error,
+  );
+  assert.equal(
+    (await post({ action: "delete_source", revision, path: "out.wasm" }, user))
+      .revision,
+    6,
+  );
+  assert(
+    !Object.hasOwn(
+      (await post({ action: "workspace" }, user)).artifacts,
+      "out.wasm",
+    ),
+  );
 });
 
 test("profile agents explain unfinished excerpts, test drafts, preserve files and withhold settings from MCP", async () => {

@@ -1,3 +1,4 @@
+import { shell } from "./shell.mjs";
 import { author } from "./agent.mjs";
 import { DiskError, operate, snapshot } from "./disk.mjs";
 import { seal, requestText, listModels, changeModel } from "./settings.mjs";
@@ -102,13 +103,15 @@ async function mcp(body, env, owner, modules, writable) {
 async function browser(body, env, owner, modules, audience) {
   const db = env.DB;
   const { action } = body;
+  if (action === "shell") return shell(env, owner, body, modules);
   if (action === "workspace") {
-    const { revision, files, directories } = await snapshot(db, owner);
+    const { revision, files, directories, artifacts = {} } = await snapshot(db, owner);
     const row = await db.prepare("SELECT model FROM credentials WHERE owner=?").bind(owner).first();
     return {
       revision,
       files,
       directories,
+      artifacts,
       connections: await grants(db, owner),
       model: row?.model ?? null,
       ready: /^[a-f0-9]{64}$/i.test(env.WATT_SETTINGS_KEY),

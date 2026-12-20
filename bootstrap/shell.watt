@@ -1,4 +1,5 @@
-;; WATT disk shell. A line or one argument vector dispatches one command.
+;; WATT CLI and shell. The same module accepts an argv vector or a command
+;; stream. Hosts supply disk and runtime capabilities, never command text.
 (module
   (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
@@ -67,7 +68,29 @@
   (data (i32.const 4490) "--help\00")
   (data (i32.const 4550) "--report\00")
   ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  ls | cat PATH | cp SRC DST\0a  build SRC OUT.wasm\0a  test SRC OUT.wasm SUITE.wasm [REPORT.json]\0a  check SUITE.wasm TARGET.wasm\0a  run MODULE.wasm         Call main\0a  exec COMMAND.wasm ...   Run a WASI command\0a  exit                    Commit this session\0aTry ls first. A failed command discards disk changes.\0a\00")
+  (data (i32.const 4600) "WATT shell  /home\0a  [watt] COMMAND  |  help  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library [orgs | projects [ORG] | list | search TEXT | show PATH | install PATH]\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 6040) "watt\00")
+  (data (i32.const 6050) "main.watt\00")
+  (data (i32.const 6060) "out.wasm\00")
+  (data (i32.const 6070) "tests.wasm\00")
+  (data (i32.const 6090) ".wasm\00")
+  (data (i32.const 6100) "--invoke\00")
+  (data (i32.const 6110) "--editor\00")
+  (data (i32.const 6130) "Close the quoted string.\0a\00")
+  (data (i32.const 6190) "requires the native CLI\0a\00")
+  ;; Double NUL terminates each command table. Host extensions never fall
+  ;; through to exec. A host may refuse any capability it does not offer.
+  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00repl\00index\00explain\00generate\00optimize\00ask\00model\00models\00\00")
+  (data (i32.const 6500) "doc\00lint\00fmt\00query\00review\00patch\00tool\00expand\00lsp\00prove\00verify\00bench\00profile\00\00")
+  (global $current (mut i32) (i32.const 6050))
+  (global $scratch (mut i32) (i32.const 0))
+
+  (func $listed (param $name i32) (param $table i32) (result i32)
+    (loop $next
+      (if (call $same (local.get $name) (local.get $table)) (then (return (i32.const 1))))
+      (local.set $table (i32.add (local.get $table) (i32.add (call $len (local.get $table)) (i32.const 1))))
+      (br_if $next (i32.load8_u (local.get $table))))
+    i32.const 0)
 
   (func $message (param $fd i32) (param $text i32)
     (local $remaining i32) (local $written i32)
@@ -83,11 +106,12 @@
       (br_if $send (local.get $remaining))))
 
   ;; Launch one child. A failed child aborts the entire disk transaction.
-  ;; @param mode Use 0 for WASI, 1 for main and 2 for a suite with its target.
+  ;; @param mode Use 0 for WASI, 1 for scalar exports, 2 for suites and 3
+  ;; for host capabilities. Bit 2 selects an unpublished compiler snapshot.
   ;; @param argc Number of pointers in the child argument vector.
   ;; @param argv Byte address of the first pointer.
   (func $invoke (param $mode i32) (param $argc i32) (param $argv i32) (local $status i32)
-    (local.set $status (call $launch (local.get $mode) (local.get $argc) (local.get $argv)))
+    (local.set $status (call $launch (i32.or (local.get $mode) (global.get $scratch)) (local.get $argc) (local.get $argv)))
     (if (local.get $status) (then (call $exit (local.get $status)))))
 
   ;; Bytes 6000..6031 hold eight child pointers. Keep the shell's argv live
@@ -118,12 +142,51 @@
     (i32.store (i32.const 6024) (local.get $out))
     (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020)))
 
-  ;; The caller reserves one slot just before argv. Use it for tools.wasm
-  ;; when forwarding ls, cat or cp, leaving their arguments in place.
-  (func $dispatch (param $argc i32) (param $argv i32) (local $command i32) (local $operands i32)
+  (func $usage
+    (call $message (i32.const 2) (i32.const 4340))
+    (call $exit (i32.const 2)))
+
+  ;; A source run builds in a temporary snapshot. Replace its argument
+  ;; with the temporary module without changing the export arguments.
+  (func $run (param $count i32) (param $args i32)
+    (local $src i32) (local $size i32)
+    (local.set $src (i32.load (local.get $args)))
+    (local.set $size (call $len (local.get $src)))
+    (if (i32.or (i32.lt_u (local.get $size) (i32.const 5))
+        (i32.eqz (call $same (i32.sub (i32.add (local.get $src) (local.get $size)) (i32.const 5)) (i32.const 6090))))
+      (then
+        (global.set $scratch (i32.const 4))
+        (call $build (local.get $src) (i32.const 6060))
+        (local.set $src (i32.const 6060))))
+    (if (i32.gt_u (local.get $count) (i32.const 1))
+      (then
+        (if (call $same (i32.load offset=4 (local.get $args)) (i32.const 6100))
+          (then
+            (if (i32.eq (local.get $count) (i32.const 2)) (then (call $usage)))
+            (local.set $args (i32.add (local.get $args) (i32.const 4)))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))))))
+    (i32.store (local.get $args) (local.get $src))
+    (call $invoke (i32.const 1) (local.get $count) (local.get $args)))
+
+  ;; An editor may supply a default file. For the CLI it is main.watt.
+  (func $dispatch (param $argc i32) (param $argv i32)
+    (local $command i32) (local $operands i32) (local $src i32)
+    (global.set $scratch (i32.const 0))
     (if (i32.eqz (local.get $argc)) (then (return)))
+    (if (call $same (i32.load (local.get $argv)) (i32.const 6040))
+      (then
+        (local.set $argc (i32.sub (local.get $argc) (i32.const 1)))
+        (local.set $argv (i32.add (local.get $argv) (i32.const 4)))))
     (local.set $command (i32.load (local.get $argv)))
     (local.set $operands (i32.add (local.get $argv) (i32.const 4)))
+    (if (i32.or (i32.eqz (local.get $argc))
+        (i32.or (call $same (local.get $command) (i32.const 4330))
+          (i32.or (call $same (local.get $command) (i32.const 4480)) (call $same (local.get $command) (i32.const 4490)))))
+      (then (call $message (i32.const 1) (i32.const 4600)) (return)))
+    (if (i32.gt_u (local.get $argc) (i32.const 1))
+      (then
+        (if (call $same (i32.load (local.get $operands)) (i32.const 4490))
+          (then (call $message (i32.const 1) (i32.const 4600)) (return)))))
     (if (i32.or (call $same (local.get $command) (i32.const 4096))
         (i32.or (call $same (local.get $command) (i32.const 4100)) (call $same (local.get $command) (i32.const 4104))))
       (then
@@ -134,35 +197,65 @@
       (then (call $exit (i32.const 0))))
     (if (i32.and (i32.gt_u (local.get $argc) (i32.const 1)) (call $same (local.get $command) (i32.const 4300)))
       (then (call $invoke (i32.const 0) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
-    (if (i32.and (i32.eq (local.get $argc) (i32.const 2)) (call $same (local.get $command) (i32.const 4290)))
-      (then (call $invoke (i32.const 1) (i32.const 1) (local.get $operands)) (return)))
-    (if (i32.and (i32.eq (local.get $argc) (i32.const 3)) (call $same (local.get $command) (i32.const 4310)))
-      (then (call $invoke (i32.const 2) (i32.const 2) (local.get $operands)) (return)))
-    (if (i32.and (i32.eq (local.get $argc) (i32.const 3)) (call $same (local.get $command) (i32.const 4240)))
-      (then (call $build (i32.load (local.get $operands)) (i32.load offset=4 (local.get $operands))) (return)))
+    (if (call $listed (local.get $command) (i32.const 6300))
+      (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
+    (if (call $listed (local.get $command) (i32.const 6500))
+      (then
+        (call $message (i32.const 2) (i32.const 6190))
+        (call $exit (i32.const 2))))
+    (if (i32.eq (local.get $argc) (i32.const 1))
+      (then
+        (i32.store (local.get $operands) (global.get $current))
+        (local.set $argc (i32.const 2))))
+    (local.set $src (i32.load (local.get $operands)))
+    (if (call $same (local.get $command) (i32.const 4290))
+      (then (call $run (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (call $same (local.get $command) (i32.const 4310))
+      (then
+        (if (i32.eq (local.get $argc) (i32.const 2))
+          (then
+            (global.set $scratch (i32.const 4))
+            (call $build (local.get $src) (i32.const 6060))
+            (return)))
+        (if (i32.ne (local.get $argc) (i32.const 3)) (then (call $usage)))
+        (call $invoke (i32.const 2) (i32.const 2) (local.get $operands))
+        (return)))
+    (if (call $same (local.get $command) (i32.const 4240))
+      (then
+        (if (i32.eq (local.get $argc) (i32.const 2))
+          (then (call $build (local.get $src) (i32.const 6060)) (return)))
+        (if (i32.eq (local.get $argc) (i32.const 4))
+          (then
+            (if (i32.eqz (call $same (i32.load offset=4 (local.get $operands)) (i32.const 4250))) (then (call $usage)))
+            (local.set $operands (i32.add (local.get $operands) (i32.const 4))))
+          (else (if (i32.ne (local.get $argc) (i32.const 3)) (then (call $usage)))))
+        (call $build (local.get $src) (i32.load offset=4 (local.get $operands)))
+        (return)))
     (if (call $same (local.get $command) (i32.const 4260))
       (then
-        ;; Unsigned subtraction accepts exactly four or five arguments.
+        (if (i32.eq (local.get $argc) (i32.const 2))
+          (then
+            (global.set $scratch (i32.const 4))
+            (call $test (local.get $src) (i32.const 6060) (i32.const 6070) (i32.const 0))
+            (return)))
         (call $check (i32.gt_u (i32.sub (local.get $argc) (i32.const 4)) (i32.const 1)))
         (if (i32.eq (local.get $argc) (i32.const 4))
           (then (i32.store offset=12 (local.get $operands) (i32.const 0))))
-        (call $test (i32.load (local.get $operands)) (i32.load offset=4 (local.get $operands))
+        (call $test (local.get $src) (i32.load offset=4 (local.get $operands))
           (i32.load offset=8 (local.get $operands)) (i32.load offset=12 (local.get $operands)))
         (return)))
-    (if (i32.and (i32.eq (local.get $argc) (i32.const 1))
-        (i32.or (call $same (local.get $command) (i32.const 4330))
-          (i32.or (call $same (local.get $command) (i32.const 4480)) (call $same (local.get $command) (i32.const 4490)))))
-      (then (call $message (i32.const 1) (i32.const 4600)) (return)))
-    (call $message (i32.const 2) (i32.const 4340))
-    (call $exit (i32.const 2)))
+    (call $usage))
 
   ;; Consume a byte at a time so an exec command can inherit unread stdin.
   ;; Bytes 6996..7251 hold the reserved slot and 63 argument pointers.
   ;; The line occupies 8192..11775 including its final NUL byte.
-  (func (export "_start") (local $argc i32) (local $cursor i32) (local $byte i32) (local $in_word i32)
+  (func (export "_start") (local $argc i32) (local $cursor i32) (local $byte i32) (local $in_word i32) (local $quote i32)
     (local.set $argc (call $arguments))
     (if (i32.gt_u (local.get $argc) (i32.const 1))
-      (then (call $dispatch (i32.sub (local.get $argc) (i32.const 1)) (i32.const 260)) (return)))
+      (then
+        (if (i32.and (i32.eq (local.get $argc) (i32.const 3)) (call $same (i32.load (i32.const 260)) (i32.const 6110)))
+          (then (global.set $current (i32.load (i32.const 264))))
+          (else (call $dispatch (i32.sub (local.get $argc) (i32.const 1)) (i32.const 260)) (return)))))
     (loop $lines
       (local.set $argc (i32.const 0))
       (local.set $cursor (i32.const 8192))
@@ -175,11 +268,21 @@
           (call $check (call $read (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 72)))
           (if (i32.eqz (i32.load (i32.const 72)))
             (then
+              (call $check (local.get $quote))
               (i32.store8 (local.get $cursor) (i32.const 0))
               (call $dispatch (local.get $argc) (i32.const 7000))
               (return)))
           (local.set $byte (i32.load8_u (local.get $cursor)))
-          (if (i32.le_u (local.get $byte) (i32.const 32))
+          (call $check (i32.eqz (local.get $byte)))
+          (if (local.get $quote)
+            (then
+              (if (i32.eq (local.get $byte) (i32.const 10))
+                (then
+                  (call $message (i32.const 2) (i32.const 6130))
+                  (call $exit (i32.const 2))))
+              (if (i32.eq (local.get $byte) (local.get $quote))
+                (then (local.set $quote (i32.const 0)) (br $read-byte)))))
+          (if (i32.and (i32.eqz (local.get $quote)) (i32.le_u (local.get $byte) (i32.const 32)))
             (then
               (i32.store8 (local.get $cursor) (i32.const 0))
               (local.set $in_word (i32.const 0))
@@ -190,7 +293,10 @@
                   (call $check (i32.ge_u (local.get $argc) (i32.const 63)))
                   (i32.store offset=7000 (i32.mul (local.get $argc) (i32.const 4)) (local.get $cursor))
                   (local.set $in_word (i32.const 1))
-                  (local.set $argc (i32.add (local.get $argc) (i32.const 1)))))))
+                  (local.set $argc (i32.add (local.get $argc) (i32.const 1)))))
+              (if (i32.and (i32.eqz (local.get $quote))
+                  (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39))))
+                (then (local.set $quote (local.get $byte)) (br $read-byte)))))
           (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
           (br $read-byte)))
       (call $dispatch (local.get $argc) (i32.const 7000))

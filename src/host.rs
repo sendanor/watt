@@ -343,7 +343,7 @@ fn execute(
         .context("missing module name")?
         .to_string_lossy();
     let mut builder = WasiCtxBuilder::new();
-    builder.inherit_stdio().arg(name).args(args);
+    builder.inherit_stdio().arg(&name).args(args);
     let (module, mount) = match workspace {
         Workspace::Host(root) => {
             if let Some(dir) = root {
@@ -355,6 +355,14 @@ fn execute(
             let bytes = disk.get(path.to_str().context("invalid command path")?)?;
             let module = load(&engine, bytes)?;
             let mut mount = Mount::new(disk);
+            if role == Role::Child {
+                let dir = if name == "tools.wasm" && args.first().is_some_and(|s| s == "ls") {
+                    args.get(1).map_or("", String::as_str)
+                } else {
+                    ""
+                };
+                mount.listing = mount.disk.entries(dir);
+            }
             if role == Role::Checker {
                 mount.diagnostics = Some(Vec::new());
             }

@@ -2,13 +2,19 @@
 
 The [MVP 2 roadmap](https://wattlang.site/docs/mvp) describes an offline workspace. The trusted host supplies Wasm execution, standard streams, file operations and an explicit module loader. The [compiler](compiler.watt) resolves and links source imports. The [shell](shell.watt) parses commands, builds programs and orchestrates tests. The [file utilities](tools.watt) list, display and copy files. All three are WATT sources.
 
+## Shared CLI and shell
+
+[The CLI](shell.watt) is written in WATT. The workspace builder installs the same guest bytes as `watt.wasm` and `shell.wasm`. The latter name keeps older commands working. [Studio](../studio/README.md) runs the same guest with a different host. Each host supplies the disk, stream operations, a module loader and a set of permitted services.
+
+The WATT CLI handles command input, quoting, help, dispatch and the sequence of compiler and test launches. Running it requires the WATT host imports below in addition to WASI Preview 1. The native Rust CLI has its own parser and supports a wider set of developer tools.
+
 ## Start a workspace
 
 Build the host with `cargo build --locked`. Choose a new path in a trusted directory. Use a location outside `target/` for work that should survive `cargo clean`.
 
 ```sh
 scripts/workspace.sh --dir my-disk
-target/debug/watt run --shell --disk my-disk shell.wasm -- <<'COMMANDS'
+target/debug/watt run --shell --disk my-disk watt.wasm -- <<'COMMANDS'
 ls
 cat src/main.watt
 test src/main.watt linked.wasm tests.wasm tests.json
@@ -21,26 +27,30 @@ COMMANDS
 
 Look for `PASS test_main (1)`, `8` and `Hello world!`. Edit `my-disk/files/src/main.watt` directly between commands. Run the same shell again to use the edited source. To use one binary image instead, create it with `scripts/workspace.sh my-disk.wdisk` and pass that path to `--disk`.
 
-Without arguments after `--`, the shell reads standard input until EOF or `exit`. Each line contains a command and whitespace-separated arguments. There is no prompt, quoting, expansion or pipeline syntax. Supply a single command as separate arguments after `--` for names containing spaces.
+Without arguments after `--`, the shell reads standard input until EOF or `exit`. Each line contains an optional `watt` prefix, a command and its arguments. Single and double quotes preserve spaces. An unclosed quote fails the command. The shell performs no variable expansion, command substitution or pipelines. To execute a single command, supply its arguments after `--`.
 
 ```sh
-target/debug/watt run --shell --disk my-disk shell.wasm -- cp src/main.watt "backup file.watt"
+target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "backup file.watt"
 ```
 
 | Command | Effect |
 | --- | --- |
 | `help`, `-h`, `--help` | Show shell commands on stdout and continue the session. |
-| `ls` | Print all relative file names in byte order. |
+| `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
+| `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
+| `ls [DIR]` | List immediate children with a trailing slash for directories. |
+| `library orgs`, `library projects [ORG]`, `library list`, `library search TEXT`, `library show PATH`, `library install PATH` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
-| `build SRC OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. |
+| `build SRC [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
+| `test SRC`, `check SRC` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build, extract the suite, optionally write the [report](compatibility.md#guest-reports) and run the suite against the output. |
 | `check SUITE.wasm TARGET.wasm` | Run an existing suite against another implementation. |
-| `run MODULE.wasm` | Print the i32 return value of the pure `main` export. |
+| `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
 | `exec COMMAND.wasm [ARGS...]` | Start a WASI command with arguments and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
 
-Use relative paths for shell commands. Each shell invocation is one transaction. A successful child updates the shell's working copy. A failing command stops the supplied shell, discarding changes from that entire session. Exit 1 indicates a failed expectation, exit 2 a usage, validation or runtime error. A child can return another status. Stream output is immediate. The shell can overwrite programs, including itself. Keep a clean copy of trusted tools.
+Use relative paths or absolute paths under `/home`. Omitting the file in a source command selects `main.watt` locally or the current editor file in Studio. Each shell invocation is one transaction. A successful child updates the shell's working copy. A failing command stops the supplied shell, discarding changes from that entire session. Exit 1 indicates a failed expectation, exit 2 a usage, validation or runtime error. A child can return another status. Stream output is immediate. The shell can overwrite programs, including itself. Keep a clean copy of trusted tools.
 
 ## Git and ordinary files
 
@@ -68,9 +78,9 @@ git -C sources status --short
 
 The file tree is authoritative. WATT scans it when opening the disk and reconstructs its revision from sorted names and bytes. A fresh checkout needs no database, cache or import step. External additions, edits and deletions between commands are visible on the next open. WATT keeps only a bounded working copy in memory and replaces only changed files.
 
-Use a trusted local Linux filesystem with case-sensitive paths, file locks and atomic rename. Keep the disk root and its parent under your control. Stop WATT before external edits, Git operations or backups. Guest paths cannot address the Git directory, marker or staging area. Components are limited to 255 bytes. Symbolic links, hard links and Git control names such as `.git` and `.gitattributes` are rejected in the file tree. File permissions, timestamps and empty directories are outside the virtual format.
+Use a trusted local Linux filesystem with case-sensitive paths, file locks and atomic rename. Keep the disk root and its parent under your control. Stop WATT before external edits, Git operations or backups. Guest paths cannot address the Git directory, marker or staging area. Components are limited to 255 bytes. Symbolic links, hard links and Git control names such as `.git` and `.gitattributes` are rejected in the file tree. File permissions and timestamps are outside the virtual format. Empty directories persist on the checkout. Git does not track empty directories, so they disappear on a fresh clone.
 
-WATT takes an exclusive marker lock during snapshot reads and publication. It rechecks the full starting revision before committing. Conflicts fail without retrying the command. Changed files are prepared and synced in staging. Renaming the plan to `pending` commits the batch. WATT verifies the old and new digests and publishes individual files by rename, shrinking files first to respect quotas. On interruption, the next open discards uncommitted preparations or finishes the committed plan. If a staged file is damaged or the destination was edited, resolve the conflict before retrying. Do not delete a committed plan. External readers can see a partially published batch. Use the WATT disk interface for a consistent snapshot. Recovery covers process interruption. Power-loss durability and hostile concurrent changes to native paths are outside this model.
+WATT takes an exclusive marker lock during snapshot reads and publication. It rechecks the full starting revision before committing. Conflicts fail without retrying the command. The journal records directory creation and removal as well as file updates. It replays directory operations idempotently. Changed files are prepared and synced in staging. Renaming the plan to `pending` commits the batch. WATT verifies the old and new digests and publishes individual files by rename, shrinking files first to respect quotas. On interruption, the next open discards uncommitted preparations or finishes the committed plan. If a staged file is damaged or the destination was edited, resolve the conflict before retrying. Do not delete a committed plan. External readers can see a partially published batch. Use the WATT disk interface for a consistent snapshot. Recovery covers process interruption. Power-loss durability and hostile concurrent changes to native paths are outside this model.
 
 ## Share source with an MCP client
 
@@ -84,7 +94,10 @@ The image is a deterministic sorted snapshot. `disk put` creates or replaces one
 | --- | --- |
 | Header | Eight ASCII bytes `WATTDISK`, version byte 1, little-endian u32 file count |
 | Record | Little-endian u16 path byte count, little-endian u32 data byte count, UTF-8 path, raw bytes |
+| Optional directory table | ASCII `DIRS`, little-endian u32 count, then a little-endian u16 path byte count and relative UTF-8 bytes for each explicitly created directory. Omitted when empty. |
 | Trailer | SHA-256 of all preceding bytes for corruption detection. Anyone with write access can replace the checksum. |
+
+Older images remain readable. Hosts predating the directory table reject images containing it. File paths still imply their parents. The image supports 1,024 explicit directories. The directory backend can scan 1,024 directories.
 
 Both backends use relative, case-sensitive UTF-8 paths up to 512 bytes. Empty components, `.`, `..`, control characters, backslashes and colons are invalid in stored names. Files cannot be parents. Limits are 1,024 files, 4 MiB per file and 16 MiB of file contents in total.
 
@@ -98,8 +111,8 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 
 | Import | Contract |
 | --- | --- |
-| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. The first string names the module. Mode 0 runs a command. Mode 1 takes only the module and prints its pure main result. Mode 2 takes suite and target paths. Bad requests trap. |
-| `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based file name into a 512-byte guest buffer without a terminator. Return zero at the end. |
+| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. A temporary compiler build starts a new snapshot. Bad requests trap. |
+| `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
 
 Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
 

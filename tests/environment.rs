@@ -97,7 +97,7 @@ fn shell_commits_one_batch_and_propagates_child_status() {
     shell(&p, &["cat", "../.watt-disk"], 2);
     shell(&p, &["exec", "shell.wasm", "ls"], 2);
     shell(&p, &["run", "../hello.wasm"], 2);
-    shell(&p, &["run", "hello.wat"], 2);
+    assert_eq!(shell(&p, &["run", "hello.wat"], 0), "42\n");
     shell(&p, &["run", "host-only.wasm"], 2);
     shell(&p, &["unknown"], 2);
     p.cli(&["run", "--wasi", "--disk", "dev", "shell.wasm"], 2);
@@ -247,4 +247,105 @@ fn writing_guide_and_guest_utilities_stay_checked() {
     }
     assert_eq!(p.cli(&["test", "count.watt"], 0).matches("PASS").count(), 3);
     assert!(p.read("count.watt").starts_with(b"(module"));
+}
+
+#[test]
+fn shared_cli_accepts_commands_and_scripted_sessions() {
+    for directory in [true, false] {
+        let p = workspace(
+            if directory {
+                "shared-tree"
+            } else {
+                "shared-image"
+            },
+            directory,
+        );
+        put(&p, "main.watt", include_str!("../examples/hello.wat"));
+        put(&p, "out.wasm", "preserve");
+        let text = r#"pwd
+watt mkdir "my work"
+cd 'my work'
+mkdir empty
+pwd
+cp ../main.watt hello.watt
+ls .
+run hello.watt
+cd ..
+ls "my work"
+exit
+"#;
+        let output = script(&p, text, 0);
+        assert!(
+            output.contains("/home\n/home/my work\nempty/\nhello.watt\n42\nempty/\nhello.watt\n"),
+            "{output}"
+        );
+        assert_eq!(shell(&p, &["run"], 0), "42\n");
+        assert_eq!(shell(&p, &["cat", "out.wasm"], 0), "preserve");
+        assert!(shell(&p, &["ls", "my work"], 0).contains("empty/"));
+        shell(&p, &["rmdir", "my work"], 2);
+        script(&p, "cd 'my work'\nrmdir empty\ncd\npwd\n", 0);
+        assert!(!shell(&p, &["ls", "my work"], 0).contains("empty/"));
+        script(&p, "mkdir pending\nunknown\n", 2);
+        shell(&p, &["cd", "pending"], 2);
+        shell(&p, &["cd", "/home/my work"], 0);
+        shell(&p, &["cd", "/tmp"], 2);
+        shell(&p, &["cd", "../outside"], 2);
+        shell(&p, &["cd", "missing/.."], 2);
+        shell(&p, &["mkdir", "main.watt"], 2);
+        shell(&p, &["explain", "main.watt"], 2);
+        shell(&p, &["library", "projects"], 0);
+        shell(&p, &["library", "install", "watt/examples/link"], 0);
+        shell(&p, &["library", "install", "watt/examples/link"], 2);
+        shell(
+            &p,
+            &["library", "install", "watt/bootstrap", "--disk", "host"],
+            2,
+        );
+        assert_eq!(
+            shell(&p, &["run", "watt/examples/link/src/main.watt"], 0),
+            "8\n"
+        );
+        assert!(
+            shell(&p, &["test", "watt/examples/link/src/main.watt"], 0).contains("PASS test_main")
+        );
+        assert!(!shell(&p, &["ls"], 0).contains("tests.wasm"));
+        put(
+            &p,
+            "square.watt",
+            include_str!("../examples/square/square.watt"),
+        );
+        assert_eq!(
+            shell(&p, &["run", "square.watt", "--invoke", "square", "-9"], 0),
+            "81\n"
+        );
+    }
+}
+
+#[test]
+fn cli_scalar_invocation_checks_argument_types() {
+    let p = workspace("cli-scalars", false);
+    command(
+        &p,
+        "scalar",
+        r#"(module
+      (func (export "echo") (param i64 f32 f64) (result i64 f32 f64) local.get 0 local.get 1 local.get 2))"#,
+    );
+    assert_eq!(
+        shell(&p, &["run", "scalar.wasm", "echo", "2", "3.5", "4"], 0),
+        "2 3.5 4\n"
+    );
+    for name in ["echo", "unknown"] {
+        shell(&p, &["run", "scalar.wasm", name], 2);
+    }
+    for args in [
+        ["9223372036854775808", "0", "0"],
+        ["1", "invalid", "0"],
+        ["1", "0", "invalid"],
+    ] {
+        shell(
+            &p,
+            &["run", "scalar.wasm", "echo", args[0], args[1], args[2]],
+            2,
+        );
+    }
 }

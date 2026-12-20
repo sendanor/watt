@@ -21,9 +21,27 @@ rmdir src
 
 Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two passing tests. The last three commands move your copy back to `/home` and remove the empty directory. Use `cd` to return home. The explorer and terminal share a working directory for the tab. The editor keeps its open file when you change directories. Type `help` for the other commands.
 
-The disk holds up to 128 source files, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 192 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
+The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 192 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
 Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Tests can import the target module. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
+
+## The shared WATT CLI
+
+Studio sends one command at a time to the same [WATT program](../bootstrap/shell.watt) that runs on a [local virtual disk](../bootstrap/mvp2.md). Run, Test and Build use that command path too. The shell accepts single or double quotes and an optional `watt` prefix. The tab remembers your current directory and open file. Every successful disk mutation commits its own revision.
+
+Try these commands from `/home` with the starter program.
+
+```sh
+watt run main.watt --invoke square 9
+test main.watt app.wasm tests.wasm report.json
+check tests.wasm app.wasm
+run app.wasm
+cat report.json
+```
+
+Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
+
+The local host can launch WASI children from a mounted disk. Studio restricts WASI child launches to bundled compiler and file tools. It runs user modules inside a bounded interpreter. Studio's editor, library and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
 
 ## Source library
 
@@ -99,7 +117,7 @@ studio/check.sh
 (cd target/sites/watt-studio && node node_modules/typescript/bin/tsc --noEmit)
 ```
 
-The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [WATT prompt command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The browser terminal and the Sites host use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
+The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [WATT prompt command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The WATT compiler builds `watt.wasm` and `tools.wasm` from the workspace sources during staging. The browser UI and the Sites host adapter use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
 
 Apply the migrations in order to the `DB` binding. Preserve the Sites authentication boundary. Never expose a raw origin where callers can supply identity headers. Review the operator, contact details, privacy notice, allowed callbacks and [rate limits](site/worker/access.mjs) for your deployment. Start with a private audience. External OAuth clients need access to the discovery and MCP routes.
 

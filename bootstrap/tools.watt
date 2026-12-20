@@ -99,7 +99,7 @@
   (func (export "_start") (local $argc i32) (local $command i32) (local $in i32) (local $out i32)
     (local.set $argc (call $arguments))
     (local.set $command (i32.load (i32.const 260)))
-    (if (i32.and (i32.eq (local.get $argc) (i32.const 2)) (call $same (local.get $command) (i32.const 4096)))
+    (if (i32.and (i32.le_u (local.get $argc) (i32.const 3)) (call $same (local.get $command) (i32.const 4096)))
       (then (call $list) (return)))
     (call $check (i32.lt_u (local.get $argc) (i32.const 3)))
     ;; Read with FD_READ (2). cp adds CREAT | TRUNC (9) and FD_WRITE (64).

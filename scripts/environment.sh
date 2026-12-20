@@ -29,6 +29,9 @@ exercise() {
         wasm-validate "$work/$tool.wasm"
     done
     cmp "$work/c2.wasm" "$work/compiler.wasm"
+    "$watt" disk cat "$disk" watt.wasm > "$work/watt.wasm"
+    cmp "$work/watt.wasm" "$work/shell.wasm"
+    test "$(PATH=/nonexistent "$watt" run --shell --disk "$disk" watt.wasm -- run square.watt --invoke square 9)" = 81
     shell <<'COMMANDS' > "$work/session"
 build compiler.watt rebuilt.wasm
 build shell.watt rebuilt-shell.wasm

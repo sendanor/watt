@@ -109,6 +109,44 @@ fn sources() -> Vec<(String, &'static str)> {
     files
 }
 
+fn selection(name: &str) -> Result<Vec<(String, &'static str)>> {
+    let prefix = format!("{}/", name.trim_end_matches('/'));
+    ensure!(prefix.matches('/').count() >= 2, "choose a project");
+    let files: Vec<_> = sources()
+        .into_iter()
+        .filter(|(path, _)| path == name || path.starts_with(&prefix))
+        .collect();
+    ensure!(!files.is_empty(), "unknown library path");
+
+    Ok(files)
+}
+
+// A shell can access only its mounted disk. In particular, never forward
+// --disk or a host installation path supplied by a guest.
+pub fn mounted(disk: &mut Disk, args: &[String]) -> Result<()> {
+    match args {
+        [op, name] if op == "install" => {
+            let files = selection(name)?;
+            let mut next = disk.clone();
+            for (name, source) in files {
+                ensure!(!next.exists(&name), "already exists: {name}");
+                next.insert(&name, source.as_bytes().to_vec())?;
+            }
+            *disk = next;
+            Ok(())
+        }
+        [op, ..]
+            if matches!(
+                op.as_str(),
+                "orgs" | "projects" | "list" | "search" | "show"
+            ) =>
+        {
+            cli(args)
+        }
+        _ => bail!("expected a mounted library operation"),
+    }
+}
+
 // TODO(portability): Move catalog filtering and extraction into a WATT
 // command backed by a read-only source mount and a writable workspace.
 pub fn cli(args: &[String]) -> Result<()> {
@@ -143,13 +181,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 [flag, path] if flag == "--disk" => Some(Disk::open(Path::new(path))?),
                 _ => bail!("expected --disk DISK"),
             };
-            let prefix = format!("{}/", name.trim_end_matches('/'));
-            ensure!(prefix.matches('/').count() >= 2, "choose a project");
-            let files: Vec<_> = sources()
-                .into_iter()
-                .filter(|(path, _)| path == name || path.starts_with(&prefix))
-                .collect();
-            ensure!(!files.is_empty(), "unknown library path");
+            let files = selection(name)?;
             for (path, _) in &files {
                 if let Some(disk) = &disk {
                     ensure!(!disk.exists(path), "already exists: {path}");

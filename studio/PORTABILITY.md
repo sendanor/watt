@@ -1,6 +1,8 @@
 # Porting the WATT CLI to Studio
 
-The terminal accepts commands with or without the `watt` prefix. Run `help` for current syntax. Studio uses the guest compiler, a bounded interpreter and a private source disk. The native CLI remains the reference for the features below. Each unchecked item needs a WATT implementation that runs as Wasm without a native WATT process, Node.js or a system shell.
+The [WATT CLI](../bootstrap/shell.watt) is shared by the virtual disk and Studio. Both run the same `watt.wasm` and `tools.wasm`. The CLI accepts commands with or without the `watt` prefix. Run `help` for current syntax. Studio uses the guest compiler, a bounded interpreter and a private source disk. The native CLI remains the reference for the features below. Each unchecked item needs a WATT implementation that runs as Wasm without a native WATT process, Node.js or a system shell.
+
+Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and `cp`. Both hosts support `pwd`, `cd`, `mkdir`, `rmdir` and the read-only library catalog with installation to the current disk. Local WASI child execution, Studio editor actions and provider settings depend on host permissions. The remaining work covers full native option support and moving host-specific tools into WATT.
 
 | Task | Current boundary | Completion test |
 | --- | --- | --- |

@@ -35,7 +35,7 @@ function validateText(source) {
     "Use up to 192 KiB of text.",
   );
 }
-function pathOf(path, dir = false) {
+export function pathOf(path, dir = false) {
   check(
     typeof path === "string" &&
       path.length <= 128 &&
@@ -45,7 +45,7 @@ function pathOf(path, dir = false) {
   );
   return path;
 }
-function parents(path, files, directories) {
+export function parents(path, files, directories) {
   for (let p = parent(path); p; p = parent(p)) {
     check(!Object.hasOwn(files, p), "A file blocks this path.");
     if (!directories.includes(p)) directories.push(p);
@@ -63,11 +63,14 @@ export async function snapshot(db, owner) {
   return { revision: row.revision, files: data, directories };
 }
 
-async function commit(db, owner, { files, revision, directories }) {
+export async function commit(db, owner, { files, revision, directories, artifacts = {} }) {
   check(directories.length <= 128, "Disk limit is 128 directories.");
-  const data = JSON.stringify({ files, directories });
+  for (const name of Object.keys(artifacts))
+    check(!directories.includes(name), "An artifact blocks this directory.");
+  const data = JSON.stringify({ files, directories, artifacts });
   check(
-    Object.keys(files).length <= 128 && new TextEncoder().encode(data).length <= 524288,
+    Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
+      new TextEncoder().encode(data).length <= 524288,
     "Disk limit is 128 files and 512 KiB.",
   );
   const stmt =
@@ -82,20 +85,25 @@ async function commit(db, owner, { files, revision, directories }) {
 
 export async function operate(env, owner, name, args, modules) {
   const disk = await snapshot(env.DB, owner);
-  const { revision, files, directories } = disk;
+  const { revision, files, directories, artifacts = {} } = disk;
   if (name === "list_files")
     return { revision, paths: Object.keys(files).sort(), directories: directories.sort() };
   if (name === "mkdir" || name === "rmdir") {
     check(revision === args.revision, "Disk changed. Reload before saving.");
     const path = pathOf(args.path, true);
     if (name === "mkdir") {
-      check(!directories.includes(path) && !Object.hasOwn(files, path), "Path already exists.");
+      check(
+        !directories.includes(path) && !Object.hasOwn(artifacts, path) && !Object.hasOwn(files, path),
+        "Path already exists.",
+      );
       check(!parent(path) || directories.includes(parent(path)), "Parent directory not found.");
       directories.push(path);
     } else {
       check(directories.includes(path), "Directory not found.");
       check(
-        ![...directories, ...Object.keys(files)].some((child) => parent(child) === path),
+        ![...directories, ...Object.keys(files), ...Object.keys(artifacts)].some(
+          (child) => parent(child) === path,
+        ),
         "Directory is not empty.",
       );
       directories.splice(directories.indexOf(path), 1);
@@ -115,6 +123,11 @@ export async function operate(env, owner, name, args, modules) {
       validateText(source);
       files[file] = source;
     }
+    return commit(env.DB, owner, disk);
+  }
+  if (name === "delete_source" && Object.hasOwn(artifacts, args.path)) {
+    check(revision === args.revision, "Disk changed. Reload before deleting.");
+    delete artifacts[args.path];
     return commit(env.DB, owner, disk);
   }
   const path = pathOf(args.path);

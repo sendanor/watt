@@ -88,6 +88,8 @@ fn scan(root: &Path) -> Result<Disk> {
                 .context("non-UTF-8 disk path")?;
             ensure!(disk.accepts(name), "invalid directory disk path {name:?}");
             if path.symlink_metadata()?.is_dir() {
+                ensure!(disk.dirs.len() < MAX_FILES, "too many directories");
+                disk.dirs.insert(name.to_owned());
                 dirs.push(path);
             } else {
                 regular(&path)?;
@@ -104,6 +106,8 @@ struct Change {
     name: String,
     before: Option<[u8; 32]>,
     after: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<bool>,
 }
 
 fn hash(data: &[u8]) -> [u8; 32] {
@@ -131,12 +135,27 @@ fn recover(disk: &mut Disk) -> Result<()> {
         ensure!(changes.len() <= MAX_FILES, "oversized disk journal");
         let mut names = BTreeSet::new();
         let mut moves = Vec::new();
+        let mut folders = Vec::new();
         for (i, change) in changes.iter().enumerate() {
             let name = &change.name;
             ensure!(
                 disk.accepts(name) && names.insert(name),
                 "invalid disk journal path"
             );
+            if let Some(create) = change.directory {
+                ensure!(!disk.exists(name), "file at directory path");
+                if disk.dirs.contains(name) != create {
+                    // A staged file may already imply its parent in memory.
+                    if create {
+                        ensure!(disk.dirs.len() < MAX_FILES, "too many directories");
+                        disk.dirs.insert(name.clone());
+                    } else {
+                        disk.directory_change(name, false)?;
+                    }
+                    folders.push((root.join("files").join(name), create));
+                }
+                continue;
+            }
             let current = disk.files.get(name).map(|v| hash(v));
             if current == Some(change.after) {
                 continue;
@@ -151,6 +170,14 @@ fn recover(disk: &mut Disk) -> Result<()> {
             ensure!(hash(&bytes) == change.after, "damaged staged file");
             disk.insert(name, bytes)?;
             moves.push((from, root.join("files").join(name)));
+        }
+        for (path, create) in folders {
+            if create {
+                fs::create_dir_all(&path)?;
+            } else {
+                fs::remove_dir(&path)?;
+            }
+            sync(path.parent().unwrap())?;
         }
         for (from, to) in moves {
             let parent = to.parent().context("missing disk parent")?;
@@ -208,7 +235,7 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
         .iter()
         .filter(|(name, bytes)| current.files.get(*name) != Some(*bytes))
         .collect();
-    if changed.is_empty() {
+    if changed.is_empty() && disk.dirs == current.dirs {
         return Ok(());
     }
     // Shrink files first so even an interrupted batch fits the total quota.
@@ -230,8 +257,25 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
             name: name.clone(),
             before: current.files.get(name).map(|v| hash(v)),
             after: hash(data),
+            directory: None,
         });
     }
+    // Remove children before parents. Creation uses parent-first order.
+    for name in current
+        .dirs
+        .iter()
+        .rev()
+        .filter(|n| !disk.dirs.contains(*n))
+        .chain(disk.dirs.difference(&current.dirs))
+    {
+        changes.push(Change {
+            name: name.clone(),
+            before: None,
+            after: [0; 32],
+            directory: Some(disk.dirs.contains(name)),
+        });
+    }
+    ensure!(changes.len() <= MAX_FILES, "oversized disk journal");
     let plan = stage.join("plan");
     write_new(&plan, &serde_json::to_vec(&changes)?)?;
     fs::rename(plan, stage.join("pending"))?;

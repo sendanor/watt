@@ -1,12 +1,6 @@
 "use client";
-import {
-  absolute,
-  directory,
-  entries,
-  parent,
-  resolvePath,
-} from "../worker/paths.mjs";
-import { agentArgs, words, help, native } from "../worker/terminal.mjs";
+import { absolute, parent, resolvePath } from "../worker/paths.mjs";
+import { agentArgs } from "../worker/terminal.mjs";
 import { group, search, sources } from "../worker/library.mjs";
 import { catalog, Library, type Entry, type Organization } from "./library";
 import { digest } from "../worker/access.mjs";
@@ -44,6 +38,7 @@ type Disk = {
   connections: Connection[];
   directories: string[];
   files: Record<string, string>;
+  artifacts: Record<string, string>;
   revision: number;
   model: string | null;
   ready: boolean;
@@ -120,6 +115,7 @@ export default function Studio({
     connections: [],
     directories: [],
     files: {},
+    artifacts: {},
     revision: 0,
     model: null,
     ready: false,
@@ -227,34 +223,65 @@ export default function Studio({
     close();
     print("library", "Copied " + list.length + " file(s) under /home.");
   }
+  // The Worker runs watt.wasm. The editor only handles UI capabilities
+  // requested by that guest, after its command has been parsed.
+  function download(name: string, data: string) {
+    const link = document.createElement("a");
+    const mime = name.endsWith(".json")
+      ? "application/json"
+      : "application/wasm";
+    link.href = "data:" + mime + ";base64," + data;
+    link.download = name.split("/").pop()!;
+    link.click();
+  }
   async function execute(raw: string) {
-    let [verb, ...args] = words(raw);
-    if (
-      !verb ||
-      ["--help", "help", "-h"].includes(verb) ||
-      args.includes("--help")
-    )
-      return print(raw, help);
+    type Reply = {
+      output: string;
+      passed: boolean;
+      revision: number;
+      open?: string;
+      save?: boolean;
+      intent?: string[];
+      cwd?: string;
+      download?: { path: string; wasm: string };
+    };
+    const runGuest = (revision: number, dirty: boolean) =>
+      request<Reply>("shell", { raw, cwd, current: path, dirty, revision });
+    let reply = await runGuest(disk.revision, dirty);
+    if (reply.save) reply = await runGuest(await save(), false);
+    if (!reply.intent) {
+      if (reply.cwd !== undefined) setCwd(reply.cwd);
+      if (reply.revision !== disk.revision) {
+        if (dirty && !reply.download) {
+          const next = await request<Disk>("workspace");
+          if (next.revision !== reply.revision)
+            throw Error("Disk changed. Reload before saving.");
+          setDisk(next);
+        } else await reload(reply.open ?? path);
+      }
+      if (reply.download) download(reply.download.path, reply.download.wasm);
+      return print(raw, reply.output.trimEnd() || "Done", !reply.passed);
+    }
+    const [verb, ...args] = reply.intent;
     if (verb === "clear") return setLines([]);
-    if (native.includes(verb))
-      throw Error(
-        "watt " +
-          verb +
-          " requires the native CLI. See the Studio portability guide.",
-      );
     const resolve = (arg: string) => resolvePath(disk, cwd, arg);
     if (verb === "disk") {
       const op = args.shift();
       if (op === "list")
         return print(
           raw,
-          Object.keys(disk.files).sort().map(absolute).join("\n"),
+          [...Object.keys(disk.files), ...Object.keys(disk.artifacts)]
+            .sort()
+            .map(absolute)
+            .join("\n"),
         );
       if (op !== "cat")
         throw Error(
           "Use disk list or disk cat FILE. Disk administration requires the native CLI.",
         );
-      verb = "cat";
+      const file = resolve(args[0]);
+      if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
+      return print(raw, disk.files[file]);
     }
     if (verb === "library") {
       const organizations = library.length ? library : await catalog();
@@ -376,81 +403,9 @@ export default function Studio({
       }
       return;
     }
-    if (verb === "pwd") return print(raw, absolute(cwd));
-    if (verb === "ls" || verb === "cd") {
-      if (args.length > 1) throw Error("Expected one directory.");
-      const next = args.length
-        ? directory(disk, cwd, args[0])
-        : verb === "cd"
-          ? ""
-          : cwd;
-      if (verb === "ls")
-        return print(raw, entries(disk, next).join("  ") || "Empty directory");
-      setCwd(next);
-      return print(raw, absolute(next));
-    }
-    if (verb === "mkdir" || verb === "rmdir") {
-      if (args.length !== 1) throw Error("Expected one directory.");
-      const target = resolve(args[0]);
-      if (
-        !target ||
-        (verb === "rmdir" && (cwd === target || cwd.startsWith(target + "/")))
-      )
-        throw Error("Cannot change the root or remove the current directory.");
-      const { revision } = await request<{ revision: number }>(verb, {
-        path: target,
-        revision: disk.revision,
-      });
-      setDisk({
-        ...disk,
-        revision,
-        directories:
-          verb === "mkdir"
-            ? [...disk.directories, target]
-            : disk.directories.filter((d) => d !== target),
-      });
-      return print(raw, "Done");
-    }
-    if (verb === "cat") {
-      const file = resolve(args[0]);
-      if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
-      return print(raw, disk.files[file]);
-    }
-    if (["test", "build", "run", "check"].includes(verb)) {
-      if (verb === "run" && args.includes("--invoke")) {
-        const at = args.indexOf("--invoke");
-        if (!args[at + 1] || args.lastIndexOf("--invoke") !== at)
-          throw Error("Use run FILE --invoke NAME.");
-        const [, name] = args.splice(at, 2);
-        args.splice(args[0]?.match(/\.watt?$/) ? 1 : 0, 0, name);
-      }
-      if (args.some((arg) => arg.startsWith("--")))
-        throw Error("This option requires the native CLI.");
-      const file = /\.watt?$/.test(args[0]) ? resolve(args.shift()!) : path;
-      if (verb !== "run" && args.length)
-        throw Error("Expected one source file.");
-      const revision = await save();
-      const result = await request<{
-        wasm: string;
-        bytes: number;
-        output: string;
-        passed: boolean;
-      }>(verb, { path: file, revision, call: args.join(" ") || "main" });
-      if (verb === "build") {
-        const link = document.createElement("a");
-        link.href = "data:application/wasm;base64," + result.wasm;
-        link.download = file.replace(/\.watt?$/, ".wasm");
-        link.click();
-        return print(
-          raw,
-          "Built " + link.download + " · " + result.bytes + " bytes",
-        );
-      }
-      return print(raw, result.output, !result.passed);
-    }
     if (dirty) throw Error("Save the current file before changing files.");
-    if (["open", "new", "rm", "cp", "mv"].includes(verb)) {
-      if (args.length !== (["cp", "mv"].includes(verb) ? 2 : 1))
+    if (["open", "new", "rm", "mv"].includes(verb)) {
+      if (args.length !== (verb === "mv" ? 2 : 1))
         throw Error("Check command arguments with help.");
       args[0] = resolve(args[0]);
       if (args.length === 2) {
@@ -472,16 +427,13 @@ export default function Studio({
         revision: disk.revision,
       });
       await reload(args[0]);
-    } else if (["rm", "cp", "mv"].includes(verb)) {
+    } else if (["rm", "mv"].includes(verb)) {
       if (verb === "rm" && !confirm("Delete " + args[0] + "?")) return;
-      await request(
-        verb === "rm"
-          ? "delete_source"
-          : verb === "mv"
-            ? "move_source"
-            : "copy_source",
-        { path: args[0], to: args[1], revision: disk.revision },
-      );
+      await request(verb === "rm" ? "delete_source" : "move_source", {
+        path: args[0],
+        to: args[1],
+        revision: disk.revision,
+      });
       await reload(args[1] ?? path);
     } else throw Error("Unknown command. Type help to see available commands.");
     print(raw, "Done");
@@ -624,6 +576,20 @@ export default function Studio({
                 <FileCode2 />
                 <span>{f.split("/").pop()}</span>
                 {f === path && dirty ? "•" : ""}
+              </button>
+            ))}
+          {Object.keys(disk.artifacts)
+            .filter((f) => parent(f) === cwd)
+            .sort()
+            .map((f) => (
+              <button
+                key={f}
+                title={"Download " + f}
+                disabled={busy}
+                onClick={() => download(f, disk.artifacts[f])}
+              >
+                <Download />
+                <span>{f.split("/").pop()}</span>
               </button>
             ))}
         </nav>
