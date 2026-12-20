@@ -37,3 +37,78 @@ Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and
 | [x] `library` | [WATT library command](../bootstrap/library.watt) over the bundled public manifest | Compare all catalog commands with the native CLI. Install files and folders into the current mount and roll back late conflicts. |
 
 Keep both successful and rejected cases in CLI and Studio tests. Remove the corresponding `TODO(portability)` only when the guest runs the operation end to end.
+
+## Migration goal and definition of done
+
+Port **every Rust CLI command, subcommand and option** to WATT. Keep the Rust CLI available as the reference and an alternative. The local virtual shell and Studio must execute the same WATT implementations. Hosts provide narrowly scoped storage, execution, clocks, transport, credentials and consent. A wrapper that calls the native CLI, Node.js or a system shell does not complete a port.
+
+The eight sections below define the open work in the table. Each requires reproducible evidence in **both** hosts. A feature can ship incrementally while its parent row remains open. Keep the tests for previously completed rows passing.
+
+### 1. Documentation, linting and formatting
+
+Give `doc`, `lint` and `fmt` the same inputs and behavior as the native source tools.
+
+- [ ] Resolve `--root`, imports and `--external` documentation where supported. Match Markdown, tasks, JSON, warning order, file names, byte ranges, parameter names and strict exit status.
+- [ ] Match preview, `--check` and `--write` on all tracked sources and the native acceptance and rejection fixtures. A second formatting pass must produce identical bytes. Rejected edits and previews leave the disk unchanged.
+- [ ] Check nested control flow, redundant operations, unused locals, documentation and tests with the [source tool fixtures](../tests/source_tools.rs). Cover missing and malformed external files.
+
+### 2. Source queries and expansion
+
+Make `query` and `expand` reliable for editors and agents, including unsaved text.
+
+- [ ] Compare all selectors, symbol filters, source and JSON output, diagnostics, field IDs, types, revisions and source spans with the reference. Exercise ambiguous matches, escaped names, numeric exports and invalid buffers.
+- [ ] Compare nested macro expansion and both fused and `--unfused` pipelines. Check source maps against original expressions, compile both outputs and compare results and traps. Failures must point to the source that needs correction.
+
+### 3. Editing tools and language server
+
+Implement `patch`, `tool` and `lsp` over bounded source handles and a host message channel.
+
+- [ ] Compare text and JSON previews with saved edits. Only an explicit write can publish a validated change. Reject stale revisions, overlapping edits, invalid selectors, malformed tool output and writes outside the grant.
+- [ ] Exercise the same Wasm editing tool on a mounted disk and in Studio. Test denied imports, invalid handles, traps and resource exhaustion. Check disk bytes after every rejection.
+- [ ] Replay editor sessions through both transports. Match initialization, unsaved edits, diagnostics, hover, close, shutdown and exit. Check invalid requests, message framing and isolation between sessions.
+
+### 4. Proofs and verification
+
+Run `prove` and `verify` in bounded WATT code. Keep claims about the source or intermediate representation separate from claims about the final binary.
+
+- [ ] Reproduce the [proof fixtures](../tests/proof.rs) for inline and independent claims, both scopes, certificates, JSON reports and comparisons. Cross-check evidence between native and WATT tools.
+- [ ] Keep unsupported, incomplete or exhausted searches unverified. Reject changed code, claims, scope and tampered evidence. Demonstrate a failing counterexample and verify that `build --require-verified` cannot publish an unverified binary.
+
+### 5. Benchmarks and profiles
+
+Move workload execution, comparisons and profiling into WATT. Hosts expose bounded calls, clocks and counters.
+
+- [ ] Run inline, external and saved workloads on source and binary targets. Compare fixture results, seeds, input sequences, warmups, checksums, budgets and artifact digests with [native measurements](../tests/measure.rs).
+- [ ] Verify sample statistics and strict limits with deterministic observations. Exercise JSON, reports, baselines, baseline targets, changed workloads and `--recheck`. Report unavailable measurements explicitly. Never infer speedups across incomparable environments.
+- [ ] Exercise `profile` with selected exports, repeat counts, sampling enabled and disabled, instruction counts, stack locations and memory growth. Decode `--pprof` output with an independent reader. Check that measurement leaves the production Wasm byte-identical.
+
+### 6. Virtual disks and execution
+
+Complete `disk create/list/cat/put/snapshot` and `run` using virtual mounts and explicit execution permissions.
+
+- [ ] Compare image and directory-backed disks, JSON snapshots, exact byte reads, dry runs, revision checks and persistence after restart. Verify directory navigation, nested paths and rollback on a late failure.
+- [ ] Check scalar exports, WASI, shell and child arguments, streams, exit status, fuel, memory, deadlines and AI grants. Denied actions fail before affecting data or spending a grant.
+- [ ] Demonstrate that two owners cannot read or modify each other's disks, toolsets, credentials or runtime state through terminal or MCP. Paths on the same authorized disk may cross directories. Never expose a host path or ambient credentials.
+
+### 7. Build, test and check
+
+Close compiler and runner gaps for `build`, `test` and `check`, including options handled by the proof and measurement tools.
+
+- [ ] Compare accepted and rejected native fixtures, imports, contracts, generated cases, properties, coverage thresholds, replay, reports and comparisons. Verify independent test state and compatible saved artifacts in both directions.
+- [ ] Check that output aliases, imported sources, duplicate options, invalid suites and failed verification cannot overwrite inputs or leave partial builds. Keep test code, instrumentation and private helpers out of production exports.
+- [ ] Rebuild the compiler from the virtual disk and in Studio, select it for one command and as a private toolset, and verify isolation and restoration. Reproduce the C2/C3 fixed point and independent WASI rebuild.
+
+### 8. Generation and optimization
+
+Complete `generate` and `optimize` with the native agent's full proposal and acceptance workflow.
+
+- [ ] Replay scripted sessions and compare proposal history, resume behavior, pinned reuse, field edits, diagnostics and reports. Test changed sources, providers, models and interrupted calls against explicit request, token and cost budgets.
+- [ ] Require original and independent tests, requested proofs and comparable workloads before acceptance. Reject changed expectations, unverified claims and misleading speedups. Keep previews read-only apart from explicitly requested session records. Publish only approved changes against the expected revision.
+- [ ] Exercise configured Codex, OpenAI-compatible and mock transports with synthetic responses. Confirm that credentials stay on the host, missing grants disable paid actions, and MCP access never implies provider permission.
+
+## Final acceptance audit
+
+- [ ] Inventory the [native CLI](../src/main.rs), [help topics](../src/help.rs), delegated parsers and actual command behavior. Compare every command, alias, option, default, combination, error, exit status and side effect against both WATT hosts. Add newly discovered gaps to this list and close them before declaring parity.
+- [ ] Inspect all tracked TODO and FIXME comments and new WATT QA findings. Reproduce each issue, fix its cause and add a regression test before removing its marker. Preserve intentional parser fixtures. Recheck the latest worktree before sign-off.
+- [ ] Run the [repository checks](../AGENTS.md), including formatting, strict lint and style, all Rust and Studio tests, compatibility, bootstrap, disk, environment, MCP, agent and coverage checks. Require 100% production Rust lines and functions, executable WATT lines and the mandated host line and function coverage. Record exact counts and failures.
+- [ ] Update user documentation, examples, ABI descriptions, the public catalog and this checklist. Record the test or fixture proving each completed row. Commit locally, publish matching Studio changes to the existing Sites deployment, verify the live version, catalog bytes and access controls, and identify any behavior tested only locally.
