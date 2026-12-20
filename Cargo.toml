@@ -14,6 +14,7 @@ sha2 = "=0.10.9"
 wasm-encoder = { version = "=0.217.1", features = ["wasmparser"] }
 wasmparser = "=0.217.1"
 wasmtime = { version = "=25.0.3", default-features = false, features = ["runtime", "cranelift", "std"] }
+wasmtime-wasi = "=25.0.3"
 wast = "=217.0.1"
 wat = "=1.217.1"
 

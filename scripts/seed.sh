@@ -5,4 +5,4 @@ cd "$(dirname "$0")/.."
 mkdir -p target
 cargo vendor --locked --quiet vendor
 cargo --config scripts/vendor.toml test --frozen
-tar -czf target/watt-c0.tar.gz Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md AGENTS.md src tests scripts examples vendor
+tar -czf target/watt-c0.tar.gz Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md AGENTS.md src tests scripts examples bootstrap vendor

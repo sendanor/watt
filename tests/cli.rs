@@ -323,3 +323,224 @@ fn imported_function_in_a_table_retains_its_type_and_binding() {
     );
     assert_eq!(p.cli(&["run", "table.watt"], 0), "8\n");
 }
+
+const COMPILER: &str = include_str!("../bootstrap/compiler.watt");
+
+impl Project {
+    fn seed(&self) {
+        self.put("compiler.watt", COMPILER);
+        self.cli(&["build", "compiler.watt", "-o", "c1.wasm"], 0);
+    }
+
+    fn guest(&self, compiler: &str, args: &[&str], code: i32) -> String {
+        let mut command = vec!["run", "--wasi", "--root", ".", compiler, "--"];
+        command.extend_from_slice(args);
+        self.cli(&command, code)
+    }
+}
+
+#[test]
+fn bootstrap_fixed_point_and_independent_source_changes() {
+    let p = Project::new("bootstrap");
+    p.seed();
+    p.guest("c1.wasm", &["build", "compiler.watt", "-o", "c2.wasm"], 0);
+    p.guest("c2.wasm", &["build", "compiler.watt", "-o", "c3.wasm"], 0);
+    assert_eq!(p.read("c2.wasm"), p.read("c3.wasm"));
+    p.cli(&["check", "c3.wasm"], 0);
+
+    // Check that the successor reads its source, including data segments.
+    p.put(
+        "edited.watt",
+        &COMPILER.replace("usage: build", "usage: BUILD"),
+    );
+    p.guest("c3.wasm", &["build", "edited.watt", "-o", "edited.wasm"], 0);
+    assert_ne!(p.read("edited.wasm"), p.read("c3.wasm"));
+    assert!(p.guest("edited.wasm", &[], 2).contains("usage: BUILD"));
+    p.put("hello world.wat", include_str!("../examples/hello.wat"));
+    p.guest(
+        "c3.wasm",
+        &["build", "/home/hello world.wat", "-o", "hello world.wasm"],
+        0,
+    );
+    assert_eq!(p.cli(&["run", "hello world.wasm"], 0), "42\n");
+}
+
+#[test]
+fn guest_extracts_integer_tests_without_changing_production() {
+    let p = Project::new("guest-suite");
+    p.seed();
+    p.put("square.watt", SQUARE);
+    p.put("changed.watt", &SQUARE.replace("expect 25", "expect 26"));
+    for name in ["square", "changed"] {
+        let input = format!("{name}.watt");
+        p.guest(
+            "c1.wasm",
+            &["build", &input, "-o", &format!("{name}.wasm")],
+            0,
+        );
+        p.guest(
+            "c1.wasm",
+            &[
+                "test",
+                "--emit-wasm",
+                &input,
+                "-o",
+                &format!("{name}-suite.wasm"),
+            ],
+            0,
+        );
+    }
+    assert_eq!(p.read("square.wasm"), p.read("changed.wasm"));
+    assert_ne!(p.read("square-suite.wasm"), p.read("changed-suite.wasm"));
+    p.cli(&["test", "square-suite.wasm", "--target", "square.wasm"], 0);
+    p.cli(
+        &["test", "changed-suite.wasm", "--target", "square.wasm"],
+        1,
+    );
+    p.put(
+        "wide.watt",
+        r#"(module (; (; nested ;) ;)
+        (func (export "wide") (param i64) (result i64)
+          (test (args -9223372036854775808) (expect -9223372036854775808))
+          (test (args 0xffff_ffff_ffff_ffff) (expect -1))
+          local.get 0))"#,
+    );
+    p.guest(
+        "c1.wasm",
+        &["test", "--emit-wasm", "wide.watt", "-o", "wide.wasm"],
+        0,
+    );
+    assert_eq!(
+        p.cli(&["test", "wide.wasm", "--target", "wide.watt"], 0)
+            .matches("PASS")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn rejected_guest_builds_preserve_existing_output() {
+    let p = Project::new("guest-errors");
+    p.seed();
+    p.put("keep.wasm", "sentinel");
+    for src in [
+        "(module (func (result i32) i64.const 1))",
+        "(module (func (call $missing)))",
+        "(module (func i32.add))",
+        "(module (func (result i32) i32.const 4294967296))",
+        "(module (func $a) (func $a))",
+        "(module (func (export \"f\")) (func (export \"f\")))",
+        "(module (memory 1) (data (i32.const 0) \"unterminated))",
+        "(module (func (test (args) (expect 1))))",
+        "(module (func (export \"f\") (result i32) (test (args 1) (expect 1)) i32.const 1))",
+        "(module (func (result i32) (i32.const 1))",
+        "(module (func (result f32) f32.const 1))",
+    ] {
+        p.put("invalid.watt", src);
+        let log = p.guest("c1.wasm", &["build", "invalid.watt", "-o", "keep.wasm"], 2);
+        assert!(log.contains("unsupported source near byte"), "{src}: {log}");
+        assert_eq!(p.read("keep.wasm"), b"sentinel");
+    }
+}
+
+#[test]
+fn commands_require_explicit_directory_authority() {
+    let p = Project::new("guest-access");
+    p.seed();
+    p.put("input.wat", "(module)");
+    let log = p.cli(
+        &[
+            "run",
+            "--wasi",
+            "c1.wasm",
+            "--",
+            "build",
+            "input.wat",
+            "-o",
+            "out.wasm",
+        ],
+        2,
+    );
+    assert!(log.contains("preopen"), "{log}");
+    for name in [
+        "../input.wat",
+        "/input.wat",
+        "/home/../input.wat",
+        "missing.wat",
+    ] {
+        p.guest("c1.wasm", &["build", name, "-o", "out.wasm"], 2);
+    }
+    assert!(!p.0.join("out.wasm").exists());
+    p.guest(
+        "c1.wasm",
+        &["build", "input.wat", "-o", "/home/input.wat"],
+        2,
+    );
+    assert_eq!(p.read("input.wat"), b"(module)");
+    #[cfg(unix)]
+    {
+        fs::create_dir(p.0.join("workspace")).unwrap();
+        std::os::unix::fs::symlink("..", p.0.join("workspace/escape")).unwrap();
+        p.cli(
+            &[
+                "run",
+                "--wasi",
+                "--root",
+                "workspace",
+                "c1.wasm",
+                "--",
+                "build",
+                "escape/input.wat",
+                "-o",
+                "out.wasm",
+            ],
+            2,
+        );
+        assert!(!p.0.join("workspace/out.wasm").exists());
+    }
+}
+
+#[test]
+fn wasi_status_streams_and_limits() {
+    let p = Project::new("wasi");
+    p.put("hello.wat", include_str!("../examples/hello-wasi.wat"));
+    p.cli(&["build", "hello.wat", "-o", "hello.wasm"], 0);
+    assert_eq!(p.cli(&["run", "--wasi", "hello.wasm"], 0), "Hello world!\n");
+    p.cli(&["run", "hello.wasm"], 2);
+    p.put("invalid.wasm", "not wasm");
+    p.cli(&["run", "--wasi", "invalid.wasm"], 2);
+    for (body, code, reason) in [
+        (
+            r#"(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (func (export "_start") i32.const 17 call $exit)"#,
+            17,
+            "",
+        ),
+        (
+            r#"(import "wasi_snapshot_preview1" "random_get" (func (param i32 i32) (result i32)))
+          (memory (export "memory") 1) (func (export "_start"))"#,
+            2,
+            "unsupported command import",
+        ),
+        (
+            r#"(memory (export "memory") 257) (func (export "_start"))"#,
+            2,
+            "memory",
+        ),
+        (
+            r#"(memory (export "memory") 1) (func (export "_start") (loop br 0))"#,
+            2,
+            "fuel",
+        ),
+        (
+            r#"(memory (export "memory") 1) (func (export "_start") (param i32))"#,
+            2,
+            "_start",
+        ),
+    ] {
+        p.put("command.wat", &format!("(module {body})"));
+        p.cli(&["build", "command.wat", "-o", "command.wasm"], 0);
+        let log = p.cli(&["run", "--wasi", "command.wasm"], code);
+        assert!(log.contains(reason), "{log}");
+    }
+}
