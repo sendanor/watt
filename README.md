@@ -195,6 +195,10 @@ Expect `Hello`. The program gets one request. Credentials stay on the host.
 
 WATT is experimental. Check [what this checkout supports](bootstrap/milestones.md) and the [public roadmap](https://wattlang.site/docs/mvp).
 
+## Feedback
+
+We welcome bug reports and improvement proposals. The WATT development team handles all implementation. We do not accept external code or pull requests. See [Contributing to WATT](CONTRIBUTING.md) for how to share an idea, including one you have tried in your own fork.
+
 ## License
 
 The WATT toolchain, examples and source library use the [MIT license](LICENSE). Sendanor licenses the [Studio application](studio/) under [FSL-1.1-MIT](studio/LICENSE.md). Each Studio version becomes available under MIT two years after its release.
