@@ -1,3 +1,23 @@
+// Only the trusted WATT decoder reads compiler metadata. File labels
+// never authorize reads, including when a private compiler supplied them.
+export function readLocations(measure, mapped) {
+  const meter = new WebAssembly.Instance(measure).exports;
+  const bytes = new Uint8Array(meter.memory.buffer, 0, 2097152);
+  bytes.set(mapped);
+  const end = meter.locations(mapped.length);
+  const view = new DataView(bytes.buffer);
+  const word = at => view.getUint32(at, true);
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  const locations = new Map();
+  for (let i = 0; i < word(4001200); i++) {
+    const at = 2097152 + i * 16;
+    const label = word(at + 4);
+    const file = utf8.decode(bytes.subarray(label + 4, label + 4 + word(label)));
+    locations.set(word(at), { file, line: word(at + 8), column: word(at + 12) });
+  }
+  return { bytes: mapped.subarray(0, end), locations };
+}
+
 // Instantiate only the bundled driver and interpreter in the Worker.
 // The interpreter validates and executes both binaries without capabilities.
 export function collectCounters(modules, binary, name, iterations) {
@@ -69,7 +89,7 @@ export function encodeProfile(measure, report) {
     word(site.column);
     count(site.hits, 0x7fffffffffffffffn);
     count(site.growth_pages ?? 0, 0x7fffffffffffn);
-    if (!functions.has(site.function)) functions.set(site.function, site);
+    if (!functions.has(site.function) || site.line) functions.set(site.function, site);
   }
   const ids = [...functions.keys()].sort((a, b) => a - b);
   for (const id of ids) word(id);

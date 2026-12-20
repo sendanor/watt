@@ -1282,7 +1282,8 @@ test("the shared profile command counts source and binary instructions and saves
   const owner = "profile-counts";
   const cmd = (raw, revision = 1) => post({ action: "shell", raw, revision }, owner);
   const entries = [["count.watt", '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))']];
-  entries.push(["pkg/count.watt", entries[0][1]]);
+  entries.push(["pkg/count.watt", entries[0][1]], ...["lib/math.watt","src/main.watt"].map(
+    path => [path, read("examples/link/" + path, "utf8")]));
   await post({ action: "install", entries, revision: 0 }, owner);
   const report = JSON.parse((await cmd("profile count.watt --iterations 2 --no-sampling --json")).output);
   assert.deepEqual(report.results, [1, -1]);
@@ -1293,9 +1294,19 @@ test("the shared profile command counts source and binary instructions and saves
   const saved = await cmd("profile pkg/count.watt --root pkg --iterations 2 --report log.json --pprof count.pb", 2);
   assert.equal(saved.download.path, "count.pb");
   const pb = Buffer.from(saved.download.wasm, "base64");
-  // Same bytes as the virtual disk fixture decoded by Go pprof.
+  assert.ok(pb.includes("pkg/count.watt"));
   assert.equal(createHash("sha256").update(pb).digest("hex"),
-    "610d23ef1ca2d97cebe40266cef3c3c2c82191ae7a1f72f9c0b137d1f23f08b4");
+    "2e666d6c23404263e2a922046106b55e9aa940058b1d5ce605f8e1e0217d2b2b");
+  assert.deepEqual(report.sites.map(s => s.column), [71, 58]);
+  const linked = JSON.parse((await cmd("profile src/main.watt --json", 3)).output);
+  assert.deepEqual(linked.sites.map(s => [s.file, s.line]),
+    [...Array(3).fill(["lib/math.watt",3]), ...Array(3).fill(["src/main.watt",6])]);
+  assert.ok((await cmd("profile src/main.watt --root src", 3)).error);
+  for (const site of report.sites) {
+    assert.equal(site.file, "count.watt");
+    assert.equal(site.line, 1);
+    site.file = "pkg/count.watt";
+  }
   assert.ok(pb.includes("wasm-function[0]"));
   assert.ok(pb.includes(report.wasm_sha256));
   assert.equal(saved.revision, 3, saved.error);
@@ -1309,7 +1320,8 @@ test("the shared profile command counts source and binary instructions and saves
   assert.deepEqual(await snapshot(env.DB, owner), before);
   const only = await cmd("profile count.wasm --iterations 2 --pprof binary.pprof", 3);
   assert.equal(only.revision, 4, only.error);
-  assert.equal(only.download.wasm, saved.download.wasm);
+  assert.equal(createHash("sha256").update(Buffer.from(only.download.wasm,"base64")).digest("hex"),
+    "610d23ef1ca2d97cebe40266cef3c3c2c82191ae7a1f72f9c0b137d1f23f08b4");
 });
 
 test("WATT measurements preserve names, checksums and the last passing report", async t => {

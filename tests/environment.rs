@@ -2271,7 +2271,24 @@ fn profile_counts_on_the_virtual_disk() {
         ],
         0,
     );
-    let r: serde_json::Value = serde_json::from_str(&data).unwrap();
+    shell(&p, &["cp", "compiler.wasm", "work.wasm"], 0);
+    assert_eq!(
+        shell(
+            &p,
+            &[
+                "--compiler",
+                "work.wasm",
+                "profile",
+                "count.watt",
+                "--iterations",
+                "2",
+                "--json"
+            ],
+            0
+        ),
+        data
+    );
+    let mut r: serde_json::Value = serde_json::from_str(&data).unwrap();
     assert_eq!(r["results"], serde_json::json!([1, -1]));
     assert_eq!(r["growth_bytes"], 65536);
     assert_eq!(r["instructions"], 4);
@@ -2307,6 +2324,30 @@ fn profile_counts_on_the_virtual_disk() {
         ],
         0,
     );
+    for site in r["sites"].as_array_mut().unwrap() {
+        assert_eq!(site["file"], "count.watt");
+        assert_eq!(site["line"], 1);
+        site["file"] = serde_json::json!("pkg/count.watt");
+    }
+    assert_eq!(r["sites"][0]["column"], 71);
+    assert_eq!(r["sites"][1]["column"], 58);
+    put(
+        &p,
+        "src/main.watt",
+        include_str!("../examples/link/src/main.watt"),
+    );
+    put(
+        &p,
+        "lib/math.watt",
+        include_str!("../examples/link/lib/math.watt"),
+    );
+    let linked: serde_json::Value =
+        serde_json::from_str(&shell(&p, &["profile", "src/main.watt", "--json"], 0)).unwrap();
+    assert_eq!(linked["sites"][0]["file"], "lib/math.watt");
+    assert_eq!(linked["sites"][0]["line"], 3);
+    assert_eq!(linked["sites"][5]["file"], "src/main.watt");
+    assert_eq!(linked["sites"][5]["line"], 6);
+    shell(&p, &["profile", "src/main.watt", "--root", "src"], 2);
     let encoded = || {
         Command::new(env!("CARGO_BIN_EXE_watt"))
             .current_dir(&p.0)
@@ -2319,8 +2360,9 @@ fn profile_counts_on_the_virtual_disk() {
     use sha2::Digest;
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(&original)),
-        "610d23ef1ca2d97cebe40266cef3c3c2c82191ae7a1f72f9c0b137d1f23f08b4"
+        "2e666d6c23404263e2a922046106b55e9aa940058b1d5ce605f8e1e0217d2b2b"
     );
+    assert!(original.windows(14).any(|s| s == b"pkg/count.watt"));
     assert!(original.starts_with(&[112, 1]));
     assert!(original.windows(16).any(|s| s == b"wasm-function[0]"));
     shell(&p, &["mkdir", "blocked.json"], 0);

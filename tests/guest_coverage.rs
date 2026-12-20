@@ -216,6 +216,18 @@ fn compiler_source_lines() -> Result<()> {
             Host::Normal,
         )?;
     }
+    run(
+        "(module (func (param i32) block local.get 0 br_table 0 0 end))",
+        &["mapped", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        include_str!("../examples/types/generics.watt"),
+        &["mapped", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
     let cover = ["cover", "input.watt", "-o", "output.wasm"];
     run(
         &format!(
@@ -1648,6 +1660,27 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     arena.write(&mut store, 0, &2000000u32.to_le_bytes())?;
     assert!(encode.call(&mut store, (2000008, 0, 0, 0)).is_err());
+    let locations = driver.get_typed_func::<u32, u32>(&mut store, "locations")?;
+    let mut mapped = b"\0asm\x01\0\0\0\0\x2d\x0bwatt.map.v1".to_vec();
+    for word in [0u32, 1, 1] {
+        mapped.extend(word.to_le_bytes());
+    }
+    mapped.push(b'x');
+    for word in [7u32, 0, 3, 4, 8] {
+        mapped.extend(word.to_le_bytes());
+    }
+    arena.write(&mut store, 0, &mapped)?;
+    assert_eq!(locations.call(&mut store, mapped.len() as u32)?, 8);
+    assert_eq!(arena.data(&store)[2097152], 7);
+    for at in [8, 9, 10, 19, 26, 33, 35, 39, 51] {
+        let mut bad = mapped.clone();
+        bad[at] = 255;
+        arena.write(&mut store, 0, &bad)?;
+        assert!(
+            locations.call(&mut store, bad.len() as u32).is_err(),
+            "{at}"
+        );
+    }
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     for text in [
         include_str!("../examples/measure/profile.watt"),

@@ -224,7 +224,18 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         filtered = scoped(&mount.disk, &compiler, &prefix)?;
         &filtered
     };
-    let bytes = artifact(disk, &compiler, &file, false, "")?;
+    let mapped = !file.ends_with(".wasm") && args.len() == 9;
+    let bytes = if mapped {
+        let out = if compiler == "work.wasm" {
+            "result.wasm"
+        } else {
+            "work.wasm"
+        };
+        let request = [compiler.as_str(), "mapped", &file, "-o", out].map(String::from);
+        compile_private(disk, &request)?.get(out)?.to_vec()
+    } else {
+        artifact(disk, &compiler, &file, false, "")?
+    };
     let mut profile = None;
     if !pprof.is_empty() {
         let path = local(pprof)?;
@@ -234,8 +245,14 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         );
         profile = Some(path);
     }
-    let (json, encoded) =
-        crate::measure::profile_guest(&bytes, name, count.parse()?, format, profile.is_some())?;
+    let (json, encoded) = crate::measure::profile_guest(
+        &bytes,
+        name,
+        count.parse()?,
+        format,
+        profile.is_some(),
+        mapped,
+    )?;
     if let Some(path) = profile {
         mount.disk.insert(&path, encoded)?;
     }

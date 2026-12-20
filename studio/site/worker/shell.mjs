@@ -1,4 +1,4 @@
-import { collectCounters, encodeProfile } from "./pprof.mjs";
+import { collectCounters, encodeProfile, readLocations } from "./pprof.mjs";
 import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
@@ -165,20 +165,25 @@ export async function shell(env, owner, body, modules) {
             requireInput(!folder || input.endsWith(".wasm") || input.startsWith(folder + "/"), "Source outside profile root.");
             const sources = folder ? Object.fromEntries(Object.entries(files).filter(([key]) =>
               key.startsWith(folder + "/"))) : files;
-            const bytes = input.endsWith(".wasm") ? binary(input) : compileWith(modules, toolset,
-              ["compiler.wasm", "build", pathOf(input), "-o", "work.wasm"], sources, ["work.wasm"],
-              program ? binary(resolve(program)) : undefined).writes.get("work.wasm");
+            const { bytes, locations } = input.endsWith(".wasm")
+              ? { bytes: binary(input), locations: new Map() }
+              : readLocations(modules.measure, compileWith(modules, toolset,
+              ["compiler.wasm", "mapped", pathOf(input), "-o", "work.wasm"], sources, ["work.wasm"],
+              program ? binary(resolve(program)) : undefined).writes.get("work.wasm"));
             const { results, sites } = collectCounters(modules, bytes, entry, Number(count));
+            for (const site of sites) {
+              Object.assign(site, locations.get(site.offset) ?? { file: "", line: 0, column: 0 });
+            }
             const instructions = sites.reduce((sum, s) => sum + s.hits, 0);
             const growth_bytes = sites.reduce((sum, s) => sum + s.growth_pages * 65536, 0);
             const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
             const wasm_sha256 = Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
             const data = { wasm_sha256, export: entry, results, instructions,
               growth_bytes, sites, cpu: { enabled: false, samples: 0, stacks: [] },
-              unavailable: ["cpu_samples", "source_locations", "timing"] };
+              unavailable: sites.some(s => !s.line) ? ["cpu_samples", "source_locations", "timing"] : ["cpu_samples", "timing"] };
             if (pb) {
-              const mapped = sites.map(site => ({ ...site, line: 0, column: 0,
-                name: `wasm-function[${site.function}]`, file: "module.wasm" }));
+              const mapped = sites.map(site => ({ ...site,
+                name: `wasm-function[${site.function}]`, file: site.file || "module.wasm" }));
               parents(pb, files, directories);
               artifacts[pb] = encode(encodeProfile(modules.measure, { ...data, sites: mapped }));
               result.download = { path: pb, wasm: artifacts[pb] };

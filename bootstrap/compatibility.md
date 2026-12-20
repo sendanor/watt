@@ -84,6 +84,8 @@ The [MVP 7 checker](proof.md) runs in the Rust CLI. C3 still compiles the shared
 
 The virtual shell and Studio use the same WATT measurement driver. Check the fixture results, workload and harness digests, seed and checksums across hosts. A given target can have different runtime costs in Wasmtime and Wasmi. Compare timings only within the same environment. Both shells [compare baselines and recheck saved samples](measure.md#recheck-or-compare-in-either-shell). Profiling still requires the Rust CLI.
 
+C3 provides a separate [mapped build](measure.md#guest-source-map) for source profiles. C0 collects locations internally. Both shells keep maps out of production binaries and report original byte offsets. Binary profiles keep offsets without inferring a source path.
+
 C0 and C3 both support [benchmark extraction](measure.md#save-a-harness-in-studio-or-the-virtual-shell). The compatibility script compares inline and standalone harnesses from both compilers byte for byte, then runs the C3 harnesses against a C3 target in Wasmtime and Node. Node checks additional arguments, verifies the profile result and hashes the production binary. Builds before and after profiling must match byte for byte.
 
 The [MVP 9 agent](agent.md) can generate a source re-export from a pinned local library. After the scripted draft passes independent tests, the compatibility check rebuilds it with C0 and C3 using an empty tool search path. Both modules must validate, import nothing and agree on addition, including signed i32 overflow.

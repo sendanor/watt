@@ -40,7 +40,7 @@
   (data (i32.const 4176) "target\00")
   (data (i32.const 4192) "test_\00")
   (data (i32.const 4208) "\00asm\01\00\00\00")
-  (data (i32.const 7500) "usage: bench --emit-wasm IN -o B | build|cover IN -o M | test --emit-wasm SRC -o S [--module M] [--report R] [--suite FILE]\0a\00")
+  (data (i32.const 7500) "usage: bench --emit-wasm IN -o B | build|cover|mapped IN -o M | test --emit-wasm SRC -o S [--module M] [--report R] [--suite FILE]\0a\00")
   (data (i32.const 4352) "compiler: WASI I/O error\0a\00")
   (data (i32.const 4400) "compiler: expected /home preopen and a workspace path\0a\00")
   (data (i32.const 4480) "compiler: invalid or unsupported source near byte \00")
@@ -448,6 +448,47 @@
   ;; The cover command reuses the report arena for one u32 per token.
   ;; Count physical newlines in skipped text before decoding string escapes.
   ;; Tokens start at 1 MiB with stride 16. The map starts at 12648448.
+  ;; Mapped builds keep a parallel column table after the row table.
+  ;; The final MiB of the assembly arena is free until the optional
+  ;; custom section is appended. Each original site occupies 16 bytes.
+  (data (i32.const 7480) "mapped\00")
+  (data (i32.const 7700) "\0bwatt.map.v1")
+  (global $mapped (mut i32) (i32.const 0))
+  (global $line-start (mut i32) (i32.const 0))
+  (global $locations (mut i32) (i32.const 0))
+  (global $code-base (mut i32) (i32.const 0))
+
+  ;; Capture offsets before the opcode, after emitting folded operands.
+  (func $map-site (param $t i32) (local $slot i32)
+    (if (i32.ne (global.get $section) (i32.const 10)) (then (return)))
+    (call $limit (global.get $locations) (i32.const 16383))
+    (local.set $slot (i32.add (i32.const 11534336) (i32.shl (global.get $locations) (i32.const 4))))
+    (i32.store (local.get $slot) (i32.sub (call $pos) (call $base (i32.const 10))))
+    (i32.store offset=4 (local.get $slot) (i32.div_u (i32.sub (global.get $source) (i32.const 7400000)) (i32.const 544)))
+    (i32.store offset=8 (local.get $slot) (i32.load (call $row-slot (local.get $t))))
+    (i32.store offset=12 (local.get $slot) (i32.load offset=524288 (call $row-slot (local.get $t))))
+    (global.set $locations (i32.add (global.get $locations) (i32.const 1))))
+
+  ;; Append the map only after the production sections have been copied.
+  ;; The now unused code buffer protects records from overlapping writes.
+  (func $location-section (local $mark i32) (local $i i32) (local $p i32) (local $n i32)
+    (local.set $n (i32.shl (global.get $locations) (i32.const 4)))
+    (memory.copy (call $base (i32.const 10)) (i32.const 11534336) (local.get $n))
+    (call $byte (i32.const 0))
+    (local.set $mark (call $reserve (i32.const 5)))
+    (call $copy (i32.const 7700) (i32.const 12))
+    (i32.store (call $reserve (i32.const 4)) (global.get $code-base))
+    (i32.store (call $reserve (i32.const 4)) (global.get $modules))
+    (loop $files
+      (local.set $p (call $head (i32.add (i32.const 7400000) (i32.mul (local.get $i) (i32.const 544)))))
+      (i32.store (call $reserve (i32.const 4)) (call $len (local.get $p)))
+      (call $text (local.get $p))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $files (i32.lt_u (local.get $i) (global.get $modules))))
+    (call $copy (call $base (i32.const 10)) (local.get $n))
+    (i32.store (call $reserve (i32.const 4)) (i32.sub (local.get $mark) (i32.const 8388609)))
+    (call $patch (local.get $mark)))
+
   (global $coverage (mut i32) (i32.const 0))
   (global $row (mut i32) (i32.const 1))
   (global $suffix (mut i32) (i32.const 0))
@@ -467,9 +508,17 @@
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (global.get $cursor)))
-        (global.set $row (i32.add (global.get $row) (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))))
+        (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))
+          (then
+            (global.set $line-start (i32.add (local.get $p) (i32.const 1)))
+            (global.set $row (i32.add (global.get $row) (i32.const 1)))))
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br $more)))
+    ;; Coverage uses the column arena for its export namespace bitmap.
+    (if (global.get $mapped)
+      (then
+        (i32.store offset=524288 (call $row-slot (local.get $t))
+          (i32.add (i32.sub (local.get $p) (global.get $line-start)) (i32.const 1)))))
     (i32.store (call $row-slot (local.get $t)) (global.get $row)))
 
   ;; Reserve every __watt[x...]_ namespace used by a decoded user export.
@@ -560,7 +609,7 @@
     (local.set $t (global.get $free))
     (global.set $free (call $head (local.get $t)))
     (call $limit (global.get $free) (i32.const 3145680))
-    (if (global.get $coverage) (then (call $mark-row (local.get $p) (local.get $t))))
+    (if (i32.or (global.get $coverage) (global.get $mapped)) (then (call $mark-row (local.get $p) (local.get $t))))
     (local.set $p (global.get $cursor))
     (local.set $c (call $take))
     (block $done
@@ -1176,6 +1225,8 @@
           (local.set $p (call $reserve (i32.const 5)))
           (if (i32.ne (local.get $id) (i32.const 8))
             (then (call $uleb (call $count (local.get $id)))))
+          (if (i32.eq (local.get $id) (i32.const 10))
+            (then (global.set $code-base (i32.sub (call $pos) (global.get $binary)))))
           (call $copy (call $base (local.get $id))
             (i32.sub (i32.load (call $descriptor (local.get $id))) (call $base (local.get $id))))
           (call $patch (local.get $p))))
@@ -1459,8 +1510,14 @@
     (global.set $free (local.get $endp))
     (memory.copy (local.get $copy) (local.get $body) (i32.sub (local.get $endp) (local.get $copy)))
     ;; Specializations share the executable lines of their template.
-    (if (global.get $coverage)
-      (then (memory.copy (call $row-slot (local.get $copy)) (call $row-slot (local.get $body))
+    (if (i32.or (global.get $coverage) (global.get $mapped))
+      (then
+        (if (global.get $mapped)
+          (then
+            (memory.copy (i32.add (call $row-slot (local.get $copy)) (i32.const 524288))
+              (i32.add (call $row-slot (local.get $body)) (i32.const 524288))
+              (i32.shr_u (i32.sub (local.get $endp) (local.get $copy)) (i32.const 2)))))
+        (memory.copy (call $row-slot (local.get $copy)) (call $row-slot (local.get $body))
           (i32.shr_u (i32.sub (local.get $endp) (local.get $copy)) (i32.const 2)))))
     (local.set $token (local.get $copy))
     (loop $tokens
@@ -1896,6 +1953,7 @@
     (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
     (call $pop (i32.const 127) (local.get $t))
     (call $effect (i32.const 12) (local.get $i) (local.get $t))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
     (call $probe (local.get $t))
     (call $byte (i32.const 14)) (call $uleb (i32.sub (local.get $n) (i32.const 1)))
     (loop $emit-labels
@@ -2067,6 +2125,7 @@
     (call $consume (local.get $sig) (local.get $p))
     (global.set $depth (call $bind (i32.const 3244032) (global.get $depth) (local.get $label)
         (select (local.get $sig) (local.get $out) (i32.eq (local.get $op) (i32.const 3)))))
+    (if (global.get $mapped) (then (call $map-site (i32.sub (local.get $label) (i32.const 16)))))
     (call $byte (local.get $op)) (call $block-type (local.get $sig))
     (if (i32.and (local.get $folded) (local.get $if))
       (then
@@ -2207,6 +2266,7 @@
             (local.set $p (call $next (local.get $p)))))))
     (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
     (call $effect (local.get $op) (local.get $i) (local.get $t))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
     (call $probe (local.get $t))
     (if (i32.ge_u (local.get $op) (i32.const 197))
       (then
@@ -3532,11 +3592,12 @@
   ;; cursors and namespaces. No library bodies or runtime imports survive.
   (func $dependency (param $path i32) (param $t i32)
     (local $base i32) (local $count i32) (local $top i32) (local $source-file i32) (local $saved-types i32)
-    (local $cache i32) (local $n i32) (local $f i32) (local $e i32) (local $only i32)
+    (local $saved-sites i32) (local $cache i32) (local $n i32) (local $f i32) (local $e i32) (local $only i32)
     (local.set $base (global.get $type-base))
     (local.set $count (global.get $type-count))
     (local.set $top (global.get $type-top))
     (local.set $saved-types (global.get $semantic))
+    (local.set $saved-sites (global.get $locations))
     (local.set $source-file (global.get $source))
     (local.set $only (call $form (call $import-decl (local.get $t)) (i32.const 5420)))
     (local.set $n (global.get $modules))
@@ -3556,6 +3617,7 @@
         (memory.copy (i32.const 16384) (local.get $cache) (i32.const 96))
         (global.set $semantic (local.get $saved-types))
         (global.set $type-top (local.get $top))
+        (global.set $locations (local.get $saved-sites))
         (global.set $modules (local.get $n))
         (global.set $functions (local.get $f))
         (global.set $exports (local.get $e)))))
@@ -3634,6 +3696,8 @@
     (local.set $path (call $head (local.get $m)))
     (i32.store offset=12 (local.get $m) (global.get $end))
     (call $input (call $file (local.get $path) (i32.const 0) (i64.const 2) (local.get $via)))
+    (global.set $line-start (global.get $cursor))
+    (global.set $row (i32.const 1))
     (global.set $source (local.get $m))
     (call $utf8 (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)) (i32.const 0))
     (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (local.get $via)))
@@ -4016,6 +4080,7 @@
     (if (i32.eqz (global.get $standalone))
       (then
         (call $assemble)
+        (if (global.get $mapped) (then (call $location-section)))
         (if (global.get $test-target) (then (call $policy-section)))
         (local.set $size (i32.sub (call $pos) (global.get $binary)))))
     (if (global.get $report) (then (call $digest (global.get $binary) (local.get $size) (i32.const 30900))))
@@ -4096,6 +4161,8 @@
           (global.set $checking (call $same (i32.load (i32.const 260)) (i32.const 7180)))
           (global.set $test-target (i32.or (global.get $checking) (call $same (i32.load (i32.const 260)) (i32.const 4176))))
           (br_if $ok (global.get $test-target))
+          (global.set $mapped (call $same (i32.load (i32.const 260)) (i32.const 7480)))
+          (br_if $ok (global.get $mapped))
           (global.set $coverage (call $same (i32.load (i32.const 260)) (i32.const 6600)))
           (br_if $ok (i32.or (global.get $coverage) (call $same (i32.load (i32.const 260)) (i32.const 4096))))))
       (if (i32.and (i32.le_u (i32.sub (local.get $argc) (i32.const 6)) (i32.const 6))

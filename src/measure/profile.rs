@@ -187,7 +187,36 @@ pub(crate) fn profile_guest(
     n: u32,
     format: &str,
     pprof: bool,
+    mapped: bool,
 ) -> Result<(String, Vec<u8>)> {
+    let engine = host::engine()?;
+    let code = wat::parse_str(include_str!("../../bootstrap/measure.watt"))?;
+    let module = Module::from_binary(&engine, &code)?;
+    let mut locations = BTreeMap::new();
+    let mut bytes = bytes;
+    if mapped {
+        ensure!(bytes.len() <= 2097152, "mapped module too large");
+        let mut store = host::store(&engine)?;
+        store.set_fuel(100_000_000)?;
+        let decoder = Instance::new(&mut store, &module, &[])?;
+        let memory = decoder
+            .get_memory(&mut store, "memory")
+            .context("missing map memory")?;
+        memory.write(&mut store, 0, bytes)?;
+        let decode = decoder.get_typed_func::<u32, u32>(&mut store, "locations")?;
+        let size = decode
+            .call(&mut store, bytes.len() as u32)
+            .context("decode WATT source map")?;
+        bytes = &bytes[..size as usize];
+        let data = memory.data(&store);
+        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        for i in 0..word(4001200) {
+            let at = 2097152 + i * 16;
+            let file = word(at + 4);
+            let label = std::str::from_utf8(&data[file + 4..file + 4 + word(file)])?;
+            locations.insert(word(at), (label.to_owned(), word(at + 8), word(at + 12)));
+        }
+    }
     ensure!(
         bytes.len() <= 1048576 && (1..=100).contains(&n),
         "invalid profile size or iterations"
@@ -199,11 +228,9 @@ pub(crate) fn profile_guest(
         );
     }
     let (results, _, _) = execute(bytes, name, n, &mut [], false, "")?;
-    let engine = host::engine()?;
     let mut store = host::store(&engine)?;
     store.set_fuel(100_000_000)?;
-    let code = wat::parse_str(include_str!("../../bootstrap/measure.watt"))?;
-    let meter = Instance::new(&mut store, &Module::from_binary(&engine, &code)?, &[])?;
+    let meter = Instance::new(&mut store, &module, &[])?;
     let memory = meter
         .get_memory(&mut store, "memory")
         .context("missing driver memory")?;
@@ -217,15 +244,17 @@ pub(crate) fn profile_guest(
     let mut sites = Vec::new();
     for i in 0..word(4001200) as usize {
         let at = 1048576 + i * 16;
+        let offset = word(at + 4) as usize;
+        let (file, line, column) = locations.remove(&offset).unwrap_or_default();
         sites.push(Site {
-            file: String::new(),
+            file,
             name: String::new(),
             function: word(at),
-            offset: word(at + 4) as usize,
+            offset,
             growth_pages: (word(at + 12) != 0).then_some(0),
             hits: 0,
-            line: 0,
-            column: 0,
+            line,
+            column,
             exclusive: 0,
             inclusive: 0,
         });
@@ -236,7 +265,11 @@ pub(crate) fn profile_guest(
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
     let digest = sha(bytes);
-    let unavailable = ["cpu_samples", "source_locations", "timing"];
+    let mut unavailable = vec!["cpu_samples"];
+    if sites.iter().any(|s| s.line == 0) {
+        unavailable.push("source_locations");
+    }
+    unavailable.push("timing");
     let encoded = if pprof {
         encode_counters(&engine, &code, &sites, &digest, &unavailable)?
     } else {
@@ -245,7 +278,7 @@ pub(crate) fn profile_guest(
     let sites: Vec<_> = sites
         .iter()
         .map(|s| {
-            json!({"function":s.function,"offset":s.offset,"hits":s.hits,
+            json!({"function":s.function,"offset":s.offset,"file":s.file,"line":s.line,"column":s.column,"hits":s.hits,
             "growth_pages":s.growth_pages.unwrap_or(0)})
         })
         .collect();
@@ -272,16 +305,24 @@ fn encode_counters(
     unavailable: &[&str],
 ) -> Result<Vec<u8>> {
     let mut input = Vec::new();
-    let mut functions = BTreeSet::new();
+    let mut functions = BTreeMap::new();
     for site in sites {
-        functions.insert(site.function);
-        for word in [site.function, site.offset as u32, 0, 0] {
+        let file = functions.entry(site.function).or_insert("module.wasm");
+        if !site.file.is_empty() {
+            *file = site.file.as_str();
+        }
+        for word in [
+            site.function,
+            site.offset as u32,
+            site.line as u32,
+            site.column as u32,
+        ] {
             input.extend(word.to_le_bytes());
         }
         input.extend(site.hits.to_le_bytes());
         input.extend(site.growth_pages.unwrap_or_default().to_le_bytes());
     }
-    for id in &functions {
+    for id in functions.keys() {
         input.extend(id.to_le_bytes());
     }
     let mut label = |text: &str| {
@@ -293,9 +334,9 @@ fn encode_counters(
         "Unavailable measurements: {}",
         unavailable.join(", ")
     ));
-    for id in &functions {
+    for (id, file) in &functions {
         label(&format!("wasm-function[{id}]"));
-        label("module.wasm");
+        label(file);
     }
     let mut store = host::store(engine)?;
     store.set_fuel(100_000_000)?;
