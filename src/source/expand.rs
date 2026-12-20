@@ -29,6 +29,10 @@ struct Change {
 // attaches a typed span, and the binary validator supplies an offset
 // translated by Source::location. Use the same position in every client.
 pub fn offset(error: &anyhow::Error) -> usize {
+    // TODO: Prefer structured locations and parse only guest diagnostics.
+    // For a bad.op on line 2, appending ;; near byte 0 moves the query
+    // span to line 1. A filename like "near byte 3 example.wat" also
+    // overrides the parser's correct location.
     format!("{error:#}")
         .rsplit_once("near byte ")
         .and_then(|(_, n)| n.split([':', ' ', '\n']).next()?.parse().ok())

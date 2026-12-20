@@ -108,6 +108,9 @@ fn module_name(path: &Path) -> Result<&str> {
 }
 
 fn cli() -> Result<u8> {
+    // TODO: Read OS arguments once, including for the error path in main.
+    // On Unix, a single 0xff byte as the command or check path makes
+    // env::args panic (101) instead of reporting invalid input (2).
     let args: Vec<_> = env::args().skip(1).collect();
     if help::show(&args)? {
         return Ok(0);

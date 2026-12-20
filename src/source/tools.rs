@@ -151,6 +151,9 @@ impl<'a> Tree<'a> {
             diagnostics: vec![],
             tasks: vec![],
         };
+        // TODO: Index generic function definitions separately from concrete
+        // function indices. Query lists only main in examples/types/generics.watt
+        // and doc --strict misses an unknown @param above the nested $id.
         let mut declarations = vec![];
         for top in &self.root.children {
             if top.head() == "func" {
