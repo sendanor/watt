@@ -143,6 +143,24 @@ impl<'a> Tree<'a> {
         out
     }
 
+    // A type can start an unnamed group, including (local $T $T)
+    // inside a generic. Keep numeric indices aligned with the compiler.
+    fn named_binding(&self, form: &Form<'_>, top: &Form<'_>) -> bool {
+        let name = form.identifier();
+        form.children.len() == 3
+            && !name.is_empty()
+            && !self
+                .root
+                .children
+                .iter()
+                .any(|def| matches!(def.head(), "alias" | "distinct") && def.identifier() == name)
+            && !(top.head() == "generic"
+                && top
+                    .children
+                    .iter()
+                    .any(|def| def.head() == "param" && def.identifier() == name))
+    }
+
     fn analyze(&self, file: &str) -> Result<Snapshot> {
         let src = self.text;
         let mut view = Snapshot {
@@ -249,12 +267,7 @@ impl<'a> Tree<'a> {
                 .unwrap_or(func);
             for f in &signature.children {
                 if f.head() == "param" {
-                    let named = f.children.len() == 3
-                        && !f.identifier().is_empty()
-                        && !self.root.children.iter().any(|def| {
-                            matches!(def.head(), "alias" | "distinct")
-                                && def.identifier() == f.identifier()
-                        });
+                    let named = self.named_binding(f, top);
                     for item in &f.children[1 + usize::from(named)..] {
                         let param = if named && signature.start == func.start {
                             f.identifier()[1..].to_owned()
@@ -310,7 +323,10 @@ impl Snapshot {
     }
 
     fn lint(&mut self, tree: &Tree<'_>) {
-        for f in tree.root.children.iter().filter_map(Form::function_body) {
+        for top in &tree.root.children {
+            let Some(f) = top.function_body() else {
+                continue;
+            };
             let mut blocks = vec![f];
             while let Some(block) = blocks.pop() {
                 blocks.extend(block.children.iter().filter(|n| !n.children.is_empty()));
@@ -352,11 +368,11 @@ impl Snapshot {
                 .map(|t| t.src(tree.text))
                 .collect::<Vec<_>>();
             for loc in f.children.iter().filter(|n| n.head() == "local") {
-                let name = loc.identifier();
-                if name.is_empty() {
+                if !tree.named_binding(loc, top) {
                     index += loc.children.len() - 1;
                     continue;
                 }
+                let name = loc.identifier();
                 let used = refs.windows(2).any(|pair| {
                     matches!(pair[0], "local.get" | "local.tee" | "local.set")
                         && (pair[1] == name || super::index(pair[1]) == Some(index))

@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
 import { serve } from "./site/worker/service.mjs";
-import { ask, compile } from "./site/worker/wasm.mjs";
+import { ask, compile, executeWasi } from "./site/worker/wasm.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
@@ -1127,6 +1127,65 @@ test("WATT source tools preview and validate edits before publishing", async () 
   assert.equal((await post({ action: "workspace" }, user)).revision, 3);
 });
 
+test("WATT lint bounds its local table and syntax index independently of the compiler", () => {
+  // Exercise the standalone guest directly beyond the compiler and editor limits.
+  const scan = (source) =>
+    executeWasi(
+      modules.source,
+      ["source.wasm", "lint", "example.watt"],
+      { "example.watt": source },
+      "",
+      null,
+      { outputs: [] },
+    ).output;
+  const locals = (n) => "(module (func (local " + "i32 ".repeat(n) + ")))";
+  const records = (n) => "(module " + "a ".repeat(n - 2) + ")";
+  assert.equal(scan(locals(32768)), "");
+  assert.throws(() => scan(locals(32769)), /capacity exceeded/);
+  assert.equal(scan(records(196608)), "");
+  assert.throws(() => scan(records(196609)), /capacity exceeded/);
+});
+
+test("guest lint resolves local references and reports only the unused name in the current file", async () => {
+  const owner = "lint-local";
+  const current = "src/locals.watt";
+  const source = `(module
+  (type $T (func (param i32 i32)))
+  (func (type $T) (local i32 i32)
+    (local $Aa i32) (local $B@ i32)
+    local.get 0x0_4 drop
+    (drop (local.tee $B@ (i32.const 5))))
+  (func (; λ🎵 ;) (local $Aa i32)
+    ;; local.get $Aa
+    nop))
+`;
+  const cmd = (raw) =>
+    post({ action: "shell", raw, current, revision: 1 }, owner);
+  assert.equal(
+    (
+      await post(
+        { action: "write_source", path: current, source, revision: 0 },
+        owner,
+      )
+    ).revision,
+    1,
+  );
+  const expected = "src/locals.watt:7:25 UNUSED_LOCAL Unused local $Aa";
+  assert.equal((await cmd("lint")).output, expected + "\n");
+  assert.equal((await cmd("lint --strict")).error, expected);
+  assert.equal((await cmd("lint --strict src/locals.watt")).error, expected);
+  assert.match(
+    (await cmd("lint --style src/locals.watt --strict")).error,
+    /UNUSED_LOCAL/,
+  );
+  assert((await cmd("lint src/locals.watt main.watt")).error);
+  assert((await cmd("fmt --write --check")).error);
+  assert.equal((await cmd("fmt --check")).passed, true);
+  const disk = await post({ action: "workspace" }, owner);
+  assert.equal(disk.files[current], source);
+  assert.equal(disk.revision, 1);
+});
+
 test("owner-pinned tools self-host, stay isolated across accounts and recover independently", async () => {
   const owner = "tools-alice";
   const other = "tools-bob";
@@ -1191,6 +1250,10 @@ test("owner-pinned tools self-host, stay isolated across accounts and recover in
   assert.match((await cmd("help", 4)).output, /Private CLI/);
   assert.match((await cmd("ls", 4)).output, /main.watt/);
   assert.equal((await cmd("fmt main.watt --check", 4)).passed, true);
+  assert.equal(
+    (await cmd("lint --strict " + folder + "/source.watt", 4)).output,
+    "",
+  );
   assert.match((await cmd("test main.watt", 4)).output, /PASS test_square/);
   assert((await cmd("run main.watt", 4)).passed);
   const broken = await local("write_source", {

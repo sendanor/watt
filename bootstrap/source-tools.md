@@ -8,9 +8,12 @@ Run `watt lint FILE --style` for text diagnostics. Add `--strict` to fail on a f
 
 - `MISSING_DOC` asks for a comment immediately above a function. Describe the behavior, units, ownership or failure conditions that a caller needs to know.
 - `NO_INLINE_TEST` flags a function with an inline export or a generic function that declares a result and lacks an inline test or property. Check separate suites before adding a duplicate test. Standalone export declarations and external suites are outside this rule.
-- `REDUNDANT_ADD_ZERO` identifies the flat sequence `i32.const 0 i32.add` inside a body.
+- `UNUSED_LOCAL` points to a named local without a `local.get`, `local.set` or `local.tee` reference in its function. The checker counts decimal and hexadecimal indices after all parameters and preceding unnamed locals. Type aliases and generic type parameters can start an unnamed group.
+- `REDUNDANT_ADD_ZERO` identifies the flat sequence `i32.const 0 i32.add` inside a body, including nested blocks.
 
-The checker reports up to 100 findings per file. Use ordinary native `lint --strict` as well for parameter documentation and unused locals. The native `--json` and `--external` options apply to that ordinary pass. Neither pass runs your tests or measures coverage.
+In either shell, `lint --strict FILE` runs the last two checks. Options also work after the file. Omitting `FILE` selects the editor buffer after saving, or `main.watt` in a local shell. Both checks use one-based line and column numbers. A UTF-8 character counts as one column.
+
+The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. Use ordinary native `lint --strict` as well for parameter documentation. The native `--json` and `--external` options apply to that ordinary pass. Neither pass runs your tests or measures coverage.
 
 For a second opinion in a configured Studio session, use `explain main.watt --question "Review the public contracts, memory ownership and missing boundary cases. Cite lines and suggest tests."` This sends the selected source to the configured provider. Review the advice locally. The offline checks never trigger a model call.
 
@@ -122,7 +125,7 @@ After [building C0](seed.md#build-c0), run this command from the checkout with G
 node scripts/check-watt.cjs
 ```
 
-The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It checks each tracked file with both formatters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
+The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It checks each tracked file with both formatters and linters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
 
 The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. Typed examples run without line probes. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
 

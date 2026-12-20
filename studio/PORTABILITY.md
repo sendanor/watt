@@ -6,9 +6,11 @@ Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and
 
 | Task | Current boundary | Completion test |
 | --- | --- | --- |
+| [ ] Command help and version | Guest has a command overview. [Native CLI help](../src/help.rs) has topics and spelling suggestions. | Support `help COMMAND`, `-h`, `--help`, `--version` and `-V`. Check disk subcommands, the `--` separator and unknown commands without launching a child. |
 | [x] `fmt` preview, check and save for guest programs | [WATT source tools](../bootstrap/source.watt) | Check the tracked sources with both formatters and roll back invalid edits in both hosts. |
 | [x] `lint --style` | [WATT style checks](../bootstrap/source-tools.md#check-documentation-and-inline-tests) | Detect undocumented functions and missing inline tests. Run strict checks on every bootstrap tool. |
-| [ ] Full `lint` and `fmt` options | Guest checks redundant additions and style. Saving requires guest compilation. | Match native unused locals, doc validation, external docs, JSON, argument ordering and all C0 sources. |
+| [x] Local references and source option ordering | [WATT source tools](../bootstrap/source.watt) and [shell](../bootstrap/shell.watt) | Match native unused-local and redundant-addition diagnostics, including numeric operands and nested blocks. Test options on either side of the file. |
+| [ ] Full `lint` and `fmt` options | Saving and linting require guest compilation. | Match native doc validation, external docs, `--json`, `--format`, `--root` and all C0 sources. |
 | [ ] `doc`, `query`, `review`, `expand` | [Rust source tools](../src/source/tools.rs) | Match CLI diagnostics, stable field IDs, output and source maps on the shared fixtures. |
 | [ ] `patch`, `tool`, `lsp` | Native editing, tool handles and language server transport | Run edits with revision checks. Match unsaved buffer diagnostics and hover results over a message channel. |
 | [ ] `prove`, `verify` | [Rust proof engine](../src/proof.rs) | Check the same evidence in a bounded guest. Fail closed on unsupported claims. |

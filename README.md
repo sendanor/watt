@@ -67,7 +67,7 @@ watt lint main.watt --style
 watt test main.watt
 ```
 
-Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. The [WATT style checker](bootstrap/source-tools.md#check-documentation-and-inline-tests) points out missing function descriptions and inline tests. Run your test suite to verify behavior.
+Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Run `lint --strict main.watt` to catch unused locals and redundant additions. Add [`--style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) for missing function descriptions and inline tests. In Studio, `lint --strict` checks the open file. Run your test suite to verify behavior.
 
 ## Copy a working example
 

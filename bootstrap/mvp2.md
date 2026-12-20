@@ -29,6 +29,8 @@ Look for `PASS test_main (1)`, `8` and `Hello world!`. Edit `my-disk/files/src/m
 
 Without arguments after `--`, the shell reads standard input until EOF or `exit`. Each line contains an optional `watt` prefix, a command and its arguments. Single and double quotes preserve spaces. An unclosed quote fails the command. The shell performs no variable expansion, command substitution or pipelines. To execute a single command, supply its arguments after `--`.
 
+For `fmt` and `lint`, options may precede or follow the file. Omit the file to check `main.watt` in the working directory or the open file in Studio. For example, `lint --strict` fails if the file triggers a warning.
+
 ```sh
 target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "backup file.watt"
 ```
@@ -43,8 +45,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `library orgs`, `library projects [ORG]`, `library list [FILTER]`, `library search TEXT`, `library show PATH`, `library export`, `library install PATH [--disk /home]` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
-| `fmt FILE [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
-| `lint FILE [--style] [--strict]` | Compile on a disposable disk, then check for redundant additions. Add `--style` for missing documentation and inline tests. |
+| `fmt [FILE] [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
+| `lint [FILE] [--style] [--strict]` | Compile on a disposable disk, then check for unused named locals and redundant additions. Add `--style` for missing documentation and inline tests. |
 | `build SRC [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
 | `test SRC`, `check SRC` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build, extract the suite, optionally write the [report](compatibility.md#guest-reports) and run the suite against the output. |

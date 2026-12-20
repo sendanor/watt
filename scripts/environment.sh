@@ -39,8 +39,8 @@ build tools.watt rebuilt-tools.wasm
 build source.watt rebuilt-source.wasm
 build library.watt rebuilt-library.wasm
 library orgs
-fmt source.watt --check
-lint source.watt --style --strict
+fmt --check source.watt
+lint --style source.watt --strict
 cp square.watt copy.watt
 test copy.watt square.wasm square-tests.wasm square.json
 test src/main.watt linked.wasm linked-tests.wasm

@@ -27,8 +27,8 @@ for (const [suite, target] of suites) {
   assert(files.includes(suite) && files.includes(target), `Missing ${suite} or ${target}`)
 }
 let tested = 0
-// Compare the WATT formatter with the native formatter on the whole
-// corpus. Use a fresh module so a stale workspace cannot mask a change.
+// Check the whole corpus with both formatters and both linters.
+// Use a fresh module so a stale workspace cannot mask a change.
 const tmp = mkdtempSync(resolve("target", "source-check-"))
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true }))
 const sourceTool = resolve(tmp, "source.wasm")
@@ -37,6 +37,7 @@ for (const file of files) {
   console.log(file)
   run("fmt", file, "--check")
   run("run", "--wasi", "--root", ".", sourceTool, "--", "fmt", file, "--check")
+  run("run", "--wasi", "--root", ".", sourceTool, "--", "lint", file, "--strict")
   if (file.startsWith("bootstrap/")) run("lint", file, "--style", "--strict")
   run("check", file)
   run("lint", file, "--strict")

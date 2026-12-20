@@ -436,6 +436,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["--editor", "a.watt"], "test\n", 0)?;
             run(&["run", "x", "--invoke"], "", 2)?;
             run(&["build", "--help"], "", 0)?;
+            run(&["fmt", "--check"], "", 0)?;
+            run(&["lint", "a", "b"], "", 2)?;
+            run(&["lint", "--strict", "--style", "--strict"], "", 2)?;
             run(&["query", "x"], "", 2)?;
             run(&[], "lint x --strict\nfmt x --write\nfmt x --check\n", 0)?;
             run(&[], "cat 'broken\n", 2)?;
@@ -515,6 +518,55 @@ i32.add))"#
             for code in ["REDUNDANT_ADD_ZERO", "MISSING_DOC", "NO_INLINE_TEST"] {
                 assert_eq!(text.matches(code).count(), 1, "{text}");
             }
+            let locals = r#"(module
+  (type $T (func (param i32 i32)))
+  (func $a (type $T) (local i32 i32)
+    (local $Aa i32) (local $B@ i32) (local $unused i32)
+    block
+      local.get 0x0_4 drop
+      local.get (; comment ;) $B@ drop
+    end)
+  (func $b (local $Aa i32) (; λ🎵 ;) (local $B@ i32)
+    (drop (local.tee $B@ (i32.const 1)))
+    ;; local.get $Aa
+    (block i32.const 2 i32.const 0 i32.add drop)
+    (block i32.const 1 i32.const 0 i32.add drop)
+    i32.const 6 i32.const 0 i32.add drop))
+"#;
+            fs::write(&file, locals)?;
+            let report = String::from_utf8(run(&["lint", "example", "--strict"], "", 1)?)?;
+            assert_eq!(report.matches("UNUSED_LOCAL").count(), 2, "{report}");
+            assert!(report.contains("example:4:44 UNUSED_LOCAL Unused local $unused"));
+            assert!(report.contains("example:9:19 UNUSED_LOCAL Unused local $Aa"));
+            assert_eq!(report.matches("REDUNDANT_ADD_ZERO").count(), 3);
+            // Exercise the standalone scanner on type references, numeric
+            // separators, anonymous slots and malformed draft operands.
+            let sample = r#"(module
+              (alias $A i32) (distinct $B i32)
+              (generic $f (param $T scalar)
+                (func $f (param $T $T) (local $T $T) (local $a i32) local.get 4 drop))
+              (func (local $A) (local $n i32) local.get 1 drop)
+              (type (func (param i32 i32)))
+              (func (type 0) (local $a i32) local.get 2 drop)
+              (func (param $A $B) (param $name $A) (local $x i32) local.get 3 drop)
+              (func (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (local $a i32)
+                (local $Aa i32) (local $B@ i32)
+                local.get 0 drop local.get 0xA drop local.get $Aa drop
+                local.get $B@ drop local.get 100000000 drop)
+              (func (param $x i32) (local $name i32)
+                local.get $x drop local.get 0 drop (local.set $name (i32.const 4))))"#;
+            fs::write(&file, sample)?;
+            assert!(run(&["lint", "example", "--strict"], "", 0)?.is_empty());
+            fs::write(
+                &file,
+                format!("(module (func {}))", "(local $a i32) ".repeat(101)),
+            )?;
+            assert_eq!(
+                String::from_utf8(run(&["lint", "example"], "", 0)?)?
+                    .lines()
+                    .count(),
+                100
+            );
             for args in [
                 vec!["fmt"],
                 vec!["lint", "example", "--style", "--style"],

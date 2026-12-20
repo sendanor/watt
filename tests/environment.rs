@@ -548,3 +548,67 @@ fn guest_library_matches_reference_and_rolls_back_a_late_conflict() {
     );
     assert!(!p.0.join("dev/files/orgs").exists());
 }
+
+#[test]
+fn guest_lint_matches_native_local_indices_columns_and_block_order() {
+    let p = workspace("guest-lint", true);
+    // $Aa and $B@ land in the same bucket. Clearing $Aa in the first
+    // function must not mark the second declaration as used.
+    let source = r#"(module
+  (type $T (func (param i32 i32)))
+  (func $a (type $T) (local i32 i32)
+    (local $Aa i32) (local $B@ i32) (local $unused i32)
+    block
+      local.get 0x0_4 drop
+      local.get (; comment ;) $B@ drop
+    end)
+  (func $b (local $Aa i32) (; λ🎵 ;) (local $B@ i32)
+    (drop (local.tee $B@ (i32.const 1)))
+    ;; local.get $Aa
+    (block i32.const 2 i32.const 0 i32.add drop)
+    (block i32.const 1 i32.const 0 i32.add drop)
+    i32.const 6 i32.const 0 i32.add drop))
+"#;
+    let numbered = source
+        .replace("(type $T)", "(type 0)")
+        .replace('\n', "\r\n");
+    let generic = "(module
+      (generic $g (param $T scalar)
+        (func $g (param $T $T) (local $T $T) (local $left i32) (local $right i32)
+          local.get 4 drop))
+      (specialize $a $g i32))";
+    let typed = "(module (alias $A i32) (distinct $B i32)
+      (func (param $A $A) (local $B) (local $A $B) (local $left i32) (local $right i32)
+        local.get 5 drop))";
+    for code in [
+        source,
+        &numbered,
+        generic,
+        typed,
+        "(module (func (param $a i32) (param i32 i32) (local $a1 i32) (local $a2 i32) local.get 3 drop local.get $a drop))",
+        "(module (func (local $z i32) (local $zz i32) (local.set $zz (i32.const 5))))",
+        "(module (func (local $z i32) (local $zz i32) (local.set $z (i32.const 5))))",
+    ] {
+        p.put("main.watt", code);
+        put(&p, "main.watt", code);
+        let expected = p.cli(&["lint", "main.watt", "--strict"], 1);
+        assert!(expected.contains("UNUSED_LOCAL"), "{expected}");
+        if code == typed || code == generic {
+            assert_eq!(expected.lines().count(), 1);
+            assert!(expected.ends_with("Unused local $right\n"), "{expected}");
+        }
+        assert_eq!(shell(&p, &["lint", "--strict", "main.watt"], 1), expected, "{code}");
+    }
+    let expected = p.cli(&["lint", "main.watt", "--strict"], 1);
+    assert_eq!(shell(&p, &["lint", "--strict"], 1), expected);
+    assert_eq!(shell(&p, &["lint", "main.watt", "--strict"], 1), expected);
+    assert_eq!(
+        shell(&p, &["lint", "--style", "main.watt", "--strict"], 1),
+        p.cli(&["lint", "--style", "--strict", "main.watt"], 1)
+    );
+    shell(&p, &["fmt", "--write", "main.watt"], 0);
+    shell(&p, &["fmt", "--check"], 0);
+    shell(&p, &["lint", "main.watt", "other.watt"], 2);
+    shell(&p, &["lint", "--strict", "--style", "--strict"], 2);
+    shell(&p, &["fmt", "--check", "--write", "main.watt"], 2);
+}
