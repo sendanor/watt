@@ -50,17 +50,19 @@ export function collectCounters(modules, binary, name, iterations) {
   const size = meter.instrument(binary.length);
   const view = new DataView(bytes.buffer);
   const word = at => view.getUint32(at, true);
-  const measured = run(bytes.subarray(2097152, 2097152 + size), word(4001204));
+  const instrumented = bytes.subarray(2097152, 2097152 + size);
+  const measured = run(instrumented, word(4001204));
   if (results.some((n, i) => measured.results[i] !== n)) throw Error("Instrumented results differ.");
   const sites = Array.from({ length: word(4001200) }, (_, i) => {
     const at = 1048576 + 16 * i;
     const offset = word(at + 4);
-    return { function: word(at), offset, hits: measured.counters["hits_" + offset],
-      growth_pages: word(at + 12) ? measured.counters["pages_" + offset] : 0 };
+    return { function: word(at), name: `wasm-function[${word(at)}]`, exclusive: 0, inclusive: 0,
+      offset, hits: measured.counters["hits_" + offset],
+      growth_pages: word(at + 12) ? measured.counters["pages_" + offset] : null };
   });
   const instrumented_ns = measured.elapsed;
   const instrumented_ratio = plain_ns && instrumented_ns ? instrumented_ns / plain_ns : null;
-  return { results, sites, timing: { plain_ns, instrumented_ns, instrumented_ratio,
+  return { results, sites, instrumented, timing: { plain_ns, instrumented_ns, instrumented_ratio,
     sampled_ns: null, sampled_ratio: null } };
 }
 

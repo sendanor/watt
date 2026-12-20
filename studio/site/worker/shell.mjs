@@ -170,24 +170,28 @@ export async function shell(env, owner, body, modules) {
               : readLocations(modules.measure, compileWith(modules, toolset,
               ["compiler.wasm", "mapped", pathOf(input), "-o", "work.wasm"], sources, ["work.wasm"],
               program ? binary(resolve(program)) : undefined).writes.get("work.wasm"));
-            const { results, sites, timing } = collectCounters(modules, bytes, entry, Number(count));
+            const { results, sites, instrumented, timing } = collectCounters(modules, bytes, entry, Number(count));
             for (const site of sites) {
               Object.assign(site, locations.get(site.offset) ?? { file: "", line: 0, column: 0 });
             }
             const instructions = sites.reduce((sum, s) => sum + s.hits, 0);
-            const growth_bytes = sites.reduce((sum, s) => sum + s.growth_pages * 65536, 0);
-            const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-            const wasm_sha256 = Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
+            const growth_bytes = sites.reduce((sum, s) => sum + (s.growth_pages ?? 0) * 65536, 0);
+            async function digest(code) {
+              const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", code));
+              return Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
+            }
+            const wasm_sha256 = await digest(bytes);
+            const instrumented_sha256 = await digest(instrumented);
             // The interpreter exposes no timed stack interrupt. Preserve
             // the request separately from the capability actually used.
             const requested = sampling === "";
-            const data = { wasm_sha256, export: entry, results, timing, instructions,
+            const data = { wasm_sha256, instrumented_sha256, export: entry, results, timing, instructions,
               growth_bytes, sites, cpu: { requested, enabled: false, samples: 0, stacks: [], unattributed: 0, sample_limit_reached: false },
               unavailable: sites.some(s => !s.line) ? ["cpu_samples", "source_locations"] : ["cpu_samples"] };
             if (timing.instrumented_ratio === null) data.unavailable.push("timing");
             if (pb) {
               const mapped = sites.map(site => ({ ...site,
-                name: `wasm-function[${site.function}]`, file: site.file || "module.wasm" }));
+                file: site.file || "module.wasm" }));
               parents(pb, files, directories);
               artifacts[pb] = encode(encodeProfile(modules.measure, { ...data, sites: mapped }));
               result.download = { path: pb, wasm: artifacts[pb] };

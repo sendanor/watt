@@ -2414,6 +2414,20 @@ fn profile_counts_on_the_virtual_disk() {
         assert_eq!(site["inclusive"], inclusive[index]);
     }
     assert_eq!(r["growth_bytes"], 65536);
+    assert_eq!(
+        r["wasm_sha256"],
+        "0eb078690d02b1d1c14f50dcf91c390ed6ee8ac5c58869df0b357c9390528073"
+    );
+    assert_eq!(
+        r["instrumented_sha256"],
+        "5eb53731ae8c69d5f305afab18144fda3a102a9ec0ee324ba87f489a41b4c650"
+    );
+    assert_eq!(r["sites"][0]["name"], "wasm-function[0]");
+    assert_eq!(
+        r["sites"][0].get("growth_pages"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(r["sites"][1]["growth_pages"], 1);
     assert_eq!(r["instructions"], 4);
     shell(&p, &["build", "count.watt", "count.wasm"], 0);
     assert!(shell(

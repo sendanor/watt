@@ -1181,6 +1181,7 @@ test("the bundled WATT driver counts a private copy and only successful growth",
   const size = driver.instrument(code.length);
   assert.deepEqual(bytes.slice(0, code.length), new Uint8Array(code));
   const copy = bytes.slice(2097152, 2097152 + size);
+  assert.deepEqual(report.instrumented, copy);
   const vm = new WebAssembly.Instance(new WebAssembly.Module(copy)).exports;
   assert.equal(vm.__watt_hits_1(), 7);
   assert.equal(vm.__wattx_hits_2(), 8);
@@ -1342,6 +1343,10 @@ test("the shared profile command counts source and binary instructions and saves
   assert.deepEqual(report.results, [1, -1]);
   assert.equal(report.instructions, 4);
   assert.equal(report.growth_bytes, 65536);
+  assert.equal(report.wasm_sha256, "0eb078690d02b1d1c14f50dcf91c390ed6ee8ac5c58869df0b357c9390528073");
+  assert.equal(report.instrumented_sha256, "5eb53731ae8c69d5f305afab18144fda3a102a9ec0ee324ba87f489a41b4c650");
+  assert.deepEqual(report.sites.map(s => s.growth_pages), [null, 1]);
+  assert.ok(report.sites.every(s => s.name === "wasm-function[0]" && s.exclusive === 0 && s.inclusive === 0));
   await cmd("build count.watt count.wasm");
   assert.match((await cmd("profile count.wasm --invoke main", 2)).output, /instructions=2/);
   const saved = await cmd("profile pkg/count.watt --no-sampling --root pkg --iterations 2 --report log.json --pprof count.pb", 2);

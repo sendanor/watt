@@ -254,7 +254,7 @@ pub(crate) fn profile_guest(
         let (file, line, column) = locations.remove(&offset).unwrap_or_default();
         sites.push(Site {
             file,
-            name: String::new(),
+            name: format!("wasm-function[{}]", word(at)),
             function: word(at),
             offset,
             growth_pages: (word(at + 12) != 0).then_some(0),
@@ -271,6 +271,7 @@ pub(crate) fn profile_guest(
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
     let digest = sha(bytes);
+    let instrumented_sha256 = sha(copy);
     // Only the original module is sampled. Never sample the inserted probes.
     let (sampling, stacks) = if sample {
         let (actual, time, frames) = execute(bytes, name, n, &mut sites, true, &prefix)?;
@@ -320,15 +321,8 @@ pub(crate) fn profile_guest(
     } else {
         Vec::new()
     };
-    let sites: Vec<_> = sites
-        .iter()
-        .map(|s| {
-            json!({"function":s.function,"offset":s.offset,"file":s.file,"line":s.line,"column":s.column,"hits":s.hits,
-            "exclusive":s.exclusive,"inclusive":s.inclusive,"growth_pages":s.growth_pages.unwrap_or(0)})
-        })
-        .collect();
     let report =
-        json!({"wasm_sha256":digest,"export":name,"results":results,"instructions":instructions,
+        json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"results":results,"instructions":instructions,
         "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,"timing":timing,
         "unavailable":unavailable})
         .to_string();
