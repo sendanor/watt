@@ -192,6 +192,9 @@ fn execute_cases(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
+        // TODO: Check Studio against this per-case isolation. With a mutable
+        // global starting at zero, add-and-return tests 1 -> 1 and 2 -> 2
+        // pass here but Studio reuses the instance and fails the second.
         let mut store = store(engine)?;
         let instance =
             Instance::new(&mut store, target, &[]).context("target instantiation failed")?;

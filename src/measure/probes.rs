@@ -131,6 +131,9 @@ impl Locations {
                                     },
                                     &enc::ConstExpr::i64_const(0),
                                 );
+                                // TODO: Avoid collisions with user exports. A main function
+                                // also exported as __watt_hits_51 with its first op
+                                // at byte 51 runs but fails profile --no-sampling.
                                 exports.export(
                                     &format!("__watt_{kind}_{offset}"),
                                     enc::ExportKind::Global,

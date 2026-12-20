@@ -117,6 +117,8 @@ impl Editor {
             "initialize" => {
                 json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true,"hoverProvider":true}})
             }
+            // TODO: Track shutdown state. An open after shutdown still publishes
+            // diagnostics and exit without shutdown also returns status 0.
             "shutdown" => Value::Null,
             "textDocument/didClose" => {
                 self.documents.remove(uri);
@@ -168,6 +170,8 @@ impl Editor {
                         let cursor = &params["position"];
                         let line = cursor["line"].as_u64().context("missing line")?;
                         let col = cursor["character"].as_u64().context("missing character")?;
+                        // TODO: Resolve the token under the cursor. Hovering over $a
+                        // in (call $a) inside $b shows the signature of $b.
                         let symbol = view.symbols.iter().find(|s| {
                             coordinates(text, s.span.start) <= (line, col)
                                 && (line, col) < coordinates(text, s.span.end)

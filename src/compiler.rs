@@ -165,6 +165,9 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
 pub fn isolated(text: &str) -> Result<()> {
+    // TODO: Share snapshot validation with untitled LSP buffers. A 101%
+    // coverage minimum and duplicate anonymous tests both produce no
+    // diagnostics until the same module is checked from a file.
     let (paths, cases) = source::dependencies(text)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";

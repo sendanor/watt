@@ -92,6 +92,9 @@ impl Probes {
                 },
                 &enc::ConstExpr::i32_const(0),
             );
+            // TODO: Choose probe names disjoint from user exports. A one-line
+            // passing test with a global exported as __watt_coverage_1 fails
+            // --coverage with a duplicate export.
             exports.export(&name(line), enc::ExportKind::Global, index);
         }
     }

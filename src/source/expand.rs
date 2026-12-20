@@ -280,6 +280,9 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         });
     }
     result.text.push_str(&src[pos..end]);
+    // TODO: Keep generated indices private. In a module with one function
+    // and one macro, (export "hidden" (func 1)) exposes the helper.
+    // The same occurs at index 4 in examples/source/pipeline.watt.
     for (definition, helper) in helpers {
         let start = result.text.len();
         result.text.push('\n');

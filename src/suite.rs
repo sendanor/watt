@@ -124,6 +124,8 @@ impl Case {
             )
         };
         // Reserve '#' for the ordinal. Escape it in export names so IDs stay unique.
+        // TODO: Disambiguate unnamed exports containing @. The first test of
+        // "a@b" and test $b of "a" both generate test_a@b.
         let mut export = format!("test_{}", name.replace('%', "%25").replace('#', "%23"));
         let id = if let Some(label) = test.label {
             let explicit = format!(
@@ -273,6 +275,9 @@ pub fn emit(
         minimum,
         ..Default::default()
     };
+    // TODO: Check runner limits before emission. A suite with 1025 cases
+    // or one 510-byte target name passes check and --emit-wasm but
+    // the runner rejects it (1024 cases, 512 bytes per test export).
     ensure!(!cases.is_empty(), "no inline tests in entry module");
     let mut types = TypeSection::new();
     types.function([], [ValType::I32]);

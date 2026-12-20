@@ -80,6 +80,8 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                 "@param" => {
                     let name = value.split_whitespace().next().unwrap_or("");
                     let span = Span::at(tree.text, pos + line.len() - value.len(), name.len());
+                    // TODO: Preserve literal dollar signs. For (param $$foo i32)
+                    // both @param $foo and @param $$foo report UNKNOWN_DOC_PARAM.
                     let id = name.trim_start_matches('$');
                     let param = sym.params.iter().find(|p| !id.is_empty() && p.0 == id);
                     if param.is_none() {
@@ -168,6 +170,9 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                     });
                 }
             } else {
+                // TODO: Keep the external file on merged field and task spans.
+                // A @param on line 3 of a stub appears to point past EOF
+                // in the one-line implementation returned by doc --json.
                 target.fields.push(field);
             }
         }
@@ -195,6 +200,8 @@ pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
             println!("## `{}`\n", sym.name);
             for f in sym.fields.iter().filter(|f| f.kind == "doc") {
                 let key = &f.id[sym.name.len() + 5..];
+                // TODO: Strip only generated ordinals. For (param $0 i32),
+                // @param 0 Index renders as **param** Index without the 0.
                 let label = key
                     .rsplit_once('/')
                     .filter(|(_, n)| n.parse::<usize>().is_ok())

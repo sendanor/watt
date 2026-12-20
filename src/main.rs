@@ -26,6 +26,8 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 // Resolve existing aliases and normalize the parent of a new output file.
 fn destination(path: &Path) -> Result<PathBuf> {
+    // TODO: Compare existing file identities too. A hard link to the entry
+    // passes the canonical path check and build -o replaces both names.
     if path.try_exists()? {
         return Ok(path.canonicalize()?);
     }
@@ -168,6 +170,8 @@ fn cli() -> Result<u8> {
                 guest_args.extend(args);
                 break;
             }
+            // TODO: Reject repeated single-value options consistently. Two -o paths
+            // silently use the last, as do --invoke missing --invoke main.
             "-o" if matches!(command.as_str(), "build" | "test" | "prove") => {
                 output = Some(PathBuf::from(value()?))
             }
@@ -242,6 +246,8 @@ fn cli() -> Result<u8> {
     let mut destinations = Vec::new();
     for file in output.iter().chain(&report) {
         let dest = destination(file).with_context(|| format!("output {}", file.display()))?;
+        // TODO: Protect transitive sources too. In a copy of examples/link,
+        // build src/main.watt -o lib/math.watt replaces the imported library.
         for input in std::iter::once(&path)
             .chain(&external)
             .chain(&target)

@@ -174,6 +174,8 @@ impl<'a> Tree<'a> {
                 if let [_, name, target] = alias.children.as_slice() {
                     if target.head() == "func"
                         && target.children.get(1).is_some_and(|id| {
+                            // TODO: Use WAT indices. (export "main" (func 0x0)) runs
+                            // but query omits main from the first function.
                             id.text == func.identifier() || id.text.parse::<usize>() == Ok(index)
                         })
                     {
@@ -181,6 +183,8 @@ impl<'a> Tree<'a> {
                     }
                 }
             }
+            // TODO: Disambiguate field IDs when an anonymous export "main"
+            // and a private $main both produce main/code/const/0.
             let name = if func.identifier().is_empty() {
                 exports
                     .first()
@@ -197,6 +201,9 @@ impl<'a> Tree<'a> {
                 results: vec![],
                 fields: vec![],
             };
+            // TODO: Resolve numeric type uses. With (type 0) referring to
+            // (func (param i32) (result i32)), query reports no parameters
+            // or results and strict doc rejects a correct i32 return tag.
             let signature = func
                 .children
                 .iter()
@@ -225,6 +232,9 @@ impl<'a> Tree<'a> {
                                 && def.identifier() == f.identifier()
                         });
                     for item in &f.children[1 + usize::from(named)..] {
+                        // TODO: Inherit only types from a referenced function type.
+                        // With (type $T (func (param $z i32))), query shows $z
+                        // on (func $f (type $T)) but local.get $z is unbound.
                         let param = if named {
                             f.identifier()[1..].to_owned()
                         } else {
@@ -277,6 +287,9 @@ impl Snapshot {
 
     fn lint(&mut self, tree: &Tree<'_>) {
         for f in tree.root.children.iter().filter(|f| f.head() == "func") {
+            // TODO: Visit nested instruction sequences. A flat i32.const 0
+            // i32.add warns in a function but passes strict lint when
+            // the same sequence is inside (block (result i32) ...).
             for seq in f.children.windows(3) {
                 if seq[0].text == "i32.const" && seq[1].text == "0" && seq[2].text == "i32.add" {
                     let span = Span::at(

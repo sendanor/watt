@@ -143,6 +143,9 @@ pub(super) fn operand<'a>(tree: &Tree<'_>, view: &'a Snapshot, query: &str) -> R
             && matches!(op.split_once('.'),Some((t,"add"|"sub"|"mul")) if t==ty),
         "unsupported selector"
     );
+    // TODO: Resolve an export selector in the export namespace. A private
+    // $main alongside $other exported as "main" makes the selector
+    // ambiguous even though watt run resolves the export.
     let sym = view.symbol(&name)?;
     ensure!(sym.exports.contains(&name), "expected exported function");
     let f = tree
