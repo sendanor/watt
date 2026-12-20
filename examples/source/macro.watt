@@ -1,0 +1,13 @@
+(module
+  (macro $square (param $x i32) (result i32) (local $tmp i32)
+    (local.set $tmp (local.get $x))
+    (i32.mul (local.get $tmp) (local.get $tmp)))
+  (global $counter (mut i32) (i32.const 0))
+  (func $next (result i32)
+    (global.set $counter (i32.add (global.get $counter) (i32.const 1)))
+    i32.const 3)
+  (func (export "main") (result i32) (local $tmp i32)
+    (test (args) (expect 917))
+    (local.set $tmp (i32.const 7))
+    (i32.add (i32.mul ($square (call $next)) (i32.const 100))
+      (i32.add (i32.mul (global.get $counter) (i32.const 10)) (local.get $tmp)))))

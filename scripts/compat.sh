@@ -47,3 +47,25 @@ while IFS= read -r source; do
     test -s "$work/diagnostic"
 done < tests/compat-invalid.txt
 node scripts/compat.cjs "$work"
+
+# Expand once on the host. Assemble the same code independently with
+# the fixed point and WABT, then compare observable behavior.
+for example in macro pipeline unfused; do
+    case "$example" in
+        unfused) "$watt" expand examples/source/pipeline.watt --unfused > "$work/$example.watt" ;;
+        *) "$watt" expand "examples/source/$example.watt" > "$work/$example.watt" ;;
+    esac
+    guest c3 build "$example.watt" -o "$example.wasm"
+    sed '/^[[:space:]]*(test /d' "$work/$example.watt" > "$work/$example.wat"
+    wat2wasm "$work/$example.wat" -o "$work/reference.wasm"
+    validate "$work/$example.wasm"
+    expected=$("$watt" run "$work/reference.wasm")
+    test "$expected" = "$("$watt" run "$work/$example.wasm")"
+    test "$expected" = "$("$watt" run "$work/$example.watt")"
+done
+cp examples/source/edit.watt examples/source/main.wat "$work/"
+guest c3 build edit.watt -o edit.wasm
+"$watt" tool "$work/edit.wasm" "$work/main.wat" --write
+wat2wasm "$work/main.wat" -o "$work/edited.wasm"
+test "$("$watt" run "$work/edited.wasm")" = 4
+echo "Source tools passed with C0, C3 and WABT."

@@ -64,3 +64,17 @@ fn reencoder_preserves_entry_state_and_remaps_references() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn appended_helpers_keep_the_original_module_boundary() -> Result<()> {
+    for source in [
+        include_str!("../../examples/source/macro.watt"),
+        include_str!("../../examples/source/pipeline.watt"),
+    ] {
+        let expanded = source::expand::lower(source, true)?;
+        let end = expanded.text.rfind(')').unwrap();
+        assert_eq!(expanded.original(end), source.rfind(')').unwrap());
+        assert_eq!(expanded.original(expanded.text.len()), source.len());
+    }
+    Ok(())
+}

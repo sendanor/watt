@@ -1,0 +1,485 @@
+//! Shared, revisioned source model for the CLI, editor and offline tools.
+use super::{expand, lex, tree, Form, Span, Token, TokenKind};
+use crate::{compiler, disk::Disk, host};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::{fs, io};
+
+mod doc;
+mod edit;
+mod server;
+mod tool;
+
+#[derive(Clone, Serialize)]
+struct Diagnostic {
+    code: String,
+    message: String,
+    span: Span,
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    related: Option<(String, Span)>,
+}
+
+#[derive(Clone, Serialize)]
+struct Field {
+    id: String,
+    kind: &'static str,
+    value: String,
+    span: Span,
+    ty: String,
+}
+
+#[derive(Clone, Serialize)]
+struct Symbol {
+    name: String,
+    exports: Vec<String>,
+    span: Span,
+    params: Vec<(String, String)>,
+    results: Vec<String>,
+    fields: Vec<Field>,
+}
+
+impl Symbol {
+    fn matches(&self, name: &str) -> bool {
+        self.name == name.trim_start_matches('$') || self.exports.iter().any(|e| e == name)
+    }
+    fn field(&mut self, kind: &'static str, key: &str, text: &str, span: Span, ty: &str) {
+        self.fields.push(Field {
+            id: format!("{}/{kind}/{key}", self.name),
+            kind,
+            value: text.into(),
+            span,
+            ty: ty.into(),
+        });
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Snapshot {
+    revision: String,
+    file: String,
+    module: String,
+    symbols: Vec<Symbol>,
+    diagnostics: Vec<Diagnostic>,
+    tasks: Vec<(String, String, Span)>,
+}
+
+struct Tree<'a> {
+    text: &'a str,
+    tokens: Vec<Token>,
+    root: Form<'a>,
+}
+
+impl<'a> Tree<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        ensure!(text.len() <= 4 << 20, "source exceeds 4 MiB");
+        let tokens = lex(text)?;
+        let root = tree(text, &tokens, "module")?;
+        Ok(Self { text, tokens, root })
+    }
+
+    fn formatted(&self) -> String {
+        // Only change trivia between tokens. Preserve comment bodies,
+        // string escapes, flat instructions, line endings and blank lines.
+        let mut out = String::new();
+        let mut depth = 0usize;
+        let mut last = None;
+        let mut line = true;
+        for t in &self.tokens {
+            let raw = t.src(self.text);
+            if t.kind == TokenKind::Whitespace {
+                if let Some(end) = raw.rfind('\n') {
+                    out.extend(raw[..=end].chars().filter(|c| matches!(c, '\n' | '\r')));
+                    line = true;
+                }
+                continue;
+            }
+            if t.kind == TokenKind::RParen {
+                depth -= 1;
+            }
+            if line {
+                out.push_str(&"  ".repeat(depth));
+            } else if last != Some(TokenKind::LParen) && t.kind != TokenKind::RParen {
+                out.push(' ');
+            }
+            out.push_str(raw);
+            line = false;
+            last = Some(t.kind);
+            depth += usize::from(t.kind == TokenKind::LParen);
+        }
+        out
+    }
+
+    fn analyze(&self, file: &str) -> Result<Snapshot> {
+        let src = self.text;
+        let mut view = Snapshot {
+            file: file.into(),
+            module: self.root.identifier().to_owned(),
+            revision: format!("{:x}", Sha256::digest(src)),
+            symbols: vec![],
+            diagnostics: vec![],
+            tasks: vec![],
+        };
+        let mut declarations = vec![];
+        for top in &self.root.children {
+            if top.head() == "func" {
+                declarations.push((top, top));
+            }
+            if let Some(func) = top
+                .children
+                .get(3)
+                .filter(|n| n.head() == "func" && matches!(top.head(), "import" | "import-source"))
+            {
+                declarations.push((top, func));
+            }
+        }
+        for (index, (top, func)) in declarations.iter().enumerate() {
+            let mut exports = vec![];
+            for alias in func.children.iter().filter(|f| f.head() == "export") {
+                exports.push(
+                    alias
+                        .children
+                        .get(1)
+                        .context("missing export name")?
+                        .string()?,
+                );
+            }
+            for alias in self.root.children.iter().filter(|f| f.head() == "export") {
+                if let [_, name, target] = alias.children.as_slice() {
+                    if target.head() == "func"
+                        && target.children.get(1).is_some_and(|id| {
+                            id.text == func.identifier() || id.text.parse::<usize>() == Ok(index)
+                        })
+                    {
+                        exports.push(name.string()?);
+                    }
+                }
+            }
+            let name = if func.identifier().is_empty() {
+                exports
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{index}"))
+            } else {
+                func.identifier()[1..].into()
+            };
+            let mut symbol = Symbol {
+                name,
+                exports,
+                span: func.span(src),
+                params: vec![],
+                results: vec![],
+                fields: vec![],
+            };
+            let signature = func
+                .children
+                .iter()
+                .find(|f| f.head() == "type")
+                .and_then(|f| f.children.get(1))
+                .and_then(|id| {
+                    self.root
+                        .children
+                        .iter()
+                        .find(|f| f.head() == "type" && f.identifier() == id.text)
+                })
+                .and_then(|ty| ty.children.last())
+                .filter(|_| {
+                    !func
+                        .children
+                        .iter()
+                        .any(|f| matches!(f.head(), "param" | "result"))
+                })
+                .unwrap_or(func);
+            for f in &signature.children {
+                if f.head() == "param" {
+                    let named = f.children.len() == 3
+                        && !f.identifier().is_empty()
+                        && !self.root.children.iter().any(|def| {
+                            matches!(def.head(), "alias" | "distinct")
+                                && def.identifier() == f.identifier()
+                        });
+                    for item in &f.children[1 + usize::from(named)..] {
+                        let param = if named {
+                            f.identifier()[1..].to_owned()
+                        } else {
+                            String::new()
+                        };
+                        symbol.params.push((param, item.text.into()));
+                    }
+                } else if f.head() == "result" {
+                    symbol
+                        .results
+                        .extend(f.children[1..].iter().map(|n| n.text.to_owned()));
+                }
+            }
+            doc::bind(self, top, &mut symbol, &mut view);
+            edit::fields(src, func, &mut symbol);
+            view.symbols.push(symbol);
+        }
+        doc::tasks(self, &mut view);
+        Ok(view)
+    }
+}
+
+impl Form<'_> {
+    fn identifier(&self) -> &str {
+        self.children
+            .get(1)
+            .map(|id| id.text)
+            .filter(|id| id.starts_with('$'))
+            .unwrap_or("")
+    }
+}
+
+impl Snapshot {
+    fn warn(&mut self, code: &str, message: String, span: Span) {
+        self.diagnostics.push(Diagnostic {
+            code: code.into(),
+            message,
+            span,
+            file: self.file.clone(),
+            related: None,
+        });
+    }
+
+    fn symbol(&self, name: &str) -> Result<&Symbol> {
+        let mut matches = self.symbols.iter().filter(|s| s.matches(name));
+        let one = matches.next().context("unknown symbol")?;
+        ensure!(matches.next().is_none(), "ambiguous symbol");
+        Ok(one)
+    }
+
+    fn lint(&mut self, tree: &Tree<'_>) {
+        for f in tree.root.children.iter().filter(|f| f.head() == "func") {
+            for seq in f.children.windows(3) {
+                if seq[0].text == "i32.const" && seq[1].text == "0" && seq[2].text == "i32.add" {
+                    let span = Span::at(
+                        tree.text,
+                        seq[0].start,
+                        seq[2].start + seq[2].text.len() - seq[0].start,
+                    );
+                    self.warn(
+                        "REDUNDANT_ADD_ZERO",
+                        "Remove the zero and addition".into(),
+                        span,
+                    );
+                }
+            }
+            let mut index = self
+                .symbols
+                .iter()
+                .find(|s| s.span.start == f.start)
+                .map_or(0, |s| s.params.len());
+            let end = f.start + f.text.len();
+            let refs = tree
+                .tokens
+                .iter()
+                .filter(|t| {
+                    t.offset >= f.start
+                        && t.offset < end
+                        && !matches!(
+                            t.kind,
+                            TokenKind::Whitespace
+                                | TokenKind::BlockComment
+                                | TokenKind::LineComment
+                        )
+                })
+                .map(|t| t.src(tree.text))
+                .collect::<Vec<_>>();
+            for loc in f.children.iter().filter(|n| n.head() == "local") {
+                let name = loc.identifier();
+                if name.is_empty() {
+                    index += loc.children.len() - 1;
+                    continue;
+                }
+                let used = refs.windows(2).any(|pair| {
+                    matches!(pair[0], "local.get" | "local.tee" | "local.set")
+                        && (pair[1] == name || pair[1].parse::<usize>() == Ok(index))
+                });
+                index += 1;
+                if !used {
+                    self.warn(
+                        "UNUSED_LOCAL",
+                        format!("Unused local {name}"),
+                        loc.children[1].span(tree.text),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn flag(args: &mut Vec<String>, name: &str) -> bool {
+    if let Some(i) = args.iter().position(|a| a == name) {
+        args.remove(i);
+        true
+    } else {
+        false
+    }
+}
+fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    args.remove(i);
+    ensure!(i < args.len(), "missing value for {name}");
+    Ok(Some(args.remove(i)))
+}
+
+pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
+    if matches!(command, "lsp" | "repl") {
+        ensure!(args.is_empty(), "unexpected session arguments");
+        return server::session(command);
+    }
+    let root = option(&mut args, "--root")?.unwrap_or_else(|| ".".into());
+    let root = Path::new(&root);
+    let mut format = String::new();
+    let mut write = false;
+    let mut strict = false;
+    let mut external = None;
+    let mut symbol = None;
+    let mut select = None;
+    let mut disk = None;
+    let mut fuse = true;
+    match command {
+        "doc" | "lint" => {
+            strict = flag(&mut args, "--strict");
+            external = option(&mut args, "--external")?;
+            format = option(&mut args, "--format")?.unwrap_or_else(|| "markdown".into());
+        }
+        "query" => {
+            symbol = option(&mut args, "--symbol")?;
+            select = option(&mut args, "--select")?;
+            format = option(&mut args, "--format")?.unwrap_or_else(|| "json".into());
+        }
+        "fmt" | "patch" | "tool" => {
+            write = flag(&mut args, "--write");
+            if command == "fmt" {
+                strict = flag(&mut args, "--check");
+            }
+            if command == "tool" {
+                disk = option(&mut args, "--disk")?;
+            }
+        }
+        _ => fuse = !flag(&mut args, "--unfused"),
+    }
+    if matches!(command, "lint" | "doc" | "expand" | "patch" | "tool") && flag(&mut args, "--json")
+    {
+        format = "json".into();
+    }
+    let expected = if matches!(command, "patch" | "tool") {
+        2
+    } else {
+        1
+    };
+    ensure!(
+        args.len() == expected && args.iter().all(|s| !s.starts_with('-')) && !(strict && write),
+        "invalid watt {command} arguments"
+    );
+    let file = &args[usize::from(command == "tool")];
+    let path = Path::new(file);
+    let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
+    let text = match &disk {
+        Some(d) => std::str::from_utf8(d.get(file)?)?.to_owned(),
+        None => fs::read_to_string(path)?,
+    };
+    let tree = Tree::parse(&text)?;
+    let mut view = tree.analyze(file)?;
+    let check = |src: &str| compiler::snapshot(path, root, Some(src));
+    match command {
+        "fmt" => {
+            let next = tree.formatted();
+            if strict {
+                return Ok(u8::from(next != text));
+            }
+            if write {
+                check(&next)?;
+                edit::save(path, &text, &next)?;
+            } else {
+                print!("{next}");
+            }
+        }
+        "expand" => {
+            let expansion = expand::lower(&text, fuse)?;
+            check(&expansion.text).map_err(|e| expansion.annotate(e))?;
+            if format == "json" {
+                println!("{}", serde_json::to_string(&expansion)?);
+            } else {
+                print!("{}", expansion.text);
+            }
+        }
+        "query" => {
+            if format == "source" {
+                for token in &tree.tokens {
+                    print!("{}", token.src(&text));
+                }
+                return Ok(0);
+            }
+            ensure!(format == "json", "unknown query format");
+            if let Err(e) = check(&text) {
+                view.compile_error(&text, &e);
+            }
+            if let Some(name) = symbol {
+                view.symbols = vec![view.symbol(&name)?.clone()];
+            }
+            if let Some(q) = select {
+                println!("{}", edit::select(&tree, &view, &q)?);
+            } else {
+                println!("{}", serde_json::to_string(&view)?);
+            }
+        }
+        "doc" | "lint" => {
+            if let Some(p) = external {
+                doc::merge(&mut view, &p)?;
+            }
+            match check(&text) {
+                Ok(_) if command == "lint" => view.lint(&tree),
+                Err(e) => view.compile_error(&text, &e),
+                _ => {}
+            }
+            doc::render(&view, &format, command == "lint")?;
+            return Ok(u8::from(
+                view.diagnostics
+                    .iter()
+                    .any(|d| strict || d.code == "INVALID_SOURCE"),
+            ));
+        }
+        _ => {
+            let patch = if command == "tool" {
+                let bytes = match &disk {
+                    Some(d) => d.get(&args[0])?.to_vec(),
+                    None => fs::read(&args[0])?,
+                };
+                tool::run(&bytes, &view, &text)?
+            } else {
+                serde_json::from_slice(&fs::read(&args[1])?)?
+            };
+            let (next, diff) = edit::apply(&text, &view, patch)?;
+            if let Some(mut disk) = disk {
+                disk.insert(file, next.clone().into_bytes())?;
+                let expanded = expand::lower(&next, true)?;
+                let (_, tests) = super::dependencies(&expanded.text)?;
+                let mut scratch = disk.clone();
+                scratch.insert(file, expanded.text.into_bytes())?;
+                host::typed(scratch, file, tests)?;
+                if write {
+                    disk.publish()?;
+                }
+            } else {
+                check(&next)?;
+                if write {
+                    edit::save(path, &text, &next)?;
+                }
+            }
+            if format == "json" {
+                println!("{diff}");
+            } else {
+                print!("{}", edit::display(&diff));
+            }
+        }
+    }
+    Ok(0)
+}

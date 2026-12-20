@@ -16,6 +16,15 @@ use suite::Report;
 
 const HELP: &str = "WATT seed compiler (C0)
 
+  watt doc SOURCE [--format markdown|json|tasks] [--external FILE] [--strict]
+  watt lint SOURCE [--json] [--strict]
+  watt fmt SOURCE [--check | --write]
+  watt query SOURCE [--symbol NAME] [--select QUERY]
+  watt patch SOURCE PATCH.json [--write] [--json]
+  watt tool PROGRAM.wasm SOURCE [--disk DISK] [--write]
+  watt expand SOURCE [--unfused] [--json]
+  watt repl
+  watt lsp
   watt check SOURCE
   watt build SOURCE -o MODULE.wasm
   watt run [--disk DISK] MODULE [--invoke main]
@@ -81,6 +90,12 @@ fn cli() -> Result<u8> {
     if matches!(command.as_str(), "" | "-h" | "--help") {
         println!("{HELP}");
         return Ok(0);
+    }
+    if matches!(
+        command.as_str(),
+        "doc" | "lint" | "fmt" | "query" | "patch" | "tool" | "expand" | "repl" | "lsp"
+    ) {
+        return source::tools::cli(&command, args.collect());
     }
     if command == "disk" {
         disk::cli(&args.collect::<Vec<_>>())?;

@@ -52,7 +52,7 @@ impl Integer {
 #[derive(Serialize, Deserialize)]
 pub struct Case {
     id: String,
-    span: Span,
+    pub(crate) span: Span,
     target: String,
     params: Vec<Integer>,
     result: Integer,

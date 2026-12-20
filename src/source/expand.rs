@@ -1,0 +1,303 @@
+//! Deterministic source transformations. A macro is lowered to a private
+//! function, giving it a fresh local namespace and Wasm's argument order.
+use super::{module, Form, Span};
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Serialize)]
+pub struct Expansion {
+    pub text: String,
+    pub origins: Vec<Origin>,
+}
+
+#[derive(Serialize)]
+pub struct Origin {
+    pub generated: std::ops::Range<usize>,
+    pub site: Span,
+    pub definition: Span,
+    pub replaced: std::ops::Range<usize>,
+}
+
+struct Change {
+    site: Span,
+    definition: Span,
+    replacement: String,
+}
+
+// The guest reports byte offsets on stderr. The Rust text parser
+// attaches a typed span, and the binary validator supplies an offset
+// translated by Source::location. Use the same position in every client.
+pub fn offset(error: &anyhow::Error) -> usize {
+    format!("{error:#}")
+        .rsplit_once("near byte ")
+        .and_then(|(_, n)| n.split([':', ' ', '\n']).next()?.parse().ok())
+        .or_else(|| {
+            error
+                .downcast_ref::<wast::Error>()
+                .map(|e| e.span().offset())
+        })
+        .unwrap_or_default()
+}
+
+impl Expansion {
+    pub fn annotate(&self, error: anyhow::Error) -> anyhow::Error {
+        let start = offset(&error);
+        if let Some(origin) = self.origins.iter().find(|o| o.generated.contains(&start)) {
+            return error.context(format!(
+                "{} (defined at {})",
+                origin.site, origin.definition
+            ));
+        }
+        error
+    }
+
+    pub fn original(&self, pos: usize) -> usize {
+        let mut delta = 0isize;
+        for origin in &self.origins {
+            if origin.generated.contains(&pos) {
+                return origin.site.start;
+            }
+            if origin.generated.end <= pos {
+                delta += origin.replaced.len() as isize - origin.generated.len() as isize;
+            }
+        }
+        pos.saturating_add_signed(delta)
+    }
+}
+
+fn fresh(src: &str, index: usize) -> String {
+    let mut name = format!("$__watt_{index}");
+    while src.contains(&name) {
+        name.push('_');
+    }
+    name
+}
+
+fn pure(f: &Form<'_>) -> bool {
+    // Whitelist total operations. A call, memory read or possibly trapping
+    // division could make stage reordering observable.
+    f.children.iter().skip(1).all(|n| {
+        if n.children.is_empty() {
+            n.text.starts_with('$') || n.text.parse::<i32>().is_ok() || total(n.text)
+        } else {
+            total(n.head()) && pure(n)
+        }
+    })
+}
+
+fn total(op: &str) -> bool {
+    matches!(
+        op,
+        "param"
+            | "result"
+            | "local"
+            | "i32"
+            | "local.get"
+            | "i32.const"
+            | "i32.add"
+            | "i32.sub"
+            | "i32.mul"
+            | "i32.eq"
+            | "i32.ne"
+            | "i32.eqz"
+            | "i32.gt_s"
+            | "i32.lt_s"
+            | "i32.ge_s"
+            | "i32.le_s"
+    )
+}
+
+fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<String> {
+    let [_, input, filter, map, reduce] = node.children.as_slice() else {
+        anyhow::bail!("expected pipeline input, filter, map and reduce");
+    };
+    ensure!(
+        input.head() == "values" && (2..=65).contains(&input.children.len()),
+        "expected 1..64 i32 values"
+    );
+    let values = input.children[1..]
+        .iter()
+        .map(|n| n.text.parse::<i32>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stages = Vec::new();
+    for (stage, kind) in [(filter, "filter"), (map, "map"), (reduce, "reduce")] {
+        ensure!(
+            stage.head() == kind && stage.children.len() == 2,
+            "expected {kind} function"
+        );
+        let id = stage.children[1].text;
+        ensure!(
+            id.starts_with('$') && id.len() <= 256,
+            "expected a stage identifier"
+        );
+        let f = root
+            .children
+            .iter()
+            .find(|f| f.head() == "func" && f.children.get(1).is_some_and(|n| n.text == id))
+            .context("unknown pipeline stage")?;
+        let types = |head| {
+            f.children
+                .iter()
+                .filter(|n| n.head() == head)
+                .flat_map(|group| {
+                    group
+                        .children
+                        .iter()
+                        .skip(1)
+                        .filter(|n| !n.text.starts_with('$'))
+                })
+                .map(|n| n.text)
+                .collect::<Vec<_>>()
+        };
+        let count = if kind == "reduce" { 2 } else { 1 };
+        ensure!(
+            types("param") == vec!["i32"; count] && types("result") == ["i32"],
+            "invalid {kind} signature at {id}"
+        );
+        ensure!(
+            !fuse || pure(f),
+            "UNSAFE_FUSION at {id}: effects or traps are possible"
+        );
+        stages.push(id);
+    }
+    let (keep, transform, sum) = (stages[0], stages[1], stages[2]);
+    let mut out = format!("(func {name} (result i32) (local $acc i32)");
+    if fuse {
+        out.push_str(" (local $index i32) (local $x i32) (loop $again ");
+        // Literal sources need no memory or data segment. Select one input
+        // per iteration. No filtered or mapped array survives fusion.
+        for (i, v) in values.iter().enumerate() {
+            out.push_str(&format!("(if (i32.eq (local.get $index) (i32.const {i})) (then (local.set $x (i32.const {v})))) "));
+        }
+        out.push_str(&format!("(if (call {keep} (local.get $x)) (then (local.set $acc (call {sum} (local.get $acc) (call {transform} (local.get $x)))))) (br_if $again (i32.lt_u (local.tee $index (i32.add (local.get $index) (i32.const 1))) (i32.const {}))))",values.len()));
+    } else {
+        for i in 0..values.len() {
+            out.push_str(&format!(" (local $k{i} i32) (local $v{i} i32)"));
+        }
+        for (i, v) in values.iter().enumerate() {
+            out.push_str(&format!(" (local.set $k{i} (call {keep} (i32.const {v})))"));
+        }
+        for (i, v) in values.iter().enumerate() {
+            out.push_str(&format!(" (if (local.get $k{i}) (then (local.set $v{i} (call {transform} (i32.const {v})))))"));
+        }
+        for i in 0..values.len() {
+            out.push_str(&format!(" (if (local.get $k{i}) (then (local.set $acc (call {sum} (local.get $acc) (local.get $v{i})))))"));
+        }
+    }
+    out.push_str(" (local.get $acc))");
+    Ok(out)
+}
+
+pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
+    let mut result = Expansion {
+        text: src.to_owned(),
+        origins: vec![],
+    };
+    if !src.contains("macro") && !src.contains("pipeline") {
+        return Ok(result);
+    }
+    ensure!(src.len() <= 4 << 20, "expansion input too large");
+    let root = module(src)?;
+    let mut defs = BTreeMap::new();
+    let mut changes = vec![];
+    let mut helpers = vec![];
+    for def in root.children.iter().filter(|n| n.head() == "macro") {
+        ensure!(helpers.len() < 1024, "expansion limit exceeded");
+        let id = def.children.get(1).context("missing macro name")?;
+        ensure!(
+            id.text.starts_with('$')
+                && def
+                    .children
+                    .iter()
+                    .all(|n| !matches!(n.head(), "import" | "export" | "test")),
+            "expected a private macro"
+        );
+        let name = fresh(src, helpers.len());
+        ensure!(
+            defs.insert(id.text, (name.clone(), def)).is_none(),
+            "duplicate macro"
+        );
+        let range = def.span(src);
+        let suffix = &src[id.start + id.text.len()..range.end];
+        helpers.push((range.clone(), format!("(func {name}{suffix}")));
+        changes.push(Change {
+            site: range.clone(),
+            definition: range,
+            replacement: def
+                .text
+                .chars()
+                .map(|c| if c == '\n' { c } else { ' ' })
+                .collect(),
+        });
+    }
+    let mut nodes: Vec<_> = root
+        .children
+        .iter()
+        .filter(|n| n.head() == "func")
+        .collect();
+    let mut generated = 0;
+    while let Some(node) = nodes.pop() {
+        ensure!(changes.len() < 1024, "expansion limit exceeded");
+        if node.head() == "pipeline" {
+            let name = fresh(src, helpers.len());
+            let site = node.span(src);
+            let helper = pipeline(&root, node, &name, fuse)
+                .with_context(|| format!("{site} near byte {}", site.start))?;
+            generated += helper.len();
+            ensure!(generated <= 4 << 20, "expanded source too large");
+            helpers.push((site.clone(), helper));
+            changes.push(Change {
+                site: site.clone(),
+                definition: site,
+                replacement: format!("(call {name})"),
+            });
+        } else {
+            if let Some((name, def)) = defs.get(node.head()) {
+                changes.push(Change {
+                    site: node.children[0].span(src),
+                    definition: def.span(src),
+                    replacement: format!("call {name}"),
+                });
+            }
+            nodes.extend(node.children.iter().filter(|c| !c.children.is_empty()));
+        }
+    }
+    let end = root.start + root.text.len() - 1;
+    changes.sort_by_key(|c| c.site.start);
+    let mut pos = 0;
+    result.text.clear();
+    for change in changes {
+        result.text.push_str(&src[pos..change.site.start]);
+        let start = result.text.len();
+        result.text.push_str(&change.replacement);
+        pos = change.site.end;
+        result.origins.push(Origin {
+            generated: start..result.text.len(),
+            replaced: change.site.start..change.site.end,
+            site: change.site,
+            definition: change.definition,
+        });
+    }
+    result.text.push_str(&src[pos..end]);
+    for (definition, helper) in helpers {
+        let start = result.text.len();
+        result.text.push('\n');
+        result.text.push_str(&helper);
+        result.origins.push(Origin {
+            generated: start..result.text.len(),
+            site: result
+                .origins
+                .iter()
+                .find(|o| {
+                    o.definition.start == definition.start && o.site.start != definition.start
+                })
+                .map_or_else(|| definition.clone(), |o| o.site.clone()),
+            definition,
+            replaced: end..end,
+        });
+    }
+    result.text.push_str(&src[end..]);
+    ensure!(result.text.len() <= 4 << 20, "expanded source too large");
+    Ok(result)
+}

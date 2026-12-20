@@ -60,6 +60,12 @@ struct Linker {
 }
 
 pub fn build(entry: &Path, root: &Path) -> Result<Build> {
+    snapshot(entry, root, None)
+}
+
+// Compile an immutable editor buffer with the same import root and
+// dependency checks as a regular build. Never write a speculative source.
+pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build> {
     let root = root
         .canonicalize()
         .with_context(|| format!("workspace {}", root.display()))?;
@@ -70,29 +76,62 @@ pub fn build(entry: &Path, root: &Path) -> Result<Build> {
         entry.starts_with(&root),
         "entry outside workspace, specify --root"
     );
+    let raw = match buffer {
+        Some(text) => text.to_owned(),
+        None => fs::read_to_string(&entry)?,
+    };
+    let expansion = source::expand::lower(&raw, true)?;
     let mut linker = Linker {
         root,
         ..Default::default()
     };
     linker.stack.push(entry.clone());
-    let (_, wasm) = match linker.compile(&entry, true) {
-        Err(err) if err.is::<source::Typed>() => {
-            return typed(&entry, &linker.root).context(source::Typed)
+    let text = Some(expansion.text.as_str());
+    let mut build = match linker.compile(&entry, true, text) {
+        Err(err) if err.is::<source::Typed>() => typed(&entry, &linker.root, text)
+            .map_err(|e| expansion.annotate(e))
+            .context(source::Typed)?,
+        result => {
+            let (_, wasm) = result
+                .map_err(|e| expansion.annotate(e))
+                .with_context(|| entry.display().to_string())?;
+            validate(&wasm)?;
+            Build {
+                wasm,
+                tests: linker.tests,
+            }
         }
-        result => result.with_context(|| entry.display().to_string())?,
     };
-    validate(&wasm)?;
-    Ok(Build {
-        wasm,
-        tests: linker.tests,
-    })
+    if !expansion.origins.is_empty() {
+        for case in &mut build.tests {
+            let start = expansion.original(case.span.start);
+            case.span = Span::at(&raw, start, case.span.end - case.span.start);
+        }
+    }
+    Ok(build)
+}
+
+// Unsaved buffers have no directory and cannot grant filesystem access.
+pub fn isolated(text: &str) -> Result<()> {
+    let (paths, cases) = source::dependencies(text)?;
+    ensure!(paths.is_empty(), "source imports require a workspace");
+    let file = "buffer.watt";
+    match Linker::default().compile(Path::new(file), true, Some(text)) {
+        Err(err) if err.is::<source::Typed>() => {
+            let mut disk = crate::disk::Disk::new(Path::new(""));
+            disk.insert(file, text.as_bytes().to_owned())?;
+            crate::host::typed(disk, file, cases)?;
+            Ok(())
+        }
+        result => validate(&result?.1),
+    }
 }
 
 // Share one WATT checker between the CLI and the self-hosted compiler.
 // Only copy reachable regular files into a private, unpublished RAM disk.
 // Preserve paths across the handoff so the guest resolves each edge exactly
 // as it would on disk. Reject symlink aliases that would change that graph.
-fn typed(entry: &Path, root: &Path) -> Result<Build> {
+fn typed(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build> {
     let mut disk = crate::disk::Disk::new(Path::new(""));
     let mut pending = vec![entry.to_path_buf()];
     let mut tests = false;
@@ -108,7 +147,7 @@ fn typed(entry: &Path, root: &Path) -> Result<Build> {
             file.is_file() && file.canonicalize()? == file,
             "expected a regular source inside the workspace"
         );
-        let text = fs::read_to_string(&file)?;
+        let text = input(&file, buffer.filter(|_| file == entry))?;
         let (paths, cases) = source::dependencies(&text)?;
         tests |= file == entry && cases;
         disk.insert(name, text.into_bytes())?;
@@ -136,6 +175,13 @@ fn typed(entry: &Path, root: &Path) -> Result<Build> {
     crate::host::typed(disk, name, tests).with_context(|| entry.display().to_string())
 }
 
+fn input(path: &Path, buffer: Option<&str>) -> Result<String> {
+    match buffer {
+        Some(text) => Ok(text.to_owned()),
+        None => Ok(source::expand::lower(&fs::read_to_string(path)?, true)?.text),
+    }
+}
+
 impl Linker {
     fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
         ensure!(
@@ -161,7 +207,7 @@ impl Linker {
         if !self.libraries.contains_key(&file) {
             ensure!(self.stack.len() < 64, "source import depth exceeds 64");
             self.stack.push(file.clone());
-            let (exports, _) = self.compile(&file, false)?;
+            let (exports, _) = self.compile(&file, false, None)?;
             self.stack.pop();
             self.libraries.insert(file.clone(), exports);
         }
@@ -176,9 +222,17 @@ impl Linker {
         Ok(target.index)
     }
 
-    fn compile(&mut self, path: &Path, entry: bool) -> Result<(Exports, Vec<u8>)> {
-        let source = source::parse(&fs::read_to_string(path)?)?;
-        validate(&source.wasm)?;
+    fn compile(
+        &mut self,
+        path: &Path,
+        entry: bool,
+        buffer: Option<&str>,
+    ) -> Result<(Exports, Vec<u8>)> {
+        let source = source::parse(&input(path, buffer)?)?;
+        if let Err(e) = validate(&source.wasm) {
+            let at = source.location(&e).unwrap_or_default();
+            return Err(e.context(format!("near byte {at}")));
+        }
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.
         if !source.type_imports.is_empty() {

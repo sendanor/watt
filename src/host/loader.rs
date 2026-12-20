@@ -97,7 +97,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
 
 pub(super) fn install(linker: &mut Linker<Command>, role: Role) -> Result<()> {
     match role {
-        Role::Plain => {}
+        Role::Plain | Role::Checker => {}
         Role::Shell => {
             // Store-local counter, shared by every launch from this shell.
             linker.func_wrap(ABI, "launch", launch)?;

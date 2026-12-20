@@ -1,0 +1,546 @@
+mod common;
+use common::Project;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const MAIN: &str = include_str!("../examples/source/main.wat");
+const DOC: &str = include_str!("../examples/source/docs.watt");
+const MAC: &str = include_str!("../examples/source/macro.watt");
+const PIPE: &str = include_str!("../examples/source/pipeline.watt");
+const TOOL: &str = include_str!("../examples/source/edit.watt");
+const SELECT: &str = r#"(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"#;
+
+fn parse(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
+    json!({"revision":revision,"edits":[{"id":id,"old":old,"value":value}]})
+}
+
+#[test]
+fn round_trip_and_edit_operands() {
+    let p = Project::new("operands");
+    for source in [
+        MAIN.to_owned(),
+        MAIN.replace(
+            "(i32.add (i32.const 1) (i32.const 2))",
+            "i32.const 1 i32.const 2 i32.add",
+        ),
+        MAIN.replace(
+            "(i32.add (i32.const 1) (i32.const 2))",
+            "i32.const 1 (i32.const 2) i32.add",
+        ),
+    ] {
+        p.put("a.wat", &source);
+        assert_eq!(p.cli(&["query", "a.wat", "--format", "source"], 0), source);
+        assert_eq!(p.cli(&["run", "a.wat"], 0), "3\n");
+        let node = parse(&p.cli(&["query", "a.wat", "--select", SELECT], 0));
+        assert_eq!(node["node"]["id"], "main/code/const/1");
+        p.put(
+            "p.json",
+            &request(&node["revision"], "main/code/const/1", "2", "3").to_string(),
+        );
+        assert!(p.cli(&["patch", "a.wat", "p.json"], 0).contains("code "));
+        assert_eq!(p.read("a.wat"), source.as_bytes());
+        p.cli(&["patch", "a.wat", "p.json", "--write"], 0);
+        assert_eq!(
+            p.read("a.wat"),
+            source.replace("const 2", "const 3").as_bytes()
+        );
+        assert_eq!(p.cli(&["run", "a.wat"], 0), "4\n");
+        let old = p.read("a.wat");
+        assert!(p
+            .cli(&["patch", "a.wat", "p.json", "--write"], 2)
+            .contains("STALE_REVISION"));
+        assert_eq!(old, p.read("a.wat"));
+    }
+    p.put("a.wat",r#"(module (func $a (param i32) local.get 0 i32.const 2 i32.add drop local.get 0 i32.const 2 i32.add drop) (export "main" (func $a)))"#);
+    for q in [
+        "(select)",
+        "(select () () () ())",
+        &SELECT.replace("(where", "(where extra"),
+        &SELECT.replace("operand 1", "operand 2"),
+        SELECT,
+        &SELECT.replace("value 2", "value 3"),
+    ] {
+        p.cli(&["query", "a.wat", "--select", q], 2);
+    }
+}
+
+#[test]
+fn documentation_and_test_edits_are_separate() {
+    let p = Project::new("docs");
+    p.put("a.watt", DOC);
+    let read = || parse(&p.cli(&["query", "a.watt", "--symbol", "$double"], 0));
+    let before = read();
+    let mut change = request(
+        &before["revision"],
+        "double/doc/returns",
+        "Twice the price in cents.",
+        "Double.",
+    );
+    change["edits"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"double/test/0/expect","old":"1500","value":"1501"}));
+    p.put("p", &change.to_string());
+    let diff = parse(&p.cli(&["patch", "a.watt", "p", "--write", "--json"], 0));
+    assert_eq!(diff["doc"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["test"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["code"], json!([]));
+    assert_eq!(diff["next"], read()["revision"]);
+    assert_eq!(
+        p.read("a.watt"),
+        DOC.replace("Twice the price in cents.", "Double.")
+            .replace("expect 1500", "expect 1501")
+            .as_bytes()
+    );
+    assert!(p.cli(&["test", "a.watt"], 1).contains("FAIL"));
+    p.put("a.watt", DOC);
+    for (id, old, new) in [
+        ("double/test/0/arg/0", "750", "1.5"),
+        ("double/code/const/0", "2", "0 drop"),
+        ("double/code/const/0", "2", "4294967296"),
+        ("double/test/0/expect", "5", "3"),
+        ("double/doc/param/cents", "Price before doubling.", ";)"),
+        (
+            "double/doc/param/cents",
+            "Price before doubling.",
+            "line\nbreak",
+        ),
+        ("missing", "", ""),
+    ] {
+        p.put("p", &request(&before["revision"], id, old, new).to_string());
+        p.cli(&["patch", "a.watt", "p", "--write"], 2);
+        assert_eq!(p.read("a.watt"), DOC.as_bytes());
+    }
+    let edit = change["edits"][0].clone();
+    change["edits"][1] = edit;
+    p.put("p", &change.to_string());
+    assert!(p
+        .cli(&["patch", "a.watt", "p", "--write"], 2)
+        .contains("overlapping edits"));
+    p.cli(&["query", "a.watt", "--symbol", "missing"], 2);
+}
+
+#[test]
+fn docs_check_names_types_and_external_locations() {
+    let p = Project::new("tags");
+    let bad = DOC.replace("param cents", "param wrong");
+    let compile = |src: &str| {
+        p.put("a.watt", src);
+        p.cli(&["build", "a.watt", "-o", "a.wasm"], 0);
+        p.cli(&["test", "--emit-wasm", "a.watt", "-o", "test.wasm"], 0);
+        (p.read("a.wasm"), p.read("test.wasm"))
+    };
+    assert_eq!(compile(DOC), compile(&bad));
+    for cmd in ["doc", "lint", "query"] {
+        let v = parse(&p.cli(&[cmd, "a.watt", "--format", "json"], 0));
+        let d = &v["diagnostics"][0];
+        assert_eq!(d["code"], "UNKNOWN_DOC_PARAM");
+        assert_eq!(d["span"]["start"], bad.find("wrong").unwrap());
+        assert_eq!(d["span"]["end"], bad.find("wrong").unwrap() + 5);
+    }
+    assert!(p
+        .cli(&["doc", "a.watt", "--strict"], 1)
+        .contains("a.watt:3:13 UNKNOWN_DOC_PARAM"));
+    p.put("a.watt", DOC);
+    let ext="(module $prices\n;; @param {i64} cents Wrong\n;; @return {f32} Also wrong\n;; @since 1.0\n;; @todo Check price\n(func $double (param $cents i32) (result i32)))";
+    p.put("ext", ext);
+    let v = parse(&p.cli(&["doc", "a.watt", "--external", "ext", "--json"], 0));
+    assert_eq!(v["diagnostics"][0]["file"], "ext");
+    assert_eq!(v["diagnostics"][0]["related"][0], "a.watt");
+    let report = p.cli(&["doc", "a.watt", "--external", "ext", "--strict"], 1);
+    for tag in [
+        "## `double`",
+        "DOC_CONFLICT",
+        "also at a.watt",
+        "**since** 1.0",
+        "DOC_RETURN_TYPE",
+        "DOC_PARAM_TYPE",
+    ] {
+        assert!(report.contains(tag), "{report}");
+    }
+    p.put("ext", &ext.replace("$prices", "$other"));
+    p.cli(&["doc", "a.watt", "--external", "ext"], 2);
+    p.put("ext", &ext.replace("result i32", "result i64"));
+    p.cli(&["doc", "a.watt", "--external", "ext"], 2);
+    p.put("a.watt","(module (type $T (func (param i32 i32))) (import \"env\" \"go\" (func $go (type $T)))\n;; TODO: remove\n;; FIXME: hide\n(func) (export \"start\" (func 1)))");
+    let v = parse(&p.cli(&["query", "a.watt"], 0));
+    assert_eq!(v["symbols"][0]["params"].as_array().unwrap().len(), 2);
+    assert_eq!(v["symbols"][1]["name"], "start");
+    let tasks = p.cli(&["doc", "a.watt", "--format", "tasks"], 0);
+    assert!(tasks.contains("TODO remove") && tasks.contains("FIXME hide"));
+}
+
+#[test]
+fn formatting_and_lint() {
+    let p = Project::new("format");
+    let text="  ( module  ;; 🎵 \r\n(func    (param i32)(local $x i32)(local $y i32)\r\nlocal.get 0   local.set $x local.get $x i32.const 0 i32.add drop)\r\n (data \"a  b\")  )\r\n";
+    p.put("a.wat", text);
+    p.cli(&["fmt", "a.wat", "--check"], 1);
+    let formatted = p.cli(&["fmt", "a.wat"], 0);
+    assert!(formatted.contains("\r\n  (func") && formatted.contains("\"a  b\""));
+    p.put("a.wat.writing", "");
+    p.cli(&["fmt", "a.wat", "--write"], 2);
+    assert_eq!(p.read("a.wat"), text.as_bytes());
+    std::fs::remove_file(p.0.join("a.wat.writing")).unwrap();
+    p.cli(&["fmt", "a.wat", "--write"], 0);
+    p.cli(&["fmt", "a.wat", "--check"], 0);
+    assert_eq!(p.cli(&["fmt", "a.wat"], 0), formatted);
+    let report = p.cli(&["lint", "a.wat", "--strict"], 1);
+    assert!(
+        report.contains("REDUNDANT_ADD_ZERO")
+            && report.contains("UNUSED_LOCAL")
+            && !report.contains("Unused local $x"),
+        "{report}"
+    );
+    p.put("a.wat", "(module (func i32.const 0 i32.add))");
+    assert!(!p.cli(&["lint", "a.wat"], 1).contains("REDUNDANT"));
+    p.cli(&["fmt", "a.wat", "--check", "--write"], 2);
+    p.cli(&["doc", "a.wat", "--format"], 2);
+}
+
+#[test]
+fn offline_guest_editor() {
+    let p = Project::new("source-guest");
+    p.put("a.wat", MAIN);
+    p.put("edit.watt", TOOL);
+    p.cli(&["build", "edit.watt", "-o", "edit.wasm"], 0);
+    p.cli(&["disk", "create", "image", "a.wat", "edit.wasm"], 0);
+    let host = p.cli(&["tool", "edit.wasm", "a.wat", "--write", "--json"], 0);
+    let guest = |write: &str| p.cli(&["tool", "edit.wasm", "a.wat", "--disk", "image", write], 0);
+    assert_eq!(guest("--json"), host);
+    assert_eq!(p.cli(&["disk", "cat", "image", "a.wat"], 0), MAIN);
+    guest("--write");
+    assert_eq!(
+        p.cli(&["disk", "cat", "image", "a.wat"], 0).as_bytes(),
+        p.read("a.wat")
+    );
+    p.cli(&["tool", "edit.wasm", "a.wat", "--write"], 2);
+    for invalid in [
+        TOOL.replace("const/1", "const/8"),
+        TOOL.replace("call $read (local.get $field)", "call $read (i32.const 0)"),
+        TOOL.replace("const 64) (i32.const 1", "const 64) (i32.const 0"),
+        TOOL.replace("watt_source_v1", "other"),
+    ] {
+        p.put("edit.watt", &invalid);
+        p.cli(&["build", "edit.watt", "-o", "bad.wasm"], 0);
+        p.cli(&["tool", "bad.wasm", "a.wat", "--write"], 2);
+    }
+}
+
+#[test]
+fn expansion_preserves_results_order_and_traps() {
+    let p = Project::new("expansion");
+    for (src, want) in [(MAC, "917\n"), (PIPE, "10\n")] {
+        p.put("a.watt", src);
+        assert_eq!(p.cli(&["run", "a.watt"], 0), want);
+        p.cli(&["test", "a.watt"], 0);
+        let x = parse(&p.cli(&["expand", "a.watt", "--json"], 0));
+        assert!(!x["origins"].as_array().unwrap().is_empty());
+        assert_eq!(x["text"], p.cli(&["expand", "a.watt"], 0));
+        for mode in [
+            vec!["expand", "a.watt"],
+            vec!["expand", "a.watt", "--unfused"],
+        ] {
+            let expanded = p.cli(&mode, 0);
+            p.put("b.watt", &expanded);
+            assert_eq!(p.cli(&["run", "b.watt"], 0), want);
+        }
+    }
+    let order = r#"(module (macro $pair (param i32 i32) (result i32) local.get 0 i32.const 10 i32.mul local.get 1 i32.add)
+        (global $n (mut i32) (i32.const 0))
+        (func $inc (result i32) global.get $n i32.const 1 i32.add global.set $n global.get $n)
+        (func (export "main") (result i32) (local $__watt_0 i32) ($pair (call $inc) (call $inc))))"#;
+    for src in [
+        order.to_owned(),
+        order
+            .replace("macro", "func")
+            .replace("($pair", "(call $pair"),
+    ] {
+        p.put("a.watt", &src);
+        assert_eq!(p.cli(&["run", "a.watt"], 0), "12\n");
+        p.put(
+            "a.watt",
+            &src.replace(
+                "(call $inc) (call $inc)",
+                "(unreachable) (i32.div_s (i32.const 1) (i32.const 0))",
+            ),
+        );
+        assert!(p.cli(&["run", "a.watt"], 2).contains("unreachable"));
+    }
+    let trap = PIPE.replace(
+        "local.get 0 local.get 0 i32.mul",
+        "local.get 0 i32.const 0 i32.div_s",
+    );
+    p.put("a.watt", &trap);
+    assert!(p.cli(&["expand", "a.watt"], 2).contains("UNSAFE_FUSION"));
+    p.put("b.watt", &p.cli(&["expand", "a.watt", "--unfused"], 0));
+    assert!(p.cli(&["run", "b.watt"], 2).contains("divide by zero"));
+    for bad in [
+        PIPE.replace("(map $square)", ""),
+        PIPE.replace("$add)", "$bad)"),
+        PIPE.replace("values -2 1 3", "values"),
+        PIPE.replace("i32.mul", "drop drop i32.const 0"),
+        MAC.replace("macro $square", "macro $square (export \"x\")"),
+    ] {
+        p.put("bad.watt", &bad);
+        p.cli(&["check", "bad.watt"], 2);
+    }
+}
+
+fn session(p: &Project, cmd: &str, input: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .arg(cmd)
+        .current_dir(&p.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn isolated_expressions() {
+    let p = Project::new("repl");
+    let out=session(&p,"repl","(i32.add (i32.const 5) (i32.const 3))\ni64 i64.const -1\nf32 f32.const 0.5\nf64 f64.const 2\n:check i32.const 7\n:doc (module (func $go))\nunreachable\n(loop br 0) unreachable\ni64.const 3\ni32.const 0\n:quit\nunreachable\n");
+    let values = out.lines().map(parse).collect::<Vec<_>>();
+    assert_eq!(values.len(), 10);
+    assert_eq!(values[0]["value"], 8);
+    assert_eq!(values[1]["value"], -1);
+    assert_eq!(values[2]["value"], 0.5);
+    assert_eq!(values[3]["value"], 2.0);
+    assert_eq!(values[4]["kind"], "type");
+    assert_eq!(values[5]["symbols"][0]["name"], "go");
+    for (v, k) in values[6..]
+        .iter()
+        .zip(["trap", "budget", "diagnostic", "value"])
+    {
+        assert_eq!(v["kind"], k, "{v}");
+    }
+    assert!(session(&p, "repl", "").is_empty());
+}
+
+fn lsp(p: &Project, messages: Vec<Value>) -> Vec<Value> {
+    let mut input = String::new();
+    for mut m in messages {
+        m["jsonrpc"] = json!("2.0");
+        let body = m.to_string();
+        input += &format!(
+            "Content-Type: application/vscode-jsonrpc\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+    let output = session(p, "lsp", &input);
+    let mut result = vec![];
+    let mut tail = output.as_str();
+    while !tail.is_empty() {
+        let (header, rest) = tail.split_once("\r\n\r\n").unwrap();
+        let size = header
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        result.push(parse(&rest[..size]));
+        tail = &rest[size..];
+    }
+    result
+}
+
+#[test]
+fn editor_uses_unsaved_text_and_utf16_locations() {
+    let p = Project::new("editor");
+    p.put("a.watt", MAIN);
+    let rev = parse(&p.cli(&["query", "a.watt"], 0))["revision"].clone();
+    let uri = format!("file://{}", p.0.join("a.watt").display());
+    let doc = json!({"uri":uri});
+    let bad = DOC.replace("@param cents", "@param {🎵} wrong");
+    let edit = request(&rev, "main/code/const/1", "2", "3");
+    let messages = vec![
+        json!({"method":"initialize","id":0}),
+        json!({"method":"initialized"}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":bad,"version":1}}}),
+        json!({"method":"textDocument/hover","id":1,"params":{"textDocument":doc,"position":{"line":6,"character":4}}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":MAIN}]}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":1},"contentChanges":[{"text":"("}]}}),
+        json!({"method":"textDocument/documentSymbol","id":2,"params":{"textDocument":doc}}),
+        json!({"method":"textDocument/formatting","id":3,"params":{"textDocument":doc}}),
+        json!({"method":"watt/query","id":4,"params":{"textDocument":doc}}),
+        json!({"method":"watt/query","id":5,"params":{"textDocument":doc,"select":SELECT}}),
+        json!({"method":"watt/patch","id":6,"params":{"textDocument":doc,"patch":edit}}),
+        json!({"method":"unknown","id":7,"params":{"textDocument":doc}}),
+        json!({"method":"textDocument/didClose","params":{"textDocument":doc}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:buffer","text":"(module (func bogus))","version":1}}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:second","text":"(","version":1}}}),
+        json!({"method":"shutdown","id":8}),
+        json!({"method":"exit"}),
+    ];
+    let out = lsp(&p, messages);
+    assert_eq!(out[0]["result"]["capabilities"]["textDocumentSync"], 1);
+    let d = &out[1]["params"]["diagnostics"][0];
+    assert_eq!(d["code"], "UNKNOWN_DOC_PARAM");
+    assert_eq!(d["range"]["start"], json!({"line":2,"character":17}));
+    assert!(out[2]["result"]["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("Double a price"));
+    assert_eq!(out[3]["params"]["diagnostics"], json!([]));
+    assert_eq!(out[4]["result"][0]["name"], "main");
+    assert_eq!(out[5]["result"][0]["newText"], p.cli(&["fmt", "a.watt"], 0));
+    assert_eq!(out[6]["result"]["revision"], rev);
+    assert_eq!(out[7]["result"]["node"]["value"], "2");
+    assert_eq!(out[8]["result"]["text"], MAIN.replace("const 2", "const 3"));
+    assert_eq!(p.read("a.watt"), MAIN.as_bytes());
+    assert!(out[9]["error"].is_object());
+    assert_eq!(out[10]["params"]["diagnostics"], json!([]));
+    for v in &out[11..13] {
+        assert_eq!(
+            v["params"]["diagnostics"][0]["code"], "INVALID_SOURCE",
+            "{v}"
+        );
+    }
+    assert!(out[13]["result"].is_null());
+}
+
+#[test]
+fn editor_and_cli_map_generated_errors_to_source() {
+    let p = Project::new("origins");
+    let bad = MAC.replace("i32.mul (local.get $tmp)", "i64.mul (local.get $tmp)");
+    p.put("a.watt", &bad);
+    let diagnostics = parse(&p.cli(&["query", "a.watt"], 0))["diagnostics"].clone();
+    assert_eq!(
+        diagnostics[0]["span"]["start"],
+        bad.find("$square (call").unwrap(),
+        "{diagnostics}"
+    );
+    assert_eq!(diagnostics[0]["related"][1]["line"], 2);
+    let at = &diagnostics[0]["span"];
+    let location = format!("{}:{} (defined at 2:3)", at["line"], at["column"]);
+    for cmd in ["check", "expand"] {
+        let msg = p.cli(&[cmd, "a.watt"], 2);
+        assert!(msg.contains(&location), "{msg}");
+    }
+    let unsafe_pipe = PIPE.replace("i32.mul", "i32.div_s");
+    p.put("unsafe.watt", &unsafe_pipe);
+    let error = parse(&p.cli(&["query", "unsafe.watt"], 0));
+    assert_eq!(
+        error["diagnostics"][0]["span"]["start"],
+        unsafe_pipe.find("(pipeline").unwrap()
+    );
+    assert_eq!(
+        parse(&p.cli(&["lint", "a.watt", "--json"], 1))["diagnostics"],
+        diagnostics
+    );
+    let typed = "(module (alias $A i32) (func (param $x $A)))";
+    p.put("typed.watt", typed);
+    assert_eq!(
+        parse(&p.cli(&["query", "typed.watt"], 0))["symbols"][0]["params"],
+        json!([["x", "$A"]])
+    );
+    let open = |src: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","text":src,"version":1}}});
+    let out = lsp(&p, vec![open(&bad), open(MAIN), open(typed)]);
+    let d = &out[0]["params"]["diagnostics"][0];
+    assert_eq!(
+        d["relatedInformation"][0]["location"]["range"]["start"]["line"], 1,
+        "{out:?}"
+    );
+    assert_eq!(
+        d["range"]["start"]["line"],
+        diagnostics[0]["span"]["line"].as_u64().unwrap() - 1
+    );
+    for v in &out[1..] {
+        assert_eq!(v["params"]["diagnostics"], json!([]), "{v}");
+    }
+    p.put("a.watt", "(module (func (result i32)\n i32.add))");
+    assert_eq!(
+        parse(&p.cli(&["lint", "a.watt", "--json"], 1))["diagnostics"][0]["span"]["line"],
+        2
+    );
+    p.put("a.watt","(module (memory 1) (export \"mem\" (memory 0)) (func (local i32) (local $v i32) local.get 1 drop))");
+    assert_eq!(p.cli(&["lint", "a.watt"], 0), "");
+    p.put(
+        "a.watt",
+        &PIPE.replace(
+            "local.get 0 local.get 0 i32.mul",
+            "(i32.mul (local.get 0) (local.get 0))",
+        ),
+    );
+    assert_eq!(p.cli(&["run", "a.watt"], 0), "10\n");
+    p.put(
+        "a.watt",
+        &MAIN.replace("(i32.const 1)", "(i32.sub (i32.const 2) (i32.const 1))"),
+    );
+    p.cli(&["query", "a.watt", "--select", SELECT], 0);
+}
+
+#[test]
+fn guest_selects_by_expression_and_rejects_released_handles() {
+    let p = Project::new("source-select");
+    p.put("a.wat", MAIN);
+    let select = TOOL
+        .replace("main/code/const/1", &SELECT.replace('"', "\\\""))
+        .replace("const 17", &format!("const {}", SELECT.len()))
+        .replace("const 32", "const 128");
+    p.put("edit.watt", &select);
+    p.cli(&["build", "edit.watt", "-o", "edit.wasm"], 0);
+    assert!(p
+        .cli(&["tool", "edit.wasm", "a.wat"], 0)
+        .contains("main/code/const/1"));
+    p.put(
+        "edit.watt",
+        &TOOL.replace(
+            "(call $release (local.get $field))",
+            "(call $release (local.get $field)) (call $release (local.get $field))",
+        ),
+    );
+    p.cli(&["build", "edit.watt", "-o", "edit.wasm"], 0);
+    assert!(p
+        .cli(&["tool", "edit.wasm", "a.wat", "--write"], 2)
+        .contains("invalid field handle"));
+    assert_eq!(p.read("a.wat"), MAIN.as_bytes());
+    p.put(
+        "docs.watt",
+        &DOC.replace(
+            "Double a price",
+            "(; Nested\n @param missing\n ;)\n Double a price",
+        ),
+    );
+    p.cli(&["doc", "docs.watt", "--strict"], 0);
+}
+
+#[test]
+fn incomplete_buffers_do_not_break_later_requests() {
+    let p = Project::new("incomplete");
+    for broken in [
+        r#"(module (func) (export "missing"))"#,
+        "(module (func (pipeline)))",
+        r#"(module binary "broken")"#,
+    ] {
+        p.put("invalid.watt", broken);
+        let d = parse(&p.cli(&["query", "invalid.watt"], 0));
+        assert_eq!(d["diagnostics"][0]["code"], "INVALID_SOURCE", "{d}");
+    }
+    let uri = format!("file://{}", p.0.join("new.watt").display());
+    let open=json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":MAIN,"version":1}}}).to_string();
+    let result = session(
+        &p,
+        "lsp",
+        &format!(
+            "Ignored header\r\nContent-Length: {}\r\n\r\n{open}",
+            open.len()
+        ),
+    );
+    let response = parse(result.split_once("\r\n\r\n").unwrap().1);
+    assert_eq!(response["params"]["diagnostics"], json!([]));
+    assert!(!p.0.join("new.watt").exists());
+}

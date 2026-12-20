@@ -1,0 +1,10 @@
+(module
+  (func $positive (param i32) (result i32)
+    local.get 0 i32.const 0 i32.gt_s)
+  (func $square (param i32) (result i32)
+    local.get 0 local.get 0 i32.mul)
+  (func $add (param i32 i32) (result i32)
+    local.get 0 local.get 1 i32.add)
+  (func (export "main") (result i32)
+    (test (args) (expect 10))
+    (pipeline (values -2 1 3) (filter $positive) (map $square) (reduce $add))))

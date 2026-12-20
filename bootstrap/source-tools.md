@@ -1,0 +1,133 @@
+# Source tools
+
+Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. The Rust host owns the source tree, formatting, editor protocol, expansion and writes. You can also [write a transformation in WATT](#write-a-tool-in-watt).
+
+## Read a function
+
+```sh
+watt=target/debug/watt
+src=examples/source/docs.watt
+"$watt" doc "$src"
+"$watt" doc "$src" --format json
+"$watt" doc "$src" --format tasks
+"$watt" query "$src" --symbol double
+"$watt" lint "$src" --strict
+```
+
+[The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
+
+- `@param cents Price before doubling.` documents `$cents`. Add an optional type before the name, as in `@param {i32} cents`. An unknown name produces `UNKNOWN_DOC_PARAM` at that name. A mismatched type produces `DOC_PARAM_TYPE`.
+- `@returns {i32} Twice the price.` checks the result type. Use space-separated types in braces for multiple results. `@return` also works. A mismatch or a return tag on a void function produces `DOC_RETURN_TYPE`.
+- Use `@example`, `@since`, `@deprecated`, `@internal` and `@see` for context. Examples are text. Inline tests are executable.
+- Start a comment line with `TODO`, `FIXME`, `@todo` or `@fixme` to include it in the task report.
+
+To add external documentation, save this signature stub as `target/prices-docs.watt`.
+
+```watt
+(module $prices
+  ;; @since 1.0
+  ;; @todo Document rounding.
+  (func $double (param $cents i32) (result i32)))
+```
+
+Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. The external file supplies documentation only.
+
+The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both `doc` and `lint` accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
+
+## Preview a precise change
+
+```sh
+cp examples/source/main.wat target/main.wat
+"$watt" run target/main.wat
+"$watt" query target/main.wat --format source | cmp - target/main.wat
+"$watt" query target/main.wat --select '(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'
+```
+
+The program returns 3. The selector finds the right operand of the addition. It requires a unique match. It accepts flat and folded numeric `add`, `sub` and `mul` expressions with an immediate constant operand. Operand indices start at zero. Matching uses the literal spelling. An unsupported stack operation clears the operand history.
+
+The JSON response supplies the revision, field ID, value, type and span. The revision is the SHA-256 digest of the original UTF-8 bytes. Spans use zero-based byte offsets with an exclusive end and one-based lines and Unicode character columns. Resolve the ID again on each new revision.
+
+For the unchanged example, save this patch as `target/edit.json`.
+
+```json
+{
+  "revision": "613e1a5729d54d8e009ee8ad3774e04a58adaf1e0b9ff86e52fe0c924b4eb19b",
+  "edits": [
+    {"id": "main/code/const/1", "old": "2", "value": "3"}
+  ]
+}
+```
+
+```sh
+"$watt" patch target/main.wat target/edit.json --json
+"$watt" patch target/main.wat target/edit.json --write
+"$watt" run target/main.wat
+```
+
+Only the digit changes. The new result is 4. Reusing the patch fails with `STALE_REVISION`. A stale value, ambiguous target, overlapping edit or failed type check also prevents writing. The CLI checks a temporary snapshot in the original workspace, reserves a sibling `.writing` file, checks the original bytes again and renames the completed file. Use `--root DIR` to set the workspace for source imports.
+
+The diff groups `code`, `doc` and `test` edits separately. For example, edit `double/doc/returns`, `double/test/0/arg/0` or `double/test/0/expect` in the price example. Patches replace existing single-line documentation fields and numeric literals. A patch can contain 1 to 256 edits. Passing type checks does not imply the revised tests pass. Run `watt test` to check behavior.
+
+## Write a tool in WATT
+
+[edit.watt](../examples/source/edit.watt) reads the same operand, checks the old byte and proposes a replacement. Run it on a fresh directory disk.
+
+```sh
+work=$(mktemp -d target/source.XXXXXXXX)
+"$watt" build examples/source/edit.watt -o "$work/edit.wasm"
+"$watt" disk create --dir "$work/disk"
+"$watt" disk put "$work/disk" edit.wasm "$work/edit.wasm"
+"$watt" disk put "$work/disk" main.wat examples/source/main.wat
+"$watt" tool edit.wasm main.wat --disk "$work/disk" --write
+"$watt" disk cat "$work/disk" main.wat
+```
+
+For host files use `"$watt" tool "$work/edit.wasm" examples/source/main.wat` to preview. The tool exports `memory` and `edit() -> ()`. The host supplies only these `watt_source_v1` imports. Every argument and return value is an `i32`. Pointers and lengths refer to UTF-8 bytes in the tool's memory.
+
+| Import | Behavior |
+| --- | --- |
+| `find(ptr, len) -> handle` | Resolve a field ID or a selector starting with `(select `. Return a positive handle scoped to this snapshot. |
+| `read(handle, ptr, capacity) -> len` | Copy the complete field value to the caller's buffer. |
+| `replace(handle, ptr, len)` | Propose an edit using the snapshot's old value. |
+| `release(handle)` | Invalidate the handle. All remaining handles expire on return. |
+
+A failed lookup, a short buffer, an invalid handle or a trap aborts the transaction. The tool gets one million fuel units, 16 MiB of linear memory, 256 lookups and 256 proposals. Input strings are limited to 64 KiB. Only the host can grant `--write`. A disk edit must pass the [guest compiler's limits](README.md#limits-and-host-boundary).
+
+## Format and connect an editor
+
+`watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.
+
+`watt lsp` speaks JSON-RPC over standard input and output with `Content-Length` framing. Start it in the workspace root. Send full text on open and change, increasing the document version on each change. Diagnostics use zero-based lines and UTF-16 columns. The server supports hover, document symbols and whole-document formatting. Existing local file paths use workspace resolution. Untitled buffers cannot import local source files.
+
+- `watt/query` takes `textDocument.uri` and an optional `select` string.
+- `watt/patch` takes `textDocument.uri` and a `patch` object. It returns checked text and a diff. The editor decides whether to apply it.
+
+## Evaluate a line
+
+Start `watt repl` and enter one expression per line.
+
+```text
+(i32.add (i32.const 5) (i32.const 3))
+:check i64 (i64.const 42)
+:doc (module (func $price (result i32) i32.const 1))
+:quit
+```
+
+The first expression returns 8. Prefix a line with `i64`, `f32` or `f64` to change the default result type of `i32`. Each expression runs in a fresh module without imports, with one million fuel units. The JSON result distinguishes values, type checks, diagnostics, traps and exhausted budgets. A failed line leaves the next evaluation independent.
+
+## Inspect expansion
+
+```sh
+"$watt" test examples/source/macro.watt
+"$watt" expand examples/source/macro.watt --json
+"$watt" expand examples/source/pipeline.watt > target/fused.watt
+"$watt" expand examples/source/pipeline.watt --unfused > target/staged.watt
+"$watt" run target/fused.watt
+"$watt" run target/staged.watt
+```
+
+A [macro](../examples/source/macro.watt) has a function signature and body. C0 turns each folded invocation into a call to a private helper. Arguments evaluate once from left to right. The helper has its own locals. The example returns 917, encoding the square 9, one call and the caller's unchanged local 7. The JSON source map records generated byte ranges, call sites and definitions. Shared helper errors point to the first call and the definition.
+
+The [pipeline](../examples/source/pipeline.watt) filters positive integers, squares them and sums the results from zero. Both versions return 10. The staged version keeps intermediate values in locals. Fusion uses one loop over 1 to 64 signed decimal `i32` literals. Filter and map each take one `i32`. Reduce takes two. All return one `i32`. Fusion accepts only local reads, constants and a small set of total integer operations. Calls, observable effects and potentially trapping operations produce `UNSAFE_FUSION`. Use `--unfused` to inspect the staged program.
+
+C0 expands these forms automatically. To compile them directly with C3, pass the expanded files. The [compatibility checks](compatibility.md#source-tools) also compare their results with WABT.

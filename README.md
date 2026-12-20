@@ -65,14 +65,29 @@ src=examples/square/square.watt
 
 Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs, expected values, source locations and hashes of both modules.
 
+## Read and edit source
+
+Generate documentation from [a function with an inline test](examples/source/docs.watt), check its parameter names and try an expression.
+
+```sh
+watt=target/debug/watt
+"$watt" doc examples/source/docs.watt
+"$watt" lint examples/source/docs.watt --strict
+printf '%s\n' '(i32.add (i32.const 5) (i32.const 3))' | "$watt" repl
+```
+
+The REPL returns `8`. Change `@param cents` to `@param missing` in a copy of the example. The linter points to `missing` with `UNKNOWN_DOC_PARAM`. The program and its test still compile to the same bytes.
+
+The [source tools guide](bootstrap/source-tools.md) shows how to format a file, connect an editor and preview a patch from a WATT program.
+
 ## Explore the tools
 
 - **Link files.** Run `target/debug/watt run examples/link/src/main.watt`. The [example](examples/link/src/main.watt) imports a local function and prints `8`.
-- **Build WATT with WATT.** The [Rust compiler](bootstrap/seed.md) builds the first [WATT compiler](bootstrap/README.md). That compiler can rebuild itself.
+- **Build WATT with WATT.** The [Rust seed](bootstrap/seed.md) builds the first [WATT compiler](bootstrap/compiler.watt). Run [the bootstrap check](bootstrap/README.md#reproduce-the-fixed-point) to verify that two successive self-builds produce identical bytes.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits. Inline tests take integer arguments and expect one integer result.
 
-WATT is experimental. Source tools and contracts are on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
+WATT is experimental. The [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp) includes future work on contracts and verification.
 
 ## License
 

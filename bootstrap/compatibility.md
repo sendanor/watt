@@ -75,3 +75,9 @@ cat "$work/tests.json"
 ```
 
 The guest writes `generator` as `watt-guest/1`. Its `tests` records follow the [C0 report format](seed.md#build-c0). Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts, write the report and run the suite in one disk session.
+
+## Source tools
+
+The [MVP 5 tools](source-tools.md) share a host parser. C0 expands macro calls and pipelines before compilation. Give C3 the output of `watt expand` for these forms. Both compilers accept ordinary documentation comments and can build [a WATT source editor](../examples/source/edit.watt).
+
+The compatibility script builds the expanded macro and both pipeline variants with C0 and C3. It also removes the inline test lines from the fixtures and assembles those programs with WABT. All three builds must return the same values. A C3-built editor then changes one operand in a copy of [main.wat](../examples/source/main.wat). WABT assembles the result and the host checks that it returns 4.

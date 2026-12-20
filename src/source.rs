@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use wast::lexer::{Lexer, Token, TokenKind};
 
+pub mod expand;
+pub mod tools;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Span {
     pub line: usize,
@@ -36,6 +39,7 @@ pub struct TypeImport {
 pub struct Source {
     pub type_imports: Vec<TypeImport>,
     pub wasm: Vec<u8>,
+    pub wat: String,
     pub imports: BTreeMap<u32, Span>,
     pub tests: Vec<Inline>,
 }
@@ -52,15 +56,23 @@ impl<'a> Form<'a> {
     }
 
     fn span(&self, source: &str) -> Span {
-        let before = &source[..self.start];
+        Span::at(source, self.start, self.text.len())
+    }
+}
+
+impl Span {
+    pub(crate) fn at(source: &str, start: usize, len: usize) -> Self {
+        let before = &source[..start];
         Span {
             line: 1 + before.bytes().filter(|&b| b == b'\n').count(),
             column: 1 + before.rsplit('\n').next().unwrap_or("").chars().count(),
-            start: self.start,
-            end: self.start + self.text.len(),
+            start,
+            end: start + len,
         }
     }
+}
 
+impl<'a> Form<'a> {
     fn parse(
         source: &'a str,
         tokens: &mut impl Iterator<Item = Token>,
@@ -148,25 +160,28 @@ fn blank(bytes: &mut [u8]) {
     }
 }
 
+// Keep every token in source order. The compiler and source tools share
+// the same form parser. Tools can also inspect the gaps between forms.
+fn lex(source: &str) -> Result<Vec<Token>> {
+    Ok(Lexer::new(source).iter(0).collect::<Result<Vec<_>, _>>()?)
+}
+
 fn module(source: &str) -> Result<Form<'_>> {
-    let tokens = Lexer::new(source)
-        .iter(0)
-        .filter(|t| {
-            !matches!(
-                t,
-                Ok(Token {
-                    kind: TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Whitespace,
-                    ..
-                })
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut tokens = tokens.into_iter();
+    tree(source, &lex(source)?, "module")
+}
+
+fn tree<'a>(source: &'a str, tokens: &[Token], head: &str) -> Result<Form<'a>> {
+    let mut tokens = tokens.iter().copied().filter(|t| {
+        !matches!(
+            t.kind,
+            TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Whitespace
+        )
+    });
     let first = tokens.next().context("empty source")?;
     let module = Form::parse(source, &mut tokens, first, 0)?;
     ensure!(
-        module.head() == "module" && tokens.next().is_none(),
-        "expected one text (module ...)"
+        module.head() == head && tokens.next().is_none(),
+        "expected one text ({head} ...)"
     );
 
     Ok(module)
@@ -268,11 +283,66 @@ pub fn parse(source: &str) -> Result<Source> {
             _ => {}
         }
     }
-    let wasm = wat::parse_str(String::from_utf8(wat)?).context("invalid or unsupported WAT")?;
+    let wat = String::from_utf8(wat)?;
+    let wasm = encode(&wat).context("invalid or unsupported WAT")?;
     Ok(Source {
+        wat,
         type_imports,
         wasm,
         imports,
         tests,
     })
+}
+
+fn encode(text: &str) -> Result<Vec<u8>> {
+    let buf = wast::parser::ParseBuffer::new(text)?;
+    let mut module = wast::parser::parse::<wast::Wat>(&buf)?;
+    Ok(module.encode()?)
+}
+
+// Recover instruction positions only on validation failure. The binary
+// reader visits folded and flat operations in the encoder's order. The
+// implicit final end has no token, so use the function declaration.
+impl Source {
+    pub fn location(&self, error: &anyhow::Error) -> Option<usize> {
+        use wast::core::{FuncKind, ModuleField, ModuleKind};
+        let offset = error
+            .downcast_ref::<wasmparser::BinaryReaderError>()?
+            .offset();
+        let mut buf = wast::parser::ParseBuffer::new(&self.wat).ok()?;
+        buf.track_instr_spans(true);
+        let module = wast::parser::parse::<wast::Wat>(&buf).ok()?;
+        if let wast::Wat::Module(wast::core::Module {
+            kind: ModuleKind::Text(fields),
+            ..
+        }) = module
+        {
+            let mut bodies =
+                wasmparser::Parser::new(0)
+                    .parse_all(&self.wasm)
+                    .filter_map(|p| match p {
+                        Ok(wasmparser::Payload::CodeSectionEntry(b)) => Some(b),
+                        _ => None,
+                    });
+            for field in fields {
+                if let ModuleField::Func(wast::core::Func {
+                    span,
+                    kind: FuncKind::Inline { expression, .. },
+                    ..
+                }) = field
+                {
+                    let body = bodies.next()?;
+                    if body.range().contains(&offset) {
+                        let ops = body.get_operators_reader().ok()?.into_iter_with_offsets();
+                        let token = ops
+                            .enumerate()
+                            .find(|(_, op)| op.as_ref().is_ok_and(|(_, pos)| *pos == offset))
+                            .and_then(|(i, _)| expression.instr_spans.as_ref()?.get(i));
+                        return Some(token.copied().unwrap_or(span).offset());
+                    }
+                }
+            }
+        }
+        None
+    }
 }

@@ -74,6 +74,12 @@ The CLI builds plain WAT and the bootstrap compiler with the Rust seed. If any r
 
 The RAM disk contains only reachable source files and private build artifacts. The CLI rejects workspace escapes and dependency paths that resolve through symlinks. The host validates the resulting Wasm. When the entry has tests, the CLI reads the guest's case metadata and emits its own suite and report.
 
+## Source tools and bootstrapping
+
+[The source tools](source-tools.md) run in the Rust CLI. C0 expands macros and pipelines before linking. Its WAT frontend handles local source imports and inline tests. For semantic types the CLI runs the WATT compiler on a private disk.
+
+The initial build must work from source. The host currently embeds [compiler.watt](compiler.watt) as one WAT-compatible module and assembles it directly. Using source imports in that file would require the host to link its dependencies too. Using semantic types in the initial compiler would require an earlier implementation of their checker.
+
 ## C0 profile
 
 - **Source** — One UTF-8 text module per file. Use explicit WAT signatures. The lexer handles line comments, nested block comments and string escapes. Parenthesis nesting is limited to 256 levels.

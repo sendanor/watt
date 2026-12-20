@@ -1,0 +1,10 @@
+(module $prices
+  (; Double a price in cents.
+     @param cents Price before doubling.
+     @returns {i32} Twice the price in cents.
+     @example double(750) = 1500
+  ;)
+  (func $double (export "double")
+    (param $cents i32) (result i32)
+    (test (args 750) (expect 1500))
+    (i32.mul (local.get $cents) (i32.const 2))))

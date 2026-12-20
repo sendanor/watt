@@ -40,6 +40,7 @@ pub struct Mount {
     pub launches: u32,
     handles: Vec<Option<Handle>>,
     closed: [bool; 4],
+    pub diagnostics: Option<Vec<u8>>,
     output_left: usize,
 }
 
@@ -50,6 +51,7 @@ impl Mount {
             launches: 0,
             handles: (0..64).map(|_| None).collect(),
             closed: [false; 4],
+            diagnostics: None,
             output_left: 8 << 20,
         }
     }
@@ -122,7 +124,10 @@ impl Mount {
             let n = match (fd, right) {
                 (0, READ) => io::stdin().read(buf),
                 (1, WRITE) => io::stdout().write(buf),
-                (2, WRITE) => io::stderr().write(buf),
+                (2, WRITE) => match &mut self.diagnostics {
+                    Some(bytes) => bytes.write(buf),
+                    None => io::stderr().write(buf),
+                },
                 _ => return Err(BADF),
             }
             .map_err(|_| IO)?;

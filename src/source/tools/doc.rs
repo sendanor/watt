@@ -1,0 +1,219 @@
+use super::*;
+
+fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str)> {
+    let raw = t.src(tree.text);
+    let block = t.kind == TokenKind::BlockComment;
+    let end = raw.len() - if block { 2 } else { 0 };
+    let mut offset = t.offset + 2;
+    let mut nested = 0usize;
+    raw[2..end].split_inclusive('\n').filter_map(move |line| {
+        let text = line.trim_start().trim_start_matches('*').trim_start();
+        let start = offset + line.len() - text.len();
+        offset += line.len();
+        // A nested example may contain tags belonging to another declaration.
+        if block {
+            let outer = nested == 0;
+            for (i, _) in line.match_indices(['(', ';']) {
+                let tail = &line[i..];
+                if tail.starts_with("(;") {
+                    nested += 1;
+                } else if tail.starts_with(";)") {
+                    nested = nested.saturating_sub(1);
+                }
+            }
+            if !outer || nested != 0 || line.contains("(;") {
+                return None;
+            }
+        }
+        let text = text.trim_end();
+        (!text.is_empty()).then_some((start, text))
+    })
+}
+
+pub(super) fn tasks(tree: &Tree<'_>, view: &mut Snapshot) {
+    for token in &tree.tokens {
+        if matches!(token.kind, TokenKind::BlockComment | TokenKind::LineComment) {
+            for (start, line) in lines(tree, token) {
+                let key = line.split([' ', ':', '\t']).next().unwrap_or("");
+                if matches!(key, "TODO" | "FIXME" | "@todo" | "@fixme") {
+                    view.tasks.push((
+                        key.trim_start_matches('@').to_uppercase(),
+                        line[key.len()..].trim_start_matches(':').trim().into(),
+                        Span::at(tree.text, start, key.len()),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn typed(text: &str) -> (&str, &str) {
+    if let Some((ty, rest)) = text.strip_prefix('{').and_then(|s| s.split_once('}')) {
+        (ty, rest.trim_start())
+    } else {
+        ("", text)
+    }
+}
+
+pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut Snapshot) {
+    let end = tree.tokens.partition_point(|t| t.offset < f.start);
+    let mut start = end;
+    while start > 0 {
+        let t = &tree.tokens[start - 1];
+        match t.kind {
+            TokenKind::Whitespace if t.src(tree.text).matches('\n').count() <= 1 => {}
+            TokenKind::LineComment | TokenKind::BlockComment => {}
+            _ => break,
+        }
+        start -= 1;
+    }
+    for t in &tree.tokens[start..end] {
+        if t.kind == TokenKind::Whitespace {
+            continue;
+        }
+        for (pos, line) in lines(tree, t) {
+            let tag = line.split_whitespace().next().unwrap_or("");
+            let body = line[tag.len()..].trim_start();
+            let (mut ty, mut value) = typed(body);
+            let mut field = tag.trim_start_matches('@').to_string();
+            match tag {
+                "@param" => {
+                    let name = value.split_whitespace().next().unwrap_or("");
+                    let span = Span::at(tree.text, pos + line.len() - value.len(), name.len());
+                    let id = name.trim_start_matches('$');
+                    let param = sym.params.iter().find(|p| !id.is_empty() && p.0 == id);
+                    if param.is_none() {
+                        view.warn(
+                            "UNKNOWN_DOC_PARAM",
+                            format!("{} has no parameter named {name}", sym.name),
+                            span,
+                        );
+                    } else if !ty.is_empty() && param.is_some_and(|p| p.1 != ty) {
+                        view.warn("DOC_PARAM_TYPE", format!("Incorrect type for {name}"), span);
+                    }
+                    field = format!("param/{id}");
+                    value = value[name.len()..].trim_start();
+                }
+                "@returns" | "@return" => {
+                    field = "returns".into();
+                    let actual = sym.results.join(" ");
+                    if actual.is_empty() || (!ty.is_empty() && ty != actual) {
+                        view.warn(
+                            "DOC_RETURN_TYPE",
+                            format!("{} returns ({actual})", sym.name),
+                            Span::at(tree.text, pos, tag.len()),
+                        );
+                    }
+                }
+                "@example" | "@since" | "@deprecated" | "@internal" | "@see" | "@todo"
+                | "@fixme" => {}
+                _ => {
+                    field = "description".into();
+                    value = line;
+                    ty = "";
+                }
+            }
+            if matches!(
+                field.as_str(),
+                "description" | "example" | "todo" | "fixme" | "see"
+            ) {
+                let prefix = format!("{}/doc/{field}/", sym.name);
+                let n = sym
+                    .fields
+                    .iter()
+                    .filter(|f| f.id.starts_with(&prefix))
+                    .count();
+                field = format!("{field}/{n}");
+            }
+            let at = pos + line.len() - value.len();
+            sym.field(
+                "doc",
+                &field,
+                value,
+                Span::at(tree.text, at, value.len()),
+                ty,
+            );
+        }
+    }
+}
+
+pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
+    let text = fs::read_to_string(path)?;
+    let external = Tree::parse(&text)?.analyze(path)?;
+    ensure!(
+        external.module == view.module && !view.module.is_empty(),
+        "external docs require the same named module"
+    );
+    for sym in external.symbols {
+        let name = view.symbol(&sym.name)?.name.clone();
+        let target = view
+            .symbols
+            .iter_mut()
+            .find(|s| s.name == name)
+            .context("unknown external symbol")?;
+        ensure!(
+            sym.params == target.params && sym.results == target.results,
+            "external signature mismatch for {name}"
+        );
+        for mut field in sym.fields.into_iter().filter(|f| f.kind == "doc") {
+            field.id = format!("{}{}", name, &field.id[sym.name.len()..]);
+            if let Some(old) = target.fields.iter().find(|f| f.id == field.id) {
+                if old.value != field.value || old.ty != field.ty {
+                    view.diagnostics.push(Diagnostic {
+                        code: "DOC_CONFLICT".into(),
+                        message: format!("Conflicting {}", field.id),
+                        file: path.into(),
+                        span: field.span,
+                        related: Some((view.file.clone(), old.span.clone())),
+                    });
+                }
+            } else {
+                target.fields.push(field);
+            }
+        }
+    }
+    view.diagnostics.extend(external.diagnostics);
+    view.tasks.extend(external.tasks);
+    Ok(())
+}
+
+pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
+    if format == "json" {
+        println!("{}", serde_json::to_string(view)?);
+        return Ok(());
+    }
+    ensure!(
+        matches!(format, "markdown" | "tasks"),
+        "unknown documentation format"
+    );
+    if format == "tasks" {
+        for (tag, task, span) in &view.tasks {
+            println!("{span} {tag} {task}");
+        }
+    } else if !lint {
+        for sym in &view.symbols {
+            println!("## `{}`\n", sym.name);
+            for f in sym.fields.iter().filter(|f| f.kind == "doc") {
+                let key = &f.id[sym.name.len() + 5..];
+                let label = key
+                    .rsplit_once('/')
+                    .filter(|(_, n)| n.parse::<usize>().is_ok())
+                    .map_or(key, |(k, _)| k);
+                if label != "description" {
+                    print!("**{}** ", label.replace('/', " "));
+                }
+                if !f.ty.is_empty() {
+                    print!("`{}` ", f.ty);
+                }
+                println!("{}\n", f.value.replace('&', "&amp;").replace('<', "&lt;"));
+            }
+        }
+    }
+    for d in &view.diagnostics {
+        eprintln!("{}:{} {} {}", d.file, d.span, d.code, d.message);
+        if let Some((file, span)) = &d.related {
+            eprintln!("  also at {file}:{span}");
+        }
+    }
+    Ok(())
+}

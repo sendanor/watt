@@ -14,6 +14,7 @@ enum Role {
     Plain,
     Shell,
     Child,
+    Checker,
 }
 
 pub struct Command {
@@ -27,11 +28,11 @@ pub enum Workspace<'a> {
     Image(Disk),
 }
 
-fn engine() -> Result<Engine> {
+pub(crate) fn engine() -> Result<Engine> {
     Engine::new(Config::new().consume_fuel(true))
 }
 
-fn limits() -> StoreLimits {
+pub(crate) fn limits() -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(16 * 1024 * 1024)
         .table_elements(10_000)
@@ -163,10 +164,15 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
             Path::new(&executable),
             &args,
             Workspace::Image(disk),
-            Role::Plain,
+            Role::Checker,
         )?;
-        ensure!(status == 0, "typed compilation failed");
-        Ok(mount.context("missing compiler disk")?.disk)
+        let mount = mount.context("missing compiler disk")?;
+        ensure!(
+            status == 0,
+            "{}",
+            String::from_utf8_lossy(&mount.diagnostics.unwrap_or_default()).trim()
+        );
+        Ok(mount.disk)
     };
     disk = run(disk, &["build", source, "-o", &output])?;
     let wasm = disk.get(&output)?.to_vec();
@@ -214,7 +220,12 @@ fn execute(
         }
         Workspace::Image(disk) => {
             let bytes = disk.get(path.to_str().context("invalid command path")?)?;
-            (load(&engine, bytes)?, Some(Mount::new(disk)))
+            let module = load(&engine, bytes)?;
+            let mut mount = Mount::new(disk);
+            if role == Role::Checker {
+                mount.diagnostics = Some(Vec::new());
+            }
+            (module, Some(mount))
         }
     };
     for import in module.imports() {
