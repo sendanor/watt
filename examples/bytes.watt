@@ -1,0 +1,47 @@
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "624485")
+  (data (i32.const 16) "λ")
+
+  ;; Parse a nonempty ASCII decimal slice into a nonnegative i32.
+  ;; Return -1 for invalid digits or overflow. Out-of-bounds reads trap.
+  (func $decimal (export "decimal") (param $ptr i32) (param $len i32) (result i32)
+    (test (args 0 6) (expect 624485))
+    (test (args 16 2) (expect -1))
+    (local $n i64) (local $digit i32)
+    (if (i32.eqz (local.get $len)) (then (return (i32.const -1))))
+    (loop $next
+      (local.set $digit (i32.sub (i32.load8_u (local.get $ptr)) (i32.const 48)))
+      (if (i32.gt_u (local.get $digit) (i32.const 9)) (then (return (i32.const -1))))
+      (local.set $n (i64.add (i64.mul (local.get $n) (i64.const 10))
+                             (i64.extend_i32_u (local.get $digit))))
+      (if (i64.gt_u (local.get $n) (i64.const 2147483647)) (then (return (i32.const -1))))
+      (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))
+      (br_if $next (local.tee $len (i32.sub (local.get $len) (i32.const 1)))))
+    (i32.wrap_i64 (local.get $n)))
+
+  ;; Write unsigned LEB128 into a caller-provided buffer of at least five bytes.
+  ;; Return the number of bytes written.
+  (func $uleb (export "uleb") (param $ptr i32) (param $n i32) (result i32)
+    (test (args 32 0) (expect 1))
+    (test (args 32 -1) (expect 5))
+    (local $size i32) (local $byte i32)
+    (loop $next
+      (local.set $byte (i32.and (local.get $n) (i32.const 127)))
+      (local.set $n (i32.shr_u (local.get $n) (i32.const 7)))
+      (if (local.get $n)
+        (then (local.set $byte (i32.or (local.get $byte) (i32.const 128)))))
+      (i32.store8 (i32.add (local.get $ptr) (local.get $size)) (local.get $byte))
+      (local.set $size (i32.add (local.get $size) (i32.const 1)))
+      (br_if $next (local.get $n)))
+    local.get $size)
+
+  (func (export "main") (result i32)
+    (test (args) (expect 1))
+    ;; UTF-8 bytes CE BB and unsigned LEB128 bytes E5 8E 26.
+    (memory.copy (i32.const 40) (i32.const 16) (i32.const 2))
+    (i32.and
+      (i32.eq (i32.load16_u (i32.const 40)) (i32.const 0xbbce))
+      (i32.and
+        (i32.eq (call $uleb (i32.const 32) (call $decimal (i32.const 0) (i32.const 6))) (i32.const 3))
+        (i32.eq (i32.load (i32.const 32)) (i32.const 0x268ee5))))))

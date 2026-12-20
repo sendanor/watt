@@ -1,0 +1,353 @@
+//! Static linking for C0. Libraries may define functions and use other source
+//! libraries. The entry module owns the state and the native import namespace.
+use crate::source::{self, Span};
+use crate::suite::Case;
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs;
+use std::path::{Path, PathBuf};
+use wasm_encoder::{self as enc, reencode::Reencode};
+use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, Validator, WasmFeatures};
+
+pub struct Build {
+    pub wasm: Vec<u8>,
+    pub tests: Vec<Case>,
+}
+
+pub fn validate(bytes: &[u8]) -> Result<()> {
+    let profile = WasmFeatures::WASM2 - WasmFeatures::SIMD - WasmFeatures::REFERENCE_TYPES;
+    Validator::new_with_features(profile)
+        .validate_all(bytes)
+        .context("invalid WebAssembly or unsupported C0 feature")?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Function {
+    signature: FuncType,
+    index: u32,
+}
+type Exports = BTreeMap<String, Function>;
+
+struct Indices {
+    type_base: u32,
+    functions: Vec<u32>,
+}
+
+impl Reencode for Indices {
+    type Error = Infallible;
+    fn type_index(&mut self, ty: u32) -> u32 {
+        self.type_base + ty
+    }
+    fn function_index(&mut self, func: u32) -> u32 {
+        self.functions[func as usize]
+    }
+}
+
+#[derive(Default)]
+struct Linker {
+    root: PathBuf,
+    stack: Vec<PathBuf>,
+    libraries: BTreeMap<PathBuf, Exports>,
+    types: enc::TypeSection,
+    imports: enc::ImportSection,
+    functions: enc::FunctionSection,
+    code: enc::CodeSection,
+    native_count: u32,
+    tests: Vec<Case>,
+}
+
+pub fn build(entry: &Path, root: &Path) -> Result<Build> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("workspace {}", root.display()))?;
+    let entry = entry
+        .canonicalize()
+        .with_context(|| format!("source {}", entry.display()))?;
+    ensure!(
+        entry.starts_with(&root),
+        "entry outside workspace, specify --root"
+    );
+    let mut linker = Linker {
+        root,
+        ..Default::default()
+    };
+    linker.stack.push(entry.clone());
+    let (_, wasm) = linker
+        .compile(&entry, true)
+        .with_context(|| entry.display().to_string())?;
+    validate(&wasm)?;
+    Ok(Build {
+        wasm,
+        tests: linker.tests,
+    })
+}
+
+impl Linker {
+    fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
+        ensure!(
+            Path::new(module).is_relative() && !module.contains([':', '\\']),
+            "expected a relative local source path"
+        );
+        let file = path
+            .parent()
+            .context("missing parent")?
+            .join(module)
+            .canonicalize()?;
+        ensure!(file.starts_with(&self.root), "source escapes workspace");
+        ensure!(file.is_file(), "source is not a regular file");
+        if self.stack.contains(&file) {
+            let chain = self
+                .stack
+                .iter()
+                .chain([&file])
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            bail!("import cycle: {}", chain.join(" -> "));
+        }
+        if !self.libraries.contains_key(&file) {
+            ensure!(self.stack.len() < 64, "source import depth exceeds 64");
+            self.stack.push(file.clone());
+            let (exports, _) = self.compile(&file, false)?;
+            self.stack.pop();
+            self.libraries.insert(file.clone(), exports);
+        }
+        let target = self.libraries[&file]
+            .get(name)
+            .with_context(|| format!("missing function export {name:?}"))?;
+        ensure!(
+            &target.signature == ty,
+            "incompatible signature for {name:?}: expected {ty:?}, found {:?}",
+            target.signature
+        );
+        Ok(target.index)
+    }
+
+    fn compile(&mut self, path: &Path, entry: bool) -> Result<(Exports, Vec<u8>)> {
+        let source = source::parse(&fs::read_to_string(path)?)?;
+        validate(&source.wasm)?;
+        let mut types: Vec<FuncType> = Vec::new();
+        let mut signatures = Vec::new();
+        let mut exports = BTreeMap::new();
+        let mut native = 0;
+        let mut edges = Vec::new();
+        // Inspect validated ABI indices before linking. Reserve all host
+        // functions first, including imports that follow a source declaration.
+        for item in Parser::new(0).parse_all(&source.wasm) {
+            match item? {
+                Payload::TypeSection(reader) => {
+                    types = reader
+                        .into_iter_err_on_gc_types()
+                        .collect::<Result<_, _>>()?;
+                }
+                Payload::ImportSection(reader) => {
+                    for import in reader {
+                        let import = import?;
+                        if let TypeRef::Func(ty) = import.ty {
+                            let index = signatures.len() as u32;
+                            signatures.push(ty);
+                            if let Some(span) = source.imports.get(&index) {
+                                edges.push((span, index, import.module, import.name));
+                                continue;
+                            }
+                            native += 1;
+                        }
+                        ensure!(entry, "native imports in source libraries are unsupported");
+                    }
+                }
+                Payload::FunctionSection(reader) => {
+                    for ty in reader {
+                        signatures.push(ty?);
+                    }
+                }
+                Payload::ExportSection(reader) => {
+                    for export in reader {
+                        let export = export?;
+                        if export.kind == ExternalKind::Func {
+                            exports.insert(export.name, export.index);
+                        }
+                    }
+                }
+                Payload::Version { .. }
+                | Payload::End(_)
+                | Payload::CodeSectionStart { .. }
+                | Payload::CodeSectionEntry(_)
+                | Payload::CustomSection(_) => {}
+                _ => ensure!(
+                    entry,
+                    "source libraries support functions only, no state or start section"
+                ),
+            }
+        }
+        ensure!(
+            edges.len() == source.imports.len(),
+            "unresolved import-source declaration"
+        );
+        if entry {
+            self.native_count = native;
+        }
+        let import_count = native + edges.len() as u32;
+        let mut functions = vec![0; import_count as usize];
+        for (span, index, module, name) in edges {
+            functions[index as usize] = self
+                .resolve(
+                    path,
+                    module,
+                    name,
+                    &types[signatures[index as usize] as usize],
+                )
+                .with_context(|| format!("{span}: import-source {module:?} {name:?}"))?;
+        }
+        let mut host = 0;
+        for i in 0..import_count {
+            if !source.imports.contains_key(&i) {
+                functions[i as usize] = host;
+                host += 1;
+            }
+        }
+        let start = self.native_count + self.functions.len();
+        functions
+            .extend((import_count..signatures.len() as u32).map(|i| start + (i - import_count)));
+        let mut map = Indices {
+            type_base: self.types.len(),
+            functions,
+        };
+
+        let mut cases = Vec::new();
+        let mut counts = BTreeMap::new();
+        for test in source.tests {
+            ensure!(
+                test.function >= import_count,
+                "{}: cannot test an imported function",
+                test.span
+            );
+            let name = exports
+                .iter()
+                .find(|(_, i)| **i == test.function)
+                .map(|(name, _)| *name)
+                .with_context(|| format!("{}: test requires an exported function", test.span))?;
+            let ordinal = counts.entry(name).or_insert(0);
+            let ty = &types[signatures[test.function as usize] as usize];
+            cases.push(Case::new(name, *ordinal, ty, test)?);
+            *ordinal += 1;
+        }
+        if entry {
+            self.tests = cases;
+        }
+        let exports = exports
+            .into_iter()
+            .map(|(name, i)| {
+                (
+                    name.to_owned(),
+                    Function {
+                        signature: types[signatures[i as usize] as usize].clone(),
+                        index: map.function_index(i),
+                    },
+                )
+            })
+            .collect();
+        let bytes = self.encode(&source.wasm, &source.imports, &mut map, entry)?;
+        Ok((exports, bytes))
+    }
+
+    fn encode(
+        &mut self,
+        bytes: &[u8],
+        sources: &BTreeMap<u32, Span>,
+        map: &mut Indices,
+        entry: bool,
+    ) -> Result<Vec<u8>> {
+        let mut module = enc::Module::new();
+        let mut exports = enc::ExportSection::new();
+        let mut elements = enc::ElementSection::new();
+        let mut tables = enc::TableSection::new();
+        let mut memories = enc::MemorySection::new();
+        let mut globals = enc::GlobalSection::new();
+        let mut start = None;
+        let mut count = None;
+        let mut data = enc::DataSection::new();
+        let mut imported = 0;
+        for item in Parser::new(0).parse_all(bytes) {
+            match item? {
+                Payload::TypeSection(r) => map.parse_type_section(&mut self.types, r)?,
+                Payload::ImportSection(r) => {
+                    for import in r {
+                        let import = import?;
+                        if matches!(import.ty, TypeRef::Func(_)) {
+                            imported += 1;
+                            if sources.contains_key(&(imported - 1)) {
+                                continue;
+                            }
+                        }
+                        map.parse_import(&mut self.imports, import)?;
+                    }
+                }
+                Payload::FunctionSection(r) => {
+                    map.parse_function_section(&mut self.functions, r)?
+                }
+                Payload::CodeSectionEntry(body) => map.parse_function_body(&mut self.code, body)?,
+                Payload::ExportSection(r) if entry => map.parse_export_section(&mut exports, r)?,
+                Payload::StartSection { func, .. } => {
+                    start = Some(enc::StartSection {
+                        function_index: map.function_index(func),
+                    })
+                }
+                Payload::ElementSection(r) => map.parse_element_section(&mut elements, r)?,
+                Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
+                Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
+                Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
+                Payload::DataCountSection { count: n, .. } => {
+                    count = Some(enc::DataCountSection { count: n })
+                }
+                Payload::DataSection(r) => map.parse_data_section(&mut data, r)?,
+                Payload::Version { .. }
+                | Payload::CodeSectionStart { .. }
+                | Payload::End(_)
+                | Payload::CustomSection(_)
+                | Payload::ExportSection(_) => {}
+                _ => bail!("unsupported module section"),
+            }
+        }
+        if !entry {
+            return Ok(Vec::new());
+        }
+        if !self.types.is_empty() {
+            module.section(&self.types);
+        }
+        if !self.imports.is_empty() {
+            module.section(&self.imports);
+        }
+        if !self.functions.is_empty() {
+            module.section(&self.functions);
+        }
+        if !tables.is_empty() {
+            module.section(&tables);
+        }
+        if !memories.is_empty() {
+            module.section(&memories);
+        }
+        if !globals.is_empty() {
+            module.section(&globals);
+        }
+        if !exports.is_empty() {
+            module.section(&exports);
+        }
+        if let Some(start) = start {
+            module.section(&start);
+        }
+        if !elements.is_empty() {
+            module.section(&elements);
+        }
+        if let Some(count) = count {
+            module.section(&count);
+        }
+        if !self.code.is_empty() {
+            module.section(&self.code);
+        }
+        if !data.is_empty() {
+            module.section(&data);
+        }
+        Ok(module.finish())
+    }
+}

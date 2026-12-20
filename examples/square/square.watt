@@ -1,0 +1,4 @@
+(module
+  (func $square (export "square") (param $x i32) (result i32)
+    (test (args 5) (expect 25))
+    local.get $x local.get $x i32.mul))

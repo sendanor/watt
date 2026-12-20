@@ -1,0 +1,6 @@
+(module
+  (import-source "../lib/math.watt" "add"
+    (func $add (param i32 i32) (result i32)))
+  (func (export "main") (result i32)
+    (test (args) (expect 8))
+    (call $add (i32.const 5) (i32.const 3))))

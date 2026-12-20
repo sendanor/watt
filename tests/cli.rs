@@ -1,0 +1,325 @@
+//! Exercise the same CLI and file formats that a successor compiler can implement.
+use std::{fs, path::PathBuf, process::Command};
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{}-{name}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn put(&self, name: &str, text: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        fs::read(self.0.join(name)).unwrap()
+    }
+
+    fn cli(&self, args: &[&str], code: i32) -> String {
+        let result = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.status.code(), Some(code), "{args:?}: {log}");
+        log
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+const SQUARE: &str = include_str!("../examples/square/square.watt");
+
+#[test]
+fn hello_and_byte_buffers() {
+    let p = Project::new("bytes");
+    p.put("hello.wat", include_str!("../examples/hello.wat"));
+    p.cli(&["build", "hello.wat", "-o", "hello.wasm"], 0);
+    assert_eq!(p.cli(&["run", "hello.wasm"], 0), "42\n");
+    p.put("bytes.watt", include_str!("../examples/bytes.watt"));
+    assert_eq!(p.cli(&["test", "bytes.watt"], 0).matches("PASS").count(), 5);
+}
+
+#[test]
+fn reusable_suite_and_independent_changes() {
+    let p = Project::new("suite");
+    p.put("square.watt", SQUARE);
+    p.cli(&["build", "square.watt", "-o", "release.wasm"], 0);
+    p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "square.watt",
+            "-o",
+            "suite.wasm",
+            "--report",
+            "old.json",
+        ],
+        0,
+    );
+    p.cli(
+        &["test", "--emit-wasm", "square.watt", "-o", "repeat.wasm"],
+        0,
+    );
+    assert_eq!(p.read("suite.wasm"), p.read("repeat.wasm"));
+    for (name, src, code) in [
+        ("a.wat", include_str!("../examples/square/a.wat"), 0),
+        ("b.wat", include_str!("../examples/square/b.wat"), 0),
+        ("bad.wat", include_str!("../examples/square/bad.wat"), 1),
+    ] {
+        p.put(name, src);
+        let result = p.cli(&["test", "suite.wasm", "--target", name], code);
+        assert!(result.contains(if code == 0 {
+            "PASS test_square (1)"
+        } else {
+            "FAIL test_square (0)"
+        }));
+    }
+    p.cli(&["build", "a.wat", "-o", "plain.wasm"], 0);
+    assert_eq!(p.read("release.wasm"), p.read("plain.wasm"));
+    p.put("square.watt", &SQUARE.replace("expect 25", "expect 26"));
+    p.cli(&["build", "square.watt", "-o", "new.wasm"], 0);
+    assert_eq!(p.read("new.wasm"), p.read("release.wasm"));
+    let changes = p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "square.watt",
+            "-o",
+            "changed.wasm",
+            "--compare",
+            "old.json",
+            "--report",
+            "new.json",
+        ],
+        0,
+    );
+    assert!(changes.contains("test_square: expectation changed from 25 to 26"));
+    assert!(!changes.contains("implementation changed"));
+    assert_ne!(p.read("suite.wasm"), p.read("changed.wasm"));
+    p.cli(&["test", "changed.wasm", "--target", "release.wasm"], 1);
+    let json: serde_json::Value = serde_json::from_slice(&p.read("new.json")).unwrap();
+    assert_eq!(json["tests"][0]["span"]["line"], 3);
+    assert_eq!(json["tests"][0]["expect"], 26);
+}
+
+#[test]
+fn missing_incompatible_trapping_and_unbounded_targets() {
+    let p = Project::new("errors");
+    p.put("square.watt", SQUARE);
+    for (function, message) in [
+        ("", "missing binding"),
+        (
+            "(func (export \"square\") (result i32) i32.const 25)",
+            "incompatible binding",
+        ),
+        (
+            "(func (export \"square\") (param i32) (result i32) unreachable)",
+            "trap in test_square",
+        ),
+        (
+            "(func (export \"square\") (param i32) (result i32) (loop br 0) unreachable)",
+            "fuel",
+        ),
+    ] {
+        p.put("target.wat", &format!("(module {function})"));
+        let log = p.cli(&["test", "square.watt", "--target", "target.wat"], 2);
+        assert!(log.contains(message), "{log}");
+    }
+}
+
+#[test]
+fn comments_i64_and_fresh_state_per_case() {
+    let p = Project::new("state");
+    p.put(
+        "state.watt",
+        r#"(module
+      (; (test (; nested ;) (args 1)) ;)
+      (memory 1) (data (i32.const 0) "(test (args 7))")
+      (global $n (mut i64) (i64.const 0))
+      (func $f (param i32 i64) (result i64)
+        ;; (test)
+        (test (args 0 0xffff_ffff_ffff_ffff) (expect -1))
+        (test (args 0 9223372036854775807) (expect 9223372036854775807))
+        global.get $n local.get 1 i64.add
+        i64.const 7 global.set $n)
+      (export "f" (func $f)))"#,
+    );
+    let log = p.cli(&["test", "state.watt"], 0);
+    assert_eq!(log, "PASS test_f (1)\nPASS test_f#2 (1)\n");
+}
+
+#[test]
+fn invalid_features_and_cases_do_not_produce_output() {
+    let p = Project::new("negative");
+    for (body, reason) in [
+        ("(func (test (args) (expect 0)))", "exported function"),
+        (
+            "(func (export \"f\") (result f32) (test (args) (expect 1)) f32.const 1)",
+            "only i32 and i64",
+        ),
+        (
+            "(func (export \"f\") (result i32) (test (args 1) (expect 1)) i32.const 1)",
+            "expected 0 arguments",
+        ),
+        (
+            "(func (export \"f\") (result i32) (test (args) (expect 4294967296)) i32.const 0)",
+            "invalid expectation",
+        ),
+        ("(func (test (args)))", "expected (test"),
+        ("(func (result i32))", "invalid WebAssembly"),
+        (
+            "(func (result v128) v128.const i32x4 0 0 0 0)",
+            "unsupported C0 feature",
+        ),
+        (
+            "(func (export \"f\")) (func (export \"f\"))",
+            "duplicate export",
+        ),
+    ] {
+        p.put("bad.watt", &format!("(module {body})"));
+        let log = p.cli(&["build", "bad.watt", "-o", "bad.wasm"], 2);
+        assert!(log.contains(reason), "{log}");
+        assert!(!p.0.join("bad.wasm").exists());
+    }
+}
+
+#[test]
+fn nested_links_share_definitions_and_remap_start_and_call_indices() {
+    let p = Project::new("links");
+    p.put(
+        "lib/math.watt",
+        include_str!("../examples/link/lib/math.watt"),
+    );
+    p.put(
+        "lib/more.watt",
+        r#"(module
+        (import-source "math.watt" "add" (func $add (param i32 i32) (result i32)))
+        (func (export "twice") (param i32) (result i32) local.get 0 local.get 0 call $add))"#,
+    );
+    p.put(
+        "src/app.watt",
+        r#"(module
+        (import-source "../lib/more.watt" "twice" (func $twice (param i32) (result i32)))
+        (import-source "../lib/math.watt" "add" (func $add (param i32 i32) (result i32)))
+        (global $n (mut i32) (i32.const 0))
+        (func $init i32.const 4 call $twice global.set $n)
+        (start $init)
+        (func (export "main") (result i32) global.get $n i32.const 1 call $add))"#,
+    );
+    p.cli(&["build", "src/app.watt", "-o", "app.wasm"], 0);
+    assert_eq!(p.cli(&["run", "app.wasm"], 0), "9\n");
+    let wasm = p.read("app.wasm");
+    for section in wasmparser::Parser::new(0).parse_all(&wasm) {
+        if let wasmparser::Payload::FunctionSection(r) = section.unwrap() {
+            assert_eq!(r.count(), 4);
+        }
+    }
+    let sub = Project(p.0.join("src"));
+    sub.cli(&["build", "app.watt", "--root", "..", "-o", "same.wasm"], 0);
+    assert_eq!(wasm, sub.read("same.wasm"));
+}
+
+#[test]
+fn source_boundaries_and_signature_errors_include_location() {
+    let p = Project::new("bounds");
+    p.put("outside.watt", "(module)");
+    p.put("lib.watt", r#"(module (func (export "f") (param i32)))"#);
+    p.put("state.watt", "(module (memory 1))");
+    for (path, item, reason) in [
+        ("missing.watt", "f", "missing.watt"),
+        ("lib.watt", "g", "missing function export"),
+        ("lib.watt", "f", "incompatible signature"),
+        ("state.watt", "f", "functions only"),
+        ("app.watt", "f", "import cycle"),
+        ("https://example.invalid", "f", "relative local source"),
+    ] {
+        p.put(
+            "app.watt",
+            &format!("(module\n  (import-source \"{path}\" \"{item}\" (func)))"),
+        );
+        let log = p.cli(&["check", "app.watt"], 2);
+        assert!(
+            log.contains("2:3: import-source") && log.contains(reason),
+            "{log}"
+        );
+    }
+    p.put(
+        "app.watt",
+        r#"(module (import-source "lib.watt" "t" (type $t)))"#,
+    );
+    assert!(p
+        .cli(&["check", "app.watt"], 2)
+        .contains("supports only functions"));
+    p.put(
+        "src/app.watt",
+        r#"(module (import-source "../outside.watt" "f" (func)))"#,
+    );
+    assert!(p
+        .cli(&["check", "src/app.watt", "--root", "src"], 2)
+        .contains("escapes workspace"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside.watt", p.0.join("src/link.watt")).unwrap();
+        p.put(
+            "src/app.watt",
+            r#"(module (import-source "link.watt" "f" (func)))"#,
+        );
+        assert!(p
+            .cli(&["check", "src/app.watt", "--root", "src"], 2)
+            .contains("escapes workspace"));
+    }
+}
+
+#[test]
+fn output_aliases_do_not_overwrite_source_or_suite() {
+    let p = Project::new("aliases");
+    p.put("square.watt", SQUARE);
+    p.cli(&["build", "square.watt", "-o", "./square.watt"], 2);
+    assert_eq!(p.read("square.watt"), SQUARE.as_bytes());
+    p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "square.watt",
+            "-o",
+            "./out",
+            "--report",
+            "out",
+        ],
+        2,
+    );
+    assert!(!p.0.join("out").exists());
+}
+
+#[test]
+fn imported_function_in_a_table_retains_its_type_and_binding() {
+    let p = Project::new("table");
+    p.put("math.watt", include_str!("../examples/link/lib/math.watt"));
+    p.put(
+        "table.watt",
+        r#"(module
+      (import-source "math.watt" "add" (func $add (param i32 i32) (result i32)))
+      (type $t (func (param i32 i32) (result i32)))
+      (table 1 funcref)
+      (elem (i32.const 0) $add)
+      (func (export "main") (result i32)
+        i32.const 5 i32.const 3 i32.const 0 call_indirect (type $t)))"#,
+    );
+    assert_eq!(p.cli(&["run", "table.watt"], 0), "8\n");
+}
