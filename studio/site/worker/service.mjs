@@ -1,6 +1,6 @@
 import { shell } from "./shell.mjs";
 import { author } from "./agent.mjs";
-import { DiskError, operate, snapshot } from "./disk.mjs";
+import { DiskError, maxDiskBytes, operate, snapshot } from "./disk.mjs";
 import { seal, requestText, listModels, changeModel } from "./settings.mjs";
 import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
 import { ask, compile, invoke } from "./wasm.mjs";
@@ -24,7 +24,7 @@ const tools = [
   ["build", "Compile source to WebAssembly. Returns a base64 module.", { path, compiler }],
   [
     "test",
-    "Run inline WATT tests and an optional independent integer suite. Check passed and output.",
+    "Run inline WATT tests and an optional independent suite, including numeric results and expected traps. Check passed and output.",
     {
       path, compiler,
       suite: { type: "string", description: "Optional interface and test-suite source path on this disk." },
@@ -250,6 +250,9 @@ export async function serve(request, env, modules) {
       );
       return response;
     }
+    // A full library install can fill the disk in one browser transaction.
+    // Keep MCP and all other actions at the smaller request limit.
+    const requestLimit = 400000;
     const reader = request.body.getReader();
     let size = 0,
       raw = "";
@@ -258,13 +261,14 @@ export async function serve(request, env, modules) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > 400000) {
+      if (size > (agent ? requestLimit : maxDiskBytes)) {
         await reader.cancel();
         return json({ error: "Request too large." }, 413);
       }
       raw += decoder.decode(value, { stream: true });
     }
     const body = JSON.parse(raw + decoder.decode());
+    if (size > requestLimit && body.action !== "install") return json({ error: "Request too large." }, 413);
     if (agent)
       return await mcp(
         body,

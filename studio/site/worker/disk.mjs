@@ -30,6 +30,7 @@ export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
+export const maxDiskBytes = 512 * 1024;
 export const maxSourceBytes = 256 * 1024;
 export function validateText(source) {
   check(
@@ -59,7 +60,17 @@ export async function snapshot(db, owner) {
   // Older rows contain only a path-to-source map. Preserve their implicit
   // directories on the first update, even after deleting the last file.
   const data = JSON.parse(row.files);
-  if (Array.isArray(data.directories)) return { revision: row.revision, ...data };
+  if (Array.isArray(data.directories)) {
+    // Resolve only within this owner's row, before any edit. Replacing or
+    // deleting the original artifact cannot change the active compiler.
+    const path = data.toolset?.compilerArtifact;
+    if (path) {
+      check(Object.hasOwn(data.artifacts, path), "Missing pinned compiler.");
+      data.toolset.compiler = data.artifacts[path];
+      delete data.toolset.compilerArtifact;
+    }
+    return { revision: row.revision, ...data };
+  }
   const directories = [];
   for (const path of Object.keys(data)) parents(path, data, directories);
   return { revision: row.revision, files: data, directories };
@@ -69,10 +80,16 @@ export async function commit(db, owner, { files, revision, directories, artifact
   check(directories.length <= 128, "Disk limit is 128 directories.");
   for (const name of Object.keys(artifacts))
     check(!directories.includes(name), "An artifact blocks this directory.");
+  // Self-hosting often produces byte-identical compiler artifacts. Store
+  // a single local reference for the pinned copy, never a cross-disk link.
+  if (toolset) {
+    const path = Object.keys(artifacts).find((key) => key.endsWith(".wasm") && artifacts[key] === toolset.compiler);
+    if (path) toolset = { ...toolset, compiler: undefined, compilerArtifact: path };
+  }
   const data = JSON.stringify({ files, directories, artifacts, toolset });
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
-      new TextEncoder().encode(data).length <= 524288,
+      new TextEncoder().encode(data).length <= maxDiskBytes,
     "Disk limit is 128 files and 512 KiB.",
   );
   const stmt =

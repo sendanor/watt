@@ -135,7 +135,29 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     ).error,
   );
   assert((await tool("read_source", { path: "../file.watt" })).isError);
-  assert((await post({ source: "x".repeat(400001) })).error);
+  assert.equal(
+    (await post({ source: "x".repeat(400001) })).error,
+    "Request too large.",
+  );
+  assert.equal(
+    (
+      await post({
+        action: "install",
+        entries: [["too.watt", "x".repeat(524288)]],
+      })
+    ).error,
+    "Request too large.",
+  );
+  assert.equal(
+    (
+      await post(
+        { action: "install", source: "x".repeat(400001) },
+        "alice",
+        "/mcp",
+      )
+    ).error,
+    "Request too large.",
+  );
 });
 
 test("MCP and editor share one revisioned disk per user", async () => {
@@ -1968,4 +1990,113 @@ test("source, saved suites and AI drafts enforce the strictest line minimum", as
     /required coverage unavailable/,
   );
   assert.equal((await post({ action: "workspace" }, owner)).revision, 3);
+});
+
+test("named numeric cases and expected traps survive MCP, measurement and saved replay", async () => {
+  const owner = "numeric-tests";
+  const path = "numbers.watt";
+  const source = read("examples/contracts/numbers.watt", "utf8");
+  const suite = "extra.watt";
+  const checks =
+    "(interface $N (func $div (param i32 i32) (result i32))) (test-suite $T (target $N) (test $div $zero (args 8 0) (expect (trap integer-divide-by-zero))) (test $div $positive (args 8 2) (expect 4)))";
+  const entries = [
+    [path, source],
+    [suite, checks],
+    ["compiler.watt", read("bootstrap/compiler.watt", "utf8")],
+    ["conflict.watt", checks.replace("8 0", "9 0")],
+  ];
+  const cmd = (raw, revision = 1) =>
+    post({ action: "shell", raw, revision }, owner);
+  assert.equal(
+    (await post({ action: "install", revision: 0, entries }, owner)).revision,
+    1,
+  );
+  const remote = await tool("test", { path, suite, coverage: true }, owner);
+  const result = await cmd(
+    "test numbers.watt --coverage --suite extra.watt app.wasm tests.wasm report.json",
+  );
+  assert.equal(result.passed, true, result.error ?? result.output);
+  assert.equal(result.output, remote.structuredContent.output);
+  assert.match(result.output, /PASS coverage 3\/3/);
+  assert.equal(result.output.match(/PASS test_div@zero/g).length, 1);
+  assert.equal(result.output.split("\n").length, 9);
+  assert.match(result.output, /PASS test_div@overflow/);
+  assert.match(result.output, /PASS test_div@positive/);
+  const replay = await cmd("test tests.wasm --target app.wasm", 2);
+  assert.equal(replay.output, result.output.split("\n").slice(1).join("\n"));
+  assert.equal(
+    (await tool("test", { path, suite, compiler: "compiler.watt" }, owner))
+      .structuredContent.output,
+    replay.output,
+  );
+  const meta = JSON.parse((await cmd("cat report.json", 2)).output);
+  assert.equal(meta.tests[1].trap, "integer-divide-by-zero");
+  assert.equal(meta.tests[1].expect, null);
+  assert.equal(meta.tests[3].expect, 2147483648);
+  assert.match(
+    (await cmd("test numbers.watt --suite conflict.watt", 2)).error,
+    /conflicting tests/,
+  );
+  const before = await post({ action: "workspace" }, owner);
+  let revision = 2;
+  for (const [text, pattern] of [
+    [source.replace("(expect -0.0)", "(expect 0.0)"), /FAIL test_f/],
+    [source.replace("(args -nan)", "(args inf)"), /FAIL test_g#2/],
+    [source.replace("(args 8 0)", "(args 8 1)"), /FAIL test_div@zero/],
+    [
+      source.replace("integer-divide-by-zero", "unreachable"),
+      /Unexpected trap in test_div@zero/,
+    ],
+  ]) {
+    const saved = await post(
+      { action: "write_source", path, source: text, revision },
+      owner,
+    );
+    revision = saved.revision;
+    const failed = await cmd("test numbers.watt app.wasm tests.wasm", revision);
+    assert.equal(failed.passed, false, failed.error);
+    assert.match(failed.output, pattern);
+  }
+  assert.deepEqual(
+    (await post({ action: "workspace" }, owner)).artifacts,
+    before.artifacts,
+  );
+});
+
+test("a pinned compiler survives deleting and overwriting identical artifacts", async () => {
+  const owner = "duplicate-compiler";
+  const local = (action, args = {}) => post({ action, ...args }, owner);
+  const cmd = (raw, revision) => local("shell", { raw, revision });
+  const folder = "dev";
+  const entries = ["compiler", "shell", "tools", "source"].map((name) => [
+    folder + "/" + name + ".watt",
+    read("bootstrap/" + name + ".watt", "utf8").replace(
+      "invalid or unsupported source near byte",
+      "pinned compiler at byte",
+    ),
+  ]);
+  entries.push(["bad.watt", "(broken)"]);
+  assert.equal((await local("install", { entries, revision: 0 })).revision, 1);
+  assert.equal((await cmd("build dev/compiler.watt next.wasm", 1)).revision, 2);
+  assert.equal((await cmd("build dev/compiler.watt self.wasm", 2)).revision, 3);
+  assert.equal(
+    (await local("set_toolset", { revision: 3, folder })).revision,
+    4,
+  );
+  const stored = () =>
+    JSON.parse(
+      db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
+    ).toolset;
+  assert.equal(stored().compilerArtifact, "next.wasm");
+  assert.equal(stored().compiler, undefined);
+  assert.equal(
+    (await local("delete_source", { path: "next.wasm", revision: 4 })).revision,
+    5,
+  );
+  assert.equal(stored().compilerArtifact, "self.wasm");
+  assert.equal((await cmd("build main.watt self.wasm", 5)).revision, 6);
+  assert.equal(stored().compilerArtifact, undefined);
+  assert(stored().compiler);
+  assert.match((await cmd("check bad.watt", 6)).error, /pinned compiler/);
+  assert.match((await cmd("test main.watt", 6)).output, /PASS test_square/);
 });

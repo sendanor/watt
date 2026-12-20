@@ -345,3 +345,59 @@ fn enforce_both_thresholds_before_running_any_case() {
     let double = policy(policy(tests, "50"), "0");
     assert!(check(&source, &double, false).contains("Duplicate"));
 }
+
+#[test]
+fn trap_expectations_belong_to_the_suite_and_match_only_the_declared_kind() {
+    let check = |body: &str, traps: &str, target_policy: bool| {
+        let suite = wat::parse_str(format!(
+            r#"(module (memory 1)
+            (func (export "test_f") (result i32) {body}))"#
+        ))
+        .unwrap();
+        let mut source = wat::parse_str("(module)").unwrap();
+        let mut suite = suite;
+        let json = format!(r#"{{"effects":{{}},"traps":{traps},"samples":{{}},"minimum":null}}"#);
+        let module = if target_policy {
+            &mut source
+        } else {
+            &mut suite
+        };
+        assert!(json.len() + 14 < 128);
+        module.extend([0, (json.len() + 14) as u8, 13]);
+        module.extend(b"watt.tests.v1");
+        module.extend(json.as_bytes());
+        INPUT.with_borrow_mut(|mem| *mem = [&source[..], &suite[..]].concat());
+        execute(source.len(), suite.len(), false);
+        OUTPUT.with_borrow(Clone::clone)
+    };
+    for (body, kind) in [
+        ("unreachable", "unreachable"),
+        (
+            "i32.const 5 i32.const 0 i32.div_s",
+            "integer-divide-by-zero",
+        ),
+        (
+            "i32.const -2147483648 i32.const -1 i32.div_s",
+            "integer-overflow",
+        ),
+        ("f64.const nan i32.trunc_f64_s", "invalid-conversion"),
+        ("i32.const -1 i32.load", "out-of-bounds"),
+    ] {
+        let map = format!(r#"{{"test_f":"{kind}"}}"#);
+        assert_eq!(check(body, &map, false), "PASS test_f");
+        assert_eq!(check("i32.const 1", &map, false), "FAIL test_f");
+        assert!(check(body, &map, true).starts_with("Error:"));
+    }
+    for map in [
+        r#"{"test_f":"out-of-bounds"}"#,
+        r#"{"test_f":"fuel"}"#,
+        r#"{"test_x":"unreachable"}"#,
+        r#"{"test_f":"unreachable","test_f":"unreachable"}"#,
+        "[]",
+    ] {
+        assert!(
+            check("unreachable", map, false).starts_with("Error:"),
+            "{map}"
+        );
+    }
+}

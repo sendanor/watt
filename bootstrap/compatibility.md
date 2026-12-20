@@ -35,16 +35,20 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the
 | State | Mutable and immutable numeric globals. Initialize with a constant or an immutable imported global of the same type. One memory32 and one `funcref` table, each optional, with a minimum and optional maximum. Active segments accept an `i32` constant or immutable imported `i32` global as the offset. |
 | [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. |
 | [Table](../examples/compat/segments.wat) | Active, passive and declarative function-index segments. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls accept type uses or inline signatures. |
-| [Tests](../examples/compat/report.watt) | Place tests before instructions in exported functions. Use integer arguments and one expected integer result. The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
+| [Tests](../examples/compat/report.watt) | Place tests before instructions in exported functions. Use numeric arguments with one numeric result or an [expected trap](../examples/contracts/numbers.watt). The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
 | [Standalone tests](../examples/agent/checks.watt) | Declare an `interface` with named functions followed by one named `test-suite` targeting it. Use `(test $add (args 2 3) (expect 5))`. Every declared function must match a target export, including functions without cases. |
 
 The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
 ## Combined tests
 
-`test main.watt --suite checks.watt` runs the entry's inline cases followed by the independent suite. The entry may have no inline cases. An external suite may just declare required bindings if the entry already has tests. At least one case must remain. Each shared target needs the same core signature. Cases match by target name and integer arguments, including equivalent bit patterns such as `-1` and `0xffff_ffff` for i32. Identical expectations across files produce one test. Conflicting expectations or repeated unnamed cases in one file stop compilation. The diagnostic lists both files and byte offsets.
+`test main.watt --suite checks.watt` runs the entry's inline cases followed by the independent suite. The entry may have no inline cases. An external suite may just declare required bindings if the entry already has tests. At least one case must remain. Each shared target needs the same core signature. Unnamed cases match by target name and argument bits, including equivalent integer patterns such as `-1` and `0xffff_ffff` for i32. Identical expectations across files produce one test. Conflicting expectations or repeated unnamed cases in one file stop compilation. The diagnostic lists both files and byte offsets.
 
-Each file numbers its own tests per target. If a distinct external case would reuse an inline export, its name becomes `test_case_` followed by the native case digest. A collision with an existing export is an error. When saving both inputs in one suite, the guest report gives a file and file-relative span for every case.
+Name an inline case with `(test $zero (args 8 0) (expect (trap integer-divide-by-zero)))`. An independent case names the target first, as in `(test $div $zero (args 8 0) (expect (trap integer-divide-by-zero)))`. Both export `test_div@zero`. Labels are local to the target. Different labels may use the same arguments. A repeated label in one file is an error. Across files, the inputs and expected value or trap must agree for a shared label.
+
+Use `i32`, `i64`, `f32` or `f64` for each argument and the single result. Floating-point comparisons distinguish signed zero and accept any NaN when the expectation is NaN. A trap case calls the target and returns zero if it returns normally. The runner matches the actual trap against the export's entry in the `traps` map of `watt.tests.v1`. A different trap or exhausted fuel stops execution. See [supported trap names](contracts.md#compare-results-and-revisions).
+
+Each file numbers its own tests per target, counting named cases too. If a distinct external case would reuse an inline export, its name becomes `test_case_` followed by the native case digest. A collision with an existing export is an error. When saving both inputs in one suite, the guest report gives a file and file-relative span for every case.
 
 ## Line coverage
 
@@ -52,7 +56,7 @@ Use `test entry.watt --coverage` in the shell. Add `--suite checks.watt` to incl
 
 A standalone line comment such as `;; @coverage lines >= 90%` requests measurement automatically. Write one per file, with an integer from 0 to 100. Even 0 requires a measurement. The strictest minimum across the entry, external suite and implementation wins. Both runners compare `covered * 100 >= minimum * total` without rounding. See the [clamp example](contracts.md#enforce-line-coverage-offline).
 
-The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, the canonical integer-suite payload is `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds contain neither test metadata nor probes.
+The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, a suite with only a line requirement uses `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds contain neither test metadata nor probes.
 
 The WATT compiler's `cover` command adds a mutable i32 flag for each executable entry line. Folded instructions keep their original lines. Generic specializations share the lines of their template. Imported libraries need their own test runs. A line with several operations counts once. Comments, tests and bare block, loop, else and end markers do not add probes.
 
@@ -62,7 +66,7 @@ Each case runs on fresh instances of the original and measured programs. Results
 
 ## Host test extensions
 
-The [MVP 6 CLI](contracts.md) adds stable IDs in its reports, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. Both compilers escape literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. Extraction rejects unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
+The [native CLI](contracts.md) also supports contracts, generated cases and report comparisons. Both compilers reserve `@` for explicit test labels and `#` for ordinals. Both compilers escape literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. In labels, only `%` and `@` need escaping. Extraction rejects unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
 
 ## Proof checking
 
@@ -106,7 +110,7 @@ cp examples/compat/*.watt "$work/"
 cat "$work/tests.json"
 ```
 
-The guest writes `generator` as `watt-guest/1`. Its `id` holds the positional Wasm export. The CLI derives stable case IDs when importing guest records. Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts and the report in one compiler invocation, then run the suite. The compatibility checks compare all three outputs byte for byte with separate compilation and extraction.
+The guest writes `generator` as `watt-guest/1`. Its `id` holds the Wasm export. Named cases also set `export` so their names survive import into the native CLI. For other cases the CLI derives a stable ID from the target and inputs. A trap case sets `expect` to `null` and records the name in `trap`. Reports encode f32 bits as unsigned integers and f64 bits as signed 64-bit integers. Use a lossless JSON reader for 64-bit values. Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts and the report in one compiler invocation, then run the suite. The compatibility checks compare all three outputs byte for byte with separate compilation and extraction.
 
 ## Source tools
 

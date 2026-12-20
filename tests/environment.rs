@@ -1221,3 +1221,129 @@ fn guest_preserves_the_strictest_coverage_policy_through_replay() {
         assert!(run("test invalid.watt", 2).contains("coverage"));
     }
 }
+
+#[test]
+fn guest_numeric_suites_match_native_traps_names_and_float_bits() {
+    let p = workspace("numeric-cases", true);
+    let source = include_str!("../examples/contracts/numbers.watt");
+    p.put("numbers.watt", source);
+    put(&p, "numbers.watt", source);
+    let reference = p.cli(
+        &[
+            "test",
+            "numbers.watt",
+            "--coverage",
+            "--report",
+            "native.json",
+        ],
+        0,
+    );
+    let log=script(&p,"test numbers.watt --coverage app.wasm tests.wasm report.json\ntest tests.wasm --target numbers.watt --coverage\n",0);
+    assert_eq!(log, reference.repeat(2));
+    let native: serde_json::Value = serde_json::from_slice(&p.read("native.json")).unwrap();
+    let guest: serde_json::Value =
+        serde_json::from_slice(&p.read("dev/files/report.json")).unwrap();
+    for (i, t) in guest["tests"].as_array().unwrap().iter().enumerate() {
+        let c = &native["tests"][i];
+        assert_eq!(t["id"], c["export"]);
+        for k in ["span", "params", "result", "args", "expect", "trap"] {
+            assert_eq!(t[k], c[k], "case {i} {k}");
+        }
+    }
+    assert_eq!(
+        p.cli(
+            &[
+                "test",
+                "dev/files/tests.wasm",
+                "--target",
+                "numbers.watt",
+                "--coverage"
+            ],
+            0
+        ),
+        reference
+    );
+    p.cli(
+        &["test", "numbers.watt", "--emit-wasm", "-o", "native.wasm"],
+        0,
+    );
+    p.cli(&["disk", "put", "dev", "from-c0.wasm", "native.wasm"], 0);
+    assert_eq!(
+        script(
+            &p,
+            "test from-c0.wasm --target numbers.watt --coverage\n",
+            0
+        ),
+        reference
+    );
+    let labels = r#"(module (func (export "f@#%") (param f32) (result f32)
+        (test $x@#% (args -0.0) (expect -0.0))
+        (test $repeat (args -0.0) (expect -0.0))
+        (test (args +0.0) (expect +0.0))
+        local.get 0))"#;
+    put(&p, "names.watt", labels);
+    p.put("names.watt", labels);
+    let reference = p.cli(&["test", "names.watt"], 0);
+    assert!(reference.contains("test_f%40%23%25@x%40#%25"));
+    assert!(reference.contains("test_f%40%23%25#3"));
+    assert_eq!(shell(&p, &["test", "names.watt"], 0), reference);
+    let external = r#"(interface $N (func $div (param i32 i32) (result i32)) (func $f (param f32) (result f32)))
+        (test-suite $T (target $N)
+          (test $div $zero (args 8 0) (expect (trap integer-divide-by-zero)))
+          (test $div (args 6 2) (expect 3))
+          (test $f $subnormal (args 0x1p-149) (expect 0x1p-149))
+          (test $f (args -inf) (expect -inf)))"#;
+    put(&p, "external.watt", external);
+    p.put("external.watt", external);
+    for cmd in [
+        ["test", "numbers.watt", "--suite", "external.watt"],
+        ["test", "external.watt", "--impl", "numbers.watt"],
+    ] {
+        assert_eq!(shell(&p, &cmd, 0), p.cli(&cmd, 0));
+    }
+    for bad in [
+        external.replace("8 0", "9 0"),
+        external.replace("integer-divide-by-zero", "integer-overflow"),
+        external.replace("integer-divide-by-zero", "fuel"),
+    ] {
+        put(&p, "bad.watt", &bad);
+        shell(&p, &["test", "numbers.watt", "--suite", "bad.watt"], 2);
+    }
+    for (wrong, expected, status) in [
+        (
+            source.replace("(expect -0.0)", "(expect 0.0)"),
+            "FAIL test_f (0)",
+            1,
+        ),
+        (
+            source.replace("(args -nan)", "(args inf)"),
+            "FAIL test_g#2 (0)",
+            1,
+        ),
+        (
+            source.replace("(args 8 0)", "(args 8 1)"),
+            "FAIL test_div@zero (0)",
+            1,
+        ),
+        (
+            source.replace("integer-divide-by-zero", "unreachable"),
+            "unexpected trap",
+            2,
+        ),
+        (source.replace("$overflow", "$zero"), "duplicate case", 2),
+    ] {
+        put(&p, "bad.watt", &wrong);
+        let log = shell(&p, &["test", "bad.watt", "wrong.wasm", "bad.wasm"], status);
+        assert!(log.contains(expected), "{log}");
+        assert!(!p.0.join("dev/files/bad.wasm").exists());
+    }
+    let typed = include_str!("../examples/types/branches.watt").replace(
+        "test (args 42)",
+        "test $one (args 42) (expect 42)) (test $two (args 42)",
+    );
+    p.put("typed.watt", &typed);
+    put(&p, "typed.watt", &typed);
+    let reference = p.cli(&["test", "typed.watt"], 0);
+    assert!(reference.contains("test_choose@two"));
+    assert_eq!(shell(&p, &["test", "typed.watt"], 0), reference);
+}

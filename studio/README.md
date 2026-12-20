@@ -21,7 +21,7 @@ rmdir src
 
 Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two passing tests. The last three commands move your copy back to `/home` and remove the empty directory. Use `cd` to return home. The explorer and terminal share a working directory for the tab. The editor keeps its open file when you change directories. Type `help` for the other commands.
 
-The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 256 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
+The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 256 KiB. A browser library import can send up to 512 KiB at once. Other requests, including MCP, have a 400,000-byte limit. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
 Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Tests can import the target module. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
 
@@ -49,6 +49,8 @@ The first test command creates both modules and the report in one compilation. T
 
 To test a separate implementation, run `library install watt/examples/agent` and `cd /home/watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. To [combine tests](../bootstrap/compatibility.md#combined-tests), run `test /home/add.watt --suite checks.watt`. This includes the starter file's inline test and both external cases. Save all three with `test /home/add.watt --suite checks.watt --emit-wasm -o all.wasm`. Run `cd` to return to `/home`.
 
+For [numeric cases](../examples/contracts/numbers.watt), run `library install watt/examples/contracts/numbers.watt` from `/home`. Then run `test /home/watt/examples/contracts/numbers.watt --coverage`. Expect seven passing cases and three covered lines. The saved suite retains trap expectations. Studio checks those expectations in the interpreter and rejects unsupported effects or generator metadata.
+
 Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for the CLI version. Try `generate --help` to inspect the syntax without sending a request to a provider. If you mistype a command, check the suggestion before entering it yourself.
 
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file.
@@ -61,7 +63,7 @@ The local host can launch WASI children from a mounted disk. Studio runs bundled
 
 1. Select **Library → Copy WATT toolchain**. Edit and save the five sources under `watt/bootstrap`. [Try a compiler for one command](../docs/develop-toolchain.md) before changing the profile.
 2. Open **Settings → WATT toolset → Use a local toolset**. Review the folder and choose **Build and activate**. The bundled compiler builds all five tools. A failed build, failed startup check, stale revision or full disk leaves the previous selection intact.
-3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its storage quota. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
+3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its storage quota. A byte-identical compiler artifact and pinned compiler share one copy within the saved disk revision. Editing or deleting the artifact leaves the selected compiler unchanged. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
 
 The profile covers the library command, shell, file tools, formatter, linter, documentation generator and compiler used for editor builds, runs, tests and MCP compilation. The bundled shell independently checks the exact launch sequence. A custom shell can change help and output. New host actions or different argument lists require a trusted host update. The REPL and AI draft checks retain the bundled compiler. The settings and provider controls remain on the host.
 
@@ -128,7 +130,7 @@ watt optimize main.watt
 
 Use `model ID` to change the selection. `ask "Question"` sends a question without a file. `explain` reads saved text, including incomplete code. It never compiles or edits the file. The agent input limit is 8 KiB including instructions. Select a smaller range for large files.
 
-`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for inline tests in a separate module or a [standalone integer test suite](../examples/agent/checks.watt). Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving. `index` lists file sizes and digests locally. Use the native CLI for CPU benchmarks, full project indexing, generated cases, coverage and contracts.
+`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for inline tests in a separate module or a [standalone numeric test suite](../examples/agent/checks.watt). Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving. `index` lists file sizes and digests locally. Use the native CLI for CPU benchmarks, full project indexing, generated cases, coverage and contracts.
 
 **Remove key** disables the AI commands. Revoke a compromised key separately at OpenAI. **Erase my workspace** removes stored files, directories, credentials and connections. Rate counters and provider backups may outlive deletion.
 

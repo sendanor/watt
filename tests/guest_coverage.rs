@@ -183,6 +183,56 @@ fn compiler_source_lines() -> Result<()> {
         0,
         Host::Normal,
     )?;
+    let numbers = include_str!("../examples/contracts/numbers.watt");
+    let with_report = [tests.as_slice(), &["--report", "numbers.json"]].concat();
+    run(numbers, &with_report, 0, Host::Normal)?;
+    run(
+        &numbers.replace("integer-divide-by-zero", "unknown"),
+        &tests,
+        2,
+        Host::Normal,
+    )?;
+    run(
+        &numbers.replace("$zero", "$negative"),
+        &tests,
+        2,
+        Host::Normal,
+    )?;
+    run(
+        &numbers.replace("nan:0x400001", "nope"),
+        &tests,
+        2,
+        Host::Normal,
+    )?;
+    run(
+        &numbers.replace("$negative", "$name#%@"),
+        &tests,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        &numbers.replace("$negative", &("$".to_owned() + &"a".repeat(504))),
+        &tests,
+        2,
+        Host::Normal,
+    )?;
+    let named = r#"(interface $A (func $div (param i32 i32) (result i32)))
+        (test-suite $T (target $A)
+          (test $div $zero (args 8 0) (expect (trap integer-divide-by-zero)))
+          (test $div (args 1 1) (expect 1)))"#;
+    let combined_numbers = [with_report.as_slice(), &["--suite", "named.watt"]].concat();
+    for (spec, status) in [
+        (named.to_owned(), 0),
+        (named.replace("8 0", "7 0"), 2),
+        (
+            named.replace("integer-divide-by-zero", "integer-overflow"),
+            2,
+        ),
+        (named.replace("(trap integer-divide-by-zero)", "0"), 2),
+    ] {
+        fs::write(dir.0.join("named.watt"), spec)?;
+        run(numbers, &combined_numbers, status, Host::Normal)?;
+    }
     let external = include_str!("../examples/agent/checks.watt");
     run(external, &tests, 0, Host::Normal)?;
     run(external, &build, 2, Host::Normal)?;

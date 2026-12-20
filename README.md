@@ -143,7 +143,7 @@ cd /home/watt/examples/agent
 test checks.watt --impl math.watt
 ```
 
-Try changing `i32.add` to `i32.sub` in `math.watt`. Run the same command to see both tests fail. The [guest test format](bootstrap/compatibility.md#combined-tests) supports integer inputs and one expected integer result.
+Try changing `i32.add` to `i32.sub` in `math.watt`. Run the same command to see both tests fail. The [guest test format](bootstrap/compatibility.md#combined-tests) supports integers, floating-point values and expected Wasm traps.
 
 To run the tests in a module **and** the separate file, use `test math.watt --suite checks.watt`. Try it with Studio’s starter module from the same directory.
 
@@ -152,6 +152,16 @@ test /home/add.watt --suite checks.watt
 ```
 
 You should see three passing tests with an unmodified starter file. Identical cases run once. Conflicting expectations stop the build.
+
+## Test a boundary case
+
+Give a case a name so you can recognize it in the output. This test passes only when division by zero raises the expected Wasm trap.
+
+```watt
+(test $zero (args 8 0) (expect (trap integer-divide-by-zero)))
+```
+
+Try the [complete example](examples/contracts/numbers.watt) in Studio. From `/home`, run `library install watt/examples/contracts/numbers.watt`, then `test /home/watt/examples/contracts/numbers.watt`. Look for `PASS test_div@zero`. Change the second argument to `1` and save. The division now returns normally and the test fails.
 
 ## See which lines ran
 

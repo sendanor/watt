@@ -177,3 +177,30 @@ assert.equal(report.minimum, 100);
 assert.equal(report.suite_sha256, require("node:crypto").createHash("sha256").update(read("all.wasm")).digest("hex"));
 JS
 echo "Verified C3 coverage metadata and replay with C0."
+
+# Compare numeric reports without rounding f64 payloads through JavaScript.
+cp examples/contracts/numbers.watt "$work/"
+"$watt" test --emit-wasm "$work/numbers.watt" -o "$work/native-numbers.wasm" --report "$work/native-numbers.json"
+guest c3 test --emit-wasm numbers.watt -o cases.wasm --module numbers.wasm --report numbers.json
+validate "$work/cases.wasm"
+for suite in native-numbers cases; do
+    "$watt" test "$work/$suite.wasm" --target "$work/numbers.wasm" > "$work/$suite.log"
+done
+cmp "$work/native-numbers.log" "$work/cases.log"
+node - "$work" <<'JS'
+const assert = require("node:assert/strict");
+const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
+const tests = name => JSON.parse(read(name), (_, value, ctx) =>
+    typeof value === "number" ? BigInt(ctx.source) : value).tests;
+const native = tests("native-numbers.json");
+const guest = tests("numbers.json");
+assert.equal(guest.length, 7);
+for (const [i, test] of guest.entries()) {
+    assert.equal(test.id, native[i].export);
+    for (const key of ["target", "span", "args", "expect", "trap", "result", "params"])
+        assert.deepEqual(test[key], native[i][key]);
+}
+const mod = new WebAssembly.Module(read("numbers.wasm"));
+assert.deepEqual(WebAssembly.Module.customSections(mod, "watt.tests.v1"), []);
+JS
+echo "Verified C3 test labels, float bits and trap expectations against C0."

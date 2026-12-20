@@ -1,8 +1,10 @@
 //! Run untrusted WATT output on hosts that cannot instantiate dynamic Wasm.
 //! The Worker creates a new interpreter instance per request. No host imports.
 mod candidate;
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use wasmi::core::TrapCode;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, Val};
 
 thread_local! {
@@ -21,33 +23,73 @@ pub extern "C" fn prepare(size: usize) -> *mut u8 {
     })
 }
 
-// Accept the canonical integer-suite metadata written by both compilers.
-// Never silently drop requirements that this interpreter cannot enforce.
-fn minimum(module: &Module) -> Result<Option<u8>, &'static str> {
+// A suite may request named Wasm traps. Resource limits, host errors and
+// traps during instantiation must never count as a successful test.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    effects: BTreeMap<String, IgnoredAny>,
+    samples: BTreeMap<String, IgnoredAny>,
+    #[serde(deserialize_with = "read_traps")]
+    traps: BTreeMap<String, TrapCode>,
+    minimum: Option<u8>,
+}
+
+// Reject duplicate keys before a JSON map can overwrite an expectation.
+fn read_traps<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, TrapCode>, D::Error> {
+    struct Traps;
+    impl<'de> Visitor<'de> for Traps {
+        type Value = BTreeMap<String, TrapCode>;
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fmt.write_str("a test export to trap name map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut traps = BTreeMap::new();
+            while let Some((name, value)) = map.next_entry::<String, String>()? {
+                let trap = match value.as_str() {
+                    "integer-divide-by-zero" => TrapCode::IntegerDivisionByZero,
+                    "integer-overflow" => TrapCode::IntegerOverflow,
+                    "invalid-conversion" => TrapCode::BadConversionToInteger,
+                    "out-of-bounds" => TrapCode::MemoryOutOfBounds,
+                    "unreachable" => TrapCode::UnreachableCodeReached,
+                    _ => return Err(A::Error::custom("Unsupported expected trap")),
+                };
+                if name.len() > 512 || traps.len() >= 1024 || traps.insert(name, trap).is_some() {
+                    return Err(A::Error::custom("Invalid trap map"));
+                }
+            }
+            Ok(traps)
+        }
+    }
+    input.deserialize_map(Traps)
+}
+
+// Only the suite sets expectations. An independent target can raise the
+// coverage minimum, but cannot turn a failing call into a passing trap.
+fn policy(module: &Module, suite: bool) -> Result<Policy, Box<dyn std::error::Error>> {
     let mut sections = module
         .custom_sections()
         .filter(|section| section.name() == "watt.tests.v1");
     let Some(section) = sections.next() else {
-        return Ok(None);
+        return Ok(Policy::default());
     };
     if sections.next().is_some() {
-        return Err("Duplicate suite metadata");
+        return Err("Duplicate suite metadata".into());
     }
-    let raw = std::str::from_utf8(section.data()).map_err(|_| "Invalid suite metadata")?;
-    let value = raw
-        .strip_prefix(r#"{"effects":{},"traps":{},"samples":{},"minimum":"#)
-        .and_then(|v| v.strip_suffix('}'))
-        .ok_or("Unsupported suite metadata")?;
-    if value == "null" {
-        return Ok(None);
+    let policy: Policy = serde_json::from_slice(section.data())?;
+    if !policy.effects.is_empty() || !policy.samples.is_empty() || policy.minimum > Some(100) {
+        return Err("Unsupported suite metadata".into());
     }
-    let n = value
-        .parse::<u8>()
-        .map_err(|_| "Invalid coverage minimum")?;
-    if n > 100 || value != n.to_string() {
-        return Err("Invalid coverage minimum");
+    for name in policy.traps.keys() {
+        if !suite || module.get_export(name).is_none() {
+            return Err("Unknown trap test".into());
+        }
     }
-    Ok(Some(n))
+    Ok(policy)
 }
 
 // The -1 status asks the host for an instrumented build before any case runs.
@@ -66,11 +108,12 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
         } else {
             Some(Module::new(&engine, suite)?)
         };
-        let required = if let Some(tests) = &suite {
-            minimum(tests)?.max(minimum(&module)?)
-        } else {
-            None
-        };
+        let mut rules = Policy::default();
+        if let Some(tests) = &suite {
+            rules = policy(tests, true)?;
+            rules.minimum = rules.minimum.max(policy(&module, false)?.minimum);
+        }
+        let required = rules.minimum;
         if !coverage && required.is_some() {
             return Ok(None);
         }
@@ -79,6 +122,7 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
             &engine,
             &module,
             suite.as_ref(),
+            &rules,
             std::str::from_utf8(command).unwrap_or_default(),
             &mut hits,
         )?;
@@ -111,7 +155,7 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
         if suite.is_none() || hits.is_empty() {
             return Err("Missing coverage probes or suite".into());
         }
-        let measured = run(&engine, &copy, suite.as_ref(), "", &mut hits)?;
+        let measured = run(&engine, &copy, suite.as_ref(), &rules, "", &mut hits)?;
         if measured != actual {
             return Err("Instrumented results differ".into());
         }
@@ -149,6 +193,7 @@ fn run(
     engine: &Engine,
     module: &Module,
     suite: Option<&Module>,
+    rules: &Policy,
     command: &str,
     hits: &mut BTreeMap<u32, (String, bool)>,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -185,10 +230,13 @@ fn run(
                 .instantiate(&mut store, tests)?
                 .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
-            let verdict = match check.call(&mut store, ())? {
-                1 => "PASS",
-                0 => "FAIL",
-                _ => return Err("Invalid test result".into()),
+            let result = check.call(&mut store, ());
+            let verdict = match (rules.traps.get(name), result) {
+                (Some(expected), Err(e)) if e.as_trap_code() == Some(*expected) => "PASS",
+                (Some(_), Ok(_)) | (None, Ok(0)) => "FAIL",
+                (None, Ok(1)) => "PASS",
+                (None, Ok(_)) => return Err("Invalid test result".into()),
+                (_, Err(e)) => return Err(format!("Unexpected trap in {name}: {e}").into()),
             };
             // Host-side global reads also consume the bounded case budget.
             fuel = store

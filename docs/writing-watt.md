@@ -35,6 +35,8 @@ Check the actual build path. The current host assembles the embedded compiler di
       (else (local.get $available)))))
 ```
 
+Name a boundary case when its purpose is easy to miss. For example, `(test $unsigned_limit (args -1 8) (expect 8))` gives the last case a stable name. For [expected traps](../examples/contracts/numbers.watt), specify the exact Wasm trap and add a nearby input that returns normally.
+
 The last case checks unsigned comparison. The bit pattern of `-1` represents the largest unsigned `i32`. Save this example as `target/bounded.watt` after building the CLI. Run the checks below from the repository root.
 
 ```sh
