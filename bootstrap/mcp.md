@@ -37,7 +37,7 @@ For read-only access omit both flags. You can grant either flag independently. C
 Try this on a disposable disk. The [scripted client](../tests/mcp.cjs) performs the same round trip with no model or terminal tool.
 
 1. Call `list_files` and `read_source` for `src/main.watt` and `lib/math.watt`. Run `test` on the entry. Save `suite_sha256`.
-2. Call `preview_edit` with the library path, the disk revision and the full library text with `i32.add` changed to `i32.sub`. Read the diff and the separate changes to tests, contracts and coverage.
+2. Call `preview_edit` with the library path, the disk revision and the full library text with `i32.add` changed to `i32.sub`. Read the diff and the separate changes to tests, contracts, coverage limits and benchmark workloads. A change to a benchmark input appears in `changes.workloads` with both versions.
 3. Call `apply_edit` with the returned preview ID. Build and test the entry. The suite digest stays the same. Exit status 1 and `run.failures[0]` show that the test on line 5 expected 8 and got 2.
 4. Read the new revision. Preview and apply the original library text. Test again. Use `build` and pass its artifact ID to `get_artifact`. Decode the `wasm` field from base64. Its SHA-256 digest is the artifact ID.
 5. Restart with the same disk. Call `run` on `src/main.watt`. It prints 8.

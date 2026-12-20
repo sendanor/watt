@@ -14,7 +14,7 @@ const source = name => /\.watt?$/.test(name) && !/[\\:\x00-\x1f\x7f]/.test(name)
 const definitions = [
     ['list_files', 'List WAT and WATT source paths and the current disk revision.', 'read', []],
     ['read_source', 'Read UTF-8 source at a relative project path.', 'read', ['path']],
-    ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts and coverage before applying.', 'write', ['path', 'revision', 'text']],
+    ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts, coverage and workloads before applying.', 'write', ['path', 'revision', 'text']],
     ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
     ['build', 'Build a source entry. Keep its Wasm for get_artifact.', 'execute', ['path']],
     ['test', 'Run inline tests, optionally combined with an external suite.', 'execute', ['path'], ['suite']],
@@ -129,10 +129,10 @@ async function call(session, name, args, signal) {
             if (check.exitStatus) return check;
             const after = await cli(['review', input]);
             if (after.exitStatus) return after;
-            const previous = before.exitStatus ? {tests: [], contracts: [], coverage: null} : JSON.parse(before.stdout);
+            const previous = before.exitStatus ? {tests: [], contracts: [], coverage: null, workloads: []} : JSON.parse(before.stdout);
             const current = JSON.parse(after.stdout);
             const changes = {};
-            for (const key of ['tests', 'contracts', 'coverage']) {
+            for (const key of ['tests', 'contracts', 'coverage', 'workloads']) {
                 if (JSON.stringify(previous[key]) !== JSON.stringify(current[key])) {
                     changes[key] = {before: previous[key] ?? null, after: current[key]};
                 }

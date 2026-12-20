@@ -136,8 +136,12 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     if stacks.is_empty() {
         unavailable.push("cpu_samples");
     }
+    let wasm_sha256 = sha(&bytes);
     if let Some(file) = &o.pprof {
-        write(file, &pprof::encode(&sites, &stacks))?;
+        write(
+            file,
+            &pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable),
+        )?;
     }
     let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":PERIOD_US,
         "sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
@@ -145,11 +149,15 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
         "sampled_ns":sampling,"sampled_ratio":sampling.map(|s|s as f64/plain as f64)});
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
-    o.print(&json!({"wasm_sha256":sha(&bytes),"instrumented_sha256":sha(&copy),"export":name,"results":results,
+    o.print(&json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,"results":results,
         "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
     if !o.json {
         println!("{name} results={results:?} instructions={instructions} growth_bytes={} timing={timing}",pages*65536);
-        println!("CPU samples={} unattributed={unattributed}", stacks.len());
+        if stacks.is_empty() {
+            println!("CPU samples unavailable");
+        } else {
+            println!("CPU samples={} unattributed={unattributed}", stacks.len());
+        }
         for s in &sites {
             println!(
                 "{}:{}:{} {} @{} hits={} exclusive={} inclusive={} growth_pages={:?}",

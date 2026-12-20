@@ -1,0 +1,60 @@
+#!/bin/sh
+# Optional end-to-end check with Google's pprof reader. The regular Cargo
+# tests check the wire data against JSON without requiring Go.
+set -eu
+cd "$(dirname "$0")/.."
+watt=${WATT:-target/debug/watt}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Some distributions ship the Go sources without the pprof executable.
+# Build that bundled command offline and keep the cache in the temporary tree.
+if [ -z "${PPROF:-}" ] && ! go tool | grep -qx pprof; then
+    PPROF="$work/pprof"
+    CGO_ENABLED=0 GOPROXY=off GOTOOLCHAIN=local GOCACHE="$work/cache" go build -o "$PPROF" cmd/pprof
+fi
+pprof() {
+    if [ -n "${PPROF:-}" ]; then
+        "$PPROF" "$@"
+    else
+        go tool pprof "$@"
+    fi
+}
+
+source=examples/measure/profile.watt
+"$watt" build "$source" -o "$work/plain.wasm"
+"$watt" profile "$source" --iterations 4 --report "$work/run.json" --pprof "$work/run.pb" > /dev/null
+"$watt" profile "$source" --no-sampling --pprof "$work/counts.pb" > /dev/null
+
+# Check the reader's default selection and the attribution it displays.
+pprof -top -lines "$work/counts.pb" > "$work/counts"
+grep '^Type: instructions' "$work/counts"
+grep 'cpu_samples' "$work/counts"
+pprof -top -lines -sample_index=instructions "$work/run.pb" > "$work/instructions"
+grep 'sum examples/measure/profile.watt:10' "$work/instructions"
+pprof -top -lines -unit=bytes -sample_index=growth "$work/run.pb" > "$work/growth"
+grep '262144B.*grow examples/measure/profile.watt:5' "$work/growth"
+pprof -top -lines "$work/run.pb" > "$work/default"
+
+node - "$work" <<'JS'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const read = file => fs.readFileSync(process.argv[2] + '/' + file);
+const report = JSON.parse(read('run.json'));
+const digest = require('node:crypto').createHash('sha256').update(read('plain.wasm')).digest('hex');
+const top = read('default').toString();
+assert.equal(report.wasm_sha256, digest);
+assert(top.includes(digest));
+assert.equal(report.instructions, 40000032);
+assert.equal(report.growth_bytes, 262144);
+if (report.cpu.samples) {
+    assert.match(top, /^Type: samples/m);
+    assert(top.includes('of ' + report.cpu.samples + ' total'));
+    if (report.sites.some(site => site.name === 'sum' && site.exclusive > 0)) {
+        assert.match(top, /sum examples\/measure\/profile\.watt:/);
+    }
+} else {
+    assert.match(top, /^Type: instructions/m);
+    assert(top.includes('cpu_samples'));
+}
+JS
+echo "PASS pprof source attribution and counter-only fallback"

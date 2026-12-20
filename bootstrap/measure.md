@@ -87,12 +87,26 @@ The CLI builds the ordinary module, adds counters to a private copy and checks t
 | Instructions | `hits` counts executions of each mapped operator, excluding `else` and `end` delimiters and compiler-generated guard wrappers. The counters also see a module start function. Instruction costs vary. |
 | Memory | At `memory.grow`, `hits` counts attempts and `growth_pages` measures the actual size difference. A failed request adds zero pages. Other sites have null growth. Allocation counts, allocated bytes, live and peak live bytes and host memory are unavailable. |
 
-Use `--no-sampling` for counters only. A disabled sampler or a run too short to sample marks CPU samples unavailable. Both commands support `--json` on standard output and `--report FILE` for JSON on disk. Optional pprof output uses the [uncompressed profile format](https://github.com/google/pprof/blob/main/proto/profile.proto). With Go's pprof installed, try the following.
+Use `--no-sampling` for counters only. A disabled sampler or a run too short to sample marks CPU samples unavailable. Both commands support `--json` on standard output and `--report FILE` for JSON on disk.
+
+## Read a pprof report
+
+The optional `--pprof` file uses the [uncompressed profile format](https://github.com/google/pprof/blob/main/proto/profile.proto). Each mapped location records a Wasm byte offset, function, source file, line and byte column. Profile comments identify the production Wasm by SHA-256 and list unavailable measurements.
+
+The default view shows CPU samples when the runtime captured a stack. With `--no-sampling` or no samples, the default switches to instructions and the profile omits the CPU column. A zero in the growth column means the program did not grow memory at that site.
+
+Run these commands from the same directory as the profile command so pprof can find the WATT source.
 
 ```sh
-go tool pprof -top -sample_index=samples target/profile.pb
-go tool pprof -top -sample_index=instructions target/profile.pb
-go tool pprof -top -sample_index=growth target/profile.pb
+go tool pprof -top -lines target/profile.pb
+go tool pprof -list=sum -sample_index=instructions target/profile.pb
+go tool pprof -top -lines -unit=bytes -sample_index=growth target/profile.pb
 ```
+
+In the four-call example, the loop body runs four million times. The growth view attributes 262,144 bytes to `grow` on line 5. Pprof may warn that the main binary filename is unavailable. The embedded source locations still work.
+
+Run `scripts/pprof.sh` for an independent read of sampled and counter-only profiles. It uses `go tool pprof` or builds the reader offline from the Go distribution’s bundled sources. You can also set `PPROF` to a standalone pprof executable. The Rust integration tests decode the exported records and compare them with JSON without requiring Go.
+
+## Profiling limits
 
 Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. The separate typed guest frontend and arbitrary prebuilt binaries lack these source maps. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and 500 million fuel units per run. Both tools use the host's 16 MiB linear memory limit.

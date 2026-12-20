@@ -128,8 +128,20 @@ test('scopes, review, stale writes and cancellation preserve disk bytes', async 
     const preview = await call('preview_edit',{revision,path:main,text:revised});
     assert.deepEqual(Object.keys(preview.changes),['tests','contracts','coverage']);
     assert.equal(preview.changes.coverage.after,100);
+    // A changed benchmark argument is a workload edit, even when neither
+    // the executable body nor the correctness tests change.
+    const benchmark = 'square.watt';
+    cli('put', disk, benchmark, 'examples/measure/square.watt');
+    const original = await call('read_source', {path:benchmark});
+    const workload = await call('preview_edit', {path:benchmark, revision:original.revision,
+        text:original.text.replace('(benchmark "small" (args 42) (expect 1764)',
+            '(benchmark "small" (args 2) (expect 4)')});
+    assert.deepEqual(Object.keys(workload.changes), ['workloads']);
+    assert.match(workload.changes.workloads.before[0][2], /args 42/);
+    assert.match(workload.changes.workloads.after[0][2], /args 2/);
+    assert.deepEqual(await call('read_source',{path:benchmark}),original);
     cli('put',disk,'other.watt','examples/contracts/clamp.watt');
-    assert.match(await call('apply_edit',{preview:preview.preview},true),/Stale/);
+    assert.match(await call('apply_edit',{preview:workload.preview},true),/Stale/);
     assert.match(await call('preview_edit',{path:main,revision,text},true),/Stale/);
     cli('put',disk,'bounds.watt','examples/contracts/clamp-tests.watt');
     assert.equal((await call('test',{path:'other.watt',suite:'bounds.watt'})).run.coverage.covered,3);

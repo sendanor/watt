@@ -314,6 +314,22 @@ fn rejects_bad_declarations_and_conflicting_options() {
     p.cli(&["bench", "suite.watt", "--target", "profile.watt"], 2);
     p.cli(&["bench", "profile.watt"], 2);
     p.cli(&["profile", "profile.watt", "--iterations", "101"], 2);
+    // A report must not imply that export succeeded if the destination
+    // cannot be written. A directory is invalid even for a privileged user.
+    let log = p.cli(
+        &[
+            "profile",
+            "profile.watt",
+            "--no-sampling",
+            "--pprof",
+            ".",
+            "--report",
+            "missing.json",
+        ],
+        2,
+    );
+    assert!(log.contains("write ."));
+    assert!(!p.0.join("missing.json").exists());
     p.cli(&["profile", "square.watt", "--invoke", "square"], 2);
     p.put(
         "trap.wat",
@@ -321,6 +337,119 @@ fn rejects_bad_declarations_and_conflicting_options() {
     );
     p.cli(&["profile", "trap.wat", "--report", "trap.json"], 2);
     assert!(!p.0.join("trap.json").exists());
+}
+
+// Read the subset of profile.proto emitted by the CLI. This decoder only
+// needs single-byte tags, unsigned varints and length-delimited fields.
+#[derive(Default)]
+struct Fields<'a> {
+    numbers: std::collections::BTreeMap<u8, Vec<u64>>,
+    data: std::collections::BTreeMap<u8, Vec<&'a [u8]>>,
+}
+
+fn fields(bytes: &[u8]) -> Fields<'_> {
+    let mut out = Fields::default();
+    let mut input = wasmparser::BinaryReader::new(bytes, 0);
+    while !input.eof() {
+        let key = input.read_u8().unwrap();
+        let tag = key >> 3;
+        match key & 7 {
+            0 => out
+                .numbers
+                .entry(tag)
+                .or_default()
+                .push(input.read_var_u64().unwrap()),
+            2 => {
+                let len = input.read_var_u32().unwrap();
+                out.data
+                    .entry(tag)
+                    .or_default()
+                    .push(input.read_bytes(len as usize).unwrap());
+            }
+            _ => panic!("unsupported pprof wire type"),
+        }
+    }
+    out
+}
+
+fn check_pprof(bytes: &[u8], report: &Value) {
+    let profile = fields(bytes);
+    let string = |id: u64| std::str::from_utf8(profile.data[&6][id as usize]).unwrap();
+    assert_eq!(string(0), "");
+    let comments = profile.numbers[&13]
+        .iter()
+        .map(|&id| string(id))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(comments.contains(report["wasm_sha256"].as_str().unwrap()));
+    for key in report["unavailable"].as_array().unwrap() {
+        assert!(comments.contains(key.as_str().unwrap()));
+    }
+    let stacks = report["cpu"]["stacks"].as_array().unwrap();
+    let mut types = vec![("instructions", "count"), ("growth", "bytes")];
+    let default = if stacks.is_empty() {
+        "instructions"
+    } else {
+        types.push(("samples", "count"));
+        "samples"
+    };
+    assert_eq!(string(profile.numbers[&14][0]), default);
+    let actual = profile.data[&1]
+        .iter()
+        .map(|ty| {
+            let ty = fields(ty);
+            (string(ty.numbers[&1][0]), string(ty.numbers[&2][0]))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, types);
+    let funcs = profile.data[&5]
+        .iter()
+        .map(|b| {
+            let f = fields(b);
+            (
+                f.numbers[&1][0],
+                (string(f.numbers[&2][0]), string(f.numbers[&4][0])),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let sites = report["sites"].as_array().unwrap();
+    let records = &profile.data[&2];
+    assert_eq!(records.len(), sites.len() + stacks.len());
+    let mut locations = vec![];
+    for (i, s) in sites.iter().enumerate() {
+        let loc = fields(profile.data[&4][i + 1]);
+        let id = loc.numbers[&1][0];
+        locations.push(id);
+        assert_eq!(loc.numbers[&3][0], s["offset"]);
+        let line = fields(loc.data[&4][0]);
+        let (name, file) = funcs[&line.numbers[&1][0]];
+        assert_eq!(name, s["name"]);
+        assert_eq!(file, s["file"]);
+        assert_eq!(line.numbers[&2][0], s["line"]);
+        assert_eq!(line.numbers[&3][0], s["column"]);
+        let sample = fields(records[i]);
+        assert_eq!(sample.numbers[&1], [id]);
+        let expected = [
+            s["hits"].as_u64().unwrap(),
+            65536 * s["growth_pages"].as_u64().unwrap_or(0),
+            0,
+        ];
+        assert_eq!(sample.numbers[&2], expected[..types.len()]);
+    }
+    for (record, stack) in records[sites.len()..].iter().zip(stacks) {
+        let s = fields(record);
+        let mut frames = stack
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_u64().map_or(1, |i| locations[i as usize]))
+            .collect::<Vec<_>>();
+        if frames.is_empty() {
+            frames.push(1);
+        }
+        assert_eq!(s.numbers[&1], frames);
+        assert_eq!(s.numbers[&2], [0, 0, 1]);
+    }
 }
 
 #[test]
@@ -374,17 +503,9 @@ fn cpu_stacks_growth_and_original_bytes() {
     for s in sites {
         assert!(s["inclusive"].as_u64() >= s["exclusive"].as_u64());
     }
-    let pb = p.read("hot.pb");
-    for name in [
-        "instructions",
-        "growth",
-        "samples",
-        "profile.watt",
-        "sum",
-        "grow",
-    ] {
-        assert!(pb.windows(name.len()).any(|s| s == name.as_bytes()));
-    }
+    check_pprof(&p.read("hot.pb"), &r);
+    let log = p.cli(&["profile", "profile.watt", "--iterations", "4"], 0);
+    assert!(log.contains("CPU samples"));
     p.cli(&["build", "profile.watt", "-o", "again.wasm"], 0);
     assert_eq!(p.read("prod.wasm"), p.read("again.wasm"));
 }
@@ -437,6 +558,7 @@ fn maps_linking_expansion_guards_and_failed_growth() {
             "counts.pb",
         ],
     );
+    check_pprof(&p.read("counts.pb"), &r);
     assert_eq!(r["results"][0], -1);
     assert!(r["sites"]
         .as_array()

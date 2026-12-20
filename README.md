@@ -98,10 +98,10 @@ Run the [square benchmark](examples/measure/square.watt), then profile a [loop t
 
 ```sh
 target/debug/watt bench examples/measure/square.watt --report target/bench.json
-target/debug/watt profile examples/measure/profile.watt --report target/profile.json
+target/debug/watt profile examples/measure/profile.watt --report target/profile.json --pprof target/profile.pb
 ```
 
-The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. See [benchmarks and profiles](bootstrap/measure.md) to compare implementations, change a time limit or open a profile in pprof.
+The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. With Go’s pprof installed, run `go tool pprof -top -lines target/profile.pb`. The [measurement guide](bootstrap/measure.md) shows how to compare implementations and inspect memory growth.
 
 ## Read and edit source
 
@@ -148,7 +148,7 @@ Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits.
 
-WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) distinguishes implemented milestones from future proposals.
+WATT is experimental. Check [what this checkout supports](bootstrap/milestones.md) and the [public roadmap](https://wattlang.site/docs/mvp).
 
 ## License
 
