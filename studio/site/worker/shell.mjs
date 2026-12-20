@@ -143,6 +143,10 @@ export async function shell(env, owner, body, modules) {
           );
           return { ...result, ...(await operate(env, owner, op, { path, revision }, modules)) };
         }
+        if (op === "explain") {
+          requireInput(!args[5], "Use --mcp-port in a local shell. Studio uses your profile.");
+          requireInput(Object.hasOwn(files, pathOf(resolve(name))), "Source file not found.");
+        }
         if (op === "index") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           return { ...result, output: indexSources(modules, disk, cwd, args) };

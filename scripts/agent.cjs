@@ -363,9 +363,11 @@ async function mcp(host,port,name,args) {
 // Only an explicit user command may request a paid explanation. Generated
 // actions still go through the read-only allowlist in tool().
 async function explain(argv,host) {
-    const {values,positionals}=parseArgs({args:argv,allowPositionals:true,options:{
+    const {values,positionals,tokens}=parseArgs({args:argv,allowPositionals:true,tokens:true,options:{
         'mcp-port':{type:'string'},lines:{type:'string'},question:{type:'string'},json:{type:'boolean'}
     }});
+    for (const key of Object.keys(values))
+        assert(values[key]!=='' && tokens.filter(t=>t.name===key).length===1,'Invalid or repeated --'+key);
     const port=Number(values['mcp-port']??host.env.WATT_MCP_PORT);
     assert(Number.isInteger(port)&&port>0&&port<=65535&&positionals.length===1,
         'Expected one source path and --mcp-port or WATT_MCP_PORT');

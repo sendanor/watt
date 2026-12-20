@@ -326,7 +326,8 @@ exit
         shell(&p, &["cd", "../outside"], 2);
         shell(&p, &["cd", "missing/.."], 2);
         shell(&p, &["mkdir", "main.watt"], 2);
-        shell(&p, &["explain", "main.watt"], 2);
+        assert!(shell(&p, &["explain", "main.watt"], 2).contains("--ai-command explain"));
+        assert!(shell(&p, &["open", "main.watt"], 2).contains("unsupported host capability"));
         shell(&p, &["library", "projects"], 0);
         shell(&p, &["library", "install", "watt/examples/link"], 0);
         shell(&p, &["library", "install", "watt/examples/link"], 2);

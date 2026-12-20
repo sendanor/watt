@@ -918,9 +918,14 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
     },
   );
   const [, ...explain] = (
-    await cmd("explain a.watt --lines 2-3 --question 'why?'")
+    await cmd("explain main.watt --lines 2-3 --question 'why?'")
   ).intent;
+  assert.deepEqual(explain, ["main.watt", "2-3", "why?", "text", ""]);
   assert.equal(agentArgs("explain", explain, resolve, "").question, "why?");
+  assert.match((await cmd("explain --mcp-port 123")).error, /local shell/);
+  assert.match((await cmd("explain missing.watt")).error, /not found/);
+  assert((await cmd("explain --json --json")).error);
+  assert((await cmd("explain a.watt b.watt")).error);
   assert.equal(
     agentArgs("optimize", [], resolve, "main.watt").path,
     "main.watt",
@@ -1057,6 +1062,9 @@ test("previously pinned tools retain only the original two compiler grants", () 
   profile.shell = "";
   assert.deepEqual(plan("index a.watt").calls, [
     [3, ["index", "text", ".", "a.watt"]],
+  ]);
+  assert.deepEqual(plan("explain --json --lines 1").calls, [
+    [3, ["explain", "main.watt", "1", "", "json", ""]],
   ]);
   profile.shell = oldShell;
   profile.repl = true;
@@ -1254,6 +1262,49 @@ test("shared WATT CLI builds and tests programs, preserving disk artifacts acros
       "out.wasm",
     ),
   );
+});
+
+test("WATT explains only the saved selection with no implicit model call or draft", async () => {
+  const user = "excerpts";
+  const path = "src/demo.watt";
+  const local = (action, params) => post({ action, ...params }, user);
+  const source = "private\n(func $bad\nλ\r\n\t\n";
+  await local("write_source", { path, source, revision: 0 });
+  const before = await local("workspace");
+  assert.equal(before.revision, 1);
+  const raw = "watt explain --lines=2 --question 'Why?' --json";
+  const command = await local("shell", { raw, current: path, revision: 1 });
+  assert.deepEqual(command.intent, ["explain", "/home/" + path, "2", "Why?", "json", ""]);
+  const opts = agentArgs("explain", command.intent.slice(1), (file) => file.slice(6), "");
+  assert.equal(opts.path, path);
+  assert((await local("explain", { ...opts, revision: 1 })).error);
+  const sent = [];
+  const send = async (prompt) => {
+    sent.push(prompt);
+    return "Incomplete declaration.";
+  };
+  const explain = (params) =>
+    author(env.DB, user, { action: "explain", revision: 1, ...opts, ...params }, modules, send);
+  const report = await explain();
+  assert.deepEqual(JSON.parse(report.output), {
+    path, revision: "1", lines: "2-2", explanation: "Incomplete declaration.",
+  });
+  assert(!report.source);
+  assert.equal(sent.length, 1);
+  assert(!sent[0].includes("private") && !sent[0].includes("λ"));
+  assert.deepEqual(JSON.parse(sent[0].slice(sent[0].indexOf("{"))), {
+    question: "Why?", first: 2, snippet: "(func $bad",
+  });
+  await explain({ lines: "2-3", question: "Mitä?\nNext" });
+  assert.deepEqual(JSON.parse(sent[1].slice(sent[1].indexOf("{"))), {
+    question: "Mitä?\nNext", first: 2, snippet: "(func $bad\nλ\r",
+  });
+  for (const lines of ["", "2\0-3", "01", "0", "1-", "4", "2-6", 2, null])
+    await assert.rejects(explain({ lines }));
+  for (const params of [{ revision: 0 }, { use: ["add.watt"] }, { suite: "main.watt" }, { question: "\\".repeat(4100) }])
+    await assert.rejects(explain(params));
+  assert.equal(sent.length, 2);
+  assert.deepEqual(await local("workspace"), before);
 });
 
 test("profile agents explain unfinished excerpts, test drafts, preserve files and withhold settings from MCP", async () => {

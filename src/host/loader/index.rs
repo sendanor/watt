@@ -1,7 +1,7 @@
 //! Grant the checker just the selected files. Give each index worker a
 //! single source, no stdin and a private stdout until all checks pass.
 use super::{compile_private, execute, resolve, Disk, Mount, Role, Workspace};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -71,19 +71,10 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
         let mut input = Disk::new(Path::new(""));
         input.insert("source.wasm", disk.get("source.wasm")?.to_vec())?;
         input.insert(file, bytes.to_vec())?;
-        let (status, child) = execute(
-            "source.wasm".as_ref(),
-            &args,
-            Workspace::Image(input),
-            Role::Record,
-            None,
-        )?;
+        let (status, record) = super::record(input, &args)?;
         if status != 0 {
             return Ok(status.into());
         }
-        let record = child
-            .and_then(|m| m.capture)
-            .context("missing index record")?;
         ensure!(parts.len() + record.len() <= 4 << 20, "index exceeds 4 MiB");
         parts.extend(record);
         if mode != "list" {

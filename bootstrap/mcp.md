@@ -52,7 +52,7 @@ Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.wa
 | Read | `read_source` | `path` | Source text and revision |
 | Read | `review` | `path` | [Implementation digest and acceptance rules](source-tools.md#review-test-changes) |
 | Read | `query` | `path`, optional `symbol` and `select` | [Syntax snapshot or selected field](source-tools.md#preview-a-precise-change) |
-| Explain | `explain` | `path`, optional `lines` and `question` | Model explanation of raw text at the selected revision |
+| Explain | `explain` | `path`, optional `lines`, `question` and `revision` | Model explanation of raw text at the selected revision |
 | Write | `preview_edit` | `path`, `revision`, `text` | Checked replacement or new file, diff and single-use preview ID |
 | Write | `apply_edit` | `preview` | Save the latest preview for this session |
 | Execute | `build` | `path` | Build status, size and artifact ID |
@@ -84,7 +84,7 @@ The [optional WATT authoring agent](agent.md#choose-a-provider) can connect to t
 
 ## Explain code without compiling it
 
-The server owner grants explanations separately from read, write and execution. This lets a client send selected text to the owner's provider and consume the owner's quota. Use a dedicated process for each trusted client. The authoring agent's two-tool allowlist stays unchanged.
+The server owner grants explanations separately from read, write and execution. This lets a client send selected text to the owner's provider and consume the owner's quota. Use a dedicated process for each trusted client. Model-generated actions cannot request explanations.
 
 For an offline check, start with the example disk above and configure the same private `WATT_MCP_TOKEN` in two terminals. Use the [HTTP setup](#connect-over-streamable-http) for token requirements. In the first terminal, run the server with a small process-wide budget.
 
@@ -103,9 +103,18 @@ target/debug/watt explain src/main.watt --lines 5 --json
 
 `echo` shows the exact prompt offline. Restart the server with `--allow-ai codex` or `--allow-ai openai` for an answer. Configure [provider credentials](ai.md#choose-a-provider) only on the server. An MCP client can also call `explain` over stdio with the same grant and no HTTP setup.
 
+To reach the same server from a [WATT shell](ai.md#explain-selected-lines), use the same disk and grant just the explanation command. The disk must contain `watt.wasm`. Set `WATT_MCP_PORT` and `WATT_MCP_TOKEN` on the host.
+
+```sh
+target/debug/watt run --shell --disk my-disk --allow-ai mcp --ai-command explain \
+  watt.wasm -- explain src/main.watt --lines 2-5 --mcp-port 8787 --json
+```
+
+The guest can omit `--mcp-port` or confirm the host port. Only the host chooses the loopback destination and attaches the token. The shell sends a path, range, question and disk revision to the server. An MCP client may also supply `revision` from `list_files`. A stale revision fails before a provider call. Publish any pending disk edits before requesting a server explanation.
+
 The tool reads raw UTF-8 from the disk snapshot. It skips source validation, linking, execution and edits. The provider receives only a fixed instruction, the optional question, first line number and selected text. Treat comments as potentially hostile and model output as untrusted. Lines start at 1. Supply a single number or an inclusive range as a string. Omitting `--lines` selects the whole file. The encoded prompt must fit in 8,192 bytes.
 
-The CLI prints the explanation or, with `--json`, an object with four string fields. `path` is relative, `revision` identifies the snapshot, `lines` is the normalized range and `explanation` is the answer. `--mcp-port` overrides `WATT_MCP_PORT`. The CLI only connects to IPv4 loopback. Missing permission, an invalid range, timeout or provider failure returns exit 2. Run `watt explain --help` for usage.
+The native CLI prints the explanation or, with `--json`, an object with four string fields. `path` is relative, `revision` identifies the snapshot, `lines` is the normalized range and `explanation` is the answer. On the native CLI, `--mcp-port` overrides `WATT_MCP_PORT`. The CLI only connects to IPv4 loopback. Missing permission, an invalid range, timeout or provider failure returns exit 2. Run `watt explain --help` for usage.
 
 The default limit is ten valid requests across all sessions per server process. Failed or cancelled provider calls count. Reconnecting does not reset the limit. No quota check can reverse charges for a request already sent.
 

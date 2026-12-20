@@ -1,23 +1,30 @@
 // Studio sends only the named inputs, never a disk snapshot, to the provider.
 import { DiskError, snapshot } from "./disk.mjs";
-import { ask, compile, invoke } from "./wasm.mjs";
+import { ask, compile, invoke, executeWasi } from "./wasm.mjs";
 import { build, compiler, cover } from "./toolset.mjs";
 
 function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
 }
-function excerpt(source, range) {
-  if (!range) return source;
-  const lines = source.split("\n");
-  const match = /^(\d+)-(\d+)$/.exec(range);
+
+// Only the bundled selector can prepare a billable request. Its scratch
+// disk contains exactly the selected text and the user's question.
+function excerpt(modules, input, question, lines) {
   requireInput(
-    match && +match[1] > 0 && +match[2] >= +match[1] && +match[2] <= lines.length,
-    "Use --lines FIRST-LAST within the file.",
+    lines === undefined || (typeof lines === "string" && lines.length > 0 && lines.length <= 32 && !lines.includes("\0")),
+    "Invalid source line range.",
   );
-  return lines.slice(+match[1] - 1, +match[2]).join("\n");
+  try {
+    const args = ["source.wasm", "explain", "input", lines ?? "", "question"];
+    const { output } = executeWasi(modules.source, args, { input, question }, "", null, { outputs: [] });
+    const split = output.indexOf("\n");
+    return { lines: output.slice(0, split), prompt: output.slice(split + 1) };
+  } catch (e) {
+    throw new DiskError(e.message);
+  }
 }
 
-// TODO(portability): Share a WATT authoring command with the native agent.
+// TODO(portability): Share WATT generation and optimization with the native agent.
 // Keep network permission on the host and refuse writes from model output.
 export async function author(db, owner, body, modules, send) {
   const { files, revision } = await snapshot(db, owner);
@@ -31,8 +38,14 @@ export async function author(db, owner, body, modules, send) {
     requireInput(typeof name === "string" && Object.hasOwn(files, name), "Source file not found.");
     return files[name];
   };
-  const explain = action === "explain",
-    optimize = action === "optimize";
+  if (action === "explain") {
+    requireInput(!use.length && suite === undefined, "Explain accepts a single source.");
+    const selection = excerpt(modules, read(path), question, lines);
+    const explanation = await ask(modules.ask, selection.prompt, send);
+    const report = { path, revision: String(revision), lines: selection.lines, explanation };
+    return { output: body.json === true ? JSON.stringify(report) : explanation };
+  }
+  const optimize = action === "optimize";
   if (action === "generate")
     requireInput(
       question.trim() && typeof path === "string" && !Object.hasOwn(files, path),
@@ -41,13 +54,12 @@ export async function author(db, owner, body, modules, send) {
   const context = {
     task: question,
     path,
-    source: explain ? excerpt(read(path), lines) : optimize ? read(path) : undefined,
+    source: optimize ? read(path) : undefined,
     libraries: use.map((name) => ({ name, source: read(name) })),
     checks: suite ? read(suite) : undefined,
   };
-  const instruction = explain
-    ? "Explain the WATT excerpt as written, even if unfinished. Do not edit or execute it."
-    : "Return only one complete WATT module in WebAssembly Text syntax, without markdown. Preserve exports and inline (test (args ...) (expect ...)) declarations. " +
+  const instruction =
+    "Return only one complete WATT module in WebAssembly Text syntax, without markdown. Preserve exports and inline (test (args ...) (expect ...)) declarations. " +
       (optimize
         ? "Reduce work without changing behavior."
         : "Implement the requested task. Include inline tests.");
@@ -57,7 +69,6 @@ export async function author(db, owner, body, modules, send) {
     "Agent input exceeds 8 KiB. Select fewer lines or files.",
   );
   const output = await ask(modules.ask, prompt, send);
-  if (explain) return { output };
   const source =
     output
       .trim()

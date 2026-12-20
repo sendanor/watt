@@ -4,7 +4,7 @@ Use the [example command](../examples/ask.watt) to send one line of UTF-8 text a
 
 ## Try it offline
 
-Build the [CLI](seed.md#build-c0) and put Node.js 24 on the host's trusted PATH.
+Build the [CLI](seed.md#build-c0). The offline echo provider runs in the local host. Install Node.js 24 on the host's trusted PATH for OpenAI, Codex or MCP.
 
 ```sh
 watt=target/debug/watt
@@ -74,6 +74,21 @@ printf 'Hello\n' | "$watt" run --shell --disk my-disk \
 The example prints `Hello`. The host pins the selected child's exact path and SHA-256 at shell startup. A renamed copy or a replacement cannot use the grant. The shell can launch the authorized child but cannot call the provider itself. All launches share one request. A new host invocation creates a new grant. If the disk changes between runs, review the new bytes before granting access again.
 
 A granted program can send any text it can read, including disk contents and stdin. Use a dedicated disk and trusted command. Avoid mounting unrelated files. Native `--root` mounts cannot be combined with AI. Pure runs, tests, builds and the MCP execution tools have no grant. A failed disk transaction cannot undo a request already sent. Treat replies as untrusted text.
+
+## Explain selected lines
+
+The WATT shell has a separate, one-use grant for `explain`. Use a trusted shell on a [development disk](mvp2.md#start-a-workspace). The shell chooses the file and range. The host supplies its bundled WATT selector, even when a developer has replaced `source.wasm` on the disk. The selector only sees a copy of the requested text and question. It has no provider capability.
+
+```sh
+target/debug/watt run --shell --disk my-disk --allow-ai echo --ai-command explain \
+  watt.wasm -- explain src/main.watt --lines 2-5 --json
+```
+
+`echo` prints the encoded prompt for inspection. Replace it with `openai` or `codex` to request an answer using the host configuration. A separate [MCP configuration](mcp.md#explain-code-without-compiling-it) lets the operator authorize explanations on an existing loopback server. A grant for `explain` does not authorize `exec ask.wasm` or any other child. A grant for a child does not authorize `explain`.
+
+Choose one `.wat` or `.watt` file, with `main.watt` as the default. Use `--lines 4` for one line or `--lines 4-6` for an inclusive range. Without `--lines` the whole file is selected. Ask a specific question with `--question "What does this return?"`. The provider receives instructions, question, first line number and selected text. The encoded request must fit in 8 KiB. An empty selection or invalid range fails before any provider call. The text may be unfinished. There is no compilation, execution or edit of the selected source. Treat a provider response as untrusted text.
+
+`--json` includes `path`, `revision`, `lines` and `explanation`. The revision identifies the whole snapshot including earlier changes in the same shell batch. A direct request can send unpublished text. An MCP request also requires a matching server revision. Ending a shell session with an error cannot undo a provider call.
 
 ## Guest ABI
 

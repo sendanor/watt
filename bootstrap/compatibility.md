@@ -8,6 +8,8 @@ The [source tools](source-tools.md) compare `query`, `doc --format json` and `li
 
 The [source index](agent.md#index-saved-sources) uses the same revision, symbols, tasks and rules as `query` and `review`. The repository check compares the combined JSON report for all bootstrap programs against the native CLI. The shell tests also compare text output, source imports, pins and an independent suite. Files must compile with the selected guest compiler to appear in a checked report.
 
+The WATT shells and the local [MCP explanation tool](mcp.md#explain-code-without-compiling-it) share the WATT excerpt selector. The input can contain syntax errors. LF separates lines. An inclusive range preserves the text between its first and last lines, including any internal LF bytes. A trailing LF starts a final empty line. Line numbers are positive decimals without leading zeroes. The shell and native CLI reject repeated explanation options.
+
 ## Reproduce the comparison
 
 Build C0, then run these checks from the repository root with WABT 1.0.41 and Node.js 24 on PATH. The [offline build](seed.md#verify-and-rebuild) uses the same scripts after vendoring.

@@ -132,11 +132,18 @@ impl Disk {
 
     // Use the entire disk as the compare-and-swap boundary. Changing a
     // dependency invalidates a preview even if the entry itself is unchanged.
-    fn revision(&self) -> Result<String> {
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(self.original.context("unpublished disk")?)
-        ))
+    pub(crate) fn revision(&self) -> Result<String> {
+        // A shell may have unsaved edits. Identify exactly the bytes
+        // selected for the request, even before the batch is published.
+        let digest = if self.dirty {
+            *self
+                .encode()
+                .last_chunk::<32>()
+                .context("missing disk digest")?
+        } else {
+            self.original.context("unpublished disk")?
+        };
+        Ok(format!("{:x}", Sha256::digest(digest)))
     }
 
     pub fn get(&self, name: &str) -> Result<&[u8]> {

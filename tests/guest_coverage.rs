@@ -738,6 +738,25 @@ fn shell_and_tools_source_lines() -> Result<()> {
             ] {
                 assert!(String::from_utf8(run(&["repl", bad], "", 0)?)?.contains("diagnostic"));
             }
+            run(&["explain"], "", 0)?;
+            run(
+                &[],
+                "explain --lines=2-3 --question 'What is x?' --json --mcp-port 9001 -- a.watt\n",
+                0,
+            )?;
+            for line in [
+                "explain --lines 2 --lines 4",
+                "explain --question x --question=y",
+                "explain --mcp-port 1 --mcp-port 2",
+                "explain --json --json",
+                "explain a.watt b.watt",
+                "explain --lines --json",
+                "explain --lines=",
+                "explain --unknown option",
+                "explain --question",
+            ] {
+                run(&[], line, 2)?;
+            }
             run(&["index"], "", 0)?;
             run(&["index", "a.watt"], "", 0)?;
             run(&["index", "a.watt", "--root=dir", "--claims=b.watt"], "", 0)?;
@@ -928,6 +947,46 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
         } else if name == "source.watt" {
             let file = dir.0.join("example");
+            let question = dir.0.join("question");
+            fs::write(&question, "Why \"x\"?\n")?;
+            fs::write(&file, "private\n(func $x\nλ\r\n \t\n")?;
+            for (range, normalized, snippet) in [
+                ("2", "2-2", "(func $x"),
+                ("2-3", "2-3", "(func $x\nλ\r"),
+                ("", "1-5", "private\n(func $x\nλ\r\n \t\n"),
+            ] {
+                let frame =
+                    String::from_utf8(run(&["explain", "example", range, "question"], "", 0)?)?;
+                let (lines, prompt) = frame.split_once('\n').unwrap();
+                assert_eq!(lines, normalized);
+                assert!(!prompt.contains('\n'));
+                let obj: serde_json::Value =
+                    serde_json::from_str(&prompt[prompt.find('{').unwrap()..])?;
+                assert_eq!(obj["snippet"], snippet);
+                assert_eq!(obj["question"], "Why \"x\"?\n");
+            }
+            for bad in [
+                "0",
+                "01",
+                "-1",
+                "1-",
+                "1-2-3",
+                "2-1",
+                "4",
+                "5",
+                "6",
+                "4294967297",
+                "x",
+            ] {
+                assert!(run(&["explain", "example", bad, "question"], "", 2)?.is_empty());
+            }
+            fs::write(&question, "\\".repeat(4100))?;
+            run(&["explain", "example", "2", "question"], "", 2)?;
+            fs::write(&question, "Q".repeat(8193))?;
+            run(&["explain", "example", "", "question"], "", 2)?;
+            fs::write(&question, "")?;
+            fs::write(&file, "X".repeat(8193))?;
+            run(&["explain", "example", "", "question"], "", 2)?;
             fs::write(&file, "(module)")?;
             let list = String::from_utf8(run(&["index-entry", "example", "list", ""], "", 0)?)?;
             let pin = list.split_whitespace().last().unwrap();

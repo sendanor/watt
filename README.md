@@ -263,6 +263,15 @@ Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs.
 
 ## Ask about unfinished code
 
+In Studio, try `explain main.watt --lines 2-7 --question "How does square work?"`. Review the file, lines and model before confirming. This requires [your optional API key](studio/README.md#optional-openai-settings).
+
+To see exactly what the [virtual shell](bootstrap/ai.md#explain-selected-lines) would send, use the offline echo provider with a development disk. The command prints the prompt without contacting a model.
+
+```sh
+target/debug/watt run --shell --disk my-disk --allow-ai echo --ai-command explain \
+  watt.wasm -- explain src/main.watt --lines 2-5 --question "Where does add come from?"
+```
+
 With [explanations enabled on your MCP server](bootstrap/mcp.md#explain-code-without-compiling-it), ask about selected lines on its disk. The command works even when the file cannot compile.
 
 ```sh
@@ -271,7 +280,7 @@ target/debug/watt explain src/main.watt --lines 2-5 --question "Where does add c
 
 WATT sends the excerpt and question to the configured provider. It leaves the source alone. The server owner can choose a Codex login, the OpenAI API, a compatible server or a local echo for testing.
 
-Wasm programs can also [ask for text through the host](bootstrap/ai.md). To try the buffer exchange offline with Node.js 24, run the [example](examples/ask.watt).
+Wasm programs can also [ask for text through the host](bootstrap/ai.md). To try the buffer exchange offline, run the [example](examples/ask.watt).
 
 ```sh
 target/debug/watt build examples/ask.watt -o target/ask.wasm

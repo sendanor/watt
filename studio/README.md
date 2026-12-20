@@ -136,7 +136,9 @@ watt generate "Write a tested function that doubles an i32" --output double.watt
 watt optimize main.watt
 ```
 
-Use `model ID` to change the selection. `ask "Question"` sends a question without a file. `explain` reads saved text, including incomplete code. It never compiles or edits the file. The agent input limit is 8 KiB including instructions. Select a smaller range for large files.
+Use `model ID` to change the selection. `ask "Question"` sends a question without a file. `explain` reads saved text, including incomplete code. It never compiles or edits the file. Omit the path to use the open file. Use `--lines 3` or `--lines 3-5` to select text. Without a range the entire file is selected. Add `--json` for the path, revision, line range and answer. Confirm the file, range and model before sending. The bundled WATT selector prepares the request even when a private toolset is active. The local `--mcp-port` option is unavailable in Studio. An external MCP client cannot spend your stored key.
+
+The agent input limit is 8 KiB including instructions. Select a smaller range for large files.
 
 `generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for inline tests in a separate module or a [standalone numeric test suite](../examples/agent/checks.watt). Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving.
 

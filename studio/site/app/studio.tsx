@@ -350,6 +350,7 @@ export default function Studio({
             (names.length
               ? " and selected source from " + names.join(", ")
               : "") +
+            (verb === "explain" && opts?.lines ? " (lines " + opts.lines + ")" : "") +
             " to OpenAI using " +
             disk.model +
             "? API charges may apply.",

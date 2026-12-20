@@ -84,6 +84,11 @@ COMMANDS
     shell doc --format markdown source.watt --strict > "$work/guest.md"
     "$watt" doc bootstrap/source.watt --strict > "$work/reference.md"
     cmp "$work/guest.md" "$work/reference.md"
+    # No provider process is needed to inspect the exact selected text.
+    PATH=/nonexistent "$watt" run --shell --disk "$disk" --allow-ai echo --ai-command explain \
+        watt.wasm -- explain src/main.watt --lines 2 > "$work/excerpt"
+    grep -Fq 'import-source' "$work/excerpt"
+    if grep -Fq '(module' "$work/excerpt"; then exit 1; fi
     # Check every tool with the disk's own compiler, without a Node host.
     shell index compiler.watt shell.watt tools.watt source.watt library.watt --json > "$work/index.json"
     for name in compiler shell tools source library; do

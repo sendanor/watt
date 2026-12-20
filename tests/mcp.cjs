@@ -286,7 +286,8 @@ test('explain reads only requested lines without parsing or writing, even for br
     const denied=await stdio(t,disk,'--execute','--write');
     assert.match(await denied.call('explain',args,true),/permission denied/);
     const {call}=await stdio(t,disk,'--allow-ai','echo','--ai-calls','1');
-    for (const lines of ['0','2-1','1-42','1.5','2-', '3-4x']) {
+    assert.match(await call('explain',{...args,revision:'old'},true),/Stale revision/);
+    for (const lines of ['','1\0-2','0','2-1','1-42','1.5','2-', '3-4x']) {
         assert.match(await call('explain',{...args,lines},true),/line range/);
     }
     await call('explain',{...args,question:'x'.repeat(8193)},true);

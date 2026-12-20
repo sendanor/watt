@@ -19,7 +19,7 @@ fn run(p: &Project, args: &[&str], input: &str, status: i32) -> String {
         .current_dir(&p.0)
         .env(
             "PATH",
-            if args.contains(&"codex") {
+            if args.contains(&"codex") || args.contains(&"echo") {
                 p.0.clone().into_os_string()
             } else {
                 std::env::var_os("PATH").unwrap()
@@ -206,4 +206,222 @@ fn shell_pins_bytes_and_shares_budget() {
     }
     assert_eq!(p.read("dev"), saved);
     assert_eq!(run(&p, &args, "exec ask.wasm\nrestored\n", 0), "restored\n");
+}
+
+#[test]
+fn shell_explains_only_a_saved_excerpt_without_parsing_or_granting_a_child() {
+    let p = Project::new("ai-excerpt");
+    build(&p, "shell.wasm", include_str!("../bootstrap/shell.watt"));
+    build(&p, "tools.wasm", include_str!("../bootstrap/tools.watt"));
+    build(&p, "ask.wasm", ASK);
+    // A replacement installed on the developer disk must not select the
+    // material that an authorized built-in operation sends to a provider.
+    build(
+        &p,
+        "source.wasm",
+        r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#,
+    );
+    p.cli(
+        &[
+            "disk",
+            "create",
+            "dev",
+            "shell.wasm",
+            "tools.wasm",
+            "ask.wasm",
+            "source.wasm",
+        ],
+        0,
+    );
+    p.put("draft", "private\n(func $missing\n  λ\r\nprivate");
+    p.cli(&["disk", "put", "dev", "src/main.watt", "draft"], 0);
+    let before = p.read("dev");
+    let args = [
+        "run",
+        "--shell",
+        "--disk",
+        "dev",
+        "--allow-ai",
+        "echo",
+        "--ai-command",
+        "explain",
+        "shell.wasm",
+    ];
+    let result = run(
+        &p,
+        &args,
+        "cd src\nexplain --json --lines=2-3 --question 'What is λ?'\n",
+        0,
+    );
+    let report: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(report["path"], "src/main.watt");
+    assert_eq!(report["lines"], "2-3");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&p.cli(&["disk", "snapshot", "dev"], 0)).unwrap();
+    assert_eq!(report["revision"], snapshot["revision"]);
+    let prompt = report["explanation"].as_str().unwrap();
+    assert!(!prompt.contains("private"));
+    let data: serde_json::Value =
+        serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"question":"What is λ?","first":2,"snippet":"(func $missing\n  λ\r"})
+    );
+    let out = run(&p, &args, "explain /home/src/main.watt --lines 2\npwd\n", 0);
+    assert!(out.contains("(func $missing") && out.ends_with("/home\n") && !out.contains("private"));
+    for (script, message) in [
+        (
+            "explain src/main.watt --lines 2-1\n",
+            "Invalid source line range",
+        ),
+        (
+            "explain src/main.watt --mcp-port 123\n",
+            "requires --allow-ai mcp",
+        ),
+        (
+            "explain src/main.watt\nexplain src/main.watt\n",
+            "budget exhausted",
+        ),
+        ("explain ask.wasm\n", "expected WAT"),
+        ("exec ask.wasm\n", "unsupported command import"),
+    ] {
+        let log = run(&p, &args, script, 2);
+        assert!(log.contains(message), "{log}");
+    }
+    let mut child = args;
+    child[7] = "ask.wasm";
+    assert!(run(&p, &child, "explain src/main.watt\n", 2).contains("use --ai-command explain"));
+    let mut unavailable = args;
+    unavailable[5] = "openai";
+    assert!(run(&p, &unavailable, "explain src/main.watt\n", 2).contains("AI request failed"));
+    unavailable[5] = "mcp";
+    assert!(run(&p, &unavailable, "explain src/main.watt\n", 2).contains("WATT_MCP_PORT"));
+    child[5] = "mcp";
+    run(&p, &child, "", 2);
+    assert_eq!(before, p.read("dev"));
+    let copied: serde_json::Value = serde_json::from_str(&run(
+        &p,
+        &args,
+        "cp src/main.watt b.watt\nexplain b.watt --json\n",
+        0,
+    ))
+    .unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&p.cli(&["disk", "snapshot", "dev"], 0)).unwrap();
+    assert_ne!(copied["revision"], snapshot["revision"]);
+    assert_eq!(copied["revision"], after["revision"]);
+    let broken = include_str!("../bootstrap/shell.watt").replace(
+        "(call $invoke (i32.const 3) (i32.const 6) (i32.const 6000))",
+        "(call $invoke (i32.const 3) (i32.const 1) (i32.const 6000))",
+    );
+    build(&p, "broken.wasm", &broken);
+    p.cli(&["disk", "put", "dev", "shell.wasm", "broken.wasm"], 0);
+    assert!(run(&p, &args, "explain src/main.watt\n", 2).contains("invalid explain request"));
+}
+
+#[test]
+fn shell_mcp_explanation_is_bound_to_the_host_port_and_disk_revision() {
+    use std::io::{BufRead, BufReader};
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let p = Project::new("ai-mcp");
+    build(&p, "shell.wasm", include_str!("../bootstrap/shell.watt"));
+    p.put("broken.watt", "private\n(func $broken\nprivate");
+    p.cli(
+        &[
+            "disk",
+            "create",
+            "--dir",
+            "dev",
+            "shell.wasm",
+            "broken.watt",
+        ],
+        0,
+    );
+    let token = "synthetic-local-explanation-test-only";
+    let path = std::env::var_os("PATH").unwrap();
+    let mut server = Server(
+        Command::new("node")
+            .args([
+                "scripts/mcp/server.cjs",
+                "--http",
+                "0",
+                "--allow-ai",
+                "echo",
+                "--disk",
+            ])
+            .arg(p.0.join("dev"))
+            .env_clear()
+            .env("PATH", &path)
+            .env("WATT", env!("CARGO_BIN_EXE_watt"))
+            .env("WATT_MCP_TOKEN", token)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut banner = String::new();
+    BufReader::new(server.0.stderr.take().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    let port = banner
+        .trim()
+        .strip_prefix("WATT MCP listening at http://127.0.0.1:")
+        .unwrap()
+        .strip_suffix("/mcp")
+        .unwrap();
+    let call = |requested: &str, credential: &str, code: i32| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .env_clear()
+            .env("PATH", &path)
+            .env("WATT_MCP_TOKEN", credential)
+            .env("WATT_MCP_PORT", port);
+        if let Some(output) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", output);
+        }
+        let output = cmd
+            .args([
+                "run",
+                "--shell",
+                "--disk",
+                "dev",
+                "--allow-ai",
+                "mcp",
+                "--ai-command",
+                "explain",
+                "shell.wasm",
+                "--",
+                "explain",
+                "broken.watt",
+                "--lines",
+                "2",
+                "--mcp-port",
+                requested,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!log.contains(token) && !log.contains("private"));
+        assert_eq!(output.status.code(), Some(code), "{log}");
+        log
+    };
+    assert!(call("0", token, 2).contains("port must match"));
+    assert!(call(port, "not-authorized", 2).contains("AI request failed"));
+    let result: serde_json::Value = serde_json::from_str(&call(port, token, 0)).unwrap();
+    assert_eq!(result["path"], "broken.watt");
+    assert_eq!(result["lines"], "2-2");
+    assert!(result["explanation"]
+        .as_str()
+        .unwrap()
+        .contains("(func $broken"));
 }

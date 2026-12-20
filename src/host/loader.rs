@@ -3,6 +3,7 @@ use super::{execute, Command, Disk, Mount, Role, Workspace};
 use anyhow::{bail, ensure, Context, Result};
 use wasmtime::{Caller, Linker, Memory};
 
+mod explain;
 mod index;
 
 const ABI: &str = "watt_host_v1";
@@ -87,6 +88,22 @@ fn resolve(disk: &Disk, cwd: &str, path: &str) -> Result<String> {
     }
     ensure!(base.is_empty() || disk.accepts(&base), "invalid disk path");
     Ok(base)
+}
+
+// A record is uncommitted output from a disposable source tool.
+// Callers choose the tool and inputs. No AI grant follows the call.
+fn record(input: Disk, args: &[String]) -> Result<(u8, Vec<u8>)> {
+    let (status, child) = execute(
+        "source.wasm".as_ref(),
+        args,
+        Workspace::Image(input),
+        Role::Record,
+        None,
+    )?;
+    let bytes = child
+        .and_then(|m| m.capture)
+        .context("missing source record")?;
+    Ok((status, bytes))
 }
 
 fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
@@ -328,6 +345,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         return candidate(mount, args, mode == 12);
     }
     if mode == 3 {
+        if args[0] == "explain" {
+            return explain::run(mount, state.ai.as_ref(), &args[1..]);
+        }
         return capability(mount, &args);
     }
     ensure!(matches!(mode,0..=2|4..=6), "invalid loader request");

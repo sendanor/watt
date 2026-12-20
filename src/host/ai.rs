@@ -20,10 +20,28 @@ const ADAPTER: &str = concat!(
     "\nmain({...configuration(input.provider, input.env), prompt:input.prompt}).then(s => process.stdout.write(s), () => process.exitCode = 1);"
 );
 
+// Bind the client to the host's loopback port and one MCP method. Use
+// the same HTTP transport as the native agent without its command loop.
+const MCP: &str = concat!(
+    "const bundledAI = {};\n",
+    include_str!("../../scripts/agent.cjs"),
+    r#"
+const input = JSON.parse(fs.readFileSync(0,'utf8'));
+const env = input.env;
+const selection = JSON.parse(protect(input.prompt,env));
+mcp({env,fetch},Number(env.WATT_MCP_PORT),'explain',selection).then(result=>{
+    assert(result.path===selection.path && result.revision===selection.revision &&
+        result.lines===selection.lines && typeof result.explanation==='string');
+    process.stdout.write(protect(result.explanation,env));
+}).catch(()=>process.exitCode=1);
+"#
+);
+
 #[derive(Clone)]
 pub(super) struct Grant {
     provider: String,
     child: Option<(String, [u8; 32])>,
+    explain_only: bool,
     spent: Arc<AtomicBool>,
 }
 
@@ -34,11 +52,13 @@ impl Grant {
         shell: bool,
         child: Option<String>,
     ) -> Result<Self> {
+        let explain_only = shell && child.as_deref() == Some("explain");
         ensure!(
-            matches!(provider.as_str(), "echo" | "openai" | "codex"),
+            matches!(provider.as_str(), "echo" | "openai" | "codex")
+                || (explain_only && provider == "mcp"),
             "unknown AI provider"
         );
-        let child = if let (true, Workspace::Image(disk)) = (shell, workspace) {
+        let child = if let (true, Workspace::Image(disk)) = (shell && !explain_only, workspace) {
             let path = child.context("shell AI access requires --ai-command CHILD.wasm")?;
             let bytes = disk.get(crate::module_name(path.as_ref())?)?;
             Some((path, Sha256::digest(bytes).into()))
@@ -48,8 +68,44 @@ impl Grant {
         Ok(Self {
             provider,
             child,
+            explain_only,
             spent: Arc::default(),
         })
+    }
+
+    pub(super) fn explain(
+        &self,
+        port: &str,
+        prompt: &str,
+        selection: &serde_json::Value,
+    ) -> Result<String> {
+        ensure!(
+            self.explain_only,
+            "use --ai-command explain for this request"
+        );
+        ensure!(prompt.len() <= MAX_INPUT, "explanation request too large");
+        let body;
+        let input = if self.provider == "mcp" {
+            let approved =
+                std::env::var("WATT_MCP_PORT").context("set WATT_MCP_PORT on the host")?;
+            ensure!(
+                approved.parse::<u16>().is_ok_and(|n| n != 0)
+                    && (port.is_empty() || port == approved),
+                "MCP port must match WATT_MCP_PORT"
+            );
+            body = selection.to_string();
+            &body
+        } else {
+            ensure!(port.is_empty(), "--mcp-port requires --allow-ai mcp");
+            prompt
+        };
+        ensure!(
+            !self.spent.swap(true, Ordering::Relaxed),
+            "AI request budget exhausted"
+        );
+        let reply = request(&self.provider, input)?;
+        ensure!(reply.len() <= MAX_OUTPUT, "AI response too large");
+        Ok(String::from_utf8(reply)?)
     }
 
     // Shell tools can replace files mid-session. Pin the original bytes and
@@ -102,8 +158,13 @@ pub(super) fn generate(
 }
 
 fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
-    // Use the bundled adapter, never a project script. Only the OpenAI
-    // backend receives a key, via the private stdin pipe, never argv.
+    // A preview should work on the same offline host as the compiler.
+    // No interpreter process, settings or credentials are needed.
+    if provider == "echo" {
+        return Ok(prompt.as_bytes().to_vec());
+    }
+    // Use the bundled adapter, never a project script. Each provider
+    // receives only its own settings via the private stdin pipe.
     let mut node = std::process::Command::new("node");
     node.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default());
@@ -121,6 +182,9 @@ fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
     }
     let mut env = serde_json::Map::new();
     let mut names = vec!["WATT_MODEL"];
+    if provider == "mcp" {
+        names = vec!["WATT_MCP_PORT", "WATT_MCP_TOKEN"];
+    }
     if provider == "openai" {
         names.extend(["WATT_OPENAI_BASE_URL", "WATT_OPENAI_API"]);
         names.push(if std::env::var_os("WATT_OPENAI_BASE_URL").is_some() {
@@ -144,7 +208,7 @@ fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
     let body = serde_json::json!({"provider":provider, "prompt":prompt, "env":env});
     let mut child = node
         .arg("-e")
-        .arg(ADAPTER)
+        .arg(if provider == "mcp" { MCP } else { ADAPTER })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

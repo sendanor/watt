@@ -287,6 +287,12 @@ test('explain uses only the configured MCP tool without reading local code', asy
     assert.equal(JSON.parse(out.pop()).explanation,'Reads the input.');
     assert.equal(await main([...args,'--write'],host),2);
     assert.equal(await main([watt,'explain'],host),2);
+    let requests=0;
+    for (const extra of [['--lines=4'],['--question','Other'],['--json','--json'],
+        ['--mcp-port','7878','--mcp-port=7879'],['--mcp-port=']]) {
+        assert.equal(await main([...args,...extra],{...host,fetch:()=>{requests++;}}),2);
+    }
+    assert.equal(requests,0);
     assert.equal(await main(args,{...host,fetch:async()=>{throw new Error('Offline');}}),2);
 });
 
