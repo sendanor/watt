@@ -1,5 +1,5 @@
 import { invoke } from "./wasm.mjs";
-import { dispatch, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
+import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { allowed } from "./access.mjs";
@@ -125,6 +125,18 @@ export async function shell(env, owner, body, modules) {
             "Cannot remove working directory.",
           );
           return { ...result, ...(await operate(env, owner, op, { path, revision }, modules)) };
+        }
+        if (op === "library" && args.length > 1) {
+          requireInput(!body.dirty || name !== "install", "Save edits before importing files.");
+          if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          const { output, writes } = libraryCommand(modules, toolset, ["library.wasm", ...args.slice(1)]);
+          result.output = output;
+          if (!writes.size) return result;
+          const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+          const entries = Array.from(writes, ([path, data]) => [path, decoder.decode(data)]);
+          const open = entries.find(([path]) => path.endsWith("/main.watt"))?.[0] ?? entries[0][0];
+          const update = await operate(env, owner, "install", { entries, revision }, modules);
+          return { ...result, ...update, open, cwd: parent(open) };
         }
         result.intent = args;
         continue;

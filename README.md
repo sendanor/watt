@@ -85,7 +85,7 @@ mkdir demo && cd demo
 cd ..
 ```
 
-Install an entire project with `watt library install watt/bootstrap` to read the compiler, shell and file tools. The installer preserves subdirectories and rejects existing files. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.
+Install an entire project with `watt library install watt/bootstrap` to read the compiler, shell, file tools, formatter, linter and [library command](bootstrap/library.watt). In Studio and the virtual shell, use the same commands to install under `/home` from any working directory. If any file already exists, the entire import is cancelled. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.
 
 ## Catch mixed-up IDs
 

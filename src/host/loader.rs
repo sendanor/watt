@@ -115,7 +115,15 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
             );
             disk.directory_change(&path, args[0] == "mkdir")?;
         }
-        ("library", ops) => crate::library::mounted(disk, ops)?,
+        ("library", ops) => {
+            let workspace = Workspace::Image(disk.clone());
+            let module = std::path::Path::new("library.wasm");
+            let (status, child) = execute(module, ops, workspace, Role::Library, None)?;
+            if status == 0 {
+                *disk = child.context("missing library disk")?.disk;
+            }
+            return Ok(status.into());
+        }
         _ => bail!(
             "unsupported host capability or invalid arguments: {}",
             args[0]
@@ -198,6 +206,7 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
         "watt.wasm",
         "seed.wasm",
         "c2.wasm",
+        "library.wasm",
     ];
     ensure!(
         out != &args[0] && !RESERVED.contains(&out.as_str()),
@@ -329,7 +338,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
 
 pub(super) fn install(linker: &mut Linker<Command>, role: Role) -> Result<()> {
     match role {
-        Role::Plain | Role::Checker => {}
+        Role::Plain | Role::Checker | Role::Library => {}
         Role::Shell => {
             // Store-local counter, shared by every launch from this shell.
             linker.func_wrap(ABI, "launch", launch)?;

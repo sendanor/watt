@@ -1,6 +1,6 @@
 # MVP 2 development environment
 
-The [MVP 2 roadmap](https://wattlang.site/docs/mvp) describes an offline workspace. The trusted host supplies Wasm execution, standard streams, file operations and an explicit module loader. The [compiler](compiler.watt) resolves and links source imports. The [shell](shell.watt) parses commands, builds programs and orchestrates tests. The [file utilities](tools.watt) list, display and copy files. The [source utilities](source.watt) format files and check style. Each runs as a WATT program.
+The [MVP 2 roadmap](https://wattlang.site/docs/mvp) describes an offline workspace. The trusted host supplies Wasm execution, standard streams, file operations and an explicit module loader. The [compiler](compiler.watt) resolves and links source imports. The [shell](shell.watt) parses commands, builds programs and orchestrates tests. The [file utilities](tools.watt) list, display and copy files. The [source utilities](source.watt) format files and check style. The [library command](library.watt) searches the public source catalog and installs files or folders. Each runs as a WATT program.
 
 ## Shared CLI and shell
 
@@ -40,7 +40,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
 | `ls [DIR]` | List immediate children with a trailing slash for directories. |
-| `library orgs`, `library projects [ORG]`, `library list`, `library search TEXT`, `library show PATH`, `library install PATH` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
+| `library orgs`, `library projects [ORG]`, `library list [FILTER]`, `library search TEXT`, `library show PATH`, `library export`, `library install PATH [--disk /home]` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
 | `fmt FILE [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
@@ -110,6 +110,8 @@ Use the [compiler command profile](README.md#limits-and-host-boundary) for plain
 
 The loader requires `run --shell --disk DISK`. It accepts validated disk binaries only. Standard WASI mode cannot request the loader. No native command, network socket, host directory, external assembler or nested shell capability is provided.
 
+Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
+
 An optional [host text request](ai.md#use-the-virtual-shell) requires both `--allow-ai PROVIDER` and `--ai-command CHILD.wasm` in shell mode. Only that exact child at its original revision can import `watt_ai_v1.generate`. All launches share one call. Grant it only on disks whose contents you are willing to send. There is no disk format change.
 
 | Import | Contract |
@@ -123,7 +125,7 @@ Each synchronous launch gets a fresh store. A shell can make 32 launches with up
 
 Run `scripts/environment.sh` after building the host. It needs Git, WABT and `sha256sum` for setup and independent checks. Set `WATT_SEED` to an existing trusted compiler Wasm to skip C0 entirely. By default C0 creates the initial seed. The script records the seed and source digests in `target/mvp2-inputs.sha256`. Review seed provenance before use. The runtime is Wasmtime 25.0.3 with WASI Preview 1 and the [locked Rust dependencies](../Cargo.lock). The [guest feature set](README.md#supported-input) includes core memory32, numeric operations, tables and bulk memory.
 
-Both backends start with only the seed and sources. The guest rebuilds the compiler twice with an empty tool search path. The script checks C2 and C3 byte equality and validates compiler and tool binaries. The new shell rebuilds all four programs and compares their bytes, links a local dependency, runs pure and WASI programs and checks extracted suites against good and bad implementations. The shell also builds the [record example](../examples/types/records.watt), writes its JSON report and runs its layout and field access tests. The script repeats the workflow in fresh processes from a copied image and a checkout reconstructed from Git's index. Final file contents must match.
+Both backends start with only the seed and sources. The guest rebuilds the compiler twice with an empty tool search path. The script checks C2 and C3 byte equality and validates compiler and tool binaries. The new shell rebuilds all five programs and compares their bytes, links a local dependency, runs pure and WASI programs and checks extracted suites against good and bad implementations. The shell also builds the [record example](../examples/types/records.watt), writes its JSON report and runs its layout and field access tests. The script repeats the workflow in fresh processes from a copied image and a checkout reconstructed from Git's index. Final file contents must match.
 
 ## Offline source editing
 

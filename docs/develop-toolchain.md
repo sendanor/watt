@@ -46,12 +46,12 @@ The script creates branch `codex/issue-123` and a private directory disk under t
 1. Read `compiler.watt` and the disk revision. Use `preview_edit` and `apply_edit` to update the disk copy.
 2. Call `build` with `{"path":"compiler.watt","compiler":"compiler.watt"}`. Compare its artifact with the first generation, then call `test` with `{"path":"square.watt","compiler":"compiler.watt"}`.
 3. Call `run` with `{"path":"src/main.watt","compiler":"compiler.watt"}` and expect 8. Repeat the test without the compiler argument to use the native reference.
-4. Stop the agent. Run `scripts/ticket.sh review ../watt-123` to see changes to the four bootstrap files. Inspect new tests and other files separately under `../watt-123/target/ticket/files`.
+4. Stop the agent. Run `scripts/ticket.sh review ../watt-123` to see changes to the five bootstrap files. Inspect new tests and other files separately under `../watt-123/target/ticket/files`.
 
 Only the host operator moves reviewed changes into tracked files and runs repository checks. The disk is a copy. Save wanted edits before cleaning the Cargo target or removing the worktree. The agent has no tool for Git, direct host paths or changing the server's own executable. Run `scripts/test-ticket.sh` to exercise two tickets in a disposable repository.
 
 ## Know the boundary
 
-One Studio profile owns one virtual disk. Its folders share the same access boundary. A profile's tools can read the owner's source files, including dependencies in other folders. A modified compiler can put source content in diagnostics and artifacts or produce misleading results. Review code before enabling it. An agent authorized for that disk can already read every source file on it.
+One Studio profile owns one virtual disk. Its folders share the same access boundary. A profile's tools can read the owner's source files, including dependencies in other folders. A modified compiler can put source content in diagnostics and artifacts or produce misleading results. Review code before enabling it. The library command receives the public catalog and no private source files. An agent authorized for that disk can already read every source file on it.
 
 The hosted runtime runs each custom tool inside a fresh Wasm interpreter. It supplies explicit byte strings and collects outputs. No guest gets a database handle, an account selector, a network client, a host path or an API key. Ordinary scalar programs have no host imports. An inline suite can link to its target. The trusted host checks identity and disk revision, validates requested effects and publishes changes. This separation depends on the authentication service, host code and runtime. It does not allocate a separate operating system for each user.

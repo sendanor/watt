@@ -369,6 +369,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
     for (name, source) in [
         ("shell.watt", include_str!("../bootstrap/shell.watt")),
         ("tools.watt", include_str!("../bootstrap/tools.watt")),
+        ("library.watt", include_str!("../bootstrap/library.watt")),
         ("source.watt", include_str!("../bootstrap/source.watt")),
     ] {
         let (bytes, base, lines) = instrument(source)?;
@@ -440,6 +441,47 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&[], "cat 'broken\n", 2)?;
             run(&["bad"], "", 2)?;
             run(&["test", "a", "b", "b"], "", 2)?;
+        } else if name == "library.watt" {
+            let catalog = r#"[{"id":"a","owner":"A","projects":[{"id":"p","files":[["f.watt","ÄÖΛ ababa\n\"\\\r\t"],["x.watt","two"]]}]},{"id":"b","owner":"B","projects":[{"id":"p","files":[["z","three"]]}]}]"#;
+            assert_eq!(run(&["orgs"], catalog, 0)?, b"a  A\nb  B\n");
+            assert_eq!(run(&["projects", "a"], catalog, 0)?, b"a/p\n");
+            assert_eq!(
+                run(&["list"], catalog, 0)?,
+                b"a/p/f.watt\na/p/x.watt\nb/p/z\n"
+            );
+            for query in ["äöλ", "ÄÖΛ", "ababa", "F.WATT"] {
+                assert_eq!(run(&["search", query], catalog, 0)?, b"a/p/f.watt\n");
+            }
+            assert!(run(&["list", "ababx"], catalog, 0)?.is_empty());
+            let file = run(&["show", "a/p/f.watt"], catalog, 0)?;
+            assert_eq!(file, "ÄÖΛ ababa\n\"\\\r\t".as_bytes());
+            let export = format!("{catalog}\n");
+            assert_eq!(run(&["export"], &export, 0)?, export.as_bytes());
+            fs::create_dir_all(dir.0.join("a/p"))?;
+            assert_eq!(
+                run(&["install", "a/p///", "--disk", "/home"], catalog, 0)?,
+                b"Installed 2 file(s) under a/p///\n"
+            );
+            assert_eq!(fs::read(dir.0.join("a/p/f.watt"))?, file);
+            run(&["install", "a/p/f.watt"], catalog, 2)?;
+            for args in [
+                vec!["bad"],
+                vec!["search"],
+                vec!["install", "a"],
+                vec!["install", "a/p", "--disk", "other"],
+                vec!["show", "a/p/missing"],
+            ] {
+                run(&args, catalog, 2)?;
+            }
+            for bad in [
+                "",
+                "[{",
+                r#"[{"id":"\q"#,
+                r#"[{"id":"abc"#,
+                &format!("{catalog}."),
+            ] {
+                run(&["orgs"], bad, 2)?;
+            }
         } else if name == "source.watt" {
             let code = r#"(module
 (; Parent (; nested ;) ;)

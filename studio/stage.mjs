@@ -33,6 +33,9 @@ writeFileSync(
   join(site, "public/library.json"),
   execFileSync(join(root, "target/debug/watt"), ["library", "export"]),
 );
+// Keep the exact byte order and escaping consumed by the WATT guest.
+const catalog = readFileSync(join(site, "public/library.json"), "utf8").trimEnd();
+writeFileSync(join(site, "worker/catalog.mjs"), "export default " + JSON.stringify(catalog) + ";\n");
 cpSync(join(root, "LICENSE"), join(site, "public/LICENSE.txt"));
 cpSync(join(root, "studio/LICENSE.md"), join(site, "public/STUDIO-LICENSE.txt"));
 
@@ -44,6 +47,7 @@ for (const [source, name] of [
   ["shell.watt", "watt"],
   ["tools.watt", "tools"],
   ["source.watt", "source"],
+  ["library.watt", "library"],
 ]) {
   const files = { [source]: readFileSync(join(root, "bootstrap", source), "utf8") };
   writeFileSync(join(site, "worker", name + ".wasm"), compile(compiler, files, source));

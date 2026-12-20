@@ -24,7 +24,7 @@ shell() {
     PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
 }
 exercise() {
-    for tool in c2 compiler shell tools source; do
+    for tool in c2 compiler shell tools source library; do
         "$watt" disk cat "$disk" "$tool.wasm" > "$work/$tool.wasm"
         wasm-validate "$work/$tool.wasm"
     done
@@ -37,6 +37,8 @@ build compiler.watt rebuilt.wasm
 build shell.watt rebuilt-shell.wasm
 build tools.watt rebuilt-tools.wasm
 build source.watt rebuilt-source.wasm
+build library.watt rebuilt-library.wasm
+library orgs
 fmt source.watt --check
 lint source.watt --style --strict
 cp square.watt copy.watt
@@ -50,12 +52,16 @@ build bad.wat bad.wasm
 ls
 exit
 COMMANDS
-    for name in compiler shell tools source; do
+    for name in compiler shell tools source library; do
         rebuilt=rebuilt-$name
         if [ "$name" = compiler ]; then rebuilt=rebuilt; fi
         "$watt" disk cat "$disk" "$rebuilt.wasm" > "$work/$rebuilt.wasm"
         cmp "$work/$name.wasm" "$work/$rebuilt.wasm"
     done
+    grep -Fx 'watt  Sendanor' "$work/session"
+    shell library export > "$work/guest.json"
+    "$watt" library export > "$work/host.json"
+    cmp "$work/guest.json" "$work/host.json"
     shell cat square.json > "$work/report.json"
     grep -Fq '"test_square"' "$work/report.json"
     grep -Fx 'PASS test_square (1)' "$work/session"

@@ -37,6 +37,7 @@ const ORGANIZATIONS: &[Organization] = &[Organization {
         project!(
             "bootstrap",
             "compiler.watt",
+            "library.watt",
             "shell.watt",
             "source.watt",
             "tools.watt",
@@ -127,37 +128,19 @@ fn selection(name: &str) -> Result<Vec<(String, &'static str)>> {
     Ok(files)
 }
 
-// A shell can access only its mounted disk. In particular, never forward
-// --disk or a host installation path supplied by a guest.
-pub fn mounted(disk: &mut Disk, args: &[String]) -> Result<()> {
-    match args {
-        [op, name] if op == "install" => {
-            let files = selection(name)?;
-            let mut next = disk.clone();
-            for (name, source) in files {
-                ensure!(!next.exists(&name), "already exists: {name}");
-                next.insert(&name, source.as_bytes().to_vec())?;
-            }
-            *disk = next;
-            Ok(())
-        }
-        [op, ..]
-            if matches!(
-                op.as_str(),
-                "orgs" | "projects" | "list" | "search" | "show"
-            ) =>
-        {
-            cli(args)
-        }
-        _ => bail!("expected a mounted library operation"),
-    }
+// A guest receives only the canonical public export, never a path to the
+// operator's checkout. It owns parsing, matching and copying source bytes.
+pub(crate) fn catalog() -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&ORGANIZATIONS)?)
 }
 
-// TODO(portability): Move catalog filtering and extraction into a WATT
-// command backed by a read-only source mount and a writable workspace.
+pub(crate) fn destinations() -> Vec<String> {
+    sources().into_iter().map(|(name, _)| name).collect()
+}
+
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
-        [op] if op == "export" => println!("{}", serde_json::to_string(&ORGANIZATIONS)?),
+        [op] if op == "export" => println!("{}", std::str::from_utf8(&catalog()?)?),
         [op] if op == "orgs" => {
             for org in ORGANIZATIONS {
                 println!("{}  {}", org.id, org.owner);

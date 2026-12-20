@@ -1,4 +1,5 @@
 import { sources, folders, group, search } from "./site/worker/library.mjs";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -10,11 +11,16 @@ import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
 const modules = Object.fromEntries(
-  ["compiler", "runtime", "ask", "watt", "tools", "source"].map((name) => [
-    name,
-    new WebAssembly.Module(read(dir + "/worker/" + name + ".wasm")),
-  ]),
+  ["compiler", "runtime", "ask", "watt", "tools", "source", "library"].map(
+    (name) => [
+      name,
+      new WebAssembly.Module(read(dir + "/worker/" + name + ".wasm")),
+    ],
+  ),
 );
+modules.catalog = (
+  await import(pathToFileURL(dir + "/worker/catalog.mjs").href)
+).default;
 const db = new DatabaseSync(":memory:");
 db.exec(
   read(
@@ -861,11 +867,7 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
     assert((await cmd(raw)).error);
   assert((await cmd("exec evil.wasm")).error);
   assert((await cmd("exec tools.wasm cp main.watt main.watt")).error);
-  assert.deepEqual((await cmd("library install watt/examples/link")).intent, [
-    "library",
-    "install",
-    "watt/examples/link",
-  ]);
+  assert.deepEqual((await cmd("library")).intent, ["library"]);
   assert.equal((await cmd("mkdir src")).revision, 1);
 });
 
@@ -1131,15 +1133,17 @@ test("owner-pinned tools self-host, stay isolated across accounts and recover in
   const folder = "watt/bootstrap";
   const local = (action, params = {}) => post({ action, ...params }, owner);
   const old = (await local("workspace")).files["main.watt"];
-  const entries = ["compiler", "shell", "source", "tools"].map((name) => [
-    folder + "/" + name + ".watt",
-    read("bootstrap/" + name + ".watt", "utf8")
-      .replace("WATT shell  /home", "Private CLI /home")
-      .replace(
-        "invalid or unsupported source near byte",
-        "my private compiler at byte",
-      ),
-  ]);
+  const entries = ["compiler", "shell", "source", "tools", "library"].map(
+    (name) => [
+      folder + "/" + name + ".watt",
+      read("bootstrap/" + name + ".watt", "utf8")
+        .replace("WATT shell  /home", "Private CLI /home")
+        .replace(
+          "invalid or unsupported source near byte",
+          "my private compiler at byte",
+        ),
+    ],
+  );
   assert.match(
     (await local("set_toolset", { revision: 0, folder })).error,
     /Missing/,
@@ -1183,6 +1187,7 @@ test("owner-pinned tools self-host, stay isolated across accounts and recover in
     4,
   );
   assert.deepEqual((await local("workspace")).toolset, { folder, revision: 3 });
+  assert.equal((await cmd("library orgs", 4)).output, "watt  Sendanor\n");
   assert.match((await cmd("help", 4)).output, /Private CLI/);
   assert.match((await cmd("ls", 4)).output, /main.watt/);
   assert.equal((await cmd("fmt main.watt --check", 4)).passed, true);
@@ -1251,7 +1256,117 @@ test("modified shell cannot substitute an operation and settings remain reachabl
     /differ from trusted CLI/,
   );
   assert.equal(
+    (await call("shell", { raw: "library orgs", revision: 2 })).output,
+    "watt  Sendanor\n",
+  );
+  assert.equal(
     (await call("set_toolset", { revision: 2, folder: null })).revision,
     3,
+  );
+});
+
+test("WATT catalog commands share public bytes and install atomically on just one owner's disk", async () => {
+  const cmd = (raw, revision = 0, options = {}, owner = "library-a") =>
+    post(
+      { action: "shell", raw: "watt library " + raw, revision, ...options },
+      owner,
+    );
+  const files = sources(JSON.parse(modules.catalog));
+  assert.equal((await cmd("orgs")).output, "watt  Sendanor\n");
+  assert.equal(
+    (await cmd("projects watt")).output,
+    "watt/bootstrap\nwatt/examples\n",
+  );
+  assert.equal(
+    (await cmd("export")).output,
+    read(dir + "/public/library.json", "utf8"),
+  );
+  for (const [command, query] of [
+    ["list", ""],
+    ["list", "BOOTSTRAP"],
+    ["search", "IMPORT-SOURCE"],
+    ["search", "i32.mul"],
+  ]) {
+    const expected = search(files, query)
+      .map(([name]) => name + "\n")
+      .join("");
+    assert.equal((await cmd(command + " " + query)).output, expected);
+  }
+  const folder = "watt/examples/link";
+  const main = folder + "/src/main.watt";
+  assert.equal((await cmd("show " + main)).output, read(main.slice(5), "utf8"));
+  assert.match(
+    (await cmd("install " + main, 0, { dirty: true })).error,
+    /Save edits/,
+  );
+  assert.match((await cmd("install " + main + " --disk other")).error, /usage/);
+  assert.match((await cmd("install watt/examples/lin")).error, /unknown/);
+  assert.equal((await cmd("install " + main)).revision, 1);
+  assert.match((await cmd("install " + folder, 1)).error, /Already exists/);
+  const after = await post({ action: "workspace" }, "library-a");
+  assert.equal(after.revision, 1);
+  assert(!after.files[folder + "/lib/math.watt"]);
+  const whole = await cmd(
+    "install " + folder + "/ --disk /home",
+    0,
+    {},
+    "library-b",
+  );
+  assert.equal(whole.revision, 1);
+  assert.equal(whole.open, main);
+  assert.equal(whole.cwd, folder + "/src");
+  assert.equal(
+    (
+      await post(
+        { action: "shell", raw: "run main.watt", revision: 1, cwd: whole.cwd },
+        "library-b",
+      )
+    ).output,
+    "8",
+  );
+  assert.equal(
+    (await cmd("install watt/bootstrap", 1, { cwd: folder + "/src" })).revision,
+    2,
+  );
+  assert(
+    !(await post({ action: "workspace" }, "library-b")).files[
+      "watt/bootstrap/library.watt"
+    ],
+  );
+});
+
+test("private catalog cannot substitute installed bytes or request extra files", async () => {
+  const { libraryCommand, encode } = await import("./site/worker/toolset.mjs");
+  const source = read("bootstrap/library.watt", "utf8");
+  const run = (text) =>
+    libraryCommand(
+      modules,
+      {
+        library: encode(
+          compile(modules.compiler, { "test.watt": text }, "test.watt"),
+        ),
+      },
+      ["library.wasm", "install", "watt/examples/link"],
+    );
+  assert.equal(run(source).writes.size, 2);
+  assert.throws(
+    () =>
+      run(
+        source.replace(
+          "(call $print (local.get $fd) (local.get $source))",
+          "(call $print (local.get $fd) (i32.const 4256))",
+        ),
+      ),
+    /differ from the published catalog/,
+  );
+  assert.throws(
+    () =>
+      run(
+        source.replace(
+          "(if (call $selected (local.get $length))",
+          "(if (i32.const 1)",
+        ),
+      ),
+    /destination exists/,
   );
 });

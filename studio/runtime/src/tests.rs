@@ -199,3 +199,18 @@ fn malformed_tool_requests_are_bounded() {
         .unwrap_err()
         .contains("Invalid launch"));
 }
+
+#[test]
+fn catalog_guest_creates_each_authorized_path_once() {
+    let source = include_str!("../../../bootstrap/library.watt");
+    let catalog = r#"[{"id":"a","owner":"A","projects":[{"id":"p","files":[["f","one"],["g","two"],["h","three"]]}]}]"#;
+    let outputs = ["a/p/f", "a/p/g", "a/p/h"];
+    let args = ["library", "install", "a/p"];
+    let data = tool(source, 4, &args, &outputs, catalog, &[]).unwrap();
+    assert!(data.starts_with(b"\x03\0\0\0one\x03\0\0\0two\x05\0\0\0three"));
+    let duplicate = catalog.replace("h\"", "f\"");
+    assert!(tool(source, 4, &args, &outputs, &duplicate, &[]).is_err());
+    assert!(tool(source, 4, &args, &outputs[..2], catalog, &[]).is_err());
+    assert!(tool(source, 2, &args, &outputs, catalog, &[]).is_err());
+    assert!(tool(source, 4, &args, &["x"; 129], catalog, &[]).is_err());
+}

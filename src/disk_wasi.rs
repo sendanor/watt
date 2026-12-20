@@ -41,6 +41,7 @@ pub struct Mount {
     pub cwd: String,
     pub scratch: Option<Disk>,
     pub listing: Vec<String>,
+    pub catalog: Option<io::Cursor<Vec<u8>>>,
     handles: Vec<Option<Handle>>,
     closed: [bool; 4],
     pub diagnostics: Option<Vec<u8>>,
@@ -55,6 +56,7 @@ impl Mount {
             cwd: String::new(),
             scratch: None,
             listing: Vec::new(),
+            catalog: None,
             handles: (0..64).map(|_| None).collect(),
             closed: [false; 4],
             diagnostics: None,
@@ -71,6 +73,15 @@ impl Mount {
     }
 
     fn open(&mut self, name: &str, flags: u32, rights: u64) -> Wasi<u32> {
+        // A catalog command can only create new files from the manifest.
+        // Never allow it to read private files or truncate an existing path.
+        if self.catalog.is_some()
+            && (flags != (CREATE | EXCLUSIVE)
+                || rights != WRITE
+                || !self.listing.iter().any(|entry| entry == name))
+        {
+            return Err(NOTCAPABLE);
+        }
         if !self.disk.accepts(name) {
             return Err(NOTCAPABLE);
         }
@@ -129,7 +140,10 @@ impl Mount {
                 return Err(NOSPC);
             }
             let n = match (fd, right) {
-                (0, READ) => io::stdin().read(buf),
+                (0, READ) => match &mut self.catalog {
+                    Some(input) => input.read(buf),
+                    None => io::stdin().read(buf),
+                },
                 (1, WRITE) => io::stdout().write(buf),
                 (2, WRITE) => match &mut self.diagnostics {
                     Some(bytes) => bytes.write(buf),

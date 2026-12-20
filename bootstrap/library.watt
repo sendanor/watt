@@ -1,0 +1,386 @@
+;; WATT source library. The host supplies the compact public catalog on
+;; stdin and an exclusive-create workspace at fd 3. No host paths in argv.
+(module
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+
+  ;; Page 0 holds WASI results (32..99), decimal scratch (100..127),
+  ;; argv (256..4095), literals (4096..8191), a 512-byte path at 8192
+  ;; and the search prefix table at 16384. Pages 1..64 own the catalog.
+  ;; One extra page leaves room for lookahead at the exact input limit.
+  (memory (export "memory") 66)
+  (global $cursor (mut i32) (i32.const 65536))
+  (global $end (mut i32) (i32.const 65536))
+  (global $path i32 (i32.const 8192))
+  (global $op (mut i32) (i32.const 0))
+  (global $query (mut i32) (i32.const 0))
+  (global $size (mut i32) (i32.const 0))
+  (global $matches (mut i32) (i32.const 0))
+
+  (data (i32.const 4096) "orgs\00")
+  (data (i32.const 4112) "projects\00")
+  (data (i32.const 4128) "list\00")
+  (data (i32.const 4144) "search\00")
+  (data (i32.const 4160) "show\00")
+  (data (i32.const 4176) "install\00")
+  (data (i32.const 4192) "export\00")
+  (data (i32.const 4208) "--disk\00")
+  (data (i32.const 4224) "/home\00")
+  (data (i32.const 4240) "\0a\00  \00/\00")
+  (data (i32.const 4256) "Installed \00")
+  (data (i32.const 4272) " file(s) under \00")
+  (data (i32.const 4300) "usage: library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export | install PATH [--disk /home]\0a\00")
+  (data (i32.const 4440) "library: invalid or oversized catalog\0a\00")
+  (data (i32.const 4500) "library: unknown file or project path\0a\00")
+  (data (i32.const 4560) "library: destination exists or cannot be created\0a\00")
+  (data (i32.const 4620) "library: I/O failed\0a\00")
+
+  ;; Canonical JSON fragments emitted by the reviewed manifest.
+  (data (i32.const 4700) "{\22id\22:\00")
+  (data (i32.const 4710) ",\22owner\22:\00")
+  (data (i32.const 4720) ",\22projects\22:[\00")
+  (data (i32.const 4740) ",\22files\22:[\00")
+  (data (i32.const 4760) "\22\00[\00]\00,\00}\00")
+  (data (i32.const 4780) "\22\5c/nrtbf\00")
+  (data (i32.const 4790) "\22\5c/\0a\0d\09\08\0c\00")
+
+  ;; Count bytes in a terminated argument or constant.
+  (func $length (param $s i32) (result i32) (local $n i32)
+    (loop $more
+      (if (i32.load8_u (i32.add (local.get $s) (local.get $n)))
+        (then (local.set $n (i32.add (local.get $n) (i32.const 1))) (br $more))))
+    local.get $n)
+
+  ;; Compare a fixed byte range. The caller owns both ranges.
+  (func $equal (param $a i32) (param $b i32) (param $n i32) (result i32)
+    (loop $more
+      (if (local.get $n)
+        (then
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+          (if (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $n)))
+              (i32.load8_u (i32.add (local.get $b) (local.get $n))))
+            (then (return (i32.const 0))))
+          (br $more))))
+    i32.const 1)
+
+  ;; Compare a terminated argument with an option, including its terminator.
+  (func $option (param $arg i32) (param $key i32) (result i32)
+    (call $equal (local.get $arg) (local.get $key) (i32.add (call $length (local.get $key)) (i32.const 1))))
+
+  ;; Retry short writes. A broken stream cannot carry a diagnostic.
+  (func $send (param $fd i32) (param $p i32) (param $n i32) (local $sent i32)
+    (loop $more
+      (if (local.get $n)
+        (then
+          (i32.store (i32.const 64) (local.get $p))
+          (i32.store (i32.const 68) (local.get $n))
+          (if (i32.or (call $write (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72))
+              (i32.eqz (local.tee $sent (i32.load (i32.const 72))))) (then (call $exit (i32.const 2))))
+          (local.set $p (i32.add (local.get $p) (local.get $sent)))
+          (local.set $n (i32.sub (local.get $n) (local.get $sent)))
+          (br $more)))))
+
+  ;; Write a terminated string without the NUL.
+  (func $print (param $fd i32) (param $s i32)
+    (call $send (local.get $fd) (local.get $s) (call $length (local.get $s))))
+
+  ;; Report input and resource errors before publishing a change.
+  (func $reject (param $bad i32) (param $message i32)
+    (if (local.get $bad) (then
+        (call $print (i32.const 2) (local.get $message))
+        (call $exit (i32.const 2)))))
+
+  ;; Read one extra byte to detect truncation. The published export
+  ;; ends with a newline, which is not part of the JSON value.
+  (func $read_catalog (local $n i32)
+    (loop $more
+      (i32.store (i32.const 64) (global.get $end))
+      (i32.store (i32.const 68) (i32.sub (i32.const 4259841) (global.get $end)))
+      (call $reject (call $read (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 72)) (i32.const 4620))
+      (global.set $end (i32.add (global.get $end) (local.tee $n (i32.load (i32.const 72)))))
+      (call $reject (i32.gt_u (global.get $end) (i32.const 4259840)) (i32.const 4440))
+      (br_if $more (local.get $n)))
+    (if (i32.eq (i32.load8_u (i32.sub (global.get $end) (i32.const 1))) (i32.const 10))
+      (then (global.set $end (i32.sub (global.get $end) (i32.const 1))))))
+
+  ;; Match a known token without reading beyond the catalog.
+  (func $take (param $literal i32) (local $n i32)
+    (local.set $n (call $length (local.get $literal)))
+    (call $reject (i32.gt_u (local.get $n) (i32.sub (global.get $end) (global.get $cursor))) (i32.const 4440))
+    (call $reject (i32.eqz (call $equal (global.get $cursor) (local.get $literal) (local.get $n))) (i32.const 4440))
+    (global.set $cursor (i32.add (global.get $cursor) (local.get $n))))
+
+  ;; Read one byte and advance the parser. Zero is reserved for strings.
+  (func $byte (result i32) (local $b i32)
+    (call $reject (i32.ge_u (global.get $cursor) (global.get $end)) (i32.const 4440))
+    (local.set $b (i32.load8_u (global.get $cursor)))
+    (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+    local.get $b)
+
+  ;; Decode a single canonical escape. Non-ASCII characters arrive as UTF-8.
+  (func $escape (result i32) (local $b i32) (local $i i32)
+    (local.set $b (call $byte))
+    (loop $next
+      (call $reject (i32.ge_u (local.get $i) (i32.const 8)) (i32.const 4440))
+      (if (i32.ne (i32.load8_u offset=4780 (local.get $i)) (local.get $b))
+        (then
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $next))))
+    (i32.load8_u offset=4790 (local.get $i)))
+
+  ;; Decode in place. Every escape shrinks or preserves the encoded size,
+  ;; so a later field never invalidates an earlier string pointer.
+  (func $string (result i32) (local $start i32) (local $out i32) (local $b i32)
+    (call $take (i32.const 4760))
+    (local.set $out (local.tee $start (global.get $cursor)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eq (local.tee $b (call $byte)) (i32.const 34)))
+        (call $reject (i32.lt_u (local.get $b) (i32.const 32)) (i32.const 4440))
+        (if (i32.eq (local.get $b) (i32.const 92)) (then (local.set $b (call $escape))))
+        (i32.store8 (local.get $out) (local.get $b))
+        (local.set $out (i32.add (local.get $out) (i32.const 1)))
+        (br $more)))
+    (i32.store8 (local.get $out) (i32.const 0))
+    local.get $start)
+
+  ;; Consume the delimiter between array elements or the closing bracket.
+  (func $more (result i32)
+    (if (i32.eq (i32.load8_u (global.get $cursor)) (i32.const 93))
+      (then (call $take (i32.const 4764)) (return (i32.const 0))))
+    (call $take (i32.const 4766))
+    i32.const 1)
+
+  ;; Append one path segment, preserving room for the terminator.
+  (func $append (param $out i32) (param $part i32) (result i32) (local $n i32)
+    (local.set $n (call $length (local.get $part)))
+    (call $reject (i32.gt_u (i32.add (local.get $out) (local.get $n)) (i32.const 8704)) (i32.const 4440))
+    (memory.copy (local.get $out) (local.get $part) (i32.add (local.get $n) (i32.const 1)))
+    (i32.add (local.get $out) (local.get $n)))
+
+  ;; Fold ASCII and the two-byte Latin and Greek capitals used by
+  ;; this catalog. Never rewrite a source string returned by show.
+  (func $lower (param $p i32) (local $b i32) (local $prev i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.eqz (local.tee $b (i32.load8_u (local.get $p)))))
+        (if (i32.or (i32.lt_u (i32.sub (local.get $b) (i32.const 65)) (i32.const 26))
+            (i32.and (i32.eq (local.get $prev) (i32.const 195))
+              (i32.and (i32.lt_u (i32.sub (local.get $b) (i32.const 128)) (i32.const 31))
+                (i32.ne (local.get $b) (i32.const 151)))))
+          (then (i32.store8 (local.get $p) (i32.add (local.get $b) (i32.const 32)))))
+        (if (i32.and (i32.eq (local.get $prev) (i32.const 206))
+            (i32.lt_u (i32.sub (local.get $b) (i32.const 145)) (i32.const 15)))
+          (then (i32.store8 (local.get $p) (i32.add (local.get $b) (i32.const 32)))))
+        (local.set $prev (local.get $b))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $next))))
+
+  ;; Return the length of the longest prefix still matching after one
+  ;; byte. Mismatches follow the prefix table instead of restarting a scan.
+  (func $advance (param $matched i32) (param $b i32) (result i32)
+    (loop $retry
+      (if (i32.eq (i32.load8_u (i32.add (global.get $query) (local.get $matched))) (local.get $b))
+        (then (return (i32.add (local.get $matched) (i32.const 1)))))
+      (if (local.get $matched)
+        (then
+          (local.set $matched (i32.load offset=16380 (i32.mul (local.get $matched) (i32.const 4))))
+          (br $retry))))
+    i32.const 0)
+
+  ;; Precompute the longest proper prefix for each query prefix.
+  ;; The 3584-byte argv bound keeps every word below address 30720.
+  (func $prepare (local $i i32) (local $n i32)
+    (call $lower (global.get $query))
+    (local.set $i (i32.const 1))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $i) (global.get $size)))
+        (local.set $n (call $advance (local.get $n) (i32.load8_u (i32.add (global.get $query) (local.get $i)))))
+        (i32.store offset=16384 (i32.mul (local.get $i) (i32.const 4)) (local.get $n))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more))))
+
+  ;; Match a folded pattern in one pass over the path or source.
+  (func $contains (param $p i32) (result i32) (local $n i32) (local $b i32)
+    (if (i32.eqz (global.get $size)) (then (return (i32.const 1))))
+    (if (i32.ne (local.get $p) (global.get $path)) (then (call $lower (local.get $p))))
+    (loop $more
+      (if (local.tee $b (i32.load8_u (local.get $p)))
+        (then
+          (local.set $n (call $advance (local.get $n) (local.get $b)))
+          (if (i32.eq (local.get $n) (global.get $size)) (then (return (i32.const 1))))
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (br $more))))
+    i32.const 0)
+
+  ;; Select the exact file or descendants at a slash boundary. Preserve
+  ;; the original operand so the installation message can echo it.
+  (func $selected (param $length i32) (result i32)
+    (if (i32.gt_u (global.get $size) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $equal (global.get $path) (global.get $query) (global.get $size)))
+      (then (return (i32.const 0))))
+    (if (i32.eq (global.get $size) (local.get $length))
+      (then (return (i32.eqz (i32.load8_u (i32.add (global.get $query) (global.get $size)))))))
+    (i32.eq (i32.load8_u (i32.add (global.get $path) (global.get $size))) (i32.const 47)))
+
+  ;; Request CREAT | EXCL (5) with FD_WRITE (64). The caller publishes
+  ;; the entire mount only on success, including after a late conflict.
+  (func $install (param $length i32) (param $source i32) (local $fd i32)
+    (call $reject (call $open (i32.const 3) (i32.const 0) (global.get $path) (local.get $length)
+        (i32.const 5) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 96)) (i32.const 4560))
+    (local.set $fd (i32.load (i32.const 96)))
+    (call $print (local.get $fd) (local.get $source))
+    (call $reject (call $close (local.get $fd)) (i32.const 4620)))
+
+  ;; Terminate one listing record.
+  (func $line (param $p i32)
+    (call $print (i32.const 1) (local.get $p))
+    (call $print (i32.const 1) (i32.const 4240)))
+
+  ;; A project contains pairs of relative file names and source text.
+  (func $entry (param $base i32) (local $length i32) (local $source i32)
+    (call $take (i32.const 4762))
+    (local.set $length (call $append (local.get $base) (call $string)))
+    (local.set $length (i32.sub (local.get $length) (global.get $path)))
+    (call $take (i32.const 4766))
+    (local.set $source (call $string))
+    (call $take (i32.const 4764))
+    (if (i32.eq (global.get $op) (i32.const 4128))
+      (then
+        (if (call $contains (global.get $path))
+          (then (call $line (global.get $path)))
+          (else (if (call $contains (local.get $source)) (then (call $line (global.get $path))))))))
+    (if (i32.eq (global.get $op) (i32.const 4160))
+      (then
+        (if (call $option (global.get $path) (global.get $query))
+          (then
+            (call $print (i32.const 1) (local.get $source))
+            (global.set $matches (i32.const 1))))))
+    (if (i32.eq (global.get $op) (i32.const 4176))
+      (then
+        (if (call $selected (local.get $length))
+          (then
+            (call $install (local.get $length) (local.get $source))
+            (global.set $matches (i32.add (global.get $matches) (i32.const 1))))))))
+
+  ;; Build the shared organization/project prefix before visiting files.
+  (func $project (param $org i32) (local $out i32)
+    (call $take (i32.const 4700))
+    (local.set $out (call $append (global.get $path) (local.get $org)))
+    (local.set $out (call $append (local.get $out) (i32.const 4245)))
+    (local.set $out (call $append (local.get $out) (call $string)))
+    (if (i32.eq (global.get $op) (i32.const 4112))
+      (then
+        (if (i32.or (i32.eqz (global.get $query)) (call $option (local.get $org) (global.get $query)))
+          (then (call $line (global.get $path))))))
+    (local.set $out (call $append (local.get $out) (i32.const 4245)))
+    (call $take (i32.const 4740))
+    (loop $files
+      (call $entry (local.get $out))
+      (br_if $files (call $more)))
+    (call $take (i32.const 4768)))
+
+  ;; Emit one owner record regardless of how many projects it owns.
+  (func $organization (local $org i32) (local $owner i32)
+    (call $take (i32.const 4700))
+    (local.set $org (call $string))
+    (call $take (i32.const 4710))
+    (local.set $owner (call $string))
+    (if (i32.eq (global.get $op) (i32.const 4096))
+      (then
+        (call $print (i32.const 1) (local.get $org))
+        (call $print (i32.const 1) (i32.const 4242))
+        (call $line (local.get $owner))))
+    (call $take (i32.const 4720))
+    (loop $projects
+      (call $project (local.get $org))
+      (br_if $projects (call $more)))
+    (call $take (i32.const 4768)))
+
+  ;; Require at least ORG/PROJECT. Trailing separators select directories.
+  (func $scope (local $i i32) (local $slash i32) (local $b i32)
+    (loop $trim
+      (call $reject (i32.eqz (global.get $size)) (i32.const 4500))
+      (if (i32.eq (i32.load8_u (i32.sub (i32.add (global.get $query) (global.get $size)) (i32.const 1))) (i32.const 47))
+        (then
+          (global.set $size (i32.sub (global.get $size) (i32.const 1)))
+          (br $trim))))
+    (loop $more
+      (local.set $b (i32.load8_u (i32.add (global.get $query) (local.get $i))))
+      (if (i32.eq (local.get $b) (i32.const 47)) (then (local.set $slash (i32.const 1))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $more (i32.lt_u (local.get $i) (global.get $size))))
+    (call $reject (i32.eqz (local.get $slash)) (i32.const 4500)))
+
+  ;; Decode argv at 256. The host chooses the mount. No guest can use
+  ;; --disk to select a native path or another Studio account.
+  (func $arguments (local $argc i32)
+    (call $reject (call $sizes (i32.const 32) (i32.const 36)) (i32.const 4620))
+    (local.set $argc (i32.load (i32.const 32)))
+    (call $reject (i32.gt_u (i32.sub (local.get $argc) (i32.const 2)) (i32.const 3)) (i32.const 4300))
+    (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4300))
+    (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4620))
+    (global.set $op (i32.const 4096))
+    (block $known
+      (loop $next
+        (br_if $known (call $option (i32.load (i32.const 260)) (global.get $op)))
+        (global.set $op (i32.add (global.get $op) (i32.const 16)))
+        (call $reject (i32.gt_u (global.get $op) (i32.const 4192)) (i32.const 4300))
+        (br $next)))
+    (if (i32.eq (local.get $argc) (i32.const 5))
+      (then
+        (call $reject (i32.ne (global.get $op) (i32.const 4176)) (i32.const 4300))
+        (call $reject (i32.eqz (call $option (i32.load (i32.const 268)) (i32.const 4208))) (i32.const 4300))
+        (call $reject (i32.eqz (call $option (i32.load (i32.const 272)) (i32.const 4224))) (i32.const 4300))
+        (local.set $argc (i32.const 3))))
+    (if (i32.or (i32.eq (global.get $op) (i32.const 4096)) (i32.eq (global.get $op) (i32.const 4192)))
+      (then (call $reject (i32.ne (local.get $argc) (i32.const 2)) (i32.const 4300)) (return)))
+    (if (i32.ge_u (global.get $op) (i32.const 4144))
+      (then (call $reject (i32.ne (local.get $argc) (i32.const 3)) (i32.const 4300))))
+    (call $reject (i32.gt_u (local.get $argc) (i32.const 3)) (i32.const 4300))
+    (global.set $query (i32.load (i32.const 264)))
+    (global.set $size (call $length (global.get $query)))
+    (if (i32.eq (global.get $op) (i32.const 4176)) (then (call $scope)))
+    (if (i32.eq (global.get $op) (i32.const 4144)) (then (global.set $op (i32.const 4128))))
+    (if (i32.eq (global.get $op) (i32.const 4128)) (then (call $prepare))))
+
+  ;; Print the number of files successfully staged on the workspace.
+  (func $summary (local $p i32) (local $n i32)
+    (call $print (i32.const 1) (i32.const 4256))
+    (local.set $p (i32.const 128))
+    (local.set $n (global.get $matches))
+    (loop $digit
+      (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+      (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+      (br_if $digit (local.tee $n (i32.div_u (local.get $n) (i32.const 10)))))
+    (call $send (i32.const 1) (local.get $p) (i32.sub (i32.const 128) (local.get $p)))
+    (call $print (i32.const 1) (i32.const 4272))
+    (call $line (global.get $query)))
+
+  ;; Export the original bytes before parsing would modify the input.
+  (func (export "_start")
+    (call $arguments)
+    (call $read_catalog)
+    (if (i32.eq (global.get $op) (i32.const 4192))
+      (then
+        (call $send (i32.const 1) (i32.const 65536) (i32.sub (global.get $end) (i32.const 65536)))
+        (call $print (i32.const 1) (i32.const 4240))
+        (return)))
+    (call $take (i32.const 4762))
+    (loop $orgs
+      (call $organization)
+      (br_if $orgs (call $more)))
+    (call $reject (i32.ne (global.get $cursor) (global.get $end)) (i32.const 4440))
+    (if (i32.ge_u (global.get $op) (i32.const 4160))
+      (then (call $reject (i32.eqz (global.get $matches)) (i32.const 4500))))
+    (if (i32.eq (global.get $op) (i32.const 4176)) (then (call $summary))))
+)
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -59,5 +59,5 @@ for (const file of files) {
   }
   tested++
 }
-run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "bootstrap/source.watt", "--json")
+run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "bootstrap/source.watt", "bootstrap/library.watt", "--json")
 console.log(`PASS checked ${files.length} sources and ran ${tested} test suites`)

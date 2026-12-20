@@ -18,6 +18,7 @@ fn workspace(name: &str, directory: bool) -> Project {
         ("shell", include_str!("../bootstrap/shell.watt")),
         ("tools", include_str!("../bootstrap/tools.watt")),
         ("source", include_str!("../bootstrap/source.watt")),
+        ("library", include_str!("../bootstrap/library.watt")),
     ] {
         command(&p, name, source);
     }
@@ -242,6 +243,7 @@ fn writing_guide_and_guest_utilities_stay_checked() {
         ("shell.watt", include_str!("../bootstrap/shell.watt")),
         ("tools.watt", include_str!("../bootstrap/tools.watt")),
         ("source.watt", include_str!("../bootstrap/source.watt")),
+        ("library.watt", include_str!("../bootstrap/library.watt")),
     ] {
         p.put(name, src);
         p.cli(&["fmt", name, "--check"], 0);
@@ -454,4 +456,95 @@ fn try_a_modified_compiler_without_replacing_the_workspace_tools() {
         2,
     );
     shell(&p, &["--compiler", "shell.wasm", "check", "main.watt"], 2);
+}
+
+#[test]
+fn guest_library_matches_reference_and_rolls_back_a_late_conflict() {
+    let p = workspace("catalog", true);
+    for args in [
+        vec!["library", "orgs"],
+        vec!["library", "projects"],
+        vec!["library", "projects", "watt"],
+        vec!["library", "projects", "another"],
+        vec!["library", "list"],
+        vec!["library", "list", "BOOTSTRAP"],
+        vec!["library", "search", "i32.MUL"],
+        vec!["library", "search", "HÖYRY"],
+        vec!["library", "search", "Λ"],
+        vec!["library", "search", "a query with spaces"],
+        vec!["library", "show", "watt/bootstrap/library.watt"],
+        vec!["library", "show", "watt/bootstrap/compiler.watt"],
+        vec!["library", "export"],
+    ] {
+        assert_eq!(shell(&p, &args, 0), p.cli(&args, 0), "{args:?}");
+    }
+    let file = "watt/examples/link/src/main.watt";
+    let args = ["library", "install", file, "--disk", "/home"];
+    assert_eq!(
+        shell(&p, &args, 0),
+        format!("Installed 1 file(s) under {file}\n")
+    );
+    assert_eq!(
+        shell(&p, &["cat", file], 0),
+        p.cli(&["library", "show", file], 0)
+    );
+    shell(&p, &["library", "install", "watt/examples/link/"], 2);
+    assert!(!p
+        .0
+        .join("dev/files/watt/examples/link/lib/math.watt")
+        .exists());
+    for name in [
+        "watt",
+        "watt/",
+        "watt/examples/lin",
+        "../x",
+        "watt/examples/link/src/main.watt/",
+    ] {
+        shell(&p, &["library", "install", name], 2);
+    }
+    assert_eq!(
+        script(
+            &p,
+            "mkdir sub\ncd sub\nlibrary install watt/bootstrap\npwd\n",
+            0
+        ),
+        "Installed 5 file(s) under watt/bootstrap\n/home/sub\n"
+    );
+    assert_eq!(
+        shell(&p, &["cat", "/home/watt/bootstrap/source.watt"], 0),
+        include_str!("../bootstrap/source.watt")
+    );
+    // Replacing a tool cannot grant it extra rights to the mounted disk.
+    let original = include_str!("../bootstrap/library.watt");
+    for (flags, rights) in [(0, 2), (9, 64), (5, 66)] {
+        let changed = original.replace(
+            "(i32.const 5) (i64.const 64)",
+            &format!("(i32.const {flags}) (i64.const {rights})"),
+        );
+        command(&p, "library", &changed);
+        let err = shell(&p, &["library", "install", file], 2);
+        assert!(
+            err.contains("destination exists or cannot be created"),
+            "{err}"
+        );
+        assert_eq!(
+            shell(&p, &["cat", file], 0),
+            p.cli(&["library", "show", file], 0)
+        );
+    }
+    let changed = original.replace(
+        "(global.get $path) (local.get $length)\n        (i32.const 5)",
+        "(i32.const 4096) (i32.const 4)\n        (i32.const 5)",
+    );
+    command(&p, "library", &changed);
+    let err = shell(
+        &p,
+        &["library", "install", "watt/examples/link/lib/math.watt"],
+        2,
+    );
+    assert!(
+        err.contains("destination exists or cannot be created"),
+        "{err}"
+    );
+    assert!(!p.0.join("dev/files/orgs").exists());
 }

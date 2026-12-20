@@ -12,7 +12,8 @@ struct Workspace {
     args: Vec<Vec<u8>>,
     files: Vec<(Vec<u8>, Vec<u8>)>,
     outputs: Vec<(Vec<u8>, Vec<u8>)>,
-    opened: [bool; 2],
+    opened: Vec<bool>,
+    exclusive: bool,
     log: Vec<u8>,
     names: Vec<Vec<u8>>,
     stdin: Vec<u8>,
@@ -193,10 +194,13 @@ fn path_open(
             };
             s.input = Some((i, 0));
         }
-        (9, 64) if s.output.is_none() => {
+        (5 | 9, 64) if s.output.is_none() && (flags == 5) == s.exclusive => {
             let Some(i) = s.outputs.iter().position(|(name, _)| name == path) else {
                 return Ok(76);
             };
+            if s.exclusive && s.opened[i] {
+                return Ok(20);
+            }
             s.opened[i] = true;
             s.outputs[i].1.clear();
             s.output = Some(i);
@@ -275,7 +279,10 @@ fn execute(
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let code = take(&mut frame)?;
-    require(code.len() <= 128 * 1024 && argc <= 64 && count <= 2 && role <= 3)?;
+    // A library install may create one file per virtual disk slot.
+    let exclusive = role == 4;
+    let max_outputs = if exclusive { 128 } else { 2 };
+    require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 4)?;
     let module = Module::new(&engine, &code[..])?;
     let mut state = Workspace {
         limits: StoreLimitsBuilder::new()
@@ -292,7 +299,8 @@ fn execute(
         launches: vec![],
         files: vec![],
         outputs: vec![],
-        opened: [false; 2],
+        opened: vec![false; count],
+        exclusive,
         log: vec![],
         input: None,
         output: None,
@@ -314,7 +322,7 @@ fn execute(
     }
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
-    let fuel = if role == 0 || role == 2 {
+    let fuel = if role == 0 || role == 2 || exclusive {
         200_000_000
     } else {
         10_000_000

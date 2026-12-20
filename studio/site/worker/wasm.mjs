@@ -45,6 +45,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
     path_open(fd, _, p, n, flags, rights, inherit, options, out) {
       const name = decode(memory.subarray(p, p + n));
       if (fd !== 3) return 8;
+      if (host.exclusive && (flags !== 5 || rights !== 64n || writes.has(name))) return 76;
       const write = flags !== 0;
       if (write && !(host.outputs ?? ["result.wasm"]).includes(name)) return 76;
       if (write) writes.set(name, new Uint8Array());

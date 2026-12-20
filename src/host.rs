@@ -25,6 +25,7 @@ enum Role {
     Shell,
     Child,
     Checker,
+    Library,
 }
 
 pub struct Command {
@@ -388,6 +389,12 @@ fn execute(
                     ""
                 };
                 mount.listing = mount.disk.entries(dir);
+            }
+            if role == Role::Library {
+                mount.catalog = Some(std::io::Cursor::new(crate::library::catalog()?));
+                if args.first().is_some_and(|op| op == "install") {
+                    mount.listing = crate::library::destinations();
+                }
             }
             if role == Role::Checker {
                 mount.diagnostics = Some(Vec::new());

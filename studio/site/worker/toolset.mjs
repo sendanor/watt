@@ -1,5 +1,6 @@
 // Private toolsets are immutable compiler outputs inside one owner's disk
 // revision. Never add user modules to the shared Worker module collection.
+import { sources } from "./library.mjs";
 import { candidate, compile, executeWasi } from "./wasm.mjs";
 
 export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCode(v)).join(""));
@@ -11,6 +12,12 @@ export function buildTools(modules, files, folder, revision) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
     snapshot[name] = encode(compile(modules.compiler, files, path));
+  }
+  // Profiles created before the catalog guest keep the bundled reader.
+  const path = folder + "/library.watt";
+  if (Object.hasOwn(files, path)) {
+    snapshot.library = encode(compile(modules.compiler, files, path));
+    libraryCommand(modules, snapshot, ["library.wasm", "orgs"]);
   }
   // Reject broken ABIs before switching. The checks use a synthetic disk,
   // with no owner data, launch grants, settings or network access.
@@ -60,4 +67,22 @@ export function compiler(modules, snapshot, args, files, outputs, override) {
 export function build(modules, snapshot, files, path, test = false, override) {
   const args = ["compiler.wasm", ...(test ? ["test", "--emit-wasm"] : ["build"]), path, "-o", "result.wasm"];
   return compiler(modules, snapshot, args, files, ["result.wasm"], override).writes.get("result.wasm");
+}
+
+// Neither reader receives private files. The reviewed guest authorizes an
+// exact set of new paths. A custom build may change its display but cannot
+// silently substitute code for the published sources.
+export function libraryCommand(modules, snapshot, args) {
+  const { catalog } = modules;
+  const outputs = args[1] === "install" ? sources(JSON.parse(catalog)).map(([path]) => path) : [];
+  const trusted = executeWasi(modules.library, args, {}, catalog, null, { outputs, exclusive: true });
+  if (!snapshot?.library) return trusted;
+  const paths = [...trusted.writes.keys()];
+  const run = candidate(modules.runtime, decode(snapshot.library), args, {}, paths, 4, catalog);
+  for (const [path, bytes] of run.writes) {
+    const expected = trusted.writes.get(path);
+    if (bytes.length !== expected.length || bytes.some((b, i) => b !== expected[i]))
+      throw Error("Library sources differ from the published catalog.");
+  }
+  return run;
 }

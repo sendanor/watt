@@ -21,7 +21,7 @@ export function Library({
 }: {
   organizations: Organization[];
   busy: boolean;
-  install: (list: Entry[]) => void;
+  install: (name: string) => void;
 }) {
   const [query, setQuery] = useState("");
   const [chosen, setChosen] = useState("watt/examples/square/square.watt");
@@ -83,7 +83,7 @@ export function Library({
       {selected ? (
         <>
           <label>
-            {matches.length} matches
+            {matches.length} {matches.length === 1 ? "match" : "matches"}
             <select
               size={5}
               value={selected[0]}
@@ -98,18 +98,15 @@ export function Library({
             <button
               className="primary"
               disabled={busy}
-              onClick={() => install([selected])}
+              onClick={() => install(selected[0])}
             >
               Copy file
             </button>
-            <button disabled={busy} onClick={() => install(pack)}>
+            <button disabled={busy} onClick={() => install(folder)}>
               Copy {folder}/ ({pack.length})
             </button>
             {project !== "watt/bootstrap" && (
-              <button
-                disabled={busy}
-                onClick={() => install(group(files, "watt/bootstrap"))}
-              >
+              <button disabled={busy} onClick={() => install("watt/bootstrap")}>
                 Copy WATT toolchain
               </button>
             )}

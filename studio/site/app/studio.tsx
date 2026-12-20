@@ -1,8 +1,7 @@
 "use client";
 import { absolute, parent, resolvePath } from "../worker/paths.mjs";
 import { agentArgs } from "../worker/terminal.mjs";
-import { group, search, sources } from "../worker/library.mjs";
-import { catalog, Library, type Entry, type Organization } from "./library";
+import { catalog, Library, type Organization } from "./library";
 import { digest } from "../worker/access.mjs";
 import Privacy from "./privacy";
 import { useEffect, useRef, useState } from "react";
@@ -232,16 +231,9 @@ export default function Studio({
     setDisk({ ...disk, revision, files: { ...disk.files, [path]: text } });
     return revision;
   }
-  async function install(list: Entry[]) {
-    if (dirty) throw Error("Save edits before importing files.");
-    if (!list.length) throw Error("No matching library source.");
-    await request("install", { entries: list, revision: disk.revision });
-    const file =
-      list.find(([path]) => path.endsWith("/main.watt"))?.[0] ?? list[0][0];
-    await reload(file);
-    setCwd(parent(file));
+  async function install(name: string) {
+    await execute('library install "' + name + '"');
     close();
-    print("library", "Copied " + list.length + " file(s) under /home.");
   }
   // The Worker runs watt.wasm. The editor only handles UI capabilities
   // requested by that guest, after its command has been parsed.
@@ -306,38 +298,7 @@ export default function Studio({
     if (verb === "library") {
       const organizations = library.length ? library : await catalog();
       setLibrary(organizations);
-      const files: Entry[] = sources(organizations);
-      const [op, ...rest] = args;
-      const name = rest.join(" ");
-      if (!op) return show("library");
-      if (op === "orgs" && !name)
-        return print(
-          raw,
-          organizations.map((org) => org.id + "  " + org.owner).join("\n"),
-        );
-      if (op === "projects")
-        return print(
-          raw,
-          organizations
-            .filter((org) => !name || org.id === name)
-            .flatMap((org) => org.projects.map((p) => org.id + "/" + p.id))
-            .join("\n") || "No matches.",
-        );
-      if (op === "install") return install(group(files, name));
-      if (op === "show") {
-        const source = files.find(([path]) => path === name);
-        if (!source) throw Error("Unknown library source.");
-        return print(raw, source[1]);
-      }
-      if (op !== "list" && op !== "search")
-        throw Error(
-          "Use library orgs, projects, list, search, show or install.",
-        );
-      return print(
-        raw,
-        (search(files, name) as Entry[]).map(([path]) => path).join("\n") ||
-          "No matches.",
-      );
+      return show("library");
     }
     if (verb === "index") {
       const files = args.length
@@ -847,10 +808,10 @@ export default function Studio({
               </summary>
               <p>
                 In Library, choose Copy WATT toolchain. Review compiler.watt,
-                shell.watt, source.watt and tools.watt before activating them.
-                They can read this disk’s source files and change build and test
-                results, including those returned to MCP clients. Later edits
-                take effect only after you rebuild.
+                shell.watt, source.watt and tools.watt. These tools can read your
+                source files and change build and test results, including those
+                returned to MCP clients. The optional library.watt receives only
+                the public catalog. Rebuild to activate later edits.
               </p>
               <form
                 onSubmit={(event) => {
@@ -1068,7 +1029,7 @@ export default function Studio({
           <Library
             busy={busy}
             organizations={library}
-            install={(files) => void task(() => install(files))}
+            install={(name) => void task(() => install(name))}
           />
         )}
         {dialog === "draft" && draft && (
