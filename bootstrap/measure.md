@@ -31,6 +31,27 @@ cmp target/inline.wasm target/external.wasm
 
 Each harness entry imports `target.<function>` and exports `bench_<case>` with the same signature. The body forwards a runtime argument and returns the result to the host. Inspect it with `wasm-objdump -d target/inline.wasm`. The host checks the entire harness against the declarations in its `watt.bench.v1` custom section. An ordinary build omits the declarations and harness. C3 and WABT can supply compiled targets for the Rust CLI.
 
+### Save a harness in Studio or the virtual shell
+
+From `/home`, install the measurement examples once. Run these commands in the [Studio](https://studio.wattlang.site/) terminal or on a [development disk](mvp2.md).
+
+```sh
+library install watt/examples/measure
+cd watt/examples/measure
+test square.watt
+bench square.watt --emit-wasm -o inline.wasm
+bench square-bench.watt --emit-wasm -o independent.wasm
+bench square.watt --suite square-bench.watt --emit-wasm -o selected.wasm
+```
+
+All three harnesses have identical bytes. The first uses the entry module's own declarations. The second uses a standalone interface and suite. With `--suite`, the compiler reads only the separate specification and protects both input paths. Inside an implementation, imported libraries keep their own cases. Names must be unique within a module, use 1 to 128 UTF-8 bytes and contain no control characters. Up to 32 cases fit in one harness.
+
+Extraction checks the declarations and writes the Wasm file without executing any workload. Run the saved file with the Rust CLI to check the fixture results, collect timings or compare a baseline. For example, download `inline.wasm` from Studio into the repository's `target` directory and run the following command on the host.
+
+```sh
+target/debug/watt bench target/inline.wasm --target examples/measure/square.watt
+```
+
 ### Interpret the timings
 
 - **Build** records the source build when applicable, target Wasm size, cold Wasmtime compilation and target instantiation separately. A prebuilt target has a null source build time.

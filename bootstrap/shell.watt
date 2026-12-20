@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  bench SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -96,7 +96,7 @@
   (data (i32.const 6730) "lint\00")
   (data (i32.const 6740) "--write\00")
   (data (i32.const 6750) "--compiler\00")
-  (data (i32.const 6770) "build\00test\00run\00check\00\00")
+  (data (i32.const 6770) "build\00test\00run\00check\00bench\00\00")
   (data (i32.const 6800) "doc\00")
   (data (i32.const 6804) "--format\00")
   (data (i32.const 18260) "query\00")
@@ -158,9 +158,9 @@
 
   ;; One compiler launch emits the suite and optionally its implementation.
   ;; A zero implementation pointer selects extraction without execution.
-  (func $test (param $src i32) (param $out i32) (param $suite i32) (param $report i32) (local $n i32)
+  (func $emit_suite (param $verb i32) (param $src i32) (param $out i32) (param $suite i32) (param $report i32) (local $n i32)
     (i32.store (i32.const 6000) (global.get $compiler))
-    (i32.store (i32.const 6004) (i32.const 4260))
+    (i32.store (i32.const 6004) (local.get $verb))
     (i32.store (i32.const 6008) (i32.const 4270))
     (i32.store (i32.const 6012) (local.get $src))
     (i32.store (i32.const 6016) (i32.const 4250))
@@ -247,15 +247,15 @@
       (then
         (if (i32.eqz (global.get $scratch)) (then (global.set $scratch (i32.const 20))))
         (local.set $out (select (i32.const 6060) (i32.const 6070) (call $ends-with (local.get $target) (i32.const 6070))))
-        (call $test (local.get $suite) (i32.const 0) (local.get $out) (i32.const 0))
+        (call $emit_suite (i32.const 4260) (local.get $suite) (i32.const 0) (local.get $out) (i32.const 0))
         (global.set $scratch (i32.const 4))
         (local.set $suite (local.get $out))))
     (call $run-tests (local.get $suite) (local.get $target) (local.get $src)))
 
-  ;; Normalize test options before opening a file. Preserve the shell's
+  ;; Normalize test and benchmark options before opening a file. Preserve the shell's
   ;; positional form by compacting its paths into the consumed argv slots.
   ;; The write cursor never advances beyond the read cursor.
-  (func $test_command (param $count i32) (param $args i32)
+  (func $suite_command (param $count i32) (param $args i32) (param $bench i32)
     (local $p i32) (local $arg i32) (local $value i32) (local $emit i32)
     (local $suite i32) (local $target i32) (local $report i32) (local $files i32)
     (local.set $p (local.get $args))
@@ -304,6 +304,16 @@
           (then (call $usage)))
         (local.set $target (local.get $value)))
       (br_if $more (local.get $count)))
+    ;; An independent benchmark suite replaces the inline workload. The
+    ;; implementation is only needed when the harness is run later.
+    (if (local.get $bench)
+      (then
+        (if (i32.or (i32.ne (local.get $files) (i32.const 1)) (i32.eqz (local.get $emit))) (then (call $usage)))
+        (if (i32.or (global.get $coverage) (i32.or (local.get $target) (local.get $report))) (then (call $usage)))
+        (if (i32.eqz (local.get $suite)) (then (call $usage)))
+        (if (i32.eqz (call $ends-with (local.get $suite) (i32.const 6090))) (then (call $usage)))
+        (call $emit_suite (i32.const 6791) (i32.load (local.get $args)) (i32.const 0) (local.get $suite) (i32.const 0))
+        (return)))
     (if (i32.ne (local.get $files) (i32.const 1))
       (then
         (if (i32.or (local.get $emit) (i32.or (local.get $suite) (local.get $target))) (then (call $usage)))
@@ -312,14 +322,14 @@
             (if (local.get $report) (then (call $usage)))
             (local.set $report (i32.load offset=12 (local.get $args))))
           (else (if (i32.ne (local.get $files) (i32.const 3)) (then (call $usage)))))
-        (call $test (i32.load (local.get $args)) (i32.load offset=4 (local.get $args))
+        (call $emit_suite (i32.const 4260) (i32.load (local.get $args)) (i32.load offset=4 (local.get $args))
           (i32.load offset=8 (local.get $args)) (local.get $report))
         (return)))
     (if (local.get $emit)
       (then
         (if (global.get $coverage) (then (call $usage)))
         (if (i32.or (local.get $target) (i32.eqz (local.get $suite))) (then (call $usage)))
-        (call $test (i32.load (local.get $args)) (i32.const 0) (local.get $suite) (local.get $report))
+        (call $emit_suite (i32.const 4260) (i32.load (local.get $args)) (i32.const 0) (local.get $suite) (local.get $report))
         (return)))
     (if (i32.or (local.get $suite) (local.get $report)) (then (call $usage)))
     (if (local.get $target)
@@ -327,7 +337,7 @@
         (call $against (i32.load (local.get $args)) (local.get $target))
         (return)))
     (global.set $scratch (i32.const 4))
-    (call $test (i32.load (local.get $args)) (i32.const 6060) (i32.const 6070) (i32.const 0)))
+    (call $emit_suite (i32.const 4260) (i32.load (local.get $args)) (i32.const 6060) (i32.const 6070) (i32.const 0)))
 
   ;; Reject invalid syntax without launching any child.
   (func $usage
@@ -396,7 +406,7 @@
     "lsp\00\00"
     "prove\00\00"
     "verify\00\00"
-    "bench\00\00"
+    "bench\00 SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm\0a\0aExtract inline benchmarks or a standalone suite. Use the native CLI for timing.\0a\0aExample\0a  watt bench square.watt --emit-wasm -o cases.wasm\0a\00"
     "profile\00\00"
     "\00")
 
@@ -1111,9 +1121,10 @@
           (else (if (i32.ne (local.get $argc) (i32.const 3)) (then (call $usage)))))
         (call $build (local.get $src) (i32.load offset=4 (local.get $operands)))
         (return)))
-    (if (call $same (local.get $command) (i32.const 4260))
+    (if (i32.or (call $same (local.get $command) (i32.const 4260)) (call $same (local.get $command) (i32.const 6791)))
       (then
-        (call $test_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands))
+        (call $suite_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)
+          (call $same (local.get $command) (i32.const 6791)))
         (return)))
     (call $topic (local.get $command) (i32.const 0))
     (call $usage))

@@ -1746,3 +1746,142 @@ fn index_discards_failed_record_and_join_snapshots() {
         assert!(!p.0.join("dev/b.watt").exists());
     }
 }
+
+#[test]
+fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
+    let p = workspace("guest-bench", true);
+    let square = include_str!("../examples/measure/square.watt");
+    let suite = include_str!("../examples/measure/square-bench.watt");
+    put(&p, "pkg/square.watt", square);
+    put(&p, "pkg/suite.watt", suite);
+    put(
+        &p,
+        "pkg/plain.watt",
+        &square
+            .lines()
+            .filter(|line| !line.contains("benchmark"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    p.put("square.watt", square);
+    p.cli(
+        &[
+            "bench",
+            "square.watt",
+            "--emit-wasm",
+            "-o",
+            "reference.wasm",
+        ],
+        0,
+    );
+    let reference = p.read("reference.wasm");
+    script(&p,"cd pkg\nbench square.watt -o cases.wasm --emit-wasm\nbench --emit-wasm suite.watt -o standalone.wasm\nbench plain.watt --suite suite.watt --emit-wasm -o external.wasm\nbuild square.watt prod.wasm\nbuild plain.watt plain.wasm\ntest square.watt\n",0);
+    assert_eq!(
+        p.read("dev/files/pkg/prod.wasm"),
+        p.read("dev/files/pkg/plain.wasm")
+    );
+    shell(
+        &p,
+        &[
+            "--compiler",
+            "compiler.wasm",
+            "bench",
+            "pkg/square.watt",
+            "--emit-wasm",
+            "-o",
+            "candidate.wasm",
+        ],
+        0,
+    );
+    for path in ["pkg/cases", "pkg/standalone", "pkg/external", "candidate"] {
+        assert_eq!(p.read(&format!("dev/files/{path}.wasm")), reference);
+    }
+    let report: serde_json::Value = serde_json::from_str(&p.cli(
+        &[
+            "bench",
+            "dev/files/pkg/cases.wasm",
+            "--target",
+            "dev/files/pkg/prod.wasm",
+            "--iterations",
+            "5",
+            "--samples",
+            "2",
+            "--json",
+        ],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(report["runtime"][1]["result"], 1849);
+    assert_eq!(report["passed"], true);
+    // A linked library has a case called "small" too. The entry owns
+    // all 32 slots, and the alphabetically first export comes second.
+    let mut wide = String::from(
+        r#"(module
+      (import-source "square.watt" "square" (func $s (param i32) (result i32)))
+      (func (export "z") (export "a\09\0d\01\22") (param i32) (result i32)
+        (benchmark "small" (args 0xffff_ffff) (range -2147483648 2147483647))
+        (benchmark "é\22\\£" (expect -1) (args -1))
+    "#,
+    );
+    for id in 0..30 {
+        wide.push_str(&format!(r#"(benchmark "{id:0128}" (args 1))"#));
+    }
+    wide.push_str(" local.get 0 call $s))");
+    p.put("wide.watt", &wide);
+    p.cli(&["bench", "wide.watt", "--emit-wasm", "-o", "wide.wasm"], 0);
+    put(&p, "pkg/wide.watt", &wide);
+    shell(
+        &p,
+        &["bench", "pkg/wide.watt", "--emit-wasm", "-o", "wide.wasm"],
+        0,
+    );
+    assert_eq!(p.read("wide.wasm"), p.read("dev/files/wide.wasm"));
+    put(
+        &p,
+        "pkg/wide.watt",
+        &wide.replace(" local.get", r#"(benchmark "33" (args 1)) local.get"#),
+    );
+    shell(
+        &p,
+        &["bench", "pkg/wide.watt", "--emit-wasm", "-o", "wide.wasm"],
+        2,
+    );
+    assert_eq!(p.read("wide.wasm"), p.read("dev/files/wide.wasm"));
+    for bad in [
+        square.replace("small", "other"),
+        square.replace("small", ""),
+        square.replace("small", r"bad\7f"),
+        square.replace("small", r"bad\c2\80"),
+        square.replace("small", &"a".repeat(129)),
+        square.replace("args 42", "args 42) (range 1 -1"),
+        square.replace("args 42", "args 42) (range 1 2 3"),
+        square.replace("args 42", "args 42) (args 43"),
+        square.replace("expect 1849", "expect 1) (expect 2"),
+        square.replace("args 43", "range 0 1"),
+        square.replace("args 43", "args nope"),
+        square.replace("args 43", "other 1"),
+        square.replace("(export \"square\")", ""),
+        suite.replace("param i32", "param i64"),
+        suite.replace("benchmark $square", "benchmark $missing"),
+        suite.replace("benchmark $square", "test $square"),
+    ] {
+        put(&p, "bad.watt", &bad);
+        shell(
+            &p,
+            &["bench", "bad.watt", "--emit-wasm", "-o", "pkg/cases.wasm"],
+            2,
+        );
+    }
+    for raw in [
+        "bench pkg/square.watt",
+        "bench pkg/cases.wasm --emit-wasm --suite pkg/suite.watt -o pkg/cases.wasm",
+        "bench pkg/square.watt --emit-wasm --suite pkg/square.watt -o a.wasm",
+        "bench --emit-wasm pkg/square.watt -o a.wasm -o b.wasm",
+        "bench --emit-wasm pkg/square.watt --report x.json -o a.wasm",
+        "bench --emit-wasm pkg/square.watt -o a.wasm --target b.wasm",
+    ] {
+        script(&p, raw, 2);
+    }
+    assert_eq!(p.read("dev/files/pkg/cases.wasm"), reference);
+    assert!(!p.0.join("dev/files/a.wasm").exists());
+}

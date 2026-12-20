@@ -82,7 +82,7 @@ The [native CLI](contracts.md) also supports contracts, generated cases and repo
 
 The [MVP 7 checker](proof.md) runs in the Rust CLI. C3 still compiles the shared WAT profile. The compatibility script builds the same identity function with C3 and WABT and checks each final artifact against the same external contract. Certificates bind to the exact bytes produced by each assembler.
 
-The [MVP 8 measurement tools](measure.md) also run in the Rust CLI. The compatibility script compares inline and standalone benchmark Wasm, then runs the harness against a C3 target in Wasmtime and Node. Node checks additional arguments, verifies the profile result and hashes the production binary. Builds before and after profiling must match byte for byte.
+C0 and C3 both support [benchmark extraction](measure.md#save-a-harness-in-studio-or-the-virtual-shell). The compatibility script compares inline and standalone harnesses from both compilers byte for byte, then runs the C3 harnesses against a C3 target in Wasmtime and Node. Node checks additional arguments, verifies the profile result and hashes the production binary. Builds before and after profiling must match byte for byte.
 
 The [MVP 9 agent](agent.md) can generate a source re-export from a pinned local library. After the scripted draft passes independent tests, the compatibility check rebuilds it with C0 and C3 using an empty tool search path. Both modules must validate, import nothing and agree on addition, including signed i32 overflow.
 

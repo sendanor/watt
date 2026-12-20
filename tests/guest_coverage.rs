@@ -157,6 +157,50 @@ fn compiler_source_lines() -> Result<()> {
     };
     let build = ["build", "input.watt", "-o", "output.wasm"];
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
+    let bench = ["bench", "--emit-wasm", "input.watt", "-o", "output.wasm"];
+    let square = include_str!("../examples/measure/square.watt");
+    let suite = include_str!("../examples/measure/square-bench.watt");
+    run(square, &bench, 0, Host::Normal)?;
+    let external = [
+        "bench",
+        "--emit-wasm",
+        "target.wasm",
+        "-o",
+        "output.wasm",
+        "--suite",
+        "input.watt",
+    ];
+    run(suite, &external, 0, Host::Normal)?;
+    run(square, &external, 2, Host::Normal)?;
+    run(
+        square,
+        &[
+            "bench",
+            "--emit-wasm",
+            "input.watt",
+            "-o",
+            "output.wasm",
+            "--module",
+            "target.wasm",
+        ],
+        2,
+        Host::Normal,
+    )?;
+    run(suite, &bench, 0, Host::Normal)?;
+    run(
+        suite,
+        &["check", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        r#"(module (func (export "\01\09\0a\22") (param i32) (result i32)
+      (benchmark "£\\" (range -2 5) (args 0xffff_ffff)) local.get 0))"#,
+        &bench,
+        0,
+        Host::Normal,
+    )?;
+    run("(module)", &bench, 2, Host::Normal)?;
     run(SOURCE, &build, 0, Host::Normal)?;
     run(
         r#"(module (func (param $"a\20)" i32) local.get $"a )" drop))"#,
@@ -705,6 +749,20 @@ fn shell_and_tools_source_lines() -> Result<()> {
             Ok(out.contents().to_vec())
         };
         if name == "shell.watt" {
+            run(&["bench", "x", "--emit-wasm", "-o", "y.wasm"], "", 0)?;
+            run(
+                &["bench", "--emit-wasm", "x", "--suite", "s", "-o", "y.wasm"],
+                "",
+                0,
+            )?;
+            for command in [
+                "bench x -o y.wasm",
+                "bench x --emit-wasm",
+                "bench x --emit-wasm -o a.json",
+                "bench x --coverage --emit-wasm -o a.wasm",
+            ] {
+                run(&[], &format!("{command}\n"), 2)?;
+            }
             run(
                 &[],
                 "\nls\ncat x\ncp x y\nbuild x y\ntest a b c\ntest a b c report.json\ncheck c b\nexec b x\nexit\n",

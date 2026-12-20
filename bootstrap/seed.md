@@ -56,7 +56,7 @@ Use [offline proof checking](proof.md) for stateless i32 functions. The CLI can 
 
 ## Measure execution
 
-Use [benchmarks and profiles](measure.md) to time exported functions, compare workloads and map runtime samples and memory growth back to source. Only the Rust CLI extracts benchmark suites and instruments a private copy for profiling.
+Use [benchmarks and profiles](measure.md) to time exported functions, compare workloads and map runtime samples and memory growth back to source. C0 and the WATT compiler both extract benchmark suites. The Rust CLI runs timed workloads and instruments a private copy for profiling.
 
 ## Draft a source change
 

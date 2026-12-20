@@ -70,11 +70,11 @@ export async function shell(env, owner, body, modules) {
   }
 
   function compiler(args, temporary, candidatePath) {
-    const test = args[1] === "test";
-    const i = test ? 3 : 2;
-    const src = pathOf(resolve(args[i]));
+    const i = ["test", "bench"].includes(args[1]) ? 3 : 2;
+    const src = pathOf(resolve(args[i]), args[1] === "bench" && args[6] === "--suite");
     const out = pathOf(resolve(args[i + 2]), true);
     requireInput(out.endsWith(".wasm"), "Choose a .wasm output.");
+    requireInput(src !== out, "Choose a separate output for the source.");
     const outputs = [out];
     args[i] = src;
     args[i + 2] = out;

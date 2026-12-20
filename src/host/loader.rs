@@ -237,6 +237,7 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
 fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
     let source = match args.get(1).map(String::as_str) {
         Some("build" | "cover" | "target") if args.len() == 5 => 2,
+        Some("bench") if matches!(args.len(), 6 | 8) => 3,
         Some("test") if matches!(args.len(), 6 | 8 | 10 | 12) => 3,
         _ => bail!("invalid compiler request"),
     };
@@ -271,7 +272,7 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
         _ => bail!("expected --report FILE.json"),
     };
     ensure!(
-        implementation != Some(out),
+        implementation != Some(out) && out != &args[source],
         "choose distinct module and suite paths"
     );
     const RESERVED: &[&str] = &[
@@ -381,7 +382,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             args[2] = local(&args[2])?;
         }
         (0, "compiler.wasm") => {
-            let source = if args.get(1).is_some_and(|s| s == "test") {
+            let source = if matches!(args.get(1).map(String::as_str), Some("test" | "bench")) {
                 3
             } else {
                 2

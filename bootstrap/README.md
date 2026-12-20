@@ -6,7 +6,7 @@
 
 From the repository root, run `cargo build --locked` and `scripts/bootstrap.sh`. The script needs WABT and Node.js 24 with `node:wasi` enabled. Node may print an experimental WASI warning. Use only trusted compiler inputs for the independent Node check.
 
-The [roadmap](https://wattlang.site/docs/mvp) names the temporary Rust compiler C0 and the next three generations C1, C2 and C3. C0 emits C1. C1 reads the same source to emit C2. C2 repeats this to emit C3. The script compares the last two files byte for byte. C0 uses a different binary encoding. The guest uses fixed-width five-byte unsigned LEB128 for lengths patched after emission. It omits paths, clocks and custom sections.
+The [roadmap](https://wattlang.site/docs/mvp) names the temporary Rust compiler C0 and the next three generations C1, C2 and C3. C0 emits C1. C1 reads the same source to emit C2. C2 repeats this to emit C3. The script compares the last two files byte for byte. C0 uses a different binary encoding. The guest uses fixed-width five-byte unsigned LEB128 for lengths patched after emission. Ordinary production modules omit paths, clocks and custom sections. A [benchmark harness](measure.md#save-a-harness-in-studio-or-the-virtual-shell) uses minimal section lengths and a separate `watt.bench.v1` declaration so the native runner can reproduce its exact bytes.
 
 For a minimal manual run, use a dedicated directory. Only grant write access to files the guest may change.
 

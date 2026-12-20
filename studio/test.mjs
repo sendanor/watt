@@ -1046,15 +1046,15 @@ test("previously pinned tools retain only the original two compiler grants", () 
       "(call $compile (i32.const 4240)",
     )
     .replace(
-      "    (i32.store (i32.const 6004) (i32.const 4260))",
+      "    (i32.store (i32.const 6008) (i32.const 4270))",
       `    (if (local.get $out)
       (then
         (call $build (local.get $src) (local.get $out))
-        (call $test (local.get $src) (i32.const 0) (local.get $suite) (local.get $report))
+        (call $emit_suite (local.get $verb) (local.get $src) (i32.const 0) (local.get $suite) (local.get $report))
         (i32.store (i32.const 6024) (local.get $out))
         (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020))
         (return)))
-    (i32.store (i32.const 6004) (i32.const 4260))`,
+    (i32.store (i32.const 6008) (i32.const 4270))`,
     );
   const asTool = (source) =>
     encode(compile(modules.compiler, { "tool.watt": source }, "tool.watt"));
@@ -1092,6 +1092,53 @@ test("previously pinned tools retain only the original two compiler grants", () 
   );
   profile.shell = asTool(older.replace("out.wasm", "bad.wasm"));
   assert.throws(() => plan("test a.watt"), /differ from trusted CLI/);
+});
+
+test("WATT benchmark harnesses match across inline, independent and private builds", async () => {
+  const owner = "bench";
+  const send = (action, data) => post({ action, ...data }, owner);
+  const cmd = (raw, revision) => send("shell", { raw, revision, cwd: "pkg" });
+  const entries = ["compiler", "shell", "source", "tools"].map(name => [
+    "dev/" + name + ".watt", read("bootstrap/" + name + ".watt", "utf8"),
+  ]);
+  for (const name of ["square", "square-bench"])
+    entries.push(["pkg/" + name + ".watt", read("examples/measure/" + name + ".watt", "utf8")]);
+  assert.equal((await send("install", { entries, revision: 0 })).revision, 1);
+  const raw = "bench square.watt --emit-wasm -o inline.wasm";
+  const first = await cmd(raw, 1);
+  assert.equal(first.download.path, "pkg/inline.wasm");
+  const bytes = Buffer.from(first.download.wasm, "base64");
+  const harness = new WebAssembly.Module(bytes);
+  const target = { square: x => x * x };
+  const instance = new WebAssembly.Instance(harness, { target });
+  assert.equal(instance.exports.bench_small(-17), 289);
+  assert.equal(instance.exports.bench_other(11), 121);
+  const [metadata] = WebAssembly.Module.customSections(harness, "watt.bench.v1");
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(metadata))[0], {
+    target: "square", name: "small", input: 42, expected: 1764, range: [0, 255],
+  });
+  const standalone = "bench --emit-wasm square-bench.watt -o cases.wasm";
+  assert.equal((await cmd(standalone, 2)).download.wasm, first.download.wasm);
+  for (const line of [
+    "bench square.watt --emit-wasm -o square.watt",
+    "bench ../main.watt --emit-wasm -o inline.wasm",
+    "bench inline.wasm --suite square-bench.watt --emit-wasm -o ./inline.wasm",
+    "bench square.watt --suite square.watt --emit-wasm -o inline.wasm",
+    "bench square.watt --emit-wasm -o inline.wasm --target x.wasm",
+  ]) assert((await cmd(line, 3)).error, line);
+  assert.equal((await cmd("build ../dev/compiler.watt next.wasm", 3)).revision, 4);
+  assert.equal((await cmd("--compiler next.wasm " + raw, 4)).download.wasm, first.download.wasm);
+  assert.equal((await send("set_toolset", { revision: 5, folder: "dev" })).revision, 6);
+  assert.equal((await cmd("bench square.watt --suite square-bench.watt --emit-wasm -o local.wasm", 6)).download.wasm,
+    first.download.wasm);
+  // A pre-bench profile must use the bundled plan and compiler together.
+  const stored = JSON.parse(db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files);
+  delete stored.toolset.bench;
+  stored.toolset.shell = stored.toolset.tools;
+  stored.toolset.compiler = stored.toolset.tools;
+  delete stored.toolset.compilerArtifact;
+  db.prepare("UPDATE disks SET files=? WHERE owner=?").run(JSON.stringify(stored), owner);
+  assert.equal((await cmd(standalone, 7)).download.wasm, first.download.wasm);
 });
 
 test("one compilation produces a reusable suite, matching binary and report", async () => {

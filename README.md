@@ -218,6 +218,8 @@ target/debug/watt profile examples/measure/profile.watt --report target/profile.
 
 The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. With Go’s pprof installed, run `go tool pprof -top -lines target/profile.pb`. The [measurement guide](bootstrap/measure.md) shows how to compare implementations and inspect memory growth.
 
+In Studio or the virtual shell, [save a benchmark as Wasm](bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell). The WATT compiler builds the same harness as the Rust CLI. Use the Rust CLI for timing and profiling.
+
 ## Read and edit source
 
 Generate documentation from [a function with an inline test](examples/source/docs.watt), check its parameter names and try an expression.

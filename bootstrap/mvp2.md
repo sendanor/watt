@@ -37,7 +37,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 
 | Command | Effect |
 | --- | --- |
-| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test or run. The next command returns to the default. |
+| `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test, run or benchmark extraction. The next command returns to the default. |
 | `help [COMMAND]`, `-h`, `--help` | Show the overview or one topic. Try `help disk cat` or `build -h`. Help flags before `--` stop the command before launch. A spelling suggestion never runs a command. |
 | `--version`, `-V` | Print the WATT CLI version. |
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
@@ -60,6 +60,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `test SRC --coverage` | Measure [executable lines](compatibility.md#line-coverage) in a temporary copy. Works with `--suite` and source targets. |
 | `test SRC --suite CHECKS.watt` | [Combine inline and external tests](compatibility.md#combined-tests) on the current disk. Add `--suite` to the artifact forms below to keep the combined suite. |
 | `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build the module, suite and optional [report](compatibility.md#guest-reports) together. Run the tests and keep the artifacts on success. |
+| `bench SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm` | [Save a reusable workload](measure.md#save-a-harness-in-studio-or-the-virtual-shell) with no clock or runtime imports beyond the target functions. |
 | `test --emit-wasm SRC -o SUITE.wasm [--report FILE.json]` | Save the suite and optional report without running any tests. |
 | `test SUITE --target TARGET`, `test SUITE --impl TARGET` | Run just the selected suite against another implementation. Either path may point to source or a saved `.wasm` binary. Compile source on a disposable snapshot. |
 | `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |

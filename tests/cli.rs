@@ -309,13 +309,12 @@ fn bootstrap_fixed_point_and_independent_source_changes() {
     p.cli(&["check", "c3.wasm"], 0);
 
     // Check that the successor reads its source, including data segments.
-    p.put(
-        "edited.watt",
-        &COMPILER.replace("usage: build", "usage: BUILD"),
-    );
+    let edited = COMPILER.replacen("usage: ", "edited usage: ", 1);
+    assert_ne!(edited, COMPILER, "missing compiler usage message");
+    p.put("edited.watt", &edited);
     p.guest("c3.wasm", &["build", "edited.watt", "-o", "edited.wasm"], 0);
     assert_ne!(p.read("edited.wasm"), p.read("c3.wasm"));
-    assert!(p.guest("edited.wasm", &[], 2).contains("usage: BUILD"));
+    assert!(p.guest("edited.wasm", &[], 2).contains("edited usage: "));
     p.put("hello world.wat", include_str!("../examples/hello.wat"));
     p.guest(
         "c3.wasm",

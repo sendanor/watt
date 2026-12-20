@@ -105,8 +105,13 @@ guest c3 build bench-target.wat -o bench-target.wasm
 "$watt" bench examples/measure/square.watt --emit-wasm -o "$work/bench.wasm"
 "$watt" bench examples/measure/square-bench.watt --emit-wasm -o "$work/external.wasm"
 cmp "$work/bench.wasm" "$work/external.wasm"
-validate "$work/bench.wasm"
-"$watt" bench "$work/bench.wasm" --target "$work/bench-target.wasm"
+for spec in square square-bench; do
+    cp "examples/measure/$spec.watt" "$work/"
+    guest c3 bench --emit-wasm "$spec.watt" -o "workload-$spec.wasm"
+    cmp "$work/bench.wasm" "$work/workload-$spec.wasm"
+    validate "$work/workload-$spec.wasm"
+done
+"$watt" bench "$work/workload-square.wasm" --target "$work/bench-target.wasm"
 "$watt" build examples/measure/profile.watt -o "$work/before.wasm"
 "$watt" profile examples/measure/profile.watt --report "$work/profile.json" --pprof "$work/profile.pb" >/dev/null
 "$watt" build examples/measure/profile.watt -o "$work/after.wasm"
@@ -116,7 +121,7 @@ const assert = require("node:assert/strict");
 const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
 const load = (file, imports) => new WebAssembly.Instance(new WebAssembly.Module(read(file)), imports).exports;
 const target = load("bench-target.wasm");
-const harness = load("bench.wasm", {target});
+const harness = load("workload-square-bench.wasm", {target});
 assert.equal(harness.bench_small(-17), 289);
 assert.equal(harness.bench_other(11), 121);
 const report = JSON.parse(read("profile.json"));
