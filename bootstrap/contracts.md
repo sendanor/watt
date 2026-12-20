@@ -38,7 +38,7 @@ Predicates and generators require explicit i32 parameters and one i32 result. Us
 
 Specify one inclusive signed range per parameter, an unsigned 64-bit seed and 1 to 1024 cases. Generator v1 tries the lower bounds, upper bounds and nearest values to zero, then draws from SplitMix64. Repeated inputs are possible. It filters by the precondition and stops with an error if the attempt budget runs out. The suite limit is 1024 tests.
 
-An oracle runs in isolation without access to the implementation. Without an oracle the suite checks the postcondition directly on the actual result. Without either, generation fails. Choose an independent formula or invariant that can expose an implementation error. A passing sample is evidence for those inputs only.
+An oracle runs in isolation without access to the implementation. Without an oracle the suite checks the postcondition directly on the actual result. Without either, generation fails. Choose an independent formula or invariant that can expose an implementation error. A passing sample is evidence for those inputs only. For a guarantee across all allowed i32 inputs, see [offline proof checking](proof.md).
 
 ## Compare results and revisions
 

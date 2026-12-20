@@ -1,0 +1,6 @@
+(module
+  (func $identity (export "identity") (param $x i32) (result i32)
+    (effects)
+    (ensures (i32.eq (local.get $result) (local.get $x)))
+    (test (args -1) (expect -1))
+    (i32.add (local.get $x) (i32.const 0))))

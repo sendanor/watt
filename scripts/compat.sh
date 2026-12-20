@@ -82,3 +82,14 @@ status=0
 test "$status" = 1
 grep 'FAIL test_' "$work/failure"
 echo "Shared property suite caught the faulty C3 implementation."
+
+# Check final modules directly. Each certificate names one exact artifact.
+cp examples/proof/identity.wat "$work/"
+guest c3 build identity.wat -o guest-identity.wasm
+wat2wasm "$work/identity.wat" -o "$work/reference-identity.wasm"
+for target in guest-identity reference-identity; do
+    validate "$work/$target.wasm"
+    "$watt" prove "$work/$target.wasm" --claims examples/proof/identity-spec.watt -o "$work/$target.cert"
+    "$watt" verify "$work/$target.wasm" --claims examples/proof/identity-spec.watt --certificate "$work/$target.cert"
+done
+echo "Checked the identity contract on both C3 and WABT outputs."

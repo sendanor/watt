@@ -78,6 +78,20 @@ dir=examples/contracts
 
 The first run passes. The second exits 1 and saves the failing inputs. See [contracts and generated tests](bootstrap/contracts.md) to replay failures, check effects and enforce line coverage offline.
 
+## Prove an identity for every i32 input
+
+The [identity function](examples/proof/identity.wat) adds zero. Its [contract](examples/proof/identity-spec.watt) requires the original input back. Generate a certificate and check the final Wasm before writing it.
+
+```sh
+watt=target/debug/watt
+src=examples/proof/identity.wat
+spec=examples/proof/identity-spec.watt
+"$watt" prove "$src" --claims "$spec" -o target/identity.cert
+"$watt" build "$src" --claims "$spec" --require-verified --certificate target/identity.cert -o target/identity.wasm
+```
+
+Look for `wasm identity proved`. The [offline proof guide](bootstrap/proof.md) shows how adding one invalidates the certificate and gives a counterexample. The initial checker covers a small, stateless i32 subset.
+
 ## Read and edit source
 
 Generate documentation from [a function with an inline test](examples/source/docs.watt), check its parameter names and try an expression.
@@ -112,7 +126,7 @@ Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits.
 
-WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes proposals for verification and agent-assisted development.
+WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes proposals for performance measurement and agent-assisted development.
 
 ## License
 

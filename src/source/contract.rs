@@ -114,7 +114,7 @@ impl Expression {
         Ok(value)
     }
 
-    fn wasm(&self) -> Result<Vec<u8>> {
+    pub(crate) fn wasm(&self) -> Result<Vec<u8>> {
         let params = "(param i32) ".repeat(self.inputs);
         wat::parse_str(format!(
             "(module (func (export \"eval\") {params} (result i32) {}))",

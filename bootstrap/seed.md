@@ -48,6 +48,10 @@ cmp target/square.wasm target/production.wasm
 
 The comparison identifies the edited test and reports suite and implementation changes separately. The JSON report records the generator version, SHA-256 digests for the suite, production module and available pre-guard code and tests in source order. Each test depends on one exported target function. Its record includes the name, ABI, arguments, expectation and source span. Lines and columns start at 1. Byte ranges are zero-based and end-exclusive. The stable case ID is separate from the positional Wasm export. See [report comparisons](contracts.md#compare-results-and-revisions).
 
+## Verify a contract
+
+Use [offline proof checking](proof.md) for stateless i32 functions. The CLI can check a certificate directly against final Wasm. With `--require-verified` the build writes its output only if all declared binary claims are proved.
+
 ## Self-hosting
 
 Run `scripts/bootstrap.sh` after building C0. It produces `target/bootstrap/c1.wasm`, `c2.wasm` and `c3.wasm`, compares the second and third generations, and checks shared fixtures with Wasmtime, WABT and Node.js 24. See the [guest profile and manual commands](README.md) for the supported subset and trusted inputs.

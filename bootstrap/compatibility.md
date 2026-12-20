@@ -43,6 +43,10 @@ The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting
 
 The [MVP 6 CLI](contracts.md) adds stable IDs, standalone suites, contracts, generated cases, trap and float expectations and coverage on C0 source. The guest parser retains the integer subset above. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
 
+## Proof checking
+
+The [MVP 7 checker](proof.md) runs in the Rust CLI. C3 still compiles the shared WAT profile. The compatibility script builds the same identity function with C3 and WABT and checks each final artifact against the same external contract. Certificates bind to the exact bytes produced by each assembler.
+
 ## Typed WATT
 
 The CLI and C3 share the [MVP 4 checker](types.md). It checks semantic types and structural interfaces before emitting Wasm. It specializes generic functions and records, checks lexical memory views and lowers immutable sequences to private locals. The [examples](../examples/types) use these extensions.

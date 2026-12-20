@@ -1,0 +1,7 @@
+(interface $Identity
+  (func $identity (param $x i32) (result i32)
+    (effects)
+    (ensures (i32.eq (local.get $result) (local.get $x)))))
+(test-suite $Examples
+  (target $Identity)
+  (test $identity (args 0) (expect 0)))

@@ -4,6 +4,7 @@ mod compiler;
 mod disk;
 mod disk_wasi;
 mod host;
+mod proof;
 mod source;
 mod suite;
 
@@ -26,7 +27,10 @@ const HELP: &str = "WATT seed compiler (C0)
   watt lsp
   watt review SOURCE
   watt check SOURCE
-  watt build SOURCE -o MODULE.wasm
+  watt prove SOURCE|MODULE [--claims SPEC] [--scope ir|wasm] -o CERTIFICATE
+  watt verify SOURCE|MODULE [--claims SPEC] [--certificate FILE] [--scope ir|wasm]
+  watt build SOURCE -o MODULE.wasm [--require-verified --certificate FILE [--claims SPEC]]
+  Proof commands also accept --json, --report FILE and --compare REPORT.
   watt run [--disk DISK] MODULE [--invoke main]
   watt run --shell --disk DISK SHELL.wasm -- [ARGS...]
   watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm -- [ARGS...]
@@ -103,6 +107,9 @@ fn cli() -> Result<u8> {
         disk::cli(&args.collect::<Vec<_>>())?;
         return Ok(0);
     }
+    let mut proof = proof::Options::default();
+    let can_verify = matches!(command.as_str(), "prove" | "verify" | "build");
+    let mut verifying = matches!(command.as_str(), "prove" | "verify");
     let mut image = None;
     let mut input = None;
     let mut root = None;
@@ -122,7 +129,36 @@ fn cli() -> Result<u8> {
             args.next()
                 .with_context(|| format!("missing value for {arg}"))
         };
+        if can_verify
+            && matches!(
+                arg.as_str(),
+                "--require-verified"
+                    | "--claims"
+                    | "--scope"
+                    | "--json"
+                    | "--certificate"
+                    | "--report"
+                    | "--compare"
+            )
+        {
+            verifying = true;
+        }
         match arg.as_str() {
+            "--require-verified" if command == "build" => proof.require = true,
+            "--claims" if can_verify && proof.claims.is_none() => {
+                proof.claims = Some(PathBuf::from(value()?))
+            }
+            "--certificate" if can_verify && proof.certificate.is_none() => {
+                proof.certificate = Some(PathBuf::from(value()?))
+            }
+            "--json" if can_verify => proof.json = true,
+            "--scope" if can_verify && proof.scope.is_none() => {
+                proof.scope = Some(match value()?.as_str() {
+                    "wasm" => proof::Scope::Wasm,
+                    "ir" => proof::Scope::Ir,
+                    _ => bail!("expected --scope ir or wasm"),
+                })
+            }
             "--disk" if command == "run" || command == "test" => {
                 image = Some(PathBuf::from(value()?))
             }
@@ -136,7 +172,7 @@ fn cli() -> Result<u8> {
                 guest_args.extend(args);
                 break;
             }
-            "-o" if command == "build" || command == "test" => {
+            "-o" if matches!(command.as_str(), "build" | "test" | "prove") => {
                 output = Some(PathBuf::from(value()?))
             }
             "--invoke" if command == "run" => invoke = Some(value()?),
@@ -148,8 +184,10 @@ fn cli() -> Result<u8> {
             "--target" | "--impl" if command == "test" && target.is_none() => {
                 target = Some(PathBuf::from(value()?))
             }
-            "--report" if command == "test" => report = Some(PathBuf::from(value()?)),
-            "--compare" if command == "test" => compare = Some(PathBuf::from(value()?)),
+            "--report" if command == "test" || can_verify => report = Some(PathBuf::from(value()?)),
+            "--compare" if command == "test" || can_verify => {
+                compare = Some(PathBuf::from(value()?))
+            }
             _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
             _ => bail!("unexpected argument {arg:?}\n{HELP}"),
         }
@@ -200,7 +238,13 @@ fn cli() -> Result<u8> {
     let mut destinations = Vec::new();
     for file in output.iter().chain(&report) {
         let dest = destination(file).with_context(|| format!("output {}", file.display()))?;
-        for input in std::iter::once(&path).chain(&external).chain(&target) {
+        for input in std::iter::once(&path)
+            .chain(&external)
+            .chain(&target)
+            .chain(&proof.claims)
+            .chain(&proof.certificate)
+            .chain(&compare)
+        {
             ensure!(dest != destination(input)?, "refusing to overwrite input");
         }
         ensure!(
@@ -208,6 +252,16 @@ fn cli() -> Result<u8> {
             "report and suite need different output files"
         );
         destinations.push(dest);
+    }
+    if verifying {
+        return proof.run(
+            &command,
+            &path,
+            &root,
+            output.as_deref(),
+            report.as_deref(),
+            compare.as_deref(),
+        );
     }
     match command.as_str() {
         "review" => {
