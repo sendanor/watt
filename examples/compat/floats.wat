@@ -19,3 +19,6 @@
   (func (export "large") (result f64) f64.const 1.7976931348623157e308)
   (func (export "convert") (result i32)
     (i32.trunc_f64_u (f64.sqrt (f64.convert_i64_s (i64.const 1764))))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -13,3 +13,6 @@
     global.get $base i32.load8_u
     i32.const 0 call_indirect (type $next)
     global.set $value global.get $value))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -3127,3 +3127,6 @@
         (call $send (local.get $fd) (call $base (i32.const 4)) (i32.sub (call $pos) (call $base (i32.const 4))))
         (call $io (call $close (local.get $fd))))))
 )
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

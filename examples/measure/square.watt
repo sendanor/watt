@@ -4,3 +4,6 @@
     (benchmark "small" (args 42) (expect 1764))
     (benchmark "other" (args 43) (expect 1849))
     (i32.mul (local.get $x) (local.get $x))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -196,3 +196,6 @@
       (call $dispatch (local.get $argc) (i32.const 7000))
       (br $lines)))
 )
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

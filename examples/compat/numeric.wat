@@ -8,3 +8,6 @@
     (select
       (i32.wrap_i64 (i64.rotr (i64.rotl (i64.load32_u (i32.const 0)) (i64.const 12)) (i64.const 12)))
       (i32.const 0) (global.get $n))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -5,3 +5,6 @@
 (test-suite $Examples
   (target $Identity)
   (test $identity (args 0) (expect 0)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

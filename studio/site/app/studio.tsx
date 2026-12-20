@@ -6,6 +6,10 @@ import {
   parent,
   resolvePath,
 } from "../worker/paths.mjs";
+import { agentArgs, words, help, native } from "../worker/terminal.mjs";
+import { group, search, sources } from "../worker/library.mjs";
+import { catalog, Library, type Entry, type Organization } from "./library";
+import { digest } from "../worker/access.mjs";
 import Privacy from "./privacy";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -20,7 +24,7 @@ import {
   FolderOpen,
   FolderPlus,
   HardDrive,
-  KeyRound,
+  BookOpen,
   Menu,
   Play,
   RefreshCw,
@@ -45,8 +49,7 @@ type Disk = {
   ready: boolean;
 };
 type Line = { label: string; text: string; bad?: boolean };
-const help =
-  "pwd · ls [DIR] · cd [DIR] · mkdir DIR · rmdir DIR\ncat FILE · open FILE · new FILE · cp FROM TO · mv FROM TO · rm FILE\nbuild [FILE] · test [FILE] · run [FILE] [EXPORT] [ARGS…] · clear · help";
+type Draft = { source: string; path: string; revision: number; output: string };
 async function send<T = unknown>(
   profile: string,
   action: string,
@@ -68,6 +71,8 @@ async function send<T = unknown>(
 }
 
 function highlight(source: string) {
+  // Keep the full compiler editable without tens of thousands of spans.
+  if (source.length > 32768) return source;
   return source
     .split(
       /(;;[^\n]*|"[^"\n]*"|\$[\w.-]+|\b(?:module|func|export|import|result|param|local|test|args|expect|call|if|then|else|loop|block)\b|\b(?:i32|i64|f32|f64|local|global)\.[\w_]+|\b-?\d+\b)/g,
@@ -108,6 +113,8 @@ export default function Studio({
   ) {
     return send<T>(profile, action, params);
   }
+  const [library, setLibrary] = useState<Organization[]>([]);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [token, setToken] = useState("");
   const [disk, setDisk] = useState<Disk>({
     connections: [],
@@ -145,6 +152,7 @@ export default function Studio({
   function close() {
     modal.current?.close();
     setToken("");
+    setDraft(null);
     setDialog("");
   }
   function select(file: string, ws = disk) {
@@ -208,12 +216,166 @@ export default function Studio({
     setDisk({ ...disk, revision, files: { ...disk.files, [path]: text } });
     return revision;
   }
+  async function install(list: Entry[]) {
+    if (dirty) throw Error("Save edits before importing files.");
+    if (!list.length) throw Error("No matching library source.");
+    await request("install", { entries: list, revision: disk.revision });
+    const file =
+      list.find(([path]) => path.endsWith("/main.watt"))?.[0] ?? list[0][0];
+    await reload(file);
+    setCwd(parent(file));
+    close();
+    print("library", "Copied " + list.length + " file(s) under /home.");
+  }
   async function execute(raw: string) {
-    const [verb, ...args] = raw.trim().split(/\s+/);
-    if (!verb) return;
+    let [verb, ...args] = words(raw);
+    if (
+      !verb ||
+      ["--help", "help", "-h"].includes(verb) ||
+      args.includes("--help")
+    )
+      return print(raw, help);
     if (verb === "clear") return setLines([]);
-    if (verb === "help") return print(raw, help);
+    if (native.includes(verb))
+      throw Error(
+        "watt " +
+          verb +
+          " requires the native CLI. See the Studio portability guide.",
+      );
     const resolve = (arg: string) => resolvePath(disk, cwd, arg);
+    if (verb === "disk") {
+      const op = args.shift();
+      if (op === "list")
+        return print(
+          raw,
+          Object.keys(disk.files).sort().map(absolute).join("\n"),
+        );
+      if (op !== "cat")
+        throw Error(
+          "Use disk list or disk cat FILE. Disk administration requires the native CLI.",
+        );
+      verb = "cat";
+    }
+    if (verb === "library") {
+      const organizations = library.length ? library : await catalog();
+      setLibrary(organizations);
+      const files: Entry[] = sources(organizations);
+      const [op, ...rest] = args;
+      const name = rest.join(" ");
+      if (!op) return show("library");
+      if (op === "orgs" && !name)
+        return print(
+          raw,
+          organizations.map((org) => org.id + "  " + org.owner).join("\n"),
+        );
+      if (op === "projects")
+        return print(
+          raw,
+          organizations
+            .filter((org) => !name || org.id === name)
+            .flatMap((org) => org.projects.map((p) => org.id + "/" + p.id))
+            .join("\n") || "No matches.",
+        );
+      if (op === "install") return install(group(files, name));
+      if (op === "show") {
+        const source = files.find(([path]) => path === name);
+        if (!source) throw Error("Unknown library source.");
+        return print(raw, source[1]);
+      }
+      if (op !== "list" && op !== "search")
+        throw Error(
+          "Use library orgs, projects, list, search, show or install.",
+        );
+      return print(
+        raw,
+        (search(files, name) as Entry[]).map(([path]) => path).join("\n") ||
+          "No matches.",
+      );
+    }
+    if (verb === "index") {
+      const files = args.length
+        ? args.map(resolve)
+        : Object.keys(disk.files).sort();
+      const lines = await Promise.all(
+        files.map(async (file) => {
+          if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
+          const source = disk.files[file];
+          return (
+            file +
+            "  " +
+            new TextEncoder().encode(source).length +
+            " bytes  " +
+            (await digest(source))
+          );
+        }),
+      );
+      return print(raw, lines.join("\n"));
+    }
+    if (verb === "repl")
+      return print(
+        raw,
+        (await request<{ output: string }>("repl", { expr: args.join(" ") }))
+          .output,
+      );
+    if (
+      ["model", "models", "ask", "explain", "generate", "optimize"].includes(
+        verb,
+      )
+    ) {
+      if (!disk.model || !disk.ready)
+        throw Error(
+          "AI commands are off. Add your own key in Settings or connect an MCP agent.",
+        );
+      if (verb === "models")
+        return print(
+          raw,
+          (await request<{ models: string[] }>("models")).models.join("\n"),
+        );
+      if (verb === "model") {
+        if (args.length > 1) throw Error("Use model [ID].");
+        if (args.length) {
+          await request("select_model", { model: args[0] });
+          setDisk({ ...disk, model: args[0] });
+        }
+        return print(raw, args[0] ?? disk.model);
+      }
+      if (dirty && verb !== "ask")
+        throw Error(
+          "Save your edits first. Agent commands use the saved disk.",
+        );
+      const opts = verb === "ask" ? null : agentArgs(verb, args, resolve, path);
+      const names = opts
+        ? [
+            ...(verb === "generate" ? [] : [opts.path]),
+            ...opts.use,
+            opts.suite,
+          ].filter(Boolean)
+        : [];
+      if (
+        !confirm(
+          "Send this request" +
+            (names.length
+              ? " and selected source from " + names.join(", ")
+              : "") +
+            " to OpenAI using " +
+            disk.model +
+            "? API charges may apply.",
+        )
+      )
+        return;
+      const response = await request<Draft>(
+        verb,
+        opts
+          ? { ...opts, revision: disk.revision }
+          : { question: args.join(" ") },
+      );
+      print(raw, response.output);
+      if (response.source) {
+        setDraft(response);
+        show("draft");
+      }
+      return;
+    }
     if (verb === "pwd") return print(raw, absolute(cwd));
     if (verb === "ls" || verb === "cd") {
       if (args.length > 1) throw Error("Expected one directory.");
@@ -254,8 +416,19 @@ export default function Studio({
       if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
       return print(raw, disk.files[file]);
     }
-    if (["test", "build", "run"].includes(verb)) {
+    if (["test", "build", "run", "check"].includes(verb)) {
+      if (verb === "run" && args.includes("--invoke")) {
+        const at = args.indexOf("--invoke");
+        if (!args[at + 1] || args.lastIndexOf("--invoke") !== at)
+          throw Error("Use run FILE --invoke NAME.");
+        const [, name] = args.splice(at, 2);
+        args.splice(args[0]?.match(/\.watt?$/) ? 1 : 0, 0, name);
+      }
+      if (args.some((arg) => arg.startsWith("--")))
+        throw Error("This option requires the native CLI.");
       const file = /\.watt?$/.test(args[0]) ? resolve(args.shift()!) : path;
+      if (verb !== "run" && args.length)
+        throw Error("Expected one source file.");
       const revision = await save();
       const result = await request<{
         wasm: string;
@@ -336,6 +509,15 @@ export default function Studio({
           WATT <span>Studio</span>
         </strong>
         <span className="spacer" />
+        <button
+          className="quiet"
+          title="Source library"
+          disabled={busy}
+          onClick={() => action("library")}
+        >
+          <BookOpen />
+          <span>Library</span>
+        </button>
         <button
           className="quiet"
           onClick={() => action("help")}
@@ -573,19 +755,6 @@ export default function Studio({
             >
               MCP
             </button>
-            <button
-              className="quiet"
-              disabled={busy || !disk.model || !disk.ready}
-              title={
-                disk.model
-                  ? "Ask OpenAI"
-                  : "Optional. Use MCP or add your own key in Settings."
-              }
-              onClick={() => show("ask")}
-            >
-              <KeyRound />
-              Ask AI
-            </button>
             <button className="quiet" onClick={() => setLines([])}>
               Clear
             </button>
@@ -593,7 +762,8 @@ export default function Studio({
           <div ref={log} className="output" aria-live="polite">
             {!lines.length && (
               <div className="hint">
-                WATT shell · Type <em>help</em> for commands.
+                Type <em>help</em> for commands or <em>library</em> to browse
+                examples.{disk.model && " Try watt explain main.watt."}
               </div>
             )}
             {lines.map(({ label, text, bad }, i) => (
@@ -645,9 +815,11 @@ export default function Studio({
               ? "New directory"
               : dialog === "file"
                 ? "New file"
-                : dialog === "ask"
-                  ? "Ask AI"
-                  : "Settings"}
+                : dialog === "library"
+                  ? "Source library"
+                  : dialog === "draft"
+                    ? "Review draft"
+                    : "Settings"}
           </h2>
           <span className="spacer" />
           <button
@@ -798,7 +970,7 @@ export default function Studio({
                 else await request("select_model", { model });
                 setDisk({ ...disk, model });
                 close();
-                print("Settings", "Ask AI model saved · " + model);
+                print("Settings", "Agent model saved · " + model);
               }}
               remove={async () => {
                 await request("forget");
@@ -858,38 +1030,47 @@ export default function Studio({
             </button>
           </form>
         )}
-        {dialog === "ask" && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const question = new FormData(e.currentTarget).get("question");
-              close();
-              void task(async () => {
-                const { output } = await request<{ output: string }>("ask", {
-                  question,
-                });
-                print("ask.wasm", output);
-              });
-            }}
-          >
+        {dialog === "library" && (
+          <Library
+            busy={busy}
+            organizations={library}
+            install={(files) => void task(() => install(files))}
+          />
+        )}
+        {dialog === "draft" && draft && (
+          <>
             <p>
-              The bundled ask.wasm sends only your message to OpenAI using{" "}
-              {disk.model}. API charges may apply.
+              {draft.path} · {draft.output}
             </p>
-            <label>
-              Message
-              <textarea
-                name="question"
-                required
-                rows={5}
-                autoFocus
-                maxLength={8192}
-              />
-            </label>
-            <button className="primary" disabled={busy}>
-              Send message
-            </button>
-          </form>
+            <pre className="preview">{draft.source}</pre>
+            <p>
+              Model output can be incorrect. Review all changes. Saving replaces
+              any existing content at this path.
+            </p>
+            <div className="copy-buttons">
+              <button disabled={busy} onClick={close}>
+                Discard
+              </button>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  void task(async () => {
+                    await request("write_source", {
+                      path: draft.path,
+                      source: draft.source,
+                      revision: draft.revision,
+                    });
+                    await reload(draft.path);
+                    setCwd(parent(draft.path));
+                    close();
+                  })
+                }
+              >
+                Save draft
+              </button>
+            </div>
+          </>
         )}
         {error && (
           <p role="alert" className="bad">
@@ -931,7 +1112,7 @@ function ModelSettings({
           ? "Server encryption is unavailable."
           : saved
             ? "Key saved. Leave the key blank to change only the model."
-            : "Ask AI stays off without a saved key."}{" "}
+            : "AI commands stay off without a saved key."}{" "}
         MCP tools cannot access your key. Use a dedicated, restricted project
         key and monitor spending.
       </p>
@@ -1021,16 +1202,16 @@ function ModelSettings({
         </label>
         {models && !models.includes(model) && (
           <p role="status">
-            This ID is missing from the list. Check model access before using
-            Ask AI.
+            This ID is missing from the list. Check model access before using AI
+            commands.
           </p>
         )}
         {replace && (
           <label className="choice">
             <input name="accepted" type="checkbox" required />I choose to store
             my own encrypted key in this profile. I authorize this server to
-            decrypt it for model listing and Ask AI and accept responsibility
-            for API charges. I can remove it at any time.
+            decrypt it for model listing and AI commands and accept
+            responsibility for API charges. I can remove it at any time.
           </label>
         )}
         <button

@@ -30,7 +30,7 @@ To add external documentation, save this signature stub as `target/prices-docs.w
   (func $double (param $cents i32) (result i32)))
 ```
 
-Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. The external file supplies documentation only.
+Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
 
 The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both `doc` and `lint` accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 
@@ -97,7 +97,7 @@ A failed lookup, a short buffer, an invalid handle or a trap aborts the transact
 
 `watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. Flat `block`, `loop` and `if` bodies indent one level. The matching `else` and `end` align with the opener. See the [mixed flat and folded example](../examples/compat/multivalue.wat). `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.
 
-`watt lsp` speaks JSON-RPC over standard input and output with `Content-Length` framing. Start it in the workspace root. Send full text on open and change, increasing the document version on each change. Diagnostics use zero-based lines and UTF-16 columns. The server supports hover, document symbols and whole-document formatting. Existing local file paths use workspace resolution. Untitled buffers cannot import local source files.
+`watt lsp` speaks JSON-RPC over standard input and output with `Content-Length` framing. Start it in the workspace root. Send full text on open and change, increasing the document version on each change. Diagnostics use zero-based lines and UTF-16 columns. The server supports hover, document symbols and whole-document formatting. Existing local file paths use workspace resolution. Untitled buffers cannot import local source files. Hover on a call resolves its target. The last full replacement in a change notification supplies the current text. Send `shutdown` before `exit` for a successful exit.
 
 - `watt/query` takes `textDocument.uri` and an optional `select` string.
 - `watt/patch` takes `textDocument.uri` and a `patch` object. It returns checked text and a diff. The editor decides whether to apply it.
@@ -125,7 +125,7 @@ Start `watt repl` and enter one expression per line.
 :quit
 ```
 
-The first expression returns 8. Prefix a line with `i64`, `f32` or `f64` to change the default result type of `i32`. Each expression runs in a fresh module without imports, with one million fuel units. The JSON result distinguishes values, type checks, diagnostics, traps and exhausted budgets. A failed line leaves the next evaluation independent.
+The first expression returns 8. Prefix a line with `i64`, `f32` or `f64` to change the default result type of `i32`. Each expression runs in a fresh module without imports, with one million fuel units. The JSON result distinguishes values, type checks, diagnostics, traps and exhausted budgets. Non-finite floating point values appear as the strings `nan`, `inf` and `-inf`. A failed line leaves the next evaluation independent.
 
 ## Inspect expansion
 

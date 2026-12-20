@@ -8,3 +8,6 @@
   (func (export "main") (result i32)
     (test (args) (expect 10))
     (pipeline (values -2 1 3) (filter $positive) (map $square) (reduce $add))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

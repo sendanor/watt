@@ -263,6 +263,7 @@ impl Disk {
     }
 }
 
+// TODO(portability): Expose full disk administration to WATT through scoped virtual mounts instead of native paths.
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
         [op, rest @ ..] if op == "create" => {

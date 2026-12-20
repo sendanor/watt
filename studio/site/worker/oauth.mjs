@@ -157,7 +157,7 @@ async function authorize(req, db, url, audience) {
       `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Connect ${label} to WATT Studio</title>
 <style>body{background:#10151d;color:#eef3fc;font:17px/1.6 system-ui;max-width:500px;margin:12vh auto;padding:24px}button{padding:12px 20px;font:inherit;background:#65dfb2;border:0;border-radius:8px}a{color:#65dfb2}label{display:block;margin:20px 0}</style>
-<h1>Connect ${label}?</h1><p>For 24 hours, ${label} can read all source files on your WATT Studio disk, build modules and run code and tests. The client can receive private code. It cannot access your API key or use Ask AI.</p>
+<h1>Connect ${label}?</h1><p>For 24 hours, ${label} can read all source files on your WATT Studio disk, build modules and run code and tests. The client can receive private code. It cannot access your API key or use AI commands.</p>
 <form method="post"><input type="hidden" name="nonce" value="${nonce}">
 ${wantsWrite ? '<label><input type="checkbox" name="write"> Also allow creating and replacing files, creating directories and removing empty directories</label>' : ""}
 <button name="decision" value="allow">Allow access</button> <a href="/">Cancel</a></form></html>`,

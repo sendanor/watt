@@ -1,0 +1,16 @@
+# Porting the WATT CLI to Studio
+
+The terminal accepts commands with or without the `watt` prefix. Run `help` for current syntax. Studio uses the guest compiler, a bounded interpreter and a private source disk. The native CLI remains the reference for the features below. Each unchecked item needs a WATT implementation that runs as Wasm without a native WATT process, Node.js or a system shell.
+
+| Task | Current boundary | Completion test |
+| --- | --- | --- |
+| [ ] `doc`, `lint`, `fmt`, `query`, `review`, `expand` | [Rust source tools](../src/source/tools.rs) | Match CLI diagnostics, stable field IDs, output and source maps on the shared fixtures. |
+| [ ] `patch`, `tool`, `lsp` | Native editing, tool handles and language server transport | Run edits with revision checks. Match unsaved buffer diagnostics and hover results over a message channel. |
+| [ ] `prove`, `verify` | [Rust proof engine](../src/proof.rs) | Check the same evidence in a bounded guest. Fail closed on unsupported claims. |
+| [ ] `bench`, `profile` | [Native measurement](../src/measure.rs) | Use explicit clock and counter capabilities. Match workload reports and export pprof. |
+| [ ] `disk`, `run` | [Native mounts](../src/disk.rs), WASI and child commands | Support scoped virtual mounts, bounded guest command execution and transactional updates. Keep host paths inaccessible. |
+| [ ] `build`, `test`, `check`, `repl` | Guest supports a subset of C0 and Studio evaluates a single i32 expression | Run external suites, coverage, contract checks and the remaining CLI options. Match value types and trap diagnostics. |
+| [ ] `index`, `explain`, `generate`, `optimize` | [Native adapter](../src/main.rs) and [Studio host](site/worker/agent.mjs) | Share a WATT authoring loop, semantic index and performance measurements. Keep credentials, network permissions and user consent on the host. |
+| [ ] `library` | [Bundled Rust catalog](../src/library.rs) and [JS reader](site/worker/library.mjs) | Use the same WATT command to query a read-only catalog and install into a scoped writable mount. |
+
+Keep both successful and rejected cases in CLI and Studio tests. Remove the corresponding `TODO(portability)` only when the guest runs the operation end to end.

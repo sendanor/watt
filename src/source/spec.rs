@@ -13,11 +13,12 @@ pub fn minimum(text: &str) -> Result<Option<u8>> {
                 continue;
             }
             let raw = t.src(text)[2..].trim();
-            // TODO: Require a tag boundary. A comment beginning with
-            // @coveragelines >= 100% silently enables a coverage gate.
             let Some(rest) = raw.strip_prefix("@coverage") else {
                 continue;
             };
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
             let span = Span::at(text, t.offset, raw.len());
             ensure!(
                 text[..t.offset]
@@ -311,8 +312,7 @@ pub fn benchmarks(text: &str) -> Result<Vec<crate::measure::Case>> {
 }
 
 pub fn check(text: &str, file: &str) -> Result<()> {
-    // TODO: Validate coverage directives here too. A standalone test suite
-    // with @coverage lines >= 101% passes check and lint but fails test.
+    minimum(text)?;
     if declarations(text)?[1].head() == "benchmark-suite" {
         benchmarks(text)?;
     } else {

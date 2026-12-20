@@ -4,3 +4,6 @@
   (func (export "main") (result i32)
     (test (args) (expect 8))
     (call $add (i32.const 5) (i32.const 3))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

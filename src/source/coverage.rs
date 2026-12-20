@@ -10,6 +10,7 @@ use wast::core::{FuncKind, Instruction as Op, ModuleField, ModuleKind};
 #[derive(Default)]
 pub struct Probes {
     pub lines: BTreeSet<usize>,
+    pub prefix: String,
     functions: VecDeque<Vec<Option<usize>>>,
     indices: BTreeMap<usize, u32>,
 }
@@ -25,7 +26,10 @@ pub struct Summary {
 
 impl Probes {
     pub fn plan(input: &Source, raw: &str, expansion: &Expansion) -> Result<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            prefix: probe_prefix(&input.wasm)?,
+            ..Self::default()
+        };
         let mut buf = wast::parser::ParseBuffer::new(&input.wat)?;
         buf.track_instr_spans(true);
         let wat = wast::parser::parse::<wast::Wat>(&buf)?;
@@ -92,10 +96,11 @@ impl Probes {
                 },
                 &enc::ConstExpr::i32_const(0),
             );
-            // TODO: Choose probe names disjoint from user exports. A one-line
-            // passing test with a global exported as __watt_coverage_1 fails
-            // --coverage with a duplicate export.
-            exports.export(&name(line), enc::ExportKind::Global, index);
+            exports.export(
+                &format!("{}coverage_{line}", self.prefix),
+                enc::ExportKind::Global,
+                index,
+            );
         }
     }
 
@@ -127,16 +132,37 @@ impl Probes {
     }
 }
 
-pub fn name(line: usize) -> String {
-    format!("__watt_coverage_{line}")
+// Pick the first free probe namespace once per module. No source
+// identifier, including a string escaped in WAT, can shadow a counter.
+pub fn probe_prefix(bytes: &[u8]) -> Result<String> {
+    let mut used = BTreeSet::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::ExportSection(exports) = payload? {
+            for export in exports {
+                let name = export?.name;
+                if let Some(prefix) = name.strip_prefix("__watt").and_then(|s| s.split_once('_')) {
+                    used.insert(prefix.0);
+                }
+            }
+        }
+    }
+    let mut n = String::new();
+    while used.contains(n.as_str()) {
+        n.push('x');
+    }
+    Ok(format!("__watt{n}_"))
 }
 
 pub struct Instrumented {
     pub wasm: Vec<u8>,
     pub lines: BTreeSet<usize>,
+    pub prefix: String,
 }
 
 impl Instrumented {
+    pub fn name(&self, line: usize) -> String {
+        format!("{}coverage_{line}", self.prefix)
+    }
     pub fn summarize(&self, hits: &BTreeSet<usize>, minimum: Option<u8>) -> Summary {
         let total = self.lines.len();
         let missing: Vec<_> = self.lines.difference(hits).copied().collect();

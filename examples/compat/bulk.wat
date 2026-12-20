@@ -12,3 +12,6 @@
   (data $bytes "!*")
   (func (export "saturate") (result i64)
     f64.const inf i64.trunc_sat_f64_s))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

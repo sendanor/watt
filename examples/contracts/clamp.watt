@@ -6,3 +6,6 @@
     (if (i32.le_s (local.get $x) (i32.const 0))
       (then (return (i32.const 0))))
     (local.get $x)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

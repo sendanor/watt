@@ -1,7 +1,8 @@
+import { author } from "./agent.mjs";
 import { DiskError, operate, snapshot } from "./disk.mjs";
 import { seal, requestText, listModels, changeModel } from "./settings.mjs";
 import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
-import { ask } from "./wasm.mjs";
+import { ask, compile, invoke } from "./wasm.mjs";
 
 const path = { type: "string", description: "Relative .watt or .wat path" };
 const folder = { type: "string", description: "Directory path relative to /home" };
@@ -53,7 +54,7 @@ const message = (e) =>
   e instanceof DiskError ? e.message : "Operation failed. Check your settings and try again.";
 
 const capped = () => json({ error: "Request limit reached. Try again later." }, 429);
-const compute = (name) => ["build", "run", "test"].includes(name);
+const compute = (name) => ["build", "check", "run", "test", "repl"].includes(name);
 async function mcp(body, env, owner, modules, writable) {
   const { id, method, params } = body;
   const respond = (result) => json({ jsonrpc: "2.0", id, result });
@@ -171,14 +172,28 @@ async function browser(body, env, owner, modules, audience) {
     await db.prepare("DELETE FROM credentials WHERE owner=?").bind(owner).run();
     return { configured: false };
   }
-  if (action === "ask") {
+  if (action === "repl") {
+    if (typeof body.expr !== "string" || body.expr.length > 4096)
+      throw new DiskError("Enter a short expression.");
+    const module = compile(
+      modules.compiler,
+      { "expr.watt": '(module (func (export "main") (result i32) ' + body.expr + "))" },
+      "expr.watt",
+    );
+    return { output: invoke(modules.runtime, module) };
+  }
+  if (["ask", "explain", "generate", "optimize"].includes(action)) {
     const settings = await db
       .prepare("SELECT envelope,model FROM credentials WHERE owner=?")
       .bind(owner)
       .first();
-    if (!settings || typeof body.question !== "string" || !body.question.trim())
+    if (!settings || (action === "ask" && (typeof body.question !== "string" || !body.question.trim())))
       throw new DiskError("Configure OpenAI and enter a question.");
-    if (!(await allowed(db, owner, "ai"))) throw new DiskError("Ask AI limit reached. Try later.");
+    if (!(await allowed(db, owner, "ai"))) throw new DiskError("AI command limit reached. Try later.");
+    if (action !== "ask")
+      return author(db, owner, body, modules, (text) =>
+        requestText(env.WATT_SETTINGS_KEY, owner, settings, text),
+      );
     const output = await ask(modules.ask, body.question, (text) =>
       requestText(env.WATT_SETTINGS_KEY, owner, settings, text),
     );

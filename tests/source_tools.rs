@@ -591,3 +591,151 @@ fn standalone_suite_is_a_valid_editor_document() {
         "{responses:?}"
     );
 }
+
+#[test]
+fn editor_resolves_calls_and_local_uris_and_obeys_shutdown() {
+    let p = Project::new("editor-transitions");
+    p.put("a b/src/main.watt", MAIN);
+    p.put(
+        "a b/lib/math.watt",
+        include_str!("../examples/link/lib/math.watt"),
+    );
+    let uri = format!("file://localhost{}/a%20b/src/main.watt", p.0.display());
+    let text = "(module (func $a) (func $b (call $a) call 0x0))";
+    let at = |token: &str| json!({"line":0,"character":text.rfind(token).unwrap()});
+    let open = |uri: &str, text: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}});
+    let out=lsp(&p,vec![
+        open(&uri,include_str!("../examples/link/src/main.watt")),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"("},{"text":text}]}}),
+        json!({"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":uri}},"id":1}),
+        json!({"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":at("$a")},"id":2}),
+        json!({"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":at("0x0")},"id":3}),
+        open("untitled:cov",";; @coverage lines >= 101%\n(module)"),
+        open("untitled:duplicate","(module (func (export \"f\") (result i32) (test (args) (expect 1)) (test (args) (expect 1)) i32.const 1))"),
+        open("file:///bad%xx","(module)"),
+        json!({"method":"shutdown","id":4}),
+        open("untitled:ignored","(module)"),
+        json!({"method":"initialize","id":5}),
+        json!({"method":"exit"})
+    ]);
+    for response in &out[..2] {
+        assert_eq!(response["params"]["diagnostics"], json!([]), "{response}");
+    }
+    assert_eq!(out[2]["result"][1]["name"], "b");
+    for response in &out[3..5] {
+        assert!(response["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("a "));
+    }
+    for response in &out[5..8] {
+        assert_eq!(
+            response["params"]["diagnostics"][0]["code"],
+            "INVALID_SOURCE"
+        );
+    }
+    assert_eq!(out.len(), 10);
+    assert_eq!(out[9]["error"]["code"], -32600);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let exit = r#"{"method":"exit"}"#;
+    write!(
+        child.stdin.take().unwrap(),
+        "Content-Length: {}\r\n\r\n{exit}",
+        exit.len()
+    )
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn repl_preserves_special_floats() {
+    let p = Project::new("special-float");
+    let values = session(
+        &p,
+        "repl",
+        "f64 f64.const inf\nf32 f32.const -inf\nf64 f64.const nan\n",
+    );
+    assert_eq!(
+        values
+            .lines()
+            .map(|line| parse(line)["value"].clone())
+            .collect::<Vec<_>>(),
+        [json!("inf"), json!("-inf"), json!("nan")]
+    );
+}
+
+#[test]
+fn wat_names_indices_and_doc_locations_are_unambiguous() {
+    let p = Project::new("symbol-identities");
+    p.put(
+        "a.watt",
+        r#"(module
+        (type $T (func (param $z i32) (result i32)))
+        ;; @returns {i32} Value
+        (func $$foo (type 0x0) (local $x i32) local.get 0x1)
+        (export "foo" (func 0x0)))"#,
+    );
+    p.cli(&["lint", "a.watt", "--strict"], 0);
+    for id in ["$foo", "$$foo"] {
+        let v = parse(&p.cli(&["query", "a.watt", "--symbol", id], 0));
+        let f = &v["symbols"][0];
+        assert_eq!(f["name"], "$foo");
+        assert_eq!(f["exports"][0], "foo");
+        assert_eq!(f["params"], json!([["", "i32"]]));
+        assert_eq!(f["results"], json!(["i32"]));
+    }
+    p.put("a.watt","(module (func $main (result i32) i32.const 9) (func (export \"main\") (result i32) i32.const 1 i32.const 2 i32.add))");
+    let v = parse(&p.cli(&["query", "a.watt"], 0));
+    assert_ne!(
+        v["symbols"][0]["fields"][0]["id"],
+        v["symbols"][1]["fields"][0]["id"]
+    );
+    assert_eq!(
+        parse(&p.cli(&["query", "a.watt", "--select", SELECT], 0))["node"]["value"],
+        "2"
+    );
+    p.put(
+        "a.watt",
+        "(module (func $f (result i32) (block (result i32) i32.const 3 i32.const 0 i32.add)))",
+    );
+    assert!(p
+        .cli(&["lint", "a.watt", "--strict"], 1)
+        .contains("REDUNDANT_ADD_ZERO"));
+    p.put(
+        "a.watt",
+        "(module $a (func $f (param $$foo i32) (param $0 i32)))",
+    );
+    for name in ["$foo", "$$foo"] {
+        p.put("doc.watt",&format!("(module $a\n;; TODO: improve\n;; @param {name} Value\n;; @param 0 Index\n(func $f (param $$foo i32) (param $0 i32)))"));
+        let doc = parse(&p.cli(
+            &[
+                "doc",
+                "a.watt",
+                "--external",
+                "doc.watt",
+                "--json",
+                "--strict",
+            ],
+            0,
+        ));
+        assert_eq!(doc["tasks"][0][3], "doc.watt");
+        assert_eq!(doc["symbols"][0]["fields"][0]["file"], "doc.watt");
+        assert!(p
+            .cli(&["doc", "a.watt", "--external", "doc.watt"], 0)
+            .contains("**param 0** Index"));
+    }
+    p.put("a.watt", "(module\n;; @param x\n(func $f (param $x i32)))");
+    let v = parse(&p.cli(&["query", "a.watt"], 0));
+    p.put(
+        "patch.json",
+        &request(&v["revision"], "f/doc/param/x", "", "Input value").to_string(),
+    );
+    p.cli(&["patch", "a.watt", "patch.json", "--write"], 0);
+    assert!(String::from_utf8(p.read("a.watt"))
+        .unwrap()
+        .contains("@param x Input value"));
+}

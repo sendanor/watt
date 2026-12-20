@@ -419,7 +419,7 @@ fn checked_calls_guard_inputs_and_returns() {
     let call = |args: &str| {
         format!(
             "{}\n(func (export \"main\") (result i32) {args} call $divide))",
-            DIV.trim_end().strip_suffix(')').unwrap()
+            DIV.rsplit_once(')').unwrap().0
         )
     };
     for args in [

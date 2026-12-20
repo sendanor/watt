@@ -9,3 +9,6 @@
     (local $user $UserId)
     (local.set $user (wrap $UserId (local.get $n)))
     (unwrap $UserId (call $get (local.get $user)))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

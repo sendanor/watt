@@ -2,3 +2,6 @@
   ;; Add two integers with i32 wraparound.
   (func $add (export "add") (param $a i32) (param $b i32) (result i32)
     (i32.add (local.get $a) (local.get $b))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

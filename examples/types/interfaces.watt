@@ -8,3 +8,6 @@
   (implements $Point $B)
   (func $read (param i32 i32) (result i32) local.get 0)
   (export "read" (func $read)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

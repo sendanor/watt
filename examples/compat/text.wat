@@ -4,3 +4,6 @@
   (func (export "\u{1f355}") (result i32) i32.const 42)
   (func (export "main") (result i32)
     i32.const 2 i32.load8_u))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

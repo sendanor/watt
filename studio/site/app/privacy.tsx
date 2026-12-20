@@ -18,13 +18,14 @@ export default function Privacy() {
         hours.
       </p>
       <p>
-        With your consent, the server stores an encrypted OpenAI key for Ask AI.
-        When you load models, the server uses your entered or saved key to
-        request model IDs from OpenAI. Loading the list does not save a new key.
-        For Ask AI, the server decrypts your saved key to send your message and
-        selected model to OpenAI. Requests can incur API charges. We do not save
-        AI messages in the workspace database. Hosting and API providers may
-        retain logs under their own policies.
+        With your consent, the server stores an encrypted OpenAI key for AI
+        commands. When you load models, the server uses your entered or saved
+        key to request model IDs from OpenAI. Loading the list does not save a
+        new key. For AI commands, the server decrypts your saved key to send
+        your question, selected code or excerpt, explicit library and test
+        inputs and selected model to OpenAI after confirmation. Requests can
+        incur API charges. We do not save AI messages in the workspace database.
+        Hosting and API providers may retain logs under their own policies.
       </p>
       <p>
         Files and settings remain until you remove them. Use Settings to

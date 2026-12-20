@@ -45,39 +45,47 @@ fn run(source: &[u8], suite: &[u8], command: &str) -> Result<String, Box<dyn std
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(8 << 20)
-        .table_elements(4096)
-        .instances(2)
-        .memories(2)
-        .tables(2)
-        .build();
-    let mut store = Store::new(&engine, limits);
-    store.limiter(|limits| limits);
-    store.set_fuel(2_000_000)?;
-    let mut linker = Linker::new(&engine);
     let module = Module::new(&engine, source)?;
-    let instance = linker
-        .instantiate(&mut store, &module)?
-        .ensure_no_start(&mut store)?;
-    if !suite.is_empty() {
-        linker.instance(&mut store, "target", instance)?;
-        let tests = Module::new(&engine, suite)?;
-        let linked = linker
-            .instantiate(&mut store, &tests)?
+    // Reuse compiled code only. A case must never inherit globals, memory,
+    // tables or suite state. Keep one fuel budget across all cases.
+    let fresh = |fuel| -> Result<_, Box<dyn std::error::Error>> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(8 << 20)
+            .table_elements(4096)
+            .instances(2)
+            .memories(2)
+            .tables(2)
+            .build();
+        let mut store = Store::new(&engine, limits);
+        store.limiter(|limits| limits);
+        store.set_fuel(fuel)?;
+        let linker = Linker::new(&engine);
+        let instance = linker
+            .instantiate(&mut store, &module)?
             .ensure_no_start(&mut store)?;
+        Ok((store, instance, linker))
+    };
+    let mut fuel = 2_000_000;
+    if !suite.is_empty() {
+        let tests = Module::new(&engine, suite)?;
         let mut lines = vec![];
-        for name in tests
-            .exports()
-            .map(|e| e.name())
-            .filter(|n| n.starts_with("test_"))
-        {
+        for export in tests.exports() {
+            let name = export.name();
+            if lines.len() >= 1024 || name.len() > 512 || !name.starts_with("test_") {
+                return Err("Invalid test suite export or limit exceeded".into());
+            }
+            let (mut store, instance, mut linker) = fresh(fuel)?;
+            linker.instance(&mut store, "target", instance)?;
+            let linked = linker
+                .instantiate(&mut store, &tests)?
+                .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
             let verdict = if check.call(&mut store, ())? == 1 {
                 "PASS"
             } else {
                 "FAIL"
             };
+            fuel = store.get_fuel()?;
             lines.push(format!("{verdict} {name}"));
         }
         if lines.is_empty() {
@@ -85,6 +93,7 @@ fn run(source: &[u8], suite: &[u8], command: &str) -> Result<String, Box<dyn std
         }
         return Ok(lines.join("\n"));
     }
+    let (mut store, instance, _) = fresh(fuel)?;
     let mut words = command.split_whitespace();
     let name = words.next().ok_or("Missing export")?;
     let function = instance

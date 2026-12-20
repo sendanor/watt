@@ -35,6 +35,8 @@ src=examples/square/square.watt
 "$watt" test target/suite.wasm --target examples/square/bad.wat  # intentional failure, exit 1
 ```
 
+C0 rejects suites with more than 1,024 cases or a test export longer than 512 UTF-8 bytes before writing artifacts. It checks output paths against the entry and imported sources. On Unix it also rejects existing output files with multiple hard links.
+
 The suite imports `target.square` and exports `test_square`. A test returns 1 for equality and 0 for inequality. The CLI exits 0 on success, 1 on failed expectations and 2 on invalid input, setup errors or traps. Missing and incompatible bindings have separate diagnostics.
 
 Change the expectation while keeping production bytes identical.
@@ -58,7 +60,7 @@ Use [benchmarks and profiles](measure.md) to time exported functions, compare wo
 
 ## Draft a source change
 
-The [optional authoring agent](agent.md) runs only for `index`, `generate` and `optimize`. These commands and the full CLI test suite need Node.js 24. Accepted source builds offline with C0 alone.
+The [optional authoring agent](agent.md) runs for `index`, `explain`, `generate` and `optimize`. These commands and the full CLI test suite need Node.js 24. Accepted source builds offline with C0 alone.
 
 ## Self-hosting
 

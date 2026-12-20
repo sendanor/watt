@@ -43,3 +43,6 @@
       (then (call $exit (i32.sub (i32.const 0) (local.get $size)))))
     (i32.store8 (i32.add (i32.const 1024) (local.get $size)) (i32.const 10))
     (call $print (i32.const 1024) (i32.add (local.get $size) (i32.const 1)))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

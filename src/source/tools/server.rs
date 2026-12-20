@@ -37,10 +37,30 @@ fn check(uri: &str, text: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = uri.strip_prefix("file://") {
-        // TODO: Decode local file URIs before lookup, keeping workspace checks.
-        // Copy examples/link under "a b" and open src/main.watt via a%20b.
-        // The CLI resolves the import but LSP falls back to isolated mode.
-        let path = Path::new(name);
+        let name = name
+            .strip_prefix("localhost/")
+            .map_or_else(|| name.to_owned(), |s| format!("/{s}"));
+        ensure!(
+            name.starts_with('/') && !name.starts_with("//"),
+            "expected local file URI"
+        );
+        let mut bytes = Vec::new();
+        let mut input = name.bytes();
+        while let Some(byte) = input.next() {
+            if byte == b'%' {
+                let mut hex = || {
+                    input
+                        .next()
+                        .and_then(|b| (b as char).to_digit(16))
+                        .context("invalid URI escape")
+                };
+                bytes.push((hex()? * 16 + hex()?) as u8);
+            } else {
+                bytes.push(byte);
+            }
+        }
+        let decoded = String::from_utf8(bytes)?;
+        let path = Path::new(&decoded);
         if path.is_file() {
             compiler::snapshot(path, Path::new("."), Some(text))?;
             return Ok(());
@@ -103,12 +123,16 @@ fn publish(uri: &str, text: &str) -> Value {
 
 #[derive(Default)]
 struct Editor {
+    shutdown: bool,
     documents: BTreeMap<String, (i64, String)>,
 }
 
 impl Editor {
     fn request(&mut self, req: &Value) -> Result<Option<Value>> {
         let id = &req["id"];
+        if self.shutdown {
+            return Ok((!id.is_null()).then(||json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Server shut down"}})));
+        }
         let method = req["method"].as_str().context("missing method")?;
         let params = &req["params"];
         let doc = &params["textDocument"];
@@ -117,9 +141,10 @@ impl Editor {
             "initialize" => {
                 json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true,"hoverProvider":true}})
             }
-            // TODO: Track shutdown state. An open after shutdown still publishes
-            // diagnostics and exit without shutdown also returns status 0.
-            "shutdown" => Value::Null,
+            "shutdown" => {
+                self.shutdown = true;
+                Value::Null
+            }
             "textDocument/didClose" => {
                 self.documents.remove(uri);
                 return Ok(Some(
@@ -135,14 +160,17 @@ impl Editor {
                         self.documents.get(uri).is_some_and(|(v, _)| *v < version),
                         "stale document version"
                     );
-                    // TODO: Process all full replacements in order. A didChange
-                    // with modules defining $first then $second leaves
-                    // documentSymbol reporting $first at the new version.
+                    // Each full replacement supersedes the previous one.
+                    let changes = params["contentChanges"]
+                        .as_array()
+                        .context("missing changes")?;
                     ensure!(
-                        params["contentChanges"][0]["range"].is_null(),
+                        changes
+                            .iter()
+                            .all(|change| change["range"].is_null() && change["text"].is_string()),
                         "expected a full document"
                     );
-                    &params["contentChanges"][0]["text"]
+                    &changes.last().context("empty changes")?["text"]
                 }
                 .as_str()
                 .context("missing text")?;
@@ -170,12 +198,42 @@ impl Editor {
                         let cursor = &params["position"];
                         let line = cursor["line"].as_u64().context("missing line")?;
                         let col = cursor["character"].as_u64().context("missing character")?;
-                        // TODO: Resolve the token under the cursor. Hovering over $a
-                        // in (call $a) inside $b shows the signature of $b.
-                        let symbol = view.symbols.iter().find(|s| {
-                            coordinates(text, s.span.start) <= (line, col)
-                                && (line, col) < coordinates(text, s.span.end)
-                        });
+                        // Resolve call operands before falling back to the enclosing function.
+                        let mut reference = None;
+                        let mut previous = "";
+                        for token in &tree.tokens {
+                            if matches!(
+                                token.kind,
+                                TokenKind::LineComment
+                                    | TokenKind::BlockComment
+                                    | TokenKind::Whitespace
+                            ) {
+                                continue;
+                            }
+                            let word = token.src(text);
+                            if matches!(previous, "call" | "return_call" | "ref.func")
+                                && coordinates(text, token.offset) <= (line, col)
+                                && (line, col) < coordinates(text, token.offset + word.len())
+                            {
+                                reference = Some(word);
+                                break;
+                            }
+                            previous = word;
+                        }
+                        let symbol = if let Some(word) = reference {
+                            if let Some(index) = super::super::index(word) {
+                                view.symbols.get(index)
+                            } else {
+                                view.symbols
+                                    .iter()
+                                    .find(|s| word.strip_prefix('$') == Some(s.name.as_str()))
+                            }
+                        } else {
+                            view.symbols.iter().find(|s| {
+                                coordinates(text, s.span.start) <= (line, col)
+                                    && (line, col) < coordinates(text, s.span.end)
+                            })
+                        };
                         symbol.map_or(Value::Null, |s| {
                             let doc = s
                                 .fields
@@ -211,6 +269,18 @@ impl Editor {
     }
 }
 
+fn float(n: f64) -> Value {
+    if n.is_nan() {
+        json!("nan")
+    } else if n == f64::INFINITY {
+        json!("inf")
+    } else if n == f64::NEG_INFINITY {
+        json!("-inf")
+    } else {
+        json!(n)
+    }
+}
+
 fn evaluate(line: &str) -> Result<Value> {
     if let Some(src) = line.strip_prefix(":doc ") {
         return Ok(serde_json::to_value(Tree::parse(src)?.analyze("repl")?)?);
@@ -243,11 +313,8 @@ fn evaluate(line: &str) -> Result<Value> {
     let value = match results[0] {
         wasmtime::Val::I32(n) => json!(n),
         wasmtime::Val::I64(n) => json!(n),
-        // TODO: Preserve non-finite REPL results in JSON. The inputs
-        // f64.const inf, -inf and nan (with the f64 prefix) all return
-        // a successful null value, losing the distinction between them.
-        wasmtime::Val::F32(n) => json!(f32::from_bits(n)),
-        v => json!(v.f64().context("expected a numeric result")?),
+        wasmtime::Val::F32(n) => float(f32::from_bits(n).into()),
+        v => float(v.f64().context("expected a numeric result")?),
     };
     Ok(json!({"kind":"value","type":ty,"value":value}))
 }
@@ -292,7 +359,7 @@ pub(super) fn session(command: &str) -> Result<u8> {
             io::Read::read_exact(&mut input, &mut data)?;
             let req: Value = serde_json::from_slice(&data)?;
             if req["method"] == "exit" {
-                break;
+                return Ok(u8::from(!editor.shutdown));
             }
             let response = editor.request(&req).unwrap_or_else(|e| {
                 (!req["id"].is_null()).then(|| {

@@ -19,7 +19,7 @@ Change `i32.mul` to `i32.add` and run again. The function returns 10. The test s
 
 The Playground runs one file at a time with a pinned compiler. Build locally for the latest features and multi-file projects.
 
-For a persistent workspace, [open WATT Studio](https://studio.wattlang.site/) and sign in with ChatGPT. Edit files, run tests and download Wasm, or [connect an MCP agent](studio/README.md#connect-an-agent). You only need an OpenAI API key if you want to use **Ask AI**.
+For a persistent workspace, [open WATT Studio](https://studio.wattlang.site/) and sign in with ChatGPT. Edit files, run tests and download Wasm, or [connect an MCP agent](studio/README.md#connect-an-agent). The [terminal](studio/README.md#optional-openai-settings) can also explain, generate and optimize code with your own optional OpenAI API key.
 
 ## Run locally
 
@@ -35,6 +35,24 @@ target/debug/watt test examples/square/square.watt
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
 Run `target/debug/watt --help` to find a command. Try `target/debug/watt help test` or `target/debug/watt disk put --help` for examples. The [CLI guide](docs/cli.md) walks through a safe first edit and shows how to use the output in scripts.
+
+## Copy a working example
+
+In Studio, open **Library** and select **watt/examples/link/**. Copy the folder and run `main.watt`. It imports a function from a sibling directory and returns 8.
+
+The CLI bundles the same [public catalog](https://studio.wattlang.site/library.json) for offline use. From the repository root, try the following in a fresh directory.
+
+```sh
+watt="$PWD/target/debug/watt"
+mkdir demo && cd demo
+"$watt" library projects watt
+"$watt" library search square
+"$watt" library install watt/examples/link
+"$watt" run watt/examples/link/src/main.watt
+cd ..
+```
+
+Install an entire project with `watt library install watt/bootstrap` to read the compiler, shell and file tools. The installer preserves subdirectories and rejects existing files. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.
 
 ## Catch mixed-up IDs
 
@@ -179,4 +197,6 @@ WATT is experimental. Check [what this checkout supports](bootstrap/milestones.m
 
 ## License
 
-[MIT](LICENSE) © 2026 Sendanor
+The WATT toolchain, examples and source library use the [MIT license](LICENSE). Sendanor licenses the [Studio application](studio/) under [FSL-1.1-MIT](studio/LICENSE.md). Each Studio version becomes available under MIT two years after its release.
+
+© 2026 Sendanor

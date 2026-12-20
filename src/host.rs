@@ -3,7 +3,7 @@ use crate::{
     compiler::validate,
     disk::Disk,
     disk_wasi::Mount,
-    source::coverage::{self, Instrumented, Summary},
+    source::coverage::{Instrumented, Summary},
     suite::{self, Metadata},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -184,17 +184,17 @@ fn execute_cases(
     }
 
     ensure!(suite.exports().len() > 0, "suite has no tests");
-    ensure!(suite.exports().len() <= 1024, "suite exceeds test limit");
+    ensure!(
+        suite.exports().len() <= suite::MAX_CASES,
+        "suite exceeds test limit"
+    );
     for export in suite.exports() {
         let name = export.name();
-        ensure!(name.len() <= 512, "test name too long");
+        ensure!(name.len() <= suite::MAX_NAME, "test name too long");
         ensure!(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
-        // TODO: Check Studio against this per-case isolation. With a mutable
-        // global starting at zero, add-and-return tests 1 -> 1 and 2 -> 2
-        // pass here but Studio reuses the instance and fails the second.
         let mut store = store(engine)?;
         let instance =
             Instance::new(&mut store, target, &[]).context("target instantiation failed")?;
@@ -225,7 +225,7 @@ fn execute_cases(
         if let Some(probes) = copy {
             for &line in &probes.lines {
                 let global = instance
-                    .get_global(&mut store, &coverage::name(line))
+                    .get_global(&mut store, &probes.name(line))
                     .context("missing line probe")?;
                 if global.get(&mut store).i32() == Some(1) {
                     hits.insert(line);

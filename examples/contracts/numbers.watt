@@ -12,3 +12,6 @@
     (test (args 0.0) (expect 0.0))
     (test (args -nan) (expect nan))
     local.get 0))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -5,6 +5,7 @@ mod disk;
 mod disk_wasi;
 mod help;
 mod host;
+mod library;
 mod measure;
 mod proof;
 mod source;
@@ -26,8 +27,6 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 // Resolve existing aliases and normalize the parent of a new output file.
 fn destination(path: &Path) -> Result<PathBuf> {
-    // TODO: Compare existing file identities too. A hard link to the entry
-    // passes the canonical path check and build -o replaces both names.
     if path.try_exists()? {
         return Ok(path.canonicalize()?);
     }
@@ -36,6 +35,59 @@ fn destination(path: &Path) -> Result<PathBuf> {
     Ok(parent
         .canonicalize()?
         .join(path.file_name().context("missing output name")?))
+}
+
+// Reject multiply linked destinations before opening them for truncation.
+// Canonicalization alone cannot tell whether two names share an inode.
+fn protect_output(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if path.is_file() {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            path.metadata()?.nlink() <= 1,
+            "refusing to overwrite input through a hard link"
+        );
+    }
+    Ok(())
+}
+
+// Follow only local source edges, never ordinary Wasm imports. Reject
+// aliases at every depth, including libraries reached through symlinks.
+fn protect_sources(dest: &Path, root: &Path, entry: &Path) -> Result<()> {
+    if binary(entry) || !dest.is_file() || !entry.is_file() {
+        return Ok(());
+    }
+    let root = root.canonicalize()?;
+    let mut pending = vec![entry.canonicalize()?];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        ensure!(file.starts_with(&root), "source escapes workspace");
+        ensure!(
+            file != dest,
+            "refusing to overwrite input {}",
+            file.display()
+        );
+        if !visited.insert(file.clone()) {
+            continue;
+        }
+        let text = fs::read_to_string(&file)?;
+        if source::spec::is_suite(&text)? {
+            continue;
+        }
+        for dep in source::dependencies(&text)?.0 {
+            ensure!(
+                Path::new(&dep).is_relative(),
+                "expected a relative local source path"
+            );
+            pending.push(
+                file.parent()
+                    .context("missing parent")?
+                    .join(dep)
+                    .canonicalize()?,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn binary(path: &Path) -> bool {
@@ -68,6 +120,7 @@ fn cli() -> Result<u8> {
     ) {
         return source::tools::cli(&command, args.collect());
     }
+    // TODO(portability): Replace the Node authoring loop with WATT commands for index, explain, generate and optimize using only the scoped AI capability.
     if matches!(
         command.as_str(),
         "index" | "generate" | "optimize" | "explain"
@@ -95,6 +148,10 @@ fn cli() -> Result<u8> {
     if matches!(command.as_str(), "bench" | "profile") {
         return measure::cli(&command, args.collect());
     }
+    if command == "library" {
+        library::cli(&args.collect::<Vec<_>>())?;
+        return Ok(0);
+    }
     if command == "disk" {
         disk::cli(&args.collect::<Vec<_>>())?;
         return Ok(0);
@@ -118,7 +175,12 @@ fn cli() -> Result<u8> {
     let mut emit = false;
     let mut external = None;
     let mut coverage = false;
+    let mut flags = std::collections::BTreeSet::new();
     while let Some(arg) = args.next() {
+        ensure!(
+            !arg.starts_with('-') || flags.insert(arg.clone()),
+            "duplicate argument {arg}"
+        );
         let mut value = || {
             args.next()
                 .with_context(|| format!("missing value for {arg}"))
@@ -170,8 +232,6 @@ fn cli() -> Result<u8> {
                 guest_args.extend(args);
                 break;
             }
-            // TODO: Reject repeated single-value options consistently. Two -o paths
-            // silently use the last, as do --invoke missing --invoke main.
             "-o" if matches!(command.as_str(), "build" | "test" | "prove") => {
                 output = Some(PathBuf::from(value()?))
             }
@@ -246,8 +306,6 @@ fn cli() -> Result<u8> {
     let mut destinations = Vec::new();
     for file in output.iter().chain(&report) {
         let dest = destination(file).with_context(|| format!("output {}", file.display()))?;
-        // TODO: Protect transitive sources too. In a copy of examples/link,
-        // build src/main.watt -o lib/math.watt replaces the imported library.
         for input in std::iter::once(&path)
             .chain(&external)
             .chain(&target)
@@ -261,6 +319,10 @@ fn cli() -> Result<u8> {
             !destinations.contains(&dest),
             "report and suite need different output files"
         );
+        protect_output(&dest)?;
+        for entry in std::iter::once(&path).chain(&target) {
+            protect_sources(&dest, &root, entry)?;
+        }
         destinations.push(dest);
     }
     if verifying {

@@ -551,9 +551,31 @@ dialog details p,
 .welcome p {
   font-size: 18px;
 }
+.welcome-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px 24px;
+  flex-wrap: wrap;
+  margin: 28px 0 36px;
+}
+.learn {
+  color: #dae6f6;
+  text-decoration: none;
+  font-weight: 550;
+  padding: 12px 0;
+}
+.learn span {
+  color: var(--green);
+}
+.learn:hover {
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}
+.signin:hover {
+  background: #8ff0cd;
+}
 .signin {
   display: inline-block;
-  margin: 14px 0 34px;
   background: var(--green);
   color: #08241d;
   font-weight: 650;
@@ -598,4 +620,25 @@ dialog details p,
 }
 .prompt em {
   max-width: 46%;
+}
+.preview {
+  background: #0c131d;
+  border: 1px solid var(--border);
+  padding: 14px;
+  max-height: 34vh;
+  overflow: auto;
+  font: 13px/1.6 var(--mono);
+  user-select: text;
+}
+.copy-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+dialog select option {
+  padding: 5px;
+}
+dialog select option:checked {
+  background: var(--active);
+  color: var(--green);
 }

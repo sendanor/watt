@@ -4,3 +4,6 @@
   (target $Math)
   (benchmark $square "small" (args 42) (expect 1764))
   (benchmark $square "other" (args 43) (expect 1849)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

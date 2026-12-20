@@ -9,3 +9,6 @@
     (with-object $people $Person 64 32 (result i32)
       (record.set $Person $age (object.addr $people (local.get $offset)) (i32.const 42))
       (record.get $Person $age (readonly $Person (object.addr $people (local.get $offset)))))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

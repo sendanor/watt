@@ -40,6 +40,7 @@ pub(super) fn tasks(tree: &Tree<'_>, view: &mut Snapshot) {
                         key.trim_start_matches('@').to_uppercase(),
                         line[key.len()..].trim_start_matches(':').trim().into(),
                         Span::at(tree.text, start, key.len()),
+                        view.file.clone(),
                     ));
                 }
             }
@@ -80,9 +81,11 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                 "@param" => {
                     let name = value.split_whitespace().next().unwrap_or("");
                     let span = Span::at(tree.text, pos + line.len() - value.len(), name.len());
-                    // TODO: Preserve literal dollar signs. For (param $$foo i32)
-                    // both @param $foo and @param $$foo report UNKNOWN_DOC_PARAM.
-                    let id = name.trim_start_matches('$');
+                    let id = if sym.params.iter().any(|(param, _)| param == name) {
+                        name
+                    } else {
+                        name.strip_prefix('$').unwrap_or(name)
+                    };
                     let param = sym.params.iter().find(|p| !id.is_empty() && p.0 == id);
                     if param.is_none() {
                         view.warn(
@@ -170,9 +173,7 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                     });
                 }
             } else {
-                // TODO: Keep the external file on merged field and task spans.
-                // A @param on line 3 of a stub appears to point past EOF
-                // in the one-line implementation returned by doc --json.
+                field.file = Some(path.to_owned());
                 target.fields.push(field);
             }
         }
@@ -192,19 +193,17 @@ pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
         "unknown documentation format"
     );
     if format == "tasks" {
-        for (tag, task, span) in &view.tasks {
-            println!("{span} {tag} {task}");
+        for (tag, task, span, file) in &view.tasks {
+            println!("{file}:{span} {tag} {task}");
         }
     } else if !lint {
         for sym in &view.symbols {
             println!("## `{}`\n", sym.name);
             for f in sym.fields.iter().filter(|f| f.kind == "doc") {
                 let key = &f.id[sym.name.len() + 5..];
-                // TODO: Strip only generated ordinals. For (param $0 i32),
-                // @param 0 Index renders as **param** Index without the 0.
                 let label = key
                     .rsplit_once('/')
-                    .filter(|(_, n)| n.parse::<usize>().is_ok())
+                    .filter(|(k, n)| *k != "param" && n.parse::<usize>().is_ok())
                     .map_or(key, |(k, _)| k);
                 if label != "description" {
                     print!("**{}** ", label.replace('/', " "));

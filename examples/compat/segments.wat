@@ -14,3 +14,6 @@
     elem.drop $passive
     i32.const 2 i32.const 1 i32.const 1 table.copy $dispatch $dispatch
     i32.const 2 call_indirect $dispatch (result i32)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

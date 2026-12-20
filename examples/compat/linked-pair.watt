@@ -5,3 +5,6 @@
   (func (export "main") (result i32)
     (test (args) (expect 42))
     i32.const 40 call $pair i32.wrap_i64 i32.add))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

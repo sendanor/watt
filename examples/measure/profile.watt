@@ -15,3 +15,6 @@
   (func (export "main") (result i32)
     (drop (call $grow))
     (call $sum (i32.const 1000000))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

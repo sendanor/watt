@@ -14,3 +14,6 @@
     (test $positive (args 8 2) (expect 4))
     (test $negative (args -7 2) (expect -3))
     (i32.div_s (local.get $a) (local.get $b))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

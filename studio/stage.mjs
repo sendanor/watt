@@ -4,13 +4,11 @@ import { execFileSync } from "node:child_process";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
-if (process.argv.length !== 3)
-  throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT");
+if (process.argv.length !== 3) throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT");
 const site = resolve(process.argv[2]);
 const manifest = join(site, ".openai/hosting.json");
 const settings = JSON.parse(readFileSync(manifest));
-if (!settings.project_id || settings.static)
-  throw Error("Select a registered Worker checkout");
+if (!settings.project_id || settings.static) throw Error("Select a registered Worker checkout");
 settings.d1 = "DB";
 settings.capabilities = [...new Set([...(settings.capabilities ?? []), "mcp"])];
 writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
@@ -27,9 +25,13 @@ for (const [source, name] of [
   ]);
 }
 cpSync(
-  join(
-    root,
-    "target/studio-runtime/wasm32-unknown-unknown/release/watt_studio_runtime.wasm",
-  ),
+  join(root, "target/studio-runtime/wasm32-unknown-unknown/release/watt_studio_runtime.wasm"),
   join(site, "worker/runtime.wasm"),
 );
+// The CLI manifest is the only source of public library entries.
+writeFileSync(
+  join(site, "public/library.json"),
+  execFileSync(join(root, "target/debug/watt"), ["library", "export"]),
+);
+cpSync(join(root, "LICENSE"), join(site, "public/LICENSE.txt"));
+cpSync(join(root, "studio/LICENSE.md"), join(site, "public/STUDIO-LICENSE.txt"));

@@ -36,3 +36,6 @@
   (func (export "main") (param) (result i32) (local)
     i32.const 40 i32.const 0 call_indirect (param i32) (result i32 i64)
     i32.wrap_i64 i32.add))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

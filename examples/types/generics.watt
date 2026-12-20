@@ -26,3 +26,6 @@
       sizeof $Small i32.add
       offsetof $Wide $second i32.add
       call $same)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

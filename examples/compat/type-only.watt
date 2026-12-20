@@ -7,3 +7,6 @@
   (func (export "main") (result i32)
     (test (args) (expect 42))
     i32.const 21 call $local))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -143,11 +143,11 @@ pub(super) fn operand<'a>(tree: &Tree<'_>, view: &'a Snapshot, query: &str) -> R
             && matches!(op.split_once('.'),Some((t,"add"|"sub"|"mul")) if t==ty),
         "unsupported selector"
     );
-    // TODO: Resolve an export selector in the export namespace. A private
-    // $main alongside $other exported as "main" makes the selector
-    // ambiguous even though watt run resolves the export.
-    let sym = view.symbol(&name)?;
-    ensure!(sym.exports.contains(&name), "expected exported function");
+    let sym = view
+        .symbols
+        .iter()
+        .find(|s| s.exports.contains(&name))
+        .context("expected exported function")?;
     let f = tree
         .root
         .children
@@ -239,9 +239,13 @@ pub(super) fn apply(src: &str, view: &Snapshot, patch: Patch) -> Result<(String,
     for (field, val) in &edits {
         ensure!(field.span.start >= pos, "overlapping edits");
         next.push_str(&src[pos..field.span.start]);
-        // TODO: Supply a separator when filling an empty doc field after a
-        // name. Patching ";; @param x" with "Input value" produces "xInput"
-        // and fails validation, although query exposes an editable empty field.
+        if field.kind == "doc"
+            && field.value.is_empty()
+            && !val.is_empty()
+            && !next.ends_with(char::is_whitespace)
+        {
+            next.push(' ');
+        }
         next.push_str(val);
         pos = field.span.end;
     }

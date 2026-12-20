@@ -15,3 +15,6 @@
   (func (export "main") (result i32)
     (i32.store offset=7 align=1 (i32.const 0) (i32.const 42))
     (i32.load offset=7 align=1 (i32.const 0))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

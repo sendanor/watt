@@ -12,16 +12,28 @@ const initial = {
   ;; Run this export without arguments.
   (func $main (export "main") (result i32)
     (call $square (i32.const 12))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
 `,
   "add.watt": `(module
   (func $add (export "add") (param $a i32) (param $b i32) (result i32)
     (test (args 4 5) (expect 9))
     (i32.add (local.get $a) (local.get $b))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
 `,
 };
 export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
+}
+function validateText(source) {
+  check(
+    typeof source === "string" && !source.includes("\0") && new TextEncoder().encode(source).length <= 196608,
+    "Use up to 192 KiB of text.",
+  );
 }
 function pathOf(path, dir = false) {
   check(
@@ -55,8 +67,8 @@ async function commit(db, owner, { files, revision, directories }) {
   check(directories.length <= 128, "Disk limit is 128 directories.");
   const data = JSON.stringify({ files, directories });
   check(
-    Object.keys(files).length <= 64 && new TextEncoder().encode(data).length <= 262144,
-    "Disk limit is 64 files and 256 KiB.",
+    Object.keys(files).length <= 128 && new TextEncoder().encode(data).length <= 524288,
+    "Disk limit is 128 files and 512 KiB.",
   );
   const stmt =
     revision === 0
@@ -90,6 +102,21 @@ export async function operate(env, owner, name, args, modules) {
     }
     return commit(env.DB, owner, disk);
   }
+  if (name === "install") {
+    check(revision === args.revision, "Disk changed. Reload before installing.");
+    check(
+      Array.isArray(args.entries) && args.entries.length > 0 && args.entries.length <= 128,
+      "Choose library files.",
+    );
+    for (const [name, source] of args.entries) {
+      const file = pathOf(name);
+      check(!Object.hasOwn(files, file) && !directories.includes(file), "Already exists: " + file);
+      parents(file, files, directories);
+      validateText(source);
+      files[file] = source;
+    }
+    return commit(env.DB, owner, disk);
+  }
   const path = pathOf(args.path);
   const exists = Object.hasOwn(files, path);
   if (["write_source", "delete_source", "move_source", "copy_source"].includes(name)) {
@@ -97,12 +124,7 @@ export async function operate(env, owner, name, args, modules) {
     if (name === "write_source") {
       check(!directories.includes(path), "This path is a directory.");
       parents(path, files, directories);
-      check(
-        typeof args.source === "string" &&
-          !args.source.includes("\0") &&
-          new TextEncoder().encode(args.source).length <= 65536,
-        "Use up to 64 KiB of text.",
-      );
+      validateText(args.source);
       files[path] = args.source;
     } else {
       check(exists, "File not found.");
@@ -118,12 +140,13 @@ export async function operate(env, owner, name, args, modules) {
   }
   check(exists, "File not found.");
   if (name === "read_source") return { revision, path, source: files[path] };
-  check(["build", "test", "run"].includes(name), "Unknown operation.");
+  check(["build", "check", "test", "run"].includes(name), "Unknown operation.");
   if (args.revision !== undefined) check(revision === args.revision, "Disk changed. Reload before running.");
   const command = args.call ?? "main";
   check(typeof command === "string" && command.length <= 256, "Invalid entry point.");
   try {
     const binary = compile(modules.compiler, files, path);
+    if (name === "check") return { output: "OK · " + binary.length + " bytes", passed: true };
     if (name === "build")
       return {
         revision,

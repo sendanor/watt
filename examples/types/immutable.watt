@@ -13,3 +13,6 @@
     (append $extended $original (i32.const 3))
     (i32.add (i32.mul (value.len $extended) (i32.const 10))
       (i32.add (i32.mul (value.get $original 0) (i32.const 10)) (value.len $original)))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

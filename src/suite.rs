@@ -1,5 +1,7 @@
 pub mod command;
 pub mod generate;
+pub const MAX_CASES: usize = 1024;
+pub const MAX_NAME: usize = 512;
 use crate::source::{
     contract::{Expression, Rules},
     effects,
@@ -123,14 +125,17 @@ impl Case {
                     .with_context(|| format!("{span}: invalid expectation"))?,
             )
         };
-        // Reserve '#' for the ordinal. Escape it in export names so IDs stay unique.
-        // TODO: Disambiguate unnamed exports containing @. The first test of
-        // "a@b" and test $b of "a" both generate test_a@b.
-        let mut export = format!("test_{}", name.replace('%', "%25").replace('#', "%23"));
+        // Reserve '#' for ordinals and '@' for explicit labels.
+        let mut export = format!(
+            "test_{}",
+            name.replace('%', "%25")
+                .replace('#', "%23")
+                .replace('@', "%40")
+        );
         let id = if let Some(label) = test.label {
             let explicit = format!(
                 "{}@{}",
-                export.replace('@', "%40"),
+                export,
                 label.replace('%', "%25").replace('@', "%40")
             );
             export = explicit.clone();
@@ -230,6 +235,7 @@ impl Case {
     }
 
     pub fn normalize(cases: &mut [Self]) -> Result<()> {
+        ensure!(cases.len() <= MAX_CASES, "suite exceeds test limit");
         let mut names = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
         for case in cases {
@@ -239,6 +245,7 @@ impl Case {
                 case.export = std::mem::take(&mut case.id);
                 case.id = automatic_id(&case.target, &case.args);
             }
+            ensure!(case.export.len() <= MAX_NAME, "test name too long");
             ensure!(
                 ids.insert(case.id.clone()),
                 "duplicate case identity for {}, add distinct test names",
@@ -275,9 +282,6 @@ pub fn emit(
         minimum,
         ..Default::default()
     };
-    // TODO: Check runner limits before emission. A suite with 1025 cases
-    // or one 510-byte target name passes check and --emit-wasm but
-    // the runner rejects it (1024 cases, 512 bytes per test export).
     ensure!(!cases.is_empty(), "no inline tests in entry module");
     let mut types = TypeSection::new();
     types.function([], [ValType::I32]);

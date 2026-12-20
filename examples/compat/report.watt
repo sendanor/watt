@@ -4,3 +4,6 @@
     (test (args 0x7fff_ffff_ffff_ffff 0) (expect 9223372036854775807))
     local.get 0)
   (func (export "f") (result i32) (test (args) (expect 0xffff_ffff)) i32.const -1))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

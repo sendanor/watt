@@ -4,3 +4,6 @@
     (test (args 42) (expect 42))
     local.get 0)
   (export "a" (func 0)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -51,3 +51,17 @@ fn link_only_the_target_and_report_test_results() {
     assert!(invoke(source, "(module)", "").contains("No tests found"));
     assert!(invoke(source, &suite.replace("target", "host"), "").starts_with("Error:"));
 }
+
+#[test]
+fn reset_target_and_suite_for_every_case() {
+    let source = r#"(module (global $n (mut i32) (i32.const 0))
+        (func (export "next") (result i32)
+          global.get $n i32.const 1 i32.add global.set $n global.get $n))"#;
+    let suite = r#"(module (import "target" "next" (func $next (result i32)))
+        (global $count (mut i32) (i32.const 0))
+        (func $once (export "test_a") (export "test_b") (result i32)
+          call $next global.get $count i32.sub i32.const 1 global.set $count))"#;
+    let results = invoke(source, suite, "");
+    assert_eq!(results.matches("PASS ").count(), 2);
+    assert!(invoke(source, &suite.replace("test_b", "bad"), "").starts_with("Error:"));
+}

@@ -8,3 +8,6 @@
     (param $cents i32) (result i32)
     (test (args 750) (expect 1500))
     (i32.mul (local.get $cents) (i32.const 2))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

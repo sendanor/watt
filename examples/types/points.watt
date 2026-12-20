@@ -11,3 +11,6 @@
   (specialize $readB $readX $B)
   (export "readA" (func $readA))
   (export "readB" (func $readB)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

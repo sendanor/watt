@@ -14,3 +14,6 @@
       (then unreachable))
     (call $replace (local.get $field) (i32.const 32) (i32.const 1))
     (call $release (local.get $field))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

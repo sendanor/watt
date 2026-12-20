@@ -1,0 +1,242 @@
+mod common;
+use common::Project;
+use std::fs;
+
+#[test]
+fn protect_every_source_and_reject_duplicate_values() {
+    let p = Project::new("source-outputs");
+    let source = include_str!("../examples/link/src/main.watt");
+    p.put("src/main.watt", source);
+    let lib = include_str!("../examples/link/lib/math.watt");
+    p.put("lib/math.watt", lib);
+    p.put(
+        "entry.watt",
+        r#"(module (import-source "src/main.watt" "main" (func $f (result i32))))"#,
+    );
+    for args in [
+        &["build", "entry.watt", "-o", "lib/math.watt"][..],
+        &["test", "src/main.watt", "--report", "lib/math.watt"],
+        &["profile", "src/main.watt", "--report", "lib/math.watt"],
+    ] {
+        assert!(p.cli(args, 2).contains("refusing to overwrite input"));
+        assert_eq!(p.read("lib/math.watt"), lib.as_bytes());
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(p.0.join("src/main.watt"), p.0.join("alias.wasm")).unwrap();
+        assert!(p
+            .cli(&["build", "src/main.watt", "-o", "alias.wasm"], 2)
+            .contains("hard link"));
+        assert_eq!(p.read("src/main.watt"), source.as_bytes());
+    }
+    for args in [
+        &["build", "entry.watt", "-o", "x", "-o", "y"][..],
+        &[
+            "run",
+            "src/main.watt",
+            "--invoke",
+            "broken",
+            "--invoke",
+            "main",
+        ],
+        &["check", "src/main.watt", "--root", ".", "--root", "."],
+        &[
+            "test",
+            "src/main.watt",
+            "--report",
+            "first",
+            "--report",
+            "second",
+        ],
+    ] {
+        assert!(p.cli(args, 2).contains("duplicate argument"));
+    }
+    p.put("out.wasm", "old");
+    p.cli(&["build", "src/main.watt", "-o", "out.wasm"], 0);
+    assert_eq!(p.cli(&["run", "out.wasm"], 0), "8\n");
+}
+
+#[test]
+fn helpers_are_private_and_nested_calls_resolve() {
+    let p = Project::new("generated-helpers");
+    let nested = r#"(module
+      (macro $two (result i32) ($id ($id ($one))))
+      (macro $id (param $x i32) (result i32) local.get $x)
+      (macro $one (result i32) i32.const 1)
+      (func (export "main") (result i32) ($two)))"#;
+    p.put("nested.watt", nested);
+    assert_eq!(p.cli(&["run", "nested.watt"], 0), "1\n");
+    for (source, index) in [
+        (nested, "0x1"),
+        (include_str!("../examples/source/pipeline.watt"), "4"),
+    ] {
+        let text = source.rsplit_once(')').unwrap().0;
+        p.put(
+            "bad.watt",
+            &format!(r#"{text} (export "hidden" (func {index})))"#),
+        );
+        assert!(p
+            .cli(&["check", "bad.watt"], 2)
+            .contains("generated helper"));
+    }
+}
+
+#[test]
+fn suite_limits_and_names_are_checked_before_writing() {
+    let p = Project::new("runner-limits");
+    let tests = (0..1025)
+        .map(|i| format!("(test $t{i} (args) (expect 1))"))
+        .collect::<String>();
+    for (name, cases) in [
+        ("x".to_string(), tests),
+        ("x".repeat(510), "(test (args) (expect 1))".into()),
+    ] {
+        p.put(
+            "bad.watt",
+            &format!(r#"(module (func (export "{name}") (result i32) {cases} i32.const 1))"#),
+        );
+        p.cli(&["check", "bad.watt"], 2);
+        p.cli(&["test", "bad.watt", "--emit-wasm", "-o", "bad.wasm"], 2);
+        assert!(!p.0.join("bad.wasm").exists());
+    }
+    p.put("good.watt",r#"(module (func (export "a@b") (result i32) (test (args) (expect 1)) i32.const 1) (func (export "a") (result i32) (test $b (args) (expect 1)) i32.const 1))"#);
+    let log = p.cli(&["test", "good.watt"], 0);
+    assert!(log.contains("test_a%40b") && log.contains("test_a@b"));
+    for test in ["(test (args))", "(test (args) (expect))"] {
+        p.put("bad.watt", &format!("(module (func {test}))"));
+        let err = p.cli(&["check", "bad.watt"], 2);
+        assert!(err.contains("number") && err.contains("trap"));
+    }
+}
+
+#[test]
+fn directive_boundaries_and_instrumentation_namespaces() {
+    let p = Project::new("probe-names");
+    p.put("profile.wat",r#"(module (func $f (export "main") (export "__watt_hits_51") (result i32) (i32.const 5)))"#);
+    p.cli(&["profile", "profile.wat", "--no-sampling"], 0);
+    p.put("lines.watt",r#"(module (global (export "__watt_coverage_1") i32 (i32.const 0)) (func (export "main") (result i32) (test (args) (expect 1)) i32.const 1))"#);
+    assert!(p
+        .cli(&["test", "lines.watt", "--coverage"], 0)
+        .contains("coverage 1/1"));
+    p.put("ordinary.watt", ";; @coveragelines >= 101%\n(module)");
+    p.cli(&["check", "ordinary.watt"], 0);
+    let suite = include_str!("../examples/contracts/percentage-tests.watt");
+    p.put(
+        "suite.watt",
+        &format!(";; @coverage lines >= 101%\n{suite}"),
+    );
+    p.cli(&["check", "suite.watt"], 2);
+    p.cli(&["lint", "suite.watt"], 1);
+}
+
+#[test]
+fn suite_and_imports_preserve_user_exports() {
+    let p = Project::new("macro-source-edges");
+    p.put("macro.watt",r#"(module (import "env" "host" (func $host)) (macro $foo (result i32) i32.const 5) (func $main (result i32) ($foo)) (export "public" (func 0x1)))"#);
+    for alias in [
+        "(export \"x\" (func 0))",
+        "(export \"x\")",
+        "(export \"x\" (func))",
+    ] {
+        p.put(
+            "alias.watt",
+            &format!("(module (macro $foo) (func $f ($foo)) {alias})"),
+        );
+        p.cli(
+            &["check", "alias.watt"],
+            if alias.contains("func 0") { 0 } else { 2 },
+        );
+    }
+    p.put("plain.watt", "(module ;; macro is only a comment\n(func))");
+    p.cli(&["check", "plain.watt"], 0);
+    p.cli(&["check", "macro.watt"], 0);
+    p.put(
+        "suite.watt",
+        include_str!("../examples/contracts/percentage-tests.watt"),
+    );
+    p.put("saved.wasm", "old");
+    p.cli(
+        &["test", "suite.watt", "--emit-wasm", "-o", "saved.wasm"],
+        0,
+    );
+}
+
+#[test]
+fn library_is_offline_and_never_clobbers_files() {
+    let p = Project::new("library");
+    assert_eq!(p.cli(&["library", "orgs"], 0), "watt  Sendanor\n");
+    assert_eq!(
+        p.cli(&["library", "projects", "watt"], 0),
+        "watt/bootstrap\nwatt/examples\n"
+    );
+    assert_eq!(p.cli(&["library", "projects", "other"], 0), "");
+    assert_eq!(
+        p.cli(&["library", "projects"], 0),
+        p.cli(&["library", "projects", "watt"], 0)
+    );
+    let list = p.cli(&["library", "list"], 0);
+    assert!(list.contains("watt/bootstrap/compiler.watt"));
+    assert!(p
+        .cli(&["library", "search", "i32.mul"], 0)
+        .contains("watt/examples/square/square.watt"));
+    let data: serde_json::Value = serde_json::from_str(&p.cli(&["library", "export"], 0)).unwrap();
+    let mut paths = std::collections::BTreeSet::new();
+    let mut orgs = std::collections::BTreeSet::new();
+    for org in data.as_array().unwrap() {
+        let id = org["id"].as_str().unwrap();
+        assert!(orgs.insert(id.to_ascii_lowercase()));
+        assert!(!org["owner"].as_str().unwrap().is_empty());
+        let mut projects = std::collections::BTreeSet::new();
+        for project in org["projects"].as_array().unwrap() {
+            let name = project["id"].as_str().unwrap();
+            assert!(projects.insert(name.to_ascii_lowercase()));
+            for file in project["files"].as_array().unwrap() {
+                let path = file[0].as_str().unwrap();
+                let source = file[1].as_str().unwrap();
+                assert!(
+                    source.contains("@license MIT") && source.contains("@copyright 2026 Sendanor"),
+                    "{path}"
+                );
+                assert!(paths.insert(format!("{id}/{name}/{path}")));
+            }
+        }
+    }
+    assert_eq!(
+        list.lines().collect::<Vec<_>>(),
+        paths.iter().collect::<Vec<_>>()
+    );
+    for name in [
+        "watt",
+        "watt/",
+        "watt/examples/lin",
+        "other/examples",
+        "../x",
+    ] {
+        p.cli(&["library", "install", name], 2);
+    }
+    p.put("watt/examples/link/src/main.watt", "keep");
+    p.cli(&["library", "install", "watt/examples/link"], 2);
+    assert_eq!(p.read("watt/examples/link/src/main.watt"), b"keep");
+    assert!(!p.0.join("watt/examples/link/lib").exists());
+    fs::remove_file(p.0.join("watt/examples/link/src/main.watt")).unwrap();
+    p.cli(&["library", "install", "watt/examples/link/"], 0);
+    assert_eq!(
+        p.cli(&["run", "watt/examples/link/src/main.watt"], 0),
+        "8\n"
+    );
+    p.cli(
+        &["library", "install", "watt/examples/square/square.watt"],
+        0,
+    );
+    p.cli(&["library", "show", "bad"], 2);
+    p.cli(&["library", "install", "watt/examples/link", "-x"], 2);
+    p.cli(&["library", "wrong"], 2);
+    p.cli(&["disk", "create", "local"], 0);
+    let args = ["library", "install", "watt/bootstrap", "--disk", "local"];
+    p.cli(&args, 0);
+    p.cli(&args, 2);
+    assert_eq!(
+        p.cli(&["disk", "cat", "local", "watt/bootstrap/shell.watt"], 0),
+        p.cli(&["library", "show", "watt/bootstrap/shell.watt"], 0)
+    );
+}

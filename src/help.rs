@@ -36,6 +36,7 @@ Verify and measure
   profile   Record CPU samples, instructions and memory growth
 
 Workspace and AI
+  library   Find, read and copy bundled sources offline
   disk      Manage a virtual workspace (start with watt disk create)
   explain   Ask the MCP server about code without validating it
   index     Index selected local sources
@@ -57,6 +58,8 @@ type Topic = (
 );
 #[rustfmt::skip]
 const TOPICS: &[Topic] = &[
+    ("library","Use the public WATT source library offline.", "orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export | install PATH [--disk DISK]",
+        "Install ORG/PROJECT, a directory tree or one file here or on a virtual disk. Existing files are never replaced. Export prints the Studio JSON catalog.", "install watt/examples/link"),
     ("check", "Validate source or a Wasm module.", "SOURCE [--root DIR]",
         "Imports resolve within the current directory by default. Success is silent.", "examples/hello.wat"),
     ("build", "Compile without including test cases.", "SOURCE -o MODULE.wasm [--root DIR]\n       [--require-verified --certificate FILE [--claims SPEC]]",

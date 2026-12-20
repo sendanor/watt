@@ -104,7 +104,7 @@ fn reencoder_combines_coverage_and_appended_wrappers() -> Result<()> {
     let mut store = wasmtime::Store::new(&engine, ());
     let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
     let probe = instance
-        .get_global(&mut store, &source::coverage::name(1))
+        .get_global(&mut store, "__watt_coverage_1")
         .unwrap();
     assert_eq!(probe.get(&mut store).i32(), Some(0));
     assert_eq!(

@@ -45,3 +45,6 @@
       (i32.and
         (i32.eq (call $uleb (i32.const 32) (call $decimal (i32.const 0) (i32.const 6))) (i32.const 3))
         (i32.eq (i32.load (i32.const 32)) (i32.const 0x268ee5))))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -9,3 +9,6 @@
 (test-suite $Percentages
   (target $Percentage)
   (test $inverse $middle (args 50) (expect 50)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -13,3 +13,6 @@
     (test (args) (expect 42))
     (global.set $latest (wrap $Id (i64.const 42)))
     (i32.wrap_i64 (unwrap $Id (call $choose (wrap $Key (i64.const 0)))))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

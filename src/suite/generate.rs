@@ -46,7 +46,7 @@ pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> R
             property.name
         );
         ensure!(
-            cases.len() + property.cases as usize <= 1024,
+            cases.len() + property.cases as usize <= super::MAX_CASES,
             "suite exceeds test limit"
         );
         let mut state = property.seed;

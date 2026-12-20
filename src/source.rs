@@ -149,15 +149,12 @@ impl<'a> Form<'a> {
         } else {
             None
         };
-        // TODO: Describe numeric and trap expectations in both syntax errors.
-        // An empty (expect) suggests integers only, although the cases in
-        // examples/contracts/numbers.watt also accept floats and traps.
         let [args, expect] = items else {
-            bail!("{span}: expected (test (args ...) (expect integer))");
+            bail!("{span}: expected (test (args ...) (expect number)) or (expect (trap kind))");
         };
         ensure!(
             args.head() == "args" && expect.head() == "expect" && expect.children.len() == 2,
-            "{span}: expected (test (args ...) (expect integer))"
+            "{span}: expected (test (args ...) (expect number)) or (expect (trap kind))"
         );
         let value = &expect.children[1];
         let trap = if value.head() == "trap" {
@@ -192,6 +189,12 @@ fn blank(bytes: &mut [u8]) {
 // the same form parser. Tools can also inspect the gaps between forms.
 fn lex(source: &str) -> Result<Vec<Token>> {
     Ok(Lexer::new(source).iter(0).collect::<Result<Vec<_>, _>>()?)
+}
+
+// Match WAT unsigned indices, including hex and digit separators.
+fn index(text: &str) -> Option<usize> {
+    let buf = wast::parser::ParseBuffer::new(text).ok()?;
+    wast::parser::parse::<u32>(&buf).ok().map(|n| n as usize)
 }
 
 fn module(source: &str) -> Result<Form<'_>> {

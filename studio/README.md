@@ -21,9 +21,30 @@ rmdir src
 
 Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two passing tests. The last three commands move your copy back to `/home` and remove the empty directory. Use `cd` to return home. The explorer and terminal share a working directory for the tab. The editor keeps its open file when you change directories. Type `help` for the other commands.
 
-The disk holds up to 64 source files, 128 directories and 256 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 64 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
+The disk holds up to 128 source files, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 192 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
 Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Tests can import the target module. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
+
+## Source library
+
+Open **Library** to search paths and source text. Choose a project or folder in the first menu. **Copy file** copies the preview. The folder button shows the number of files it copies, including nested directories and files hidden by a search. **Copy WATT toolchain** installs the compiler, shell and file tools.
+
+Try the same operations in the terminal. The `watt` prefix is optional in Studio.
+
+```sh
+watt library orgs
+watt library projects watt
+watt library search square
+watt library show watt/examples/link/src/main.watt
+watt library install watt/examples/link/
+watt run /home/watt/examples/link/src/main.watt
+```
+
+The program returns 8. Each name begins with `ORG/PROJECT`. Studio keeps that path under `/home` so two organizations can use the same project name. It saves the complete import in one disk revision. A path conflict, stale revision or quota error cancels the import. It opens a copied `main.watt` when available. Choose a smaller subtree to fit the available space.
+
+The native CLI copies into the current directory. Use `watt library install watt/bootstrap --disk DISK` for an existing virtual disk. `watt library export` emits the [public JSON catalog](https://studio.wattlang.site/library.json) bundled with that CLI build. Each organization records its ID, owner and projects. Each project contains its ID and pairs of relative file paths and source text.
+
+The [reviewed manifest](../src/library.rs) reserves `watt` for Sendanor. Its first projects are `watt/examples` and `watt/bootstrap`. New organizations and projects require a reviewed repository change. Writing to a private disk never publishes a file or claims a name. The catalog includes native examples that the guest compiler cannot run. See the [portability checklist](PORTABILITY.md) for command support.
 
 ## Connect an agent
 
@@ -32,19 +53,34 @@ Use the server URL `https://studio.wattlang.site/api/mcp` in a remote MCP client
 - **OAuth** — In a compatible ChatGPT or Claude client, select automatic registration. Sign in to Studio and review the permissions. Public clients must support authorization code exchange with S256 PKCE, the exact server URL as the resource and one of the [registered callback URLs](site/worker/oauth.mjs).
 - **Bearer token** — In **Settings → MCP connections**, name the agent and choose **Create token**. Copy it once to the client's secure credential field. The client sends it as a bearer token in the Authorization header. Keep it out of prompts, URLs, source files and version control.
 
-Every external connection can read **all files on your disk**, build modules, run exports and execute tests. Only grant write access to agents you trust to create and replace files, make directories and remove empty directories. Agents use `list_files` to get the revision for each change. They cannot manage credentials, delete source files or use Ask AI. Treat source and agent output as untrusted input.
+Every external connection can read **all files on your disk**, build modules, run exports and execute tests. Only grant write access to agents you trust to create and replace files, make directories and remove empty directories. Agents use `list_files` to get the revision for each change. They cannot manage credentials, delete source files or use your saved OpenAI key. Treat source and agent output as untrusted input.
 
 You can have 12 active or pending connections. External access expires after 24 hours. Reconnect to renew. Reload the disk after connecting via OAuth. Choose **Revoke** next to a connection to block subsequent requests. Revocation cannot recall files already shared with a client.
 
 ## Optional OpenAI settings
 
-**Ask AI** stays off until you save your own key. You are responsible for API charges. Use a dedicated, restricted project key and monitor spending.
+Terminal AI commands stay off until you save your own key. You are responsible for API charges. Use a dedicated, restricted project key and monitor spending.
 
 1. In **Settings → OpenAI**, enter your project key. Choose **Load models** to [list models](https://developers.openai.com/api/reference/resources/models/methods/list) without saving the key.
 2. Select a model or type its ID. Studio suggests [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) (`gpt-6.2-sol`). Check that the selected model accepts text through the Responses API. Listing a model does not guarantee that it supports this operation.
 3. Review the storage and billing terms. To opt in, check the box and select **Save encrypted key**. To change the model later, leave the key field empty and choose **Save model**.
 
-Only the message you submit goes to Ask AI. It does not automatically include your files. **Remove key** disables Ask AI. Revoke a compromised key separately at OpenAI. **Erase my workspace** removes stored files, directories, credentials and connections. Rate counters and provider backups may outlive deletion.
+Run these commands from `/home` with the starter files. Studio asks for confirmation before sending a prompt and selected source to OpenAI.
+
+```sh
+cd
+watt models
+watt model
+watt explain main.watt --lines 2-7 --question "How does square work?"
+watt generate "Write a tested function that doubles an i32" --output double.watt
+watt optimize main.watt
+```
+
+Use `model ID` to change the selection. `ask "Question"` sends a question without a file. `explain` reads saved text, including incomplete code. It never compiles or edits the file. The agent input limit is 8 KiB including instructions. Select a smaller range for large files.
+
+`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for additional guest inline tests. Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving. `index` lists file sizes and digests locally. Use the native CLI for CPU benchmarks, full project indexing and C0 external suites.
+
+**Remove key** disables the AI commands. Revoke a compromised key separately at OpenAI. **Erase my workspace** removes stored files, directories, credentials and connections. Rate counters and provider backups may outlive deletion.
 
 ## Build and host a copy
 
@@ -63,8 +99,14 @@ studio/check.sh
 (cd target/sites/watt-studio && node node_modules/typescript/bin/tsc --noEmit)
 ```
 
-The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [Ask AI command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The browser terminal and the Sites host use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
+The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [WATT prompt command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The browser terminal and the Sites host use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
 
 Apply the migrations in order to the `DB` binding. Preserve the Sites authentication boundary. Never expose a raw origin where callers can supply identity headers. Review the operator, contact details, privacy notice, allowed callbacks and [rate limits](site/worker/access.mjs) for your deployment. Start with a private audience. External OAuth clients need access to the discovery and MCP routes.
 
 Set the Sites runtime secret `WATT_SETTINGS_KEY` to 32 random bytes encoded as 64 hex characters. Keep it separate from D1, source and build output. The host uses AES-256-GCM with a fresh nonce and authenticates the owner and model. The host can decrypt saved keys for explicit model listing and requests. A database copy alone cannot decrypt them. Protect deployment access as carefully as the master key. Replacing or losing it without re-encryption requires users to re-enter their keys. The server does not need a shared OpenAI API key.
+
+## License
+
+Copyright 2026 Sendanor <info@sendanor.fi>. The Studio code in this directory uses [FSL-1.1-MIT](LICENSE.md). Under its [terms](https://fsl.software/), each version is also licensed under MIT on the second anniversary of its first availability. The change applies to new Studio versions. Earlier MIT releases retain their terms.
+
+The bundled WATT compiler, command sources, starter programs and library entries retain their [MIT license](../LICENSE). Third-party dependencies retain their respective licenses. The public deployment serves [Studio terms](https://studio.wattlang.site/STUDIO-LICENSE.txt) and [library terms](https://studio.wattlang.site/LICENSE.txt) separately.

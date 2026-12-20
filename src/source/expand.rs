@@ -231,9 +231,35 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 .collect(),
         });
     }
-    // TODO: Handle calls inside macro bodies or diagnose them at the call.
-    // When $bar invokes $foo, the helper still contains ($foo) and the
-    // user sees a WAT instruction error in generated code.
+    // Resolve macro calls in helper bodies after collecting all names, so
+    // forward references work without recursive text substitution.
+    for (definition, helper) in &mut helpers {
+        let def = root
+            .children
+            .iter()
+            .find(|f| f.start == definition.start)
+            .unwrap();
+        let mut stack = vec![def];
+        let mut calls = Vec::new();
+        let shift = helper.len() as isize - definition.end as isize;
+        while let Some(node) = stack.pop() {
+            if let Some((name, _)) = defs.get(node.head()) {
+                let call = &node.children[0];
+                let start = call.start.saturating_add_signed(shift);
+                calls.push((start..start + call.text.len(), name));
+            }
+            stack.extend(
+                node.children
+                    .iter()
+                    .rev()
+                    .filter(|n| !n.children.is_empty()),
+            );
+        }
+        // Replace from right to left to preserve offsets of earlier calls.
+        for (range, name) in calls.into_iter().rev() {
+            helper.replace_range(range, &format!("call {name}"));
+        }
+    }
     let mut nodes: Vec<_> = root
         .children
         .iter()
@@ -283,9 +309,29 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         });
     }
     result.text.push_str(&src[pos..end]);
-    // TODO: Keep generated indices private. In a module with one function
-    // and one macro, (export "hidden" (func 1)) exposes the helper.
-    // The same occurs at index 4 in examples/source/pipeline.watt.
+    if !helpers.is_empty() {
+        let declared = root
+            .children
+            .iter()
+            .filter(|f| {
+                f.head() == "func"
+                    || (matches!(f.head(), "import" | "import-source")
+                        && f.children.get(3).is_some_and(|ty| ty.head() == "func"))
+            })
+            .count();
+        for field in root.children.iter().filter(|f| f.head() == "export") {
+            if let [_, _, target] = field.children.as_slice() {
+                if let [kind, id] = target.children.as_slice() {
+                    ensure!(
+                        kind.text != "func" || super::index(id.text).is_none_or(|n| n < declared),
+                        "{}: cannot export generated helper near byte {}",
+                        id.span(src),
+                        id.start
+                    );
+                }
+            }
+        }
+    }
     for (definition, helper) in helpers {
         let start = result.text.len();
         result.text.push('\n');

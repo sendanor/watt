@@ -26,6 +26,8 @@ struct Diagnostic {
 #[derive(Clone, Serialize)]
 struct Field {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
     kind: &'static str,
     value: String,
     span: Span,
@@ -44,12 +46,13 @@ struct Symbol {
 
 impl Symbol {
     fn matches(&self, name: &str) -> bool {
-        // TODO: Strip at most the identifier prefix. Query lists (func $$foo)
-        // as $foo but --symbol accepts neither $foo nor $$foo.
-        self.name == name.trim_start_matches('$') || self.exports.iter().any(|e| e == name)
+        self.name == name
+            || name.strip_prefix('$') == Some(self.name.as_str())
+            || self.exports.iter().any(|e| e == name)
     }
     fn field(&mut self, kind: &'static str, key: &str, text: &str, span: Span, ty: &str) {
         self.fields.push(Field {
+            file: None,
             id: format!("{}/{kind}/{key}", self.name),
             kind,
             value: text.into(),
@@ -66,7 +69,7 @@ struct Snapshot {
     module: String,
     symbols: Vec<Symbol>,
     diagnostics: Vec<Diagnostic>,
-    tasks: Vec<(String, String, Span)>,
+    tasks: Vec<(String, String, Span, String)>,
 }
 
 struct Tree<'a> {
@@ -161,6 +164,10 @@ impl<'a> Tree<'a> {
                 declarations.push((top, func));
             }
         }
+        let mut names: std::collections::BTreeSet<_> = declarations
+            .iter()
+            .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
+            .collect();
         for (index, (top, func)) in declarations.iter().enumerate() {
             let mut exports = vec![];
             for alias in func.children.iter().filter(|f| f.head() == "export") {
@@ -176,22 +183,23 @@ impl<'a> Tree<'a> {
                 if let [_, name, target] = alias.children.as_slice() {
                     if target.head() == "func"
                         && target.children.get(1).is_some_and(|id| {
-                            // TODO: Use WAT indices. (export "main" (func 0x0)) runs
-                            // but query omits main from the first function.
-                            id.text == func.identifier() || id.text.parse::<usize>() == Ok(index)
+                            id.text == func.identifier() || super::index(id.text) == Some(index)
                         })
                     {
                         exports.push(name.string()?);
                     }
                 }
             }
-            // TODO: Disambiguate field IDs when an anonymous export "main"
-            // and a private $main both produce main/code/const/0.
             let name = if func.identifier().is_empty() {
-                exports
+                let mut key = exports
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| format!("#{index}"))
+                    .unwrap_or_else(|| format!("#{index}"));
+                // Keep anonymous field IDs stable and distinct from named functions.
+                while !names.insert(key.clone()) {
+                    key.push_str(&format!("#{index}"));
+                }
+                key
             } else {
                 func.identifier()[1..].into()
             };
@@ -203,9 +211,6 @@ impl<'a> Tree<'a> {
                 results: vec![],
                 fields: vec![],
             };
-            // TODO: Resolve numeric type uses. With (type 0) referring to
-            // (func (param i32) (result i32)), query reports no parameters
-            // or results and strict doc rejects a correct i32 return tag.
             let signature = func
                 .children
                 .iter()
@@ -215,7 +220,12 @@ impl<'a> Tree<'a> {
                     self.root
                         .children
                         .iter()
-                        .find(|f| f.head() == "type" && f.identifier() == id.text)
+                        .filter(|f| f.head() == "type")
+                        .enumerate()
+                        .find(|(i, f)| {
+                            f.identifier() == id.text || super::index(id.text) == Some(*i)
+                        })
+                        .map(|(_, f)| f)
                 })
                 .and_then(|ty| ty.children.last())
                 .filter(|_| {
@@ -234,10 +244,7 @@ impl<'a> Tree<'a> {
                                 && def.identifier() == f.identifier()
                         });
                     for item in &f.children[1 + usize::from(named)..] {
-                        // TODO: Inherit only types from a referenced function type.
-                        // With (type $T (func (param $z i32))), query shows $z
-                        // on (func $f (type $T)) but local.get $z is unbound.
-                        let param = if named {
+                        let param = if named && signature.start == func.start {
                             f.identifier()[1..].to_owned()
                         } else {
                             String::new()
@@ -289,21 +296,23 @@ impl Snapshot {
 
     fn lint(&mut self, tree: &Tree<'_>) {
         for f in tree.root.children.iter().filter(|f| f.head() == "func") {
-            // TODO: Visit nested instruction sequences. A flat i32.const 0
-            // i32.add warns in a function but passes strict lint when
-            // the same sequence is inside (block (result i32) ...).
-            for seq in f.children.windows(3) {
-                if seq[0].text == "i32.const" && seq[1].text == "0" && seq[2].text == "i32.add" {
-                    let span = Span::at(
-                        tree.text,
-                        seq[0].start,
-                        seq[2].start + seq[2].text.len() - seq[0].start,
-                    );
-                    self.warn(
-                        "REDUNDANT_ADD_ZERO",
-                        "Remove the zero and addition".into(),
-                        span,
-                    );
+            let mut blocks = vec![f];
+            while let Some(block) = blocks.pop() {
+                blocks.extend(block.children.iter().filter(|n| !n.children.is_empty()));
+                for seq in block.children.windows(3) {
+                    if seq[0].text == "i32.const" && seq[1].text == "0" && seq[2].text == "i32.add"
+                    {
+                        let span = Span::at(
+                            tree.text,
+                            seq[0].start,
+                            seq[2].start + seq[2].text.len() - seq[0].start,
+                        );
+                        self.warn(
+                            "REDUNDANT_ADD_ZERO",
+                            "Remove the zero and addition".into(),
+                            span,
+                        );
+                    }
                 }
             }
             let mut index = self
@@ -333,12 +342,9 @@ impl Snapshot {
                     index += loc.children.len() - 1;
                     continue;
                 }
-                // TODO: Parse indices with WAT integer syntax. With no parameters
-                // and (local $x i32), local.get 0x0 runs but triggers UNUSED_LOCAL
-                // under lint --strict, while local.get 0 passes.
                 let used = refs.windows(2).any(|pair| {
                     matches!(pair[0], "local.get" | "local.tee" | "local.set")
-                        && (pair[1] == name || pair[1].parse::<usize>() == Ok(index))
+                        && (pair[1] == name || super::index(pair[1]) == Some(index))
                 });
                 index += 1;
                 if !used {
@@ -370,6 +376,7 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     Ok(Some(args.remove(i)))
 }
 
+// TODO(portability): Reimplement doc, lint, fmt, query, review, patch and expand as WATT commands over a shared source tree. Port the tool ABI and LSP transport to bounded guest handles.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if matches!(command, "lsp" | "repl") {
         ensure!(args.is_empty(), "unexpected session arguments");

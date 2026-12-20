@@ -11,3 +11,6 @@
     (local.set $tmp (i32.const 7))
     (i32.add (i32.mul ($square (call $next)) (i32.const 100))
       (i32.add (i32.mul (global.get $counter) (i32.const 10)) (local.get $tmp)))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -180,6 +180,7 @@ fn check(
 }
 
 impl Options {
+    // TODO(portability): Port prove and verify to WATT with bounded execution and portable evidence files.
     pub fn run(
         self,
         command: &str,

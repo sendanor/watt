@@ -17,3 +17,6 @@
     i32.const 3 i32.const 1 call_indirect (type $unary))
   (func (export "grow") (result i32)
     i32.const 1 memory.grow drop memory.size))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

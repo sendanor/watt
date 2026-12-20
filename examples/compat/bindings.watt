@@ -6,3 +6,6 @@
   (func $combine (export "sum") (export "both") (param i32) (result i32)
     (test (args 3) (expect 10))
     (i32.add (call $local (local.get 0)) (call $native (local.get 0)))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

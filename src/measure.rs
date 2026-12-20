@@ -91,6 +91,7 @@ impl Options {
     }
 }
 
+// TODO(portability): Move bench and profile into WATT with explicit timer and sampling capabilities.
 pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let profile = command == "profile";
     let mut o = Options {
@@ -133,6 +134,10 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let mut outputs = BTreeSet::new();
     for file in [&o.output, &o.pprof, &o.report].into_iter().flatten() {
         let dest = destination(file)?;
+        crate::protect_output(&dest)?;
+        for entry in input.iter().chain(&o.target).chain(&o.previous) {
+            crate::protect_sources(&dest, &o.root, entry)?;
+        }
         ensure!(
             outputs.insert(dest.clone()),
             "use distinct measurement outputs"

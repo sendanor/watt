@@ -2,3 +2,6 @@
   ;; Deliberate off-by-one error for the shared percentage suite.
   (func $inverse (export "inverse") (param $x i32) (result i32)
     (i32.sub (i32.const 101) (local.get $x))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

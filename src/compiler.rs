@@ -77,6 +77,7 @@ pub fn instrument(entry: &Path, root: &Path, raw: &str) -> Result<source::covera
     let source = source::parse(&expansion.text)?;
     let probes = source::coverage::Probes::plan(&source, raw, &expansion)?;
     let lines = probes.lines.clone();
+    let prefix = probes.prefix.clone();
     let mut linker = Linker {
         root,
         stack: vec![entry.clone()],
@@ -85,7 +86,11 @@ pub fn instrument(entry: &Path, root: &Path, raw: &str) -> Result<source::covera
     };
     let (_, wasm) = linker.compile(&entry, true, Some(&expansion.text))?;
     validate(&wasm)?;
-    Ok(source::coverage::Instrumented { wasm, lines })
+    Ok(source::coverage::Instrumented {
+        wasm,
+        lines,
+        prefix,
+    })
 }
 
 // Retain origins only when profiling. Keep the ordinary linker and the
@@ -165,20 +170,22 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
 pub fn isolated(text: &str) -> Result<()> {
-    // TODO: Share snapshot validation with untitled LSP buffers. A 101%
-    // coverage minimum and duplicate anonymous tests both produce no
-    // diagnostics until the same module is checked from a file.
+    source::spec::minimum(text)?;
     let (paths, cases) = source::dependencies(text)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
-    match Linker::default().compile(Path::new(file), true, Some(text)) {
+    let mut linker = Linker::default();
+    match linker.compile(Path::new(file), true, Some(text)) {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""));
             disk.insert(file, text.as_bytes().to_owned())?;
-            crate::host::typed(disk, file, cases)?;
-            Ok(())
+            let mut build = crate::host::typed(disk, file, cases)?;
+            Case::normalize(&mut build.tests)
         }
-        result => validate(&result?.1),
+        result => {
+            validate(&result?.1)?;
+            Case::normalize(&mut linker.tests)
+        }
     }
 }
 

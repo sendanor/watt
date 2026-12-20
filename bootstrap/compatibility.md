@@ -41,7 +41,7 @@ The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting
 
 ## Host test extensions
 
-The [MVP 6 CLI](contracts.md) adds stable IDs, standalone suites, contracts, generated cases, trap and float expectations and coverage on C0 source. The guest parser retains the integer subset above. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
+The [MVP 6 CLI](contracts.md) adds stable IDs, standalone suites, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. It escapes literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
 
 ## Proof checking
 

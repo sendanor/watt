@@ -14,6 +14,7 @@ fn execute(
     n: u32,
     sites: &mut [Site],
     sample: bool,
+    prefix: &str,
 ) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
     let engine = Engine::new(
         Config::new()
@@ -86,7 +87,7 @@ fn execute(
         for site in sites {
             let mut count = |kind: &str| -> Result<u64> {
                 let g = instance
-                    .get_global(&mut store, &format!("__watt_{kind}_{}", site.offset))
+                    .get_global(&mut store, &format!("{prefix}{kind}_{}", site.offset))
                     .context("missing profile probe")?;
                 Ok(g.get(&mut store).i64().context("invalid profile probe")? as u64)
             };
@@ -105,14 +106,15 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
     let (bytes, map) = compiler::mapped(path, &o.root)?;
-    let (copy, mut sites) = map.instrument(&bytes)?;
-    let (results, plain, _) = execute(&bytes, name, n, &mut [], false)?;
-    let (observed, counted, _) = execute(&copy, name, n, &mut sites, false)?;
+    let prefix = crate::source::coverage::probe_prefix(&bytes)?;
+    let (copy, mut sites) = map.instrument(&bytes, &prefix)?;
+    let (results, plain, _) = execute(&bytes, name, n, &mut [], false, &prefix)?;
+    let (observed, counted, _) = execute(&copy, name, n, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let (sampling, stacks) = if o.no_sampling {
         (None, vec![])
     } else {
-        let (observed, time, stacks) = execute(&bytes, name, n, &mut sites, true)?;
+        let (observed, time, stacks) = execute(&bytes, name, n, &mut sites, true, &prefix)?;
         ensure!(results == observed, "sampling changed results");
         (Some(time), stacks)
     };

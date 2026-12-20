@@ -1,3 +1,4 @@
+import { sources, folders, group, search } from "./site/worker/library.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -187,7 +188,7 @@ test("MCP and editor share one revisioned disk per user", async () => {
     (
       await tool("write_source", {
         path,
-        source: "x".repeat(65537),
+        source: "x".repeat(196609),
         revision: 4,
       })
     ).isError,
@@ -702,4 +703,259 @@ test("reject oversized provider replies and require a compiler artifact even on 
     compile(modules.compiler, { [path]: source }, path),
   );
   assert.throws(() => compile(stub, {}, path), /Compiler returned no module/);
+});
+
+test("each inline case starts with a fresh mutable global", async () => {
+  const user = "fresh-tests";
+  const path = "state.watt";
+  const source = `(module
+    (global $total (mut i32) (i32.const 0))
+    (func $add (export "add") (param $x i32) (result i32)
+      (test (args 1) (expect 1))
+      (test (args 2) (expect 2))
+      (global.set $total (i32.add (global.get $total) (local.get $x)))
+      (global.get $total)))`;
+  assert.equal(
+    (await post({ action: "write_source", source, path, revision: 0 }, user))
+      .revision,
+    1,
+  );
+  const result = (await tool("test", { path }, user)).structuredContent;
+  assert.equal(result.output.match(/PASS /g).length, 2);
+});
+
+import { words, agentArgs, help } from "./site/worker/terminal.mjs";
+import { author } from "./site/worker/agent.mjs";
+
+test("install the exact public CLI catalog atomically, including compiler sources", async () => {
+  const organizations = JSON.parse(read(dir + "/public/library.json", "utf8"));
+  assert.equal(
+    organizations.find((org) => org.id === "watt").owner,
+    "Sendanor",
+  );
+  const entries = sources(organizations);
+  const tree = group(entries, "watt/examples/link/");
+  assert.deepEqual(folders(tree), [
+    "watt/examples",
+    "watt/examples/link",
+    "watt/examples/link/lib",
+    "watt/examples/link/src",
+  ]);
+  assert.equal(tree.length, 2);
+  assert.equal(group(entries, "watt/").length, 0);
+  assert.equal(group(entries, "watt/examples/lin").length, 0);
+  assert.equal(group(entries, "watt/examples/link/src/main.watt").length, 1);
+  assert.equal(search(tree, "IMPORT-SOURCE").length, 1);
+  assert.equal(search(tree, "link").length, 2);
+  const fork = sources([
+    ...organizations,
+    { ...organizations[0], id: "other" },
+  ]);
+  assert.equal(group(fork, "other/examples/link").length, 2);
+  assert.equal(group(fork, "watt/examples/link").length, 2);
+  assert.equal(
+    (await post({ action: "install", revision: 0, entries: tree }, "nested"))
+      .revision,
+    1,
+  );
+  assert.equal(
+    (
+      await post(
+        { action: "run", path: "watt/examples/link/src/main.watt" },
+        "nested",
+      )
+    ).output,
+    "8",
+  );
+  for (const [path, source] of entries) {
+    assert.match(path, /^watt\/(bootstrap|examples)\//);
+    assert.equal(source, read(path.slice(5), "utf8"));
+    assert.match(source, /@license MIT/);
+  }
+  const user = "library";
+  assert(
+    (
+      await post(
+        {
+          action: "install",
+          revision: 0,
+          entries: [
+            ["new.watt", "x"],
+            ["main.watt", "duplicate"],
+          ],
+        },
+        user,
+      )
+    ).error,
+  );
+  assert.equal((await post({ action: "workspace" }, user)).revision, 0);
+  assert.equal(
+    (await post({ action: "install", revision: 0, entries }, user)).revision,
+    1,
+  );
+  const ws = await post({ action: "workspace" }, user);
+  assert(ws.files["watt/bootstrap/compiler.watt"].length > 150000);
+  assert.equal(Object.keys(ws.files).length, entries.length + 2);
+  assert((await post({ action: "install", revision: 1, entries }, user)).error);
+  assert(
+    (
+      await post(
+        { action: "check", path: "watt/examples/square/square.watt" },
+        user,
+      )
+    ).passed,
+  );
+  assert.equal(
+    (
+      await post(
+        { action: "run", path: "watt/examples/link/src/main.watt" },
+        user,
+      )
+    ).output,
+    "8",
+  );
+  assert.equal(
+    (await post({ action: "repl", expr: "i32.const 77" }, user)).output,
+    "77",
+  );
+  assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
+});
+
+test("terminal preserves quotes, blocks repeated options and resolves relative agent inputs", () => {
+  const [verb, ...args] = words(
+    'watt generate "Add two" --output sum.watt --use math.watt --suite test.watt',
+  );
+  const resolve = (path) => "src/" + path;
+  const { path, question, suite, use } = agentArgs(verb, args, resolve, "");
+  assert.deepEqual(
+    { path, question, suite, use },
+    {
+      path: "src/sum.watt",
+      question: "Add two",
+      suite: "src/test.watt",
+      use: ["src/math.watt"],
+    },
+  );
+  assert.equal(
+    agentArgs(
+      "explain",
+      words("a.watt --lines 2-3 --question 'why?'"),
+      resolve,
+      "",
+    ).question,
+    "why?",
+  );
+  assert.equal(
+    agentArgs("optimize", [], resolve, "main.watt").path,
+    "main.watt",
+  );
+  assert.throws(() => words("explain 'unfinished"));
+  assert.throws(() =>
+    agentArgs("generate", [...args, "--output", "b.watt"], resolve, ""),
+  );
+  assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
+  assert.throws(() => agentArgs("explain", [], resolve, ""));
+  assert.match(help, /explain/);
+});
+
+test("profile agents explain unfinished excerpts, test drafts, preserve files and withhold settings from MCP", async () => {
+  const user = "author",
+    key = "sk-" + "synthetic-".repeat(4);
+  const act = (action, params = {}) =>
+    post({ action, revision: 1, ...params }, user);
+  const path = "broken.watt";
+  await post(
+    {
+      action: "write_source",
+      path,
+      source: "private first line\n(func missing\nprivate last line",
+      revision: 0,
+    },
+    user,
+  );
+  assert((await act("explain", { path })).error);
+  await act("configure", { key, accepted: true });
+  const before = await act("workspace");
+  const original = globalThis.fetch;
+  const prompts = [];
+  let reply = "An unfinished declaration.";
+  try {
+    globalThis.fetch = async (url, opts) => {
+      assert.equal(url, "https://api.openai.com/v1/responses");
+      assert.equal(opts.headers.Authorization, "Bearer " + key);
+      const body = JSON.parse(opts.body);
+      assert.equal(body.model, "gpt-6.2-sol");
+      prompts.push(body.input);
+      return Response.json({
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: reply }],
+          },
+        ],
+      });
+    };
+    assert.equal(
+      (await act("explain", { path, lines: "2-2", question: "What?" })).output,
+      reply,
+    );
+    assert(
+      prompts[0].includes("(func missing") && !prompts[0].includes("private"),
+    );
+    reply = before.files["main.watt"];
+    const draft = await act("generate", {
+      question: "Write a square function",
+      path: "new.watt",
+      use: ["add.watt"],
+      suite: "main.watt",
+    });
+    assert.match(draft.output, /PASS/);
+    assert(
+      prompts[1].includes("add.watt") && !prompts[1].includes("private first"),
+    );
+    const optimized = await act("optimize", { path: "main.watt" });
+    assert.match(optimized.output, /→/);
+    assert.deepEqual(await act("workspace"), before);
+    assert((await act("explain", { path })).error);
+  } finally {
+    globalThis.fetch = original;
+  }
+  const direct = (action, params, reply) =>
+    author(
+      env.DB,
+      user,
+      { action, revision: 1, ...params },
+      modules,
+      async () => reply,
+    );
+  await assert.rejects(direct("explain", { path, lines: "4-3" }), /FIRST-LAST/);
+  await assert.rejects(
+    direct("generate", { path, question: "replace" }),
+    /new output/,
+  );
+  await assert.rejects(
+    direct(
+      "optimize",
+      { path: "main.watt" },
+      before.files["main.watt"].replace("i32.mul", "i32.add"),
+    ),
+    /rejected by tests/,
+  );
+  const gen = await direct(
+    "generate",
+    { path: "new.watt", question: "generate" },
+    "```watt\n" + before.files["main.watt"] + "```",
+  );
+  assert.match(gen.source, /^\(module/);
+  for (const name of [
+    "install",
+    "explain",
+    "generate",
+    "optimize",
+    "select_model",
+    "models",
+  ])
+    assert((await rpc("tools/call", { name, arguments: {} }, user)).error);
 });
