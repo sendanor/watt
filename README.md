@@ -139,11 +139,19 @@ You can also keep tests in their own file. From `/home` in either shell, copy th
 
 ```sh
 library install watt/examples/agent
-cd watt/examples/agent
+cd /home/watt/examples/agent
 test checks.watt --impl math.watt
 ```
 
-Try changing `i32.add` to `i32.sub` in `math.watt`. Run the same command to see both tests fail. The [guest test format](bootstrap/compatibility.md) supports integer inputs and one expected integer result.
+Try changing `i32.add` to `i32.sub` in `math.watt`. Run the same command to see both tests fail. The [guest test format](bootstrap/compatibility.md#combined-tests) supports integer inputs and one expected integer result.
+
+To run the tests in a module **and** the separate file, use `test math.watt --suite checks.watt`. Try it with Studio’s starter module from the same directory.
+
+```sh
+test /home/add.watt --suite checks.watt
+```
+
+You should see three passing tests with an unmodified starter file. Identical cases run once. Conflicting expectations stop the build.
 
 ## Catch a faulty implementation
 

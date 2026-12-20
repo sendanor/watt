@@ -27,8 +27,10 @@ The last command prints `Hello world!` and a newline.
 ## Guest commands
 
 - `build SOURCE -o MODULE.wasm` emits production code.
-- `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
+- `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON] [--suite FILE]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
 - A [standalone test source](../examples/agent/checks.watt) declares an interface and a test suite. Use the same extraction command without `--module`. In either shell, `test checks.watt --impl math.watt` builds both inputs temporarily and runs only the external tests.
+
+Use `--suite checks.watt` after the output options to [combine tests](compatibility.md#combined-tests) from the entry and an independent suite. Inputs share the source and token arenas. The compiler finishes the production module before reusing the function table for the external interface. During extraction, two unused section buffers hold the case index and temporary ID input. Neither enters the output.
 
 Both commands require exactly this argument order. Use workspace-relative paths or absolute paths under `/home/`. Command arguments reject empty components, `.` and `..`. The compiler reads the source and checks test declarations before opening the output. Use distinct regular files. Native directory writes truncate the output in place. Disk mode publishes changes only on success. A normal return succeeds. Errors go to stderr with exit status 2. Source diagnostics use zero-based byte offsets.
 

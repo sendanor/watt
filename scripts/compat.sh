@@ -132,8 +132,13 @@ cp examples/agent/math.watt examples/agent/checks.watt examples/agent/reuse.json
     --output answer.watt --mock reuse.json --write
 PATH=/nonexistent "$watt" build "$work/author/answer.watt" -o "$work/author/c0.wasm"
 guest c3 build author/answer.watt -o author/c3.wasm
+guest c3 test --emit-wasm author/answer.watt -o author/combined.wasm --module author/paired.wasm \
+    --report author/suite.json --suite author/checks.watt
+cmp "$work/author/c3.wasm" "$work/author/paired.wasm"
+validate "$work/author/combined.wasm"
 for compiler in c0 c3; do
     validate "$work/author/$compiler.wasm"
+    "$watt" test "$work/author/combined.wasm" --target "$work/author/$compiler.wasm"
     "$watt" test "$work/author/checks.watt" --target "$work/author/$compiler.wasm"
 done
 node - "$work/author" <<'JS'

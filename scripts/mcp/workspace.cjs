@@ -170,7 +170,7 @@ async function call(session, name, args, signal) {
             return {preview, revision, path, changes, diff: diff(original, args.text)};
         }
         if (compiler !== undefined) {
-            if (suite !== undefined || !entries.has(compiler)) throw new ToolError('Choose a compiler source and inline tests.');
+            if (!entries.has(compiler)) throw new ToolError('Choose a compiler source on this disk.');
             // The operator's checkout supplies both trusted bootstrap programs.
             // No executable, mount, option or command string comes from the client.
             const scratch = join(temp, 'sandbox');
@@ -181,6 +181,7 @@ async function call(session, name, args, signal) {
             const shell = ['run', '--shell', '--disk', scratch, 'shell.wasm', '--'];
             const command = [...shell, '--compiler', 'candidate.wasm', name, input];
             if (name === 'build') command.push('result.wasm');
+            if (suite !== undefined) command.push('--suite', './' + suite);
             const created = await cli(['disk', 'create', '--dir', scratch]);
             if (created.exitStatus) return {revision, ...created};
             await fs.cp(root, home, {recursive: true});

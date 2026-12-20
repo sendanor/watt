@@ -1,6 +1,6 @@
 import { invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
-import { snapshot, commit, parents, pathOf, DiskError, operate, validateText } from "./disk.mjs";
+import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { allowed } from "./access.mjs";
 
@@ -78,6 +78,10 @@ export async function shell(env, owner, body, modules) {
     args[i] = src;
     args[i + 2] = out;
     for (let j = i + 3; j < args.length; j += 2) {
+      if (args[j] === "--suite") {
+        args[j + 1] = pathOf(resolve(args[j + 1]));
+        continue;
+      }
       const path = pathOf(resolve(args[j + 1]), true);
       const extension = args[j] === "--module" ? ".wasm" : ".json";
       requireInput(path.endsWith(extension), "Choose a " + extension + " output.");
@@ -164,7 +168,7 @@ export async function shell(env, owner, body, modules) {
         result.output = run.output;
         if (run.writes.has(path)) {
           const bytes = run.writes.get(path);
-          requireInput(bytes.length <= 196608, "Formatted source exceeds 192 KiB.");
+          requireInput(bytes.length <= maxSourceBytes, "Formatted source exceeds 256 KiB.");
           files[path] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
           validateText(files[path]);
           result.open = path;

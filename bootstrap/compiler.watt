@@ -40,7 +40,7 @@
   (data (i32.const 4176) "target\00")
   (data (i32.const 4192) "test_\00")
   (data (i32.const 4208) "\00asm\01\00\00\00")
-  (data (i32.const 4256) "usage: build SRC -o OUT | test --emit-wasm SRC -o SUITE [--module OUT] [--report JSON]\0a\00")
+  (data (i32.const 4256) "usage: build SRC -o OUT | test --emit-wasm SRC -o S [--module M] [--report R] [--suite FILE]\0a\00")
   (data (i32.const 4352) "compiler: WASI I/O error\0a\00")
   (data (i32.const 4400) "compiler: expected /home preopen and a workspace path\0a\00")
   (data (i32.const 4480) "compiler: invalid or unsupported source near byte \00")
@@ -104,22 +104,26 @@
   (func $limit (param $n i32) (param $max i32)
     (if (i32.gt_u (local.get $n) (local.get $max)) (then (call $fail (i32.const 4544)))))
 
-  ;; Report a token or cursor relative to the current source file.
-  (func $bad (param $t i32) (local $n i32) (local $p i32)
+  ;; Print a file and byte position. A conflict names both declarations.
+  (func $location (param $file i32) (param $t i32) (param $message i32) (local $n i32) (local $p i32)
     (local.set $n (global.get $cursor))
     (if (local.get $t) (then (local.set $n (i32.load (local.get $t)))))
-    (local.set $p (call $head (global.get $source)))
+    (local.set $p (call $head (local.get $file)))
     (call $send (i32.const 2) (local.get $p) (call $len (local.get $p)))
     (call $send (i32.const 2) (i32.const 4700) (i32.const 2))
-    (local.set $n (i32.sub (local.get $n) (i32.load offset=12 (global.get $source))))
+    (local.set $n (i32.sub (local.get $n) (i32.load offset=12 (local.get $file))))
     (local.set $p (i32.const 159))
     (i32.store8 (local.get $p) (i32.const 10))
     (loop $digit
       (local.set $p (i32.sub (local.get $p) (i32.const 1)))
       (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
       (br_if $digit (local.tee $n (i32.div_u (local.get $n) (i32.const 10)))))
-    (call $send (i32.const 2) (i32.const 4480) (call $len (i32.const 4480)))
-    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 160) (local.get $p)))
+    (call $send (i32.const 2) (local.get $message) (call $len (local.get $message)))
+    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 160) (local.get $p))))
+
+  ;; Stop at the first invalid token in the current file.
+  (func $bad (param $t i32)
+    (call $location (global.get $source) (local.get $t) (i32.const 4480))
     (call $exit (i32.const 2))
     unreachable)
 
@@ -926,8 +930,10 @@
       (then (local.set $v (i64.extend_i32_s (i32.wrap_i64 (local.get $v))))))
     (call $sleb (local.get $v)))
   ;; Fixed-width valid u32 LEBs let us patch byte lengths in place.
-  (func $patch (param $p i32) (local $v i32) (local $n i32)
-    (local.set $v (i32.sub (call $pos) (i32.add (local.get $p) (i32.const 5))))
+  (func $patch (param $p i32)
+    (call $patch-u32 (local.get $p) (i32.sub (call $pos) (i32.add (local.get $p) (i32.const 5)))))
+  ;; A merged suite also patches export indices after linking the second file.
+  (func $patch-u32 (param $p i32) (param $v i32) (local $n i32)
     (local.set $n (i32.const 4))
     (loop $more
       (i32.store8 (local.get $p) (i32.or (local.get $v) (i32.const 128)))
@@ -2444,7 +2450,7 @@
                   (then
                     ;; Library tests are checked but only entry tests get a suite.
                     (call $require (i32.load (call $slot (i32.const 3145728) (local.get $i))) (local.get $p))
-                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0)))))
+                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0) (i32.const 0) (i32.const 0)))))
               (else
                 (br_if $code (i32.eqz (call $form (local.get $p) (i32.const 5180))))
                 (call $require (i32.lt_u (local.get $p) (call $size (local.get $t))) (local.get $p))))))
@@ -2478,16 +2484,91 @@
       (then (call $decimal (i32.div_u (local.get $v) (i32.const 10)))))
     (call $byte (i32.add (i32.const 48) (i32.rem_u (local.get $v) (i32.const 10)))))
 
-  ;; Build a unique test export name using its ordinal.
+  (global $extra (mut i32) (i32.const 0))
+  (global $merging (mut i32) (i32.const 0))
+  (global $inline-imports (mut i32) (i32.const 0))
+  (data (i32.const 5840) "case_\00")
+  (data (i32.const 5850) "duplicate case at byte \00")
+  (data (i32.const 5880) "conflicting tests at byte \00")
+  (data (i32.const 5910) "external signature mismatch: \00")
+  (data (i32.const 5960) "previous case at byte \00")
+  (data (i32.const 5940) "--suite\00")
+  (data (i32.const 5950) ",\"file\":\00")
+
+  ;; Normalize unsigned bit patterns exactly as the native case IDs do.
+  (func $case-number (param $t i32) (param $ty i32) (result i64)
+    (local.set $ty (call $rep (local.get $ty)))
+    (call $require (i32.ge_u (local.get $ty) (i32.const 126)) (local.get $t))
+    (if (i32.eq (local.get $ty) (i32.const 126))
+      (then (return (call $integer (local.get $t) (i32.const 1) (i32.const 0)))))
+    (i64.extend_i32_s (i32.wrap_i64 (call $integer (local.get $t) (i32.const 0) (i32.const 0)))))
+
+  ;; Section six is unused in test Wasm. Hash the length-prefixed target
+  ;; followed by little-endian i64 arguments into a 64-byte hex ID.
+  (func $case-key (param $name i32) (param $sig i32) (param $a i32)
+    (local $p i32) (local $i i32)
+    (call $limit (call $size (local.get $name)) (i32.const 507))
+    (i64.store (i32.const 5767168) (i64.extend_i32_u (call $size (local.get $name))))
+    (memory.copy (i32.const 5767176) (i32.load (local.get $name)) (call $size (local.get $name)))
+    (local.set $p (i32.add (i32.const 5767176) (call $size (local.get $name))))
+    (block $done
+      (loop $args
+        (br_if $done (i32.eq (local.get $i) (i32.load8_u (local.get $sig))))
+        (i64.store (local.get $p) (call $case-number (local.get $a) (call $param-type (local.get $sig) (local.get $i))))
+        (local.set $a (call $next (local.get $a)))
+        (local.set $p (i32.add (local.get $p) (i32.const 8)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $args)))
+    (call $finish (local.get $a))
+    (call $digest (i32.const 5767168) (i32.sub (local.get $p) (i32.const 5767168)) (i32.const 5770000)))
+
+  ;; Section five holds 2048 open-addressed slots for at most 1024 IDs.
+  ;; Each slot stores the last file and token, expected bits and full digest.
+  ;; Only an identical case from a different source can be skipped.
+  (func $new-case (param $t i32) (param $expected i64) (result i32) (local $i i32) (local $p i32)
+    (local.set $i (i32.load (i32.const 30400)))
+    (loop $probe
+      (local.set $p (i32.add (i32.const 5505024) (i32.shl (i32.and (local.get $i) (i32.const 2047)) (i32.const 7))))
+      (if (i32.eqz (i32.load (local.get $p)))
+        (then
+          (i32.store (local.get $p) (global.get $source))
+          (i32.store offset=4 (local.get $p) (local.get $t))
+          (i64.store offset=8 (local.get $p) (local.get $expected))
+          (memory.copy (call $head (local.get $p)) (i32.const 5770000) (i32.const 64))
+          (return (i32.const 1))))
+      (if (call $equal (call $head (local.get $p)) (i32.const 5770000) (i32.const 64))
+        (then
+          (local.set $i (i32.eq (i32.load (local.get $p)) (global.get $source)))
+          (if (i32.or (local.get $i) (i64.ne (i64.load offset=8 (local.get $p)) (local.get $expected)))
+            (then
+              (call $location (global.get $source) (local.get $t)
+                (select (i32.const 5850) (i32.const 5880) (local.get $i)))
+              (call $location (i32.load (local.get $p)) (i32.load offset=4 (local.get $p)) (i32.const 5960))
+              (call $exit (i32.const 2)) unreachable))
+          (i32.store (local.get $p) (global.get $source))
+          (i32.store offset=4 (local.get $p) (local.get $t))
+          (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $probe)) unreachable)
+
+  ;; Build a unique test export name using its ordinal. A collision with
+  ;; an inline ordinal uses the native test_case_<digest> spelling.
   (func $test-name (param $name i32) (param $ordinal i32) (param $t i32) (param $sig i32)
-    (local $p i32) (local $i i32) (local $c i32)
-    (call $item (i32.const 7))
+    (local $p i32) (local $i i32) (local $c i32) (local $view i32)
+    (call $select (i32.const 7))
     (local.set $p (call $reserve (i32.const 5)))
     (call $copy (i32.const 4192) (i32.const 5))
     (block $done
+      (if (i32.eqz (local.get $ordinal))
+        (then
+          (call $text (i32.const 5840))
+          (call $copy (i32.const 5770000) (i32.const 64))
+          (br $done)))
       (loop $more
         (br_if $done (i32.eq (local.get $i) (call $size (local.get $name))))
         (local.set $c (i32.load8_u (i32.add (i32.load (local.get $name)) (local.get $i))))
+        (if (i32.eq (local.get $c) (i32.const 64))
+          (then (call $byte (i32.const 37)) (call $byte (i32.const 52)) (local.set $c (i32.const 48))))
         (if (i32.or (i32.eq (local.get $c) (i32.const 35)) (i32.eq (local.get $c) (i32.const 37)))
           (then (call $byte (i32.const 37)) (call $byte (i32.const 50))
             (local.set $c (i32.add (local.get $c) (i32.const 16)))))
@@ -2496,14 +2577,25 @@
         (br $more)))
     (if (i32.gt_u (local.get $ordinal) (i32.const 1))
       (then (call $byte (i32.const 35)) (call $decimal (local.get $ordinal))))
-    (call $limit (call $count (i32.const 7)) (i32.const 1024))
+    (call $limit (call $count (i32.const 7)) (i32.const 1023))
     (call $limit (i32.sub (call $pos) (local.get $p)) (i32.const 517))
+    ;; A user export can spell the generated fallback. Keep name views
+    ;; on the retired validation stack and reject ambiguous suites.
+    (if (global.get $extra)
+      (then
+        (local.set $view (call $slot (i32.const 3820000) (call $count (i32.const 7))))
+        (i32.store (local.get $view) (i32.add (local.get $p) (i32.const 5)))
+        (i32.store offset=4 (local.get $view) (i32.sub (call $pos) (i32.load (local.get $view))))
+        (call $require (call $bind-name (local.get $view)) (local.get $t))))
+    (call $item (i32.const 7))
     (call $patch (local.get $p))
     (if (global.get $report)
       (then (call $report-case (local.get $t) (local.get $sig) (local.get $name) (i32.add (local.get $p) (i32.const 5)))))
     (call $byte (i32.const 0))
     ;; All imported targets precede the defined test functions.
-    (call $uleb (i32.add (global.get $cases) (call $count (i32.const 3)))))
+    (if (i32.and (i32.ne (global.get $extra) (i32.const 0)) (i32.eqz (global.get $merging)))
+      (then (i32.store (call $slot (i32.const 3244032) (call $count (i32.const 3))) (call $reserve (i32.const 5))))
+      (else (call $uleb (i32.add (select (call $count (i32.const 2)) (global.get $cases) (global.get $standalone)) (call $count (i32.const 3)))))))
 
   ;; Emit a checked test operand for its declared scalar type.
   (func $test-value (param $t i32) (param $ty i32) (local $wide i32)
@@ -2522,7 +2614,7 @@
     local.get $t)
 
   ;; Encode the arguments and comparison for one test.
-  (func $case (param $t i32) (param $sig i32) (param $index i32)
+  (func $case (param $t i32) (param $sig i32) (param $index i32) (param $name i32) (param $ordinal i32)
     (local $a i32) (local $e i32) (local $i i32) (local $mark i32) (local $ty i32)
     (local.set $a (call $test-args (local.get $t)))
     (local.set $e (call $next (local.get $a)))
@@ -2533,6 +2625,10 @@
     (local.set $ty (call $rep (i32.load8_u offset=1 (call $results (local.get $sig)))))
     (if (i32.eqz (global.get $owner))
       (then
+        (call $case-key (local.get $name) (local.get $sig) (call $first (local.get $a)))
+        (if (i32.eqz (call $new-case (local.get $t) (call $case-number (call $one (local.get $e)) (local.get $ty))))
+          (then (return)))
+        (call $test-name (local.get $name) (local.get $ordinal) (local.get $t) (local.get $sig))
         (call $item (i32.const 3)) (call $uleb (i32.const 0))
         (call $item (i32.const 10))
         (local.set $mark (call $reserve (i32.const 5)))
@@ -2586,8 +2682,10 @@
     (call $suite-name (local.get $name))
     (call $require (call $matches (local.get $id) (local.get $name)) (local.get $name))
     (global.set $standalone (call $next (local.get $p)))
-    (call $require (call $kind (global.get $standalone)) (local.get $suite-form))
+    ;; An interface may only add required bindings to an inline suite.
+    (call $require (i32.or (global.get $inline-imports) (call $kind (global.get $standalone))) (local.get $suite-form))
     (local.set $p (call $next (local.get $id)))
+    (if (i32.eqz (call $kind (local.get $p))) (then (return)))
     (loop $members
       (call $require (call $form (local.get $p) (i32.const 5020)) (local.get $p))
       (local.set $name (call $first (local.get $p)))
@@ -2602,26 +2700,57 @@
       (local.set $p (call $next (local.get $p)))
       (br_if $members (call $kind (local.get $p)))))
 
+  ;; Reuse the emitted core signature for a shared target. The interface
+  ;; table is independent of import order and includes untested members.
+  (func $suite-import (param $i i32) (local $name i32) (local $sig i32) (local $prior i32) (local $slot i32)
+    (local.set $name (i32.sub (i32.load (call $slot (i32.const 3145728) (local.get $i))) (i32.const 16)))
+    (local.set $sig (call $signature (local.get $i)))
+    (local.set $prior (call $find (i32.const 3178496) (global.get $inline-imports) (local.get $name)))
+    (local.set $slot (call $slot (i32.const 3211264) (local.get $i)))
+    (if (i32.eq (local.get $prior) (i32.const -1))
+      (then
+        (i32.store (local.get $slot) (call $count (i32.const 2)))
+        (i32.store offset=4 (local.get $slot) (i32.const 0))
+        (call $test-import (local.get $name) (local.get $sig)))
+      (else
+        (call $check (call $equal (i32.load offset=4 (call $slot (i32.const 3178496) (local.get $prior)))
+            (local.get $sig) (call $sig-size (local.get $sig))) (i32.const 5910) (local.get $name))
+        (i32.store (local.get $slot) (local.get $prior))
+        (i32.store offset=4 (local.get $slot) (i32.load (call $slot (i32.const 3801088) (local.get $prior)))))))
+
   ;; Link every declared member, including those with no explicit case.
   ;; Preserve suite order even when tests alternate between functions.
   (func $suite-tests (local $i i32) (local $p i32) (local $name i32) (local $slot i32) (local $sig i32)
     (loop $imports
-      (local.set $slot (call $slot (i32.const 3145728) (local.get $i)))
-      (call $test-import (i32.sub (i32.load (local.get $slot)) (i32.const 16)) (call $signature (local.get $i)))
-      (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br_if $imports (i32.lt_u (local.get $i) (global.get $cases))))
+      (if (i32.lt_u (local.get $i) (global.get $cases))
+        (then
+          (call $suite-import (local.get $i))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $imports))))
+    ;; The former label arena holds one pending index per inline export.
+    (local.set $i (call $count (i32.const 3)))
+    (loop $patch
+      (if (local.get $i)
+        (then
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (call $patch-u32 (i32.load (call $slot (i32.const 3244032) (local.get $i)))
+            (i32.add (call $count (i32.const 2)) (local.get $i)))
+          (br $patch))))
     (local.set $p (global.get $standalone))
+    (if (i32.eqz (call $kind (local.get $p))) (then (return)))
     (loop $tests
       (call $require (call $form (local.get $p) (i32.const 5260)) (local.get $p))
       (local.set $name (call $first (local.get $p)))
       (call $suite-name (local.get $name))
       (local.set $i (call $resolve (i32.const 3145728) (global.get $cases) (local.get $name)))
-      (local.set $sig (call $signature (local.get $i)))
       (local.set $slot (call $slot (i32.const 3145728) (local.get $i)))
       (i32.store offset=4 (local.get $slot) (i32.add (i32.load offset=4 (local.get $slot)) (i32.const 1)))
       (local.set $name (i32.sub (i32.load (local.get $slot)) (i32.const 16)))
-      (call $test-name (local.get $name) (i32.load offset=4 (local.get $slot)) (local.get $p) (local.get $sig))
-      (call $case (local.get $p) (local.get $sig) (local.get $i))
+      (local.set $sig (call $signature (local.get $i)))
+      (local.set $i (call $slot (i32.const 3211264) (local.get $i)))
+      (call $case (local.get $p) (local.get $sig) (i32.load (local.get $i)) (local.get $name)
+        (select (i32.load offset=4 (local.get $slot)) (i32.const 0)
+          (i32.gt_u (i32.load offset=4 (local.get $slot)) (i32.load offset=4 (local.get $i)))))
       (local.set $p (call $next (local.get $p)))
       (br_if $tests (call $kind (local.get $p)))))
 
@@ -2638,10 +2767,15 @@
           (call $require (i32.eq (i32.load8_u (call $results (local.get $sig))) (i32.const 1)) (local.get $p))
           (if (i32.eqz (local.get $ordinal))
             (then
+              ;; Reuse the global table for inline names and ABI vectors.
+              (local.set $index (call $count (i32.const 2)))
+              (i32.store (call $slot (i32.const 3178496) (local.get $index)) (local.get $name))
+              (i32.store offset=4 (call $slot (i32.const 3178496) (local.get $index))
+                (i32.add (i32.load (call $descriptor (i32.const 1))) (i32.const 1)))
               (call $test-import (local.get $name) (local.get $sig))))
           (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
-          (call $test-name (local.get $name) (local.get $ordinal) (local.get $p) (local.get $sig))
-          (call $case (local.get $p) (local.get $sig) (i32.sub (call $count (i32.const 2)) (i32.const 1)))))
+          (i32.store (call $slot (i32.const 3801088) (local.get $index)) (local.get $ordinal))
+          (call $case (local.get $p) (local.get $sig) (local.get $index) (local.get $name) (local.get $ordinal))))
       (local.set $p (call $next (local.get $p)))
       (br_if $more (call $kind (local.get $p)))))
 
@@ -2661,11 +2795,27 @@
     (call $item (i32.const 1))
     (call $byte (i32.const 96)) (call $byte (i32.const 0))
     (call $byte (i32.const 1)) (call $byte (i32.const 127))
+    (memory.fill (call $base (i32.const 5)) (i32.const 0) (i32.const 262144))
     (if (global.get $standalone) (then (call $suite-tests) (return)))
     (loop $more
-      (call $tests (local.get $i))
-      (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br_if $more (i32.lt_u (local.get $i) (global.get $functions)))))
+      (if (i32.lt_u (local.get $i) (global.get $functions))
+        (then
+          (call $tests (local.get $i))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $more))))
+    (if (global.get $extra)
+      (then
+        ;; The production bytes and inline bodies are complete. Reuse the
+        ;; function table and source-location cursor for the second file.
+        (global.set $inline-imports (call $count (i32.const 2)))
+        (global.set $cases (i32.const 0))
+        (global.set $merging (i32.const 1))
+        (global.set $report-pos (i32.const 0))
+        (global.set $report-line (i32.const 1))
+        (global.set $report-column (i32.const 1))
+        (drop (call $link (global.get $extra) (i32.const 0)))
+        (call $require (global.get $standalone) (i32.const 0))
+        (call $suite-tests))))
 
   ;; The 7..8 MiB gap above the data section holds the module registry,
   ;; exports, a reusable per-module function namespace and path scratch.
@@ -2963,18 +3113,20 @@
     (global.set $source (local.get $m))
     (call $utf8 (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)) (i32.const 0))
     (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (local.get $via)))
-      (then (memory.copy (i32.const 12648448) (i32.const 65536) (i32.sub (global.get $end) (i32.const 65536)))))
+      (then (memory.copy (i32.const 12648448) (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)))))
     (local.set $root (call $scan (i32.const 0)))
     (if (call $form (local.get $root) (i32.const 6100))
       (then
         (call $require (global.get $suite) (local.get $root))
-        (call $require (i32.eqz (i32.or (local.get $via) (global.get $production))) (local.get $root))
+        (if (i32.eqz (global.get $merging))
+          (then (call $require (i32.eqz (i32.or (local.get $via) (i32.or (global.get $extra) (global.get $production)))) (local.get $root))))
         (call $suite-interface (local.get $root) (call $scan (i32.const 0)))
         (call $skip)
         (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
         (return (local.get $m))))
     (call $skip)
     (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
+    (call $require (i32.eqz (global.get $merging)) (local.get $root))
     (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
     (call $semantics (local.get $root))
     (call $type-definitions (local.get $root))
@@ -3157,16 +3309,16 @@
 
   ;; Pad the length relative to this binary. A suite following an
   ;; implementation may start at any byte within the output arena.
-  (func $digest (param $size i32) (param $out i32)
+  (func $digest (param $start i32) (param $size i32) (param $out i32)
     (local $p i32) (local $endp i32) (local $i i32) (local $b i32)
-    (local.set $p (i32.add (global.get $binary) (local.get $size)))
-    (local.set $endp (i32.add (global.get $binary)
+    (local.set $p (i32.add (local.get $start) (local.get $size)))
+    (local.set $endp (i32.add (local.get $start)
         (i32.and (i32.add (local.get $size) (i32.const 72)) (i32.const -64))))
     (memory.fill (local.get $p) (i32.const 0) (i32.sub (local.get $endp) (local.get $p)))
     (i32.store8 (local.get $p) (i32.const 128))
     (i32.store (i32.sub (local.get $endp) (i32.const 4)) (call $be32 (i32.mul (local.get $size) (i32.const 8))))
     (memory.copy (i32.const 30400) (i32.const 30300) (i32.const 32))
-    (local.set $p (global.get $binary))
+    (local.set $p (local.get $start))
     (loop $blocks
       (call $compress (local.get $p))
       (local.set $p (i32.add (local.get $p) (i32.const 64)))
@@ -3242,10 +3394,7 @@
 
   ;; Serialize a test literal according to its declared type.
   (func $json-number (param $t i32) (param $ty i32) (local $v i64)
-    (local.set $ty (call $rep (local.get $ty)))
-    (local.set $v (call $integer (local.get $t) (i32.eq (local.get $ty) (i32.const 126)) (i32.const 0)))
-    (if (i32.eq (local.get $ty) (i32.const 127))
-      (then (local.set $v (i64.extend_i32_s (i32.wrap_i64 (local.get $v))))))
+    (local.set $v (call $case-number (local.get $t) (local.get $ty)))
     (if (i64.lt_s (local.get $v) (i64.const 0))
       (then (call $byte (i32.const 45)) (local.set $v (i64.sub (i64.const 0) (local.get $v)))))
     (call $unsigned (local.get $v)))
@@ -3253,7 +3402,11 @@
   ;; Count Unicode scalars for columns and bytes for the half-open span.
   ;; A specialization can refer back to a test in an earlier template.
   (func $json-span (param $t i32) (local $start i32) (local $c i32)
-    (local.set $start (i32.sub (i32.load (local.get $t)) (i32.const 65536)))
+    (local.set $start (i32.sub (i32.load (local.get $t)) (i32.load offset=12 (global.get $source))))
+    (if (global.get $extra)
+      (then
+        (call $text (i32.const 5950))
+        (call $json-string (call $head (global.get $source)) (call $len (call $head (global.get $source))))))
     (if (i32.lt_u (local.get $start) (global.get $report-pos))
       (then
         (global.set $report-pos (i32.const 0))
@@ -3276,7 +3429,7 @@
     (call $text (i32.const 31600)) (call $decimal (global.get $report-column))
     (call $text (i32.const 31700)) (call $decimal (local.get $start))
     (call $text (i32.const 31800))
-    (call $decimal (i32.sub (i32.load (i32.sub (call $next (local.get $t)) (i32.const 16))) (i32.const 65535))))
+    (call $decimal (i32.sub (i32.load (i32.sub (call $next (local.get $t)) (i32.const 16))) (i32.sub (i32.load offset=12 (global.get $source)) (i32.const 1)))))
 
   ;; Write one test record with its name, signature and source location.
   (func $report-case (param $t i32) (param $sig i32) (param $name i32) (param $id i32)
@@ -3323,11 +3476,11 @@
       (then
         (call $assemble)
         (local.set $size (i32.sub (call $pos) (global.get $binary)))))
-    (if (global.get $report) (then (call $digest (local.get $size) (i32.const 30900))))
-    (if (global.get $cases) (then (call $extract)))
+    (if (global.get $report) (then (call $digest (global.get $binary) (local.get $size) (i32.const 30900))))
+    (if (i32.or (global.get $cases) (global.get $extra)) (then (call $extract)))
     (if (global.get $suite)
       (then
-        (if (i32.eqz (global.get $cases)) (then (call $fail (i32.const 4592))))
+        (if (i32.eqz (i32.or (global.get $cases) (global.get $inline-imports))) (then (call $fail (i32.const 4592))))
         ;; Extraction resets the section cursors. Keep the production bytes
         ;; and reuse their digest padding for the first bytes of the suite.
         (if (global.get $production)
@@ -3338,7 +3491,7 @@
         (local.set $size (i32.sub (call $pos) (global.get $binary)))))
     (if (global.get $report)
       (then
-        (call $digest (local.get $size) (global.get $suite-hash))
+        (call $digest (global.get $binary) (local.get $size) (global.get $suite-hash))
         (call $select (i32.const 4)) (call $text (i32.const 32700))))
     local.get $size)
 
@@ -3351,6 +3504,14 @@
   ;; The optional module precedes the optional report. Normalize all
   ;; destinations before comparing them with each other and every input.
   (func $outputs (param $argc i32) (param $dst i32) (local $option i32)
+    ;; Strip the optional final input before checking output pairs.
+    (local.set $option (i32.add (i32.const 248) (i32.mul (local.get $argc) (i32.const 4))))
+    (if (call $same (i32.load (local.get $option)) (i32.const 5940))
+      (then
+        (global.set $extra (call $path (i32.load offset=4 (local.get $option))))
+        (local.set $argc (i32.sub (local.get $argc) (i32.const 2)))
+        (if (i32.eq (local.get $argc) (i32.const 6)) (then (return)))))
+    (if (i32.gt_u (local.get $argc) (i32.const 10)) (then (call $fail (i32.const 4256))))
     (local.set $option (i32.const 280))
     (if (call $same (i32.load (local.get $option)) (i32.const 31016))
       (then
@@ -3380,8 +3541,8 @@
         (then
           (local.set $src (i32.const 264))
           (br_if $ok (call $same (i32.load (i32.const 260)) (i32.const 4096)))))
-      (if (i32.or (i32.eq (local.get $argc) (i32.const 6))
-          (i32.or (i32.eq (local.get $argc) (i32.const 8)) (i32.eq (local.get $argc) (i32.const 10))))
+      (if (i32.and (i32.le_u (i32.sub (local.get $argc) (i32.const 6)) (i32.const 6))
+          (i32.eqz (i32.and (local.get $argc) (i32.const 1))))
         (then
           (global.set $suite (i32.const 1))
           (local.set $src (i32.const 268))

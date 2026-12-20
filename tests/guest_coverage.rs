@@ -161,6 +161,74 @@ fn compiler_source_lines() -> Result<()> {
     let external = include_str!("../examples/agent/checks.watt");
     run(external, &tests, 0, Host::Normal)?;
     run(external, &build, 2, Host::Normal)?;
+    let module = r#"(module (func (export "add") (param i32 i32) (result i32)
+        (test (args 4 5) (expect 9))
+        (test (args -1 1) (expect 0))
+        local.get 0 local.get 1 i32.add))"#;
+    let mut combined = tests.to_vec();
+    combined.extend([
+        "--module",
+        "added.wasm",
+        "--report",
+        "added.json",
+        "--suite",
+        "checks.watt",
+    ]);
+    let extra = dir.0.join("checks.watt");
+    fs::write(&extra, external)?;
+    run(module, &combined, 0, Host::Normal)?;
+    let log: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join("added.json"))?)?;
+    assert_eq!(log["tests"].as_array().unwrap().len(), 3);
+    assert_eq!(log["tests"][2]["file"], "checks.watt");
+    run(&module.replacen("add", "a@dd", 1), &tests, 0, Host::Normal)?;
+    run(&module.replace("4 5", "-1 1"), &combined, 2, Host::Normal)?;
+    run(
+        &module.replace("expect 0", "expect 1"),
+        &combined,
+        2,
+        Host::Normal,
+    )?;
+    run(external, &combined, 2, Host::Normal)?;
+    run(
+        module,
+        &[tests.as_slice(), &["--suite", "checks.watt"]].concat(),
+        0,
+        Host::Normal,
+    )?;
+    run(
+        module,
+        &[
+            tests.as_slice(),
+            &["--module", "m", "--report", "r", "--bad", "x"],
+        ]
+        .concat(),
+        2,
+        Host::Normal,
+    )?;
+    fs::write(&extra, external.replace("param i32 i32", "param i64 i32"))?;
+    run(module, &combined, 2, Host::Normal)?;
+    for interface in ["", "(func $add (param i32 i32) (result i32))"] {
+        fs::write(
+            &extra,
+            format!("(interface $I {interface}) (test-suite $T (target $I))"),
+        )?;
+        run(module, &combined, 0, Host::Normal)?;
+        run("(module)", &combined, 2, Host::Normal)?;
+    }
+    fs::write(&extra, "(module)")?;
+    run(module, &combined, 2, Host::Normal)?;
+    // Distinct cases exercise hash probing and both sides of the runner limit.
+    let mut many = String::from(r#"(module (func (export "f") (param i32) (result i32)"#);
+    for n in 0..1024 {
+        many.push_str(&format!("(test (args {n}) (expect {n}))"));
+    }
+    run(&format!("{many} local.get 0))"), &tests, 0, Host::Normal)?;
+    run(
+        &format!("{many} (test (args -1) (expect -1)) local.get 0))"),
+        &tests,
+        2,
+        Host::Normal,
+    )?;
     run(
         external,
         &[
@@ -368,6 +436,12 @@ fn compiler_source_lines() -> Result<()> {
     assert_eq!(fs::read(dir.0.join("paired.json"))?, expected_report);
     let cases = "(test (args) (expect 1))".repeat(10);
     let ten = format!(r#"(module (func (export "f") (result i32) {cases} i32.const 1))"#);
+    run(&ten, &tests, 2, Host::Normal)?;
+    let distinct = (1..=10)
+        .map(|i| format!("(test (args {i}) (expect 1))"))
+        .collect::<String>();
+    let ten =
+        format!(r#"(module (func (export "f") (param i32) (result i32) {distinct} i32.const 1))"#);
     run(&ten, &tests, 0, Host::Normal)?;
     let suite = Module::from_binary(&engine, &fs::read(&output)?)?;
     assert!(suite.get_export("test_f#10").is_some());
@@ -546,6 +620,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 0,
             )?;
             run(&["test", "a", "--target", "b"], "", 0)?;
+            run(&["test", "--suite", "b", "a", "m", "s", "r"], "", 0)?;
+            run(&["test", "a", "--suite", "b", "--target", "c"], "", 0)?;
+            run(&["test", "a.wasm", "--suite", "b", "--target", "c"], "", 2)?;
+            run(&["test", "a", "--suite", "b", "--suite", "c"], "", 2)?;
             run(&["test", "checks.watt", "--impl", "tests.wasm"], "", 0)?;
             run(&["test", "out.wasm", "--target", "lib.watt"], "", 0)?;
             run(&["test", "cases.wasm", "--target", "app.wasm"], "", 0)?;

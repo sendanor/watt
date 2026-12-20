@@ -30,10 +30,11 @@ export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
+export const maxSourceBytes = 256 * 1024;
 export function validateText(source) {
   check(
-    typeof source === "string" && !source.includes("\0") && new TextEncoder().encode(source).length <= 196608,
-    "Use up to 192 KiB of text.",
+    typeof source === "string" && !source.includes("\0") && new TextEncoder().encode(source).length <= maxSourceBytes,
+    "Use up to 256 KiB of text.",
   );
 }
 export function pathOf(path, dir = false) {
@@ -176,7 +177,8 @@ export async function operate(env, owner, name, args, modules) {
     // compiler. It cannot change the active toolset or persist a binary.
     const override =
       args.compiler === undefined ? undefined : compile(modules.compiler, files, pathOf(args.compiler));
-    const { binary, suite } = build(modules, disk.toolset, files, path, name === "test", override);
+    const external = name === "test" && args.suite !== undefined ? pathOf(args.suite) : undefined;
+    const { binary, suite } = build(modules, disk.toolset, files, path, name === "test", override, external);
     if (name === "check") return { output: "OK · " + binary.length + " bytes", passed: true };
     if (name === "build")
       return {

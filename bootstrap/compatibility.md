@@ -40,9 +40,15 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the
 
 The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
+## Combined tests
+
+`test main.watt --suite checks.watt` runs the entry's inline cases followed by the independent suite. The entry may have no inline cases. An external suite may just declare required bindings if the entry already has tests. At least one case must remain. Each shared target needs the same core signature. Cases match by target name and integer arguments, including equivalent bit patterns such as `-1` and `0xffff_ffff` for i32. Identical expectations across files produce one test. Conflicting expectations or repeated unnamed cases in one file stop compilation. The diagnostic lists both files and byte offsets.
+
+Each file numbers its own tests per target. If a distinct external case would reuse an inline export, its name becomes `test_case_` followed by the native case digest. A collision with an existing export is an error. When saving both inputs in one suite, the guest report gives a file and file-relative span for every case.
+
 ## Host test extensions
 
-The [MVP 6 CLI](contracts.md) adds stable IDs, combined inline and external suites, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. It escapes literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. Extraction rejects coverage directives and unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
+The [MVP 6 CLI](contracts.md) adds stable IDs in its reports, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. Both compilers escape literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. Extraction rejects coverage directives and unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
 
 ## Proof checking
 

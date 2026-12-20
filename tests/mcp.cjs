@@ -290,6 +290,8 @@ test('agent can rebuild and try a private compiler without changing the project'
     const {disk,cli}=project(t,true);
     const compiler='local/compiler.watt';
     cli('put',disk,compiler,'bootstrap/compiler.watt');
+    cli('put',disk,'add.watt','examples/agent/math.watt');
+    cli('put',disk,'spec/checks.watt','examples/agent/checks.watt');
     const {call}=await stdio(t,disk,'--execute','--timeout','30000');
     const before=await call('list_files');
     assert.equal((await call('run',{path:main, compiler})).stdout,'8\n');
@@ -297,7 +299,10 @@ test('agent can rebuild and try a private compiler without changing the project'
     const result=await call('build',{path:compiler, compiler});
     assert.ok(result.bytes>20000);
     assert.equal((await call('get_artifact',{artifact:result.artifact})).bytes,result.bytes);
+    const merged=await call('test',{path:'add.watt', compiler, suite:'spec/checks.watt'});
+    assert.match(merged.stdout,/PASS test_add#2/);
     await call('test',{path:main, compiler, suite:main},true);
+    await call('test',{path:main, compiler:'missing.watt'},true);
     await call('run',{path:main, compiler:'../outside.watt'},true);
     await call('run',{path:main, compiler:lib},true);
     assert.deepEqual(await call('list_files'),before);

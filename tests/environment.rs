@@ -900,3 +900,151 @@ fn interleaved_external_cases_keep_their_own_signature_ordinal_and_import_index(
         shell(&p, &["test", "checks.watt", "--impl", "math.watt"], 2);
     }
 }
+
+#[test]
+fn combined_suites_match_native_names_spans_and_replay_without_publishing_inputs() {
+    let p = workspace("merged", true);
+    let source = r#"(module
+      (func (export "add") (param i32 i32) (result i32)
+        (test (args 4 5) (expect 9))
+        (test (args 0xffff_ffff 1) (expect 0))
+        local.get 0 local.get 1 i32.add)
+      (func (export "other") (result i64) i64.const -1))"#;
+    let suite = include_str!("../examples/agent/checks.watt")
+        .replace(
+            "interface $Math",
+            "interface $Math (func $other (result i64))",
+        )
+        .replace(
+            "(target $Math)",
+            "(target $Math) (test $other (args) (expect -1))",
+        );
+    for (name, text) in [("src/main.watt", source), ("spec/cases.watt", &suite)] {
+        put(&p, name, text);
+        p.put(name, text);
+    }
+    let reference = p.cli(
+        &[
+            "test",
+            "src/main.watt",
+            "--suite",
+            "spec/cases.watt",
+            "--report",
+            "reference.json",
+        ],
+        0,
+    );
+    assert_eq!(reference.matches("PASS test_").count(), 4);
+    assert!(reference.contains("test_case_"));
+    let cmd = "test --suite ../spec/cases.watt main.watt";
+    let log = script(
+        &p,
+        &format!("cd src\n{cmd}\n{cmd} app.wasm tests.wasm report.json\ntest main.watt\n"),
+        0,
+    );
+    assert_eq!(
+        log,
+        format!(
+            "{}PASS test_add (1)\nPASS test_add#2 (1)\n",
+            reference.repeat(2)
+        )
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&p.read("dev/files/src/report.json")).unwrap();
+    let native: serde_json::Value = serde_json::from_slice(&p.read("reference.json")).unwrap();
+    for (i, test) in report["tests"].as_array().unwrap().iter().enumerate() {
+        let case = &native["tests"][i];
+        assert_eq!(test["id"], case["export"]);
+        // C0 omits the path for cases in the entry module.
+        assert_eq!(
+            test["file"],
+            case["file"].as_str().unwrap_or("src/main.watt")
+        );
+        for key in ["span", "target", "args", "expect", "params", "result"] {
+            assert_eq!(test[key], case[key], "case {i} {key}");
+        }
+    }
+    let files = || {
+        ["app.wasm", "tests.wasm", "report.json"]
+            .map(|name| p.read(&format!("dev/files/src/{name}")))
+    };
+    let original = files();
+    let replay = format!(
+        "cd src\n\
+         --compiler /home/compiler.wasm {cmd} app.wasm tests.wasm report.json\n\
+         {cmd} --target app.wasm\n\
+         {cmd} --emit-wasm -o saved.wasm --report saved.json\n\
+         test saved.wasm --target app.wasm\n\
+         build main.watt plain.wasm\n"
+    );
+    assert_eq!(script(&p, &replay, 0), reference.repeat(3));
+    assert_eq!(original, files());
+    assert_eq!(original[0], p.read("dev/files/src/plain.wasm"));
+    assert_eq!(original[1], p.read("dev/files/src/saved.wasm"));
+    assert_eq!(original[2], p.read("dev/files/src/saved.json"));
+    for input in [
+        "test main.watt --suite ../spec/cases.watt --suite ../spec/cases.watt",
+        "test tests.wasm --target app.wasm --suite ../spec/cases.watt",
+        "test main.watt --suite ../spec/cases.watt --emit-wasm -o ../spec/cases.watt",
+        "test main.watt --suite ../spec/cases.watt --emit-wasm -o tests.wasm --report ../spec/cases.watt",
+        "--compiler /home/compiler.wasm test main.watt --suite tests.wasm",
+        "test main.watt --suite main.watt",
+        "test main.watt --suite",
+    ] {
+        script(&p, &format!("cd src\n{input}\n"), 2);
+        assert_eq!(files(), original);
+        assert_eq!(p.read("dev/files/spec/cases.watt"), suite.as_bytes());
+    }
+    // A real export may itself be named after the fallback case ID.
+    let collision = source.replace(
+        "(func (export \"other\")",
+        r#"(func (export "case_7ed5dc3e54b6db89b73426323b9e738768d4a8b906d9170e9bac435c54a4f8ad")
+              (result i32) (test (args) (expect 0)) i32.const 0)
+           (func (export "other")"#,
+    );
+    put(&p, "src/collision.watt", &collision);
+    shell(
+        &p,
+        &["test", "src/collision.watt", "--suite", "spec/cases.watt"],
+        2,
+    );
+    for (bad, expected) in [
+        (suite.replace("expect 0", "expect 1"), "conflicting tests"),
+        (
+            suite.replace("param i32 i32", "param i64 i32"),
+            "signature mismatch",
+        ),
+        (
+            suite
+                .replace("args 2 3", "args -1 1")
+                .replace("expect 5", "expect 0"),
+            "duplicate case",
+        ),
+    ] {
+        put(&p, "spec/cases.watt", &bad);
+        let message = script(
+            &p,
+            &format!("cd src\n{cmd} app.wasm tests.wasm report.json\n"),
+            2,
+        );
+        assert!(
+            message.contains(expected) && message.contains("spec/cases.watt"),
+            "{message}"
+        );
+        if expected == "conflicting tests" {
+            let at = source.find("(test (args 0xffff").unwrap();
+            let other = bad.find("(test $add (args -1").unwrap();
+            assert!(
+                message.contains(&format!("src/main.watt: previous case at byte {at}")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!(
+                    "spec/cases.watt: conflicting tests at byte {other}"
+                )),
+                "{message}"
+            );
+        }
+        assert_eq!(files(), original);
+    }
+}

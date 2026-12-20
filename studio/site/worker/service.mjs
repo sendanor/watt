@@ -22,7 +22,11 @@ const tools = [
     { path, revision, source: { type: "string" } },
   ],
   ["build", "Compile source to WebAssembly. Returns a base64 module.", { path, compiler }],
-  ["test", "Compile and run the inline WATT tests. Check passed and output.", { path, compiler }],
+  [
+    "test",
+    "Run inline WATT tests and an optional independent integer suite. Check passed and output.",
+    { path, compiler, suite: { type: "string", description: "Optional interface and test-suite source path on this disk." } },
+  ],
   [
     "run",
     "Call a pure scalar export under a fuel limit. Default is main.",
@@ -40,7 +44,7 @@ const tools = [
   inputSchema: {
     type: "object",
     properties,
-    required: Object.keys(properties).filter((k) => k !== "call" && k !== "compiler"),
+    required: Object.keys(properties).filter((k) => k !== "call" && k !== "compiler" && k !== "suite"),
     additionalProperties: false,
   },
   annotations: {

@@ -21,7 +21,7 @@ rmdir src
 
 Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two passing tests. The last three commands move your copy back to `/home` and remove the empty directory. Use `cd` to return home. The explorer and terminal share a working directory for the tab. The editor keeps its open file when you change directories. Type `help` for the other commands.
 
-The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 192 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
+The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 256 KiB. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
 Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Tests can import the target module. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
 
@@ -43,7 +43,7 @@ Expect 81, two passing tests on both runs and a final program result of 144. The
 
 The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
 
-To test a separate implementation, run `library install watt/examples/agent` and `cd watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. Run `cd` to return to `/home`.
+To test a separate implementation, run `library install watt/examples/agent` and `cd /home/watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. To [combine tests](../bootstrap/compatibility.md#combined-tests), run `test /home/add.watt --suite checks.watt`. This includes the starter file's inline test and both external cases. Save all three with `test /home/add.watt --suite checks.watt --emit-wasm -o all.wasm`. Run `cd` to return to `/home`.
 
 Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for the CLI version. Try `generate --help` to inspect the syntax without sending a request to a provider. If you mistype a command, check the suggestion before entering it yourself.
 
@@ -64,6 +64,8 @@ The profile covers the library command, shell, file tools, formatter, linter, do
 Older profiles keep their original two compiler calls until you update both `compiler.watt` and `shell.watt` and reactivate the toolset. The startup check requires the [paired test command](../bootstrap/README.md#guest-commands) for new profiles. An incompatible update leaves the previous selection intact.
 
 Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler, library command and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. This is separate from the smaller limits on scalar programs.
+
+MCP clients can call `test` with `{"path":"add.watt","suite":"watt/examples/agent/checks.watt"}` after installing the example. The suite is an optional read-only input on the caller's disk. Both paths are relative to `/home`. Rebuild older pinned toolsets with current sources to use this option.
 
 MCP clients can pass a `compiler` source path to `build`, `run` and `test` to try an alternative for one call. They cannot change the active toolset. Every folder on the same disk is readable by authorized clients. Use [separate local ticket disks](../docs/develop-toolchain.md#assign-one-disk-to-each-ticket) for independent access grants.
 

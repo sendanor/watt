@@ -195,7 +195,7 @@ test("MCP and editor share one revisioned disk per user", async () => {
     (
       await tool("write_source", {
         path,
-        source: "x".repeat(196609),
+        source: "x".repeat(262145),
         revision: 4,
       })
     ).isError,
@@ -1683,4 +1683,66 @@ test("external tests run against source or saved binaries on the current user's 
     (await post({ action: "shell", raw: run, revision: 0 }, "another-owner"))
       .error,
   );
+});
+
+test("terminal and MCP merge the same external cases on one disk", async () => {
+  const owner = "combined";
+  const path = "add.watt",
+    suite = "spec/checks.watt";
+  const checks = read("examples/agent/checks.watt", "utf8");
+  const save = (source, revision) =>
+    post({ action: "write_source", path: suite, source, revision }, owner);
+  const cmd = (raw, revision = 1) =>
+    post({ action: "shell", raw, revision, cwd: "spec" }, owner);
+  assert.equal((await save(checks, 0)).revision, 1);
+  const raw = "test --suite checks.watt ../add.watt";
+  const expected = (await cmd(raw)).output;
+  assert.match(expected, /PASS test_case_7ed5dc3e/);
+  assert.equal(expected.split("PASS ").length, 4);
+  const remote = async (input, user = owner) =>
+    tool("test", { path, suite: input }, user);
+  assert.equal((await remote(suite)).structuredContent.output, expected);
+  assert((await remote(suite, "separate-disk")).isError);
+  for (const other of ["../spec/checks.watt", "missing.watt", "add.watt", null])
+    assert((await remote(other)).isError);
+  const saveBoth = raw + " app.wasm tests.wasm report.json";
+  const result = await cmd(saveBoth);
+  assert.equal(result.output, expected);
+  assert.equal(result.revision, 2);
+  const report = JSON.parse((await cmd("cat report.json", 2)).output);
+  assert.deepEqual(
+    report.tests.map((t) => t.file),
+    [path, suite, suite],
+  );
+  assert.equal(report.tests[1].span.start, checks.indexOf("(test $add"));
+  assert.equal(
+    (await cmd("test tests.wasm --target app.wasm", 2)).output,
+    expected,
+  );
+  const before = await post({ action: "workspace" }, owner);
+  assert.equal(before.files[suite], checks);
+  const duplicate = checks
+    .replace("args 2 3", "args 4 5")
+    .replace("expect 5", "expect 9");
+  assert.equal((await save(duplicate, 2)).revision, 3);
+  assert.equal((await cmd(raw, 3)).output.split("PASS ").length, 3);
+  assert.equal(
+    (await save(duplicate.replace("expect 9", "expect 8"), 3)).revision,
+    4,
+  );
+  assert.match((await cmd(saveBoth, 4)).error, /conflicting tests/);
+  assert((await remote(suite)).isError);
+  const after = await post({ action: "workspace" }, owner);
+  assert.equal(after.revision, 4);
+  assert.deepEqual(after.artifacts, before.artifacts);
+});
+
+test("source size is measured in UTF-8 bytes before a workspace write", async () => {
+  const user = "source-limit";
+  const write = (source, revision) =>
+    post({ action: "write_source", path: "big.watt", source, revision }, user);
+  const source = "ä".repeat(131072);
+  assert.equal((await write(source, 0)).revision, 1);
+  assert.match((await write(source + "!", 1)).error, /256 KiB/);
+  assert.equal((await post({ action: "workspace" }, user)).revision, 1);
 });

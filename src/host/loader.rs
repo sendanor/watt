@@ -184,7 +184,7 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
 fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
     let source = match args.get(1).map(String::as_str) {
         Some("build") if args.len() == 5 => 2,
-        Some("test") if matches!(args.len(), 6 | 8 | 10) => 3,
+        Some("test") if matches!(args.len(), 6 | 8 | 10 | 12) => 3,
         _ => bail!("invalid compiler request"),
     };
     args[0] = resolve(&mount.disk, &mount.cwd, &args[0])?;
@@ -194,6 +194,17 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
     }
     let out = &args[source + 2];
     let mut extra = &args[source + 3..];
+    // A suite is a read-only source in the candidate snapshot. It never
+    // becomes an output grant, even when both modules and a report follow.
+    if let [options @ .., flag, path] = extra {
+        if flag == "--suite" {
+            ensure!(
+                path.ends_with(".watt") || path.ends_with(".wat"),
+                "expected suite source"
+            );
+            extra = options;
+        }
+    }
     let implementation = if extra.first().is_some_and(|s| s == "--module") {
         let name = &extra[1];
         extra = &extra[2..];

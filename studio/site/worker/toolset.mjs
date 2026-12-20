@@ -81,8 +81,8 @@ export function compiler(modules, snapshot, args, files, outputs, override) {
   return executeWasi(modules.compiler, args, files, "", null, { outputs });
 }
 
-export function build(modules, snapshot, files, path, test = false, override) {
-  if (test && snapshot && !snapshot.paired && !override) {
+export function build(modules, snapshot, files, path, test = false, override, external) {
+  if (test && snapshot && !snapshot.paired && !override && !external) {
     const { binary } = build(modules, snapshot, files, path);
     const args = ["compiler.wasm", "test", "--emit-wasm", path, "-o", "tests.wasm"];
     const { writes } = compiler(modules, snapshot, args, files, ["tests.wasm"]);
@@ -91,6 +91,7 @@ export function build(modules, snapshot, files, path, test = false, override) {
   const args = test
     ? ["compiler.wasm", "test", "--emit-wasm", path, "-o", "tests.wasm", "--module", "result.wasm"]
     : ["compiler.wasm", "build", path, "-o", "result.wasm"];
+  if (external) args.push("--suite", external);
   const outputs = test ? ["tests.wasm", "result.wasm"] : ["result.wasm"];
   const { writes } = compiler(modules, snapshot, args, files, outputs, override);
   return { binary: writes.get("result.wasm"), suite: writes.get("tests.wasm") };
