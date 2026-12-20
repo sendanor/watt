@@ -12,6 +12,12 @@ printf '%s\n' '(module (func (call $missing)))' > "$work/undefined.watt"
 printf '%s\n' '(module (func (test (args) (expect 1))))' > "$work/private.watt"
 printf '%s\n' '(module (func (result i32)' > "$work/syntax.watt"
 
+cat > "$work/quoted.wat" <<'WAT'
+(module (func (export "main") (result i32) (local $"count (;)" i32)
+  i32.const 42 local.set $"count\20(;)" local.get $"count (;)"))
+WAT
+printf '%s\n' '(module (func (local $x i32) (local $"\78" i32)))' > "$work/duplicate.watt"
+
 guest() {
     compiler=$1
     shift
@@ -40,7 +46,7 @@ suite() {
     fi
 }
 for stage in c0 c1 c2 c3; do
-    for name in hello hello-wasi a b bad; do
+    for name in hello hello-wasi a b bad quoted; do
         build "$name.wat" "$stage-$name.wasm"
     done
     for name in square bytes; do
@@ -50,7 +56,8 @@ for stage in c0 c1 c2 c3; do
     done
     test "$("$watt" run "$work/$stage-hello.wasm")" = 42
     test "$("$watt" run --wasi "$work/$stage-hello-wasi.wasm")" = "Hello world!"
-    for invalid in type-error undefined private syntax; do
+    test "$("$watt" run "$work/$stage-quoted.wasm")" = 42
+    for invalid in type-error undefined private syntax duplicate; do
         status=0
         build "$invalid.watt" rejected.wasm 2>"$work/diagnostic" || status=$?
         test "$status" = 2 && test -s "$work/diagnostic" && test ! -e "$work/rejected.wasm" || {

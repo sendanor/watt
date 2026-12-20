@@ -978,6 +978,10 @@ test("previously pinned tools retain only the original two compiler grants", () 
   assert.equal(plan("test a.wasm --target b.watt").calls[0][1][1], "build");
   assert.equal(plan("help").calls.length, 0);
   assert.equal(plan("repl i32.const 5").calls[0][1][0], "eval");
+  profile.repl = true;
+  profile.inspect = true;
+  profile.shell = asTool(older.replace("0x0029290a", "10537"));
+  assert.match(plan("repl i32.const 5 ;; old").calls[0][1][2], /old\n\)\)$/);
   const files = { "a.watt": read("examples/square/square.watt", "utf8") };
   assert.deepEqual(
     build(modules, profile, files, "a.watt", true),
@@ -2126,6 +2130,10 @@ test("a pinned compiler survives deleting and overwriting identical artifacts", 
     (await local("set_toolset", { revision: 3, folder })).revision,
     4,
   );
+  assert.equal(
+    JSON.parse((await cmd('repl (local $"a )" i32) i32.const 6 local.tee $"a )" ;; ok', 4)).output).value,
+    6,
+  );
   const stored = () =>
     JSON.parse(
       db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
@@ -2150,6 +2158,24 @@ test("a pinned compiler survives deleting and overwriting identical artifacts", 
   assert(stored().compiler);
   assert.match((await cmd("check bad.watt", 6)).error, /pinned compiler/);
   assert.match((await cmd("test main.watt", 6)).output, /PASS test_square/);
+});
+
+test("the shared REPL accepts the same comments and names as C0", async () => {
+  const owner = "repl-lexing";
+  const before = await post({ action: "workspace" }, owner);
+  for (const [expr, expected] of JSON.parse(read("tests/repl.json", "utf8"))) {
+    const reply = await post(
+      { action: "shell", raw: "watt repl " + expr, revision: 0, dirty: true },
+      owner,
+    );
+    assert.equal(reply.passed, expected !== null, JSON.stringify({ expr, reply }));
+    const row = JSON.parse(reply.output);
+    if (expected === null) assert.equal(row.kind, "diagnostic", expr);
+    else if (typeof expected === "string")
+      assert.deepEqual(row, { kind: "type", type: expected }, expr);
+    else assert.equal(row.value, expected, expr);
+  }
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
 });
 
 test("the WATT REPL runs one numeric expression in isolation without saving the editor", async () => {

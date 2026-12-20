@@ -594,7 +594,7 @@
   (data (i32.const 18020) ":quit\00:check\00")
   (data (i32.const 18040) "i32\00i64\00f32\00f64\00\00")
   (data (i32.const 18060) "eval\00value\00type\00")
-  (data (i32.const 18100) "{\22kind\22:\22diagnostic\22,\22message\22:\22Expected balanced numeric instructions up to 3500 bytes without strings or comments.\22}\0a\00")
+  (data (i32.const 18100) "{\22kind\22:\22diagnostic\22,\22message\22:\22Expected one balanced expression up to 3500 bytes. Check quotes, comments and parentheses.\22}\0a\00")
   (data (i32.const 24000) "(module (func (export \22main\22) (result i32) ")
 
   ;; Split one prefix from the joined line, leaving a NUL-terminated word.
@@ -607,24 +607,74 @@
     (i32.store8 (local.get $p) (i32.const 0))
     (loop $space
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
-      (br_if $space (i32.eq (i32.load8_u (local.get $p)) (i32.const 32))))
+      (br_if $space (i32.or (i32.eq (i32.load8_u (local.get $p)) (i32.const 32))
+          (i32.eq (i32.load8_u (local.get $p)) (i32.const 9)))))
     (local.get $p))
 
-  ;; Exclude strings and comments so parentheses always delimit instructions.
-  ;; No prefix may close the surrounding function or introduce another field.
-  (func $balanced (param $p i32) (result i32) (local $depth i32) (local $c i32)
+  ;; Skip a quoted token without decoding it. An escape consumes at
+  ;; least one byte. The compiler checks escape syntax and UTF-8.
+  ;; @returns {i32} First byte after the closing quote, or zero on failure.
+  (func $after_quote (param $p i32) (result i32) (local $c i32)
+    (loop $scan
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (local.set $c (i32.load8_u (local.get $p)))
+      (if (i32.eqz (local.get $c)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $c) (i32.const 34)) (then (return (i32.add (local.get $p) (i32.const 1)))))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (if (i32.eqz (i32.load8_u (local.get $p))) (then (return (i32.const 0))))))
+      (br $scan)) unreachable)
+
+  ;; A direct argv operand can contain newlines. Refuse them even after
+  ;; a comment marker so the compiler cannot see an unchecked second line.
+  (func $single_line (param $p i32) (result i32) (local $c i32)
     (loop $scan
       (local.set $c (i32.load8_u (local.get $p)))
-      (if (i32.eqz (local.get $c)) (then (return (i32.eqz (local.get $depth)))))
-      (if (i32.or (i32.eq (local.get $c) (i32.const 34)) (i32.eq (local.get $c) (i32.const 59)))
+      (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13)))
         (then (return (i32.const 0))))
-      (if (i32.eq (local.get $c) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
-      (if (i32.eq (local.get $c) (i32.const 41))
-        (then
-          (if (i32.eqz (local.get $depth)) (then (return (i32.const 0))))
-          (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
-      (br $scan)) unreachable)
+      (br_if $scan (local.get $c)))
+    i32.const 1)
+
+  ;; Check the function boundary before granting an evaluation. Inside a
+  ;; block comment only nested delimiters matter. Outside, a line comment
+  ;; ends the input. The wrapper supplies its own newline before closing.
+  (func $balanced (param $p i32) (result i32)
+    (local $depth i32) (local $blocks i32) (local $c i32) (local $pair i32) (local $seen i32)
+    (block $end
+      (loop $scan
+        (local.set $c (i32.load8_u (local.get $p)))
+        (br_if $end (i32.eqz (local.get $c)))
+        (local.set $pair (i32.load16_u (local.get $p)))
+        (if (i32.eq (local.get $pair) (i32.const 0x3b28))
+          (then
+            (local.set $blocks (i32.add (local.get $blocks) (i32.const 1)))
+            (local.set $p (i32.add (local.get $p) (i32.const 2)))
+            (br $scan)))
+        (if (local.get $blocks)
+          (then
+            (if (i32.eq (local.get $pair) (i32.const 0x293b))
+              (then
+                (local.set $blocks (i32.sub (local.get $blocks) (i32.const 1)))
+                (local.set $p (i32.add (local.get $p) (i32.const 1))))))
+          (else
+            (br_if $end (i32.eq (local.get $pair) (i32.const 0x3b3b)))
+            (if (i32.eq (local.get $c) (i32.const 59)) (then (return (i32.const 0))))
+            (if (i32.gt_u (local.get $c) (i32.const 32)) (then (local.set $seen (i32.const 1))))
+            (if (i32.eq (local.get $c) (i32.const 34))
+              (then
+                (local.set $p (call $after_quote (local.get $p)))
+                (if (i32.eqz (local.get $p)) (then (return (i32.const 0))))
+                (br $scan)))
+            (if (i32.eq (local.get $c) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+            (if (i32.eq (local.get $c) (i32.const 41))
+              (then
+                (if (i32.eqz (local.get $depth)) (then (return (i32.const 0))))
+                (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $scan)))
+    (i32.and (local.get $seen) (i32.eqz (i32.or (local.get $depth) (local.get $blocks)))))
 
   ;; Join shell operands at 20000..23584 and build one import-free module
   ;; at 24000. The host sees only an operation and the full source string.
@@ -648,7 +698,19 @@
       (local.set $args (i32.add (local.get $args) (i32.const 4)))
       (local.set $count (i32.sub (local.get $count) (i32.const 1)))
       (br_if $join (local.get $count)))
-    (i32.store8 (i32.sub (local.get $p) (i32.const 1)) (i32.const 0))
+    (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+    (i32.store8 (local.get $p) (i32.const 0))
+    (if (i32.eqz (call $single_line (i32.const 20000)))
+      (then (call $message (i32.const 1) (i32.const 18100)) (return)))
+    (loop $trim
+      ;; A draft snapshot includes trailing spaces in its revision.
+      (if (i32.and (i32.gt_u (local.get $p) (i32.const 20000))
+          (i32.ne (i32.load (i32.const 20000)) (i32.load (i32.const 18280))))
+        (then
+          (local.set $next (i32.sub (local.get $p) (i32.const 1)))
+          (if (i32.le_u (i32.load8_u (local.get $next)) (i32.const 32))
+            (then (local.set $p (local.get $next)) (br $trim))))))
+    (i32.store8 (local.get $p) (i32.const 0))
     (local.set $p (i32.const 20000))
     (if (call $same (local.get $p) (i32.const 18020))
       (then
@@ -657,6 +719,18 @@
         (i32.store (i32.const 6004) (i32.const 18011))
         (call $invoke (i32.const 3) (i32.const 2) (i32.const 6000))
         (return)))
+    ;; Retain shell quoting around an entire expression. Interior quotes
+    ;; belong to WAT and remain part of the argument.
+    (local.set $size (call $len (local.get $p)))
+    (local.set $arg (i32.load8_u (local.get $p)))
+    (if (i32.and (i32.gt_u (local.get $size) (i32.const 1))
+        (i32.or (i32.eq (local.get $arg) (i32.const 39)) (i32.eq (local.get $arg) (i32.const 34))))
+      (then
+        (local.set $next (i32.add (local.get $p) (i32.sub (local.get $size) (i32.const 1))))
+        (if (i32.eq (i32.load8_u (local.get $next)) (local.get $arg))
+          (then
+            (i32.store8 (local.get $next) (i32.const 0))
+            (local.set $p (i32.add (local.get $p) (i32.const 1)))))))
     (i32.store (i32.const 6000) (i32.const 18060))
     (i32.store (i32.const 6004) (i32.const 18065))
     (local.set $next (call $word (local.get $p)))
@@ -685,8 +759,8 @@
       (then (call $message (i32.const 1) (i32.const 18100)) (return)))
     (memory.copy (i32.const 24038) (local.get $type) (i32.const 3))
     (memory.copy (i32.const 24043) (local.get $p) (local.get $size))
-    ;; Two closing parentheses and a NUL, including after a longer line.
-    (i32.store offset=24043 (local.get $size) (i32.const 10537))
+    ;; A newline closes any trailing line comment before the two closing parentheses and NUL.
+    (i32.store offset=24043 (local.get $size) (i32.const 0x0029290a))
     (i32.store (i32.const 6008) (i32.const 24000))
     (call $invoke (i32.const 3) (i32.const 3) (i32.const 6000)))
 
@@ -774,17 +848,15 @@
     (call $topic (local.get $command) (i32.const 0))
     (call $usage))
 
-  ;; Preserve the remainder of a :doc line verbatim, including WAT
-  ;; strings and repeated spaces. Other commands keep shell quoting.
-  (func $doc_input (param $count i32) (result i32) (local $last i32)
-    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
-    (local.set $last (i32.add (i32.const 6996) (i32.mul (local.get $count) (i32.const 4))))
-    (if (i32.eqz (call $same (i32.load (local.get $last)) (i32.const 18280))) (then (return (i32.const 0))))
-    (if (global.get $session) (then (return (i32.eq (local.get $count) (i32.const 1)))))
-    (if (i32.eq (local.get $count) (i32.const 3))
-      (then (if (i32.eqz (call $same (i32.load (i32.const 7000)) (i32.const 4520))) (then (return (i32.const 0)))))
-      (else (if (i32.ne (local.get $count) (i32.const 2)) (then (return (i32.const 0))))))
-    (call $same (i32.load (i32.sub (local.get $last) (i32.const 4))) (i32.const 18000)))
+  ;; A session or a leading [watt] repl owns the remainder of its line.
+  ;; Quotes inside WAT strings and comments must reach the compiler intact.
+  (func $repl_input (param $count i32) (result i32)
+    (if (global.get $session) (then (return (i32.const 1))))
+    (if (i32.eq (local.get $count) (i32.const 1))
+      (then (return (call $same (i32.load (i32.const 7000)) (i32.const 18000)))))
+    (if (i32.ne (local.get $count) (i32.const 2)) (then (return (i32.const 0))))
+    (i32.and (call $same (i32.load (i32.const 7000)) (i32.const 4520))
+      (call $same (i32.load (i32.const 7004)) (i32.const 18000))))
 
   ;; Consume a byte at a time so an exec command can inherit unread stdin.
   ;; Bytes 6996..7251 hold the reserved slot and 63 argument pointers.
@@ -822,7 +894,11 @@
           (if (local.get $raw)
             (then
               (if (i32.eq (local.get $byte) (i32.const 10))
-                (then (i32.store8 (local.get $cursor) (i32.const 0)) (br $done)))
+                (then
+                  (if (i32.eq (i32.load8_u (i32.sub (local.get $cursor) (i32.const 1))) (i32.const 13))
+                    (then (local.set $cursor (i32.sub (local.get $cursor) (i32.const 1)))))
+                  (i32.store8 (local.get $cursor) (i32.const 0))
+                  (br $done)))
               (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
               (br $read-byte)))
           (if (local.get $quote)
@@ -837,20 +913,16 @@
             (then
               (i32.store8 (local.get $cursor) (i32.const 0))
               (local.set $in_word (i32.const 0))
-              (br_if $done (i32.eq (local.get $byte) (i32.const 10)))
-              (if (call $doc_input (local.get $argc))
-                (then
-                  (i32.store offset=7000 (i32.mul (local.get $argc) (i32.const 4)) (i32.add (local.get $cursor) (i32.const 1)))
-                  (local.set $argc (i32.add (local.get $argc) (i32.const 1)))
-                  (local.set $raw (i32.const 1)))))
+              (br_if $done (i32.eq (local.get $byte) (i32.const 10))))
             (else
               (if (i32.eqz (local.get $in_word))
                 (then
                   (call $check (i32.ge_u (local.get $argc) (i32.const 63)))
                   (i32.store offset=7000 (i32.mul (local.get $argc) (i32.const 4)) (local.get $cursor))
+                  (local.set $raw (call $repl_input (local.get $argc)))
                   (local.set $in_word (i32.const 1))
                   (local.set $argc (i32.add (local.get $argc) (i32.const 1)))))
-              (if (i32.and (i32.eqz (local.get $quote))
+              (if (i32.and (i32.eqz (i32.or (local.get $raw) (local.get $quote)))
                   (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39))))
                 (then (local.set $quote (local.get $byte)) (br $read-byte)))))
           (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))

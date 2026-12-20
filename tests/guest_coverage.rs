@@ -158,6 +158,20 @@ fn compiler_source_lines() -> Result<()> {
     let build = ["build", "input.watt", "-o", "output.wasm"];
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     run(SOURCE, &build, 0, Host::Normal)?;
+    run(
+        r#"(module (func (param $"a\20)" i32) local.get $"a )" drop))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    for invalid in [r#"$"""#, r#"$"\ff""#, r#"$"abc"extra"#, r#"$x"y""#] {
+        run(
+            &format!("(module (func (param {invalid} i32)))"),
+            &build,
+            2,
+            Host::Normal,
+        )?;
+    }
     let cover = ["cover", "input.watt", "-o", "output.wasm"];
     run(
         &format!(
@@ -701,7 +715,24 @@ fn shell_and_tools_source_lines() -> Result<()> {
             )?;
             run(&[], "repl\nf32 f32.const 1\n:quit\npwd\n", 0)?;
             run(&["repl", "(i32.const 2)"], "", 0)?;
-            for bad in [") (", ";;", "("] {
+            for line in [
+                "repl i32.const (; \" (; ;) ;) 7 ;; )\r\n",
+                "watt repl :check\t\ti64 i64.const 2\n",
+                r#"repl (local $"a\" )" i32) i32.const 5 local.tee $"a\" )""#,
+                "repl 'i32.const 3'  \n",
+            ] {
+                assert!(run(&[], line, 0)?.is_empty(), "{line}");
+            }
+            for bad in [
+                ") (",
+                ";;",
+                "(",
+                "1 ;",
+                "(;",
+                "i32.const 1 ;;\n2",
+                "\"unfinished",
+                "x \"\\",
+            ] {
                 assert!(String::from_utf8(run(&["repl", bad], "", 0)?)?.contains("diagnostic"));
             }
             run(&["ls"], "", 0)?;

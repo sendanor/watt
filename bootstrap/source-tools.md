@@ -157,7 +157,16 @@ i32.const 7
 :quit
 ```
 
-Expect a type record for `f64`, the value `-1`, a trap and the value `7`. The guest accepts balanced numeric instructions up to 3,500 bytes within the shell argument limits. Omit comments and string literals in numeric expressions.
+Expect a type record for `f64`, the value `-1`, a trap and the value `7`. The guest accepts balanced numeric instructions up to 3,500 bytes within the shell argument limits. Use `;;` to comment on the rest of the line or `(; ... ;)` to annotate part of an expression. Block comments can nest.
+
+Try these lines in a REPL session. The first returns 7 and the second returns 11.
+
+```text
+(i32.add (i32.const 5) (; fee ;) (i32.const 2)) ;; total
+(local $"item count" i32) i32.const 11 local.tee $"item count"
+```
+
+A quoted name starts with `$` and follows WAT string escaping rules. The value still needs a numeric type. For example, `i32.const "5"` is a diagnostic. Quotes and parentheses in comments have no effect on the expression. Close each string, block comment and instruction on the same line. A second function is never part of a numeric expression.
 
 Use `:doc MODULE` for the full symbol snapshot of a one-line draft. The shell preserves quotes and internal whitespace after the command. The source tool sees the text as a temporary file named `repl`. It can read comments and strings here. It never runs the draft. A malformed line leaves the session open.
 

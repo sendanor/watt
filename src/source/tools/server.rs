@@ -274,13 +274,15 @@ fn evaluate(line: &str) -> Result<Value> {
         return Ok(serde_json::to_value(Tree::parse(src)?.analyze("repl")?)?);
     }
     let (check_only, expr) = line
-        .strip_prefix(":check ")
-        .map_or((false, line), |s| (true, s));
+        .strip_prefix(":check")
+        .and_then(|s| s.strip_prefix([' ', '\t']))
+        .map_or((false, line), |s| (true, s.trim_start()));
     let (ty, expr) = expr
-        .split_once(' ')
+        .split_once([' ', '\t'])
         .filter(|(t, _)| matches!(*t, "i32" | "i64" | "f32" | "f64"))
         .unwrap_or(("i32", expr));
-    let src = format!("(module (func (export \"main\") (result {ty}) {expr}))");
+    // A trailing line comment must never consume the wrapper's delimiters.
+    let src = format!("(module (func (export \"main\") (result {ty}) {expr}\n))");
     let tree = Tree::parse(&src)?;
     ensure!(tree.root.children.len() == 2, "expected one expression");
     let wasm = super::super::parse(&src)?.wasm;

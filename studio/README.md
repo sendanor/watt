@@ -29,7 +29,7 @@ Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel bud
 
 Studio sends one command at a time to the same [WATT program](../bootstrap/shell.watt) that runs on a [local virtual disk](../bootstrap/mvp2.md). Run, Test and Build use that command path too. The shell accepts single or double quotes and an optional `watt` prefix. The tab remembers your current directory and open file. Every successful disk mutation commits its own revision.
 
-For a quick calculation, type `repl (i32.add (i32.const 2) (i32.const 3))`. Look for `"value":5`. Type `repl` alone for a [session](../bootstrap/source-tools.md#evaluate-a-line). At the `repl >` prompt, try `:check f64 unreachable` to validate the type without running the expression. Type `:quit` to return to the shell. Each expression uses a fresh interpreter with one million fuel units. The editor stays unsaved and your files stay unchanged.
+For a quick calculation, type `repl (i32.add (i32.const 2) (i32.const 3))`. Look for `"value":5`. Type `repl` alone for a [session](../bootstrap/source-tools.md#evaluate-a-line). At the `repl >` prompt, try `:check f64 unreachable` to validate the type without running the expression. Add `;;` and a note at the end of a calculation or try a quoted name with `(local $"item count" i32) i32.const 11 local.tee $"item count"`. Type `:quit` to return to the shell. Each expression uses a fresh interpreter with one million fuel units. The editor stays unsaved and your files stay unchanged.
 
 Try these commands from `/home` with the starter program.
 
@@ -57,7 +57,7 @@ Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for 
 
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file.
 
-Run `query main.watt --symbol square` for a JSON snapshot of the starter function. Try `repl :doc (module (func $draft (export "try me")))` to inspect a one-line draft without saving. The [source tool](../bootstrap/source-tools.md#preview-a-precise-change) can also locate a specific operand with `query --select`. Rebuild older local tools from updated shell and source files to use these commands.
+Run `query main.watt --symbol square` for a JSON snapshot of the starter function. Try `repl :doc (module (func $draft (export "try me")))` to inspect a one-line draft without saving. The [source tool](../bootstrap/source-tools.md#preview-a-precise-change) can also locate a specific operand with `query --select`. Rebuild older local tools from updated shell and source files to use these commands. Studio uses the bundled evaluation plan for profiles pinned before the shell supported quoted names and comments.
 
 Run [`review main.watt`](../bootstrap/source-tools.md#review-test-changes) to inspect a file before running it. The JSON separates the tests, contracts, benchmarks and coverage threshold from the implementation digest. You can review a file with missing imports or inspect an independent suite.
 

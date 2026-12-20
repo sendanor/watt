@@ -521,6 +521,32 @@
     (call $byte (i32.const 65)) (call $byte (i32.const 1))
     (call $byte (i32.const 36)) (call $uleb (i32.sub (i32.load (local.get $slot)) (i32.const 1))))
 
+  ;; Word boundaries also delimit quoted identifiers.
+  (func $delimiter (param $c i32) (result i32)
+    (i32.or (i32.or (i32.le_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 59)))
+      (call $range (local.get $c) (i32.const 40) (i32.const 41))))
+
+  ;; Decode a string or identifier in place. The cursor already passed
+  ;; the opening quote. Escape sequences never expand beyond the input.
+  ;; @returns {i32} Number of bytes written, excluding the quotes.
+  (func $read-quoted (param $p i32) (result i32) (local $c i32) (local $n i32)
+    (loop $string
+      (local.set $c (call $take))
+      (if (i32.eq (local.get $c) (i32.const 34)) (then (return (local.get $n))))
+      (call $require (i32.ge_u (local.get $c) (i32.const 32)) (i32.const 0))
+      (call $require (i32.ne (local.get $c) (i32.const 127)) (i32.const 0))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then
+          (if (i32.eq (call $peek) (i32.const 117))
+            (then
+              (local.set $n (i32.add (local.get $n)
+                  (call $unicode (i32.add (local.get $p) (local.get $n)) (i32.const 0))))
+              (br $string)))
+          (local.set $c (call $escape))))
+      (i32.store8 (i32.add (local.get $p) (local.get $n)) (local.get $c))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br $string)) unreachable)
+
   ;; Allocate a token and link its children within the nesting limit.
   (func $scan (param $level i32) (result i32)
     (local $t i32) (local $p i32) (local $c i32) (local $k i32) (local $n i32)
@@ -545,30 +571,25 @@
         (then
           (local.set $p (global.get $cursor))
           (local.set $k (i32.const 3))
-          (loop $string
-            (local.set $c (call $take))
-            (br_if $done (i32.eq (local.get $c) (i32.const 34)))
-            (call $require (i32.ge_u (local.get $c) (i32.const 32)) (i32.const 0))
-            (call $require (i32.ne (local.get $c) (i32.const 127)) (i32.const 0))
-            (if (i32.eq (local.get $c) (i32.const 92))
-              (then
-                (if (i32.eq (call $peek) (i32.const 117))
-                  (then
-                    (local.set $n (i32.add (local.get $n)
-                        (call $unicode (i32.add (local.get $p) (local.get $n)) (i32.const 0))))
-                    (br $string)))
-                (local.set $c (call $escape))))
-            (i32.store8 (i32.add (local.get $p) (local.get $n)) (local.get $c))
-            (local.set $n (i32.add (local.get $n) (i32.const 1)))
-            (br $string))))
+          (local.set $n (call $read-quoted (local.get $p)))
+          (br $done)))
+      ;; A quoted name has the same token bytes as its plain spelling.
+      ;; Keep the dollar sign and decode over the opening quote.
+      (if (i32.and (i32.eq (local.get $c) (i32.const 36)) (i32.eq (call $peek) (i32.const 34)))
+        (then
+          (call $advance)
+          (local.set $k (i32.const 2))
+          (local.set $n (i32.add (i32.const 1) (call $read-quoted (i32.add (local.get $p) (i32.const 1)))))
+          (call $require (i32.gt_u (local.get $n) (i32.const 1)) (i32.const 0))
+          (call $require (call $delimiter (call $peek)) (i32.const 0))
+          (call $utf8 (local.get $p) (local.get $n) (i32.const 0))
+          (br $done)))
       (local.set $k (i32.add (i32.const 1) (i32.eq (local.get $c) (i32.const 36))))
       (block $stop
         (loop $word
           (local.set $c (call $peek))
-          (br_if $stop (i32.le_u (local.get $c) (i32.const 32)))
-          (br_if $stop (i32.eq (local.get $c) (i32.const 40)))
-          (br_if $stop (i32.eq (local.get $c) (i32.const 41)))
-          (br_if $stop (i32.eq (local.get $c) (i32.const 59)))
+          (br_if $stop (call $delimiter (local.get $c)))
+          (call $require (i32.ne (local.get $c) (i32.const 34)) (i32.const 0))
           (call $advance)
           (br $word)))
       (local.set $n (i32.sub (global.get $cursor) (local.get $p))))

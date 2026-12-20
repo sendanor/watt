@@ -49,9 +49,14 @@ fn script(p: &Project, input: &str, code: i32) -> String {
 }
 
 fn session(p: &Project, args: &[&str], input: &str, code: i32) -> String {
+    let mut command = vec!["run", "--shell", "--disk", "dev", "shell.wasm", "--"];
+    command.extend(args);
+    with_input(p, &command, input, code)
+}
+
+fn with_input(p: &Project, args: &[&str], input: &str, code: i32) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
         .current_dir(&p.0)
-        .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1351,6 +1356,42 @@ fn guest_numeric_suites_match_native_traps_names_and_float_bits() {
     let reference = p.cli(&["test", "typed.watt"], 0);
     assert!(reference.contains("test_choose@two"));
     assert_eq!(shell(&p, &["test", "typed.watt"], 0), reference);
+}
+
+#[test]
+fn repl_preserves_quoted_names_and_comment_boundaries() {
+    use serde_json::Value;
+    let p = workspace("repl-lexing", true);
+    let cases: Vec<(String, Value)> = serde_json::from_str(include_str!("repl.json")).unwrap();
+    let lines = cases
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let input = format!("{lines}\r\n:quit  \r\n");
+    let before = p.cli(&["disk", "snapshot", "dev"], 0);
+    for output in [
+        with_input(&p, &["repl"], &input, 0),
+        session(&p, &["repl"], &input, 0),
+    ] {
+        assert_eq!(output.lines().count(), cases.len(), "{output}");
+        for ((expr, expected), line) in cases.iter().zip(output.lines()) {
+            let row: Value = serde_json::from_str(line).unwrap();
+            match expected {
+                Value::Null => assert_eq!(row["kind"], "diagnostic", "{expr}: {row}"),
+                Value::String(_) => assert_eq!(&row["type"], expected, "{expr}: {row}"),
+                _ => assert_eq!(&row["value"], expected, "{expr}: {row}"),
+            }
+        }
+    }
+    let cli = |expr| shell(&p, &["repl", expr], 0);
+    assert!(cli("i32.const 5 ;; ok\n) (func $other").contains("diagnostic"));
+    assert!(cli("i32.const 3 ;; ok\r) (func $other").contains("diagnostic"));
+    assert_eq!(
+        script(&p, &format!("watt repl {}\n", cases[3].0), 0),
+        cli(&cases[3].0)
+    );
+    assert_eq!(p.cli(&["disk", "snapshot", "dev"], 0), before);
 }
 
 #[test]
