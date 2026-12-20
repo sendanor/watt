@@ -73,3 +73,12 @@ The example maps negative results to positive exit statuses 1–4. The host rese
 ## Check the integration
 
 Use `cargo test --locked --test ai`, `scripts/agent.sh` and `scripts/mcp.sh`. The tests cover the ABI, shell delegation, synthetic Responses requests, a scripted App Server process, rejected sessions and [read-only explanations](mcp.md#explain-code-without-compiling-it). They require no live credentials or model calls.
+
+### Live Codex check
+
+A separate manual check used Codex CLI 0.179.0 with a ChatGPT login and no API key. The Wasm example returned `437` for `19 × 23`. Two `watt explain` requests went through the authenticated MCP server.
+
+- For [the compiler's `$same` function](compiler.watt), Codex counted two `$len` calls when lengths differ and three when they match. Only the matching path calls `$equal`.
+- For an incomplete function ending in `local.get $x i32.const 2 i32.mul`, Codex correctly predicted `24` for `x = 12`.
+
+Both replies identified the requested lines and disk revision. The virtual disk's SHA-256 digest stayed the same across both requests. This check covered only the Codex provider.
