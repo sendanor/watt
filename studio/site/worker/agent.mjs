@@ -1,7 +1,9 @@
 // Studio sends only the named inputs, never a disk snapshot, to the provider.
-import { DiskError, pathOf, snapshot } from "./disk.mjs";
+import { commit, DiskError, pathOf, snapshot } from "./disk.mjs";
 import { ask, compile, invoke, executeWasi } from "./wasm.mjs";
-import { build, compiler, cover } from "./toolset.mjs";
+import { digest } from "./access.mjs";
+import { parent } from "./paths.mjs";
+import { build, compiler, cover, decode, encode } from "./toolset.mjs";
 
 function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
@@ -24,10 +26,11 @@ function excerpt(modules, input, question, lines) {
   }
 }
 
-// TODO(portability): Add iterative retries, evidence and workload comparisons to WATT previews.
+// TODO(portability): Add evidence, model-directed edits and workload comparisons to WATT previews.
 // Keep network permission on the host and refuse writes from model output.
-export async function author(db, owner, body, modules, send) {
-  const { files, revision, directories } = await snapshot(db, owner);
+export async function author(db, owner, body, modules, send, model, reserve) {
+  const disk = await snapshot(db, owner);
+  const { files, revision, directories } = disk;
   const { action, path, question = "", lines, suite, use = [] } = body;
   requireInput(revision === body.revision, "Disk changed. Reload before sending source.");
   requireInput(
@@ -78,12 +81,70 @@ export async function author(db, owner, body, modules, send) {
   // Compile the immutable checks before charging for the request.
   const original = optimize ? build(modules, null, inputs, path, true) : null;
   const external = suite ? compile(modules.compiler, inputs, suite, true) : null;
-  const reply = await ask(modules.ask, prompt, send);
-  const source = sourceTool(["draft", "reply"], { reply });
+  const { iterations = 1, session, resume = false } = body;
+  requireInput(
+    Number.isInteger(iterations) && iterations >= 1 && iterations <= 32 &&
+      typeof resume === "boolean" && (!resume || session !== undefined),
+    "Choose 1 to 32 iterations and a session file to resume.",
+  );
+  const fingerprint = await digest(JSON.stringify(["studio", model]));
+  let state = "";
+  if (session !== undefined) {
+    pathOf(session, true);
+    requireInput(session.endsWith(".json") && !directories.includes(session) &&
+      (!parent(session) || directories.includes(parent(session))), "Choose an existing folder and a .json session file.");
+    const artifacts = (disk.artifacts ??= {});
+    requireInput(Object.hasOwn(artifacts, session) === resume, "Choose a new session or use --resume with an existing file.");
+    if (resume) state = new TextDecoder("utf-8", { fatal: true }).decode(decode(artifacts[session]));
+  }
+  async function save(next) {
+    state = next;
+    if (session === undefined) return;
+    disk.artifacts[session] = encode(new TextEncoder().encode(state));
+    disk.revision = (await commit(db, owner, disk)).revision;
+  }
+  // The trusted guest validates checkpoints and decides when to stop.
+  // Never send a saved file or a compiler diagnostic as model feedback.
+  const turn = (operation, reply) => {
+    try {
+      return sourceTool(["turn", "prompt", fingerprint, String(iterations), operation],
+        { prompt, state, reply }).split("\n");
+    } catch (error) {
+      if (error.message.includes("STALE_SESSION"))
+        throw new DiskError("STALE_SESSION: changed inputs, invalid state or completed preview.");
+      throw error;
+    }
+  };
+  let operation = resume ? "resume" : "start";
+  let reply = "";
+  let failure;
+  for (;;) {
+    const [reservation, request] = turn(operation, reply);
+    if (!request) throw failure ?? new DiskError("BUDGET_EXHAUSTED: increase --iterations to resume.");
+    await reserve?.();
+    await save(reservation);
+    // Transport failures stop immediately. Retrying them could double bill.
+    reply = await ask(modules.ask, request, send);
+    let preview;
+    try {
+      const source = sourceTool(["draft", "reply"], { reply });
+      preview = checkDraft(modules, inputs, path, source, original, external);
+    } catch (error) {
+      failure = error;
+      operation = "retry";
+      continue;
+    }
+    const [done] = turn("pass", "");
+    await save(done);
+    return { ...preview, revision: disk.revision, attempts: JSON.parse(done).attempts };
+  }
+}
+
+function checkDraft(modules, inputs, path, source, original, external) {
   const draft = { ...inputs, [path]: source };
   // Independent suites need the draft's policy too. Keep this temporary
   // section out of the production byte count shown in the preview.
-  const independent = optimize || suite;
+  const independent = original || external;
   const { binary, suite: inline } = independent
     ? { binary: compiler(modules, null, ["compiler.wasm", "target", path, "-o", "tmp.wasm"], draft, ["tmp.wasm"]).writes.get("tmp.wasm") }
     : build(modules, null, draft, path, true);
@@ -104,7 +165,6 @@ export async function author(db, owner, body, modules, send) {
   return {
     source,
     path,
-    revision,
     output:
       results.join("\n") +
       "\nWasm bytes: " +

@@ -215,7 +215,17 @@ async function browser(body, env, owner, modules, audience) {
       .first();
     if (!settings || (action === "ask" && (typeof body.question !== "string" || !body.question.trim())))
       throw new DiskError("Configure OpenAI and enter a question.");
-    if (!(await allowed(db, owner, "ai"))) throw new DiskError("AI command limit reached. Try later.");
+    const reserve = async () => {
+      if (!(await allowed(db, owner, "ai"))) throw new DiskError("AI command limit reached. Try later.");
+    };
+    if (action === "generate" || action === "optimize")
+      return author(db, owner, body, modules, (text) =>
+        requestText(env.WATT_SETTINGS_KEY, owner, settings, text), settings.model, async () => {
+          const current = await db.prepare("SELECT envelope FROM credentials WHERE owner=?").bind(owner).first();
+          if (current?.envelope !== settings.envelope) throw new DiskError("Settings changed. Reload the page.");
+          await reserve();
+        });
+    await reserve();
     if (action !== "ask")
       return author(db, owner, body, modules, (text) =>
         requestText(env.WATT_SETTINGS_KEY, owner, settings, text),

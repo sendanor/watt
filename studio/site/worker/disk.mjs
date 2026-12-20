@@ -30,7 +30,7 @@ export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
-export const maxDiskBytes = 512 * 1024;
+export const maxDiskBytes = 768 * 1024;
 export const maxSourceBytes = 256 * 1024;
 export function validateText(source) {
   check(
@@ -139,7 +139,7 @@ export async function commit(db, owner, { files, revision, directories, artifact
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
       fits,
-    "Disk limit is 128 files and 512 KiB plus 64 KiB for artifacts.",
+    "Disk limit is 128 files and 768 KiB plus 64 KiB for artifacts.",
   );
   const stmt =
     revision === 0

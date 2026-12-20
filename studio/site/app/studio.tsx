@@ -353,16 +353,27 @@ export default function Studio({
             (verb === "explain" && opts?.lines ? " (lines " + opts.lines + ")" : "") +
             " to OpenAI using " +
             disk.model +
-            "? API charges may apply.",
+            "?" +
+            (opts?.iterations && opts.iterations > 1
+              ? " Up to " + opts.iterations + " attempts in total. Retries can include the rejected draft."
+              : "") +
+            (opts?.session ? " Save progress in " + opts.session + "." : "") +
+            " API charges may apply.",
         )
       )
         return;
-      const response = await request<Draft>(
-        verb,
-        opts
-          ? { ...opts, revision: disk.revision }
-          : { question: args.join(" ") },
-      );
+      let response: Draft;
+      try {
+        response = await request<Draft>(
+          verb,
+          opts
+            ? { ...opts, revision: disk.revision }
+            : { question: args.join(" ") },
+        );
+      } finally {
+        // A reservation survives failed validation and interrupted requests.
+        if (opts?.session) await reload(path);
+      }
       print(raw, response.output);
       if (response.source) {
         setDraft(response);

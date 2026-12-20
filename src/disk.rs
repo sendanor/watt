@@ -317,6 +317,22 @@ impl Disk {
         bytes
     }
 
+    // A provider call cannot roll back with the shell. Commit its session
+    // separately, never carrying unrelated edits from an unfinished batch.
+    // Advance the expected digest to exactly what we wrote. A later
+    // concurrent writer must still trigger the normal stale-disk check.
+    pub(crate) fn checkpoint(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        ensure!(
+            !self.dirty,
+            "save pending disk edits before starting a session"
+        );
+        self.insert(name, data.to_vec())?;
+        self.clone().publish()?;
+        self.original = self.encode().last_chunk::<32>().copied();
+        self.dirty = false;
+        Ok(())
+    }
+
     pub fn publish(self) -> Result<()> {
         if !self.dirty {
             return Ok(());

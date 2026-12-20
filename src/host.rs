@@ -253,10 +253,11 @@ pub fn command(
     shell: bool,
     provider: Option<String>,
     child: Option<String>,
+    requests: u8,
 ) -> Result<u8> {
     let role = if shell { Role::Shell } else { Role::Plain };
     let grant = provider
-        .map(|p| ai::Grant::new(p, &workspace, shell, child))
+        .map(|p| ai::Grant::new(p, &workspace, shell, child, requests))
         .transpose()?;
     let (status, mount) = execute(path, args, workspace, role, grant)?;
     if status == 0 {
@@ -498,8 +499,8 @@ fn execute(
         crate::disk_wasi::install(&mut linker)?;
         loader::install(&mut linker, role)?;
     }
-    // Include the single provider wait in both the shell and child deadline.
-    let seconds = if store.data().ai.is_some() { 125 } else { 30 };
+    // Bound the wall clock by the host allowance, never by guest arguments.
+    let seconds = store.data().ai.as_ref().map_or(30, ai::Grant::seconds);
     let _cancel = deadline(&mut store, std::time::Duration::from_secs(seconds))?;
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;

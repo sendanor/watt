@@ -7,12 +7,15 @@ export function agentArgs(verb, args, resolve) {
     if (args.length !== 5 || port) throw Error("Invalid explanation request.");
     return { path: resolve(file), question, lines: range || undefined, json: format === "json", use: [] };
   }
-  const [file, task, checks, ...libraries] = args;
+  const [file, task, checks, limit, checkpoint, operation, ...libraries] = args;
   const path = resolve(file);
-  if (args.length < 3 || !/\.watt?$/.test(path)) throw Error("Choose a .watt or .wat file.");
+  if (args.length < 6 || !/\.watt?$/.test(path)) throw Error("Choose a .watt or .wat file.");
   const use = libraries.map((spec) => {
     const [name, ...pin] = spec.split("@");
     return [resolve(name), ...pin].join("@");
   });
-  return { path, question: task, suite: checks ? resolve(checks) : undefined, use };
+  return {
+    path, question: task, suite: checks ? resolve(checks) : undefined, use,
+    iterations: Number(limit), session: checkpoint ? resolve(checkpoint) : undefined, resume: operation === "resume",
+  };
 }

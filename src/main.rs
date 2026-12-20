@@ -165,6 +165,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut shell = false;
     let mut ai = None;
     let mut ai_command = None;
+    let mut requests = None;
     let mut guest_args = Vec::new();
     let mut output = None;
     let mut target = None;
@@ -220,6 +221,11 @@ fn cli(args: Vec<String>) -> Result<u8> {
             "--root" => root = Some(PathBuf::from(value()?)),
             "--wasi" if command == "run" && !wasi => wasi = true,
             "--allow-ai" if command == "run" && ai.is_none() => ai = Some(value()?),
+            "--ai-requests" if command == "run" => {
+                let limit: u8 = value()?.parse().context("expected --ai-requests 1..32")?;
+                ensure!((1..=32).contains(&limit), "expected --ai-requests 1..32");
+                requests = Some(limit);
+            }
             "--ai-command" if command == "run" && ai_command.is_none() => {
                 ai_command = Some(value()?)
             }
@@ -253,6 +259,10 @@ fn cli(args: Vec<String>) -> Result<u8> {
     }
     let path = input.context("missing input file")?;
     ensure!(
+        requests.is_none() || matches!(ai_command.as_deref(), Some("generate" | "optimize")),
+        "--ai-requests requires --ai-command generate or optimize"
+    );
+    ensure!(
         ai_command.is_none() || (shell && ai.is_some()),
         "--ai-command requires --shell and --allow-ai"
     );
@@ -274,7 +284,15 @@ fn cli(args: Vec<String>) -> Result<u8> {
             Some(image) => host::Workspace::Image(disk::Disk::open(&image)?),
             None => host::Workspace::Host(root.as_deref()),
         };
-        return host::command(&path, &guest_args, workspace, shell, ai, ai_command);
+        return host::command(
+            &path,
+            &guest_args,
+            workspace,
+            shell,
+            ai,
+            ai_command,
+            requests.unwrap_or(1),
+        );
     }
     if let Some(image) = image {
         ensure!(

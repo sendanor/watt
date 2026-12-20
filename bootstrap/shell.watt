@@ -365,8 +365,8 @@
     "disk cat\00 FILE\0a\0aRead one source file in Studio.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
     "explain\00 [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a\0aExplain saved text without compiling or editing it. The host must authorize the provider. A local MCP port must match the host grant.\0a\0aExample\0a  watt explain main.watt --lines 2-5\0a\00"
     "index\00 [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]\0a\0aList saved sources or check up to 64 selected files. Include all imports. JSON includes full source and acceptance rules.\0a\0aExample\0a  watt index main.watt --json\0a\00"
-    "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aPreview a tested program at an unused path. Repeat --use FILE[@SHA256] to select libraries.\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
-    "optimize\00 [FILE] [--use FILE] [--suite FILE]\0a\0aPreview a candidate against the original tests. Repeat --use FILE[@SHA256] to select libraries.\0a\0aExample\0a  watt optimize main.watt\0a\00"
+    "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aPreview a tested program at an unused path. Repeat --use FILE[@SHA256] to select libraries.\0a  --iterations N (1..32, default 1)  --session FILE.json [--resume]\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
+    "optimize\00 [FILE] [--use FILE] [--suite FILE]\0a\0aPreview a candidate against the original tests. Repeat --use FILE[@SHA256] to select libraries.\0a  --iterations N (1..32, default 1)  --session FILE.json [--resume]\0a\0aExample\0a  watt optimize main.watt\0a\00"
     "help\00 [COMMAND]\0a\0aShow help without executing a command. Flags after -- belong to the child.\0a\0aExample\0a  watt help run\0a\00"
     "exec\00 COMMAND.wasm [ARGS...]\0a\0aRun a WASI command when the host permits it.\0a\0aExample\0a  watt exec hello.wasm\0a\00"
     "pwd\00\0a\0aPrint the current directory.\0a\00"
@@ -690,15 +690,33 @@
   (data (i32.const 18720) "--output\00")
   (data (i32.const 18730) "--use\00")
 
-  ;; Both hosts receive one canonical request. The launch table holds
-  ;; verb, output, task, optional suite and up to eight library paths.
+  (data (i32.const 18740) "--iterations\00")
+  (data (i32.const 18760) "--session\00")
+  (data (i32.const 18770) "--resume\00")
+  (data (i32.const 18780) "1\00start\00resume\00")
+
+  ;; Reject malformed limits before the host presents a consent dialog.
+  ;; The maximum bounds guest work independently of the provider grant.
+  (func $iteration_limit (param $p i32) (local $n i32) (local $digit i32)
+    (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 48)) (then (call $usage)))
+    (loop $digits
+      (local.set $digit (i32.sub (i32.load8_u (local.get $p)) (i32.const 48)))
+      (if (i32.gt_u (local.get $digit) (i32.const 9)) (then (call $usage)))
+      (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (local.get $digit)))
+      (if (i32.gt_u (local.get $n) (i32.const 32)) (then (call $usage)))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $digits (i32.load8_u (local.get $p)))))
+
+  ;; Both hosts receive one canonical request. Use bytes 19000..19059
+  ;; for seven fixed arguments followed by up to eight library paths.
   ;; Joining task words in the expression buffer replaces each original
   ;; terminator with one space. The input bound therefore still applies.
   (func $author_command (param $verb i32) (param $count i32) (param $args i32)
     (local $new i32) (local $file i32) (local $suite i32) (local $plain i32)
     (local $arg i32) (local $value i32) (local $end i32) (local $size i32) (local $next i32)
+    (local $iterations i32) (local $session_file i32) (local $resume i32)
     (local.set $new (call $same (local.get $verb) (i32.const 18700)))
-    (local.set $next (i32.const 6016))
+    (local.set $next (i32.const 19028))
     (local.set $end (i32.const 20000))
     (block $done
       (loop $more
@@ -724,6 +742,11 @@
             (br $more)))
         (if (call $same (local.get $arg) (i32.const 11888))
           (then (local.set $plain (i32.const 1)) (br $more)))
+        (if (call $same (local.get $arg) (i32.const 18770))
+          (then
+            (if (local.get $resume) (then (call $usage)))
+            (local.set $resume (i32.const 1))
+            (br $more)))
         (local.set $value (call $attached_value (local.get $arg)))
         (if (i32.eqz (local.get $value))
           (then
@@ -733,9 +756,20 @@
             (local.set $args (i32.add (local.get $args) (i32.const 4)))
             (local.set $count (i32.sub (local.get $count) (i32.const 1)))))
         (if (i32.eqz (i32.load8_u (local.get $value))) (then (call $usage)))
+        (if (call $same (local.get $arg) (i32.const 18740))
+          (then
+            (if (local.get $iterations) (then (call $usage)))
+            (call $iteration_limit (local.get $value))
+            (local.set $iterations (local.get $value))
+            (br $more)))
+        (if (call $same (local.get $arg) (i32.const 18760))
+          (then
+            (if (local.get $session_file) (then (call $usage)))
+            (local.set $session_file (local.get $value))
+            (br $more)))
         (if (call $same (local.get $arg) (i32.const 18730))
           (then
-            (if (i32.ge_u (local.get $next) (i32.const 6048)) (then (call $usage)))
+            (if (i32.ge_u (local.get $next) (i32.const 19060)) (then (call $usage)))
             (i32.store (local.get $next) (local.get $value))
             (local.set $next (i32.add (local.get $next) (i32.const 4)))
             (br $more)))
@@ -752,11 +786,15 @@
     (if (i32.and (local.get $new) (i32.or (i32.eqz (local.get $file)) (i32.eq (local.get $end) (i32.const 20000))))
       (then (call $usage)))
     (i32.store8 (local.get $end) (i32.const 0))
-    (i32.store (i32.const 6000) (local.get $verb))
-    (i32.store (i32.const 6004) (select (local.get $file) (global.get $current) (local.get $file)))
-    (i32.store (i32.const 6008) (i32.const 20000))
-    (i32.store (i32.const 6012) (select (local.get $suite) (i32.const 18607) (local.get $suite)))
-    (call $invoke (i32.const 3) (i32.shr_u (i32.sub (local.get $next) (i32.const 6000)) (i32.const 2)) (i32.const 6000)))
+    (i32.store (i32.const 19000) (local.get $verb))
+    (i32.store (i32.const 19004) (select (local.get $file) (global.get $current) (local.get $file)))
+    (i32.store (i32.const 19008) (i32.const 20000))
+    (i32.store (i32.const 19012) (select (local.get $suite) (i32.const 18607) (local.get $suite)))
+    (if (i32.and (local.get $resume) (i32.eqz (local.get $session_file))) (then (call $usage)))
+    (i32.store (i32.const 19016) (select (local.get $iterations) (i32.const 18780) (local.get $iterations)))
+    (i32.store (i32.const 19020) (select (local.get $session_file) (i32.const 18607) (local.get $session_file)))
+    (i32.store (i32.const 19024) (select (i32.const 18788) (i32.const 18782) (local.get $resume)))
+    (call $invoke (i32.const 3) (i32.shr_u (i32.sub (local.get $next) (i32.const 19000)) (i32.const 2)) (i32.const 19000)))
 
   ;; The host binds a provider or an approved loopback MCP endpoint.
   ;; The guest supplies only the selected path, range, question, output

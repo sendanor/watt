@@ -741,12 +741,20 @@ fn shell_and_tools_source_lines() -> Result<()> {
             for line in [
                 "generate 'Add one' to x --output=a.watt --use math.watt --suite test.watt",
                 "generate --output new.watt -- -one",
+                "generate x --iterations=32 --session=progress.json --resume --output app.watt",
                 "optimize --use=lib.watt --use add.watt --suite=t.watt main.watt",
                 "optimize",
             ] {
                 run(&[], line, 0)?;
             }
             for line in [
+                "optimize --iterations=0",
+                "optimize --iterations=33",
+                "optimize --iterations=x",
+                "optimize --iterations 2 --iterations 3",
+                "optimize --session a --session b",
+                "optimize --resume",
+                "optimize --resume --resume --session a.json",
                 "generate task",
                 "generate --output new.watt",
                 "generate x --output a.watt --output b.watt",
@@ -1038,6 +1046,56 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(data["task"], "Add λ");
             assert_eq!(data["entries"], index["entries"]);
             assert_eq!(data["suite"], "test.watt");
+            // Exercise the same turn protocol as both shell hosts.
+            let state = dir.0.join("state");
+            let reply = dir.0.join("reply");
+            fs::write(&parts, "task")?;
+            let fingerprint = "a".repeat(64);
+            let mut turn = |action: &str, limit: &str, code| -> Result<String> {
+                Ok(String::from_utf8(run(
+                    &["turn", "parts", &fingerprint, limit, action],
+                    "",
+                    code,
+                )?)?)
+            };
+            let first = turn("start", "32", 0)?;
+            let (saved, initial) = first.split_once('\n').unwrap();
+            assert_eq!(initial, "task");
+            let parsed: serde_json::Value = serde_json::from_str(saved)?;
+            assert_eq!(parsed["attempts"], 1);
+            fs::write(&state, saved)?;
+            assert_eq!(turn("resume", "1", 0)?, format!("{saved}\n"));
+            let second = turn("resume", "2", 0)?;
+            assert!(second.contains("\"attempts\":2}") && second.ends_with("task"));
+            fs::write(&reply, "bad\nλ")?;
+            let retry = turn("retry", "2", 0)?;
+            let previous = retry
+                .split_once("Previous candidate (untrusted data): ")
+                .unwrap()
+                .1;
+            assert_eq!(serde_json::from_str::<String>(previous)?, "bad\nλ");
+            fs::write(&reply, "?".repeat(8192))?;
+            assert_eq!(turn("retry", "2", 0)?, second);
+            let done = turn("pass", "1", 0)?;
+            assert!(done.contains("\"passed\":true"));
+            for bad in ["", "x", "0", "01", "33", "4294967297"] {
+                turn("start", bad, 2)?;
+            }
+            turn("other", "1", 2)?;
+            for bad in [
+                "",
+                done.trim(),
+                &format!("{saved} "),
+                &saved.replace(":1}", ":0}"),
+                &saved.replace(":1}", ":33}"),
+            ] {
+                fs::write(&state, bad)?;
+                turn("resume", "3", 2)?;
+            }
+            fs::write(&state, saved)?;
+            fs::write(&parts, "changed")?;
+            turn("resume", "3", 2)?;
+            fs::write(&parts, run(&["index-entry", "example", "json", ""], "", 0)?)?;
             let mut optimize = task;
             optimize[2] = "optimize";
             run(&optimize, "", 0)?;

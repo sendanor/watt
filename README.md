@@ -248,6 +248,8 @@ watt optimize main.watt
 
 Review the selected files before confirming. Studio runs the tests and shows a draft for you to save or discard. An optimization must pass the original tests. The byte counts compare module sizes. Use a benchmark to measure speed.
 
+The default is one request. To let the model correct a rejected draft, use `watt optimize main.watt --iterations 2 --session work.json`. Read [how to resume](bootstrap/ai.md#retry-a-rejected-draft) before increasing the limit. Each model call can incur charges.
+
 The [virtual shell](bootstrap/ai.md#preview-a-tested-program) supports the same commands. You can inspect the exact request locally with `echo` and no API key.
 
 ## Preview an agent edit offline

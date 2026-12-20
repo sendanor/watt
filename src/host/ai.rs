@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc,
 };
 use wasmtime::Caller;
@@ -42,7 +42,7 @@ pub(super) struct Grant {
     provider: String,
     child: Option<(String, [u8; 32])>,
     builtin: Option<String>,
-    spent: Arc<AtomicBool>,
+    remaining: Arc<AtomicU8>,
 }
 
 impl Grant {
@@ -51,6 +51,7 @@ impl Grant {
         workspace: &Workspace<'_>,
         shell: bool,
         child: Option<String>,
+        requests: u8,
     ) -> Result<Self> {
         let builtin = child
             .clone()
@@ -72,8 +73,34 @@ impl Grant {
             provider,
             child,
             builtin,
-            spent: Arc::default(),
+            remaining: Arc::new(AtomicU8::new(requests)),
         })
+    }
+
+    pub(super) fn seconds(&self) -> u64 {
+        30 + 95 * u64::from(self.remaining.load(Ordering::Relaxed))
+    }
+
+    fn reserve(&self) -> bool {
+        self.remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    // Only the fingerprint crosses into WATT. Never include a key, a
+    // token or a user-controlled file in the transport identity.
+    pub(super) fn identity(&self, verb: &str) -> Result<String> {
+        ensure!(
+            self.builtin.as_deref() == Some(verb),
+            "use --ai-command {verb} for this request"
+        );
+        let model = std::env::var("WATT_MODEL").ok();
+        let base = std::env::var("WATT_OPENAI_BASE_URL").ok();
+        let api = std::env::var("WATT_OPENAI_API").ok();
+        let settings = serde_json::json!([self.provider, model, base, api]);
+        Ok(format!("{:x}", Sha256::digest(settings.to_string())))
     }
 
     pub(super) fn explain(
@@ -102,28 +129,27 @@ impl Grant {
             ensure!(port.is_empty(), "--mcp-port requires --allow-ai mcp");
             prompt
         };
+        ensure!(self.reserve(), "AI request budget exhausted");
         self.send(input)
     }
 
-    pub(super) fn preview(&self, verb: &str, prompt: &str) -> Result<Option<String>> {
-        ensure!(
-            self.builtin.as_deref() == Some(verb),
-            "use --ai-command {verb} for this request"
-        );
+    pub(super) fn preview(
+        &self,
+        prompt: &str,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<String>> {
         ensure!(prompt.len() <= MAX_INPUT, "authoring request too large");
-        let reply = self.send(prompt)?;
+        ensure!(self.reserve(), "AI request budget exhausted");
         if self.provider == "echo" {
-            println!("{reply}");
+            println!("{prompt}");
             return Ok(None);
         }
-        Ok(Some(reply))
+        // A failed or interrupted transport may have consumed the request.
+        save()?;
+        Ok(Some(self.send(prompt)?))
     }
 
     fn send(&self, input: &str) -> Result<String> {
-        ensure!(
-            !self.spent.swap(true, Ordering::Relaxed),
-            "AI request budget exhausted"
-        );
         let reply = request(&self.provider, input)?;
         ensure!(reply.len() <= MAX_OUTPUT, "AI response too large");
         Ok(String::from_utf8(reply)?)
@@ -165,7 +191,7 @@ pub(super) fn generate(
     let Ok(prompt) = std::str::from_utf8(&bytes[input..input + length]) else {
         return Ok(-1);
     };
-    if grant.spent.swap(true, Ordering::Relaxed) {
+    if !grant.reserve() {
         return Ok(-3);
     }
     let Ok(reply) = request(&grant.provider, prompt) else {

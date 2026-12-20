@@ -149,7 +149,7 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     (
       await post({
         action: "install",
-        entries: [["too.watt", "x".repeat(524288)]],
+        entries: [["too.watt", "x".repeat(768 * 1024)]],
       })
     ).error,
     "Request too large.",
@@ -413,7 +413,10 @@ test("profile binding, erasure and account isolation", async () => {
   assert((await post({ action: "workspace" })).revision > 0);
 });
 
-test("atomic user and global quotas, with independent compute and AI windows", async () => {
+test("atomic user and global quotas, with independent compute and AI windows", async (t) => {
+  // The host and the test reservations must observe the same minute even
+  // if the request loop crosses a real wall-clock boundary.
+  t.mock.method(Date, "now", () => 120100);
   db.exec("DELETE FROM limits");
   const calls = await Promise.all(
     Array.from({ length: 6 }, () => allowed(env.DB, "a", "ai", 100)),
@@ -931,11 +934,16 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
     "src/main.watt",
   );
   assert.match((await cmd("explain 'unfinished")).error, /quoted/);
+  const [, ...resume] = (await cmd("optimize --iterations=2 --session work.json --resume")).intent;
+  assert.deepEqual(agentArgs("optimize", resume, resolve), {
+    path: "src/main.watt", question: "", suite: undefined, use: [],
+    iterations: 2, session: "src/work.json", resume: true,
+  });
   assert((await cmd("generate x --output a.watt --output b.watt")).error);
   assert((await cmd("optimize --suite a.watt --suite b.watt")).error);
   assert.throws(() => agentArgs("generate", ["a.txt", "task", ""], resolve));
   const options = (await cmd("generate Make a sum --use=a.watt@123 --use b.watt --output=sum.watt")).intent;
-  assert.deepEqual(options, ["generate", "sum.watt", "Make a sum", "", "a.watt@123", "b.watt"]);
+  assert.deepEqual(options, ["generate", "sum.watt", "Make a sum", "", "1", "", "start", "a.watt@123", "b.watt"]);
   assert.deepEqual(agentArgs(options[0], options.slice(1), resolve).use, ["src/a.watt@123", "src/b.watt"]);
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
@@ -1070,7 +1078,7 @@ test("previously pinned tools retain only the original two compiler grants", () 
     [3, ["explain", "main.watt", "1", "", "json", ""]],
   ]);
   assert.deepEqual(plan("generate Sum --output=s.watt").calls, [
-    [3, ["generate", "s.watt", "Sum", ""]],
+    [3, ["generate", "s.watt", "Sum", "", "1", "", "start"]],
   ]);
   profile.shell = oldShell;
   profile.repl = true;
@@ -1337,6 +1345,127 @@ test("WATT previews pin libraries, compile only named inputs and fail before sen
   await assert.rejects(preview({}, linked));
   assert.match((await preview({ use: ["add.watt"] }, linked)).output, /PASS/);
   assert.equal((await snapshot(env.DB, owner)).revision, 0);
+});
+
+test("every WATT turn up to 32 binds the model, seals success and stops at the limit", async () => {
+  const identity = "a".repeat(64);
+  const prompt = "Keep sum λ";
+  const key = await digest(prompt + identity);
+  const step = (operation, state, provider = identity) =>
+    executeWasi(modules.source,
+      ["source.wasm", "turn", "prompt", provider, "32", operation],
+      { prompt, state, reply: "(broken)" }, "",
+    ).output.split("\n");
+  let [state, request] = step("start", "");
+  assert.equal(request, prompt);
+  for (let attempts = 1; attempts <= 32; attempts++) {
+    assert.deepEqual(JSON.parse(state), { key, attempts });
+    assert.throws(() => step("resume", state, "b".repeat(64)), /STALE_SESSION/);
+    const [finished, none] = step("pass", state);
+    assert.deepEqual(JSON.parse(finished), { key, attempts, passed: true });
+    assert.equal(none, "");
+    assert.throws(() => step("resume", finished), /STALE_SESSION/);
+    const [saved, resumed] = step("resume", state);
+    const [next, retry] = step("retry", state);
+    assert.equal(saved, next);
+    assert(!resumed.includes("(broken)"));
+    assert.equal(retry.includes("(broken)"), attempts < 32);
+    if (attempts === 32) {
+      assert.equal(next, state);
+      assert.equal(retry, "");
+      assert.equal(resumed, "");
+    }
+    state = next;
+  }
+});
+
+test("WATT retries only rejected drafts and resumes only the exact pending request", async () => {
+  const owner = "iterations", session = "work.json";
+  const initial = await snapshot(env.DB, owner);
+  const good = initial.files["main.watt"];
+  const bad = good.replace("i32.mul", "i32.add");
+  const calls = [];
+  const run = (options = {}, reply = good, model = "example") =>
+    author(env.DB, owner, {
+      revision: 0, action: "optimize", path: "main.watt", ...options,
+    }, modules, async (prompt) => {
+      calls.push(prompt);
+      return typeof reply === "function" ? reply() : reply;
+    }, model);
+  // A full first prompt must not be truncated to make room for a retry.
+  let sent = 0;
+  await assert.rejects(author(env.DB, owner, {
+    action: "generate", path: "sum.watt", revision: 0, iterations: 2, question: "x".repeat(7800),
+  }, modules, async () => { sent++; return "(broken)"; }), /8 KiB/);
+  assert.equal(sent, 1);
+  const resumed = { revision: 1, session, resume: true, iterations: 2 };
+  for (const options of [{iterations: 0}, {iterations: 33}, {iterations: "2"}, {resume: true},
+    {session: "main.watt"}, {session: "no/progress.json"}, {session, resume: true}])
+    await assert.rejects(run(options));
+  assert.equal(calls.length, 0);
+  await assert.rejects(run({session}, bad), /rejected by tests/);
+  const first = await snapshot(env.DB, owner);
+  assert.deepEqual(first.files, initial.files);
+  const checkpoint = JSON.parse(atob(first.artifacts[session]));
+  assert.equal(checkpoint.attempts, 1);
+  assert.deepEqual(Object.keys(checkpoint), ["key", "attempts"]);
+  assert.equal(first.revision, 1);
+  await assert.rejects(run({...resumed, resume:false}), /new session/);
+  await assert.rejects(run({...resumed, iterations:1}), /BUDGET_EXHAUSTED/);
+  await assert.rejects(run({...resumed, question:"Other task"}), /STALE_SESSION/);
+  await assert.rejects(run(resumed, good, "other-model"), /STALE_SESSION/);
+  assert.equal(calls.length, 1);
+  const preview = await run(resumed);
+  assert.match(calls[1], /previous attempt/);
+  assert(!calls[1].includes(checkpoint.key));
+  assert.equal(preview.attempts, 2);
+  assert.equal(preview.revision, 3);
+  assert.equal(preview.source, good);
+  await assert.rejects(run({...resumed, iterations:3, revision:3}), /STALE_SESSION/);
+  const after = await snapshot(env.DB, owner);
+  assert(JSON.parse(atob(after.artifacts[session])).passed);
+  assert.deepEqual(after.files, initial.files);
+  assert.deepEqual((await snapshot(env.DB, "other-account")).artifacts, undefined);
+  const retry = await run({revision:3, iterations:3}, () => calls.length === 3 ? bad : good);
+  assert.equal(retry.attempts, 2);
+  assert.match(calls[3], /Previous candidate .*i32.add/);
+  assert.deepEqual(await snapshot(env.DB, owner), after);
+  await assert.rejects(run({revision:3, iterations:3, session:"interrupt.json"}, () => {
+    throw Error("Provider interrupted");
+  }), /interrupted/);
+  assert.equal(calls.length,5);
+  assert.equal((await snapshot(env.DB, owner)).revision,4);
+  await assert.rejects(run({revision:4, iterations:2, session:"race.json"}, async () => {
+    await post({action:"write_source", revision:5, path:"main.watt",source:"(module)"},owner);
+    return bad;
+  }), /Disk changed/);
+  assert.equal(calls.length,6);
+  assert.equal((await snapshot(env.DB,owner)).files["main.watt"],"(module)");
+});
+
+test("each Studio retry checks the credential and consumes its own quota", async (t) => {
+  t.mock.method(Date, "now", () => 120100);
+  const user = "turn-reserve", original = globalThis.fetch;
+  const act = (action, params = {}) => post({ action, revision:0, ...params }, user);
+  await act("configure", {key:"sk-"+"synthetic-".repeat(4),accepted:true});
+  const args = {path:"main.watt",iterations:5};
+  let calls = 0;
+  try {
+    globalThis.fetch = async () => {
+      calls++;
+      if (calls === 4) await act("forget");
+      return Response.json({status:"completed",output:[
+        {type:"message",role:"assistant",content:[{type:"output_text",text:"(broken)"}]},
+      ]});
+    };
+    assert.match((await act("optimize",args)).error,/AI command limit/);
+    assert.equal(calls,3);
+    db.exec("DELETE FROM limits");
+    assert.match((await act("optimize",args)).error,/Settings changed/);
+    assert.equal(calls,4);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("profile agents explain unfinished excerpts, test drafts, preserve files and withhold settings from MCP", async () => {
@@ -2490,7 +2619,7 @@ test("query selects a unique folded operand by export, sign and position", async
 test("compiled tools and workspace bytes have independent limits and commit together", async () => {
   const owner = "profile-limits";
   const chunk = "ä".repeat(127 * 1024);
-  const files = { "first.watt": chunk, "second.watt": chunk };
+  const files = { "first.watt": chunk, "second.watt": chunk, "third.watt": chunk };
   const toolset = { compiler: "a".repeat(127 * 1024) };
   const save = (disk) => commit(env.DB, owner, disk);
   assert.equal(
@@ -2503,11 +2632,11 @@ test("compiled tools and workspace bytes have independent limits and commit toge
     /Toolset exceeds/,
   );
   await assert.rejects(
-    save({ ...before, files: { ...files, "over.watt": "x".repeat(4 * 1024) } }),
+    save({ ...before, files: { ...files, "over.watt": "x".repeat(6 * 1024) } }),
     /Disk limit/,
   );
   await assert.rejects(
-    save({ ...before, artifacts: { "big.wasm": "A".repeat(69 * 1024) } }),
+    save({ ...before, artifacts: { "big.wasm": "A".repeat(71 * 1024) } }),
     /Disk limit/,
   );
   assert.deepEqual(await snapshot(env.DB, owner), before);
