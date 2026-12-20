@@ -2,6 +2,7 @@
 //! The Worker creates a new interpreter instance per request. No host imports.
 mod candidate;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, Val};
 
 thread_local! {
@@ -10,7 +11,7 @@ thread_local! {
 }
 
 // The host fills this allocation with production Wasm, optional test Wasm,
-// then a UTF-8 call. No resizing between returning the pointer and execute.
+// then a UTF-8 call or a measured copy. No resizing between returning the pointer and execute.
 #[no_mangle]
 pub extern "C" fn prepare(size: usize) -> *mut u8 {
     assert!(size <= 1024 * 1024);
@@ -21,15 +22,64 @@ pub extern "C" fn prepare(size: usize) -> *mut u8 {
 }
 
 #[no_mangle]
-pub extern "C" fn execute(module: usize, tests: usize) -> usize {
-    let result = INPUT.with_borrow(|bytes| {
+pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize {
+    let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let (source, rest) = bytes.split_at(module);
         let (suite, command) = rest.split_at(tests);
-        run(
-            source,
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module = Module::new(&engine, source)?;
+        let mut hits = BTreeMap::new();
+        let actual = run(
+            &engine,
+            &module,
             suite,
             std::str::from_utf8(command).unwrap_or_default(),
-        )
+            &mut hits,
+        )?;
+        if !coverage {
+            return Ok(actual);
+        }
+        let copy = Module::new(&engine, command)?;
+        // Ignore lookalike exports already present in the production module.
+        let used: BTreeSet<_> = module
+            .exports()
+            .filter_map(|e| {
+                let (suffix, _) = e.name().strip_prefix("__watt")?.split_once('_')?;
+                suffix.bytes().all(|c| c == b'x').then_some(suffix.len())
+            })
+            .collect();
+        let mut suffix = 0;
+        while used.contains(&suffix) {
+            suffix += 1;
+        }
+        let prefix = format!("__watt{}_coverage_", "x".repeat(suffix));
+        for export in copy.exports() {
+            if let Some(line) = export.name().strip_prefix(&prefix) {
+                let n = line.parse::<u32>()?;
+                if n == 0 || n.to_string() != line || hits.len() >= 16384 {
+                    return Err("Invalid coverage probe".into());
+                }
+                hits.insert(n, (export.name().to_owned(), false));
+            }
+        }
+        if suite.is_empty() || hits.is_empty() {
+            return Err("Missing coverage probes or suite".into());
+        }
+        let measured = run(&engine, &copy, suite, "", &mut hits)?;
+        if measured != actual {
+            return Err("Instrumented results differ".into());
+        }
+        let total = hits.len();
+        let missing: Vec<_> = hits
+            .into_iter()
+            .filter_map(|(line, (_, hit))| (!hit).then_some(line))
+            .collect();
+        let covered = total - missing.len();
+        Ok(format!(
+            "PASS coverage {covered}/{total} lines, missing {missing:?}\n{actual}"
+        ))
     });
     OUTPUT.with_borrow_mut(|out| {
         *out = result.unwrap_or_else(|e| format!("Error: {e}"));
@@ -42,11 +92,13 @@ pub extern "C" fn output() -> *const u8 {
     OUTPUT.with_borrow(|out| out.as_ptr())
 }
 
-fn run(source: &[u8], suite: &[u8], command: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
-    let module = Module::new(&engine, source)?;
+fn run(
+    engine: &Engine,
+    module: &Module,
+    suite: &[u8],
+    command: &str,
+    hits: &mut BTreeMap<u32, (String, bool)>,
+) -> Result<String, Box<dyn std::error::Error>> {
     // Reuse compiled code only. A case must never inherit globals, memory,
     // tables or suite state. Keep one fuel budget across all cases.
     let fresh = |fuel| -> Result<_, Box<dyn std::error::Error>> {
@@ -57,18 +109,18 @@ fn run(source: &[u8], suite: &[u8], command: &str) -> Result<String, Box<dyn std
             .memories(2)
             .tables(2)
             .build();
-        let mut store = Store::new(&engine, limits);
+        let mut store = Store::new(engine, limits);
         store.limiter(|limits| limits);
         store.set_fuel(fuel)?;
-        let linker = Linker::new(&engine);
+        let linker = Linker::new(engine);
         let instance = linker
-            .instantiate(&mut store, &module)?
+            .instantiate(&mut store, module)?
             .ensure_no_start(&mut store)?;
         Ok((store, instance, linker))
     };
     let mut fuel = 2_000_000;
     if !suite.is_empty() {
-        let tests = Module::new(&engine, suite)?;
+        let tests = Module::new(engine, suite)?;
         let mut lines = vec![];
         for export in tests.exports() {
             let name = export.name();
@@ -81,12 +133,26 @@ fn run(source: &[u8], suite: &[u8], command: &str) -> Result<String, Box<dyn std
                 .instantiate(&mut store, &tests)?
                 .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
-            let verdict = if check.call(&mut store, ())? == 1 {
-                "PASS"
-            } else {
-                "FAIL"
+            let verdict = match check.call(&mut store, ())? {
+                1 => "PASS",
+                0 => "FAIL",
+                _ => return Err("Invalid test result".into()),
             };
-            fuel = store.get_fuel()?;
+            // Host-side global reads also consume the bounded case budget.
+            fuel = store
+                .get_fuel()?
+                .checked_sub(hits.len() as u64)
+                .ok_or("Coverage limit exceeded")?;
+            for (name, hit) in hits.values_mut() {
+                let flag = instance
+                    .get_global(&store, name)
+                    .ok_or("Missing line probe")?;
+                match flag.get(&store) {
+                    Val::I32(1) => *hit = true,
+                    Val::I32(0) => (),
+                    _ => return Err("Invalid line probe".into()),
+                }
+            }
             lines.push(format!("{verdict} {name}"));
         }
         if lines.is_empty() {

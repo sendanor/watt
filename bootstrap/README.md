@@ -27,12 +27,13 @@ The last command prints `Hello world!` and a newline.
 ## Guest commands
 
 - `build SOURCE -o MODULE.wasm` emits production code.
+- `cover SOURCE -o COPY.wasm` adds [line probes](compatibility.md#line-coverage) for the test runner. For a complete measurement, use `test SOURCE --coverage` in the shell.
 - `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON] [--suite FILE]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
 - A [standalone test source](../examples/agent/checks.watt) declares an interface and a test suite. Use the same extraction command without `--module`. In either shell, `test checks.watt --impl math.watt` builds both inputs temporarily and runs only the external tests.
 
 Use `--suite checks.watt` after the output options to [combine tests](compatibility.md#combined-tests) from the entry and an independent suite. Inputs share the source and token arenas. The compiler finishes the production module before reusing the function table for the external interface. During extraction, two unused section buffers hold the case index and temporary ID input. Neither enters the output.
 
-Both commands require exactly this argument order. Use workspace-relative paths or absolute paths under `/home/`. Command arguments reject empty components, `.` and `..`. The compiler reads the source and checks test declarations before opening the output. Use distinct regular files. Native directory writes truncate the output in place. Disk mode publishes changes only on success. A normal return succeeds. Errors go to stderr with exit status 2. Source diagnostics use zero-based byte offsets.
+The compiler requires exactly this argument order. Use workspace-relative paths or absolute paths under `/home/`. Command arguments reject empty components, `.` and `..`. The compiler reads the source and checks test declarations before opening the output. Use distinct regular files. Native directory writes truncate the output in place. Disk mode publishes changes only on success. A normal return succeeds. Errors go to stderr with exit status 2. Source diagnostics use zero-based byte offsets.
 
 ## Supported input
 
@@ -54,6 +55,6 @@ Commands explicitly launched with `--allow-ai` can import [one host text functio
 
 ## Acceptance checks
 
-The bootstrap script uses an empty tool search path for guest rebuilds. WABT validates compiler generations and fixture binaries. Node checks compiler imports and exports, runs every square suite against targets from every generation, and independently rebuilds C3 with Node’s WASI host. The Node check caps transfers at 257 bytes to exercise short reads and writes. All 16 generation pairs must produce 1, 1 and 0 for the two correct implementations and the mutant. The same malformed sources must fail across generations. Cargo integration tests also edit the compiler source, check output changes and exercise argument boundaries, workspace isolation, resource limits and test extraction.
+The bootstrap script uses an empty tool search path for guest rebuilds. WABT validates compiler generations and fixture binaries. Node checks compiler imports and exports, runs every square suite against targets from every generation, and independently rebuilds C3 with Node’s WASI host. It also uses the instrumented compiler to reproduce C3 and the instrumented copy byte for byte. The Node check caps transfers at 257 bytes to exercise short reads and writes. All 16 generation pairs must produce 1, 1 and 0 for the two correct implementations and the mutant. The same malformed sources must fail across generations. Cargo integration tests also edit the compiler source, check output changes and exercise argument boundaries, workspace isolation, resource limits and test extraction.
 
 The byte comparison demonstrates reproducibility for these inputs. It does not prove compiler correctness. See the [MVP 2 disk workflow](mvp2.md) for persistent storage and the guest shell and tools.

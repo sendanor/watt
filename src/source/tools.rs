@@ -564,7 +564,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                 let (_, tests) = super::dependencies(&expanded.text)?;
                 let mut scratch = disk.clone();
                 scratch.insert(file, expanded.text.into_bytes())?;
-                host::typed(scratch, file, tests)?;
+                host::typed(scratch, file, host::TypedCommand::Build { tests })?;
                 if write {
                     disk.publish()?;
                 }

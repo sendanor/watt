@@ -158,6 +158,31 @@ fn compiler_source_lines() -> Result<()> {
     let build = ["build", "input.watt", "-o", "output.wasm"];
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     run(SOURCE, &build, 0, Host::Normal)?;
+    let cover = ["cover", "input.watt", "-o", "output.wasm"];
+    run(
+        &format!(
+            r#"(module (func (export "__watt{}_reserved") nop))"#,
+            "x".repeat(4097)
+        ),
+        &cover,
+        0,
+        Host::Normal,
+    )?;
+    run("(module (memory 1))", &cover, 2, Host::Normal)?;
+    run(
+        r#"(module (func (export "__wattx_coverage_3") (export "__watt_any")
+        (export "__watty") (export "__watt") (export "a")
+        (block (br_table 0 (i32.const 0)))))"#,
+        &cover,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        include_str!("../examples/types/branches.watt"),
+        &cover,
+        0,
+        Host::Normal,
+    )?;
     let external = include_str!("../examples/agent/checks.watt");
     run(external, &tests, 0, Host::Normal)?;
     run(external, &build, 2, Host::Normal)?;
@@ -273,6 +298,7 @@ fn compiler_source_lines() -> Result<()> {
         include_str!("../examples/types/immutable.watt"),
     ] {
         run(source, &build, 0, Host::Normal)?;
+        run(source, &cover, 0, Host::Normal)?;
     }
     fs::write(
         dir.0.join("interfaces.watt"),
@@ -477,6 +503,7 @@ fn compiler_source_lines() -> Result<()> {
         (func (export "main") (result i32) (test (args) (expect 8))
             i32.const 3 call $double i32.const 2 call $add))"#;
     run(linked, &build, 0, Host::Normal)?;
+    run(linked, &cover, 0, Host::Normal)?;
     run(linked, &tests, 0, Host::Normal)?;
     report("compiler.watt", SOURCE, &missing, lines.len());
     Ok(())
@@ -589,6 +616,18 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["exec", "x", "--", "-h"], "", 0)?;
             run(&["exit", "wrong"], "", 2)?;
             run(&["--compiler", "dev.wasm", "test", "x"], "", 0)?;
+            run(
+                &[],
+                "test a --coverage cov0.wasm cov1.wasm\ntest x --coverage --impl src\n",
+                0,
+            )?;
+            run(&["test", "a", "--coverage", "--coverage"], "", 2)?;
+            run(&["test", "a", "--coverage", "--target", "a.wasm"], "", 2)?;
+            run(
+                &["test", "a", "--coverage", "--emit-wasm", "-o", "b.wasm"],
+                "",
+                2,
+            )?;
             run(&["--compiler", "dev.wasm"], "", 2)?;
             run(&["--compiler", "dev.wasm", "exec"], "", 2)?;
             run(&["run", "a.wasm"], "", 1)?;

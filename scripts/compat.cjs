@@ -10,6 +10,30 @@ const load = name => new Module(read(name + ".wasm"))
 const hash = name => createHash("sha256").update(read(name + ".wasm")).digest("hex")
 const stages = ["c0", "c3"]
 
+// Measure typed control flow and a linked entry with an independent engine.
+// Each C0 case receives a fresh target. Library lines belong to their own file.
+for (const [name, lines] of [
+  ["branches", [9, 10, 11, 14, 15]],
+  ["generics", [12, 22, 23, 24, 25, 26, 27, 28]],
+  ["linked-pair", [7]],
+  ["report", [5, 6]]
+]) {
+  const clean = load("c3-" + name)
+  const copy = load("covered-" + name)
+  const tests = load("c0-" + name + "-tests")
+  const flags = Module.exports(copy).filter(e => e.name.startsWith("__watt_coverage_"))
+  assert.deepEqual(flags.map(e => Number(e.name.split("_").pop())).sort((a,b) => a-b), lines)
+  assert.deepEqual(Module.exports(copy).filter(e => !e.name.startsWith("__watt_coverage_")), Module.exports(clean))
+  const visited = new Set()
+  for (const test of Module.exports(tests)) {
+    const target = new Instance(copy).exports
+    assert.equal(new Instance(tests, {target}).exports[test.name](), 1)
+    for (const flag of flags) if (target[flag.name].value === 1) visited.add(flag.name)
+  }
+  assert.equal(visited.size, lines.length)
+}
+console.log("PASS C3 line probes across fresh C0 suite cases")
+
 // Every WAT fixture has the same observable interface in all three builds.
 // Export order can differ after expanding inline exports.
 const refs = fs.readdirSync(process.argv[2]).filter(n => n.startsWith("ref-") && n.endsWith(".wasm"))
@@ -132,7 +156,7 @@ for (const stage of stages) {
 }
 console.log("PASS type-only, re-exported local and native bindings")
 
-for (const name of ["aliases", "bindings", "linked-pair", "report", "type-only", "branches", "identity", "records", "generics", "immutable", "link"]) {
+for (const name of ["aliases", "bindings", "linked-pair", "report", "type-only", "branches", "identity", "records", "generics", "immutable", "interfaces", "points", "link"]) {
   const cases = stages.map(stage => {
     const base = stage + "-" + name
     const report = JSON.parse(read(base + ".json"))

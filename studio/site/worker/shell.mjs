@@ -186,7 +186,7 @@ export async function shell(env, owner, body, modules) {
         if (kind === 2) delete result.download;
         result.output =
           kind === 2
-            ? invoke(modules.runtime, binary(resolve(args[1])), binary(path))
+            ? invoke(modules.runtime, binary(resolve(args[1])), binary(path), "", args[2] ? binary(resolve(args[2])) : undefined)
             : invoke(modules.runtime, binary(path), undefined, args.slice(1).join(" ") || "main");
         result.passed = !/^Error:|^FAIL /m.test(result.output);
       }

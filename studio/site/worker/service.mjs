@@ -25,7 +25,11 @@ const tools = [
   [
     "test",
     "Run inline WATT tests and an optional independent integer suite. Check passed and output.",
-    { path, compiler, suite: { type: "string", description: "Optional interface and test-suite source path on this disk." } },
+    {
+      path, compiler,
+      suite: { type: "string", description: "Optional interface and test-suite source path on this disk." },
+      coverage: { type: "boolean", description: "Measure executable lines of the entry source." },
+    },
   ],
   [
     "run",
@@ -44,7 +48,7 @@ const tools = [
   inputSchema: {
     type: "object",
     properties,
-    required: Object.keys(properties).filter((k) => k !== "call" && k !== "compiler" && k !== "suite"),
+    required: Object.keys(properties).filter((k) => k !== "call" && k !== "compiler" && k !== "suite" && k !== "coverage"),
     additionalProperties: false,
   },
   annotations: {

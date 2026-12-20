@@ -13,7 +13,7 @@ fn invoke(source: &str, tests: &str, command: &str) -> String {
         assert_eq!(mem.as_mut_ptr(), pointer);
         mem.copy_from_slice(&bytes);
     });
-    let size = execute(binary.len(), suite.len());
+    let size = execute(binary.len(), suite.len(), false);
     OUTPUT.with_borrow(|out| {
         assert_eq!(out.as_ptr(), output());
         assert_eq!(out.len(), size);
@@ -257,4 +257,42 @@ fn catalog_guest_creates_each_authorized_path_once() {
     assert!(tool(source, 4, &args, &outputs[..2], catalog, &[]).is_err());
     assert!(tool(source, 2, &args, &outputs, catalog, &[]).is_err());
     assert!(tool(source, 4, &args, &["x"; 129], catalog, &[]).is_err());
+}
+
+#[test]
+fn compare_real_results_and_union_only_new_probes() {
+    let source = wat::parse_str(
+        r#"(module
+        (global (export "__watt_coverage_1") (export "__wattx_user") i32 (i32.const 1))
+        (func (export "f") (result i32) i32.const 1))"#,
+    )
+    .unwrap();
+    let tests = wat::parse_str(
+        r#"(module (import "target" "f" (func $f (result i32)))
+        (func (export "test_f") (result i32) call $f))"#,
+    )
+    .unwrap();
+    let probe = r#"(module (global (export "__watt_coverage_1") (export "__wattx_user") i32 (i32.const 1))
+        (global (export "__wattxx_coverage_9") i32 (i32.const 0))
+        (global (export "__wattxx_coverage_7") i32 (i32.const 1))
+        (func (export "f") (result i32) i32.const 1))"#;
+    let check = |copy: &str| {
+        let copy = wat::parse_str(copy).unwrap();
+        INPUT.with_borrow_mut(|mem| *mem = [&source[..], &tests[..], &copy[..]].concat());
+        execute(source.len(), tests.len(), true);
+        OUTPUT.with_borrow(Clone::clone)
+    };
+    assert_eq!(
+        check(probe),
+        "PASS coverage 1/2 lines, missing [9]\nPASS test_f"
+    );
+    for invalid in [
+        "(module)".to_owned(),
+        probe.replace("coverage_7", "coverage_07"),
+        probe.replace("i32.const 0", "i32.const 2"),
+        probe.replace("result i32) i32.const 1", "result i32) i32.const 0"),
+        probe.replace("result i32) i32.const 1", "result i32) i32.const 2"),
+    ] {
+        assert!(check(&invalid).starts_with("Error:"));
+    }
 }

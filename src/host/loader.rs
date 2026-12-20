@@ -183,7 +183,7 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
 // artifacts. Never carry a provider grant or a loader into the candidate.
 fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
     let source = match args.get(1).map(String::as_str) {
-        Some("build") if args.len() == 5 => 2,
+        Some("build" | "cover") if args.len() == 5 => 2,
         Some("test") if matches!(args.len(), 6 | 8 | 10 | 12) => 3,
         _ => bail!("invalid compiler request"),
     };
@@ -239,7 +239,7 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
             "choose a separate output for the candidate"
         );
     }
-    if temporary && (source == 2 || implementation.is_some()) {
+    if temporary && (args[1] == "build" || implementation.is_some()) {
         mount.scratch = Some(mount.disk.clone());
     }
     let disk = if temporary {
@@ -327,8 +327,10 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         }
         _ => {
             args[0] = local(&args[0])?;
-            if kind == 2 && args.len() == 2 {
-                args[1] = local(&args[1])?;
+            if kind == 2 {
+                for file in &mut args[1..] {
+                    *file = local(file)?;
+                }
             }
         }
     }
@@ -370,6 +372,13 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         (1, call) => {
             scalar(disk.get(path)?, call)?;
             Ok(0)
+        }
+        (2, [target, copy]) if temporary => {
+            let target = disk.get(crate::module_name(target.as_ref())?)?;
+            let copy = disk.get(crate::module_name(copy.as_ref())?)?;
+            let probes = crate::source::coverage::Instrumented::guest(target, copy)?;
+            let run = super::measure(disk.get(path)?, target, Some(&probes), None, &[])?;
+            Ok(u32::from(!run.passed))
         }
         (2, [target]) => {
             let target = crate::module_name(target.as_ref())?;

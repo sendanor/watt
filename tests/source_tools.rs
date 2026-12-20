@@ -480,6 +480,12 @@ fn editor_and_cli_map_generated_errors_to_source() {
         json!([["x", "$A"]])
     );
     let open = |src: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","text":src,"version":1}}});
+    // A typed scratch buffer must report guest compiler errors even
+    // without a workspace path or a previous on-disk revision.
+    let broken = "(module (alias $A i32)\n (func (result $A) bad.op))";
+    let failed = lsp(&p, vec![open(broken)]);
+    let errors = &failed[0]["params"]["diagnostics"];
+    assert_eq!(errors[0]["range"]["start"]["line"], 1, "{errors}");
     let out = lsp(&p, vec![open(&bad), open(MAIN), open(typed)]);
     let d = &out[0]["params"]["diagnostics"][0];
     assert_eq!(

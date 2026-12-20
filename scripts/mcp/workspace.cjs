@@ -19,7 +19,7 @@ const definitions = [
     ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts, coverage and workloads before applying.', 'write', ['path', 'revision', 'text']],
     ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
     ['build', 'Build a source entry. Keep its Wasm for get_artifact.', 'execute', ['path'], ['compiler']],
-    ['test', 'Run inline tests, optionally combined with an external suite.', 'execute', ['path'], ['suite', 'compiler']],
+    ['test', 'Run inline tests, optionally combined with an external suite.', 'execute', ['path'], ['suite', 'compiler', 'coverage']],
     ['run', 'Run the pure zero-argument i32 main without WASI.', 'execute', ['path'], ['compiler']],
     ['get_artifact', 'Read the most recent build from this session as base64 Wasm.', 'execute', ['artifact']],
 ];
@@ -32,7 +32,7 @@ function tools(permissions) {
             name, description,
             inputSchema: {
                 type: 'object', additionalProperties: false, required,
-                properties: Object.fromEntries([...required, ...optional].map(key => [key, {type: 'string'}])),
+                properties: Object.fromEntries([...required, ...optional].map(key => [key, {type: key === 'coverage' ? 'boolean' : 'string'}])),
             },
         }));
 }
@@ -44,7 +44,7 @@ function validate(list, name, args) {
     if (!args || typeof args !== 'object' || Array.isArray(args)
         || required.some(key => !Object.hasOwn(args, key))
         || Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key)
-            || typeof value !== 'string' || !value.isWellFormed()
+            || (key === 'coverage' ? typeof value !== 'boolean' : typeof value !== 'string' || !value.isWellFormed())
             || (['path', 'suite', 'compiler'].includes(key) && !source(value)))) {
         throw new ToolError('Invalid tool arguments or source path.');
     }
@@ -181,6 +181,7 @@ async function call(session, name, args, signal) {
             const shell = ['run', '--shell', '--disk', scratch, 'shell.wasm', '--'];
             const command = [...shell, '--compiler', 'candidate.wasm', name, input];
             if (name === 'build') command.push('result.wasm');
+            if (args.coverage) command.push('--coverage');
             if (suite !== undefined) command.push('--suite', './' + suite);
             const created = await cli(['disk', 'create', '--dir', scratch]);
             if (created.exitStatus) return {revision, ...created};
@@ -195,6 +196,7 @@ async function call(session, name, args, signal) {
         if (name === 'test') {
             const report = join(temp, 'report.json');
             const extra = suite === undefined ? [] : ['--suite', './' + suite];
+            if (args.coverage) extra.push('--coverage');
             const result = await cli(['test', input, ...extra, '--report', report]);
             if (result.exitStatus === 2) return {revision, ...result};
             const {run, suite_sha256} = JSON.parse(await fs.readFile(report, 'utf8'),

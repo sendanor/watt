@@ -897,6 +897,20 @@ fn semantic_types_are_checked_before_erasure() {
             0,
         );
         p.cli(&["test", "tests.wasm", "--target", "guest.wasm"], 0);
+        let covered = p.cli(
+            &[
+                "test",
+                "example.watt",
+                "--coverage",
+                "--report",
+                "lines.json",
+            ],
+            0,
+        );
+        assert!(covered.contains("lines, missing []"), "{name}: {covered}");
+        if name == "generics" {
+            assert!(covered.contains("coverage 8/8"), "{covered}");
+        }
     }
     // A module may have the same name as a private build artifact.
     p.put(

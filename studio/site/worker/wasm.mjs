@@ -153,9 +153,9 @@ export function compile(compiler, files, path, test = false) {
   return artifact;
 }
 
-export function invoke(runtime, binary, suite = new Uint8Array(), call = "main") {
+export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes) {
   const vm = new WebAssembly.Instance(runtime, {}).exports;
-  const input = utf8.encode(call);
+  const input = probes ?? utf8.encode(call);
   const size = binary.length + suite.length + input.length;
   if (size > 1048576) throw Error("Module exceeds 1 MiB");
   const start = vm.prepare(size);
@@ -163,7 +163,7 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main")
   bytes.set(binary);
   bytes.set(suite, binary.length);
   bytes.set(input, binary.length + suite.length);
-  const length = vm.execute(binary.length, suite.length);
+  const length = vm.execute(binary.length, suite.length, probes !== undefined);
   return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
 }
 

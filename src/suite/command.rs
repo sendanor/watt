@@ -156,7 +156,10 @@ impl Options {
             let copy = if self.coverage || minimum.is_some() {
                 let (file, text) =
                     source.context("required coverage unavailable: provide source")?;
-                Some(compiler::instrument(file, root, &text).context("coverage unavailable")?)
+                Some(
+                    compiler::instrument(file, root, &text, &production)
+                        .context("coverage unavailable")?,
+                )
             } else {
                 None
             };

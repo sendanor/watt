@@ -40,7 +40,7 @@
   (data (i32.const 4176) "target\00")
   (data (i32.const 4192) "test_\00")
   (data (i32.const 4208) "\00asm\01\00\00\00")
-  (data (i32.const 4256) "usage: build SRC -o OUT | test --emit-wasm SRC -o S [--module M] [--report R] [--suite FILE]\0a\00")
+  (data (i32.const 4256) "usage: build|cover IN -o M | test --emit-wasm SRC -o S [--module M] [--report R] [--suite FILE]\0a\00")
   (data (i32.const 4352) "compiler: WASI I/O error\0a\00")
   (data (i32.const 4400) "compiler: expected /home preopen and a workspace path\0a\00")
   (data (i32.const 4480) "compiler: invalid or unsupported source near byte \00")
@@ -341,14 +341,96 @@
     (if (i32.eq (local.get $c) (i32.const 92)) (then (return (local.get $c))))
     (i32.add (i32.mul (call $hex (local.get $c)) (i32.const 16)) (call $hex (call $take))))
 
+  ;; The cover command reuses the report arena for one u32 per token.
+  ;; Count physical newlines in skipped text before decoding string escapes.
+  ;; Tokens start at 1 MiB with stride 16. The map starts at 12648448.
+  (global $coverage (mut i32) (i32.const 0))
+  (global $row (mut i32) (i32.const 1))
+  (global $suffix (mut i32) (i32.const 0))
+  (global $probes (mut i32) (i32.const 0))
+  (data (i32.const 6600) "cover\00")
+  (data (i32.const 6610) "__watt\00")
+  (data (i32.const 6620) "_coverage_\00")
+  (data (i32.const 6640) "coverage unavailable: no executable lines\0a\00")
+  (data (i32.const 6690) "\7f\01\41\00\0b")
+
+  ;; Convert a token address into its line-map slot.
+  (func $row-slot (param $t i32) (result i32)
+    (i32.add (i32.const 12386304) (i32.shr_u (local.get $t) (i32.const 2))))
+
+  ;; Preserve the location before folded operands reverse emission order.
+  (func $mark-row (param $p i32) (param $t i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (global.get $cursor)))
+        (global.set $row (i32.add (global.get $row) (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $more)))
+    (i32.store (call $row-slot (local.get $t)) (global.get $row)))
+
+  ;; Reserve every __watt[x...]_ namespace used by a decoded user export.
+  ;; At most 4096 names can occupy the first 4097 choices.
+  (func $probe-prefix (local $i i32) (local $t i32) (local $n i32) (local $p i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.eq (local.get $i) (call $count (i32.const 7))))
+        (local.set $t (i32.load (call $slot (i32.const 3900000) (local.get $i))))
+        (local.set $p (i32.load (local.get $t)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $more (i32.eqz (call $equal (local.get $p) (i32.const 6610) (i32.const 6))))
+        (local.set $n (i32.const 0))
+        (loop $suffix
+          (br_if $more (i32.ge_u (i32.add (local.get $n) (i32.const 6)) (call $size (local.get $t))))
+          (if (i32.eq (i32.load8_u offset=6 (i32.add (local.get $p) (local.get $n))) (i32.const 95))
+            (then (i32.store8 offset=13200000 (local.get $n) (i32.const 1)) (br $more)))
+          (br_if $more (i32.ne (i32.load8_u offset=6 (i32.add (local.get $p) (local.get $n))) (i32.const 120)))
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br_if $suffix (i32.le_u (local.get $n) (i32.const 4096))))
+        (br $more)))
+    (loop $free
+      (if (i32.load8_u offset=13200000 (global.get $suffix))
+        (then (global.set $suffix (i32.add (global.get $suffix) (i32.const 1))) (br $free)))))
+
+  ;; Append an i32 flag after the last user global. Keep the public symbol
+  ;; table unchanged so numeric references cannot address a generated flag.
+  (func $new-probe (param $line i32) (result i32) (local $index i32) (local $length i32)
+    (call $limit (global.get $probes) (i32.const 16383))
+    (local.set $index (i32.add (global.get $globals) (global.get $probes)))
+    (global.set $probes (i32.add (global.get $probes) (i32.const 1)))
+    (call $item (i32.const 6))
+    (call $copy (i32.const 6690) (i32.const 5))
+    (call $item (i32.const 7))
+    (local.set $length (call $reserve (i32.const 5)))
+    (call $text (i32.const 6610))
+    (memory.fill (call $reserve (global.get $suffix)) (i32.const 120) (global.get $suffix))
+    (call $text (i32.const 6620))
+    (call $decimal (local.get $line))
+    (call $patch (local.get $length))
+    (call $byte (i32.const 3)) (call $uleb (local.get $index))
+    (call $select (i32.const 10))
+    local.get $index)
+
+  ;; A line uses one flag, even across functions. The unused 4 MiB binary
+  ;; arena holds index + 1 per possible line until assembly replaces it.
+  (func $probe (param $t i32) (local $line i32) (local $slot i32)
+    (if (i32.or (i32.eqz (global.get $coverage)) (global.get $owner)) (then (return)))
+    (local.set $line (i32.load (call $row-slot (local.get $t))))
+    (local.set $slot (i32.add (i32.const 8388608) (i32.mul (local.get $line) (i32.const 4))))
+    (if (i32.eqz (i32.load (local.get $slot)))
+      (then (i32.store (local.get $slot) (i32.add (call $new-probe (local.get $line)) (i32.const 1)))))
+    (call $byte (i32.const 65)) (call $byte (i32.const 1))
+    (call $byte (i32.const 36)) (call $uleb (i32.sub (i32.load (local.get $slot)) (i32.const 1))))
+
   ;; Allocate a token and link its children within the nesting limit.
   (func $scan (param $level i32) (result i32)
     (local $t i32) (local $p i32) (local $c i32) (local $k i32) (local $n i32)
     (call $limit (local.get $level) (i32.const 128))
+    (local.set $p (global.get $cursor))
     (call $skip)
     (local.set $t (global.get $free))
     (global.set $free (call $head (local.get $t)))
     (call $limit (global.get $free) (i32.const 3145680))
+    (if (global.get $coverage) (then (call $mark-row (local.get $p) (local.get $t))))
     (local.set $p (global.get $cursor))
     (local.set $c (call $take))
     (block $done
@@ -1251,6 +1333,10 @@
     (call $limit (local.get $endp) (i32.const 3145680))
     (global.set $free (local.get $endp))
     (memory.copy (local.get $copy) (local.get $body) (i32.sub (local.get $endp) (local.get $copy)))
+    ;; Specializations share the executable lines of their template.
+    (if (global.get $coverage)
+      (then (memory.copy (call $row-slot (local.get $copy)) (call $row-slot (local.get $body))
+          (i32.shr_u (i32.sub (local.get $endp) (local.get $copy)) (i32.const 2)))))
     (local.set $token (local.get $copy))
     (loop $tokens
       (i32.store offset=8 (local.get $token) (i32.add (call $next (local.get $token)) (local.get $delta)))
@@ -1685,6 +1771,7 @@
     (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
     (call $pop (i32.const 127) (local.get $t))
     (call $effect (i32.const 12) (local.get $i) (local.get $t))
+    (call $probe (local.get $t))
     (call $byte (i32.const 14)) (call $uleb (i32.sub (local.get $n) (i32.const 1)))
     (loop $emit-labels
       (call $uleb (call $resolve (i32.const 3244032) (global.get $depth) (local.get $first)))
@@ -1850,6 +1937,7 @@
                 (call $finish (call $instruction (call $head (local.get $p)) (i32.const 1)))
                 (local.set $p (call $next (local.get $p)))
                 (br $condition)))))
+        (call $probe (i32.sub (local.get $label) (i32.const 16)))
         (call $pop (i32.const 127) (local.get $p))))
     (call $consume (local.get $sig) (local.get $p))
     (global.set $depth (call $bind (i32.const 3244032) (global.get $depth) (local.get $label)
@@ -1925,7 +2013,7 @@
     (local $op i32) (local $p i32) (local $arg i32) (local $i i32) (local $imm i32) (local $align i32) (local $value i32)
     (local.set $op (call $opcode (local.get $t)))
     (if (i32.ge_u (local.get $op) (i32.const 212))
-      (then (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
+      (then (call $probe (local.get $t)) (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
     ;; A source library cannot address the entry's imported state by index.
     (if (global.get $owner)
       (then (call $require (i32.eqz (i32.or (i32.eq (local.get $op) (i32.const 17))
@@ -1994,6 +2082,7 @@
             (local.set $p (call $next (local.get $p)))))))
     (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
     (call $effect (local.get $op) (local.get $i) (local.get $t))
+    (call $probe (local.get $t))
     (if (i32.ge_u (local.get $op) (i32.const 197))
       (then
         (call $byte (i32.const 252))
@@ -3217,6 +3306,7 @@
       (if (call $form (local.get $t) (i32.const 6120)) (then (call $implements (local.get $t))))
       (local.set $t (call $next (local.get $t)))
       (br_if $interfaces (call $kind (local.get $t))))
+    (if (i32.and (global.get $coverage) (i32.eqz (local.get $via))) (then (call $probe-prefix)))
     (local.set $i (local.get $start))
     (block $done
       (loop $more
@@ -3472,6 +3562,7 @@
   (func $compile (param $src i32) (result i32) (local $size i32)
     (call $reset)
     (drop (call $link (local.get $src) (i32.const 0)))
+    (if (i32.and (global.get $coverage) (i32.eqz (global.get $probes))) (then (call $fail (i32.const 6640))))
     (if (i32.eqz (global.get $standalone))
       (then
         (call $assemble)
@@ -3540,7 +3631,8 @@
       (if (i32.eq (local.get $argc) (i32.const 5))
         (then
           (local.set $src (i32.const 264))
-          (br_if $ok (call $same (i32.load (i32.const 260)) (i32.const 4096)))))
+          (global.set $coverage (call $same (i32.load (i32.const 260)) (i32.const 6600)))
+          (br_if $ok (i32.or (global.get $coverage) (call $same (i32.load (i32.const 260)) (i32.const 4096))))))
       (if (i32.and (i32.le_u (i32.sub (local.get $argc) (i32.const 6)) (i32.const 6))
           (i32.eqz (i32.and (local.get $argc) (i32.const 1))))
         (then

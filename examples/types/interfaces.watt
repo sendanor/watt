@@ -6,7 +6,9 @@
   (record $B (field $y f64) (field $x (readonly f64)))
   (implements $Point $A)
   (implements $Point $B)
-  (func $read (param i32 i32) (result i32) local.get 0)
+  (func $read (param i32 i32) (result i32)
+    (test (args 42 0) (expect 42))
+    local.get 0)
   (export "read" (func $read)))
 
 ;; @copyright 2026 Sendanor <info@sendanor.fi>

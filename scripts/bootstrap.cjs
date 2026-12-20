@@ -62,3 +62,28 @@ assert.ok(calls.fd_read > 2 && calls.fd_write > 1)
 assert.deepEqual(readFileSync(join(process.argv[2], "node.wasm")),
                  readFileSync(join(process.argv[2], "c3.wasm")))
 console.log("PASS independent WASI rebuild matches C3")
+
+// The measured compiler must reproduce both the production fixed point
+// and its own line probes. No counters may persist across invocations.
+function rebuild(compiler, action, output) {
+  const host = new WASI({
+    version: "preview1",
+    args: [compiler + ".wasm", action, "compiler.watt", "-o", output + ".wasm"],
+    preopens: { "/home": process.argv[2] },
+  })
+  const instance = new Instance(load(compiler), host.getImportObject())
+  const flags = Object.entries(instance.exports)
+    .filter(([name]) => name.startsWith("__watt_coverage_"))
+    .map(([, flag]) => flag)
+  assert.ok(flags.every(flag => flag.value === 0))
+  assert.equal(host.start(instance), 0)
+  return flags.filter(flag => flag.value === 1).length
+}
+assert.equal(rebuild("c3", "cover", "measured"), 0)
+assert.ok(rebuild("measured", "build", "clean") > 0)
+assert.ok(rebuild("measured", "cover", "repeat") > 0)
+for (const [actual, expected] of [["clean", "c3"], ["repeat", "measured"]]) {
+  assert.deepEqual(readFileSync(join(process.argv[2], actual + ".wasm")),
+                   readFileSync(join(process.argv[2], expected + ".wasm")))
+}
+console.log("PASS measured compiler reproduces C3 and its own probes")

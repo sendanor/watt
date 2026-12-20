@@ -299,7 +299,11 @@ test('agent can rebuild and try a private compiler without changing the project'
     const result=await call('build',{path:compiler, compiler});
     assert.ok(result.bytes>20000);
     assert.equal((await call('get_artifact',{artifact:result.artifact})).bytes,result.bytes);
-    const merged=await call('test',{path:'add.watt', compiler, suite:'spec/checks.watt'});
+    const merged=await call('test',{path:'add.watt', compiler, suite:'spec/checks.watt', coverage:true});
+    assert.match(merged.stdout,/PASS coverage/);
+    const measured=await call('test',{path:'add.watt',suite:'spec/checks.watt',coverage:true});
+    assert.equal(measured.run.coverage.covered,1);
+    await call('test',{path:main,coverage:'true'},true);
     assert.match(merged.stdout,/PASS test_add#2/);
     await call('test',{path:main, compiler, suite:main},true);
     await call('test',{path:main, compiler:'missing.watt'},true);

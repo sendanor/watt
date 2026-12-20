@@ -1048,3 +1048,70 @@ fn combined_suites_match_native_names_spans_and_replay_without_publishing_inputs
         assert_eq!(files(), original);
     }
 }
+
+#[test]
+fn guest_coverage_matches_native_and_only_publishes_clean_artifacts() {
+    let p = workspace("probe", true);
+    let code = r#"(module
+  ;; Ignore a string escape and nested comments when numbering lines.
+  (memory 1) (data (i32.const 0) "\0a")
+  (; a
+    (; nested ;) ;)
+  (global (export "\5f_watt_coverage_4") (mut i32) (i32.const 1))
+  (func (export "__wattx_other"))
+  (func (export "pick") (param i32) (result i32)
+    (test (args 1) (expect 3))
+    (if (result i32)
+      (local.get 0)
+      (then (i32.add
+        (global.get 0) (i32.const 2)))
+      (else (i32.const 9)))))"#;
+    put(&p, "src/main.watt", code);
+    p.put("src/main.watt", code);
+    let reference = p.cli(&["test", "src/main.watt", "--coverage"], 0);
+    assert!(
+        reference.contains("PASS coverage 4/5 lines, missing [14]"),
+        "{reference}"
+    );
+    let log=script(&p, "cd src\nbuild main.watt clean.wasm\ntest main.watt --coverage cov0.wasm cov1.wasm report.json\ntest --coverage cov1.wasm --target main.watt\ntest main.watt\n",0);
+    assert_eq!(log, format!("{}PASS test_pick (1)\n", reference.repeat(2)));
+    assert_eq!(
+        p.read("dev/files/src/clean.wasm"),
+        p.read("dev/files/src/cov0.wasm")
+    );
+    assert!(!p.0.join("dev/files/src/cov2.wasm").exists());
+    for command in [
+        "test main.watt --coverage --coverage",
+        "test --coverage --emit-wasm main.watt -o app.wasm",
+        "test --coverage cov1.wasm --target cov0.wasm",
+    ] {
+        script(&p, &format!("cd src\n{command}\n"), 2);
+    }
+    let math = include_str!("../examples/agent/math.watt");
+    let checks = include_str!("../examples/agent/checks.watt");
+    put(&p, "math.watt", math);
+    put(&p, "checks.watt", checks);
+    put(&p, "next.watt", include_str!("../bootstrap/compiler.watt"));
+    let log=script(&p,"build next.watt cov0.wasm\n--compiler cov0.wasm test math.watt --coverage --suite checks.watt\n--compiler cov0.wasm test checks.watt --impl math.watt --coverage\n",0);
+    assert_eq!(
+        log.matches("PASS coverage 1/1 lines, missing []").count(),
+        2,
+        "{log}"
+    );
+    let malformed =
+        include_str!("../bootstrap/compiler.watt").replace(r"\7f\01\41\00\0b", r"\7f\01\41\02\0b");
+    command(&p, "malformed", &malformed);
+    let error = shell(
+        &p,
+        &[
+            "--compiler",
+            "malformed.wasm",
+            "test",
+            "src/main.watt",
+            "--coverage",
+        ],
+        2,
+    );
+    assert!(error.contains("invalid line probe"), "{error}");
+    assert!(!p.0.join("dev/files/cov1.wasm").exists());
+}

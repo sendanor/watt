@@ -54,14 +54,9 @@ for (const file of files) {
   }
   if (!suites.has(file) && (!review.tests.length || paired.has(file))) continue
   const args = suites.has(file) ? [suites.get(file), "--suite", file] : [file]
-  if (file.startsWith("examples/types/")) {
-    // The line probe cannot yet instrument the typed source profile.
-    process.stdout.write(run("test", ...args))
-  } else {
-    const result = run("test", ...args, "--coverage")
-    process.stdout.write(result)
-    assert.match(result, /^PASS coverage \d+\/\d+ lines, missing \[\]$/m, file)
-  }
+  const result = run("test", ...args, "--coverage")
+  process.stdout.write(result)
+  assert.match(result, /^PASS coverage \d+\/\d+ lines, missing \[\]$/m, file)
   tested++
 }
 run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "bootstrap/source.watt", "bootstrap/library.watt", "--json")

@@ -46,6 +46,16 @@ The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting
 
 Each file numbers its own tests per target. If a distinct external case would reuse an inline export, its name becomes `test_case_` followed by the native case digest. A collision with an existing export is an error. When saving both inputs in one suite, the guest report gives a file and file-relative span for every case.
 
+## Line coverage
+
+Use `test entry.watt --coverage` in the shell. Add `--suite checks.watt` to include external cases. To reuse a saved suite, run `test cases.wasm --target entry.watt --coverage`. Measurement requires implementation source and a test run. A saved target or `--emit-wasm` alone cannot provide one.
+
+The WATT compiler's `cover` command adds a mutable i32 flag for each executable entry line. Folded instructions keep their original lines. Generic specializations share the lines of their template. Imported libraries need their own test runs. A line with several operations counts once. Comments, tests and bare block, loop, else and end markers do not add probes.
+
+Flags follow user globals. Their export names start with `__watt_coverage_` and end with the decimal line number. If user exports already occupy the namespace, the compiler adds the fewest `x` characters needed after `__watt`. It checks decoded names. Numeric source indices still address only user globals. The compiler tracks one line per token in the unused report arena and indexes flags by line in the binary arena until assembly. The limit is 16,384 probes, subject to the section size limits.
+
+Each case runs on fresh instances of the original and measured programs. Results must agree before the host combines the hits. The summary shows how many lines ran and lists any missing line numbers. `PASS coverage` without a minimum means the measurement succeeded. A failing case still fails the test run. Use a trusted compiler to evaluate a change. A modified compiler controls both builds.
+
 ## Host test extensions
 
 The [MVP 6 CLI](contracts.md) adds stable IDs in its reports, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. Both compilers escape literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. Extraction rejects coverage directives and unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.

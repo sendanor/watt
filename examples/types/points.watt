@@ -10,7 +10,14 @@
   (specialize $readA $readX $A)
   (specialize $readB $readX $B)
   (export "readA" (func $readA))
-  (export "readB" (func $readB)))
+  (export "readB" (func $readB))
+  ;; The same interface reads x from a different offset in each layout.
+  (func (export "check") (result i32)
+    (test (args) (expect 1))
+    (f64.store (i32.const 0) (f64.const 3.25))
+    (f64.store (i32.const 8) (f64.const -9.5))
+    (i32.and (f64.eq (call $readA) (f64.const 3.25))
+      (f64.eq (call $readB) (f64.const -9.5)))))
 
 ;; @copyright 2026 Sendanor <info@sendanor.fi>
 ;; @license MIT

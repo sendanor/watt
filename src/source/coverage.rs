@@ -160,6 +160,36 @@ pub struct Instrumented {
 }
 
 impl Instrumented {
+    // Only the guest compiler knows the source map. Read its added globals
+    // under a namespace selected independently from the production exports.
+    pub fn guest(target: &[u8], copy: &[u8]) -> Result<Self> {
+        let prefix = probe_prefix(target)?;
+        let marker = format!("{prefix}coverage_");
+        let mut lines = BTreeSet::new();
+        for payload in wasmparser::Parser::new(0).parse_all(copy) {
+            if let wasmparser::Payload::ExportSection(exports) = payload? {
+                for export in exports {
+                    if let Some(line) = export?.name.strip_prefix(&marker) {
+                        let n = line.parse::<usize>()?;
+                        ensure!(
+                            n > 0 && n.to_string() == line && lines.insert(n),
+                            "invalid line probe"
+                        );
+                    }
+                }
+            }
+        }
+        ensure!(
+            (1..=16384).contains(&lines.len()),
+            "invalid coverage probe count"
+        );
+        Ok(Self {
+            wasm: copy.to_vec(),
+            lines,
+            prefix,
+        })
+    }
+
     pub fn name(&self, line: usize) -> String {
         format!("{}coverage_{line}", self.prefix)
     }

@@ -1702,6 +1702,16 @@ test("terminal and MCP merge the same external cases on one disk", async () => {
   const remote = async (input, user = owner) =>
     tool("test", { path, suite: input }, user);
   assert.equal((await remote(suite)).structuredContent.output, expected);
+  const measured = await tool("test", { path, suite, coverage: true }, owner);
+  assert.equal(
+    measured.structuredContent.output,
+    "PASS coverage 1/1 lines, missing []\n" + expected,
+  );
+  assert.equal(
+    (await cmd(raw + " --coverage")).output,
+    measured.structuredContent.output,
+  );
+  assert((await tool("test", { path, coverage: "true" }, owner)).isError);
   assert((await remote(suite, "separate-disk")).isError);
   for (const other of ["../spec/checks.watt", "missing.watt", "add.watt", null])
     assert((await remote(other)).isError);
@@ -1745,4 +1755,94 @@ test("source size is measured in UTF-8 bytes before a workspace write", async ()
   assert.equal((await write(source, 0)).revision, 1);
   assert.match((await write(source + "!", 1)).error, /256 KiB/);
   assert.equal((await post({ action: "workspace" }, user)).revision, 1);
+});
+
+test("shell measures each case in isolation without publishing probes", async () => {
+  const owner = "line-probes";
+  const path = "demo.watt";
+  const source = String.raw`(module
+    (global (export "\5f_watt_coverage_4") (mut i32) (i32.const 0))
+    (func (export "f") (param i32) (result i32)
+      (test (args 1) (expect 1))
+      (global.set 0 (i32.add (global.get 0) (i32.const 1)))
+      (if (result i32) (local.get 0)
+        (then (global.get 0))
+        (else (i32.const 0)))))`;
+  const cmd = (raw, revision = 1) =>
+    post({ action: "shell", raw, revision }, owner);
+  assert.equal(
+    (await post({ action: "write_source", path, source, revision: 0 }, owner))
+      .revision,
+    1,
+  );
+  const raw = "test --coverage demo.watt";
+  const partial = await cmd(raw + " cov0.wasm cov1.wasm");
+  assert.equal(partial.revision, 2);
+  assert.equal(
+    partial.output,
+    "PASS coverage 3/4 lines, missing [8]\nPASS test_f",
+  );
+  assert.equal(
+    (await cmd("test cov1.wasm --impl demo.watt --coverage", 2)).output,
+    partial.output,
+  );
+  assert.match(
+    (await cmd("test cov1.wasm --target cov0.wasm --coverage", 2)).error,
+    /source implementation/,
+  );
+  const before = await post({ action: "workspace" }, owner);
+  assert.equal(Object.hasOwn(before.artifacts, "cov2.wasm"), false);
+  const both = source.replace(
+    "(test (args 1)",
+    "(test (args 0) (expect 0)) (test (args 1)",
+  );
+  assert.equal(
+    (
+      await post(
+        { action: "write_source", path, source: both, revision: 2 },
+        owner,
+      )
+    ).revision,
+    3,
+  );
+  assert.equal(
+    (await cmd(raw, 3)).output,
+    "PASS coverage 4/4 lines, missing []\nPASS test_f\nPASS test_f#2",
+  );
+  const after = await post({ action: "workspace" }, owner);
+  assert.deepEqual(after.artifacts, before.artifacts);
+  assert.equal(after.revision, 3);
+});
+
+test("a profile toolset and an MCP compiler override measure the same starter source", async () => {
+  const owner = "profile-coverage";
+  const folder = "watt/bootstrap";
+  const compiler = folder + "/compiler.watt";
+  const entries = ["compiler", "shell", "tools", "source", "library"].map(
+    (name) => [
+      folder + "/" + name + ".watt",
+      read("bootstrap/" + name + ".watt", "utf8"),
+    ],
+  );
+  assert.equal(
+    (await post({ action: "install", revision: 0, entries }, owner)).revision,
+    1,
+  );
+  assert.equal(
+    (await post({ action: "set_toolset", revision: 1, folder }, owner))
+      .revision,
+    2,
+  );
+  const measured = await post(
+    { action: "shell", raw: "test main.watt --coverage", revision: 2 },
+    owner,
+  );
+  assert.match(measured.output, /PASS coverage 1\/2 lines, missing \[10\]/);
+  assert.equal(
+    (await tool("test", { path: "main.watt", compiler, coverage: true }, owner))
+      .structuredContent.output,
+    measured.output,
+  );
+
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 2);
 });

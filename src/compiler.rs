@@ -69,22 +69,49 @@ struct Linker {
     tests: Vec<Case>,
 }
 
-pub fn instrument(entry: &Path, root: &Path, raw: &str) -> Result<source::coverage::Instrumented> {
+pub fn instrument(
+    entry: &Path,
+    root: &Path,
+    raw: &str,
+    target: &[u8],
+) -> Result<source::coverage::Instrumented> {
     let entry = entry.canonicalize()?;
     let root = root.canonicalize()?;
     ensure!(entry.starts_with(&root), "entry outside workspace");
     let expansion = source::expand::lower(raw, true)?;
+    match instrument_native(&entry, &root, raw, &expansion) {
+        Err(err) if err.is::<source::Typed>() => {
+            // Use the same typed frontend for both builds, including when
+            // only a dependency uses typed syntax. Never report expanded
+            // positions as source lines without an origin map.
+            ensure!(
+                expansion.origins.is_empty(),
+                "typed coverage requires unexpanded source"
+            );
+            let copy = typed(&entry, &root, Some(raw), true)?;
+            source::coverage::Instrumented::guest(target, &copy.wasm)
+        }
+        result => result,
+    }
+}
+
+fn instrument_native(
+    entry: &Path,
+    root: &Path,
+    raw: &str,
+    expansion: &source::expand::Expansion,
+) -> Result<source::coverage::Instrumented> {
     let source = source::parse(&expansion.text)?;
-    let probes = source::coverage::Probes::plan(&source, raw, &expansion)?;
+    let probes = source::coverage::Probes::plan(&source, raw, expansion)?;
     let lines = probes.lines.clone();
     let prefix = probes.prefix.clone();
     let mut linker = Linker {
-        root,
-        stack: vec![entry.clone()],
+        root: root.to_owned(),
+        stack: vec![entry.to_owned()],
         probes: Some(probes),
         ..Linker::default()
     };
-    let (_, wasm) = linker.compile(&entry, true, Some(&expansion.text))?;
+    let (_, wasm) = linker.compile(entry, true, Some(&expansion.text))?;
     validate(&wasm)?;
     Ok(source::coverage::Instrumented {
         wasm,
@@ -141,7 +168,7 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
     linker.stack.push(entry.clone());
     let text = Some(expansion.text.as_str());
     let mut build = match linker.compile(&entry, true, text) {
-        Err(err) if err.is::<source::Typed>() => typed(&entry, &linker.root, text)
+        Err(err) if err.is::<source::Typed>() => typed(&entry, &linker.root, text, false)
             .map_err(|e| expansion.annotate(e))
             .context(source::Typed)?,
         result => {
@@ -179,7 +206,11 @@ pub fn isolated(text: &str) -> Result<()> {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""));
             disk.insert(file, text.as_bytes().to_owned())?;
-            let mut build = crate::host::typed(disk, file, cases)?;
+            let mut build = crate::host::typed(
+                disk,
+                file,
+                crate::host::TypedCommand::Build { tests: cases },
+            )?;
             Case::normalize(&mut build.tests)
         }
         result => {
@@ -193,7 +224,7 @@ pub fn isolated(text: &str) -> Result<()> {
 // Only copy reachable regular files into a private, unpublished RAM disk.
 // Preserve paths across the handoff so the guest resolves each edge exactly
 // as it would on disk. Reject symlink aliases that would change that graph.
-fn typed(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build> {
+fn typed(entry: &Path, root: &Path, buffer: Option<&str>, coverage: bool) -> Result<Build> {
     let mut disk = crate::disk::Disk::new(Path::new(""));
     let mut pending = vec![entry.to_path_buf()];
     let mut tests = false;
@@ -234,7 +265,12 @@ fn typed(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build> {
         .strip_prefix(root)?
         .to_str()
         .context("non-UTF-8 path")?;
-    crate::host::typed(disk, name, tests).with_context(|| entry.display().to_string())
+    let command = if coverage {
+        crate::host::TypedCommand::Cover
+    } else {
+        crate::host::TypedCommand::Build { tests }
+    };
+    crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())
 }
 
 fn input(path: &Path, buffer: Option<&str>) -> Result<String> {

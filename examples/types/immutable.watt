@@ -1,5 +1,6 @@
 (module
-  (func (export "append") (param $x i32) (result i32 i32 i32 i32 i32 i32 i32)
+  ;; Return both lengths and the elements captured before the local changes.
+  (func $append (export "append") (param $x i32) (result i32 i32 i32 i32 i32 i32 i32)
     (value $original i32 (i32.const 1) (i32.const 2))
     (append $extended $original (local.get $x))
     (local.set $x (i32.const 99))
@@ -9,10 +10,9 @@
     value.get $original 0 value.get $original 1)
   (func (export "main") (result i32)
     (test (args) (expect 42))
-    (value $original i32 (i32.const 1) (i32.const 2))
-    (append $extended $original (i32.const 3))
-    (i32.add (i32.mul (value.len $extended) (i32.const 10))
-      (i32.add (i32.mul (value.get $original 0) (i32.const 10)) (value.len $original)))))
+    ;; Sum the seven results [3, 1, 2, 31, 2, 1, 2].
+    (call $append (i32.const 31))
+    i32.add i32.add i32.add i32.add i32.add i32.add))
 
 ;; @copyright 2026 Sendanor <info@sendanor.fi>
 ;; @license MIT

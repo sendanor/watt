@@ -153,6 +153,12 @@ test /home/add.watt --suite checks.watt
 
 You should see three passing tests with an unmodified starter file. Identical cases run once. Conflicting expectations stop the build.
 
+## See which lines ran
+
+In [Studio](https://studio.wattlang.site/), try `test /home/main.watt --coverage`. The starter tests call `square` but skip `main`. The result lists line 10 as missing. Add `(test (args) (expect 144))` inside `main` before its call, save and try again. Both lines should now be covered.
+
+The same option works in the virtual shell and the native CLI. Try `watt test examples/types/branches.watt --coverage` in the repository. The WATT compiler builds a separate [instrumented copy](bootstrap/compatibility.md#line-coverage). The runner checks that the original and the copy agree on every test. Use the [native coverage rules](bootstrap/contracts.md#enforce-line-coverage-offline) to enforce a minimum.
+
 ## Catch a faulty implementation
 
 The [percentage tests](examples/contracts/percentage-tests.watt) generate inputs from seed 42 and compute the expected answers independently. Run the same suite twice.

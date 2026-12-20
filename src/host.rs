@@ -225,7 +225,9 @@ fn execute_cases(
                 let global = instance
                     .get_global(&mut store, &probes.name(line))
                     .context("missing line probe")?;
-                if global.get(&mut store).i32() == Some(1) {
+                let value = global.get(&mut store).i32();
+                ensure!(matches!(value, Some(0 | 1)), "invalid line probe");
+                if value == Some(1) {
                     hits.insert(line);
                 }
             }
@@ -282,9 +284,18 @@ pub fn style(file: &str, text: &str, strict: bool) -> Result<u8> {
     Ok(status)
 }
 
+pub enum TypedCommand {
+    Build { tests: bool },
+    Cover,
+}
+
 // Assemble the trusted compiler source with the seed assembler. Its own
 // source uses only WAT, so the first build needs no prior compiler binary.
-pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compiler::Build> {
+pub fn typed(
+    mut disk: Disk,
+    source: &str,
+    command: TypedCommand,
+) -> Result<crate::compiler::Build> {
     // Reserve private filenames without replacing a source file.
     let mut prefix = String::new();
     while ["compiler.wasm", "module.wasm", "tests.wasm", "tests.json"]
@@ -328,7 +339,7 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
         Ok(mount.disk)
     };
     // Keep the implementation and test report tied to one source traversal.
-    let tests = if cases {
+    let tests = if let TypedCommand::Build { tests: true } = command {
         disk = run(
             disk,
             &[
@@ -345,7 +356,12 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
         )?;
         serde_json::from_slice::<crate::suite::Report>(disk.get(&report)?)?.tests
     } else {
-        disk = run(disk, &["build", source, "-o", &output])?;
+        let op = if matches!(command, TypedCommand::Cover) {
+            "cover"
+        } else {
+            "build"
+        };
+        disk = run(disk, &[op, source, "-o", &output])?;
         Vec::new()
     };
     let wasm = disk.get(&output)?.to_vec();

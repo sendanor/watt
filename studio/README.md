@@ -41,6 +41,8 @@ cat report.json
 
 Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
 
+Try `test main.watt --coverage`. The [coverage summary](../bootstrap/compatibility.md#line-coverage) lists untested lines in the implementation. A saved suite works with a source target, for example `test tests.wasm --target main.watt --coverage`. Each pass runs in isolated interpreter instances. The instrumented copy stays in memory.
+
 The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
 
 To test a separate implementation, run `library install watt/examples/agent` and `cd /home/watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. To [combine tests](../bootstrap/compatibility.md#combined-tests), run `test /home/add.watt --suite checks.watt`. This includes the starter file's inline test and both external cases. Save all three with `test /home/add.watt --suite checks.watt --emit-wasm -o all.wasm`. Run `cd` to return to `/home`.
@@ -65,7 +67,7 @@ Older profiles keep their original two compiler calls until you update both `com
 
 Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler, library command and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. This is separate from the smaller limits on scalar programs.
 
-MCP clients can call `test` with `{"path":"add.watt","suite":"watt/examples/agent/checks.watt"}` after installing the example. The suite is an optional read-only input on the caller's disk. Both paths are relative to `/home`. Rebuild older pinned toolsets with current sources to use this option.
+MCP clients can call `test` with `{"path":"add.watt","suite":"watt/examples/agent/checks.watt"}` after installing the example. Add `"coverage":true` to measure the implementation. The suite is an optional read-only input on the caller's disk. Both paths are relative to `/home`. Rebuild older pinned toolsets with current sources to use this option.
 
 MCP clients can pass a `compiler` source path to `build`, `run` and `test` to try an alternative for one call. They cannot change the active toolset. Every folder on the same disk is readable by authorized clients. Use [separate local ticket disks](../docs/develop-toolchain.md#assign-one-disk-to-each-ticket) for independent access grants.
 
