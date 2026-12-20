@@ -1191,6 +1191,16 @@ test("the bundled WATT driver counts a private copy and only successful growth",
   assert.throws(() => driver.instrument(1048577), WebAssembly.RuntimeError);
 });
 
+test("the bundled WATT driver counts recursive, missing and empty stack frames", () => {
+  const meter = new WebAssembly.Instance(modules.measure).exports;
+  const frames = new Uint32Array([3, 1, 1, 0, 0, 2, 0xffffffff, 0, 1, 1]);
+  new Uint32Array(meter.memory.buffer).set(frames);
+  assert.equal(meter.attribute(frames.byteLength, 2, 4), 2);
+  const words = new Uint32Array(meter.memory.buffer, 2097152, 6);
+  assert.deepEqual([...words], [0, 2, 3, 2, 2, 4]);
+  assert.throws(() => meter.attribute(frames.byteLength, 1, 4), WebAssembly.RuntimeError);
+});
+
 test("the Studio driver emits canonical pprof bytes and checks profile bounds", () => {
   // Native fixture from profile x.wat --no-sampling --pprof tiny.pb
   // (module (func (export "main") (result i32) i32.const 1))
@@ -1312,12 +1322,18 @@ test("the shared profile command counts source and binary instructions and saves
     path => [path, read("examples/link/" + path, "utf8")]));
   await post({ action: "install", entries, revision: 0 }, owner);
   const report = JSON.parse((await cmd("profile count.watt --iterations 2 --no-sampling --json")).output);
+  assert.equal(report.cpu.requested, false);
+  assert.match((await cmd("profile count.watt --no-sampling")).output, /sampling disabled/);
+  const automatic = JSON.parse((await cmd("profile count.watt --json")).output);
+  assert.equal(automatic.cpu.requested, true);
+  assert.equal(automatic.cpu.enabled, false);
+  assert.ok(automatic.unavailable.includes("cpu_samples"));
   assert.deepEqual(report.results, [1, -1]);
   assert.equal(report.instructions, 4);
   assert.equal(report.growth_bytes, 65536);
   await cmd("build count.watt count.wasm");
   assert.match((await cmd("profile count.wasm --invoke main", 2)).output, /instructions=2/);
-  const saved = await cmd("profile pkg/count.watt --root pkg --iterations 2 --report log.json --pprof count.pb", 2);
+  const saved = await cmd("profile pkg/count.watt --no-sampling --root pkg --iterations 2 --report log.json --pprof count.pb", 2);
   assert.equal(saved.download.path, "count.pb");
   const pb = Buffer.from(saved.download.wasm, "base64");
   assert.ok(pb.includes("pkg/count.watt"));

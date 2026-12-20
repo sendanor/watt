@@ -154,7 +154,7 @@ export async function shell(env, owner, body, modules) {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           let report;
           if (op === "profile") {
-            const [, program, source, entry, count, format, root, destination, profile] = args;
+            const [, program, source, entry, count, format, root, destination, profile, sampling] = args;
             const path = destination ? pathOf(resolve(destination), true) : "";
             requireInput(!destination || path.endsWith(".json"), "Choose a JSON report.");
             const pb = profile ? pathOf(resolve(profile), true) : "";
@@ -178,8 +178,11 @@ export async function shell(env, owner, body, modules) {
             const growth_bytes = sites.reduce((sum, s) => sum + s.growth_pages * 65536, 0);
             const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
             const wasm_sha256 = Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
+            // The interpreter exposes no timed stack interrupt. Preserve
+            // the request separately from the capability actually used.
+            const requested = sampling === "";
             const data = { wasm_sha256, export: entry, results, instructions,
-              growth_bytes, sites, cpu: { enabled: false, samples: 0, stacks: [] },
+              growth_bytes, sites, cpu: { requested, enabled: false, samples: 0, stacks: [], unattributed: 0, sample_limit_reached: false },
               unavailable: sites.some(s => !s.line) ? ["cpu_samples", "source_locations", "timing"] : ["cpu_samples", "timing"] };
             if (pb) {
               const mapped = sites.map(site => ({ ...site,
@@ -190,7 +193,7 @@ export async function shell(env, owner, body, modules) {
             }
             const json = JSON.stringify(data);
             const output = format === "json" ? json :
-              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes}\nCPU samples unavailable`;
+              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes}\nCPU sampling ${requested ? "unavailable" : "disabled"}`;
             // Stage both artifacts in one revision, even if only pprof was requested.
             report = { path, json, output, passed: true };
             if (pb && !path) Object.assign(result, await commit(env.DB, owner, disk));

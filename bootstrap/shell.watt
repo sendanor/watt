@@ -340,7 +340,7 @@
   (data (i32.const 19200) "profile\00main\001\00--no-sampling\00")
   (data (i32.const 19240) "--pprof\00.pb\00.pprof\00")
   ;; Reuse the measurement request area only for this synchronous launch.
-  ;; The host receives compiler, input, export, repeat count, format, root and both output paths.
+  ;; The host receives compiler, input, export, repeat count, format, root, both output paths and sampling override.
   (func $profile (param $count i32) (param $args i32)
     (local $arg i32) (local $value i32) (local $file i32) (local $name i32)
     (local $repeat i32) (local $json i32) (local $plain i32) (local $root i32) (local $report i32) (local $pprof i32)
@@ -409,7 +409,8 @@
     (i32.store (i32.const 19124) (select (local.get $root) (i32.const 18607) (local.get $root)))
     (i32.store (i32.const 19128) (select (local.get $report) (i32.const 18607) (local.get $report)))
     (i32.store (i32.const 19132) (select (local.get $pprof) (i32.const 18607) (local.get $pprof)))
-    (call $invoke (i32.const 3) (i32.const 9) (i32.const 19100)))
+    (i32.store (i32.const 19136) (select (i32.const 19215) (i32.const 18607) (local.get $plain)))
+    (call $invoke (i32.const 3) (i32.const 10) (i32.const 19100)))
 
   ;; Normalize test and benchmark options before opening a file. Preserve the shell's
   ;; positional form by compacting its paths into the consumed argv slots.
@@ -596,7 +597,7 @@
     "prove\00\00"
     "verify\00\00"
     "bench\00 SOURCE [--root DIR] [--suite FILE] [--iterations N] [--samples N] [--seed N]\0a  watt bench SOURCE --baseline REPORT.json [--baseline-target FILE]\0a  watt bench --recheck REPORT.json --max-ns N\0a  watt bench SUITE --target MODULE [--max-ns N] [--report FILE.json] [--json]\0a  watt bench SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm\0a\0aRun warmed batches or save a harness. Timings require an advancing host clock. Recheck reads saved samples only.\0a\0aExample\0a  watt bench square.watt --emit-wasm -o cases.wasm\0a\00"
-    "profile\00 SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a\0aCount instructions and memory growth by Wasm offset. CPU sampling unavailable.\0a\00"
+    "profile\00 SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a\0aCount instructions and memory growth by Wasm offset. Sample stacks when supported by the host.\0a\00"
     "\00")
 
   ;; Compare a possible typo with an ASCII command. Allow one missing,

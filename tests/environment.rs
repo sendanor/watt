@@ -2343,6 +2343,7 @@ fn profile_counts_on_the_virtual_disk() {
                 "count.watt",
                 "--iterations",
                 "2",
+                "--no-sampling",
                 "--json"
             ],
             0
@@ -2351,6 +2352,52 @@ fn profile_counts_on_the_virtual_disk() {
     );
     let mut r: serde_json::Value = serde_json::from_str(&data).unwrap();
     assert_eq!(r["results"], serde_json::json!([1, -1]));
+    assert_eq!(r["cpu"]["enabled"], false);
+    assert_eq!(r["cpu"]["samples"], 0);
+    put(
+        &p,
+        "hot.watt",
+        include_str!("../examples/measure/profile.watt"),
+    );
+    let hot: serde_json::Value = serde_json::from_str(&shell(
+        &p,
+        &[
+            "profile",
+            "hot.watt",
+            "--iterations",
+            "4",
+            "--json",
+            "--pprof",
+            "hot.pb",
+        ],
+        0,
+    ))
+    .unwrap();
+    let cpu = &hot["cpu"];
+    assert_eq!(cpu["enabled"], true);
+    let stacks = cpu["stacks"].as_array().unwrap();
+    assert_eq!(cpu["samples"], stacks.len());
+    assert!(stacks.len() <= 4096);
+    let mut exclusive = vec![0; hot["sites"].as_array().unwrap().len()];
+    let mut inclusive = exclusive.clone();
+    for stack in stacks {
+        let frames = stack.as_array().unwrap();
+        assert!(frames.len() <= 64);
+        if let Some(id) = frames.first().and_then(|v| v.as_u64()) {
+            exclusive[id as usize] += 1;
+        }
+        for id in frames
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            inclusive[id as usize] += 1;
+        }
+    }
+    for (index, site) in hot["sites"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(site["exclusive"], exclusive[index]);
+        assert_eq!(site["inclusive"], inclusive[index]);
+    }
     assert_eq!(r["growth_bytes"], 65536);
     assert_eq!(r["instructions"], 4);
     shell(&p, &["build", "count.watt", "count.wasm"], 0);
@@ -2374,6 +2421,7 @@ fn profile_counts_on_the_virtual_disk() {
         &[
             "profile",
             "pkg/count.watt",
+            "--no-sampling",
             "--root",
             "pkg",
             "--report",

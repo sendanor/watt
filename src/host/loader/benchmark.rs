@@ -182,12 +182,16 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
 }
 
 pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
-    // Previous disk installations sent six or eight fields.
+    // Older disk shells only requested counters. Preserve their execution budget.
     let mut fields = args.to_vec();
     if matches!(fields.len(), 6 | 8) {
         fields.resize(9, String::new());
     }
-    let [_, program, file, name, count, format, root, report, pprof] = fields.as_slice() else {
+    if fields.len() == 9 {
+        fields.push("--no-sampling".into());
+    }
+    let [_, program, file, name, count, format, root, report, pprof, sampling] = fields.as_slice()
+    else {
         bail!("invalid profile request")
     };
     let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
@@ -224,7 +228,7 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         filtered = scoped(&mount.disk, &compiler, &prefix)?;
         &filtered
     };
-    let mapped = !file.ends_with(".wasm") && args.len() == 9;
+    let mapped = !file.ends_with(".wasm") && args.len() >= 9;
     let bytes = if mapped {
         let out = if compiler == "work.wasm" {
             "result.wasm"
@@ -252,6 +256,7 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         format,
         profile.is_some(),
         mapped,
+        sampling.is_empty(),
     )?;
     if let Some(path) = profile {
         mount.disk.insert(&path, encoded)?;

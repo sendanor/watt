@@ -67,7 +67,7 @@ for name in shell compiler; do
 done
 echo '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))' > "$work/count.watt"
 "$watt" disk put "$work/dev" count.watt "$work/count.watt"
-"$watt" run --shell --disk "$work/dev" shell.wasm -- profile count.watt --iterations 2 --pprof count.pb
+"$watt" run --shell --disk "$work/dev" shell.wasm -- profile count.watt --no-sampling --iterations 2 --pprof count.pb
 "$watt" disk cat "$work/dev" count.pb > "$work/count.pb"
 pprof -top -lines "$work/count.pb" > "$work/instructions.txt"
 pprof -top -sample_index=growth -unit=bytes "$work/count.pb" > "$work/growth.txt"
@@ -75,3 +75,25 @@ grep -F 'of 4 total' "$work/instructions.txt"
 grep -F 'wasm-function[0] count.watt:1' "$work/instructions.txt"
 grep -F 'of 65536B total' "$work/growth.txt"
 echo "PASS shell pprof instructions and growth"
+
+"$watt" disk put "$work/dev" hot.watt "$source"
+"$watt" run --shell --disk "$work/dev" shell.wasm -- profile hot.watt --iterations 4 --json --pprof hot.pb > "$work/hot.json"
+"$watt" disk cat "$work/dev" hot.pb > "$work/hot.pb"
+pprof -top -lines "$work/hot.pb" > "$work/hot.txt"
+node - "$work/hot.json" "$work/hot.txt" <<'JS'
+const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const report = JSON.parse(fs.readFileSync(process.argv[2]))
+const top = fs.readFileSync(process.argv[3], "utf8")
+assert.equal(report.cpu.enabled, true)
+assert.equal(report.instructions, 40000032)
+assert.equal(report.growth_bytes, 262144)
+if (report.cpu.samples) {
+    assert.match(top, /^Type: samples/m)
+    assert.ok(top.includes("of " + report.cpu.samples + " total"))
+} else {
+    assert.match(top, /^Type: instructions/m)
+    assert.ok(report.unavailable.includes("cpu_samples"))
+}
+JS
+echo "PASS shell sampled pprof and JSON agree"

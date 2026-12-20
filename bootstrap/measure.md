@@ -177,7 +177,9 @@ Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls retur
 
 Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. The root limits source lookup, so an already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
 
-Both shells report instruction counts and memory growth. Source inputs include the virtual path and one-based line and byte column of each mapped opcode. A linked library keeps its own path and line numbers. The JSON `unavailable` list includes `source_locations` when any site has no mapping, including raw Wasm inputs. Use the native CLI for CPU samples and timing.
+Both shells report instruction counts and memory growth. Source inputs include the virtual path and one-based line and byte column of each mapped opcode. A linked library keeps its own path and line numbers. The JSON `unavailable` list includes `source_locations` when any site has no mapping, including raw Wasm inputs. The local virtual shell samples a fresh instance of the original program at Wasmtime epoch interrupts. The nominal period is 200 microseconds. The sampler captures up to 4,096 stacks with at most 64 frames each. Short runs can finish without a sample. Use `--no-sampling` to skip this run. The native CLI also reports timing.
+
+Studio's interpreter has no timed stack interrupt. In Studio, `cpu.requested` distinguishes a default request from `--no-sampling`. The report sets `cpu.enabled` to false and marks CPU samples unavailable. Instruction and growth counters remain available.
 
 Source profiling needs a guest compiler with the `mapped` command. If your private compiler predates it, rebuild the toolset or profile a saved binary for offset-only results.
 
@@ -203,6 +205,10 @@ Group sites by file, line and column to attribute all generated work to one expr
 
 In a fresh measurement instance, place up to 2 MiB at zero and call `locations(size)`. The return value is the original length. Read the record count at 4001200 and 16-byte records at 2097152. Each contains the absolute offset, pointer to a length-prefixed path, line and column. File names are display labels only. Hosts validate the original Wasm before execution.
 
+### Stack attribution
+
+The WATT driver's `attribute(size, sites, stacks)` consumes a buffer at offset zero. Each stack starts with its length and contains leaf-first site indices as little-endian u32 values. An unknown frame uses 0xffffffff. A site receives one exclusive sample when it is the leaf and at most one inclusive sample per stack, including recursion. The return value counts stacks with empty or unknown leaves. At 2097152, each site occupies 12 bytes for exclusive count, inclusive count and a private generation tag. Read the counters before reusing this arena for pprof encoding.
+
 ### Driver ABI
 
 1. Validate the original module in the host using the supported scalar Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
@@ -214,7 +220,7 @@ Offsets are decimal positions in the original binary. Counters include generated
 
 ## Portable pprof encoder
 
-The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. The virtual shell and Studio pass instruction and growth counters to the encoder with an empty stack list.
+The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. The virtual shell passes captured stacks alongside counters. Studio supplies an empty stack list.
 
 Instantiate a fresh module for each profile. The host owns the input buffer starting at offset 0. Call `pprof(input_bytes, site_count, function_count, stack_count)` with four unsigned 32-bit arguments. On success, read the returned number of bytes at offset 2,097,152. Discard the instance and any partial output on a trap. The encoder has no imports and does not run the program.
 

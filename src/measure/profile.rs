@@ -188,6 +188,7 @@ pub(crate) fn profile_guest(
     format: &str,
     pprof: bool,
     mapped: bool,
+    sample: bool,
 ) -> Result<(String, Vec<u8>)> {
     let engine = host::engine()?;
     let code = wat::parse_str(include_str!("../../bootstrap/measure.watt"))?;
@@ -265,13 +266,52 @@ pub(crate) fn profile_guest(
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
     let digest = sha(bytes);
-    let mut unavailable = vec!["cpu_samples"];
+    // Only the original module is sampled. Never sample the inserted probes.
+    let stacks = if sample {
+        let (actual, _, frames) = execute(bytes, name, n, &mut sites, true, &prefix)?;
+        ensure!(actual == results, "sampling changed results");
+        frames
+    } else {
+        Vec::new()
+    };
+    let mut frames = Vec::new();
+    for stack in &stacks {
+        frames.extend((stack.len() as u32).to_le_bytes());
+        for frame in stack {
+            frames.extend(frame.map_or(u32::MAX, |id| id as u32).to_le_bytes());
+        }
+    }
+    let attribute = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "attribute")?;
+    memory.write(&mut store, 0, &frames)?;
+    let dimensions = (frames.len() as u32, sites.len() as u32, stacks.len() as u32);
+    let missing = attribute.call(&mut store, dimensions)?;
+    let data = memory.data(&store);
+    for (i, site) in sites.iter_mut().enumerate() {
+        let at = 2097152 + i * 12;
+        site.exclusive = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()).into();
+        site.inclusive = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()).into();
+    }
+    let cpu = json!({"requested":sample,"enabled":sample,"samples":stacks.len(),"unattributed":missing,
+        "period_us":PERIOD_US,"sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
+    let mut unavailable = Vec::new();
+    if stacks.is_empty() {
+        unavailable.push("cpu_samples");
+    }
     if sites.iter().any(|s| s.line == 0) {
         unavailable.push("source_locations");
     }
     unavailable.push("timing");
     let encoded = if pprof {
-        encode_counters(&engine, &code, &sites, &digest, &unavailable)?
+        encode_counters(
+            &engine,
+            &code,
+            &sites,
+            &digest,
+            &unavailable,
+            &frames,
+            stacks.len(),
+        )
+        .context("serialize sampled WATT profile")?
     } else {
         Vec::new()
     };
@@ -279,18 +319,21 @@ pub(crate) fn profile_guest(
         .iter()
         .map(|s| {
             json!({"function":s.function,"offset":s.offset,"file":s.file,"line":s.line,"column":s.column,"hits":s.hits,
-            "growth_pages":s.growth_pages.unwrap_or(0)})
+            "exclusive":s.exclusive,"inclusive":s.inclusive,"growth_pages":s.growth_pages.unwrap_or(0)})
         })
         .collect();
     let report =
         json!({"wasm_sha256":digest,"export":name,"results":results,"instructions":instructions,
-        "growth_bytes":growth_bytes,"sites":sites,"cpu":{"enabled":false,"samples":0,"stacks":[]},
+        "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,
         "unavailable":unavailable})
         .to_string();
     if format == "json" {
         println!("{report}");
     } else {
-        println!("{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes}\nCPU samples unavailable");
+        println!(
+            "{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes}"
+        );
+        println!("CPU samples={} unattributed={missing}", stacks.len());
     }
     Ok((report, encoded))
 }
@@ -303,6 +346,8 @@ fn encode_counters(
     sites: &[Site],
     digest: &str,
     unavailable: &[&str],
+    frames: &[u8],
+    samples: usize,
 ) -> Result<Vec<u8>> {
     let mut input = Vec::new();
     let mut functions = BTreeMap::new();
@@ -325,6 +370,7 @@ fn encode_counters(
     for id in functions.keys() {
         input.extend(id.to_le_bytes());
     }
+    input.extend_from_slice(frames);
     let mut label = |text: &str| {
         input.extend((text.len() as u32).to_le_bytes());
         input.extend(text.as_bytes());
@@ -350,7 +396,7 @@ fn encode_counters(
         input.len() as u32,
         sites.len() as u32,
         functions.len() as u32,
-        0,
+        samples as u32,
     );
     let size = encode
         .call(&mut store, dimensions)
@@ -363,7 +409,7 @@ fn oversized_profile_metadata_propagates_the_encoder_trap() {
     let code = wat::parse_str(include_str!("../../bootstrap/measure.watt")).unwrap();
     let engine = host::engine().unwrap();
     let oversized = "x".repeat(2 << 20);
-    let error = encode_counters(&engine, &code, &[], "test", &[&oversized]).unwrap_err();
+    let error = encode_counters(&engine, &code, &[], "test", &[&oversized], &[], 0).unwrap_err();
     assert_eq!(
         error.downcast_ref::<wasmtime::Trap>(),
         Some(&wasmtime::Trap::UnreachableCodeReached)

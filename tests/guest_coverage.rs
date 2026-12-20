@@ -1660,6 +1660,37 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     arena.write(&mut store, 0, &2000000u32.to_le_bytes())?;
     assert!(encode.call(&mut store, (2000008, 0, 0, 0)).is_err());
+    let attribute = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "attribute")?;
+    let frames = [3u32, 1, 1, 0, 0, 2, u32::MAX, 0, 1, 1];
+    let encoded = frames
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    arena.write(&mut store, 0, &encoded)?;
+    assert_eq!(attribute.call(&mut store, (40, 2, 4))?, 2);
+    let counts = |store: &_| {
+        arena.data(store)[2097152..2097176]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(&store), [0, 2, 3, 2, 2, 4]);
+    assert_eq!(attribute.call(&mut store, (0, 2, 0))?, 0);
+    assert_eq!(counts(&store), [0; 6]);
+    for invalid in [
+        (40, 1, 4),
+        (40, 2, 3),
+        (39, 2, 4),
+        (0, 16385, 0),
+        (0, 0, 4097),
+        (2097153, 1, 1),
+    ] {
+        assert!(attribute.call(&mut store, invalid).is_err());
+    }
+    arena.write(&mut store, 0, &65u32.to_le_bytes())?;
+    assert!(attribute.call(&mut store, (4, 2, 1)).is_err());
     let locations = driver.get_typed_func::<u32, u32>(&mut store, "locations")?;
     let mut mapped = b"\0asm\x01\0\0\0\0\x2d\x0bwatt.map.v1".to_vec();
     for word in [0u32, 1, 1] {
