@@ -1,0 +1,485 @@
+use super::*;
+use wasmtime::{Instance, Module};
+
+const SECTION: &str = "watt.bench.v1";
+
+// Each entry forwards a runtime parameter. No literal fixture, clock, seed,
+// or timing policy participates in the measured instructions.
+fn harness(cases: &[Case]) -> Result<Vec<u8>> {
+    use wasm_encoder::*;
+    validate(cases)?;
+    ensure!(!cases.is_empty(), "no benchmark cases");
+    let mut types = TypeSection::new();
+    types.function([ValType::I32], [ValType::I32]);
+    let mut imports = ImportSection::new();
+    let mut funcs = FunctionSection::new();
+    let mut exports = ExportSection::new();
+    let mut code = CodeSection::new();
+    for (i, c) in cases.iter().enumerate() {
+        imports.import("target", &c.target, EntityType::Function(0));
+        funcs.function(0);
+        exports.export(
+            &format!("bench_{}", c.name),
+            ExportKind::Func,
+            (cases.len() + i) as u32,
+        );
+        let mut func = Function::new([]);
+        func.instruction(&Instruction::LocalGet(0))
+            .instruction(&Instruction::Call(i as u32))
+            .instruction(&Instruction::End);
+        code.function(&func);
+    }
+    let mut module = wasm_encoder::Module::new();
+    module
+        .section(&types)
+        .section(&imports)
+        .section(&funcs)
+        .section(&exports)
+        .section(&code)
+        .section(&CustomSection {
+            name: SECTION.into(),
+            data: serde_json::to_vec(cases)?.into(),
+        });
+    Ok(module.finish())
+}
+
+fn extract(path: &Path) -> Result<Vec<Case>> {
+    let bytes = read(path)?;
+    for item in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::CustomSection(section) = item? {
+            if section.name() == SECTION {
+                let cases: Vec<Case> = serde_json::from_slice(section.data())?;
+                ensure!(
+                    harness(&cases)? == bytes,
+                    "benchmark harness does not match declarations"
+                );
+                return Ok(cases);
+            }
+        }
+    }
+    bail!("missing benchmark metadata")
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Workload {
+    cases: Vec<Case>,
+    iterations: u32,
+    samples: u32,
+    seed: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Timing {
+    name: String,
+    result: i32,
+    checksum: i64,
+    samples_ns_per_op: Vec<f64>,
+    median_ns_per_op: f64,
+    mad_ns_per_op: f64,
+    ops_per_second: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Report {
+    target_sha256: String,
+    harness_sha256: String,
+    workload_sha256: String,
+    environment: Value,
+    workload: Workload,
+    max_ns: Option<u64>,
+    build: Value,
+    runtime: Vec<Timing>,
+    unavailable: Vec<String>,
+    passed: bool,
+    changes: Vec<Value>,
+    comparisons: Vec<Value>,
+}
+
+fn inputs(case: &Case, work: &Workload) -> Vec<i32> {
+    let [lo, hi] = case.range.map(i64::from);
+    let mut state = work.seed;
+    (0..work.iterations)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lo + ((state >> 32) % (hi - lo + 1) as u64) as i64) as i32
+        })
+        .collect()
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    (values[(n - 1) / 2] + values[n / 2]) / 2.0
+}
+
+impl Timing {
+    fn new(name: String, result: i32, checksum: i64, times: Vec<f64>) -> Self {
+        let center = median(times.clone());
+        let mad = median(times.iter().map(|t| (t - center).abs()).collect());
+        Self {
+            name,
+            result,
+            checksum,
+            samples_ns_per_op: times,
+            median_ns_per_op: center,
+            mad_ns_per_op: mad,
+            ops_per_second: 1e9 / center,
+        }
+    }
+}
+
+fn environment() -> Value {
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let field = |key: &str| {
+        cpu.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim())
+    };
+    json!({"runtime":"wasmtime-25.0.3","engine":"cranelift","fuel":true,
+        "arch":std::env::consts::ARCH,"os":std::env::consts::OS,"cpu":field("model name"),
+        "features":field("flags"),"generator":"lcg64-v1","warmup_calls":32})
+}
+
+impl Workload {
+    fn check(&self) -> Result<()> {
+        validate(&self.cases)?;
+        ensure!(
+            !self.cases.is_empty()
+                && (1..=1_000_000).contains(&self.iterations)
+                && (1..=31).contains(&self.samples)
+                && u64::from(self.iterations) * u64::from(self.samples) * self.cases.len() as u64
+                    <= 10_000_000,
+            "invalid benchmark work budget"
+        );
+        Ok(())
+    }
+
+    fn measure(&self, bytes: &[u8], build_ns: Option<u64>, limit: Option<u64>) -> Result<Report> {
+        self.check()?;
+        compiler::validate(bytes)?;
+        let bench = harness(&self.cases)?;
+        let engine = host::engine()?;
+        let start = Instant::now();
+        let target = Module::from_binary(&engine, bytes)?;
+        let compile = start.elapsed().as_nanos() as u64;
+        let wrapper = Module::from_binary(&engine, &bench)?;
+        let mut store = host::store(&engine)?;
+        let start = Instant::now();
+        let instance = Instance::new(&mut store, &target, &[])?;
+        let instantiate = start.elapsed().as_nanos() as u64;
+        let mut bindings = vec![];
+        for c in &self.cases {
+            bindings.push(
+                instance
+                    .get_export(&mut store, &c.target)
+                    .context("missing benchmark export")?,
+            );
+        }
+        let runner = Instance::new(&mut store, &wrapper, &bindings)?;
+        let mut runtime = vec![];
+        for case in &self.cases {
+            let func =
+                runner.get_typed_func::<i32, i32>(&mut store, &format!("bench_{}", case.name))?;
+            store.set_fuel(500_000_000)?;
+            let result = func.call(&mut store, case.input)?;
+            ensure!(
+                case.expected.is_none_or(|v| v == result),
+                "{}: expected {:?}, got {result}",
+                case.name,
+                case.expected
+            );
+            let arguments = inputs(case, self);
+            for i in 0..32 {
+                func.call(&mut store, arguments[i % arguments.len()])?;
+            }
+            let mut checksum = 0i64;
+            let mut times = vec![];
+            for _ in 0..self.samples {
+                let clock = Instant::now();
+                for &arg in &arguments {
+                    let value = func.call(&mut store, std::hint::black_box(arg))?;
+                    checksum = checksum
+                        .wrapping_mul(31)
+                        .wrapping_add(i64::from(std::hint::black_box(value)));
+                }
+                times.push(clock.elapsed().as_nanos().max(1) as f64 / f64::from(self.iterations));
+            }
+            runtime.push(Timing::new(case.name.clone(), result, checksum, times));
+        }
+        let mut report = Report {
+            target_sha256: sha(bytes),
+            harness_sha256: sha(&bench),
+            workload_sha256: sha(&serde_json::to_vec(self)?),
+            workload: self.clone(),
+            max_ns: limit,
+            environment: environment(),
+            build: json!({"source_build_ns":build_ns,"cold_compile_ns":compile,"instantiate_ns":instantiate,"wasm_bytes":bytes.len()}),
+            runtime,
+            unavailable: vec!["allocations_per_op".into(), "allocated_bytes_per_op".into()],
+            passed: false,
+            changes: vec![],
+            comparisons: vec![],
+        };
+        report.evaluate();
+        Ok(report)
+    }
+}
+
+fn target(path: &Path, root: &Path) -> Result<(Vec<u8>, Option<u64>)> {
+    if binary(path) {
+        return Ok((read(path)?, None));
+    }
+    let start = Instant::now();
+    let bytes = compiler::build(path, root)?.wasm;
+    Ok((bytes, Some(start.elapsed().as_nanos() as u64)))
+}
+
+impl Report {
+    fn load(path: &Path) -> Result<Self> {
+        let mut r: Self = serde_json::from_slice(&read(path)?)?;
+        r.workload.check()?;
+        ensure!(
+            sha(&serde_json::to_vec(&r.workload)?) == r.workload_sha256
+                && sha(&harness(&r.workload.cases)?) == r.harness_sha256
+                && r.runtime.len() == r.workload.cases.len(),
+            "invalid baseline workload"
+        );
+        for (t, c) in r.runtime.iter_mut().zip(&r.workload.cases) {
+            ensure!(
+                t.name == c.name
+                    && t.samples_ns_per_op.len() == r.workload.samples as usize
+                    && t.samples_ns_per_op
+                        .iter()
+                        .all(|n| *n > 0.0 && n.is_finite()),
+                "invalid baseline samples"
+            );
+            *t = Timing::new(
+                c.name.clone(),
+                t.result,
+                t.checksum,
+                std::mem::take(&mut t.samples_ns_per_op),
+            );
+        }
+        r.evaluate();
+        Ok(r)
+    }
+
+    fn evaluate(&mut self) {
+        self.passed = self.max_ns.is_none_or(|limit| {
+            self.runtime
+                .iter()
+                .all(|t| t.samples_ns_per_op.iter().all(|&n| n < limit as f64))
+        });
+    }
+
+    fn compare_policy(&mut self, old: Option<u64>, old_passed: bool) {
+        if old != self.max_ns {
+            self.changes.push(
+                json!({"kind":"THRESHOLD_CHANGED","old_max_ns":old,"new_max_ns":self.max_ns,"old_passed":old_passed,"new_passed":self.passed}),
+            );
+        }
+    }
+
+    fn compare(
+        &mut self,
+        old: &Self,
+        old_target: Option<&Path>,
+        bytes: &[u8],
+        root: &Path,
+    ) -> Result<()> {
+        self.compare_policy(old.max_ns, old.passed);
+        if self.target_sha256 != old.target_sha256 {
+            self.changes.push(json!({"kind":"IMPLEMENTATION_CHANGED","old":old.target_sha256,"new":self.target_sha256}));
+        }
+        let changed = self.workload != old.workload;
+        if changed {
+            self.changes.push(
+                json!({"kind":"WORKLOAD_CHANGED","old":old.workload,"new":self.workload,
+                "old_sha256":old.workload_sha256,"new_sha256":self.workload_sha256}),
+            );
+        }
+        if let Some(path) = old_target {
+            let (before, _) = target(path, root)?;
+            ensure!(
+                sha(&before) == old.target_sha256,
+                "baseline target digest mismatch"
+            );
+            if changed {
+                let base = old.workload.measure(&before, None, None);
+                let candidate = old.workload.measure(bytes, None, None);
+                self.comparisons
+                    .push(matched(base, candidate.as_ref(), &old.workload_sha256));
+            }
+            self.comparisons.push(matched(
+                self.workload.measure(&before, None, None),
+                Ok(self),
+                &self.workload_sha256,
+            ));
+        } else if changed {
+            self.comparisons
+                .push(json!({"status":"incomparable","reason":"WORKLOAD_CHANGED"}));
+        } else {
+            self.comparisons.push(pair(old, self));
+        }
+        Ok(())
+    }
+
+    fn finish(&self, o: &Options) -> Result<u8> {
+        o.print(self)?;
+        if !o.json {
+            println!(
+                "workload={} seed={} runtime={} cpu={}",
+                self.workload_sha256,
+                self.workload.seed,
+                self.environment["runtime"],
+                self.environment["cpu"]
+            );
+            println!("build {}", self.build);
+            for t in &self.runtime {
+                println!("{} result={} iterations={} samples={} median={:.2} ns/op MAD={:.2} throughput={:.0} ops/s",
+                    t.name,t.result,self.workload.iterations,self.workload.samples,t.median_ns_per_op,t.mad_ns_per_op,t.ops_per_second);
+            }
+            println!("unavailable: {}", self.unavailable.join(", "));
+            for change in self.changes.iter().chain(&self.comparisons) {
+                println!("{change}");
+            }
+            println!(
+                "{} max_ns={:?}",
+                if self.passed { "PASS" } else { "FAIL" },
+                self.max_ns
+            );
+        }
+        Ok(u8::from(!self.passed))
+    }
+}
+
+// A changed suite can require an export missing from the older target.
+// Preserve both rows even when one cross-run is impossible.
+fn matched(base: Result<Report>, new: Result<&Report, &anyhow::Error>, hash: &str) -> Value {
+    match (base, new) {
+        (Ok(a), Ok(b)) => pair(&a, b),
+        (a, b) => {
+            json!({"workload_sha256":hash,"status":"incomparable","reason":"CROSS_RUN_FAILED",
+            "baseline_error":a.err().map(|e|e.to_string()),"candidate_error":b.err().map(|e|e.to_string())})
+        }
+    }
+}
+
+fn pair(base: &Report, new: &Report) -> Value {
+    if base.environment != new.environment || base.environment["cpu"].is_null() {
+        return json!({"status":"incomparable","reason":"ENVIRONMENT_CHANGED_OR_UNKNOWN"});
+    }
+    let mut cases = vec![];
+    for (a, b) in base.runtime.iter().zip(&new.runtime) {
+        let range = |t: &Timing| {
+            t.samples_ns_per_op
+                .iter()
+                .fold((f64::INFINITY, 0f64), |(lo, hi), &n| (lo.min(n), hi.max(n)))
+        };
+        let (amin, amax) = range(a);
+        let (bmin, bmax) = range(b);
+        let status = if a.result != b.result || a.checksum != b.checksum {
+            "result_changed"
+        } else if b.samples_ns_per_op.len() < 3 || a.samples_ns_per_op == b.samples_ns_per_op {
+            "inconclusive"
+        } else if bmax < amin {
+            "faster"
+        } else if bmin > amax {
+            "slower"
+        } else {
+            "inconclusive"
+        };
+        cases.push(json!({"case":a.name,"status":status,"baseline_ns_per_op":a.samples_ns_per_op,"candidate_ns_per_op":b.samples_ns_per_op}));
+    }
+    json!({"workload_sha256":new.workload_sha256,"cases":cases})
+}
+
+pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
+    ensure!(o.emit == o.output.is_some(), "use --emit-wasm with -o");
+    ensure!(
+        o.previous.is_none() || o.baseline.is_some(),
+        "--baseline-target requires --baseline"
+    );
+    if let Some(path) = &o.recheck {
+        ensure!(
+            input.is_none()
+                && o.limit.is_some()
+                && o.baseline.is_none()
+                && !o.emit
+                && o.target.is_none()
+                && o.suite.is_none()
+                && o.iterations.is_none()
+                && o.samples.is_none()
+                && o.seed.is_none(),
+            "recheck only accepts a new --max-ns policy"
+        );
+        let mut r = Report::load(path)?;
+        r.changes.clear();
+        r.comparisons.clear();
+        let old = r.max_ns;
+        r.max_ns = o.limit;
+        let old_passed = r.passed;
+        r.evaluate();
+        r.compare_policy(old, old_passed);
+        return r.finish(o);
+    }
+    let path = input.context("missing benchmark input")?;
+    let mut built = None;
+    let cases = if let Some(suite) = &o.suite {
+        ensure!(o.target.is_none(), "cannot combine --suite and --target");
+        spec::benchmarks(&std::fs::read_to_string(suite)?)?
+    } else if binary(path) {
+        extract(path)?
+    } else {
+        let text = std::fs::read_to_string(path)?;
+        if spec::is_suite(&text)? {
+            spec::benchmarks(&text)?
+        } else {
+            let clock = Instant::now();
+            let build = compiler::snapshot(path, &o.root, Some(&text))?;
+            built = Some((build.wasm, Some(clock.elapsed().as_nanos() as u64)));
+            build.benchmarks
+        }
+    };
+    if let Some(out) = &o.output {
+        ensure!(
+            o.target.is_none()
+                && o.baseline.is_none()
+                && o.limit.is_none()
+                && o.report.is_none()
+                && !o.json
+                && o.iterations.is_none()
+                && o.seed.is_none()
+                && o.samples.is_none(),
+            "cannot time while extracting"
+        );
+        write(out, &harness(&cases)?)?;
+        return Ok(0);
+    }
+    let (bytes, build) = if let Some(implementation) = &o.target {
+        target(implementation, &o.root)?
+    } else if o.suite.is_some() {
+        target(path, &o.root)?
+    } else {
+        built.context("provide --target for a standalone benchmark")?
+    };
+    let workload = Workload {
+        cases,
+        iterations: o.iterations.unwrap_or(1000),
+        samples: o.samples.unwrap_or(7),
+        seed: o.seed.unwrap_or(42),
+    };
+    let mut report = workload.measure(&bytes, build, o.limit)?;
+    if let Some(baseline) = &o.baseline {
+        report.compare(
+            &Report::load(baseline)?,
+            o.previous.as_deref(),
+            &bytes,
+            &o.root,
+        )?;
+    }
+    report.finish(o)
+}

@@ -47,6 +47,8 @@ The [MVP 6 CLI](contracts.md) adds stable IDs, standalone suites, contracts, gen
 
 The [MVP 7 checker](proof.md) runs in the Rust CLI. C3 still compiles the shared WAT profile. The compatibility script builds the same identity function with C3 and WABT and checks each final artifact against the same external contract. Certificates bind to the exact bytes produced by each assembler.
 
+The [MVP 8 measurement tools](measure.md) also run in the Rust CLI. The compatibility script compares inline and standalone benchmark Wasm, then runs the harness against a C3 target in Wasmtime and Node. Node checks additional arguments, verifies the profile result and hashes the production binary. Builds before and after profiling must match byte for byte.
+
 ## Typed WATT
 
 The CLI and C3 share the [MVP 4 checker](types.md). It checks semantic types and structural interfaces before emitting Wasm. It specializes generic functions and records, checks lexical memory views and lowers immutable sequences to private locals. The [examples](../examples/types) use these extensions.

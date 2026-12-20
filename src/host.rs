@@ -49,7 +49,7 @@ pub(crate) fn limits() -> StoreLimits {
         .build()
 }
 
-fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
+pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
     let mut store = Store::new(engine, limits());
     store.limiter(|limits| limits);
     store.set_fuel(1_000_000)?;
@@ -310,6 +310,7 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
         Vec::new()
     };
     Ok(crate::compiler::Build {
+        benchmarks: vec![],
         code_sha256: format!("{:x}", Sha256::digest(&wasm)),
         wasm,
         tests,

@@ -43,6 +43,7 @@ pub struct TypeImport {
 }
 
 pub struct Source {
+    pub benchmarks: Vec<(u32, crate::measure::Case)>,
     pub rules: BTreeMap<u32, contract::Rule>,
     pub type_imports: Vec<TypeImport>,
     pub wasm: Vec<u8>,
@@ -270,6 +271,7 @@ pub fn parse(source: &str) -> Result<Source> {
     }) {
         return Err(anyhow::anyhow!(Typed));
     }
+    let mut benchmarks = vec![];
     let mut tests = Vec::new();
     let mut rules = BTreeMap::new();
     let mut imports = BTreeMap::new();
@@ -308,6 +310,10 @@ pub fn parse(source: &str) -> Result<Source> {
                         blank(&mut wat[clause.start..clause.start + clause.text.len()]);
                     }
                 }
+                for bench in field.children.iter().filter(|f| f.head() == "benchmark") {
+                    benchmarks.push((function, spec::benchmark(bench, 1)?));
+                    blank(&mut wat[bench.start..bench.start + bench.text.len()]);
+                }
                 for test in field.children.iter().filter(|f| f.head() == "test") {
                     let span = test.span(source);
                     blank(&mut wat[span.start..span.end]);
@@ -321,6 +327,7 @@ pub fn parse(source: &str) -> Result<Source> {
     let wat = String::from_utf8(wat)?;
     let wasm = encode(&wat).context("invalid or unsupported WAT")?;
     Ok(Source {
+        benchmarks,
         rules,
         wat,
         type_imports,

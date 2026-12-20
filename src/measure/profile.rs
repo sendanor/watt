@@ -1,0 +1,170 @@
+use super::*;
+use probes::Site;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+use wasmtime::{Config, Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
+
+const PERIOD_US: u64 = 200;
+const MAX_SAMPLES: usize = 4096;
+pub(super) type Stack = Vec<Option<usize>>;
+
+fn execute(
+    bytes: &[u8],
+    name: &str,
+    n: u32,
+    sites: &mut [Site],
+    sample: bool,
+) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
+    let engine = Engine::new(
+        Config::new()
+            .consume_fuel(true)
+            .epoch_interruption(sample)
+            .generate_address_map(true),
+    )
+    .context("create profiling engine")?;
+    let module = Module::from_binary(&engine, bytes)?;
+    let mut store = host::store(&engine)?;
+    store.set_fuel(500_000_000)?;
+    store.set_epoch_deadline(1);
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let function = instance.get_typed_func::<(), i32>(&mut store, name)?;
+    let stacks = Arc::new(Mutex::new(Vec::new()));
+    if sample {
+        let stacks = stacks.clone();
+        let offsets: BTreeMap<_, _> = sites
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((s.function, s.offset), i))
+            .collect();
+        store.epoch_deadline_callback(move |ctx| {
+            let mut out = stacks.lock().unwrap();
+
+            let trace = WasmBacktrace::force_capture(&ctx);
+            let stack = trace
+                .frames()
+                .iter()
+                .take(64)
+                .map(|f| {
+                    let index = f.func_index();
+                    offsets
+                        .range((index, 0)..=(index, f.module_offset()?))
+                        .next_back()
+                        .map(|(_, i)| *i)
+                })
+                .collect();
+            out.push(stack);
+            Ok(UpdateDeadline::Continue(1))
+        });
+    }
+    let mut results = Vec::with_capacity(n as usize);
+    let elapsed = std::thread::scope(|scope| -> Result<u64> {
+        let (stop, rx) = mpsc::channel::<()>();
+        if sample {
+            let engine = &engine;
+            scope.spawn(move || {
+                // Each tick can cross at most one guest deadline.
+                for _ in 0..MAX_SAMPLES {
+                    if rx.recv_timeout(Duration::from_micros(PERIOD_US))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+
+                    engine.increment_epoch();
+                }
+            });
+        }
+        let start = Instant::now();
+        for _ in 0..n {
+            results.push(function.call(&mut store, ())?);
+        }
+        let elapsed = start.elapsed().as_nanos().max(1) as u64;
+        drop(stop);
+        Ok(elapsed)
+    })?;
+    if !sample {
+        for site in sites {
+            let mut count = |kind: &str| -> Result<u64> {
+                let g = instance
+                    .get_global(&mut store, &format!("__watt_{kind}_{}", site.offset))
+                    .context("missing profile probe")?;
+                Ok(g.get(&mut store).i64().context("invalid profile probe")? as u64)
+            };
+            site.hits = count("hits")?;
+            if site.growth_pages.is_some() {
+                site.growth_pages = Some(count("pages")?);
+            }
+        }
+    }
+    let data = std::mem::take(&mut *stacks.lock().unwrap());
+    Ok((results, elapsed, data))
+}
+
+pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
+    let name = o.invoke.as_deref().unwrap_or("main");
+    let n = o.iterations.unwrap_or(1);
+    ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
+    let (bytes, map) = compiler::mapped(path, &o.root)?;
+    let (copy, mut sites) = map.instrument(&bytes)?;
+    let (results, plain, _) = execute(&bytes, name, n, &mut [], false)?;
+    let (observed, counted, _) = execute(&copy, name, n, &mut sites, false)?;
+    ensure!(results == observed, "instrumentation changed results");
+    let (sampling, stacks) = if o.no_sampling {
+        (None, vec![])
+    } else {
+        let (observed, time, stacks) = execute(&bytes, name, n, &mut sites, true)?;
+        ensure!(results == observed, "sampling changed results");
+        (Some(time), stacks)
+    };
+    let mut unattributed = stacks.len();
+    for stack in &stacks {
+        if let Some(Some(id)) = stack.first() {
+            sites[*id].exclusive += 1;
+            unattributed -= 1;
+        }
+        for id in stack.iter().flatten().collect::<BTreeSet<_>>() {
+            sites[*id].inclusive += 1;
+        }
+    }
+    let mut unavailable = vec![
+        "allocations",
+        "allocated_bytes",
+        "live_bytes",
+        "peak_live_bytes",
+        "host_memory",
+    ];
+    if stacks.is_empty() {
+        unavailable.push("cpu_samples");
+    }
+    if let Some(file) = &o.pprof {
+        write(file, &pprof::encode(&sites, &stacks))?;
+    }
+    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":PERIOD_US,
+        "sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
+    let timing = json!({"plain_ns":plain,"instrumented_ns":counted,"instrumented_ratio":counted as f64/plain as f64,
+        "sampled_ns":sampling,"sampled_ratio":sampling.map(|s|s as f64/plain as f64)});
+    let instructions: u64 = sites.iter().map(|s| s.hits).sum();
+    let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
+    o.print(&json!({"wasm_sha256":sha(&bytes),"instrumented_sha256":sha(&copy),"export":name,"results":results,
+        "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
+    if !o.json {
+        println!("{name} results={results:?} instructions={instructions} growth_bytes={} timing={timing}",pages*65536);
+        println!("CPU samples={} unattributed={unattributed}", stacks.len());
+        for s in &sites {
+            println!(
+                "{}:{}:{} {} @{} hits={} exclusive={} inclusive={} growth_pages={:?}",
+                s.file,
+                s.line,
+                s.column,
+                s.name,
+                s.offset,
+                s.hits,
+                s.exclusive,
+                s.inclusive,
+                s.growth_pages
+            );
+        }
+        println!("unavailable: {}", unavailable.join(", "));
+    }
+    Ok(0)
+}

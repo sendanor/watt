@@ -1,0 +1,17 @@
+(module
+  ;; The instance owns the memory. Grow it by one 64 KiB page per call.
+  (memory 1 32)
+  (func $grow (result i32)
+    (memory.grow (i32.const 1)))
+
+  (func $sum (param $remaining i32) (result i32)
+    (local $total i32)
+    (loop $again
+      (local.set $total (i32.add (local.get $total) (local.get $remaining)))
+      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+      (br_if $again (local.get $remaining)))
+    (local.get $total))
+
+  (func (export "main") (result i32)
+    (drop (call $grow))
+    (call $sum (i32.const 1000000))))

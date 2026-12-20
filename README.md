@@ -92,6 +92,17 @@ spec=examples/proof/identity-spec.watt
 
 Look for `wasm identity proved`. The [offline proof guide](bootstrap/proof.md) shows how adding one invalidates the certificate and gives a counterexample. The initial checker covers a small, stateless i32 subset.
 
+## Measure a function
+
+Run the [square benchmark](examples/measure/square.watt), then profile a [loop that grows memory](examples/measure/profile.watt).
+
+```sh
+target/debug/watt bench examples/measure/square.watt --report target/bench.json
+target/debug/watt profile examples/measure/profile.watt --report target/profile.json
+```
+
+The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. See [benchmarks and profiles](bootstrap/measure.md) to compare implementations, change a time limit or open a profile in pprof.
+
 ## Read and edit source
 
 Generate documentation from [a function with an inline test](examples/source/docs.watt), check its parameter names and try an expression.
@@ -126,7 +137,7 @@ Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits.
 
-WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes proposals for performance measurement and agent-assisted development.
+WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes proposals for agent-assisted development.
 
 ## License
 

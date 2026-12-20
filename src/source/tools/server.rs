@@ -33,7 +33,7 @@ impl Snapshot {
 // the workspace uses the regular linker. Untitled buffers stay isolated.
 fn check(uri: &str, text: &str) -> Result<()> {
     if super::super::spec::is_suite(text)? {
-        super::super::spec::external(text, uri)?;
+        super::super::spec::check(text, uri)?;
         return Ok(());
     }
     if let Some(name) = uri.strip_prefix("file://") {

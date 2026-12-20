@@ -52,6 +52,10 @@ The comparison identifies the edited test and reports suite and implementation c
 
 Use [offline proof checking](proof.md) for stateless i32 functions. The CLI can check a certificate directly against final Wasm. With `--require-verified` the build writes its output only if all declared binary claims are proved.
 
+## Measure execution
+
+Use [benchmarks and profiles](measure.md) to time exported functions, compare workloads and map runtime samples and memory growth back to source. Only the Rust CLI extracts benchmark suites and instruments a private copy for profiling.
+
 ## Self-hosting
 
 Run `scripts/bootstrap.sh` after building C0. It produces `target/bootstrap/c1.wasm`, `c2.wasm` and `c3.wasm`, compares the second and third generations, and checks shared fixtures with Wasmtime, WABT and Node.js 24. See the [guest profile and manual commands](README.md) for the supported subset and trusted inputs.

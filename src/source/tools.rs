@@ -395,7 +395,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let mut view = tree.analyze(file)?;
     let check = |src: &str| -> Result<()> {
         if super::spec::is_suite(src)? {
-            super::spec::external(src, file)?;
+            super::spec::check(src, file)?;
         } else {
             compiler::snapshot(path, root, Some(src))?;
         }

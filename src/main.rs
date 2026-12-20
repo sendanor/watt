@@ -4,6 +4,7 @@ mod compiler;
 mod disk;
 mod disk_wasi;
 mod host;
+mod measure;
 mod proof;
 mod source;
 mod suite;
@@ -26,6 +27,12 @@ const HELP: &str = "WATT seed compiler (C0)
   watt repl
   watt lsp
   watt review SOURCE
+  watt bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--seed N]
+  watt bench SOURCE --emit-wasm -o HARNESS.wasm
+  watt bench SUITE --target MODULE [--max-ns N] [--baseline REPORT] [--baseline-target MODULE]
+  watt bench --recheck REPORT --max-ns N
+  watt profile SOURCE [--invoke main] [--iterations N] [--pprof FILE] [--no-sampling]
+  Measurement commands also accept --json, --report FILE and --root DIR.
   watt check SOURCE
   watt prove SOURCE|MODULE [--claims SPEC] [--scope ir|wasm] -o CERTIFICATE
   watt verify SOURCE|MODULE [--claims SPEC] [--certificate FILE] [--scope ir|wasm]
@@ -102,6 +109,9 @@ fn cli() -> Result<u8> {
         "doc" | "lint" | "fmt" | "query" | "patch" | "tool" | "expand" | "repl" | "lsp"
     ) {
         return source::tools::cli(&command, args.collect());
+    }
+    if matches!(command.as_str(), "bench" | "profile") {
+        return measure::cli(&command, args.collect());
     }
     if command == "disk" {
         disk::cli(&args.collect::<Vec<_>>())?;
@@ -272,7 +282,7 @@ fn cli() -> Result<u8> {
             let text =
                 fs::read_to_string(&path).with_context(|| format!("source {}", path.display()))?;
             if source::spec::is_suite(&text)? {
-                source::spec::external(&text, &path.to_string_lossy())?;
+                source::spec::check(&text, &path.to_string_lossy())?;
             } else {
                 compiler::snapshot(&path, &root, Some(&text))?;
             }

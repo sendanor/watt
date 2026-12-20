@@ -93,3 +93,30 @@ for target in guest-identity reference-identity; do
     "$watt" verify "$work/$target.wasm" --claims examples/proof/identity-spec.watt --certificate "$work/$target.cert"
 done
 echo "Checked the identity contract on both C3 and WABT outputs."
+
+# A fresh host supplies arguments that never appear in the benchmark cases.
+cp examples/square/a.wat "$work/bench-target.wat"
+guest c3 build bench-target.wat -o bench-target.wasm
+"$watt" bench examples/measure/square.watt --emit-wasm -o "$work/bench.wasm"
+"$watt" bench examples/measure/square-bench.watt --emit-wasm -o "$work/external.wasm"
+cmp "$work/bench.wasm" "$work/external.wasm"
+validate "$work/bench.wasm"
+"$watt" bench "$work/bench.wasm" --target "$work/bench-target.wasm"
+"$watt" build examples/measure/profile.watt -o "$work/before.wasm"
+"$watt" profile examples/measure/profile.watt --report "$work/profile.json" --pprof "$work/profile.pb" >/dev/null
+"$watt" build examples/measure/profile.watt -o "$work/after.wasm"
+cmp "$work/before.wasm" "$work/after.wasm"
+node - "$work" <<'JS'
+const assert = require("node:assert/strict");
+const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
+const load = (file, imports) => new WebAssembly.Instance(new WebAssembly.Module(read(file)), imports).exports;
+const target = load("bench-target.wasm");
+const harness = load("bench.wasm", {target});
+assert.equal(harness.bench_small(-17), 289);
+assert.equal(harness.bench_other(11), 121);
+const report = JSON.parse(read("profile.json"));
+assert.deepEqual(report.results, [load("before.wasm").main()]);
+assert.equal(report.wasm_sha256, require("node:crypto").createHash("sha256").update(read("before.wasm")).digest("hex"));
+assert.equal(report.growth_bytes, 65536);
+JS
+echo "Checked the benchmark ABI with C3 and Node and verified unchanged production Wasm."

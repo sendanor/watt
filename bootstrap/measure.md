@@ -1,0 +1,98 @@
+# Benchmarks and profiles in MVP 8
+
+Use `watt bench` to time a repeatable workload. Use `watt profile` to see which instructions ran, where the runtime sampled a call stack and which calls grew linear memory. Both commands run offline in the Rust CLI. Start in the repository root after [building C0](seed.md#build-c0).
+
+## Check a result before timing it
+
+The [square function](../examples/measure/square.watt) contains two fixtures. Change one expected value to see the run stop before it times that case.
+
+```sh
+watt=target/debug/watt
+src=examples/measure/square.watt
+"$watt" test "$src"
+"$watt" bench "$src" --seed 42 --iterations 1000 --samples 7 --report target/old.json
+```
+
+Look for `small result=1764` and `other result=1849`. Those are the answers for 42 and 43. The timed calls use a sequence of inputs prepared after compilation. The fixture argument alone does not describe that sequence.
+
+An inline case belongs to an exported `(i32) -> i32` function. Give each case a unique name. Use `(args 42)` for the required fixture, `(expect 1764)` for an optional check and `(range -100 100)` for an inclusive input interval. The default interval is 0 through 255. Without an expectation the report records the observed result. Use deterministic functions that accept the whole interval. Cases share an instance in declaration order, including fixture calls and warmup.
+
+## Reuse one benchmark across implementations
+
+The [standalone suite](../examples/measure/square-bench.watt) binds the same cases to an interface. The commands below produce identical harnesses and run one of them against another implementation.
+
+```sh
+watt=target/debug/watt
+"$watt" bench examples/measure/square.watt --emit-wasm -o target/inline.wasm
+"$watt" bench examples/measure/square-bench.watt --emit-wasm -o target/external.wasm
+cmp target/inline.wasm target/external.wasm
+"$watt" bench target/external.wasm --target examples/square/b.wat
+```
+
+Each harness entry imports `target.<function>` and exports `bench_<case>` with the same signature. The body forwards a runtime argument and returns the result to the host. Inspect it with `wasm-objdump -d target/inline.wasm`. The host checks the entire harness against the declarations in its `watt.bench.v1` custom section. An ordinary build omits the declarations and harness. C3 and WABT can supply compiled targets for the Rust CLI.
+
+### Interpret the timings
+
+- **Build** records the source build when applicable, target Wasm size, cold Wasmtime compilation and target instantiation separately. A prebuilt target has a null source build time.
+- **Runtime** records each warmed sample in nanoseconds per operation. The default is seven batches of 1,000 calls after 32 warmup calls per case. The host generates inputs from seed 42 with a 64-bit linear congruential generator. Every batch reuses the same sequence. The timer includes the host call, Wasm wrapper, target, return and rolling checksum. It excludes input generation, warmup and reporting.
+- **Variation** includes the median, median absolute deviation (MAD) and operations per second based on the median. MAD describes spread. Tiny functions can spend most of their time crossing the host boundary. Repeat runs on an idle machine before drawing conclusions.
+- **Environment** records runtime, engine, fuel, architecture, OS and available CPU model and flags. Compare the same host executable and machine settings. Keep the report and exact target together. A report is an observation supplied by its author and can be edited.
+- **Limits** allow up to 32 cases, 1 to 31 samples, 1 to 1,000,000 iterations and 10 million timed calls overall. Each case has a 500 million fuel budget. The host supplies no imports to the target. Missing allocator hooks leave allocations and bytes per operation unavailable.
+
+## Compare the same work
+
+Keep `target/old.json` from the first example. Now shorten the batch and switch to an implementation that adds zero.
+
+```sh
+watt=target/debug/watt
+"$watt" bench examples/square/b.wat --suite examples/measure/square-bench.watt \
+  --iterations 100 --baseline target/old.json --baseline-target examples/measure/square.watt \
+  --report target/comparison.json
+```
+
+Expect `WORKLOAD_CHANGED` and `IMPLEMENTATION_CHANGED`. Each row below compares the two implementations with identical inputs. The CLI checks the old target's SHA-256 digest before rerunning it.
+
+| Batch | Original target | Candidate |
+| --- | --- | --- |
+| 1,000 calls | Rerun | Rerun |
+| 100 calls | Rerun | Current measurement |
+
+Without the old target, a changed workload is incomparable. A missing export or failing fixture in a cross-run also makes that row incomparable. For unchanged workloads, saved samples can serve as the baseline. Different environments or an unknown CPU block comparisons. A different result or checksum yields `result_changed`. Matching checksums do not prove equivalence. With three or more samples, `faster` and `slower` describe strictly disjoint sample ranges. Overlap or too few samples yields `inconclusive`.
+
+### Change a time limit
+
+`--max-ns N` requires **every** measured batch average to be strictly below N ns/op. Exit 1 indicates a missed limit. Exit 2 indicates invalid input, a fixture mismatch or an execution error. Reclassify saved samples without calling the target again.
+
+```sh
+target/debug/watt bench --recheck target/old.json --max-ns 1000000 --report target/rechecked.json
+```
+
+For example, samples of 99, 100 and 101 ns/op fail a 90 ns limit and pass a 110 ns limit. The `THRESHOLD_CHANGED` record contains the old and new limits and verdicts. A recheck leaves the performance comparison list empty. Workload hashes cover the case declarations, seed, iterations and sample count. Changing a limit preserves that hash.
+
+## Find a hot loop and a memory increase
+
+```sh
+target/debug/watt profile examples/measure/profile.watt --iterations 4 \
+  --report target/profile.json --pprof target/profile.pb
+```
+
+The [example](../examples/measure/profile.watt) calls `grow` and then `sum`. Four calls grow memory by four pages (262,144 bytes). Look for four million hits on the arithmetic instructions inside the loop. Each run returns 1,784,293,664 after i32 wraparound.
+
+The CLI builds the ordinary module, adds counters to a private copy and checks that fresh instances return the same sequence. The sampled run uses the ordinary bytes with Wasmtime epoch checks enabled. The timing report gives elapsed invocation time for each run and the ratios to the plain run. These single-run ratios can be noisy. Compilation and instantiation are outside the timer.
+
+| Signal | How to read it |
+| --- | --- |
+| CPU | A timer requests Wasmtime stack samples every 200 microseconds, up to 4,096 ticks and 64 frames per stack. Epoch checks favor function entries and loop headers. A hot loop can therefore appear on the `loop` line. |
+| Exclusive and inclusive | Exclusive counts samples at a leaf site. Inclusive counts stacks containing that site, including work in callees. Stacks list zero-based site indices from leaf to caller. Null frames lack a source mapping. Unmapped leaves count toward `unattributed`. |
+| Instructions | `hits` counts executions of each mapped operator, excluding `else` and `end` delimiters and compiler-generated guard wrappers. The counters also see a module start function. Instruction costs vary. |
+| Memory | At `memory.grow`, `hits` counts attempts and `growth_pages` measures the actual size difference. A failed request adds zero pages. Other sites have null growth. Allocation counts, allocated bytes, live and peak live bytes and host memory are unavailable. |
+
+Use `--no-sampling` for counters only. A disabled sampler or a run too short to sample marks CPU samples unavailable. Both commands support `--json` on standard output and `--report FILE` for JSON on disk. Optional pprof output uses the [uncompressed profile format](https://github.com/google/pprof/blob/main/proto/profile.proto). With Go's pprof installed, try the following.
+
+```sh
+go tool pprof -top -sample_index=samples target/profile.pb
+go tool pprof -top -sample_index=instructions target/profile.pb
+go tool pprof -top -sample_index=growth target/profile.pb
+```
+
+Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. The separate typed guest frontend and arbitrary prebuilt binaries lack these source maps. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and 500 million fuel units per run. Both tools use the host's 16 MiB linear memory limit.

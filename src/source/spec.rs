@@ -93,7 +93,7 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
     ensure!(
         interface.head() == "interface"
             && !interface.identifier().is_empty()
-            && suite.head() == "test-suite"
+            && matches!(suite.head(), "test-suite" | "benchmark-suite")
             && !suite.identifier().is_empty(),
         "invalid test-suite declaration"
     );
@@ -109,6 +109,7 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
 
 pub fn external(text: &str, file: &str) -> Result<External> {
     let [interface, suite] = declarations(text)?;
+    ensure!(suite.head() == "test-suite", "expected test-suite");
     let mut functions = BTreeMap::new();
     let mut rules = contract::Rules::new();
     for func in &interface.children[2..] {
@@ -159,11 +160,13 @@ pub fn external(text: &str, file: &str) -> Result<External> {
 }
 
 pub fn is_suite(text: &str) -> Result<bool> {
-    Ok(text.contains("test-suite")
-        && lex(text)?
-            .iter()
-            .find(|t| t.kind == TokenKind::Keyword)
-            .is_some_and(|t| t.src(text) == "interface"))
+    Ok(
+        (text.contains("test-suite") || text.contains("benchmark-suite"))
+            && lex(text)?
+                .iter()
+                .find(|t| t.kind == TokenKind::Keyword)
+                .is_some_and(|t| t.src(text) == "interface"),
+    )
 }
 
 // Keep review independent of code execution. Parse forms so comments and
@@ -202,4 +205,76 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
         }
     }
     Ok(serde_json::json!({"coverage":minimum(text)?,"tests":tests,"contracts":contracts}))
+}
+
+pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Case> {
+    let name = form
+        .children
+        .get(at)
+        .context("missing benchmark name")?
+        .string()?;
+    let mut input = None;
+    let mut expected = None;
+    let mut range = None;
+    for field in &form.children[at + 1..] {
+        let number = |i: usize| -> Result<i32> {
+            let token = field.children[i].text;
+            Ok(wast::parser::parse::<i32>(
+                &wast::parser::ParseBuffer::new(token)?,
+            )?)
+        };
+        match (field.head(), field.children.len()) {
+            ("args", 2) if input.is_none() => input = Some(number(1)?),
+            ("expect", 2) if expected.is_none() => expected = Some(number(1)?),
+            ("range", 3) if range.is_none() => range = Some([number(1)?, number(2)?]),
+            _ => bail!("invalid benchmark clause {}", field.text),
+        }
+    }
+    Ok(crate::measure::Case {
+        name,
+        target: String::new(),
+        input: input.context("missing benchmark args")?,
+        expected,
+        range: range.unwrap_or([0, 255]),
+    })
+}
+
+pub fn benchmarks(text: &str) -> Result<Vec<crate::measure::Case>> {
+    let [interface, suite] = declarations(text)?;
+    ensure!(
+        suite.head() == "benchmark-suite",
+        "expected benchmark-suite"
+    );
+    let mut types = BTreeMap::new();
+    for func in &interface.children[2..] {
+        ensure!(
+            func.head() == "func" && !func.identifier().is_empty(),
+            "expected named function"
+        );
+        ensure!(
+            types.insert(func.identifier(), signature(func)?).is_none(),
+            "duplicate benchmark target"
+        );
+    }
+    let mut cases = vec![];
+    for entry in &suite.children[3..] {
+        ensure!(entry.head() == "benchmark", "expected benchmark");
+        let target = entry.identifier();
+        let ty = types.get(target).context("unknown benchmark target")?;
+        let mut case = benchmark(entry, 2)?;
+        case.bind(&target[1..], ty)?;
+        cases.push(case);
+    }
+    ensure!(!cases.is_empty(), "empty benchmark suite");
+    crate::measure::validate(&cases)?;
+    Ok(cases)
+}
+
+pub fn check(text: &str, file: &str) -> Result<()> {
+    if declarations(text)?[1].head() == "benchmark-suite" {
+        benchmarks(text)?;
+    } else {
+        external(text, file)?;
+    }
+    Ok(())
 }

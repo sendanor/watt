@@ -12,6 +12,7 @@ use wasm_encoder::{self as enc, reencode::Reencode};
 use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 pub struct Build {
+    pub benchmarks: Vec<crate::measure::Case>,
     pub code_sha256: String,
     pub rules: source::contract::Rules,
     pub wasm: Vec<u8>,
@@ -56,6 +57,8 @@ struct Linker {
     checking_types: bool,
     probes: Option<source::coverage::Probes>,
     code_hash: Sha256,
+    benchmarks: Vec<crate::measure::Case>,
+    locations: Option<crate::measure::Locations>,
     wrappers: Vec<(u32, enc::Function)>,
     rules: source::contract::Rules,
     types: enc::TypeSection,
@@ -83,6 +86,24 @@ pub fn instrument(entry: &Path, root: &Path, raw: &str) -> Result<source::covera
     let (_, wasm) = linker.compile(&entry, true, Some(&expansion.text))?;
     validate(&wasm)?;
     Ok(source::coverage::Instrumented { wasm, lines })
+}
+
+// Retain origins only when profiling. Keep the ordinary linker and the
+// uninstrumented bytes as the reference used to check the measured run.
+pub fn mapped(entry: &Path, root: &Path) -> Result<(Vec<u8>, crate::measure::Locations)> {
+    let entry = entry.canonicalize()?;
+    let root = root.canonicalize()?;
+    ensure!(entry.starts_with(&root), "entry outside workspace");
+    let mut linker = Linker {
+        root,
+        stack: vec![entry.clone()],
+        locations: Some(Default::default()),
+        ..Linker::default()
+    };
+    let (_, bytes) = linker.compile(&entry, true, None)?;
+    Case::normalize(&mut linker.tests)?;
+    validate(&bytes)?;
+    Ok((bytes, linker.locations.context("missing profile map")?))
 }
 
 pub fn build(entry: &Path, root: &Path) -> Result<Build> {
@@ -126,6 +147,7 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
             Build {
                 code_sha256: format!("{:x}", linker.code_hash.finalize()),
                 rules: linker.rules,
+                benchmarks: linker.benchmarks,
                 wasm,
                 tests: linker.tests,
             }
@@ -258,7 +280,19 @@ impl Linker {
         entry: bool,
         buffer: Option<&str>,
     ) -> Result<(Exports, Vec<u8>)> {
-        let source = source::parse(&input(path, buffer)?)?;
+        let original = if self.locations.is_some() {
+            Some(fs::read_to_string(path)?)
+        } else {
+            None
+        };
+        let expansion = original
+            .as_deref()
+            .map(|text| source::expand::lower(text, true))
+            .transpose()?;
+        let source = source::parse(&input(
+            path,
+            expansion.as_ref().map(|x| x.text.as_str()).or(buffer),
+        )?)?;
         if let Err(e) = validate(&source.wasm) {
             let at = source.location(&e).unwrap_or_default();
             return Err(e.context(format!("near byte {at}")));
@@ -378,6 +412,28 @@ impl Linker {
             functions,
         };
 
+        if let (Some(map), Some(raw), Some(expanded)) = (&mut self.locations, original, expansion) {
+            if entry {
+                source::spec::minimum(&raw)?;
+            }
+            let file = path.strip_prefix(&self.root)?;
+            map.record(start, file, &source.wat, &raw, &expanded)?;
+        }
+        let mut benchmarks = vec![];
+        for (index, mut case) in source.benchmarks {
+            ensure!(index >= import_count, "cannot benchmark an import");
+            let name = exports
+                .iter()
+                .find(|(_, i)| **i == index)
+                .context("benchmark requires an exported function")?
+                .0;
+            case.bind(name, &types[signatures[index as usize] as usize])?;
+            benchmarks.push(case);
+        }
+        crate::measure::validate(&benchmarks)?;
+        if entry {
+            self.benchmarks = benchmarks;
+        }
         let mut cases = Vec::new();
         let mut counts = BTreeMap::new();
         for test in source.tests {
