@@ -12,6 +12,9 @@ fn run(p: &Project, args: &[&str], input: &str, status: i32) -> String {
     if let Some(output) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", output);
     }
+    if input == "custom endpoint" {
+        command.env("WATT_OPENAI_BASE_URL", "invalid");
+    }
     let mut child = command
         .current_dir(&p.0)
         .env(
@@ -97,6 +100,12 @@ fn explicit_text_capability() {
             4
         ),
         ""
+    );
+    run(
+        &p,
+        &["run", "--wasi", "--allow-ai", "openai", "ask.wasm"],
+        "custom endpoint",
+        4,
     );
     // The isolated PATH has no adapter. Never fall back to another provider.
     run(

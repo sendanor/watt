@@ -74,7 +74,7 @@ Use `http://127.0.0.1:8787/mcp` locally. For remote use, provide an authenticate
 
 The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. Up to eight sessions can be active. Sessions expire after 15 idle minutes. Previews and downloads are private to each session.
 
-The [optional WATT authoring agent](agent.md#opt-into-an-openai-model) can connect to this server as a client. Its grants are limited to `list_files` and `read_source`, even if the server advertises other tools.
+The [optional WATT authoring agent](agent.md#choose-a-provider) can connect to this server as a client. Its grants are limited to `list_files` and `read_source`, even if the server advertises other tools.
 
 ## Explain code without compiling it
 

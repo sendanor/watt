@@ -72,14 +72,31 @@ Expect exit 1 and a failed independent test. Resume with one more iteration.
 
 Use Ctrl+C to cancel. A session reserves each turn before calling the model. Resume with the same task, model or script, input revisions and tool grants. Increase the total limits if needed. A completed publication closes the session. A session file can contain private code, diagnostics and tool output. Use a fresh project-relative JSON filename, keep it private and omit it from Git.
 
-## Opt into an OpenAI model
+## Choose a provider
 
-Use the host's secret manager to provide `OPENAI_API_KEY`. Choose a [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) model with JSON object output. Set `WATT_MODEL` to its identifier. Replace `--mock reuse.json` in the preview with `--openai "$WATT_MODEL"`.
+Use the same options for `generate`, `optimize` and their automatic correction attempts. Only send inputs you are authorized to share. A live call includes the task, selected source, checks, current output, tool grants and relevant feedback. The host checks a proposed edit locally. If validation fails, the next request includes the diagnostic. Only `--write` permits publication.
 
-**Only select files you may send to the provider.** A live request includes the task, selected source and checks, existing output, tool grants and relevant feedback. The adapter sends `store: false`, rejects redirects and uses the fixed OpenAI endpoint. Host secrets belong in authorization headers. Never embed keys in source, tasks or fixtures.
+| Option | Host configuration |
+| --- | --- |
+| `--provider codex` | Sign in with ChatGPT using `codex login`. Check `codex login status`. No API key is required. |
+| `--provider openai` | Set `OPENAI_API_KEY` and `WATT_MODEL` for the default Responses endpoint or [configure a compatible server](ai.md#configure-an-openai-compatible-server). |
+| `--provider mock --mock reuse.json` | Use a project-relative JSON script offline. |
+
+`--model NAME` overrides `WATT_MODEL` for either live provider. Leave both unset for the Codex default. Existing `--openai MODEL` and `--mock FILE` commands still work. WATT never switches providers on failure. Resuming requires the same provider, model selection, endpoint and API format.
+
+Try a live preview from the repository root after signing in.
+
+```sh
+target/debug/watt generate "Reuse add" --root examples/agent \
+  --use math.watt --suite checks.watt --output answer.watt --provider codex
+```
+
+Each Codex attempt uses an [isolated App Server turn](ai.md#choose-a-provider). A JSON proposal can request an allowed WATT tool. Only the WATT host performs that operation. Missing token usage, malformed replies and failed provider requests stop the session.
+
+## Limit calls and access
 
 - Defaults are four turns and 50,000 tokens. Set `--iterations` up to 32 and `--tokens` up to 2,000,000. A tool request also consumes a turn. A scripted response costs one simulated token.
-- Live calls reserve the input byte count, a framing allowance and 4,096 output tokens. Completed calls use reported token usage. Interrupted calls retain the reservation. Each HTTP request has a 60-second timeout.
+- Live calls reserve the input byte count, a framing allowance and 4,096 output tokens. Completed calls use reported token usage. Interrupted calls retain the reservation. HTTP requests time out after 60 seconds. Codex has a 90-second deadline. Its output can exceed the reservation. WATT rejects an over-budget result before applying it.
 - To limit estimated cost, pair `--price` (conservative whole USD per million tokens) with `--budget` (whole US cents). Choose an upper bound covering both input and output. These local estimates cannot enforce the provider's final bill.
 - By default the model has no MCP access. For the [WATT HTTP server](mcp.md#connect-over-streamable-http), set `WATT_MCP_TOKEN` on the host. Pass `--mcp-port 8787 --allow-tool list_files` and optionally `--allow-tool read_source`. A read grant covers the selected server's disk. Its results can leave the host on the next live model call. The adapter supports only these two tools over IPv4 loopback. Treat all tool content as untrusted.
 
@@ -111,6 +128,6 @@ echo '[{"source":"(module (func (export \"square\") (param i32) (result i32) i32
   --benchmark bench.watt --mock wrong.json --write
 ```
 
-Expect exit 1. The original source stays intact. A correct candidate must also beat the baseline on every [benchmark](measure.md) with strictly separated sample ranges, matching results and a comparable environment. Use `--max-ns N` to require every candidate batch average below N. An inconclusive comparison blocks publication. Real runs measure the original source again and ignore model claims about speed or proof.
+Expect exit 1. The original source stays intact. For a live optimization preview, replace `--mock wrong.json --write` with `--provider codex` or `--provider openai`. A correct candidate must also beat the baseline on every [benchmark](measure.md) with strictly separated sample ranges, matching results and a comparable environment. Use `--max-ns N` to require every candidate batch average below N. An inconclusive comparison blocks publication. Real runs measure the original source again and ignore model claims about speed or proof.
 
 Exit 0 means the selected operation succeeded. Exit 1 means no proposal passed or the budget ran out. Exit 2 indicates a setup, permission, transport or input error. Run `scripts/agent.sh` and `scripts/mcp.sh` to check the adapters offline.

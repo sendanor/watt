@@ -76,6 +76,9 @@ fn cli() -> Result<u8> {
             .env_remove("NODE_OPTIONS")
             .arg("-e")
             .arg(concat!(
+                "const bundledAI = (() => { const module = {};\n",
+                include_str!("../scripts/ai.cjs"),
+                "\nreturn module.exports; })();\n",
                 include_str!("../scripts/agent.cjs"),
                 "\nmain(process.argv.slice(1)).then(code=>{process.exitCode=code;});"
             ))

@@ -63,7 +63,11 @@ function fixture(scenario) {
         if (id===4) {
             send({id,result:{turn:{id:'u'}}});
             if (scenario==='request') send({id:9,method:'item/commandExecution/requestApproval'});
-            const item={type:'agentMessage',phase:'final_answer',text:'final'};
+            const item={type:'agentMessage',phase:'final_answer',text:scenario?.text??'final'};
+            const usage=(turnId,totalTokens)=>send({method:'thread/tokenUsage/updated',
+                params:{threadId:'t',turnId,tokenUsage:{total:{totalTokens}}}});
+            if (scenario?.tokens) usage('u',scenario.tokens);
+            usage('other',99999);
             const event=params=>send({method:'item/completed',params:{threadId:'t',turnId:'u',item,...params}});
             event({});
             event({threadId:'different',item:{...item,text:'wrong'}});
@@ -153,4 +157,89 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
             OPENAI_API_KEY:'fake',WATT_MCP_TOKEN:'fake',NODE_OPTIONS:'--invalid'}
     });
     assert.equal(result,'42\n');
+});
+
+test('OpenAI API selection is explicit and credentials stay with their endpoint',async()=>{
+    const {configuration}=require('../scripts/ai.cjs');
+    const base='http://127.0.0.1:8000/v1';
+    const env={WATT_MODEL:'local',OPENAI_API_KEY:key,WATT_OPENAI_BASE_URL:base,WATT_OPENAI_API_KEY:'other'};
+    const config=configuration('openai',env);
+    assert.equal(await main({...config,prompt},{send:async(url,r)=>{
+        assert.equal(url,base+'/responses');
+        assert.equal(r.headers.Authorization,'Bearer other');
+        return Response.json({status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'ok'}]}]});
+    }}),'ok');
+    for (const address of ['http://example.org','https://user:pass@example.org','https://example.org/?key=x','file:///tmp/x','']) {
+        assert.throws(()=>configuration('openai',{...env,WATT_OPENAI_BASE_URL:address}));
+    }
+    assert.throws(()=>configuration('openai',{...env,WATT_OPENAI_API:'guess'}));
+    await assert.rejects(main({...config,api:'chat',prompt},{send:async()=>Response.json({choices:[{finish_reason:'length'}]})}));
+});
+
+test('Codex authoring repairs failed checks and refuses missing usage or an overrun',async t=>{
+    const {join,resolve}=require('node:path');
+    const {main:agent}=require('../scripts/agent.cjs');
+    const dir=fs.mkdtempSync(join(require('node:os').tmpdir(),'watt-codex-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    for (const file of ['math.watt','checks.watt']) fs.copyFileSync('examples/agent/'+file,join(dir,file));
+    const args=[resolve(process.env.WATT || 'target/debug/watt'),'generate','Add','--root',dir,'--use','math.watt',
+        '--suite','checks.watt','--output','out.watt','--provider','codex','--model','test-model','--json'];
+    const out=[];
+    const log=s=>out.push(s);
+    const host={env:{},log,error:log,fetch:()=>assert.fail('unexpected HTTP call')};
+    const text=JSON.stringify({reuse:{file:'math.watt',export:'add'}});
+    const first=fixture({text:JSON.stringify({source:fs.readFileSync(join(dir,'math.watt'),'utf8').replace('i32.add','i32.sub')}),tokens:111});
+    const second=fixture({text,tokens:222});
+    const calls=[first,second];
+    assert.equal(await agent(args,{...host,launch:(...a)=>calls.shift().launch(...a)}),0);
+    const report=JSON.parse(out.pop());
+    assert.equal(report.tokens,333);
+    assert.equal(report.provider,'codex');
+    assert.equal(report.model,'test-model');
+    assert(report.passed && !report.published);
+    assert.match(first.lines[3].params.developerInstructions,/JSON object/);
+    assert.match(JSON.parse(second.lines[4].params.input[0].text).previous.diagnostic,/FAIL test_add/);
+    assert(first.child.killed && second.child.killed);
+    for (const scenario of [{text},{text:'invalid',tokens:10},'key','legacy','request']) {
+        assert.equal(await agent([...args,'--write'],{...host,launch:fixture(scenario).launch}),2);
+    }
+    assert.equal(await agent([...args,'--write'],{...host,launch:fixture({text,tokens:50001}).launch}),1);
+    assert.equal(JSON.parse(out.pop()).failure,'BUDGET_EXHAUSTED');
+    assert(!fs.existsSync(join(dir,'out.watt')));
+});
+
+test('WASI and authoring share the configured Chat Completions endpoint over loopback',async t=>{
+    const {execFile,execFileSync}=require('node:child_process');
+    const {join,resolve}=require('node:path');
+    const {promisify}=require('node:util');
+    const {once}=require('node:events');
+    const watt=resolve(process.env.WATT || 'target/debug/watt');
+    const dir=fs.mkdtempSync(join(require('node:os').tmpdir(),'watt-chat-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const module=join(dir,'ask.wasm');
+    execFileSync(watt,['build','examples/ask.watt','-o',module]);
+    const requests=[];
+    const server=require('node:http').createServer(async(req,res)=>{
+        let body='';
+        for await (const chunk of req) body+=chunk;
+        requests.push({path:req.url,auth:req.headers.authorization,body:JSON.parse(body)});
+        const content=requests.length===1 ? '42' : JSON.stringify({reuse:{file:'math.watt',export:'add'}});
+        res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',content}}],usage:{total_tokens:52}}));
+    });
+    server.listen(0,'127.0.0.1');
+    t.after(()=>server.close());
+    await once(server,'listening');
+    const env={PATH:process.env.PATH,WATT_OPENAI_BASE_URL:'http://127.0.0.1:'+server.address().port+'/v1',
+        WATT_OPENAI_API:'chat',WATT_MODEL:'local',OPENAI_API_KEY:key};
+    const run=promisify(execFile);
+    const guest=run(watt,['run','--wasi','--allow-ai','openai',module],{env,timeout:6000});
+    guest.child.stdin.end('What is 6 times 7?\n');
+    assert.equal((await guest).stdout,'42\n');
+    const preview=await run(watt,['generate','Reuse add','--root','examples/agent','--use','math.watt',
+        '--suite','checks.watt','--output','answer.watt','--provider','openai','--json'],{env,timeout:6000});
+    assert(JSON.parse(preview.stdout).passed);
+    assert.deepEqual(requests.map(r=>r.path),['/v1/chat/completions','/v1/chat/completions']);
+    assert(requests.every(r=>!r.auth && r.body.model==='local'));
+    assert.equal(requests[0].body.messages[0].role,'user');
+    assert.equal(requests[1].body.messages[0].role,'system');
 });

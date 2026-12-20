@@ -36,6 +36,29 @@ Isolation uses an experimental protocol feature. The startup handshake was check
 
 The direct [OpenAI text adapter](https://developers.openai.com/api/docs/guides/text) posts to `https://api.openai.com/v1/responses` with `store: false`, a 1,024 output-token limit and redirects disabled. Only this backend receives the API key. The Rust host passes it to the embedded Node adapter via a private input pipe. It never appears in guest arguments, guest environment or virtual disk. Keep credentials out of prompts and mounted files. The adapter returns completed assistant text and suppresses raw provider errors.
 
+## Configure an OpenAI-compatible server
+
+Wasm commands, MCP explanations and the [authoring agent](agent.md#choose-a-provider) share the same OpenAI adapter. Configure the process running the command or MCP server. The provider stays `openai`. WATT uses the selected protocol without probing or switching endpoints.
+
+| Variable | Meaning |
+| --- | --- |
+| `WATT_OPENAI_BASE_URL` | API root including any version prefix. Defaults to `https://api.openai.com/v1`. Use HTTPS, or HTTP on loopback. Omit credentials, query strings and fragments. |
+| `WATT_OPENAI_API` | `responses` (default) appends `/responses`. `chat` appends `/chat/completions`. |
+| `WATT_MODEL` | Model ID served by that endpoint. |
+| `OPENAI_API_KEY` | Required when the base URL is unset. |
+| `WATT_OPENAI_API_KEY` | Optional bearer credential for an explicitly configured base URL. Without it WATT omits authorization, even when `OPENAI_API_KEY` is set. |
+
+For a local Chat Completions server, replace the port and model ID with the values from your server.
+
+```sh
+export WATT_OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+export WATT_OPENAI_API=chat
+export WATT_MODEL=my-model
+printf 'What is 6 times 7?\n' | target/debug/watt run --wasi --allow-ai openai target/ask.wasm
+```
+
+The server must return a completed assistant message. Authoring also requires JSON object output and a positive `usage.total_tokens` count. Responses requests set `store: false`. Check the server's own retention policy before sending source code.
+
 ## Use the virtual shell
 
 Start with a [development disk](mvp2.md#start-a-workspace) named `my-disk`. Build the program before granting the capability.

@@ -27,10 +27,10 @@ function project(t) {
     put('math.watt',add);
     put('checks.watt',checks);
     put('reply.json',[reuse]);
-    async function run(args,expected=0,fetch=async()=>{throw new Error('No network');}) {
+    async function run(args,expected=0,fetch=async()=>{throw new Error('No network');},env={}) {
         const out=[];
         const log=s=>out.push(s);
-        const code=await main([watt,...args,'--root',dir],{log,error:log,env:{OPENAI_API_KEY:api,WATT_MCP_TOKEN:mcp},fetch});
+        const code=await main([watt,...args,'--root',dir],{log,error:log,env:{OPENAI_API_KEY:api,WATT_MCP_TOKEN:mcp,...env},fetch});
         const text=out.join('\n');
         assert.equal(code,expected,text);
         assert(!text.includes(api) && !text.includes(mcp));
@@ -149,7 +149,7 @@ test('real optimizer runs the unchanged suite and refuses an altered result',asy
 
 function model(action,total_tokens=50) {
     return Response.json({status:'completed',usage:{total_tokens},output:[
-        {type:'reasoning'}, {type:'message',content:[{type:'output_text',text:JSON.stringify(action)}]},
+        {type:'reasoning'}, {type:'message',role:'assistant',content:[{type:'output_text',text:JSON.stringify(action)}]},
     ]});
 }
 
@@ -267,4 +267,42 @@ test('explain uses only the configured MCP tool without reading local code', asy
     assert.equal(JSON.parse(out.pop()).explanation,'Reads the input.');
     assert.equal(await main([...args,'--write'],host),2);
     assert.equal(await main([watt,'explain'],host),2);
+    assert.equal(await main(args,{...host,fetch:async()=>{throw new Error('Offline');}}),2);
+});
+
+test('explicit providers, isolated endpoints and pinned resume settings',async t=>{
+    const p=project(t);
+    const args=[...generation,'--provider','openai','--model','test-model','--json'];
+    const env={WATT_OPENAI_BASE_URL:'http://127.0.0.1:8080/v1/',WATT_OPENAI_API:'chat'};
+    const report=await p.run([...args,'--session','local.json'],0,async(url,r)=>{
+        assert.equal(url,'http://127.0.0.1:8080/v1/chat/completions');
+        assert.equal(r.headers.Authorization,undefined);
+        assert.equal(r.redirect,'error');
+        const body=JSON.parse(r.body);
+        assert.equal(body.model,'test-model');
+        assert.equal(body.messages[0].role,'system');
+        assert.equal(JSON.parse(body.messages[1].content).task,'Use add');
+        assert.equal(body.response_format.type,'json_object');
+        return Response.json({choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(reuse)}}],
+            usage:{total_tokens:83}});
+    },env);
+    assert.equal(report.provider,'openai');
+    assert.equal(report.tokens,83);
+    assert(!p.exists('out.watt'));
+    for (const change of [{WATT_OPENAI_API:'responses'},{WATT_OPENAI_BASE_URL:'http://localhost:3333/v1'}]) {
+        assert.match(await p.run([...args,'--session','local.json','--resume'],2,undefined,{...env,...change}),/STALE_SESSION/);
+    }
+    assert.match(await p.run([...generation,'--provider','codex','--model','test-model','--session','local.json','--resume'],2),/STALE_SESSION/);
+    assert.match(await p.run(args,2,undefined,{WATT_OPENAI_BASE_URL:'invalid'}),/WATT_OPENAI_BASE_URL/);
+    assert.match(await p.run(args,2,undefined,{OPENAI_API_KEY:undefined}),/OPENAI_API_KEY/);
+    assert.match(await p.run([...generation,'--provider','openai'],2),/WATT_MODEL/);
+    assert.match(await p.run([...offline,'--provider','mock']),/Preview passed/);
+    for (const invalid of [['--provider','bogus'],['--provider','mock'],['--mock','reply.json','--provider','codex'],
+        ['--provider','openai','--openai','a'],['--provider','mock','--provider','codex'],['--model','a']]) {
+        await p.run([...generation,...invalid],2);
+    }
+    await p.run(['index','math.watt','--provider','codex'],2);
+    await p.run(args,2,async()=>model({...reuse,source:add}));
+    await p.run(args,2,async()=>model(reuse,0));
+    assert.match(await p.run([...generation,'--provider','codex','--iterations','0'],1),/BUDGET_EXHAUSTED/);
 });

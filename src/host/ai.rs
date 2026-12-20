@@ -17,7 +17,7 @@ const MAX_OUTPUT: usize = 32768;
 const ADAPTER: &str = concat!(
     include_str!("../../scripts/ai.cjs"),
     "\nconst input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));",
-    "\nmain(input).then(s => process.stdout.write(s), () => process.exitCode = 1);"
+    "\nmain({...configuration(input.provider, input.env), prompt:input.prompt}).then(s => process.stdout.write(s), () => process.exitCode = 1);"
 );
 
 #[derive(Clone)]
@@ -119,15 +119,29 @@ fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
             }
         }
     }
-    let key = if provider == "openai" {
-        Some(std::env::var("OPENAI_API_KEY")?)
-    } else {
-        None
-    };
-    let body = serde_json::json!({
-        "provider":provider, "prompt":prompt, "key":key,
-        "model":std::env::var("WATT_MODEL").ok()
-    });
+    let mut env = serde_json::Map::new();
+    let mut names = vec!["WATT_MODEL"];
+    if provider == "openai" {
+        names.extend(["WATT_OPENAI_BASE_URL", "WATT_OPENAI_API"]);
+        names.push(if std::env::var_os("WATT_OPENAI_BASE_URL").is_some() {
+            "WATT_OPENAI_API_KEY"
+        } else {
+            "OPENAI_API_KEY"
+        });
+    }
+    for name in names {
+        if let Some(value) = std::env::var_os(name) {
+            env.insert(
+                name.into(),
+                value
+                    .into_string()
+                    .ok()
+                    .context("invalid AI setting")?
+                    .into(),
+            );
+        }
+    }
+    let body = serde_json::json!({"provider":provider, "prompt":prompt, "env":env});
     let mut child = node
         .arg("-e")
         .arg(ADAPTER)

@@ -115,11 +115,11 @@ const TOPICS: &[Topic] = &[
     ("index", "Index explicitly selected local files.", "FILE... [--root DIR] [--json]",
         "The current directory is the default workspace. No model is called.", "examples/agent/math.watt --json"),
     ("generate", "Preview an implementation against independent checks.",
-        "TASK --output FILE --suite CHECKS [--use LIB] [--claims SPEC]\n                (--mock FILE | --openai MODEL) [--root DIR] [--write] [--json]",
-        "Only --write publishes. --openai sends selected inputs to the provider.\nSet --iterations N and --tokens N to limit the session.", "\"Reuse add\" --root examples/agent --use math.watt \\\n    --suite checks.watt --output answer.watt --mock reuse.json"),
+        "TASK --output FILE --suite CHECKS [--use LIB] [--claims SPEC]\n                (--provider codex | --provider openai | --mock FILE)\n                [--model MODEL] [--root DIR] [--write] [--json]",
+        "Only --write publishes. Live providers receive selected inputs.\nCodex uses a ChatGPT login. OpenAI uses --model or WATT_MODEL.\n--openai MODEL and --provider mock --mock FILE also work.\nSet --iterations N and --tokens N to limit the session.", "\"Reuse add\" --root examples/agent --use math.watt \\\n    --suite checks.watt --output answer.watt --mock reuse.json"),
     ("optimize", "Check a candidate against tests and a benchmark.",
-        "FILE --suite CHECKS --benchmark SUITE [--claims SPEC]\n                (--mock FILE | --openai MODEL) [--root DIR] [--write] [--json]\n  watt optimize --target cpu --baseline REPORT --mock-candidates FILE",
-        "Preview by default. Recheck correctness before accepting a speedup.", "--target cpu --baseline examples/agent/baseline.json \\\n    --mock-candidates examples/agent/candidates.json"),
+        "FILE --suite CHECKS --benchmark SUITE [--claims SPEC]\n                (--provider codex | --provider openai | --mock FILE)\n                [--model MODEL] [--root DIR] [--write] [--json]\n  watt optimize --target cpu --baseline REPORT --mock-candidates FILE",
+        "Preview by default. Live providers receive selected inputs.\nCodex uses a ChatGPT login. OpenAI uses --model or WATT_MODEL.\n--openai MODEL and --provider mock --mock FILE also work.\nRecheck correctness before accepting a speedup.", "--target cpu --baseline examples/agent/baseline.json \\\n    --mock-candidates examples/agent/candidates.json"),
 ];
 
 fn topic(name: &str) -> Option<&'static Topic> {
