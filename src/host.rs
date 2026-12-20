@@ -92,7 +92,9 @@ pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
             }
         }
     }
-    Ok(meta.unwrap_or_default())
+    let meta: Metadata = meta.unwrap_or_default();
+    ensure!(meta.minimum <= Some(100), "invalid coverage minimum");
+    Ok(meta)
 }
 
 pub fn measure(

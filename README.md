@@ -157,7 +157,9 @@ You should see three passing tests with an unmodified starter file. Identical ca
 
 In [Studio](https://studio.wattlang.site/), try `test /home/main.watt --coverage`. The starter tests call `square` but skip `main`. The result lists line 10 as missing. Add `(test (args) (expect 144))` inside `main` before its call, save and try again. Both lines should now be covered.
 
-The same option works in the virtual shell and the native CLI. Try `watt test examples/types/branches.watt --coverage` in the repository. The WATT compiler builds a separate [instrumented copy](bootstrap/compatibility.md#line-coverage). The runner checks that the original and the copy agree on every test. Use the [native coverage rules](bootstrap/contracts.md#enforce-line-coverage-offline) to enforce a minimum.
+The same option works in the virtual shell and the native CLI. Try `watt test examples/types/branches.watt --coverage` in the repository. The WATT compiler builds a separate [instrumented copy](bootstrap/compatibility.md#line-coverage). The runner checks that the original and the copy agree on every test.
+
+To require full coverage, put `;; @coverage lines >= 100%` on its own line in the source. Run `test main.watt` in Studio or the virtual shell. The [clamp example](bootstrap/contracts.md#enforce-line-coverage-offline) shows how one extra test reaches a missing branch. A saved suite keeps the minimum. Replay it with the source, for example `test cases.wasm --target main.watt`.
 
 ## Catch a faulty implementation
 

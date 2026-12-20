@@ -183,11 +183,23 @@ export async function shell(env, owner, body, modules) {
         compiler(args, (mode & 4) !== 0, path);
       } else {
         const path = resolve(args[0]);
-        if (kind === 2) delete result.download;
-        result.output =
-          kind === 2
-            ? invoke(modules.runtime, binary(resolve(args[1])), binary(path), "", args[2] ? binary(resolve(args[2])) : undefined)
-            : invoke(modules.runtime, binary(path), undefined, args.slice(1).join(" ") || "main");
+        if (kind === 2) {
+          delete result.download;
+          // The trusted shell supplies the exact optional compiler grant.
+          // Only the interpreter can request it, before running the suite.
+          const measure = () => {
+            const candidatePath = args[2] ? resolve(args[2]) : null;
+            compiler(args.slice(2), true, candidatePath);
+            return binary(resolve(args[6]));
+          };
+          result.output = invoke(
+            modules.runtime, binary(resolve(args[1])), binary(path), "",
+            args.length === 3 ? binary(resolve(args[2])) : undefined,
+            args.length === 7 ? measure : undefined,
+          );
+        } else {
+          result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1).join(" ") || "main");
+        }
         result.passed = !/^Error:|^FAIL /m.test(result.output);
       }
     }

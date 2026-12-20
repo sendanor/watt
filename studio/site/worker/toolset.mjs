@@ -7,7 +7,7 @@ export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCo
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function buildTools(modules, files, folder, revision) {
-  const snapshot = { folder, revision, paired: true };
+  const snapshot = { folder, revision, paired: true, policy: true };
   for (const name of ["compiler", "tools", "source", "shell"]) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
@@ -54,7 +54,14 @@ export function dispatch(modules, snapshot, args, stdin) {
   const plan = candidate(modules.runtime, decode(snapshot.shell), args, {}, [], 3, stdin);
   // A modified shell may change its display, but cannot silently substitute
   // a write, an AI request, different arguments or an extra child launch.
-  const expected = snapshot.paired ? calls : legacyCalls(calls);
+  // Older shells lacked the conditional coverage grant and used build
+  // for disposable targets. Only remove authority from the trusted plan.
+  const grants = snapshot.policy ? calls : calls.map(([mode, argv]) => {
+    if ((mode & 3) === 2 && argv.length === 7) return [mode, argv.slice(0, 2)];
+    if ((mode === 4 || mode === 12) && argv[1] === "target") return [mode, [argv[0], "build", ...argv.slice(2)]];
+    return [mode, argv];
+  });
+  const expected = snapshot.paired ? grants : legacyCalls(grants);
   if (JSON.stringify(plan.calls) !== JSON.stringify(expected))
     throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");
   return plan;
@@ -79,6 +86,11 @@ export function compiler(modules, snapshot, args, files, outputs, override) {
   const code = override ?? (snapshot && decode(snapshot.compiler));
   if (code) return candidate(modules.runtime, code, args, files, outputs);
   return executeWasi(modules.compiler, args, files, "", null, { outputs });
+}
+
+export function cover(modules, snapshot, files, path, override) {
+  const args = ["compiler.wasm", "cover", path, "-o", "cov.wasm"];
+  return compiler(modules, snapshot, args, files, ["cov.wasm"], override).writes.get("cov.wasm");
 }
 
 export function build(modules, snapshot, files, path, test = false, override, external) {

@@ -1,5 +1,5 @@
 import { compile, invoke } from "./wasm.mjs";
-import { build, buildTools, compiler } from "./toolset.mjs";
+import { build, buildTools, cover } from "./toolset.mjs";
 import { parent } from "./paths.mjs";
 
 const initial = {
@@ -188,12 +188,8 @@ export async function operate(env, owner, name, args, modules) {
         bytes: binary.length,
         wasm: btoa(Array.from(binary, (v) => String.fromCharCode(v)).join("")),
       };
-    let probes;
-    if (args.coverage) {
-      const args = ["compiler.wasm", "cover", path, "-o", "cov.wasm"];
-      probes = compiler(modules, disk.toolset, args, files, ["cov.wasm"], override).writes.get("cov.wasm");
-    }
-    const output = invoke(modules.runtime, binary, suite, command, probes);
+    const measure = () => cover(modules, disk.toolset, files, path, override);
+    const output = invoke(modules.runtime, binary, suite, command, args.coverage ? measure() : undefined, measure);
     return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
   } catch (e) {
     const message = e.message.startsWith("compiler:") ? e.message.slice(0, 600) : "Wasm execution failed.";

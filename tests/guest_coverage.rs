@@ -268,6 +268,35 @@ fn compiler_source_lines() -> Result<()> {
         2,
         Host::Normal,
     )?;
+    let policy = " \t;;\u{a0}@coverage\u{2009}lines >=\u{3000}100%\r\n";
+    run(&format!("{policy}{external}"), &tests, 0, Host::Normal)?;
+    let clamp = include_str!("../examples/contracts/clamp.watt");
+    run(
+        clamp,
+        &["target", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        clamp,
+        &[
+            "test",
+            "--emit-wasm",
+            "input.watt",
+            "-o",
+            "output.wasm",
+            "--report",
+            "tests.json",
+        ],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        &format!(";; @coveragelines\n{clamp}"),
+        &cover,
+        0,
+        Host::Normal,
+    )?;
     for malformed in [
         external.replace("$Independent", "$"),
         external.replace("target $Math", "target $Other"),
@@ -278,7 +307,11 @@ fn compiler_source_lines() -> Result<()> {
         external.replace("(func $add", "(func $add) (func $add"),
         "(interface $I (func $f)) (test-suite $T (target $I))".into(),
         format!("{external}(module)"),
-        format!(";;  @coverage lines >= 100%\n{external}"),
+        format!(";;  @coverage lines >= 101%\n{external}"),
+        format!(";; @coverage\n{external}"),
+        format!("{external}\n;; @coverage"),
+        format!(";; @coverage lines >= 1%\n;; @coverage lines >= 2%\n{external}"),
+        format!("(module) ;; @coverage lines >= 3%\n{external}"),
         include_str!("../examples/contracts/percentage-tests.watt").to_string(),
         external.replace("$add", &format!("${}", "a".repeat(507))),
         external.replace(

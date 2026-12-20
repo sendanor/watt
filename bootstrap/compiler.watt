@@ -225,14 +225,109 @@
     call $peek call $advance)
 
   (data (i32.const 5800) "@coverage\00")
-  ;; Do not silently drop a coverage requirement from a saved suite.
-  (func $check-directive (local $p i32)
-    (local.set $p (i32.add (global.get $cursor) (i32.const 2)))
-    (loop $space
-      (if (i32.or (i32.eq (i32.load8_u (local.get $p)) (i32.const 32))
-          (i32.eq (i32.load8_u (local.get $p)) (i32.const 9)))
-        (then (local.set $p (i32.add (local.get $p) (i32.const 1))) (br $space))))
-    (call $require (i32.eqz (call $equal (local.get $p) (i32.const 5800) (i32.const 9))) (i32.const 0)))
+  ;; Store percentages plus one. Zero means no directive, while a
+  ;; requested 0% still requires a measurable source implementation.
+  (global $minimum (mut i32) (i32.const 0))
+  (global $file-minimum (mut i32) (i32.const 0))
+  (global $test-target (mut i32) (i32.const 0))
+  (data (i32.const 6700) "lines")
+  (data (i32.const 6710) "invalid @coverage lines >= N% at byte \00")
+  (data (i32.const 6760) "duplicate coverage minimum at byte \00")
+  (data (i32.const 6800) "coverage requires a standalone comment at byte \00")
+  (data (i32.const 6860) "\0dwatt.tests.v1{\"effects\":{},\"traps\":{},\"samples\":{},\"minimum\":\00")
+  (data (i32.const 6940) "],\"minimum\":\00")
+
+  ;; Return the width of one whitespace character except LF, which ends
+  ;; the comment. The source has already passed UTF-8 validation.
+  (func $space-width (param $p i32) (result i32) (local $c i32) (local $b i32)
+    (local.set $c (i32.load8_u (local.get $p)))
+    (if (i32.lt_u (local.get $c) (i32.const 128))
+      (then (return (i32.or (call $range (local.get $c) (i32.const 11) (i32.const 13))
+            (i32.or (i32.eq (local.get $c) (i32.const 9)) (i32.eq (local.get $c) (i32.const 32)))))))
+    (local.set $b (i32.load8_u offset=1 (local.get $p)))
+    (if (i32.eq (local.get $c) (i32.const 194))
+      (then (return (select (i32.const 2) (i32.const 0)
+            (i32.or (i32.eq (local.get $b) (i32.const 133)) (i32.eq (local.get $b) (i32.const 160)))))))
+    ;; U+1680, U+2000..200A, U+2028..2029, U+202F, U+205F and U+3000.
+    (local.set $c (i32.or (i32.shl (local.get $c) (i32.const 8)) (local.get $b)))
+    (local.set $c (i32.or (i32.shl (local.get $c) (i32.const 8)) (i32.load8_u offset=2 (local.get $p))))
+    (if (i32.or (call $range (local.get $c) (i32.const 0xe28080) (i32.const 0xe2808a))
+        (call $range (local.get $c) (i32.const 0xe280a8) (i32.const 0xe280a9))) (then (return (i32.const 3))))
+    (select (i32.const 3) (i32.const 0)
+      (i32.or (i32.or (i32.eq (local.get $c) (i32.const 0xe19a80)) (i32.eq (local.get $c) (i32.const 0xe280af)))
+        (i32.or (i32.eq (local.get $c) (i32.const 0xe2819f)) (i32.eq (local.get $c) (i32.const 0xe38080))))))
+
+  ;; Keep the scanner cursor at the first semicolon for diagnostics.
+  (func $spaces (param $p i32) (result i32) (local $n i32)
+    (loop $more
+      (if (local.tee $n (call $space-width (local.get $p)))
+        (then (local.set $p (i32.add (local.get $p) (local.get $n))) (br $more))))
+    local.get $p)
+
+  ;; Reject invalid policy before a compiler can open any output.
+  (func $policy-check (param $ok i32) (param $message i32)
+    (if (i32.eqz (local.get $ok))
+      (then
+        (call $location (global.get $source) (i32.const 0) (local.get $message))
+        (call $exit (i32.const 2)) unreachable)))
+
+  ;; Recognize a complete tag in a line comment. Ignore longer identifiers,
+  ;; strings and nested block comments. Each input has its own minimum.
+  (func $check-directive (local $p i32) (local $q i32) (local $n i32) (local $c i32)
+    (local.set $p (call $spaces (i32.add (global.get $cursor) (i32.const 2))))
+    (if (i32.eqz (call $equal (local.get $p) (i32.const 5800) (i32.const 9))) (then (return)))
+    (local.set $p (i32.add (local.get $p) (i32.const 9)))
+    (if (i32.eqz (call $space-width (local.get $p)))
+      (then
+        (call $policy-check (i32.and (i32.lt_u (local.get $p) (global.get $end))
+            (i32.ne (i32.load8_u (local.get $p)) (i32.const 10))) (i32.const 6710))
+        (return)))
+    (local.set $q (global.get $cursor))
+    (block $start
+      (loop $back
+        (br_if $start (i32.eq (local.get $q) (i32.load offset=12 (global.get $source))))
+        (br_if $start (i32.eq (i32.load8_u (i32.sub (local.get $q) (i32.const 1))) (i32.const 10)))
+        (local.set $q (i32.sub (local.get $q) (i32.const 1)))
+        (br $back)))
+    (call $policy-check (i32.eq (call $spaces (local.get $q)) (global.get $cursor)) (i32.const 6800))
+    (call $policy-check (i32.eqz (global.get $file-minimum)) (i32.const 6760))
+    (local.set $p (call $spaces (local.get $p)))
+    (call $policy-check (call $equal (local.get $p) (i32.const 6700) (i32.const 5)) (i32.const 6710))
+    (local.set $p (i32.add (local.get $p) (i32.const 5)))
+    (call $policy-check (call $space-width (local.get $p)) (i32.const 6710))
+    (local.set $p (call $spaces (local.get $p)))
+    (call $policy-check (i32.eq (i32.load16_u (local.get $p)) (i32.const 0x3d3e)) (i32.const 6710))
+    (local.set $p (i32.add (local.get $p) (i32.const 2)))
+    (call $policy-check (call $space-width (local.get $p)) (i32.const 6710))
+    (local.set $p (call $spaces (local.get $p)))
+    (loop $digits
+      (local.set $c (i32.sub (i32.load8_u (local.get $p)) (i32.const 48)))
+      (call $policy-check (i32.lt_u (local.get $c) (i32.const 10)) (i32.const 6710))
+      (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (local.get $c)))
+      (call $policy-check (i32.le_u (local.get $n) (i32.const 100)) (i32.const 6710))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $digits (i32.ne (i32.load8_u (local.get $p)) (i32.const 37))))
+    (local.set $p (call $spaces (i32.add (local.get $p) (i32.const 1))))
+    (call $policy-check (i32.or (i32.eq (local.get $p) (global.get $end))
+        (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))) (i32.const 6710))
+    (global.set $file-minimum (i32.add (local.get $n) (i32.const 1))))
+
+  ;; Only the tested entry and its external suite set the threshold.
+  (func $merge-minimum
+    (if (i32.gt_u (global.get $file-minimum) (global.get $minimum))
+      (then (global.set $minimum (global.get $file-minimum)))))
+
+  ;; Emit the native suite metadata before hashing the final bytes.
+  ;; The target command uses this section only on disposable builds.
+  (func $policy-section (local $mark i32)
+    (if (global.get $minimum)
+      (then
+        (call $byte (i32.const 0))
+        (local.set $mark (call $reserve (i32.const 5)))
+        (call $text (i32.const 6860))
+        (call $decimal (i32.sub (global.get $minimum) (i32.const 1)))
+        (call $byte (i32.const 125))
+        (call $patch (local.get $mark)))))
 
   ;; Skip whitespace, line comments and balanced nested comments.
   (func $skip (local $n i32)
@@ -242,7 +337,7 @@
       ;; ;; line comments and nested (; block comments ;)
       (if (i32.eq (i32.load16_u (global.get $cursor)) (i32.const 15163))
         (then
-          (if (global.get $suite) (then (call $check-directive)))
+          (call $check-directive)
           (loop $line
             (if (i32.lt_u (global.get $cursor) (global.get $end))
               (then (br_if $line (i32.ne (call $take) (i32.const 10))))))
@@ -3203,6 +3298,7 @@
     (call $utf8 (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)) (i32.const 0))
     (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (local.get $via)))
       (then (memory.copy (i32.const 12648448) (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)))))
+    (global.set $file-minimum (i32.const 0))
     (local.set $root (call $scan (i32.const 0)))
     (if (call $form (local.get $root) (i32.const 6100))
       (then
@@ -3212,9 +3308,11 @@
         (call $suite-interface (local.get $root) (call $scan (i32.const 0)))
         (call $skip)
         (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
+        (call $merge-minimum)
         (return (local.get $m))))
     (call $skip)
     (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
+    (if (i32.eqz (local.get $via)) (then (call $merge-minimum)))
     (call $require (i32.eqz (global.get $merging)) (local.get $root))
     (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
     (call $semantics (local.get $root))
@@ -3566,6 +3664,7 @@
     (if (i32.eqz (global.get $standalone))
       (then
         (call $assemble)
+        (if (global.get $test-target) (then (call $policy-section)))
         (local.set $size (i32.sub (call $pos) (global.get $binary)))))
     (if (global.get $report) (then (call $digest (global.get $binary) (local.get $size) (i32.const 30900))))
     (if (i32.or (global.get $cases) (global.get $extra)) (then (call $extract)))
@@ -3579,11 +3678,18 @@
             (global.set $binary (i32.add (global.get $binary) (local.get $size)))
             (i32.store (call $descriptor (i32.const 0)) (global.get $binary))))
         (call $assemble)
+        (call $policy-section)
         (local.set $size (i32.sub (call $pos) (global.get $binary)))))
     (if (global.get $report)
       (then
         (call $digest (global.get $binary) (local.get $size) (global.get $suite-hash))
-        (call $select (i32.const 4)) (call $text (i32.const 32700))))
+        (call $select (i32.const 4))
+        (if (global.get $minimum)
+          (then
+            (call $text (i32.const 6940))
+            (call $decimal (i32.sub (global.get $minimum) (i32.const 1)))
+            (call $text (i32.const 32701)))
+          (else (call $text (i32.const 32700))))))
     local.get $size)
 
   ;; Open each output only after linking, extraction and validation.
@@ -3631,6 +3737,8 @@
       (if (i32.eq (local.get $argc) (i32.const 5))
         (then
           (local.set $src (i32.const 264))
+          (global.set $test-target (call $same (i32.load (i32.const 260)) (i32.const 4176)))
+          (br_if $ok (global.get $test-target))
           (global.set $coverage (call $same (i32.load (i32.const 260)) (i32.const 6600)))
           (br_if $ok (i32.or (global.get $coverage) (call $same (i32.load (i32.const 260)) (i32.const 4096))))))
       (if (i32.and (i32.le_u (i32.sub (local.get $argc) (i32.const 6)) (i32.const 6))

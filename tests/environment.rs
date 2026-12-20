@@ -192,6 +192,23 @@ fn malformed_loader_requests_and_stream_quota_fail_closed() {
         );
         p.cli(&["run", "--shell", "--disk", "dev", "probe.wasm"], 2);
     }
+    // A caller cannot attach an arbitrary command to a suite launch.
+    command(
+        &p,
+        "bad-cover",
+        r#"(module
+          (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "\20\00\00\00\20\00\00\00\1f\00\00\00\30\00\00\00\40\00\00\00\50\00\00\00\60\00\00\00")
+          (data (i32.const 32) "tools.wasm\00")
+          (data (i32.const 48) "build\00")
+          (data (i32.const 64) "src.watt\00")
+          (data (i32.const 80) "-o\00")
+          (data (i32.const 96) "copy.wasm\00")
+          (func (export "_start") i32.const 2 i32.const 7 i32.const 0 call $launch drop))"#,
+    );
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "bad-cover.wasm"], 2);
+    assert!(error.contains("invalid loader request"), "{error}");
     command(
         &p,
         "flood",
@@ -1114,4 +1131,93 @@ fn guest_coverage_matches_native_and_only_publishes_clean_artifacts() {
     );
     assert!(error.contains("invalid line probe"), "{error}");
     assert!(!p.0.join("dev/files/cov1.wasm").exists());
+}
+
+#[test]
+fn guest_preserves_the_strictest_coverage_policy_through_replay() {
+    let p = workspace("policy", true);
+    let source = include_str!("../examples/contracts/clamp.watt");
+    let extra = include_str!("../examples/contracts/clamp-tests.watt");
+    for (name, code) in [
+        ("src/clamp.watt", source.to_owned()),
+        ("src/loose.watt", source.replace("100%", "66%")),
+        ("src/zero.watt", source.replace("100%", "0%")),
+        ("src/extra.watt", extra.to_owned()),
+        (
+            "src/strict.watt",
+            format!("{extra}\n;; @coverage lines >= 67%"),
+        ),
+    ] {
+        put(&p, name, &code);
+    }
+    let run = |cmd: &str, status| script(&p, &format!("cd src\n{cmd}\n"), status);
+    let failed = run("test clamp.watt app.wasm tests.wasm", 1);
+    assert!(
+        failed.contains("FAIL coverage 2/3 lines, missing [7]"),
+        "{failed}"
+    );
+    assert!(!p.0.join("dev/files/src/tests.wasm").exists());
+    for name in ["loose", "zero"] {
+        assert!(run(&format!("test {name}.watt"), 0).contains("PASS coverage 2/3"));
+    }
+    run(
+        "test --emit-wasm clamp.watt -o cases.wasm --report policy.json",
+        0,
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&p.read("dev/files/src/policy.json")).unwrap();
+    assert_eq!(report["minimum"], 100);
+    let mut invalid = p.read("dev/files/src/cases.wasm");
+    *invalid.iter_mut().rev().nth(1).unwrap() = b'1';
+    std::fs::write(p.0.join("dev/files/src/invalid.wasm"), invalid).unwrap();
+    assert!(run("test invalid.wasm --target loose.watt", 2).contains("invalid coverage minimum"));
+    assert_eq!(failed, run("test cases.wasm --target loose.watt", 1));
+    assert_eq!(
+        failed,
+        run("test cases.wasm --impl loose.watt --coverage", 1)
+    );
+    assert!(run("test extra.watt --impl clamp.watt", 1).contains("FAIL coverage 2/3"));
+    assert!(run("test strict.watt --impl loose.watt", 1).contains("FAIL coverage 2/3"));
+    let ok = run(
+        "test zero.watt --suite strict.watt app.wasm all.wasm ok.json",
+        0,
+    );
+    assert!(ok.contains("PASS coverage 3/3"), "{ok}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&p.read("dev/files/src/ok.json")).unwrap()
+            ["minimum"],
+        67
+    );
+    assert!(run("test cases.wasm --target app.wasm", 2).contains("required coverage unavailable"));
+    assert!(p
+        .cli(
+            &[
+                "test",
+                "dev/files/src/cases.wasm",
+                "--target",
+                "dev/files/src/loose.watt"
+            ],
+            1
+        )
+        .contains("FAIL coverage 2/3"));
+    command(&p, "next", include_str!("../bootstrap/compiler.watt"));
+    assert_eq!(failed, run("--compiler ../next.wasm test clamp.watt", 1));
+    assert!(run(
+        "--compiler ../next.wasm test extra.watt --impl clamp.watt",
+        1
+    )
+    .contains("FAIL coverage 2/3"));
+    for tag in [
+        "@coverage",
+        "@coverage lines >= 101%",
+        "@coverage lines >= 1% trailing",
+        "@coverage lines >= 2%\n;; @coverage lines >= 2%",
+    ] {
+        put(
+            &p,
+            "src/invalid.watt",
+            &source.replace("@coverage lines >= 100%", tag),
+        );
+        assert!(run("test invalid.watt", 2).contains("coverage"));
+    }
 }

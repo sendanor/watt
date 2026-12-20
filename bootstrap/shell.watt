@@ -73,6 +73,7 @@
   (data (i32.const 4550) "--report\00")
   (data (i32.const 4560) "--coverage\00")
   (data (i32.const 4580) "cover\00")
+  (data (i32.const 4590) "target\00")
   (data (i32.const 6850) "cov0.wasm\00")
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
@@ -138,8 +139,12 @@
   ;; Bytes 6000..6047 hold twelve child pointers. Keep the shell's argv live
   ;; until the last child returns. A merged test with a report uses all twelve slots.
   (func $build (param $src i32) (param $out i32)
+    (call $compile (i32.const 4240) (local.get $src) (local.get $out)))
+
+  ;; A temporary target retains its policy for independent suites.
+  (func $compile (param $verb i32) (param $src i32) (param $out i32)
     (i32.store (i32.const 6000) (global.get $compiler))
-    (i32.store (i32.const 6004) (i32.const 4240))
+    (i32.store (i32.const 6004) (local.get $verb))
     (i32.store (i32.const 6008) (local.get $src))
     (i32.store (i32.const 6012) (i32.const 4250))
     (i32.store (i32.const 6016) (local.get $out))
@@ -186,26 +191,37 @@
   ;; (suite, production and compiler) can conflict with the scratch name.
   ;; The host runs both versions in fresh instances and compares results.
   (func $run-tests (param $suite i32) (param $target i32) (param $src i32)
-    (if (global.get $coverage)
+    (local $n i32)
+    (local.set $n (i32.const 2))
+    (if (i32.eqz (call $ends-with (local.get $src) (i32.const 6090)))
       (then
-        (if (i32.eqz (global.get $scratch)) (then (global.set $scratch (i32.const 20))))
         (i32.store8 (i32.const 6853) (i32.const 47))
         (loop $choose
           (i32.store8 (i32.const 6853) (i32.add (i32.load8_u (i32.const 6853)) (i32.const 1)))
           (br_if $choose (call $ends-with (local.get $suite) (i32.const 6850)))
           (br_if $choose (call $ends-with (local.get $target) (i32.const 6850)))
           (br_if $choose (call $ends-with (global.get $compiler) (i32.const 6850))))
-        (i32.store (i32.const 6000) (global.get $compiler))
-        (i32.store (i32.const 6004) (i32.const 4580))
-        (i32.store (i32.const 6008) (local.get $src))
-        (i32.store (i32.const 6012) (i32.const 4250))
-        (i32.store (i32.const 6016) (i32.const 6850))
-        (call $invoke (global.get $compile-mode) (i32.const 5) (i32.const 6000))
-        (global.set $scratch (i32.const 4))
-        (i32.store (i32.const 6008) (i32.const 6850))))
+        ;; Offer a conditional cover request. The host needs it only
+        ;; for a suite or implementation with a minimum. An empty program
+        ;; selects the active compiler, independent of the current directory.
+        (i32.store (i32.const 6008) (global.get $compiler))
+        (i32.store (i32.const 6012) (i32.const 4580))
+        (i32.store (i32.const 6016) (local.get $src))
+        (i32.store (i32.const 6020) (i32.const 4250))
+        (i32.store (i32.const 6024) (i32.const 6850))
+        (local.set $n (i32.const 7))
+        (if (global.get $coverage)
+          (then
+            (if (i32.eqz (global.get $scratch)) (then (global.set $scratch (i32.const 20))))
+            (call $invoke (global.get $compile-mode) (i32.const 5) (i32.const 6008))
+            (global.set $scratch (i32.const 4))
+            (i32.store (i32.const 6008) (i32.const 6850))
+            (local.set $n (i32.const 3)))
+          (else
+            (if (i32.eqz (global.get $compile-mode)) (then (i32.store (i32.const 6008) (i32.const 0))))))))
     (i32.store (i32.const 6000) (local.get $suite))
     (i32.store (i32.const 6004) (local.get $target))
-    (call $invoke (i32.const 2) (i32.add (i32.const 2) (global.get $coverage)) (i32.const 6000)))
+    (call $invoke (i32.const 2) (local.get $n) (i32.const 6000)))
 
   ;; Keep binary inputs intact, including absolute paths to out.wasm or
   ;; tests.wasm. Bit 4 starts a fresh snapshot for a suite-only build.
@@ -219,7 +235,7 @@
       (then
         (global.set $scratch (i32.const 4))
         (local.set $out (select (i32.const 6070) (i32.const 6060) (call $ends-with (local.get $suite) (i32.const 6060))))
-        (call $build (local.get $target) (local.get $out))
+        (call $compile (i32.const 4590) (local.get $target) (local.get $out))
         (local.set $target (local.get $out))))
     (if (i32.eqz (call $ends-with (local.get $suite) (i32.const 6090)))
       (then

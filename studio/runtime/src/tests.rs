@@ -296,3 +296,52 @@ fn compare_real_results_and_union_only_new_probes() {
         assert!(check(&invalid).starts_with("Error:"));
     }
 }
+
+#[test]
+fn enforce_both_thresholds_before_running_any_case() {
+    fn policy(mut module: Vec<u8>, value: &str) -> Vec<u8> {
+        let json = format!(r#"{{"effects":{{}},"traps":{{}},"samples":{{}},"minimum":{value}}}"#);
+        module.extend([0, (json.len() + 14) as u8, 13]);
+        module.extend(b"watt.tests.v1");
+        module.extend(json.as_bytes());
+        module
+    }
+    let source = wat::parse_str("(module)").unwrap();
+    let tests =
+        wat::parse_str(r#"(module (func (export "test_f") (result i32) i32.const 1))"#).unwrap();
+    let copy = wat::parse_str(
+        r#"(module
+        (global (export "__watt_coverage_1") i32 (i32.const 0))
+        (global (export "__watt_coverage_2") i32 (i32.const 1)))"#,
+    )
+    .unwrap();
+    let check = |target: &[u8], suite: &[u8], measured| {
+        INPUT.with_borrow_mut(|mem| *mem = [target, suite, &copy].concat());
+        if execute(target.len(), suite.len(), measured) == usize::MAX {
+            return "request".to_owned();
+        }
+        OUTPUT.with_borrow(Clone::clone)
+    };
+    assert_eq!(
+        check(&source, &policy(tests.clone(), "0"), false),
+        "request"
+    );
+    assert_eq!(
+        check(&policy(source.clone(), "51"), &tests, false),
+        "request"
+    );
+    for (a, b, verdict) in [
+        ("50", "null", "PASS"),
+        ("0", "51", "FAIL"),
+        ("100", "50", "FAIL"),
+    ] {
+        assert!(
+            check(&policy(source.clone(), a), &policy(tests.clone(), b), true).starts_with(verdict)
+        );
+    }
+    for bad in ["101", "00", "false", "-1"] {
+        assert!(check(&source, &policy(tests.clone(), bad), true).starts_with("Error:"));
+    }
+    let double = policy(policy(tests, "50"), "0");
+    assert!(check(&source, &double, false).contains("Duplicate"));
+}

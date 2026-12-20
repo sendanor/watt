@@ -917,9 +917,18 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
 test("previously pinned tools retain only the original two compiler grants", () => {
   const shell = read("bootstrap/shell.watt", "utf8");
   // Model the previous shell ABI using the current suite-only path.
-  const older = shell.replace(
-    "    (i32.store (i32.const 6004) (i32.const 4260))",
-    `    (if (local.get $out)
+  const older = shell
+    .replace(
+      "    (local.set $n (i32.const 7))",
+      "    (local.set $n (i32.const 2))",
+    )
+    .replace(
+      "(call $compile (i32.const 4590)",
+      "(call $compile (i32.const 4240)",
+    )
+    .replace(
+      "    (i32.store (i32.const 6004) (i32.const 4260))",
+      `    (if (local.get $out)
       (then
         (call $build (local.get $src) (local.get $out))
         (call $test (local.get $src) (i32.const 0) (local.get $suite) (local.get $report))
@@ -927,7 +936,7 @@ test("previously pinned tools retain only the original two compiler grants", () 
         (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020))
         (return)))
     (i32.store (i32.const 6004) (i32.const 4260))`,
-  );
+    );
   const asTool = (source) =>
     encode(compile(modules.compiler, { "tool.watt": source }, "tool.watt"));
   const profile = {
@@ -938,6 +947,7 @@ test("previously pinned tools retain only the original two compiler grants", () 
   assert.equal(plan("test a.watt a.wasm b.wasm r.json").calls.length, 3);
   assert.equal(plan("test a.watt").calls.length, 3);
   assert.equal(plan("run a.watt").calls.length, 2);
+  assert.equal(plan("test a.wasm --target b.watt").calls[0][1][1], "build");
   assert.equal(plan("help").calls.length, 0);
   const files = { "a.watt": read("examples/square/square.watt", "utf8") };
   assert.deepEqual(
@@ -970,7 +980,10 @@ test("one compilation produces a reusable suite, matching binary and report", as
         "report.json",
       ],
     ],
-    [2, ["cases.wasm", "app.wasm"]],
+    [
+      2,
+      ["cases.wasm", "app.wasm", "", "cover", "main.watt", "-o", "cov0.wasm"],
+    ],
   ]);
   assert.equal((await cmd(test, 0)).revision, 1);
   const suite = await cmd(
@@ -1844,5 +1857,115 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     measured.output,
   );
 
-  assert.equal((await post({ action: "workspace" }, owner)).revision, 2);
+  const path = "strict.watt";
+  const source = read("examples/contracts/clamp.watt", "utf8");
+  assert.equal(
+    (await post({ action: "write_source", path, source, revision: 2 }, owner))
+      .revision,
+    3,
+  );
+  const automatic = await post(
+    { action: "shell", raw: "test strict.watt", revision: 3 },
+    owner,
+  );
+  assert.match(automatic.output, /FAIL coverage 2\/3/);
+  assert.equal(
+    (await tool("test", { path, compiler }, owner)).structuredContent.output,
+    automatic.output,
+  );
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 3);
+});
+
+test("source, saved suites and AI drafts enforce the strictest line minimum", async () => {
+  const owner = "minimum";
+  const path = "src/clamp.watt",
+    suite = "src/checks.watt";
+  const source = read("examples/contracts/clamp.watt", "utf8");
+  const checks = read("examples/contracts/clamp-tests.watt", "utf8");
+  const loose = source.replace("100%", "66%");
+  const cmd = (raw, revision = 1) =>
+    post({ action: "shell", raw, revision, cwd: "src" }, owner);
+  const entries = [
+    [path, source],
+    [suite, checks],
+    ["src/loose.watt", loose],
+    ["src/strict.watt", checks + "\n;; @coverage lines >= 67%"],
+    ["src/bad.watt", source.replace("100%", "101%")],
+  ];
+  assert.equal(
+    (await post({ action: "install", revision: 0, entries }, owner)).revision,
+    1,
+  );
+  const before = await post({ action: "workspace" }, owner);
+  const fail = await cmd("test clamp.watt app.wasm tests.wasm report.json");
+  assert.equal(fail.passed, false);
+  assert.equal(
+    fail.output,
+    "FAIL coverage 2/3 lines, missing [7]\nPASS test_clamp",
+  );
+  assert.match((await cmd("test bad.watt")).error, /coverage/);
+  assert.equal(
+    (await tool("test", { path }, owner)).structuredContent.output,
+    fail.output,
+  );
+  assert.match((await cmd("test loose.watt")).output, /PASS coverage 2\/3/);
+  assert.match(
+    (await cmd("test strict.watt --impl loose.watt")).output,
+    /FAIL coverage 2\/3/,
+  );
+  assert.match(
+    (await cmd("test checks.watt --impl clamp.watt --coverage")).output,
+    /FAIL coverage 2\/3/,
+  );
+  const draft = (action, file, text, extra = {}) =>
+    author(
+      env.DB,
+      owner,
+      { action, path: file, revision: 1, question: "Clamp", ...extra },
+      modules,
+      async () => text,
+    );
+  await assert.rejects(draft("optimize", path, loose), /FAIL coverage 2\/3/);
+  const bytes = compile(
+    modules.compiler,
+    { "src/loose.watt": loose },
+    "src/loose.watt",
+  ).length;
+  const unchanged = await draft("optimize", "src/loose.watt", loose);
+  assert(unchanged.output.includes(bytes + " → " + bytes));
+  await assert.rejects(
+    draft("generate", "new.watt", source, { suite }),
+    /FAIL coverage 2\/3/,
+  );
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
+  const all = await cmd(
+    "test clamp.watt --suite checks.watt app.wasm all.wasm",
+  );
+  assert.match(all.output, /PASS coverage 3\/3/);
+  assert.equal(
+    (await tool("test", { path, suite }, owner)).structuredContent.output,
+    all.output,
+  );
+  assert.equal(
+    (
+      await cmd(
+        "test --emit-wasm clamp.watt -o cases.wasm --report policy.json",
+        2,
+      )
+    ).revision,
+    3,
+  );
+  assert.equal(
+    JSON.parse((await cmd("cat policy.json", 3)).output).minimum,
+    100,
+  );
+  assert.equal(
+    (await cmd("test cases.wasm --impl loose.watt", 3)).output,
+    fail.output,
+  );
+  assert.match(
+    (await cmd("test cases.wasm --target app.wasm", 3)).output,
+    /required coverage unavailable/,
+  );
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 3);
 });

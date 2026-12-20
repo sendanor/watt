@@ -311,3 +311,20 @@ test('agent can rebuild and try a private compiler without changing the project'
     await call('run',{path:main, compiler:lib},true);
     assert.deepEqual(await call('list_files'),before);
 });
+
+test('a private compiler enforces declared minimums without an explicit measurement request', async t => {
+    const {disk,cli}=project(t,true);
+    const compiler='local/compiler.watt';
+    cli('put',disk,compiler,'bootstrap/compiler.watt');
+    cli('put',disk,'clamp.watt','examples/contracts/clamp.watt');
+    cli('put',disk,'bounds.watt','examples/contracts/clamp-tests.watt');
+    const {call}=await stdio(t,disk,'--execute','--timeout','30000');
+    const before=await call('list_files');
+    const partial=await call('test',{path:'clamp.watt', compiler},true);
+    assert.equal(partial.exitStatus,1);
+    assert.match(partial.stdout + partial.stderr,/FAIL coverage 2\/3/);
+    const complete=await call('test',{path:'clamp.watt',compiler,suite:'bounds.watt'});
+    assert.match(complete.stdout,/PASS coverage 3\/3/);
+    assert.equal(complete.exitStatus,0);
+    assert.deepEqual(await call('list_files'),before);
+});

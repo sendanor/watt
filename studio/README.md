@@ -43,6 +43,8 @@ Expect 81, two passing tests on both runs and a final program result of 144. The
 
 Try `test main.watt --coverage`. The [coverage summary](../bootstrap/compatibility.md#line-coverage) lists untested lines in the implementation. A saved suite works with a source target, for example `test tests.wasm --target main.watt --coverage`. Each pass runs in isolated interpreter instances. The instrumented copy stays in memory.
 
+Add `;; @coverage lines >= 100%` on a separate line to require every executable line. The terminal, editor, MCP tests and AI draft checks then measure automatically. An optimization must meet the original suite's minimum even if the draft lowers it. Supply the implementation source when replaying a saved suite with a minimum. Rebuild older private compilers and shells together to use these checks.
+
 The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
 
 To test a separate implementation, run `library install watt/examples/agent` and `cd /home/watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. To [combine tests](../bootstrap/compatibility.md#combined-tests), run `test /home/add.watt --suite checks.watt`. This includes the starter file's inline test and both external cases. Save all three with `test /home/add.watt --suite checks.watt --emit-wasm -o all.wasm`. Run `cd` to return to `/home`.

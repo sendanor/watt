@@ -27,8 +27,9 @@ The last command prints `Hello world!` and a newline.
 ## Guest commands
 
 - `build SOURCE -o MODULE.wasm` emits production code.
+- `target SOURCE -o TEMP.wasm` builds an implementation for independent tests. It retains any required coverage minimum. The shell uses this command only for temporary builds.
 - `cover SOURCE -o COPY.wasm` adds [line probes](compatibility.md#line-coverage) for the test runner. For a complete measurement, use `test SOURCE --coverage` in the shell.
-- `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON] [--suite FILE]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
+- `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON] [--suite FILE]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it. If the suite has a minimum, supply the source with `--target SOURCE` instead.
 - A [standalone test source](../examples/agent/checks.watt) declares an interface and a test suite. Use the same extraction command without `--module`. In either shell, `test checks.watt --impl math.watt` builds both inputs temporarily and runs only the external tests.
 
 Use `--suite checks.watt` after the output options to [combine tests](compatibility.md#combined-tests) from the entry and an independent suite. Inputs share the source and token arenas. The compiler finishes the production module before reusing the function table for the external interface. During extraction, two unused section buffers hold the case index and temporary ID input. Neither enters the output.

@@ -1,7 +1,7 @@
 // Studio sends only the named inputs, never a disk snapshot, to the provider.
 import { DiskError, snapshot } from "./disk.mjs";
 import { ask, compile, invoke } from "./wasm.mjs";
-import { build } from "./toolset.mjs";
+import { build, compiler, cover } from "./toolset.mjs";
 
 function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
@@ -67,17 +67,25 @@ export async function author(db, owner, body, modules, send) {
   // Always evaluate the original tests against an optimization. A model
   // cannot make those checks pass by editing its own expectations.
   const original = optimize ? build(modules, null, files, path, true) : null;
-  const { binary, suite: inline } = build(modules, null, draft, path, !optimize && !suite);
+  // Independent suites need the draft's policy too. Keep this temporary
+  // section out of the production byte count shown in the preview.
+  const independent = optimize || suite;
+  const { binary, suite: inline } = independent
+    ? { binary: compiler(modules, null, ["compiler.wasm", "target", path, "-o", "tmp.wasm"], draft, ["tmp.wasm"]).writes.get("tmp.wasm") }
+    : build(modules, null, draft, path, true);
   const checks = [];
   if (original) checks.push(original.suite);
   if (inline) checks.push(inline);
   if (suite) checks.push(compile(modules.compiler, files, suite, true));
   const results = [];
+  let probes;
+  const measure = () => (probes ??= cover(modules, null, draft, path));
   for (const test of checks) {
-    const log = invoke(modules.runtime, binary, test);
+    const log = invoke(modules.runtime, binary, test, "", undefined, measure);
     requireInput(/^PASS /.test(log) && !/^FAIL /m.test(log), "Draft rejected by tests. " + log.slice(0, 400));
     results.push(log);
   }
+  const size = independent && probes ? compile(modules.compiler, draft, path).length : binary.length;
   const before = original ? original.binary.length + " → " : "";
   return {
     source,
@@ -87,7 +95,7 @@ export async function author(db, owner, body, modules, send) {
       results.join("\n") +
       "\nWasm bytes: " +
       before +
-      binary.length +
+      size +
       "\nPreview only. Review before saving.",
   };
 }

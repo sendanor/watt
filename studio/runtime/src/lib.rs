@@ -21,6 +21,37 @@ pub extern "C" fn prepare(size: usize) -> *mut u8 {
     })
 }
 
+// Accept the canonical integer-suite metadata written by both compilers.
+// Never silently drop requirements that this interpreter cannot enforce.
+fn minimum(module: &Module) -> Result<Option<u8>, &'static str> {
+    let mut sections = module
+        .custom_sections()
+        .filter(|section| section.name() == "watt.tests.v1");
+    let Some(section) = sections.next() else {
+        return Ok(None);
+    };
+    if sections.next().is_some() {
+        return Err("Duplicate suite metadata");
+    }
+    let raw = std::str::from_utf8(section.data()).map_err(|_| "Invalid suite metadata")?;
+    let value = raw
+        .strip_prefix(r#"{"effects":{},"traps":{},"samples":{},"minimum":"#)
+        .and_then(|v| v.strip_suffix('}'))
+        .ok_or("Unsupported suite metadata")?;
+    if value == "null" {
+        return Ok(None);
+    }
+    let n = value
+        .parse::<u8>()
+        .map_err(|_| "Invalid coverage minimum")?;
+    if n > 100 || value != n.to_string() {
+        return Err("Invalid coverage minimum");
+    }
+    Ok(Some(n))
+}
+
+// The -1 status asks the host for an instrumented build before any case runs.
+// Only the interpreter can return this status. Guest output is never a request.
 #[no_mangle]
 pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize {
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
@@ -30,16 +61,29 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
         config.consume_fuel(true);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, source)?;
+        let suite = if suite.is_empty() {
+            None
+        } else {
+            Some(Module::new(&engine, suite)?)
+        };
+        let required = if let Some(tests) = &suite {
+            minimum(tests)?.max(minimum(&module)?)
+        } else {
+            None
+        };
+        if !coverage && required.is_some() {
+            return Ok(None);
+        }
         let mut hits = BTreeMap::new();
         let actual = run(
             &engine,
             &module,
-            suite,
+            suite.as_ref(),
             std::str::from_utf8(command).unwrap_or_default(),
             &mut hits,
         )?;
         if !coverage {
-            return Ok(actual);
+            return Ok(Some(actual));
         }
         let copy = Module::new(&engine, command)?;
         // Ignore lookalike exports already present in the production module.
@@ -64,10 +108,10 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
                 hits.insert(n, (export.name().to_owned(), false));
             }
         }
-        if suite.is_empty() || hits.is_empty() {
+        if suite.is_none() || hits.is_empty() {
             return Err("Missing coverage probes or suite".into());
         }
-        let measured = run(&engine, &copy, suite, "", &mut hits)?;
+        let measured = run(&engine, &copy, suite.as_ref(), "", &mut hits)?;
         if measured != actual {
             return Err("Instrumented results differ".into());
         }
@@ -77,12 +121,21 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
             .filter_map(|(line, (_, hit))| (!hit).then_some(line))
             .collect();
         let covered = total - missing.len();
-        Ok(format!(
-            "PASS coverage {covered}/{total} lines, missing {missing:?}\n{actual}"
-        ))
+        let verdict = if covered * 100 >= total * usize::from(required.unwrap_or(0)) {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        Ok(Some(format!(
+            "{verdict} coverage {covered}/{total} lines, missing {missing:?}\n{actual}"
+        )))
     });
     OUTPUT.with_borrow_mut(|out| {
-        *out = result.unwrap_or_else(|e| format!("Error: {e}"));
+        *out = match result {
+            Ok(Some(text)) => text,
+            Ok(None) => return usize::MAX,
+            Err(e) => format!("Error: {e}"),
+        };
         out.len()
     })
 }
@@ -95,7 +148,7 @@ pub extern "C" fn output() -> *const u8 {
 fn run(
     engine: &Engine,
     module: &Module,
-    suite: &[u8],
+    suite: Option<&Module>,
     command: &str,
     hits: &mut BTreeMap<u32, (String, bool)>,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -119,8 +172,7 @@ fn run(
         Ok((store, instance, linker))
     };
     let mut fuel = 2_000_000;
-    if !suite.is_empty() {
-        let tests = Module::new(engine, suite)?;
+    if let Some(tests) = suite {
         let mut lines = vec![];
         for export in tests.exports() {
             let name = export.name();
@@ -130,7 +182,7 @@ fn run(
             let (mut store, instance, mut linker) = fresh(fuel)?;
             linker.instance(&mut store, "target", instance)?;
             let linked = linker
-                .instantiate(&mut store, &tests)?
+                .instantiate(&mut store, tests)?
                 .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
             let verdict = match check.call(&mut store, ())? {

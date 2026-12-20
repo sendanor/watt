@@ -154,3 +154,26 @@ for (const name of ["c0", "c3"]) {
 }
 JS
 echo "Rebuilt the accepted agent draft offline with C0 and C3."
+
+# C3 embeds the strictest line minimum only in the suite. C0 must still
+# enforce it when the target's source no longer asks for a measurement.
+cp examples/contracts/clamp*.watt "$work/"
+sed '/^;; @coverage/d' "$work/clamp.watt" > "$work/relaxed.watt"
+guest c3 test --emit-wasm clamp.watt -o partial.wasm --module clean.wasm
+guest c3 build relaxed.watt -o plain.wasm
+cmp "$work/clean.wasm" "$work/plain.wasm"
+status=0
+"$watt" test "$work/partial.wasm" --target "$work/relaxed.watt" >"$work/partial.log" 2>&1 || status=$?
+test "$status" = 1
+grep -F 'FAIL coverage 2/3 lines' "$work/partial.log"
+guest c3 test --emit-wasm clamp.watt -o all.wasm --report all.json --suite clamp-tests.watt
+"$watt" test "$work/all.wasm" --target "$work/relaxed.watt" >"$work/all.log" 2>&1
+grep -F 'PASS coverage 3/3 lines' "$work/all.log"
+node - "$work" <<'JS'
+const assert = require("node:assert/strict");
+const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
+const report = JSON.parse(read("all.json"));
+assert.equal(report.minimum, 100);
+assert.equal(report.suite_sha256, require("node:crypto").createHash("sha256").update(read("all.wasm")).digest("hex"));
+JS
+echo "Verified C3 coverage metadata and replay with C0."

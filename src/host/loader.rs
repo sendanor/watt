@@ -183,7 +183,7 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
 // artifacts. Never carry a provider grant or a loader into the candidate.
 fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
     let source = match args.get(1).map(String::as_str) {
-        Some("build" | "cover") if args.len() == 5 => 2,
+        Some("build" | "cover" | "target") if args.len() == 5 => 2,
         Some("test") if matches!(args.len(), 6 | 8 | 10 | 12) => 3,
         _ => bail!("invalid compiler request"),
     };
@@ -239,7 +239,7 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
             "choose a separate output for the candidate"
         );
     }
-    if temporary && (args[1] == "build" || implementation.is_some()) {
+    if temporary && (matches!(args[1].as_str(), "build" | "target") || implementation.is_some()) {
         mount.scratch = Some(mount.disk.clone());
     }
     let disk = if temporary {
@@ -247,6 +247,20 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
     } else {
         &mut mount.disk
     };
+    let outputs = compile_private(disk, &args)?;
+    for path in binaries {
+        let bytes = outputs.get(path)?;
+        super::validate(bytes)?;
+        disk.insert(path, bytes.to_vec())?;
+    }
+    if let Some(name) = report {
+        disk.insert(name, outputs.get(name)?.to_vec())?;
+    }
+    Ok(0)
+}
+
+// Only named outputs may leave this compiler's source-only snapshot.
+fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
     let copy = disk.compiler_snapshot(&args[0])?;
     let program = args[0].as_ref();
     let workspace = Workspace::Image(copy);
@@ -257,15 +271,7 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
         let detail = String::from_utf8_lossy(&bytes);
         bail!("candidate failed: {}", detail.escape_default());
     }
-    for path in binaries {
-        let bytes = child.disk.get(path)?;
-        super::validate(bytes)?;
-        disk.insert(path, bytes.to_vec())?;
-    }
-    if let Some(name) = report {
-        disk.insert(name, child.disk.get(name)?.to_vec())?;
-    }
-    Ok(0)
+    Ok(child.disk)
 }
 
 fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> Result<u32> {
@@ -327,7 +333,16 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         }
         _ => {
             args[0] = local(&args[0])?;
-            if kind == 2 {
+            if kind == 2 && args.len() == 7 {
+                args[1] = local(&args[1])?;
+                args[2] = if args[2].is_empty() {
+                    "compiler.wasm".into()
+                } else {
+                    local(&args[2])?
+                };
+                args[4] = local(&args[4])?;
+                args[6] = local(&args[6])?;
+            } else if kind == 2 {
                 for file in &mut args[1..] {
                     *file = local(file)?;
                 }
@@ -338,7 +353,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     // Older shells launch a build followed by a suite-only extraction.
     if temporary
         && kind == 0
-        && (args.get(1).is_some_and(|s| s == "build")
+        && (args
+            .get(1)
+            .is_some_and(|s| matches!(s.as_str(), "build" | "target"))
             || (args[0] == "compiler.wasm" && args.get(6).is_some_and(|s| s == "--module")))
     {
         mount.scratch = Some(mount.disk.clone());
@@ -373,16 +390,31 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             scalar(disk.get(path)?, call)?;
             Ok(0)
         }
-        (2, [target, copy]) if temporary => {
+        (2, [target, request @ ..]) => {
+            let suite = disk.get(path)?;
             let target = disk.get(crate::module_name(target.as_ref())?)?;
-            let copy = disk.get(crate::module_name(copy.as_ref())?)?;
-            let probes = crate::source::coverage::Instrumented::guest(target, copy)?;
-            let run = super::measure(disk.get(path)?, target, Some(&probes), None, &[])?;
+            let minimum = super::metadata(target)?.minimum;
+            let snapshot;
+            let copy = match request {
+                [] => None,
+                [copy] if temporary => Some(disk.get(crate::module_name(copy.as_ref())?)?),
+                [compiler, verb, _, option, out]
+                    if verb == "cover" && option == "-o" && compiler != out =>
+                {
+                    if minimum.is_none() && super::metadata(suite)?.minimum.is_none() {
+                        return Ok(u32::from(!super::test(suite, target)?));
+                    }
+                    crate::module_name(compiler.as_ref())?;
+                    snapshot = compile_private(disk, request)?;
+                    Some(snapshot.get(crate::module_name(out.as_ref())?)?)
+                }
+                _ => bail!("invalid loader request"),
+            };
+            let probes = copy
+                .map(|bytes| crate::source::coverage::Instrumented::guest(target, bytes))
+                .transpose()?;
+            let run = super::measure(suite, target, probes.as_ref(), minimum, &[])?;
             Ok(u32::from(!run.passed))
-        }
-        (2, [target]) => {
-            let target = crate::module_name(target.as_ref())?;
-            Ok(u32::from(!super::test(disk.get(path)?, disk.get(target)?)?))
         }
         _ => bail!("invalid loader request"),
     }

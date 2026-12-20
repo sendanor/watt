@@ -153,7 +153,7 @@ export function compile(compiler, files, path, test = false) {
   return artifact;
 }
 
-export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes) {
+export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure) {
   const vm = new WebAssembly.Instance(runtime, {}).exports;
   const input = probes ?? utf8.encode(call);
   const size = binary.length + suite.length + input.length;
@@ -164,6 +164,10 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main",
   bytes.set(suite, binary.length);
   bytes.set(input, binary.length + suite.length);
   const length = vm.execute(binary.length, suite.length, probes !== undefined);
+  if (length === -1) {
+    if (!measure) return "Error: required coverage unavailable: provide source";
+    return invoke(runtime, binary, suite, call, measure());
+  }
   return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
 }
 
