@@ -267,13 +267,27 @@ pub fn command(
     Ok(status)
 }
 
+// Keep only trusted, immutable bytecode between calls. Each request
+// receives a private copy and a fresh store, including the index passes
+// for single files within one authoring request.
+fn bundled_source() -> Result<Vec<u8>> {
+    static SOURCE: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
+        std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/source.watt")));
+    SOURCE.as_ref().cloned().map_err(anyhow::Error::msg)
+}
+
+fn bundled_compiler() -> Result<Vec<u8>> {
+    static SEED: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
+        std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/compiler.watt")));
+    SEED.as_ref().cloned().map_err(anyhow::Error::msg)
+}
+
 // The style checker sees only this snapshot. No host paths or provider
 // grants are available, and no guest writes are published.
 pub fn style(file: &str, text: &str, strict: bool) -> Result<u8> {
     let mut disk = Disk::new(Path::new(""));
     let path = "source.wasm";
-    let checker = wat::parse_str(include_str!("../bootstrap/source.watt"))?;
-    disk.insert(path, checker)?;
+    disk.insert(path, bundled_source()?)?;
     let name = if crate::disk::valid(file) && !disk.exists(file) && !disk.conflicts(file) {
         file
     } else {
@@ -315,10 +329,7 @@ pub fn typed(
     let output = format!("{prefix}module.wasm");
     let suite = format!("{prefix}tests.wasm");
     let report = format!("{prefix}tests.json");
-    static SEED: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
-        std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/compiler.watt")));
-    let seed = SEED.as_ref().map_err(anyhow::Error::msg)?;
-    disk.insert(&executable, seed.clone())?;
+    disk.insert(&executable, bundled_compiler()?)?;
     let run = |disk, args: &[&str]| -> Result<Disk> {
         let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         let (status, mount) = execute(

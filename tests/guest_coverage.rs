@@ -738,6 +738,29 @@ fn shell_and_tools_source_lines() -> Result<()> {
             ] {
                 assert!(String::from_utf8(run(&["repl", bad], "", 0)?)?.contains("diagnostic"));
             }
+            for line in [
+                "generate 'Add one' to x --output=a.watt --use math.watt --suite test.watt",
+                "generate --output new.watt -- -one",
+                "optimize --use=lib.watt --use add.watt --suite=t.watt main.watt",
+                "optimize",
+            ] {
+                run(&[], line, 0)?;
+            }
+            for line in [
+                "generate task",
+                "generate --output new.watt",
+                "generate x --output a.watt --output b.watt",
+                "optimize a.watt b.watt",
+                "optimize --output a.watt",
+                "optimize --suite a --suite b",
+                "optimize --use",
+                "generate task --unknown y",
+                "generate --use --suite",
+                "optimize --use=",
+                "optimize --use a --use a --use a --use a --use a --use a --use a --use a --use a",
+            ] {
+                run(&[], line, 2)?;
+            }
             run(&["explain"], "", 0)?;
             run(
                 &[],
@@ -999,6 +1022,41 @@ fn shell_and_tools_source_lines() -> Result<()> {
             let index: serde_json::Value =
                 serde_json::from_slice(&run(&["index-join", "parts"], "", 0)?)?;
             assert_eq!(index["entries"][0]["source"], "(module)");
+            let parts = dir.0.join("parts");
+            let task = [
+                "author",
+                "parts",
+                "generate",
+                "sum.watt",
+                "test.watt",
+                "question",
+            ];
+            fs::write(&question, "Add λ")?;
+            let prompt = String::from_utf8(run(&task, "", 0)?)?;
+            let data: serde_json::Value =
+                serde_json::from_str(&prompt[prompt.find('{').unwrap()..])?;
+            assert_eq!(data["task"], "Add λ");
+            assert_eq!(data["entries"], index["entries"]);
+            assert_eq!(data["suite"], "test.watt");
+            let mut optimize = task;
+            optimize[2] = "optimize";
+            run(&optimize, "", 0)?;
+            optimize[2] = "other";
+            run(&optimize, "", 2)?;
+            fs::write(&parts, "")?;
+            run(&task, "", 0)?;
+            fs::write(&question, " \n")?;
+            run(&task, "", 2)?;
+            fs::write(&question, "x".repeat(8192))?;
+            run(&task, "", 2)?;
+            for input in ["(module)", " \n```watt\r\n(module)\n```  "] {
+                fs::write(&parts, input)?;
+                assert_eq!(run(&["draft", "parts"], "", 0)?, b"(module)\n");
+            }
+            for bad in ["", "```", "```wat\n(", "```\n```\nx\n```\n```"] {
+                fs::write(&parts, bad)?;
+                run(&["draft", "parts"], "", 2)?;
+            }
             for bad in ["only\n", "\n\n"] {
                 fs::write(dir.0.join("parts"), bad)?;
                 run(&["index-join", "parts"], "", 2)?;

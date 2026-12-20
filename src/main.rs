@@ -119,7 +119,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     ) {
         return source::tools::cli(&command, args.collect());
     }
-    // TODO(portability): Use the shared WATT index for generate and optimize in a WATT authoring loop with scoped AI access.
+    // TODO(portability): Extend indexed WATT draft previews with the native retry, session, evidence and workload options.
     if matches!(
         command.as_str(),
         "index" | "generate" | "optimize" | "explain"

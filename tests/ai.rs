@@ -425,3 +425,187 @@ fn shell_mcp_explanation_is_bound_to_the_host_port_and_disk_revision() {
         .unwrap()
         .contains("(func $broken"));
 }
+
+// The real adapter talks only to this loopback fixture. Reading the
+// answer from a file lets consecutive requests exercise different drafts.
+#[test]
+fn shell_authoring_keeps_immutable_checks_and_limits_the_compiler_snapshot() {
+    use std::io::{BufRead, BufReader};
+    struct Provider(std::process::Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let p = Project::new("shell-author");
+    let square = include_str!("../examples/square/square.watt");
+    let checked = format!(";; @coverage lines >= 100%\n{square}");
+    build(&p, "shell.wasm", include_str!("../bootstrap/shell.watt"));
+    p.put("main.watt", &checked);
+    p.put("checks.watt", include_str!("../examples/agent/checks.watt"));
+    p.put("math.watt", include_str!("../examples/agent/math.watt"));
+    p.put("secret.watt", "private content");
+    p.cli(
+        &[
+            "disk",
+            "create",
+            "dev",
+            "shell.wasm",
+            "main.watt",
+            "math.watt",
+            "checks.watt",
+            "secret.watt",
+        ],
+        0,
+    );
+    let unchanged = p.read("dev");
+    let args = [
+        "run",
+        "--shell",
+        "--disk",
+        "dev",
+        "--allow-ai",
+        "echo",
+        "--ai-command",
+        "generate",
+        "shell.wasm",
+    ];
+    let prompt = run(
+        &p,
+        &args,
+        "generate Add two --use math.watt --output=x.watt --suite checks.watt\n",
+        0,
+    );
+    let input: serde_json::Value =
+        serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap();
+    assert_eq!(input["task"], "Add two");
+    assert_eq!(input["entries"][0]["file"], "math.watt");
+    assert_eq!(input["entries"][1]["file"], "checks.watt");
+    assert!(!prompt.contains("private") && !prompt.contains("square"));
+    let pin = input["entries"][0]["sha256"].as_str().unwrap();
+    run(
+        &p,
+        &args,
+        &format!("generate task --output x.watt --use math.watt@{pin}\n"),
+        0,
+    );
+    for (line, message) in [
+        (
+            "generate task --output a.watt --use math.watt@abc",
+            "PIN_MISMATCH",
+        ),
+        (
+            "generate task --output a.watt --use math.watt --use math.watt",
+            "repeated source",
+        ),
+        ("generate '   ' --output x.watt", "nonempty task"),
+        ("generate task --output main.watt", "new output"),
+        ("generate task --output other.wasm", "expected WAT"),
+        ("optimize main.watt", "--ai-command optimize"),
+        (
+            "generate task --output x.watt\ngenerate task --output y.watt",
+            "budget exhausted",
+        ),
+    ] {
+        let log = run(&p, &args, &format!("{line}\n"), 2);
+        assert!(log.contains(message), "{log}");
+    }
+    assert!(run(
+        &p,
+        &["run", "--shell", "--disk", "dev", "shell.wasm"],
+        "optimize\n",
+        2
+    )
+    .contains("--allow-ai"));
+    let broken = include_str!("../bootstrap/shell.watt").replace(
+        "(i32.shr_u (i32.sub (local.get $next) (i32.const 6000)) (i32.const 2))",
+        "(i32.const 1)",
+    );
+    assert!(broken.contains("(call $invoke (i32.const 3) (i32.const 1) (i32.const 6000))"));
+    build(&p, "broken.wasm", &broken);
+    let path = std::env::var_os("PATH").unwrap();
+    let mut provider = Provider(
+        Command::new("node")
+            .env_clear()
+            .env("PATH", &path)
+            .current_dir(&p.0)
+            .args([
+                "-e",
+                r#"
+const server = require("node:http").createServer(async(req,res)=>{
+  let body="";
+  for await (const chunk of req) body+=chunk;
+  if (req.headers.authorization || body.includes("private content")) return res.destroy();
+  const content=require("node:fs").readFileSync("answer","utf8");
+  res.end(JSON.stringify({choices:[{finish_reason:"stop", message:{role:"assistant",content}}]}));
+});
+server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
+"#,
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    BufReader::new(provider.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let request = |command: &[&str], reply: &str, status: i32| {
+        p.put("answer", reply);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .env_clear()
+            .env("PATH", &path)
+            .env(
+                "WATT_OPENAI_BASE_URL",
+                format!("http://127.0.0.1:{}/v1", port.trim()),
+            )
+            .env("WATT_OPENAI_API", "chat")
+            .env("WATT_MODEL", "fixture")
+            .env("OPENAI_API_KEY", "synthetic-only");
+        if let Some(output) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", output);
+        }
+        let result = cmd
+            .args(&args[..5])
+            .args(["openai", "--ai-command", command[0], "shell.wasm", "--"])
+            .args(command)
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.status.code(), Some(status), "{command:?}: {log}");
+        log
+    };
+    let create = ["generate", "Square", "--output", "new.watt"];
+    assert!(request(&create, &format!("```watt\n{square}```"), 0).contains("PASS test_square"));
+    let optimize = ["optimize", "main.watt"];
+    let preview = request(&optimize, &checked, 0);
+    assert!(preview.contains("→") && preview.contains("Preview only"));
+    let mutant = square
+        .replace("i32.mul", "i32.add")
+        .replace("expect 25", "expect 10");
+    assert!(request(&optimize, &mutant, 2).contains("draft rejected"));
+    let linked = r#"(module (import-source "math.watt" "add" (func $a (param i32 i32) (result i32))) (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 call $a))"#;
+    let add = [
+        "generate",
+        "Add",
+        "--output",
+        "new.watt",
+        "--suite",
+        "checks.watt",
+    ];
+    assert!(request(&add, linked, 2).contains("candidate failed"));
+    assert!(
+        request(&[&add[..], &["--use", "math.watt"]].concat(), linked, 0).contains("PASS test_add")
+    );
+    assert_eq!(unchanged, p.read("dev"));
+    p.cli(&["disk", "put", "dev", "shell.wasm", "broken.wasm"], 0);
+    assert!(
+        run(&p, &args, "generate task --output x.watt\n", 2).contains("invalid authoring request")
+    );
+}

@@ -128,12 +128,18 @@ export async function commit(db, owner, { files, revision, directories, artifact
   const encoder = new TextEncoder();
   const workspace = { files, directories, artifacts: storedArtifacts(artifacts) };
   const contents = JSON.stringify(workspace);
+  // A bootstrap checkout needs space for its first compiled copy.
+  // Reserve 64 KiB for artifacts alone. Keep the source quota intact.
+  const bytes = encoder.encode(contents).length;
+  const fits = bytes <= maxDiskBytes ||
+    (bytes <= maxDiskBytes + 64 * 1024 &&
+     encoder.encode(JSON.stringify({ files, directories, artifacts: {} })).length <= maxDiskBytes);
   if (toolset) check(encoder.encode(JSON.stringify(toolset)).length <= 128 * 1024, "Toolset exceeds 128 KiB.");
   const data = toolset ? JSON.stringify({ ...workspace, toolset }) : contents;
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
-      encoder.encode(contents).length <= maxDiskBytes,
-    "Disk limit is 128 files and 512 KiB.",
+      fits,
+    "Disk limit is 128 files and 512 KiB plus 64 KiB for artifacts.",
   );
   const stmt =
     revision === 0

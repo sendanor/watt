@@ -41,7 +41,7 @@ mcp({env,fetch},Number(env.WATT_MCP_PORT),'explain',selection).then(result=>{
 pub(super) struct Grant {
     provider: String,
     child: Option<(String, [u8; 32])>,
-    explain_only: bool,
+    builtin: Option<String>,
     spent: Arc<AtomicBool>,
 }
 
@@ -52,13 +52,16 @@ impl Grant {
         shell: bool,
         child: Option<String>,
     ) -> Result<Self> {
-        let explain_only = shell && child.as_deref() == Some("explain");
+        let builtin = child
+            .clone()
+            .filter(|name| shell && matches!(name.as_str(), "explain" | "generate" | "optimize"));
         ensure!(
             matches!(provider.as_str(), "echo" | "openai" | "codex")
-                || (explain_only && provider == "mcp"),
+                || (builtin.as_deref() == Some("explain") && provider == "mcp"),
             "unknown AI provider"
         );
-        let child = if let (true, Workspace::Image(disk)) = (shell && !explain_only, workspace) {
+        let child = if let (true, Workspace::Image(disk)) = (shell && builtin.is_none(), workspace)
+        {
             let path = child.context("shell AI access requires --ai-command CHILD.wasm")?;
             let bytes = disk.get(crate::module_name(path.as_ref())?)?;
             Some((path, Sha256::digest(bytes).into()))
@@ -68,7 +71,7 @@ impl Grant {
         Ok(Self {
             provider,
             child,
-            explain_only,
+            builtin,
             spent: Arc::default(),
         })
     }
@@ -80,7 +83,7 @@ impl Grant {
         selection: &serde_json::Value,
     ) -> Result<String> {
         ensure!(
-            self.explain_only,
+            self.builtin.as_deref() == Some("explain"),
             "use --ai-command explain for this request"
         );
         ensure!(prompt.len() <= MAX_INPUT, "explanation request too large");
@@ -99,6 +102,24 @@ impl Grant {
             ensure!(port.is_empty(), "--mcp-port requires --allow-ai mcp");
             prompt
         };
+        self.send(input)
+    }
+
+    pub(super) fn preview(&self, verb: &str, prompt: &str) -> Result<Option<String>> {
+        ensure!(
+            self.builtin.as_deref() == Some(verb),
+            "use --ai-command {verb} for this request"
+        );
+        ensure!(prompt.len() <= MAX_INPUT, "authoring request too large");
+        let reply = self.send(prompt)?;
+        if self.provider == "echo" {
+            println!("{reply}");
+            return Ok(None);
+        }
+        Ok(Some(reply))
+    }
+
+    fn send(&self, input: &str) -> Result<String> {
         ensure!(
             !self.spent.swap(true, Ordering::Relaxed),
             "AI request budget exhausted"

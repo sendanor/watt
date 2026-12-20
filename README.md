@@ -237,6 +237,19 @@ The [source tools guide](bootstrap/source-tools.md) shows how to format a file, 
 
 To check WATT's own compiler, shell, file tools and examples, build the debug CLI and run `node scripts/check-watt.cjs` with Node.js 24. See [which tests run and how coverage is measured](bootstrap/source-tools.md#check-the-repository).
 
+## Preview a program in Studio
+
+In the [Studio terminal](https://studio.wattlang.site/), configure your optional API key and try either command with the starter files.
+
+```sh
+watt generate "Double an i32 and test it" --output double.watt
+watt optimize main.watt
+```
+
+Review the selected files before confirming. Studio runs the tests and shows a draft for you to save or discard. An optimization must pass the original tests. The byte counts compare module sizes. Use a benchmark to measure speed.
+
+The [virtual shell](bootstrap/ai.md#preview-a-tested-program) supports the same commands. You can inspect the exact request locally with `echo` and no API key.
+
 ## Preview an agent edit offline
 
 With Node.js 24, try the optional coding agent using a scripted response. The [local library](examples/agent/math.watt) already implements addition.

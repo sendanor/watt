@@ -336,7 +336,7 @@ export default function Studio({
         throw Error(
           "Save your edits first. Agent commands use the saved disk.",
         );
-      const opts = verb === "ask" ? null : agentArgs(verb, args, resolve, path);
+      const opts = verb === "ask" ? null : agentArgs(verb, args, resolve);
       const names = opts
         ? [
             ...(verb === "generate" ? [] : [opts.path]),

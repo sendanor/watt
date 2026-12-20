@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -365,8 +365,8 @@
     "disk cat\00 FILE\0a\0aRead one source file in Studio.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
     "explain\00 [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a\0aExplain saved text without compiling or editing it. The host must authorize the provider. A local MCP port must match the host grant.\0a\0aExample\0a  watt explain main.watt --lines 2-5\0a\00"
     "index\00 [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]\0a\0aList saved sources or check up to 64 selected files. Include all imports. JSON includes full source and acceptance rules.\0a\0aExample\0a  watt index main.watt --json\0a\00"
-    "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aAsk the configured provider for a new program. Choose an unused path.\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
-    "optimize\00 [FILE] [--suite FILE]\0a\0aAsk the configured provider for a tested candidate.\0a\0aExample\0a  watt optimize main.watt\0a\00"
+    "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aPreview a tested program at an unused path. Repeat --use FILE[@SHA256] to select libraries.\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
+    "optimize\00 [FILE] [--use FILE] [--suite FILE]\0a\0aPreview a candidate against the original tests. Repeat --use FILE[@SHA256] to select libraries.\0a\0aExample\0a  watt optimize main.watt\0a\00"
     "help\00 [COMMAND]\0a\0aShow help without executing a command. Flags after -- belong to the child.\0a\0aExample\0a  watt help run\0a\00"
     "exec\00 COMMAND.wasm [ARGS...]\0a\0aRun a WASI command when the host permits it.\0a\0aExample\0a  watt exec hello.wasm\0a\00"
     "pwd\00\0a\0aPrint the current directory.\0a\00"
@@ -685,6 +685,79 @@
   (data (i32.const 18620) "--question\00")
   (data (i32.const 18640) "--mcp-port\00")
 
+  (data (i32.const 18700) "generate\00")
+  (data (i32.const 18710) "optimize\00")
+  (data (i32.const 18720) "--output\00")
+  (data (i32.const 18730) "--use\00")
+
+  ;; Both hosts receive one canonical request. The launch table holds
+  ;; verb, output, task, optional suite and up to eight library paths.
+  ;; Joining task words in the expression buffer replaces each original
+  ;; terminator with one space. The input bound therefore still applies.
+  (func $author_command (param $verb i32) (param $count i32) (param $args i32)
+    (local $new i32) (local $file i32) (local $suite i32) (local $plain i32)
+    (local $arg i32) (local $value i32) (local $end i32) (local $size i32) (local $next i32)
+    (local.set $new (call $same (local.get $verb) (i32.const 18700)))
+    (local.set $next (i32.const 6016))
+    (local.set $end (i32.const 20000))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $count)))
+        (local.set $arg (i32.load (local.get $args)))
+        (local.set $args (i32.add (local.get $args) (i32.const 4)))
+        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+        (if (i32.eqz (i32.load8_u (local.get $arg))) (then (call $usage)))
+        (if (i32.or (local.get $plain) (i32.ne (i32.load8_u (local.get $arg)) (i32.const 45)))
+          (then
+            (if (i32.eqz (local.get $new))
+              (then
+                (if (local.get $file) (then (call $usage)))
+                (local.set $file (local.get $arg))
+                (br $more)))
+            (if (i32.ne (local.get $end) (i32.const 20000))
+              (then
+                (i32.store8 (local.get $end) (i32.const 32))
+                (local.set $end (i32.add (local.get $end) (i32.const 1)))))
+            (local.set $size (call $len (local.get $arg)))
+            (memory.copy (local.get $end) (local.get $arg) (local.get $size))
+            (local.set $end (i32.add (local.get $end) (local.get $size)))
+            (br $more)))
+        (if (call $same (local.get $arg) (i32.const 11888))
+          (then (local.set $plain (i32.const 1)) (br $more)))
+        (local.set $value (call $attached_value (local.get $arg)))
+        (if (i32.eqz (local.get $value))
+          (then
+            (if (i32.eqz (local.get $count)) (then (call $usage)))
+            (local.set $value (i32.load (local.get $args)))
+            (if (i32.eq (i32.load8_u (local.get $value)) (i32.const 45)) (then (call $usage)))
+            (local.set $args (i32.add (local.get $args) (i32.const 4)))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))))
+        (if (i32.eqz (i32.load8_u (local.get $value))) (then (call $usage)))
+        (if (call $same (local.get $arg) (i32.const 18730))
+          (then
+            (if (i32.ge_u (local.get $next) (i32.const 6048)) (then (call $usage)))
+            (i32.store (local.get $next) (local.get $value))
+            (local.set $next (i32.add (local.get $next) (i32.const 4)))
+            (br $more)))
+        (if (call $same (local.get $arg) (i32.const 4510))
+          (then
+            (if (local.get $suite) (then (call $usage)))
+            (local.set $suite (local.get $value))
+            (br $more)))
+        (if (i32.or (i32.eqz (local.get $new)) (i32.eqz (call $same (local.get $arg) (i32.const 18720))))
+          (then (call $usage)))
+        (if (local.get $file) (then (call $usage)))
+        (local.set $file (local.get $value))
+        (br $more)))
+    (if (i32.and (local.get $new) (i32.or (i32.eqz (local.get $file)) (i32.eq (local.get $end) (i32.const 20000))))
+      (then (call $usage)))
+    (i32.store8 (local.get $end) (i32.const 0))
+    (i32.store (i32.const 6000) (local.get $verb))
+    (i32.store (i32.const 6004) (select (local.get $file) (global.get $current) (local.get $file)))
+    (i32.store (i32.const 6008) (i32.const 20000))
+    (i32.store (i32.const 6012) (select (local.get $suite) (i32.const 18607) (local.get $suite)))
+    (call $invoke (i32.const 3) (i32.shr_u (i32.sub (local.get $next) (i32.const 6000)) (i32.const 2)) (i32.const 6000)))
+
   ;; The host binds a provider or an approved loopback MCP endpoint.
   ;; The guest supplies only the selected path, range, question, output
   ;; mode and optional port confirmation. Empty strings mean omitted.
@@ -958,6 +1031,8 @@
       (then (call $invoke (i32.const 0) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18000))
       (then (call $expression (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (i32.or (call $same (local.get $command) (i32.const 18700)) (call $same (local.get $command) (i32.const 18710)))
+      (then (call $author_command (local.get $command) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18600))
       (then (call $explain_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18500))

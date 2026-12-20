@@ -90,6 +90,26 @@ Choose one `.wat` or `.watt` file, with `main.watt` as the default. Use `--lines
 
 `--json` includes `path`, `revision`, `lines` and `explanation`. The revision identifies the whole snapshot including earlier changes in the same shell batch. A direct request can send unpublished text. An MCP request also requires a matching server revision. Ending a shell session with an error cannot undo a provider call.
 
+## Preview a tested program
+
+On a [development disk](mvp2.md#start-a-workspace), inspect the request offline first. The shell can use a library in another directory on the same disk.
+
+```sh
+target/debug/watt run --shell --disk my-disk --allow-ai echo --ai-command generate \
+  watt.wasm -- generate "Use add to sum three i32 values" --output src/sum.watt --use lib/math.watt
+target/debug/watt run --shell --disk my-disk --allow-ai echo --ai-command optimize \
+  watt.wasm -- optimize src/main.watt --use lib/math.watt
+```
+
+Replace `echo` with `openai` or `codex` to request one draft. The grant names one operation and expires after one request, including a failed call. A child command cannot use it. Use a trusted shell. Studio asks for consent before sending the selected files to the model configured in your profile.
+
+- `generate TASK --output NEW.watt` requires an unused destination. Without a separate suite the proposed module must contain passing inline tests.
+- `optimize [FILE]` tests the candidate against the original inline tests. The default is the open file in Studio or `main.watt` in the current virtual directory. The report compares Wasm sizes. Measure execution time separately.
+- Repeat `--use FILE` for up to eight libraries including indirect imports. Append `@SHA256` to a library path to require the revision shown by [index](agent.md#index-saved-sources). Add `--suite FILE` to test against independent examples. Each selected file must be distinct.
+- The model receives the task, destination, suite path and indexed entries with complete source text, digests, symbols and test rules. The whole prompt must fit in 8 KiB. Only named files and the draft are available during compilation.
+
+The local command prints a tested preview and leaves the disk unchanged. Studio offers **Save draft** and **Discard**. Review the code yourself. Passing those tests does not establish correctness for all inputs. For retries, saved sessions, proofs and timed optimization, see the [native agent](agent.md).
+
 ## Guest ABI
 
 ```wat

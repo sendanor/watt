@@ -89,6 +89,21 @@ COMMANDS
         watt.wasm -- explain src/main.watt --lines 2 > "$work/excerpt"
     grep -Fq 'import-source' "$work/excerpt"
     if grep -Fq '(module' "$work/excerpt"; then exit 1; fi
+    # The same selected sources must produce byte-identical requests
+    # across both disk formats, including after a Git checkout.
+    PATH=/nonexistent "$watt" run --shell --disk "$disk" --allow-ai echo --ai-command generate \
+        watt.wasm -- generate "Reuse add" --output sum.watt --use math.watt --suite checks.watt > "$work/generate"
+    PATH=/nonexistent "$watt" run --shell --disk "$disk" --allow-ai echo --ai-command optimize \
+        watt.wasm -- optimize src/main.watt --use lib/math.watt > "$work/optimize"
+    grep -Fq '"suite":"checks.watt"' "$work/generate"
+    grep -Fq '"file":"lib/math.watt"' "$work/optimize"
+    for operation in generate optimize; do
+        if [ -f "$work/$operation.first" ]; then
+            cmp "$work/$operation.first" "$work/$operation"
+        else
+            cp "$work/$operation" "$work/$operation.first"
+        fi
+    done
     # Check every tool with the disk's own compiler, without a Node host.
     shell index compiler.watt shell.watt tools.watt source.watt library.watt --json > "$work/index.json"
     for name in compiler shell tools source library; do

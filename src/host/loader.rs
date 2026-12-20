@@ -3,6 +3,7 @@ use super::{execute, Command, Disk, Mount, Role, Workspace};
 use anyhow::{bail, ensure, Context, Result};
 use wasmtime::{Caller, Linker, Memory};
 
+mod author;
 mod explain;
 mod index;
 
@@ -345,6 +346,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         return candidate(mount, args, mode == 12);
     }
     if mode == 3 {
+        if matches!(args[0].as_str(), "generate" | "optimize") {
+            return author::run(mount, state.ai.as_ref(), &args);
+        }
         if args[0] == "explain" {
             return explain::run(mount, state.ai.as_ref(), &args[1..]);
         }

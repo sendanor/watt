@@ -927,13 +927,16 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert((await cmd("explain --json --json")).error);
   assert((await cmd("explain a.watt b.watt")).error);
   assert.equal(
-    agentArgs("optimize", [], resolve, "main.watt").path,
-    "main.watt",
+    agentArgs("optimize", (await cmd("optimize")).intent.slice(1), resolve).path,
+    "src/main.watt",
   );
   assert.match((await cmd("explain 'unfinished")).error, /quoted/);
-  assert.throws(() =>
-    agentArgs("generate", [...args, "--output", "b.watt"], resolve, ""),
-  );
+  assert((await cmd("generate x --output a.watt --output b.watt")).error);
+  assert((await cmd("optimize --suite a.watt --suite b.watt")).error);
+  assert.throws(() => agentArgs("generate", ["a.txt", "task", ""], resolve));
+  const options = (await cmd("generate Make a sum --use=a.watt@123 --use b.watt --output=sum.watt")).intent;
+  assert.deepEqual(options, ["generate", "sum.watt", "Make a sum", "", "a.watt@123", "b.watt"]);
+  assert.deepEqual(agentArgs(options[0], options.slice(1), resolve).use, ["src/a.watt@123", "src/b.watt"]);
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
   assert.match((await cmd("help")).output, /explain/);
@@ -1065,6 +1068,9 @@ test("previously pinned tools retain only the original two compiler grants", () 
   ]);
   assert.deepEqual(plan("explain --json --lines 1").calls, [
     [3, ["explain", "main.watt", "1", "", "json", ""]],
+  ]);
+  assert.deepEqual(plan("generate Sum --output=s.watt").calls, [
+    [3, ["generate", "s.watt", "Sum", ""]],
   ]);
   profile.shell = oldShell;
   profile.repl = true;
@@ -1305,6 +1311,32 @@ test("WATT explains only the saved selection with no implicit model call or draf
     await assert.rejects(explain(params));
   assert.equal(sent.length, 2);
   assert.deepEqual(await local("workspace"), before);
+});
+
+test("WATT previews pin libraries, compile only named inputs and fail before sending invalid requests", async () => {
+  const owner = "author-index";
+  const { files } = await snapshot(env.DB, owner);
+  const pin = await digest(files["add.watt"]);
+  const sent = [];
+  const preview = (options, reply = files["main.watt"]) =>
+    author(env.DB, owner, {
+      action: "generate", revision: 0, path: "sum.watt", question: "Add λ", ...options,
+    }, modules, async (text) => { sent.push(text); return reply; });
+  for (const options of [
+    { use: ["add.watt@bad"] }, { use: ["add.watt@"] }, { use: [42] },
+    { use: ["add.watt", "add.watt"] }, { use: ["other.watt"] },
+    { path: "bad.txt" }, { suite: "bad.watt" }, { question: "  " }, { question: "a".repeat(9000) },
+  ]) await assert.rejects(preview(options));
+  assert.equal(sent.length, 0);
+  await preview({ use: ["add.watt@" + pin] });
+  const task = JSON.parse(sent[0].slice(sent[0].indexOf("{")));
+  assert.equal(task.task, "Add λ");
+  assert.deepEqual(task.entries.map((entry) => entry.sha256), [pin]);
+  assert(!sent[0].includes("Square an integer"));
+  const linked = '(module (import-source "add.watt" "add" (func $a (param i32 i32) (result i32))) (func (export "f") (result i32) (test (args) (expect 3)) i32.const 1 i32.const 2 call $a))';
+  await assert.rejects(preview({}, linked));
+  assert.match((await preview({ use: ["add.watt"] }, linked)).output, /PASS/);
+  assert.equal((await snapshot(env.DB, owner)).revision, 0);
 });
 
 test("profile agents explain unfinished excerpts, test drafts, preserve files and withhold settings from MCP", async () => {
@@ -2472,6 +2504,10 @@ test("compiled tools and workspace bytes have independent limits and commit toge
   );
   await assert.rejects(
     save({ ...before, files: { ...files, "over.watt": "x".repeat(4 * 1024) } }),
+    /Disk limit/,
+  );
+  await assert.rejects(
+    save({ ...before, artifacts: { "big.wasm": "A".repeat(69 * 1024) } }),
     /Disk limit/,
   );
   assert.deepEqual(await snapshot(env.DB, owner), before);
