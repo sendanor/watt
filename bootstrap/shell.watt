@@ -61,7 +61,26 @@
   (data (i32.const 4300) "exec\00")
   (data (i32.const 4310) "check\00")
   (data (i32.const 4320) "exit\00")
-  (data (i32.const 4340) "usage: build SRC OUT | test SRC OUT SUITE [REPORT] | check SUITE TARGET | run MODULE | exec MODULE ... | ls | cat PATH | cp SRC DST | exit\0a\00")
+  (data (i32.const 4330) "help\00")
+  (data (i32.const 4340) "usage: type help to list commands. Check the command and its arguments.\0a\00")
+  (data (i32.const 4480) "-h\00")
+  (data (i32.const 4490) "--help\00")
+  (data (i32.const 4550) "--report\00")
+  ;; Reserve 4600..5999 for help before the child argument vector.
+  (data (i32.const 4600) "WATT shell  /home\0a  ls | cat PATH | cp SRC DST\0a  build SRC OUT.wasm\0a  test SRC OUT.wasm SUITE.wasm [REPORT.json]\0a  check SUITE.wasm TARGET.wasm\0a  run MODULE.wasm         Call main\0a  exec COMMAND.wasm ...   Run a WASI command\0a  exit                    Commit this session\0aTry ls first. A failed command discards disk changes.\0a\00")
+
+  (func $message (param $fd i32) (param $text i32)
+    (local $remaining i32) (local $written i32)
+    (local.set $remaining (call $len (local.get $text)))
+    (loop $send
+      (i32.store (i32.const 64) (local.get $text))
+      (i32.store (i32.const 68) (local.get $remaining))
+      (call $check (call $write (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
+      (local.set $written (i32.load (i32.const 72)))
+      (call $check (i32.eqz (local.get $written)))
+      (local.set $text (i32.add (local.get $text) (local.get $written)))
+      (local.set $remaining (i32.sub (local.get $remaining) (local.get $written)))
+      (br_if $send (local.get $remaining))))
 
   ;; Launch one child. A failed child aborts the entire disk transaction.
   ;; @param mode Use 0 for WASI, 1 for main and 2 for a suite with its target.
@@ -81,7 +100,6 @@
     (i32.store (i32.const 6016) (local.get $out))
     (call $invoke (i32.const 0) (i32.const 5) (i32.const 6000)))
 
-  (data (i32.const 4550) "--report\00")
   (func $test (param $src i32) (param $out i32) (param $suite i32) (param $report i32)
     (call $check (call $same (local.get $out) (local.get $suite)))
     (call $build (local.get $src) (local.get $out))
@@ -131,9 +149,11 @@
         (call $test (i32.load (local.get $operands)) (i32.load offset=4 (local.get $operands))
           (i32.load offset=8 (local.get $operands)) (i32.load offset=12 (local.get $operands)))
         (return)))
-    (i32.store (i32.const 64) (i32.const 4340))
-    (i32.store (i32.const 68) (call $len (i32.const 4340)))
-    (drop (call $write (i32.const 2) (i32.const 64) (i32.const 1) (i32.const 72)))
+    (if (i32.and (i32.eq (local.get $argc) (i32.const 1))
+        (i32.or (call $same (local.get $command) (i32.const 4330))
+          (i32.or (call $same (local.get $command) (i32.const 4480)) (call $same (local.get $command) (i32.const 4490)))))
+      (then (call $message (i32.const 1) (i32.const 4600)) (return)))
+    (call $message (i32.const 2) (i32.const 4340))
     (call $exit (i32.const 2)))
 
   ;; Consume a byte at a time so an exec command can inherit unread stdin.

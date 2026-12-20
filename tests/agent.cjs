@@ -246,3 +246,25 @@ test('changing only a time limit does not establish a performance improvement',a
     assert.match(output,/WORKLOAD_CHANGED/);
     assert.match(output,/ACCEPTANCE_CRITERIA_CHANGED/);
 });
+
+test('explain uses only the configured MCP tool without reading local code', async () => {
+    const out=[];
+    const host={env:{WATT_MCP_PORT:'7878',WATT_MCP_TOKEN:mcp},log:s=>out.push(s),error:s=>out.push(s),
+        fetch:async(url,request)=>{
+            assert.equal(url,'http://127.0.0.1:7878/mcp');
+            if(request.method==='DELETE')return new Response(null,{status:204});
+            const msg=JSON.parse(request.body);
+            if(msg.method==='initialize')return Response.json({result:{protocolVersion:'2025-11-25'}},
+                {headers:{'Mcp-Session-Id':'session'}});
+            if(msg.method==='notifications/initialized')return new Response(null,{status:202});
+            assert.deepEqual(msg.params,{name:'explain',arguments:{path:'broken.watt',lines:'2-3',question:'What?'}});
+            return Response.json({id:2,result:{structuredContent:{explanation:'Reads the input.'}}});
+        }};
+    const args=[watt,'explain','broken.watt','--lines','2-3','--question','What?'];
+    assert.equal(await main(args,host),0);
+    assert.equal(out.pop(),'Reads the input.');
+    assert.equal(await main([...args,'--json'],host),0);
+    assert.equal(JSON.parse(out.pop()).explanation,'Reads the input.');
+    assert.equal(await main([...args,'--write'],host),2);
+    assert.equal(await main([watt,'explain'],host),2);
+});

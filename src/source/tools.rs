@@ -407,7 +407,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
     let text = match &disk {
         Some(d) => std::str::from_utf8(d.get(file)?)?.to_owned(),
-        None => fs::read_to_string(path)?,
+        None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
     };
     let tree = Tree::parse(&text)?;
     let mut view = tree.analyze(file)?;
@@ -423,6 +423,9 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         "fmt" => {
             let next = tree.formatted();
             if strict {
+                if next != text {
+                    eprintln!("Formatting would change {file}. Preview with 'watt fmt {file}' or save with --write.");
+                }
                 return Ok(u8::from(next != text));
             }
             if write {

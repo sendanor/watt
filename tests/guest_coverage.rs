@@ -422,6 +422,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             )?;
             run(&[], "  ls", 0)?;
             run(&["ls"], "", 0)?;
+            let help = run(&["help"], "", 0)?;
+            assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));
+            assert_eq!(help, run(&["--help"], "", 0)?);
+            assert_eq!(help, run(&["-h"], "", 0)?);
             run(&["run", "a"], "", 1)?;
             run(&["bad"], "", 2)?;
             run(&["test", "a", "b", "b"], "", 2)?;

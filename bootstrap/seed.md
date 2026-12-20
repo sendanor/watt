@@ -132,4 +132,6 @@ cargo --config scripts/vendor.toml build --frozen
 cargo --config scripts/vendor.toml test --frozen
 ```
 
+For the optional [host AI adapter](ai.md), run `cargo test --locked --test ai` and `scripts/agent.sh`. The latter also checks the provider bridge with synthetic credentials. Use `cargo test --locked --test ux` for help, diagnostics and disk previews.
+
 The Rust dependencies belong to C0 and its host. Generated modules need only a compatible WebAssembly host and any explicit native bindings.

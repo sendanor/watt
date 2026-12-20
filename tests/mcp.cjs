@@ -220,6 +220,9 @@ test('startup refuses missing disk and missing HTTP secret', () => {
     });
     assert.throws(() => start([]), /Usage/);
     assert.throws(() => start(['--http','0','--disk','unused']), /WATT_MCP_TOKEN/);
+    assert.throws(() => start(['--unknown']), /Invalid server options/);
+    assert.match(start(['--help']).toString(),/--allow-ai/);
+    assert.match(start(['--version']).toString(),/watt-sandbox/);
 });
 
 test('the embedded authoring agent can read an explicitly granted disk tool', async t => {
@@ -243,4 +246,42 @@ test('the embedded authoring agent can read an explicitly granted disk tool', as
     assert.equal(result.attempts[0].tool, 'read_source');
     assert.equal(result.passed, true);
     assert.equal(cli('snapshot', disk), before);
+});
+
+test('explain reads only requested lines without parsing or writing, even for broken source', async t=>{
+    const {disk,tmp,cli}=project(t);
+    const file=join(tmp,'broken.watt');
+    fs.writeFileSync(file,'private first line\n(func $broken\n  i32.add\nprivate last line');
+    cli('put',disk,'broken.watt',file);
+    const original=cli('snapshot',disk);
+    const args={path:'broken.watt',lines:'2-3',question:'Mitä tapahtuu?'};
+    const denied=await stdio(t,disk,'--execute','--write');
+    assert.match(await denied.call('explain',args,true),/permission denied/);
+    const {call}=await stdio(t,disk,'--allow-ai','echo','--ai-calls','1');
+    for (const lines of ['0','2-1','1-42','1.5','2-', '3-4x']) {
+        assert.match(await call('explain',{...args,lines},true),/line range/);
+    }
+    await call('explain',{...args,question:'x'.repeat(8193)},true);
+    await call('explain',{...args,question:token},true);
+    await call('explain',{...args,path:'../outside.watt'},true);
+    await call('explain',{...args,provider:'openai'},true);
+    const result=await call('explain',args);
+    assert.equal(result.lines,'2-3');
+    assert.equal(result.path,args.path);
+    assert.equal(result.revision,JSON.parse(original).revision);
+    assert.match(result.explanation,/Mitä tapahtuu/);
+    assert.match(result.explanation,/i32.add/);
+    assert(!result.explanation.includes('private'));
+    assert.match(await call('explain',args,true),/exhausted/);
+    assert.equal(cli('snapshot',disk),original);
+    const child=server(t,disk,'--http','0','--allow-ai','echo');
+    const [banner]=await once(child.stderr,'data');
+    const {port}=new URL(banner.toString().trim().split(' ').at(-1));
+    const explain=(...params)=>execFileSync(watt,['explain',args.path,...params],{
+        encoding:'utf8',env:{...process.env,WATT_MCP_PORT:port,WATT_MCP_TOKEN:token}});
+    assert.match(explain(),/private first line/);
+    const line=JSON.parse(explain('--lines','3','--json','--mcp-port',port));
+    assert.equal(line.lines,'3-3');
+    assert(!line.explanation.includes('broken'));
+    assert.equal(cli('snapshot',disk),original);
 });

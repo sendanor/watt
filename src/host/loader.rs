@@ -60,13 +60,18 @@ fn arguments(bytes: &[u8], argc: u32, argv: u32) -> Result<Vec<String>> {
 fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> Result<u32> {
     let memory = memory(&mut caller)?;
     let args = arguments(memory.data(&caller), argc, argv)?;
-    let mount = caller.data_mut().mount.as_mut().context("missing disk")?;
+    let state = caller.data_mut();
+    let mount = state.mount.as_mut().context("missing disk")?;
     ensure!(mount.launches < 32, "shell launch limit exceeded");
     mount.launches += 1;
     let module = std::path::Path::new(&args[0]);
     let path = crate::module_name(module)?;
     match (mode, &args[1..]) {
         (0, child_args) => {
+            let grant = state
+                .ai
+                .as_ref()
+                .and_then(|g| g.for_child(path, &mount.disk));
             // A successful child replaces the in-memory snapshot. Only the
             // outermost successful shell can publish to the native disk.
             let (status, child) = execute(
@@ -74,6 +79,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 child_args,
                 Workspace::Image(mount.disk.clone()),
                 Role::Child,
+                grant,
             )?;
             if status == 0 {
                 mount.disk = child.context("missing child disk")?.disk;

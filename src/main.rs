@@ -3,6 +3,7 @@
 mod compiler;
 mod disk;
 mod disk_wasi;
+mod help;
 mod host;
 mod measure;
 mod proof;
@@ -14,56 +15,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-const HELP: &str = "WATT seed compiler (C0)
-
-  watt doc SOURCE [--format markdown|json|tasks] [--external FILE] [--strict]
-  watt lint SOURCE [--json] [--strict]
-  watt fmt SOURCE [--check | --write]
-  watt query SOURCE [--symbol NAME] [--select QUERY]
-  watt patch SOURCE PATCH.json [--write] [--json]
-  watt tool PROGRAM.wasm SOURCE [--disk DISK] [--write]
-  watt expand SOURCE [--unfused] [--json]
-  watt repl
-  watt lsp
-  watt review SOURCE
-  watt index FILE... [--root DIR] [--json]
-  watt generate TASK --output FILE --suite CHECKS [--use LIB] [--claims SPEC]
-  watt optimize FILE --suite CHECKS --benchmark SUITE [--claims SPEC]
-  Both accept --mock FILE or --openai MODEL, --write, --root DIR and --json.
-  watt optimize --target cpu --baseline REPORT --mock-candidates FILE
-  watt bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--seed N]
-  watt bench SOURCE --emit-wasm -o HARNESS.wasm
-  watt bench SUITE --target MODULE [--max-ns N] [--baseline REPORT] [--baseline-target MODULE]
-  watt bench --recheck REPORT --max-ns N
-  watt profile SOURCE [--invoke main] [--iterations N] [--pprof FILE] [--no-sampling]
-  Measurement commands also accept --json, --report FILE and --root DIR.
-  watt check SOURCE
-  watt prove SOURCE|MODULE [--claims SPEC] [--scope ir|wasm] -o CERTIFICATE
-  watt verify SOURCE|MODULE [--claims SPEC] [--certificate FILE] [--scope ir|wasm]
-  watt build SOURCE -o MODULE.wasm [--require-verified --certificate FILE [--claims SPEC]]
-  Proof commands also accept --json, --report FILE and --compare REPORT.
-  watt run [--disk DISK] MODULE [--invoke main]
-  watt run --shell --disk DISK SHELL.wasm -- [ARGS...]
-  watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm -- [ARGS...]
-  watt test SOURCE [--suite FILE] [--coverage] [--target MODULE] [--report FILE]
-  watt test TESTS.watt --impl MODULE
-  watt test --emit-wasm SOURCE -o SUITE.wasm [--report FILE] [--compare OLD]
-  watt test [--disk DISK] SUITE.wasm --target MODULE
-  watt disk create [--dir] DISK [HOST_FILE...]
-  watt disk snapshot DISK
-  watt disk put DISK GUEST_PATH HOST_FILE [--revision SHA256]
-  watt disk list DISK
-  watt disk cat DISK GUEST_PATH
-
-DISK is an image or a directory initialized with disk create --dir.
-Directory disks store /home paths as ordinary files under DISK/files/.
-MODULE accepts .wat, .watt or .wasm. Use --root DIR to set the workspace
-for source imports (default: current directory). WASI has no filesystem
-access unless --root or --disk grants /home. With --disk, modules must
-be .wasm files on the disk. WASI returns the guest
-exit status. For other commands, exit 1 means a failed
-expectation. Exit 2 means a build, setup or execution error.";
 
 fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("read {}", path.display()))
@@ -103,19 +54,22 @@ fn module_name(path: &Path) -> Result<&str> {
 }
 
 fn cli() -> Result<u8> {
-    let mut args = env::args().skip(1);
-    let command = args.next().unwrap_or_default();
-    if matches!(command.as_str(), "" | "-h" | "--help") {
-        println!("{HELP}");
+    let args: Vec<_> = env::args().skip(1).collect();
+    if help::show(&args)? {
         return Ok(0);
     }
+    let mut args = args.into_iter();
+    let command = args.next().context("missing command")?;
     if matches!(
         command.as_str(),
         "doc" | "lint" | "fmt" | "query" | "patch" | "tool" | "expand" | "repl" | "lsp"
     ) {
         return source::tools::cli(&command, args.collect());
     }
-    if matches!(command.as_str(), "index" | "generate" | "optimize") {
+    if matches!(
+        command.as_str(),
+        "index" | "generate" | "optimize" | "explain"
+    ) {
         // Bundle the trusted adapter. Never resolve a script from the project.
         // Ordinary builds and guest programs never start this optional host.
         let status = std::process::Command::new("node")
@@ -148,6 +102,8 @@ fn cli() -> Result<u8> {
     let mut root = None;
     let mut wasi = false;
     let mut shell = false;
+    let mut ai = None;
+    let mut ai_command = None;
     let mut guest_args = Vec::new();
     let mut output = None;
     let mut target = None;
@@ -197,6 +153,10 @@ fn cli() -> Result<u8> {
             }
             "--root" => root = Some(PathBuf::from(value()?)),
             "--wasi" if command == "run" && !wasi => wasi = true,
+            "--allow-ai" if command == "run" && ai.is_none() => ai = Some(value()?),
+            "--ai-command" if command == "run" && ai_command.is_none() => {
+                ai_command = Some(value()?)
+            }
             "--shell" if command == "run" && !wasi => {
                 shell = true;
                 wasi = true;
@@ -222,10 +182,18 @@ fn cli() -> Result<u8> {
                 compare = Some(PathBuf::from(value()?))
             }
             _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
-            _ => bail!("unexpected argument {arg:?}\n{HELP}"),
+            _ => bail!("unexpected argument {arg:?} for watt {command}"),
         }
     }
     let path = input.context("missing input file")?;
+    ensure!(
+        ai_command.is_none() || (shell && ai.is_some()),
+        "--ai-command requires --shell and --allow-ai"
+    );
+    ensure!(
+        ai.is_none() || (wasi && root.is_none()),
+        "--allow-ai requires --wasi or --shell without --root"
+    );
     ensure!(
         image.is_none() || root.is_none(),
         "cannot combine --root and --disk"
@@ -240,7 +208,7 @@ fn cli() -> Result<u8> {
             Some(image) => host::Workspace::Image(disk::Disk::open(&image)?),
             None => host::Workspace::Host(root.as_deref()),
         };
-        return host::command(&path, &guest_args, workspace, shell);
+        return host::command(&path, &guest_args, workspace, shell, ai, ai_command);
     }
     if let Some(image) = image {
         ensure!(
@@ -319,7 +287,8 @@ fn cli() -> Result<u8> {
             "{}",
             host::run(&load(&path, &root)?, invoke.as_deref().unwrap_or("main"))?
         ),
-        "test" => {
+        _ => {
+            ensure!(command == "test", "unknown command {command:?}");
             return suite::command::Options {
                 emit,
                 output,
@@ -329,9 +298,8 @@ fn cli() -> Result<u8> {
                 coverage,
                 target,
             }
-            .run(&path, &root)
+            .run(&path, &root);
         }
-        _ => bail!("unknown command {command:?}\n{HELP}"),
     }
     Ok(0)
 }
@@ -341,6 +309,9 @@ fn main() -> ExitCode {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
             eprintln!("error: {error:#}");
+            if let Some(command) = env::args().nth(1).filter(|s| help::known(s)) {
+                eprintln!("Try 'watt {command} --help' for usage and an example.");
+            }
             ExitCode::from(2)
         }
     }

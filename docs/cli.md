@@ -1,0 +1,59 @@
+# Find a command and preview a disk change
+
+Start at the repository root after [building WATT](../bootstrap/seed.md#build-c0). Set `watt=target/debug/watt` or put that directory on your PATH. The examples below use the latter.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+watt --version
+watt --help
+watt help disk
+watt disk put --help
+```
+
+Help and version work without a project, credentials or a running server. Use `watt help COMMAND` or `watt COMMAND -h`. The virtual shell accepts `help`. For the MCP server run `node scripts/mcp/server.cjs --help`.
+
+## Make one change
+
+Choose an unused disk name. This example creates an image in the build directory.
+
+```sh
+watt disk create target/guide.wdisk
+watt disk list target/guide.wdisk --json
+```
+
+An empty disk returns `[]` and exits 0. If the disk cannot be opened, the diagnostic goes to stderr and the command exits 2.
+
+```sh
+watt disk put target/guide.wdisk /home/demo.wat examples/hello.wat --dry-run
+```
+
+Look for `Create`, the guest path, the size change in bytes and `No changes saved`. To require the same disk state, append `--revision` and the printed digest to the write command.
+
+```sh
+watt disk put target/guide.wdisk /home/demo.wat examples/hello.wat
+watt disk list target/guide.wdisk --json
+watt disk cat target/guide.wdisk /home/demo.wat
+watt disk put target/guide.wdisk /home/demo.wat examples/hello.wat --dry-run
+```
+
+The list now returns `["/home/demo.wat"]`. The last preview says `Unchanged`. A different file at that path gives `Replace`. An unguarded write replaces the current file. A stale revision prevents a write. Review a new preview before retrying. The preview checks the path, contents, quota and revision in memory. Publication also requires permission to write on the host.
+
+## Recover from an error
+
+```text
+$ watt buidl
+error: unknown command "buidl". Did you mean 'watt build'? See 'watt build --help'.
+$ watt build examples/hello.wat -o target/hello.wasm
+$ watt run target/hello.wasm
+42
+```
+
+The suggestion never executes. If formatting fails a check, run `watt fmt FILE` to see the proposed source, then `watt fmt FILE --write` to save. The [editing tools](../bootstrap/source-tools.md) also preview edits before writing. To ask about incomplete source, use [explain](../bootstrap/mcp.md#explain-code-without-compiling-it) on a configured disk.
+
+## Use the output in a script
+
+- Read results from stdout and diagnostics from stderr. WATT adds no terminal color codes. Program output and raw files may contain arbitrary bytes.
+- `disk list` prints one full guest path per line. With `--json` it prints an array of the same strings sorted by path in UTF-8 byte order. A listed path works with `disk cat` and `disk put`.
+- `disk snapshot` returns JSON with a string `revision` and an array `files` of relative path and source text pairs. It includes WAT and WATT source. Keep snapshots private.
+- Exit 0 means success. Exit 1 indicates a negative result such as a formatting difference, failed test or missed coverage limit. Exit 2 indicates incorrect usage, setup or execution failure. WASI returns the command's own status.
+- Pass arguments to a guest after `--`. For example, `watt run --shell --disk my-disk shell.wasm -- --help` prints the guest shell's help.

@@ -29,6 +29,7 @@ target/debug/watt run --shell --disk my-disk shell.wasm -- cp src/main.watt "bac
 
 | Command | Effect |
 | --- | --- |
+| `help`, `-h`, `--help` | Show shell commands on stdout and continue the session. |
 | `ls` | Print all relative file names in byte order. |
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
@@ -42,6 +43,8 @@ target/debug/watt run --shell --disk my-disk shell.wasm -- cp src/main.watt "bac
 Use relative paths for shell commands. Each shell invocation is one transaction. A successful child updates the shell's working copy. A failing command stops the supplied shell, discarding changes from that entire session. Exit 1 indicates a failed expectation, exit 2 a usage, validation or runtime error. A child can return another status. Stream output is immediate. The shell can overwrite programs, including itself. Keep a clean copy of trusted tools.
 
 ## Git and ordinary files
+
+Use [the CLI walkthrough](../docs/cli.md) to list paths as JSON, preview a replacement with `disk put --dry-run` and apply it against a specific revision.
 
 `watt disk create --dir DIR [HOST_FILE...]` creates a dedicated root. Omit `--dir` to create a binary image. Creation requires a new path and imports regular files by basename. Use the same CLI for both formats.
 
@@ -89,14 +92,16 @@ Both backends use relative, case-sensitive UTF-8 paths up to 512 bytes. Empty co
 
 Use the [compiler command profile](README.md#limits-and-host-boundary) for plain WASI commands. The disk adapter supplies fd 3 at `/home`, with the two preopen queries, relative `path_open`, `fd_read`, `fd_write` and `fd_close`. It supports read and write rights, creation, exclusive creation and truncation. Each command has up to 64 open file handles. Transfers accept at most 1,024 vectors and use up to 64 KiB from the first nonempty vector. Guests must resume partial transfers. Disk commands share an 8 MiB stdout and stderr allowance per invocation.
 
-The loader requires `run --shell --disk DISK`. It accepts validated disk binaries only. Standard WASI mode cannot request the loader. No native command, network, host directory, external assembler or nested shell capability is provided.
+The loader requires `run --shell --disk DISK`. It accepts validated disk binaries only. Standard WASI mode cannot request the loader. No native command, network socket, host directory, external assembler or nested shell capability is provided.
+
+An optional [host text request](ai.md#use-the-virtual-shell) requires both `--allow-ai PROVIDER` and `--ai-command CHILD.wasm` in shell mode. Only that exact child at its original revision can import `watt_ai_v1.generate`. All launches share one call. Grant it only on disks whose contents you are willing to send. There is no disk format change.
 
 | Import | Contract |
 | --- | --- |
 | `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. The first string names the module. Mode 0 runs a command. Mode 1 takes only the module and prints its pure main result. Mode 2 takes suite and target paths. Bad requests trap. |
 | `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based file name into a 512-byte guest buffer without a terminator. Return zero at the end. |
 
-Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
+Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
 
 ## Offline acceptance
 

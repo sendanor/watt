@@ -14,6 +14,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::preview1;
 
+mod ai;
 mod loader;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -25,6 +26,7 @@ enum Role {
 }
 
 pub struct Command {
+    ai: Option<ai::Grant>,
     wasi: preview1::WasiP1Ctx,
     limits: StoreLimits,
     pub mount: Option<Mount>,
@@ -241,9 +243,14 @@ pub fn command(
     args: &[String],
     workspace: Workspace<'_>,
     shell: bool,
+    provider: Option<String>,
+    child: Option<String>,
 ) -> Result<u8> {
     let role = if shell { Role::Shell } else { Role::Plain };
-    let (status, mount) = execute(path, args, workspace, role)?;
+    let grant = provider
+        .map(|p| ai::Grant::new(p, &workspace, shell, child))
+        .transpose()?;
+    let (status, mount) = execute(path, args, workspace, role, grant)?;
     if status == 0 {
         if let Some(mount) = mount {
             mount.disk.publish()?;
@@ -280,6 +287,7 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
             &args,
             Workspace::Image(disk),
             Role::Checker,
+            None,
         )?;
         let mount = mount.context("missing compiler disk")?;
         ensure!(
@@ -323,6 +331,7 @@ fn execute(
     args: &[String],
     workspace: Workspace<'_>,
     role: Role,
+    grant: Option<ai::Grant>,
 ) -> Result<(u8, Option<Mount>)> {
     use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
     let engine = Engine::new(Config::new().consume_fuel(true).epoch_interruption(true))?;
@@ -349,9 +358,11 @@ fn execute(
             (module, Some(mount))
         }
     };
+    let allow_ai = grant.is_some() && role != Role::Shell;
     for import in module.imports() {
         ensure!(
             loader::allows(role, import.module(), import.name())
+                || (allow_ai && import.module() == ai::ABI && import.name() == "generate")
                 || import.module() == "wasi_snapshot_preview1"
                     && matches!(
                         import.name(),
@@ -382,6 +393,7 @@ fn execute(
     let mut store = Store::new(
         &engine,
         Command {
+            ai: grant,
             wasi: builder.build_p1(),
             limits: limits(),
             mount,
@@ -391,15 +403,18 @@ fn execute(
     // Reassembling the entire compiler needs more fuel than a scalar test.
     store.set_fuel(500_000_000)?;
     let mut linker = wasmtime::Linker::new(&engine);
+    if allow_ai {
+        linker.func_wrap(ai::ABI, "generate", ai::generate)?;
+    }
     preview1::add_to_linker_sync(&mut linker, |state: &mut Command| &mut state.wasi)?;
     if store.data().mount.is_some() {
         crate::disk_wasi::install(&mut linker)?;
         loader::install(&mut linker, role)?;
     }
-    // Interrupt guest execution after 30 seconds. Dropping the sender on
-    // return wakes the timer immediately. Blocking host I/O is outside Wasm.
+    // Include the single provider wait in both the shell and child deadline.
+    let seconds = if store.data().ai.is_some() { 125 } else { 30 };
     store.set_epoch_deadline(1);
-    let _cancel = start_timer(&engine, std::time::Duration::from_secs(30))?;
+    let _cancel = start_timer(&engine, std::time::Duration::from_secs(seconds))?;
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
     let status = match start.call(&mut store, ()) {

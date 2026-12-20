@@ -32,6 +32,8 @@ target/debug/watt test examples/square/square.watt
 
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
+Run `target/debug/watt --help` to find a command. Try `target/debug/watt help test` or `target/debug/watt disk put --help` for examples. The [CLI guide](docs/cli.md) walks through a safe first edit and shows how to use the output in scripts.
+
 ## Catch mixed-up IDs
 
 A user ID and a file ID can both fit in an `i32`. Declare them as distinct types to catch a mix-up before running your program.
@@ -140,7 +142,26 @@ scripts/workspace.sh --dir my-disk
 node scripts/mcp/server.cjs --disk my-disk
 ```
 
-Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs. The client supplies the model. The MCP server needs no model API key.
+Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs. These tools need no model API key.
+
+## Ask about unfinished code
+
+With [explanations enabled on your MCP server](bootstrap/mcp.md#explain-code-without-compiling-it), ask about selected lines on its disk. The command works even when the file cannot compile.
+
+```sh
+target/debug/watt explain src/main.watt --lines 2-5 --question "Where does add come from?"
+```
+
+WATT sends the excerpt and question to the configured provider. It leaves the source alone. The server owner can choose a Codex login, the OpenAI API or a local echo for testing.
+
+Wasm programs can also [ask for text through the host](bootstrap/ai.md). To try the buffer exchange offline with Node.js 24, run the [example](examples/ask.watt).
+
+```sh
+target/debug/watt build examples/ask.watt -o target/ask.wasm
+printf 'Hello\n' | target/debug/watt run --wasi --allow-ai echo target/ask.wasm
+```
+
+Expect `Hello`. The program gets one request. Credentials stay on the host.
 
 ## Explore the tools
 

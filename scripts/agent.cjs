@@ -295,6 +295,10 @@ async function tool(o,host,action) {
         && ['list_files','read_source'].includes(name),'MCP_DENIED');
     assert(args && Object.keys(args).length===(name==='list_files'?0:1)
         && (name!=='read_source'||typeof args.path==='string'),'Invalid tool arguments');
+    return mcp(host,port,name,args);
+}
+
+async function mcp(host,port,name,args) {
     const version='2025-11-25';
     const headers={Accept:'application/json, text/event-stream'};
     const send=(message,method)=>request(host.fetch,'http://127.0.0.1:'+port+'/mcp',host.env.WATT_MCP_TOKEN,
@@ -313,6 +317,25 @@ async function tool(o,host,action) {
     } finally {
         await send(undefined,'DELETE');
     }
+}
+
+// Only an explicit user command may request a paid explanation. Generated
+// actions still go through the two-tool allowlist in tool().
+async function explain(argv,host) {
+    const {values,positionals}=parseArgs({args:argv,allowPositionals:true,options:{
+        'mcp-port':{type:'string'},lines:{type:'string'},question:{type:'string'},json:{type:'boolean'}
+    }});
+    const port=Number(values['mcp-port']??host.env.WATT_MCP_PORT);
+    assert(Number.isInteger(port)&&port>0&&port<=65535&&positionals.length===1,
+        'Expected one source path and --mcp-port or WATT_MCP_PORT');
+    assert(host.env.WATT_MCP_TOKEN,'Set WATT_MCP_TOKEN for the selected MCP server.');
+    const result=await mcp(host,port,'explain',{
+        path:positionals[0],lines:values.lines,question:values.question
+    });
+    assert(typeof result?.explanation==='string','Missing explanation');
+    // Keep untrusted terminal control codes out of the human-readable view.
+    host.log(protect(values.json?JSON.stringify(result):result.explanation.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,''),host.env));
+    return 0;
 }
 
 function checkpoint(o,key) {
@@ -441,6 +464,7 @@ async function main([watt,...argv],host={fetch:globalThis.fetch,env:process.env,
     let dir;
     try {
         protect(JSON.stringify(argv),host.env);
+        if (argv[0]==='explain') return await explain(argv.slice(1),host);
         const o=options(argv);
         dir=fs.mkdtempSync(path.join(tmpdir(),'watt-agent-'));
         const w=workspace(watt,dir);
@@ -451,6 +475,7 @@ async function main([watt,...argv],host={fetch:globalThis.fetch,env:process.env,
     } catch (error) {
         // Avoid echoing raw provider and parser errors that can quote payloads.
         host.error(error instanceof SyntaxError ? 'Malformed JSON' : error.message);
+        if (argv[0]==='explain') host.error("Check the MCP disk path, lines and server --allow-ai grant. Try 'watt explain --help'.");
         return 2;
     } finally {
         if (dir) fs.rmSync(dir,{recursive:true,force:true});

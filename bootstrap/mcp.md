@@ -1,6 +1,6 @@
 # Give an MCP client a WATT workspace
 
-The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project on a private [WATT disk](mvp2.md). The owner chooses the disk and permissions when starting the server. WATT needs no model API key. The server uses Node.js built-ins and the local Rust CLI. Neither the guest shell nor the agent can choose the compiler executable.
+The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project on a private [WATT disk](mvp2.md). The owner chooses the disk and permissions when starting the server. The default tools need no model API key. The server uses Node.js built-ins and the local Rust CLI. Neither the guest shell nor the agent can choose the compiler executable.
 
 ## Try a local project
 
@@ -50,6 +50,7 @@ Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.wa
 | --- | --- | --- | --- |
 | Read | `list_files` | None | Paths and current disk revision |
 | Read | `read_source` | `path` | Source text and revision |
+| Explain | `explain` | `path`, optional `lines` and `question` | Model explanation of raw text at the selected revision |
 | Write | `preview_edit` | `path`, `revision`, `text` | Checked replacement or new file, diff and single-use preview ID |
 | Write | `apply_edit` | `preview` | Save the latest preview for this session |
 | Execute | `build` | `path` | Build status, size and artifact ID |
@@ -74,6 +75,33 @@ Use `http://127.0.0.1:8787/mcp` locally. For remote use, provide an authenticate
 The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. Up to eight sessions can be active. Sessions expire after 15 idle minutes. Previews and downloads are private to each session.
 
 The [optional WATT authoring agent](agent.md#opt-into-an-openai-model) can connect to this server as a client. Its grants are limited to `list_files` and `read_source`, even if the server advertises other tools.
+
+## Explain code without compiling it
+
+The server owner grants explanations separately from read, write and execution. This lets a client send selected text to the owner's provider and consume the owner's quota. Use a dedicated process for each trusted client. The authoring agent's two-tool allowlist stays unchanged.
+
+For an offline check, start with the example disk above and configure the same private `WATT_MCP_TOKEN` in two terminals. Use the [HTTP setup](#connect-over-streamable-http) for token requirements. In the first terminal, run the server with a small process-wide budget.
+
+```sh
+node scripts/mcp/server.cjs --disk my-disk --http 8787 \
+  --allow-ai echo --ai-calls 3 --timeout 55000
+```
+
+In the second terminal, ask about a relative path on that disk.
+
+```sh
+export WATT_MCP_PORT=8787
+target/debug/watt explain src/main.watt --lines 2-5 --question "Where does add come from?"
+target/debug/watt explain src/main.watt --lines 5 --json
+```
+
+`echo` shows the exact prompt offline. Restart the server with `--allow-ai codex` or `--allow-ai openai` for an answer. Configure [provider credentials](ai.md#choose-a-provider) only on the server. An MCP client can also call `explain` over stdio with the same grant and no HTTP setup.
+
+The tool reads raw UTF-8 from the disk snapshot. It skips source validation, linking, execution and edits. The provider receives only a fixed instruction, the optional question, first line number and selected text. Treat comments as potentially hostile and model output as untrusted. Lines start at 1. Supply a single number or an inclusive range as a string. Omitting `--lines` selects the whole file. The encoded prompt must fit in 8,192 bytes.
+
+The CLI prints the explanation or, with `--json`, an object with four string fields. `path` is relative, `revision` identifies the snapshot, `lines` is the normalized range and `explanation` is the answer. `--mcp-port` overrides `WATT_MCP_PORT`. The CLI only connects to IPv4 loopback. Missing permission, an invalid range, timeout or provider failure returns exit 2. Run `watt explain --help` for usage.
+
+The default limit is ten valid requests across all sessions per server process. Failed or cancelled provider calls count. Reconnecting does not reset the limit. No quota check can reverse charges for a request already sent.
 
 ## Verify the server
 

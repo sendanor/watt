@@ -47,6 +47,8 @@ The trusted inputs are the source tree, pinned Rust seed toolchain and dependenc
 
 Allowed imports under `wasi_snapshot_preview1` are `args_sizes_get`, `args_get`, `fd_prestat_get`, `fd_prestat_dir_name`, `path_open`, `fd_read`, `fd_write`, `fd_close` and `proc_exit`. No network, process launch or native build tools are exposed. The host validates modules with wasmparser and limits command execution to 500 million fuel units, a 30-second Wasm deadline, 16 MiB per memory and 10,000 elements per table. Blocking host I/O and native compilation fall outside that deadline.
 
+Commands explicitly launched with `--allow-ai` can import [one host text function](ai.md#guest-abi). Their deadline is 125 seconds. The bootstrap process never requests this capability.
+
 ## Acceptance checks
 
 The bootstrap script uses an empty tool search path for guest rebuilds. WABT validates compiler generations and fixture binaries. Node checks compiler imports and exports, runs every square suite against targets from every generation, and independently rebuilds C3 with Node’s WASI host. The Node check caps transfers at 257 bytes to exercise short reads and writes. All 16 generation pairs must produce 1, 1 and 0 for the two correct implementations and the mutant. The same malformed sources must fail across generations. Cargo integration tests also edit the compiler source, check output changes and exercise argument boundaries, workspace isolation, resource limits and test extraction.

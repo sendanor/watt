@@ -295,22 +295,55 @@ pub fn cli(args: &[String]) -> Result<()> {
             serde_json::to_writer(io::stdout().lock(), &snapshot).context("write disk snapshot")
         }
         [op, path, name, file, options @ ..] if op == "put" => {
+            ensure!(!file.starts_with("--"), "missing host file before {file}");
             let mut disk = Disk::open(Path::new(path))?;
-            if !options.is_empty() {
-                let [flag, expected] = options else {
-                    bail!("expected --revision SHA256");
-                };
-                ensure!(
-                    flag == "--revision" && *expected == disk.revision()?,
-                    "stale or invalid disk revision"
-                );
+            let mut preview = false;
+            let mut revision = None;
+            let mut args = options.iter();
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--dry-run" if !preview => preview = true,
+                    "--revision" if revision.is_none() => {
+                        revision = Some(args.next().context("expected --revision SHA256")?);
+                    }
+                    _ => bail!("expected --revision SHA256 or --dry-run"),
+                }
             }
-            disk.insert(relative(name)?, read_limited(Path::new(file), MAX_FILE)?)?;
+            let current = disk.revision()?;
+            ensure!(
+                revision.is_none_or(|r| *r == current),
+                "stale or invalid disk revision"
+            );
+            let name = relative(name)?;
+            let data = read_limited(Path::new(file), MAX_FILE)?;
+            let old = disk.files.get(name);
+            let action = match old {
+                None => "Create",
+                Some(bytes) if bytes == &data => "Unchanged",
+                Some(_) => "Replace",
+            };
+            let before = old.map_or(0, Vec::len);
+            let after = data.len();
+            disk.insert(name, data)?;
+            if preview {
+                println!("{action} /home/{name}  {before} -> {after} bytes\nNo changes saved. Recheck with --revision {current}");
+                return Ok(());
+            }
             disk.publish()
         }
-        [op, path] if op == "list" => {
-            for name in Disk::open(Path::new(path))?.files.keys() {
-                println!("/home/{name}");
+        [op, path, options @ ..] if op == "list" => {
+            ensure!(
+                options.is_empty() || options == ["--json"],
+                "expected watt disk list DISK [--json]"
+            );
+            let disk = Disk::open(Path::new(path))?;
+            let paths = disk.files.keys().map(|name| format!("/home/{name}"));
+            if options.is_empty() {
+                for path in paths {
+                    println!("{path}");
+                }
+            } else {
+                println!("{}", serde_json::to_string(&paths.collect::<Vec<_>>())?);
             }
             Ok(())
         }
@@ -318,7 +351,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             io::stdout().write_all(Disk::open(Path::new(path))?.get(name)?)?;
             Ok(())
         }
-        _ => bail!("expected disk create, put, list or cat (see watt --help)"),
+        _ => bail!("expected disk create, put, list, snapshot or cat (see watt disk --help)"),
     }
 }
 

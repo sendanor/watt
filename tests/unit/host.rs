@@ -36,6 +36,7 @@ fn file_adapter_fails_closed_without_memory_or_mount() -> Result<()> {
         let mut store = Store::new(
             &engine,
             Command {
+                ai: None,
                 wasi: wasmtime_wasi::WasiCtxBuilder::new().build_p1(),
                 limits: limits(),
                 mount: mounted.then(|| Mount::new(Disk::new(std::path::Path::new("unused")))),

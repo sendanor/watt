@@ -110,20 +110,58 @@ function http(config, port) {
     server.listen(port, '127.0.0.1', () => console.error('WATT MCP listening at http://127.0.0.1:' + server.address().port + '/mcp'));
 }
 
-const {values} = parseArgs({options: {
-    disk: {type: 'string'}, write: {type: 'boolean'}, execute: {type: 'boolean'},
-    http: {type: 'string'}, timeout: {type: 'string', default: '10000'},
-}});
-const timeout = Number(values.timeout);
-if (!values.disk || !Number.isInteger(timeout) || timeout < 1 || timeout > 60000) {
-    throw new Error('Usage: node scripts/mcp/server.cjs --disk DISK [--write] [--execute] [--http PORT] [--timeout MS]');
+function start() {
+    const {values} = parseArgs({options: {
+        help: {type:'boolean',short:'h'}, version: {type:'boolean',short:'V'},
+        'allow-ai': {type: 'string'}, 'ai-calls': {type: 'string', default: '10'},
+        disk: {type: 'string'}, write: {type: 'boolean'}, execute: {type: 'boolean'},
+        http: {type: 'string'}, timeout: {type: 'string', default: '10000'},
+    }});
+    if (values.help) {
+        console.log(`Serve one WATT disk over MCP. Default access is read-only over stdio.
+
+Usage
+  node scripts/mcp/server.cjs --disk DISK [OPTIONS]
+
+Options
+  --write               Preview and commit checked edits
+  --execute             Build, test and run pure modules
+  --allow-ai PROVIDER   Enable explain with echo (offline), openai or codex
+  --ai-calls N          Limit explanations across sessions (default 10)
+  --http PORT           Listen on loopback. Requires WATT_MCP_TOKEN.
+  --timeout MS          Per tool, 1 to 60000 (default 10000)
+
+Example
+  node scripts/mcp/server.cjs --disk my-disk`);
+        return;
+    }
+    if (values.version) {
+        console.log('watt-sandbox 0.1.0');
+        return;
+    }
+    const timeout = Number(values.timeout);
+    const provider = values['allow-ai'], calls = Number(values['ai-calls']);
+    if (!values.disk || !Number.isInteger(timeout) || timeout < 1 || timeout > 60000
+        || ![undefined,'echo','codex','openai'].includes(provider)
+        || !Number.isSafeInteger(calls) || calls < 1) {
+        throw new Error('Usage: node scripts/mcp/server.cjs --disk DISK [OPTIONS]');
+    }
+    const permissions = new Set(['read']);
+    if (values.write) permissions.add('write');
+    if (values.execute) permissions.add('execute');
+    if (provider) permissions.add('explain');
+    const config = {
+        disk: resolve(values.disk), watt: resolve(process.env.WATT || 'target/debug/watt'),
+        timeout, permissions, provider, calls,
+    };
+    if (values.http === undefined) stdio(config);
+    else http(config, Number(values.http));
 }
-const permissions = new Set(['read']);
-if (values.write) permissions.add('write');
-if (values.execute) permissions.add('execute');
-const config = {
-    disk: resolve(values.disk), watt: resolve(process.env.WATT || 'target/debug/watt'),
-    timeout, permissions,
-};
-if (values.http === undefined) stdio(config);
-else http(config, Number(values.http));
+
+try {
+    start();
+} catch (error) {
+    console.error(error.code ? 'Invalid server options.' : error.message);
+    console.error('Try node scripts/mcp/server.cjs --help for an example.');
+    process.exitCode = 2;
+}

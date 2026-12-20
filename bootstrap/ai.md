@@ -1,0 +1,75 @@
+# Ask a model from a Wasm command
+
+Use the [example command](../examples/ask.watt) to send one line of UTF-8 text and print the reply. The host chooses the service and handles authentication. The guest gets a single function. There is no HTTP listener for guest calls.
+
+## Try it offline
+
+Build the [CLI](seed.md#build-c0) and put Node.js 24 on the host's trusted PATH.
+
+```sh
+watt=target/debug/watt
+"$watt" build examples/ask.watt -o target/ask.wasm
+printf 'What is 6 times 7?\n' | "$watt" run --wasi --allow-ai echo target/ask.wasm
+```
+
+Expect the original question. `echo` checks the entire buffer exchange without contacting a model. Omit `--allow-ai echo` to see the host reject the import.
+
+## Choose a provider
+
+| Host grant | Setup | What receives the prompt |
+| --- | --- | --- |
+| `--allow-ai echo` | No credentials | Local echo adapter |
+| `--allow-ai codex` | Install the Codex CLI. Run `codex login` with ChatGPT on the host. Check `codex login status`. | A fresh Codex App Server turn using the signed-in account |
+| `--allow-ai openai` | Supply `OPENAI_API_KEY` from the host secret manager and set `WATT_MODEL` to a Responses model ID. | OpenAI Responses API |
+
+Only use a live provider with inputs you may send. A model call can consume account quota or incur charges. The call limit counts attempts, not tokens or money. The host never retries or switches providers. Set provider-side limits appropriate to the account.
+
+For example, after signing in to Codex, run this from the repository root.
+
+```sh
+printf 'What is 6 times 7?\n' | target/debug/watt run --wasi --allow-ai codex target/ask.wasm
+```
+
+[Codex App Server](https://developers.openai.com/codex/app-server) uses private stdio pipes and a temporary working directory. Codex manages its [own login](https://developers.openai.com/codex/auth). WATT checks the account type and requests an ephemeral thread with `isolatedDynamicTools`, no tools, no environments, no approvals and a read-only sandbox without network access for tools. Before sending the prompt it checks the server's isolation acknowledgement, sandbox policy and absence of inherited instruction sources. The host rejects server requests and only returns the completed answer for the matching thread and turn. Leave `WATT_MODEL` unset for the Codex default. An API-key login is rejected in this mode.
+
+Isolation uses an experimental protocol feature. The startup handshake was checked with Codex CLI 0.179.0. A server that omits the acknowledgement cannot receive the prompt. Trust the installed executables, account, provider configuration and host. Use a dedicated Codex profile for a shared service. An ephemeral thread does not guarantee that the host or provider retains no logs.
+
+The direct [OpenAI text adapter](https://developers.openai.com/api/docs/guides/text) posts to `https://api.openai.com/v1/responses` with `store: false`, a 1,024 output-token limit and redirects disabled. Only this backend receives the API key. The Rust host passes it to the embedded Node adapter via a private input pipe. It never appears in guest arguments, guest environment or virtual disk. Keep credentials out of prompts and mounted files. The adapter returns completed assistant text and suppresses raw provider errors.
+
+## Use the virtual shell
+
+Start with a [development disk](mvp2.md#start-a-workspace) named `my-disk`. Build the program before granting the capability.
+
+```sh
+watt=target/debug/watt
+"$watt" disk put my-disk ask.watt examples/ask.watt
+"$watt" run --shell --disk my-disk shell.wasm -- build ask.watt ask.wasm
+printf 'Hello\n' | "$watt" run --shell --disk my-disk \
+  --allow-ai echo --ai-command ask.wasm shell.wasm -- exec ask.wasm
+```
+
+The example prints `Hello`. The host pins the selected child's exact path and SHA-256 at shell startup. A renamed copy or a replacement cannot use the grant. The shell can launch the authorized child but cannot call the provider itself. All launches share one request. A new host invocation creates a new grant. If the disk changes between runs, review the new bytes before granting access again.
+
+A granted program can send any text it can read, including disk contents and stdin. Use a dedicated disk and trusted command. Avoid mounting unrelated files. Native `--root` mounts cannot be combined with AI. Pure runs, tests, builds and the MCP execution tools have no grant. A failed disk transaction cannot undo a request already sent. Treat replies as untrusted text.
+
+## Guest ABI
+
+```wat
+(import "watt_ai_v1" "generate"
+  (func $generate (param i32 i32 i32 i32) (result i32)))
+```
+
+Export a memory named `memory` and a WASI `_start` function. Arguments are the input address, input byte count, output address and output byte capacity. The input must be 1–8,192 bytes of UTF-8 and capacity must be 1–32,768 bytes. Both ranges must fit in memory. They may overlap. The result is a positive byte count with no trailing NUL. Negative results leave the output untouched.
+
+| Result | Meaning | Next step |
+| --- | --- | --- |
+| `-1` | Invalid range, length or UTF-8 | Correct the input. The grant remains available. |
+| `-2` | Reply too long | Use a larger buffer or ask for a shorter answer in a new run. |
+| `-3` | Request already spent | End the session. A new request needs a new grant. |
+| `-4` | Missing configuration, provider error, timeout or unsupported protocol | Check Node, provider settings and login on the host. |
+
+The example maps negative results to positive exit statuses 1–4. The host reserves the call after input checks and before starting the provider. Provider timeout is 90 seconds. AI-enabled shell and command deadlines are 125 seconds. Fuel and memory limits remain unchanged.
+
+## Check the integration
+
+Use `cargo test --locked --test ai`, `scripts/agent.sh` and `scripts/mcp.sh`. The tests cover the ABI, shell delegation, synthetic Responses requests, a scripted App Server process, rejected sessions and [read-only explanations](mcp.md#explain-code-without-compiling-it). They require no live credentials or model calls.

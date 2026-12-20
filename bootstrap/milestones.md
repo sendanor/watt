@@ -14,6 +14,8 @@ The [public roadmap](https://wattlang.site/docs/mvp) describes a sequence of mil
 | [7 · Proofs](proof.md) | Verify a bounded i32 claim, reject stale evidence and reproduce a counterexample. A verified build requires final Wasm evidence. | `cargo test --locked --test proof` |
 | [8 · Measurements](measure.md) | Compare equivalent work, distinguish time limits from gains and map runtime samples, instruction counts and memory growth to source. | `cargo test --locked --test measure` and optionally `scripts/pprof.sh` |
 
+The [seed compiler](seed.md) provides the MVP 0 build and test workflow. The [MVP 9 agent](agent.md) can generate and optimize code. The optional [host text adapter](ai.md) and [MCP explanations](mcp.md#explain-code-without-compiling-it) use separate explicit grants.
+
 ## Where the limits matter
 
 - C0 and C3 implement the [shared WAT profile](compatibility.md#shared-source-profile) and use the same typed checker. Full WAT conformance remains outside that profile.
