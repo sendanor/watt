@@ -29,7 +29,7 @@ Look for `PASS test_main (1)`, `8` and `Hello world!`. Edit `my-disk/files/src/m
 
 Without arguments after `--`, the shell reads standard input until EOF or `exit`. Each line contains an optional `watt` prefix, a command and its arguments. Single and double quotes preserve spaces. An unclosed quote fails the command. The shell performs no variable expansion, command substitution or pipelines. To execute a single command, supply its arguments after `--`.
 
-For `fmt`, `doc` and `lint`, options may precede or follow the file. Omit the file to check `main.watt` in the working directory or the open file in Studio. For example, `lint --strict` fails if the file triggers a warning.
+For `fmt`, `doc`, `lint` and `query`, options may precede or follow the file. Omit the file to check `main.watt` in the working directory or the open file in Studio. For example, `lint --strict` fails if the file triggers a warning.
 
 ```sh
 target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "backup file.watt"
@@ -47,8 +47,9 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
 | `fmt [FILE] [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
-| `doc [FILE] [--format markdown\|tasks] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
-| `lint [FILE] [--style\|--format markdown\|tasks] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
+| `query [FILE] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
+| `doc [FILE] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
+| `lint [FILE] [--style\|--json\|--format markdown\|tasks\|json] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
 | `build SRC [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
 | `test SRC`, `check SRC` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC --coverage` | Measure [executable lines](compatibility.md#line-coverage) in a temporary copy. Works with `--suite` and source targets. |
@@ -57,7 +58,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `test --emit-wasm SRC -o SUITE.wasm [--report FILE.json]` | Save the suite and optional report without running any tests. |
 | `test SUITE --target TARGET`, `test SUITE --impl TARGET` | Run just the selected suite against another implementation. Either path may point to source or a saved `.wasm` binary. Compile source on a disposable snapshot. |
 | `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
-| `repl [EXPR]` | [Evaluate numeric instructions](source-tools.md#evaluate-a-line) once or enter a session. Use `:check` to validate without calling the function and `:quit` to leave. |
+| `repl [EXPR]` | [Evaluate numeric instructions](source-tools.md#evaluate-a-line) once or enter a session. Use `:check` to validate without calling the function, `:doc MODULE` to inspect a draft and `:quit` to leave. |
 | `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
 | `exec COMMAND.wasm [ARGS...]` | Start a WASI command with arguments and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
@@ -120,6 +121,8 @@ Use the [compiler command profile](README.md#limits-and-host-boundary) for plain
 The loader requires `run --shell --disk DISK`. It accepts validated disk binaries only. Standard WASI mode cannot request the loader. No native command, network socket, host directory, external assembler or nested shell capability is provided.
 
 For numeric expressions, mode 3 accepts `eval value SOURCE` or `eval type SOURCE`. The WATT shell supplies one complete module with a zero-argument `main` export. Only the disk's `compiler.wasm` and that source enter a new scratch disk. Studio uses its bundled compiler. The runner receives the resulting bytes without filesystem, AI or loader imports. The host prints a JSON record. A bad expression yields a diagnostic and the session continues. Each evaluation and each `repl enter` or `repl leave` notification counts toward the local shell's launch limit. When started with `-- repl`, the guest stops reading at `:quit`. In a shell script, `:quit` returns to the shell.
+
+Mode 3 accepts `eval doc SOURCE` for a one-line module. The local host starts `source.wasm repl repl` on a temporary disk containing the source tool and the supplied text. The child has no shell input or loader permission. Studio supplies the text to its bundled source tool. Neither host saves changes from this command.
 
 Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
 

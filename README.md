@@ -59,19 +59,22 @@ COMMANDS
 
 Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file.
 
-Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `query`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
+Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
 
 ### Check a file in either shell
 
 ```sh
 watt fmt main.watt --check
 watt doc main.watt
+watt query main.watt --symbol square
 watt lint main.watt --strict
 watt lint main.watt --style
 watt test main.watt
 ```
 
 Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Read a function’s comments with `doc main.watt` or list outstanding tasks with `doc main.watt --format tasks`. In Studio, omit the filename to use the open file.
+
+Use `query main.watt --symbol square` to inspect the function’s signature, tests and source locations as JSON. Try `repl :doc (module (func $price (result i32) i32.const 5))` to inspect a draft without saving it. See [source queries](bootstrap/source-tools.md#preview-a-precise-change) for selecting a single operand.
 
 Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests.
 

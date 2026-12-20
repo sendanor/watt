@@ -326,7 +326,7 @@ export default function Studio({
       return print(
         raw,
         active
-          ? "Enter a numeric expression. Use :check to inspect its type or :quit to leave."
+          ? "Enter a numeric expression. Use :check for types, :doc for a module or :quit to leave."
           : "Back in the shell.",
       );
     }

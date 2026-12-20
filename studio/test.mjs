@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
+import { commit, snapshot } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, compile, executeWasi } from "./site/worker/wasm.mjs";
 import { build, dispatch, encode } from "./site/worker/toolset.mjs";
@@ -926,7 +927,7 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
   assert.match((await cmd("help")).output, /explain/);
-  assert.match((await cmd("watt query x")).error, /native CLI/);
+  assert.match((await cmd("watt review x")).error, /native CLI/);
   assert.match((await cmd("unknown")).error, /usage/);
   for (const raw of ["pwd\nrm main.watt", "x".repeat(3584), "ls\0other"])
     assert((await cmd(raw)).error);
@@ -1873,6 +1874,11 @@ test("a profile toolset and an MCP compiler override measure the same starter so
       .revision,
     2,
   );
+  const query = await post(
+    { action: "shell", raw: "query main.watt --symbol square", revision: 2 },
+    owner,
+  );
+  assert.equal(JSON.parse(query.output).symbols[0].name, "square");
   const measured = await post(
     { action: "shell", raw: "test main.watt --coverage", revision: 2 },
     owner,
@@ -1884,6 +1890,12 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     measured.output,
   );
 
+  const report = await post(
+    { action: "shell", raw: "lint main.watt --strict --json", revision: 2 },
+    owner,
+  );
+  assert.equal(report.passed, true);
+  assert.deepEqual(JSON.parse(report.output).diagnostics, []);
   const path = "strict.watt";
   const source = read("examples/contracts/clamp.watt", "utf8");
   assert.equal(
@@ -1900,7 +1912,23 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     (await tool("test", { path, compiler }, owner)).structuredContent.output,
     automatic.output,
   );
-  assert.equal((await post({ action: "workspace" }, owner)).revision, 3);
+  const warnings = read("tests/doc-comments.txt", "utf8");
+  assert.equal(
+    (
+      await post(
+        { action: "write_source", path, source: warnings, revision: 3 },
+        owner,
+      )
+    ).revision,
+    4,
+  );
+  const strict = await post(
+    { action: "shell", raw: "lint strict.watt --strict --json", revision: 4 },
+    owner,
+  );
+  assert.equal(strict.passed, false, strict.error);
+  assert.equal(JSON.parse(strict.output).revision, await digest(warnings));
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 4);
 });
 
 test("source, saved suites and AI drafts enforce the strictest line minimum", async () => {
@@ -2152,4 +2180,123 @@ test("the WATT REPL runs one numeric expression in isolation without saving the 
     assert((await post({ action: "repl", expr }, owner)).error);
   }
   assert.deepEqual(await post({ action: "workspace" }, owner), original);
+});
+
+test("source snapshots preserve fields, revision, types and locations across terminal and REPL", async () => {
+  const owner = "snapshots";
+  const path = "src/code.watt";
+  const source = read("tests/doc-comments.txt", "utf8").replaceAll(
+    "\n",
+    "\r\n",
+  );
+  assert.equal(
+    (await post({ action: "write_source", path, source, revision: 0 }, owner))
+      .revision,
+    1,
+  );
+  const cmd = (raw, dirty = false) =>
+    post(
+      { action: "shell", raw, current: path, cwd: "src", revision: 1, dirty },
+      owner,
+    );
+  const view = JSON.parse((await cmd("query")).output);
+  assert.equal(view.revision, await digest(source));
+  assert.equal(view.file, path);
+  assert.equal(view.diagnostics[0].code, "UNKNOWN_DOC_PARAM");
+  assert.equal(view.diagnostics[0].span.column, 21);
+  assert.equal(view.tasks[0][1], "Check price");
+  assert.deepEqual(view.symbols[0].params, [["", "i32"]]);
+  assert.equal(view.symbols[1].fields.at(-1).id, "multi/code/const/0");
+  assert.deepEqual(JSON.parse((await cmd("doc --json")).output), view);
+  assert.deepEqual(
+    JSON.parse((await cmd("lint code.watt --format json")).output),
+    view,
+  );
+  const strict = await cmd("doc --strict --json");
+  assert.equal(strict.passed, false);
+  assert.deepEqual(JSON.parse(strict.output), view);
+  assert.equal((await cmd("query --format source")).output, source);
+  assert.deepEqual(
+    JSON.parse((await cmd("query --symbol a🍕 code.watt --format json")).output)
+      .symbols,
+    [view.symbols[2]],
+  );
+  for (const raw of [
+    "query --symbol missing",
+    "query --symbol a --symbol b",
+    "query --format tasks",
+    "lint --style --json",
+    "doc --json --json",
+  ])
+    assert((await cmd(raw)).error, raw);
+  const line =
+    '(module $draft  (func $go (export "read  me") (result i32) i32.const 5))';
+  const inspected = JSON.parse(
+    (await cmd("watt repl :doc " + line, true)).output,
+  );
+  assert.equal(inspected.file, "repl");
+  assert.equal(inspected.revision, await digest(line));
+  assert.deepEqual(inspected.symbols[0].exports, ["read  me"]);
+  assert.equal(inspected.symbols[0].fields[0].value, "5");
+  const invalid = await cmd("repl :doc (broken)", true);
+  assert.equal(invalid.passed, false);
+  assert.equal(JSON.parse(invalid.output).kind, "diagnostic");
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 1);
+});
+
+test("query selects a unique folded operand by export, sign and position", async () => {
+  const owner = "operands";
+  const path = "offset.watt";
+  const source =
+    '(module\r\n  (func $f (param i64) (result i64) (i64.sub (i64.const -2) (local.get 0)))\r\n  (export "less than" (func 0x0)))';
+  assert.equal(
+    (await post({ action: "write_source", path, source, revision: 0 }, owner))
+      .revision,
+    1,
+  );
+  const cmd = (raw) =>
+    post({ action: "shell", raw, revision: 1, current: path }, owner);
+  const view = JSON.parse((await cmd("query")).output);
+  const expr =
+    '(select (export "less than") (descendant (op i64.sub)) (operand 0) (where (op i64.const) (value -2)))';
+  const raw = "query --symbol f --select '" + expr + "' --format json";
+  const selected = JSON.parse((await cmd(raw)).output);
+  assert.deepEqual(selected, {
+    revision: view.revision,
+    node: view.symbols[0].fields[0],
+    diagnostics: [],
+  });
+  assert.equal(selected.node.value, "-2");
+  assert.equal(selected.node.span.line, 2);
+  for (const bad of [
+    raw.replace("operand 0", "operand 1"),
+    raw.replace("i64.const", "i32.const"),
+    raw.replace("value -2", "value 2"),
+    "query --select",
+    "query --select bad --select bad",
+  ])
+    assert((await cmd(bad)).error, bad);
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 1);
+});
+
+test("compiled tools and workspace bytes have independent limits and commit together", async () => {
+  const owner = "profile-limits";
+  const chunk = "ä".repeat(127 * 1024);
+  const files = { "first.watt": chunk, "second.watt": chunk };
+  const toolset = { compiler: "a".repeat(127 * 1024) };
+  const save = (disk) => commit(env.DB, owner, disk);
+  assert.equal(
+    (await save({ revision: 0, files, toolset, directories: [] })).revision,
+    1,
+  );
+  const before = await snapshot(env.DB, owner);
+  await assert.rejects(
+    save({ ...before, toolset: { compiler: "a".repeat(128 * 1024) } }),
+    /Toolset exceeds/,
+  );
+  await assert.rejects(
+    save({ ...before, files: { ...files, "over.watt": "x".repeat(4 * 1024) } }),
+    /Disk limit/,
+  );
+  assert.deepEqual(await snapshot(env.DB, owner), before);
 });

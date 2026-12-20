@@ -1,6 +1,6 @@
 # Source tools
 
-Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. Both shells run the [WATT formatter, documentation generator and linter](source.watt). The native CLI provides additional source queries, editing, validation and language server features. You can also [write a transformation in WATT](#write-a-tool-in-watt).
+Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. Both shells run the [WATT formatter, documentation generator, linter and query tool](source.watt). The native CLI also checks for compilation errors during queries and provides editing and language server features. You can also [write a transformation in WATT](#write-a-tool-in-watt).
 
 ## Check documentation and inline tests
 
@@ -13,7 +13,7 @@ Run `watt lint FILE --style` for text diagnostics. Add `--strict` to fail on a f
 
 In either shell, `lint --strict FILE` runs the last two checks and validates [parameter and return tags](#read-a-function). Options also work after the file. Omitting `FILE` selects the editor buffer after saving, or `main.watt` in a local shell. Diagnostics use one-based line and column numbers. A UTF-8 character counts as one column.
 
-The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. Use native `lint` for `--json` or `--external`. Neither pass runs your tests or measures coverage.
+The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. Use native `lint` for `--external`. Neither pass runs your tests or measures coverage.
 
 For a second opinion in a configured Studio session, use `explain main.watt --question "Review the public contracts, memory ownership and missing boundary cases. Cite lines and suggest tests."` This sends the selected source to the configured provider. Review the advice locally. The offline checks never trigger a model call.
 
@@ -29,7 +29,7 @@ src=examples/source/docs.watt
 "$watt" lint "$src" --strict
 ```
 
-In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use the native CLI for JSON, external comments and source queries.
+In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks use text output. Use the native CLI for external comments and `--root`.
 
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
@@ -60,11 +60,13 @@ cp examples/source/main.wat target/main.wat
 "$watt" query target/main.wat --select '(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'
 ```
 
+In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
+
 The program returns 3. The selector finds the right operand of the addition. It requires a unique match. It accepts flat and folded numeric `add`, `sub` and `mul` expressions with an immediate constant operand. Operand indices start at zero. Matching uses the literal spelling. An unsupported stack operation clears the operand history.
 
 The JSON response supplies the revision, field ID, value, type and span. The revision is the SHA-256 digest of the original UTF-8 bytes. Spans use zero-based byte offsets with an exclusive end and one-based lines and Unicode character columns. Resolve the ID again on each new revision.
 
-For the unchanged example, save this patch as `target/edit.json`.
+To apply an edit with the native CLI, use the unchanged example and save this patch as `target/edit.json`.
 
 ```json
 {
@@ -127,13 +129,13 @@ After [building C0](seed.md#build-c0), run this command from the checkout with G
 node scripts/check-watt.cjs
 ```
 
-The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It checks each tracked file with both formatters and linters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
+The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It compares the parsed JSON from both implementations of `query`, `doc` and `lint` for each tracked file, checks both formatters and linters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
 
 The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. Typed examples run without line probes. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
 
 ## Evaluate a line
 
-Start the native `watt repl` and enter one expression per line.
+Start `watt repl` and enter one expression per line.
 
 ```text
 (i32.add (i32.const 5) (i32.const 3))
@@ -155,7 +157,9 @@ i32.const 7
 :quit
 ```
 
-Expect a type record for `f64`, the value `-1`, a trap and the value `7`. The guest accepts balanced numeric instructions up to 3,500 bytes within the shell argument limits. Omit comments and string literals. The native CLI also supports `:doc` for the full symbol snapshot.
+Expect a type record for `f64`, the value `-1`, a trap and the value `7`. The guest accepts balanced numeric instructions up to 3,500 bytes within the shell argument limits. Omit comments and string literals in numeric expressions.
+
+Use `:doc MODULE` for the full symbol snapshot of a one-line draft. The shell preserves quotes and internal whitespace after the command. The source tool sees the text as a temporary file named `repl`. It can read comments and strings here. It never runs the draft. A malformed line leaves the session open.
 
 ## Inspect expansion
 

@@ -7,7 +7,7 @@ export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCo
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function buildTools(modules, files, folder, revision) {
-  const snapshot = { folder, revision, paired: true, policy: true, repl: true };
+  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true };
   for (const name of ["compiler", "tools", "source", "shell"]) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
@@ -52,7 +52,11 @@ export function dispatch(modules, snapshot, args, stdin) {
   });
   // Older profiles only sent a UI intent for expressions. Use the complete
   // bundled plan for them, never the older shell's unverified arguments.
-  if (!snapshot || (!snapshot.repl && calls[0]?.[0] === 3 && ["eval", "repl"].includes(calls[0][1][0])))
+  const [mode, request] = calls[0] ?? [];
+  if (!snapshot || (mode === 3 && (
+    (!snapshot.repl && ["eval", "repl"].includes(request[0])) ||
+    (!snapshot.inspect && request[0] === "eval" && request[1] === "doc")
+  )))
     return { output, calls };
   const plan = candidate(modules.runtime, decode(snapshot.shell), args, {}, [], 3, stdin);
   // A modified shell may change its display, but cannot silently substitute

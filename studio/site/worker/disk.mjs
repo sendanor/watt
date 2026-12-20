@@ -86,10 +86,16 @@ export async function commit(db, owner, { files, revision, directories, artifact
     const path = Object.keys(artifacts).find((key) => key.endsWith(".wasm") && artifacts[key] === toolset.compiler);
     if (path) toolset = { ...toolset, compiler: undefined, compilerArtifact: path };
   }
-  const data = JSON.stringify({ files, directories, artifacts, toolset });
+  // Reserve a separate, bounded allowance for compiled private tools.
+  // Activating a snapshot must leave the same capacity for user files.
+  const encoder = new TextEncoder();
+  const workspace = { files, directories, artifacts };
+  const contents = JSON.stringify(workspace);
+  if (toolset) check(encoder.encode(JSON.stringify(toolset)).length <= 128 * 1024, "Toolset exceeds 128 KiB.");
+  const data = toolset ? JSON.stringify({ ...workspace, toolset }) : contents;
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
-      new TextEncoder().encode(data).length <= maxDiskBytes,
+      encoder.encode(contents).length <= maxDiskBytes,
     "Disk limit is 128 files and 512 KiB.",
   );
   const stmt =

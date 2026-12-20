@@ -1408,3 +1408,123 @@ mkdir forbidden
     );
     assert_eq!(std::fs::read(p.0.join("dev")).unwrap(), before);
 }
+
+#[test]
+fn shared_source_snapshots_match_native_fields_revisions_and_diagnostics() {
+    let p = workspace("snapshots", false);
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let source = include_str!("doc-comments.txt").replace('\n', "\r\n");
+    let rhs = r#"(select (export "again") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 0)))"#;
+    let lhs = r#"(select (export "a") (descendant (op i32.add)) (operand 0) (where (op i32.const) (value 5)))"#;
+    let sample = r#"(module $sample
+  ;; Square "a" or add a constant.
+  (func $f (export "a") (param $x i32) (result i32) (local $unused i32)
+    (test (args 3) (expect 8))
+    i32.const 5 i32.const 0 i32.add local.get $x i32.add)
+  (export "again" (func 0x0)))"#;
+    for (name, code) in [("comments.watt", source.as_str()), ("sample.watt", sample)] {
+        put(&p, name, code);
+        p.put(name, code);
+    }
+    let before = p.read("dev");
+    for (args, status) in [
+        (vec!["doc", "--json", "comments.watt", "--strict"], 1),
+        (
+            vec!["lint", "--format", "json", "sample.watt", "--strict"],
+            1,
+        ),
+        (vec!["query", "sample.watt"], 0),
+        (vec!["query", "sample.watt", "--select", lhs], 0),
+        (
+            vec![
+                "query",
+                "--format",
+                "json",
+                "sample.watt",
+                "--symbol",
+                "again",
+                "--select",
+                rhs,
+            ],
+            0,
+        ),
+        (
+            vec![
+                "query",
+                "--format",
+                "json",
+                "sample.watt",
+                "--symbol",
+                "again",
+            ],
+            0,
+        ),
+        (vec!["query", "comments.watt", "--symbol", "$$foo"], 0),
+        (vec!["query", "--symbol", "a🍕", "comments.watt"], 0),
+    ] {
+        assert_eq!(
+            json(&shell(&p, &args, status)),
+            json(&p.cli(&args, status)),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        shell(&p, &["query", "comments.watt", "--format", "source"], 0),
+        source
+    );
+    for args in [
+        vec!["query", "sample.watt", "--symbol", "none"],
+        vec!["query", "sample.watt", "--select", "bad"],
+        vec!["query", "sample.watt", "--select", lhs, "--select", rhs],
+        vec!["query", "comments.watt", "--select", rhs],
+        vec!["query", "sample.watt", "--symbol", "a", "--symbol", "f"],
+        vec!["query", "sample.watt", "--format", "markdown"],
+        vec!["doc", "sample.watt", "--json", "--json"],
+        vec!["lint", "sample.watt", "--style", "--json"],
+    ] {
+        shell(&p, &args, 2);
+    }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn repl_doc_reads_only_the_supplied_line_and_recovers_after_bad_input() {
+    let p = workspace("repl-doc", true);
+    let src = r#"(module $m  (func $go (export "read  me") (result i32) i32.const 17))"#;
+    p.put("repl", src);
+    put(&p, "repl", "unchanged");
+    let expected: serde_json::Value = serde_json::from_str(&p.cli(&["query", "repl"], 0)).unwrap();
+    let output = script(
+        &p,
+        &format!("watt repl :doc {src}\nrepl\n:doc (broken)\n:doc {src}\n:quit\n"),
+        0,
+    );
+    let rows = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], expected);
+    assert_eq!(rows[1]["kind"], "diagnostic");
+    assert_eq!(rows[2], expected);
+    assert_eq!(shell(&p, &["cat", "repl"], 0), "unchanged");
+    // A replacement inspector cannot read the next shell command from fd 0.
+    command(
+        &p,
+        "source",
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "_start")
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const 1))
+            (if (i32.ne (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)) (i32.const 8))
+              (then unreachable))))"#,
+    );
+    assert_eq!(script(&p, "repl :doc (module)\npwd\n", 0), "/home\n");
+    // A broken inspector must abort publication of the entire command batch.
+    put(&p, "source.wasm", "not a module");
+    let error = script(&p, "cp repl partial\nrepl :doc (module)\n", 2);
+    assert!(error.contains("invalid WebAssembly"), "{error}");
+    assert!(!p.0.join("dev/files/partial").exists());
+}

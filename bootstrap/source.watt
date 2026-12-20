@@ -18,7 +18,9 @@
   ;; Pages 130..145 hold comment spans, 146..161 decoded symbol names,
   ;; 162..163 the function index and 164..179 one result signature.
   ;; The doc pass borrows the local and block tables before lint starts.
-  (memory (export "memory") 180)
+  ;; JSON uses pages 180..191 for list ends and 192..255 for output.
+  ;; Page zero above 50000 holds digest scratch, literals and tag counters.
+  (memory (export "memory") 256)
   (global $input i32 (i32.const 65536))
   (global $output i32 (i32.const 4325376))
   (global $capacity i32 (i32.const 4194304))
@@ -51,7 +53,7 @@
   (data (i32.const 4270) "i32.add\00")
   (data (i32.const 4280) "module\00")
   (data (i32.const 4290) "import\00")
-  (data (i32.const 4300) "Invalid source tool arguments. Use fmt, lint or doc. See help for options.\0a\00")
+  (data (i32.const 4300) "Invalid source tool arguments. Use fmt, lint, doc or query. See help for options.\0a\00")
   (data (i32.const 4400) "Cannot read or write source.\0a\00")
   (data (i32.const 4450) "Source tool capacity exceeded.\0a\00")
   (data (i32.const 4500) "Invalid or incomplete source.\0a\00")
@@ -134,9 +136,16 @@
   (func $print (param $fd i32) (param $s i32)
     (call $send (local.get $fd) (local.get $s) (call $length (local.get $s))))
 
+  ;; A malformed :doc line must not end the surrounding session.
+  (global $repl (mut i32) (i32.const 0))
+  (data (i32.const 51100) "repl\00")
+  (data (i32.const 51110) "{\22kind\22:\22diagnostic\22,\22message\22:\22Invalid or incomplete module for :doc.\22}\0a\00")
+
   ;; Report input and resource errors before publishing a change.
   (func $reject (param $bad i32) (param $message i32)
     (if (local.get $bad) (then
+        (if (global.get $repl)
+          (then (call $print (i32.const 1) (i32.const 51110)) (call $exit (i32.const 0))))
         (call $print (i32.const 2) (local.get $message))
         (call $exit (i32.const 2)))))
 
@@ -163,12 +172,21 @@
     (call $decimal (local.get $number))
     (call $print (i32.const 1) (local.get $message)))
 
+  (global $last_position (mut i32) (i32.const 0))
+  (global $last_column (mut i32) (i32.const 0))
   ;; Columns count Unicode scalar values. Only scan back to the start
   ;; of the line for tokens that actually need a diagnostic.
-  (func $column (param $p i32) (local $column i32) (local $b i32)
+  (func $column_number (param $p i32) (result i32) (local $column i32) (local $b i32)
+    (local $at i32)
+    (local.set $at (local.get $p))
     (local.set $column (i32.const 1))
     (block $done
       (loop $more
+        ;; Stop at the previous span when walking a long single line.
+        (if (i32.eq (local.get $p) (global.get $last_position))
+          (then
+            (local.set $column (i32.add (local.get $column) (i32.sub (global.get $last_column) (i32.const 1))))
+            (br $done)))
         (br_if $done (i32.eq (local.get $p) (global.get $input)))
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
         (local.set $b (i32.load8_u (local.get $p)))
@@ -176,11 +194,17 @@
         (if (i32.ne (i32.and (local.get $b) (i32.const 192)) (i32.const 128))
           (then (local.set $column (i32.add (local.get $column) (i32.const 1)))))
         (br $more)))
-    (call $decimal (local.get $column)))
+    (global.set $last_position (local.get $at))
+    (global.set $last_column (local.get $column))
+    local.get $column)
+
+  ;; Print a human-readable column for the text renderer.
+  (func $column (param $p i32) (call $decimal (call $column_number (local.get $p))))
 
   ;; Report a lint finding at a syntax node.
   (func $finding (param $node i32) (param $message i32)
     (if (i32.ge_u (global.get $warnings) (i32.const 100)) (then (return)))
+    (if (global.get $json) (then (call $lint_json (local.get $node) (local.get $message)) (return)))
     (call $warn (i32.load offset=8 (local.get $node)) (i32.const 4900))
     (call $column (i32.load (local.get $node)))
     (call $print (i32.const 1) (local.get $message))
@@ -420,7 +444,9 @@
     (if (i32.eq (local.get $kind) (i32.const 41))
       (then
         (global.set $pending (i32.const 0))
+        (call $reject (i32.eq (global.get $frame) (i32.const 8192)) (i32.const 4500))
         (local.set $p (i32.load offset=12 (global.get $frame)))
+        (i32.store (call $extent (local.get $p)) (global.get $cursor))
         (i32.store offset=12 (local.get $p) (global.get $free))
         (return)))
     (local.set $p (global.get $free))
@@ -873,6 +899,15 @@
   (func $alias_name (param $p i32) (param $count i32) (local $target i32) (local $s i32) (local $i i32)
     (local.set $target (call $child (local.get $p) (i32.const 4200)))
     (if (i32.eqz (local.get $target)) (then (return)))
+    ;; Export declarations never bind function comments. Thread them
+    ;; through the unused comment slot in source order.
+    (if (i32.lt_u (i32.add (local.get $target) (i32.const 32)) (call $after (local.get $target)))
+      (then
+        (if (global.get $aliases_tail)
+          (then (i32.store offset=4 (global.get $aliases_tail) (local.get $p)))
+          (else (global.set $aliases_head (local.get $p))))
+        (global.set $aliases_tail (local.get $p))
+        (i32.store offset=4 (local.get $p) (i32.const 0))))
     (local.set $i (call $index (i32.add (local.get $target) (i32.const 32))))
     (if (i32.ge_u (local.get $i) (local.get $count)) (then (return)))
     (local.set $s (i32.load offset=10616832 (i32.mul (local.get $i) (i32.const 4))))
@@ -1052,7 +1087,7 @@
           (local.set $t (i32.add (local.get $p) (i32.const 32)))
           (loop $items
             (br_if $skip (i32.ge_u (local.get $t) (call $after (local.get $p))))
-            (local.set $n (i32.load offset=4 (local.get $t)))
+            (local.set $n (call $width (local.get $t)))
             (call $reject (i32.ge_u (i32.add (local.get $out) (local.get $n)) (i32.const 11796480)) (i32.const 4450))
             (if (i32.ne (local.get $out) (i32.const 10747904))
               (then (i32.store8 (local.get $out) (i32.const 32)) (local.set $out (i32.add (local.get $out) (i32.const 1)))))
@@ -1073,6 +1108,7 @@
 
   ;; Start a warning at the documented name or tag.
   (func $doc_warning (param $p i32) (param $message i32)
+    (if (global.get $json) (then (call $tag_json (local.get $p) (local.get $message)) (return)))
     (call $warn (global.get $row) (i32.const 4900))
     (call $column (local.get $p))
     (call $literal (local.get $message)))
@@ -1098,8 +1134,9 @@
         (call $doc_warning (local.get $name) (i32.const 5500)))
       (else
         (call $doc_warning (local.get $name) (i32.const 5430))
-        (call $title)
-        (call $literal (i32.const 5460))))
+        (if (i32.eqz (global.get $json))
+          (then (call $title) (call $literal (i32.const 5460))))))
+    (if (global.get $json) (then (return)))
     (call $text (local.get $name) (local.get $end))
     (call $literal (i32.const 4902)))
 
@@ -1115,6 +1152,7 @@
           (then
             (if (call $equal (global.get $ty) (i32.const 10747904) (local.get $n)) (then (return)))))))
     (call $doc_warning (local.get $p) (i32.const 5550))
+    (if (global.get $json) (then (return)))
     (call $title)
     (call $literal (i32.const 5580))
     (call $text (i32.const 10747904) (local.get $end))
@@ -1138,9 +1176,15 @@
         (call $matches (local.get $start) (local.get $p) (i32.const 5417)))
       (then (local.set $tag (i32.const 5405))))
     (if (i32.eqz (local.get $tag)) (then (return)))
+    (global.set $tag_end (local.get $p))
     (loop $colons
       (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 58))
         (then (local.set $p (i32.add (local.get $p) (i32.const 1))) (br $colons))))
+    (if (global.get $json)
+      (then
+        (call $task_json (local.get $tag) (local.get $start) (i32.sub (global.get $tag_end) (local.get $start))
+          (call $skip_space (local.get $p) (local.get $end)) (local.get $end))
+        (return)))
     (call $literal (global.get $path))
     (call $literal (i32.const 4900))
     (call $decimal (global.get $row))
@@ -1186,6 +1230,11 @@
     (local.set $param (call $matches (local.get $start) (local.get $key) (i32.const 5300)))
     (local.set $returns (i32.or (call $matches (local.get $start) (local.get $key) (i32.const 5307))
         (call $matches (local.get $start) (local.get $key) (i32.const 5315))))
+    (if (i32.and (global.get $json) (i32.eqz (global.get $pass)))
+      (then
+        (call $doc_field (local.get $start) (local.get $key) (local.get $end) (local.get $param) (local.get $returns))
+        (return)))
+    (global.set $tag_end (local.get $key))
     (if (i32.eqz (i32.or (local.get $param) (local.get $returns)))
       (then
         (if (global.get $pass) (then (return)))
@@ -1196,6 +1245,7 @@
     (if (local.get $param)
       (then
         (local.set $name_end (call $until (local.get $value) (local.get $end) (i32.const 0)))
+        (global.set $tag_end (local.get $name_end))
         (call $param_tag (local.get $value) (local.get $name_end))
         (local.set $value (call $skip_space (local.get $name_end) (local.get $end))))
       (else
@@ -1295,18 +1345,21 @@
         (br $more))))
 
   ;; Tasks belong to the file, including comments detached from functions.
-  (func $documentation (local $p i32)
+  (func $all_tasks (local $p i32)
+    (global.set $pass (i32.const 2))
+    (local.set $p (i32.const 8519680))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (global.get $comments))
+        (then
+          (call $lines (local.get $p))
+          (local.set $p (call $next (local.get $p)))
+          (br $more)))))
+
+  ;; Text mode emits Markdown or tasks before the warnings.
+  (func $documentation
     (call $collect)
     (if (global.get $tasks)
-      (then
-        (global.set $pass (i32.const 2))
-        (local.set $p (i32.const 8519680))
-        (loop $more
-          (if (i32.lt_u (local.get $p) (global.get $comments))
-            (then
-              (call $lines (local.get $p))
-              (local.set $p (call $next (local.get $p)))
-              (br $more)))))
+      (then (call $all_tasks))
       (else (if (global.get $doc) (then (call $document_symbols (i32.const 0))))))
     (call $document_symbols (i32.const 1)))
 
@@ -1377,18 +1430,890 @@
     (call $send (local.get $fd) (global.get $output) (global.get $used))
     (call $reject (call $close (local.get $fd)) (i32.const 4400)))
 
+  ;; The bootstrap tools must each assemble as a standalone WAT module.
+  ;; Keep the SHA-256 routine identical to compiler.watt, relocated by
+  ;; 20000 bytes into 50000..50815. The source revision uses 50900..50963.
+  (data (i32.const 50000)
+    "\98\2f\8a\42\91\44\37\71\cf\fb\c0\b5\a5\db\b5\e9\5b\c2\56\39\f1\11\f1\59\a4\82\3f\92\d5\5e\1c\ab"
+    "\98\aa\07\d8\01\5b\83\12\be\85\31\24\c3\7d\0c\55\74\5d\be\72\fe\b1\de\80\a7\06\dc\9b\74\f1\9b\c1"
+    "\c1\69\9b\e4\86\47\be\ef\c6\9d\c1\0f\cc\a1\0c\24\6f\2c\e9\2d\aa\84\74\4a\dc\a9\b0\5c\da\88\f9\76"
+    "\52\51\3e\98\6d\c6\31\a8\c8\27\03\b0\c7\7f\59\bf\f3\0b\e0\c6\47\91\a7\d5\51\63\ca\06\67\29\29\14"
+    "\85\0a\b7\27\38\21\1b\2e\fc\6d\2c\4d\13\0d\38\53\54\73\0a\65\bb\0a\6a\76\2e\c9\c2\81\85\2c\72\92"
+    "\a1\e8\bf\a2\4b\66\1a\a8\70\8b\4b\c2\a3\51\6c\c7\19\e8\92\d1\24\06\99\d6\85\35\0e\f4\70\a0\6a\10"
+    "\16\c1\a4\19\08\6c\37\1e\4c\77\48\27\b5\bc\b0\34\b3\0c\1c\39\4a\aa\d8\4e\4f\ca\9c\5b\f3\6f\2e\68"
+    "\ee\82\8f\74\6f\63\a5\78\14\78\c8\84\08\02\c7\8c\fa\ff\be\90\eb\6c\50\a4\f7\a3\f9\be\f2\78\71\c6"
+  )
+  (data (i32.const 50300)
+    "\67\e6\09\6a\85\ae\67\bb\72\f3\6e\3c\3a\f5\4f\a5\7f\52\0e\51\8c\68\05\9b\ab\d9\83\1f\19\cd\e0\5b"
+  )
+  (data (i32.const 50800) "0123456789abcdef")
+  ;; Convert one word between little-endian memory and big-endian bytes.
+  (func $be32 (param $v i32) (result i32)
+    (i32.or (i32.and (i32.rotl (local.get $v) (i32.const 8)) (i32.const 0x00ff00ff))
+      (i32.and (i32.rotr (local.get $v) (i32.const 8)) (i32.const 0xff00ff00))))
+
+  ;; Process a single message block for the report digest.
+  (func $compress (param $p i32) (local $i i32) (local $x i32) (local $y i32)
+    (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+    (local $e i32) (local $f i32) (local $g i32) (local $h i32)
+    (local $t1 i32) (local $t2 i32)
+    (loop $words
+      (i32.store offset=50500 (local.get $i) (call $be32 (i32.load (i32.add (local.get $p) (local.get $i)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 4)))
+      (br_if $words (i32.lt_u (local.get $i) (i32.const 64))))
+    (loop $schedule
+      (local.set $x (i32.load offset=50440 (local.get $i)))
+      (local.set $y (i32.load offset=50492 (local.get $i)))
+      (i32.store offset=50500 (local.get $i)
+        (i32.add
+          (i32.add (i32.load offset=50436 (local.get $i)) (i32.load offset=50472 (local.get $i)))
+          (i32.add
+            (i32.xor (i32.shr_u (local.get $x) (i32.const 3))
+              (i32.xor (i32.rotr (local.get $x) (i32.const 7)) (i32.rotr (local.get $x) (i32.const 18))))
+            (i32.xor (i32.shr_u (local.get $y) (i32.const 10))
+              (i32.xor (i32.rotr (local.get $y) (i32.const 17)) (i32.rotr (local.get $y) (i32.const 19)))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 4)))
+      (br_if $schedule (i32.lt_u (local.get $i) (i32.const 256))))
+    (local.set $a (i32.load (i32.const 50400)))
+    (local.set $b (i32.load (i32.const 50404)))
+    (local.set $c (i32.load (i32.const 50408)))
+    (local.set $d (i32.load (i32.const 50412)))
+    (local.set $e (i32.load (i32.const 50416)))
+    (local.set $f (i32.load (i32.const 50420)))
+    (local.set $g (i32.load (i32.const 50424)))
+    (local.set $h (i32.load (i32.const 50428)))
+    (local.set $i (i32.const 0))
+    (loop $round
+      (local.set $t1 (i32.add (local.get $h)
+          (i32.add (i32.add (i32.load offset=50000 (local.get $i)) (i32.load offset=50500 (local.get $i)))
+            (i32.add
+              (i32.xor (i32.rotr (local.get $e) (i32.const 6))
+                (i32.xor (i32.rotr (local.get $e) (i32.const 11)) (i32.rotr (local.get $e) (i32.const 25))))
+              (i32.xor (local.get $g) (i32.and (local.get $e) (i32.xor (local.get $f) (local.get $g))))))))
+      (local.set $t2 (i32.add
+          (i32.xor (i32.rotr (local.get $a) (i32.const 2))
+            (i32.xor (i32.rotr (local.get $a) (i32.const 13)) (i32.rotr (local.get $a) (i32.const 22))))
+          (i32.xor (i32.and (local.get $a) (local.get $b))
+            (i32.and (local.get $c) (i32.xor (local.get $a) (local.get $b))))))
+      (local.set $h (local.get $g)) (local.set $g (local.get $f)) (local.set $f (local.get $e))
+      (local.set $e (i32.add (local.get $d) (local.get $t1)))
+      (local.set $d (local.get $c)) (local.set $c (local.get $b)) (local.set $b (local.get $a))
+      (local.set $a (i32.add (local.get $t1) (local.get $t2)))
+      (local.set $i (i32.add (local.get $i) (i32.const 4)))
+      (br_if $round (i32.lt_u (local.get $i) (i32.const 256))))
+    (i32.store (i32.const 50400) (i32.add (local.get $a) (i32.load (i32.const 50400))))
+    (i32.store (i32.const 50404) (i32.add (local.get $b) (i32.load (i32.const 50404))))
+    (i32.store (i32.const 50408) (i32.add (local.get $c) (i32.load (i32.const 50408))))
+    (i32.store (i32.const 50412) (i32.add (local.get $d) (i32.load (i32.const 50412))))
+    (i32.store (i32.const 50416) (i32.add (local.get $e) (i32.load (i32.const 50416))))
+    (i32.store (i32.const 50420) (i32.add (local.get $f) (i32.load (i32.const 50420))))
+    (i32.store (i32.const 50424) (i32.add (local.get $g) (i32.load (i32.const 50424))))
+    (i32.store (i32.const 50428) (i32.add (local.get $h) (i32.load (i32.const 50428)))))
+
+  ;; The caller reserves 72 bytes of padding after the source.
+  (func $digest (param $start i32) (param $size i32) (param $out i32)
+    (local $p i32) (local $endp i32) (local $i i32) (local $b i32)
+    (local.set $p (i32.add (local.get $start) (local.get $size)))
+    (local.set $endp (i32.add (local.get $start)
+        (i32.and (i32.add (local.get $size) (i32.const 72)) (i32.const -64))))
+    (memory.fill (local.get $p) (i32.const 0) (i32.sub (local.get $endp) (local.get $p)))
+    (i32.store8 (local.get $p) (i32.const 128))
+    (i32.store (i32.sub (local.get $endp) (i32.const 4)) (call $be32 (i32.mul (local.get $size) (i32.const 8))))
+    (memory.copy (i32.const 50400) (i32.const 50300) (i32.const 32))
+    (local.set $p (local.get $start))
+    (loop $blocks
+      (call $compress (local.get $p))
+      (local.set $p (i32.add (local.get $p) (i32.const 64)))
+      (br_if $blocks (i32.lt_u (local.get $p) (local.get $endp))))
+    (loop $hex
+      (local.set $b (i32.load8_u offset=50400 (i32.xor (local.get $i) (i32.const 3))))
+      (i32.store8 (local.get $out) (i32.load8_u offset=50800 (i32.shr_u (local.get $b) (i32.const 4))))
+      (i32.store8 offset=1 (local.get $out) (i32.load8_u offset=50800 (i32.and (local.get $b) (i32.const 15))))
+      (local.set $out (i32.add (local.get $out) (i32.const 2)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $hex (i32.lt_u (local.get $i) (i32.const 32)))))
+
+  (global $aliases_tail (mut i32) (i32.const 0))
+  (global $tag_end (mut i32) (i32.const 0))
+  (global $raw_source (mut i32) (i32.const 0))
+  (data (i32.const 51000) "query\00")
+  (data (i32.const 51010) "--symbol\00")
+  (data (i32.const 51020) "--json\00")
+  (data (i32.const 51030) "json\00")
+  (data (i32.const 51040) "source\00")
+  (data (i32.const 55000) "\5cu00\00")
+  (data (i32.const 55005) "\5c\00")
+  (data (i32.const 55007) "\22\00")
+  (data (i32.const 55009) "{\22line\22:\00")
+  (data (i32.const 55018) ",\22column\22:\00")
+  (data (i32.const 55029) ",\22start\22:\00")
+  (data (i32.const 55039) ",\22end\22:\00")
+  (data (i32.const 55047) "}\00")
+  (data (i32.const 55049) "Ambiguous symbol.\0a\00")
+  (data (i32.const 55069) ",\00")
+  (data (i32.const 55071) "[\00")
+  (data (i32.const 55073) "\22\22\00")
+  (data (i32.const 55076) "]\00")
+  (data (i32.const 55078) "{\22id\22:\22\00")
+  (data (i32.const 55086) ",\22span\22:\00")
+  (data (i32.const 55095) ",\22ty\22:\00")
+  (data (i32.const 55102) "expect\00")
+  (data (i32.const 55109) "/test/\00")
+  (data (i32.const 55116) "/expect\22,\22kind\22:\22test\22,\22value\22:\00")
+  (data (i32.const 55148) "args\00")
+  (data (i32.const 55153) "/arg/\00")
+  (data (i32.const 55159) "\22,\22kind\22:\22test\22,\22value\22:\00")
+  (data (i32.const 55184) "/code/const/\00")
+  (data (i32.const 55197) "\22,\22kind\22:\22code\22,\22value\22:\00")
+  (data (i32.const 55222) ".const\00")
+  (data (i32.const 55229) "/\00")
+  (data (i32.const 55231) "/doc/\00")
+  (data (i32.const 55237) "param/\00")
+  (data (i32.const 55244) "returns\00")
+  (data (i32.const 55252) "@example\00")
+  (data (i32.const 55261) "@see\00")
+  (data (i32.const 55266) "@todo\00")
+  (data (i32.const 55272) "@fixme\00")
+  (data (i32.const 55279) "description\00")
+  (data (i32.const 55291) "\22,\22kind\22:\22doc\22,\22value\22:\00")
+  (data (i32.const 55315) "{\22code\22:\22\00")
+  (data (i32.const 55325) "\22,\22message\22:\22\00")
+  (data (i32.const 55339) "\22,\22span\22:\00")
+  (data (i32.const 55349) ",\22file\22:\00")
+  (data (i32.const 55358) "UNUSED_LOCAL\00")
+  (data (i32.const 55371) "Unused local \00")
+  (data (i32.const 55385) "REDUNDANT_ADD_ZERO\00")
+  (data (i32.const 55404) "Remove the zero and addition\00")
+  (data (i32.const 55433) "DOC_RETURN_TYPE\00")
+  (data (i32.const 55449) ")\00")
+  (data (i32.const 55451) "DOC_PARAM_TYPE\00")
+  (data (i32.const 55466) "Incorrect type for \00")
+  (data (i32.const 55486) "UNKNOWN_DOC_PARAM\00")
+  (data (i32.const 55504) "[\22\00")
+  (data (i32.const 55507) "\22,\00")
+  (data (i32.const 55510) "{\22name\22:\22\00")
+  (data (i32.const 55520) "\22,\22exports\22:[\00")
+  (data (i32.const 55534) "],\22span\22:\00")
+  (data (i32.const 55544) ",\22params\22:[\00")
+  (data (i32.const 55556) "],\22results\22:[\00")
+  (data (i32.const 55570) "],\22fields\22:[\00")
+  (data (i32.const 55583) "]}\00")
+  (data (i32.const 55586) "Unknown symbol.\0a\00")
+  (data (i32.const 55604) "{\22revision\22:\22\00")
+  (data (i32.const 55618) "\22,\22file\22:\00")
+  (data (i32.const 55628) ",\22module\22:\00")
+  (data (i32.const 55639) ",\22symbols\22:[\00")
+  (data (i32.const 55652) "],\22diagnostics\22:[\00")
+  (data (i32.const 55670) "],\22tasks\22:[\00")
+  (data (i32.const 55682) "]}\0a\00")
+
+  ;; JSON is assembled before the first write. A malformed declaration,
+  ;; ambiguous selector or full arena can never publish a partial snapshot.
+  (global $json (mut i32) (i32.const 0))
+  (global $query (mut i32) (i32.const 0))
+  (global $filter (mut i32) (i32.const 0))
+  (global $selected (mut i32) (i32.const 0))
+  (global $write_at (mut i32) (i32.const 12582912))
+  (global $fields (mut i32) (i32.const 0))
+  (global $aliases_head (mut i32) (i32.const 0))
+
+  ;; Lists keep their comment pointer. Store closing positions separately
+  ;; in pages 180..191, one word per 16-byte source record.
+  (func $extent (param $p i32) (result i32)
+    (i32.add (i32.const 11796480) (i32.shr_u (i32.sub (local.get $p) (global.get $output)) (i32.const 2))))
+
+  ;; Return the exact source length, including parentheses for a list.
+  (func $width (param $p i32) (result i32)
+    (if (i32.eq (call $initial (local.get $p)) (i32.const 40))
+      (then (return (i32.sub (i32.load (call $extent (local.get $p))) (i32.load (local.get $p))))))
+    (i32.load offset=4 (local.get $p)))
+
+  ;; Append a trusted fragment or a run of ordinary UTF-8 bytes.
+  (func $raw (param $p i32) (param $n i32)
+    (call $reject (i32.gt_u (local.get $n) (i32.sub (i32.const 16777216) (global.get $write_at))) (i32.const 4450))
+    (memory.copy (global.get $write_at) (local.get $p) (local.get $n))
+    (global.set $write_at (i32.add (global.get $write_at) (local.get $n))))
+
+  ;; Append a NUL-terminated constant to the snapshot.
+  (func $put (param $p i32) (call $raw (local.get $p) (call $length (local.get $p))))
+
+  ;; Append a nonnegative decimal index or source position.
+  (func $number (param $n i32) (local $p i32)
+    (local.set $p (call $digits (local.get $n)))
+    (call $raw (local.get $p) (i32.sub (i32.const 128) (local.get $p))))
+
+  ;; Escape a fragment of a JSON string. Preserve embedded zeroes in
+  ;; exports. Slash and non-ASCII characters need no transformation.
+  (func $escaped (param $p i32) (param $n i32)
+    (local $start i32) (local $end i32) (local $c i32)
+    (local.set $start (local.get $p))
+    (local.set $end (i32.add (local.get $p) (local.get $n)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        (local.set $c (i32.load8_u (local.get $p)))
+        (if (i32.or (i32.lt_u (local.get $c) (i32.const 32))
+            (i32.or (i32.eq (local.get $c) (i32.const 34)) (i32.eq (local.get $c) (i32.const 92))))
+          (then
+            (call $raw (local.get $start) (i32.sub (local.get $p) (local.get $start)))
+            (if (i32.lt_u (local.get $c) (i32.const 32))
+              (then
+                (call $put (i32.const 55000))
+                (call $raw (i32.add (i32.const 50800) (i32.shr_u (local.get $c) (i32.const 4))) (i32.const 1))
+                (call $raw (i32.add (i32.const 50800) (i32.and (local.get $c) (i32.const 15))) (i32.const 1)))
+              (else (call $put (i32.const 55005)) (call $raw (local.get $p) (i32.const 1))))
+            (local.set $start (i32.add (local.get $p) (i32.const 1)))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $more)))
+    (call $raw (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+
+  ;; Quote a byte slice, a syntax node or a file name.
+  (func $string (param $p i32) (param $n i32)
+    (call $put (i32.const 55007))
+    (call $escaped (local.get $p) (local.get $n))
+    (call $put (i32.const 55007)))
+
+  ;; The syntax tree retains raw spellings, including type expressions.
+  (func $node_text (param $p i32)
+    (call $string (i32.load (local.get $p)) (call $width (local.get $p))))
+
+  ;; Use the same path for the file and every diagnostic and task.
+  (func $filename (call $string (global.get $path) (call $length (global.get $path))))
+
+  ;; JSON positions use one-based Unicode columns and half-open byte ranges.
+  (func $span (param $line i32) (param $start i32) (param $n i32)
+    (call $put (i32.const 55009))
+    (call $number (local.get $line))
+    (call $put (i32.const 55018))
+    (call $number (call $column_number (local.get $start)))
+    (call $put (i32.const 55029))
+    (call $number (i32.sub (local.get $start) (global.get $input)))
+    (call $put (i32.const 55039))
+    (call $number (i32.add (i32.sub (local.get $start) (global.get $input)) (local.get $n)))
+    (call $put (i32.const 55047)))
+
+  ;; Append the current symbol to a message or field identifier.
+  (func $display
+    (call $escaped (i32.load (global.get $symbol)) (i32.load offset=4 (global.get $symbol))))
+
+  ;; Compare a decoded name against an exact selector.
+  (func $select_name (param $p i32) (param $n i32) (local $arg i32)
+    (local.set $arg (global.get $filter))
+    (if (i32.eqz (local.get $arg)) (then (return)))
+    (if (call $matches (local.get $p) (i32.add (local.get $p) (local.get $n)) (local.get $arg))
+      (then
+        (call $reject (i32.and (i32.ne (global.get $selected) (i32.const 0))
+            (i32.ne (global.get $selected) (global.get $symbol))) (i32.const 55049))
+        (global.set $selected (global.get $symbol)))))
+
+  ;; Decode each public name temporarily. The full list follows inline
+  ;; exports with standalone export declarations, in their source order.
+  (func $json_export (param $str i32) (param $emit i32) (local $saved i32) (local $n i32)
+    (local.set $saved (global.get $names))
+    (call $export_name (local.get $str))
+    (local.set $n (i32.sub (global.get $names) (local.get $saved)))
+    (if (i32.eq (local.get $emit) (i32.const 2))
+      (then
+        (if (i32.eq (local.get $n) (i32.load (i32.const 57004)))
+          (then
+            (if (call $equal (local.get $saved) (i32.load (i32.const 57000)) (local.get $n))
+              (then
+                (call $reject (i32.and (i32.ne (global.get $target) (i32.const 0))
+                    (i32.ne (global.get $target) (global.get $symbol))) (i32.const 56060))
+                (global.set $target (global.get $symbol))))))
+        (global.set $names (local.get $saved))
+        (return)))
+    (if (local.get $emit)
+      (then
+        (if (global.get $fields) (then (call $put (i32.const 55069))))
+        (global.set $fields (i32.const 1))
+        (call $string (local.get $saved) (local.get $n)))
+      (else (call $select_name (local.get $saved) (local.get $n))))
+    (global.set $names (local.get $saved)))
+
+  ;; Match standalone exports by raw function identifier or Wasm index.
+  (func $exports (param $f i32) (param $emit i32) (local $p i32) (local $ref i32) (local $id i32)
+    (global.set $fields (i32.const 0))
+    (local.set $p (call $next (local.get $f)))
+    (loop $inline
+      (if (i32.lt_u (local.get $p) (call $after (local.get $f)))
+        (then
+          (if (call $form (local.get $p) (i32.const 4220))
+            (then
+              (local.set $id (i32.add (local.get $p) (i32.const 32)))
+              (call $reject (i32.ge_u (local.get $id) (call $after (local.get $p))) (i32.const 4500))
+              (call $json_export (local.get $id) (local.get $emit))))
+          (local.set $p (call $after (local.get $p)))
+          (br $inline))))
+    (if (global.get $template) (then (return)))
+    (local.set $p (global.get $aliases_head))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $p)))
+        (local.set $ref (i32.add (call $child (local.get $p) (i32.const 4200)) (i32.const 32)))
+        (local.set $id (i32.add (local.get $f) (i32.const 32)))
+        (if (i32.eq (call $initial (local.get $ref)) (i32.const 36))
+          (then
+            (if (i32.and (i32.lt_u (local.get $id) (call $after (local.get $f)))
+                (call $same_name (local.get $id) (local.get $ref)))
+              (then (call $json_export (i32.add (local.get $p) (i32.const 32)) (local.get $emit)))))
+          (else
+            (if (i32.eq (call $index (local.get $ref)) (i32.load offset=16 (global.get $symbol)))
+              (then (call $json_export (i32.add (local.get $p) (i32.const 32)) (local.get $emit))))))
+        (local.set $p (i32.load offset=4 (local.get $p)))
+        (br $more))))
+
+  ;; Match only a nonempty form with the requested head.
+  (func $form (param $p i32) (param $head i32) (result i32)
+    (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return (i32.const 0))))
+    (call $is (call $next (local.get $p)) (local.get $head)))
+
+  ;; Walk every group in the effective signature. A type use supplies
+  ;; types only. It never gives local names to the using function.
+  (func $types (param $f i32) (param $key i32) (local $sig i32) (local $p i32)
+    (local $id i32) (local $t i32) (local $first i32) (local $count i32)
+    (local.set $sig (call $signature (local.get $f)))
+    (local.set $p (call $next (local.get $sig)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $sig))))
+        (block $skip
+          (br_if $skip (i32.eqz (call $form (local.get $p) (local.get $key))))
+          (local.set $t (i32.add (local.get $p) (i32.const 32)))
+          (local.set $id (i32.const 0))
+          (if (i32.and (i32.eq (local.get $key) (i32.const 5100)) (call $named (local.get $p)))
+            (then
+              (if (i32.eq (local.get $f) (local.get $sig)) (then (local.set $id (local.get $t))))
+              (local.set $t (call $after (local.get $t)))))
+          (loop $items
+            (br_if $skip (i32.ge_u (local.get $t) (call $after (local.get $p))))
+            (if (local.get $first) (then (call $put (i32.const 55069))))
+            (local.set $first (i32.const 1))
+            (if (i32.eq (local.get $key) (i32.const 5100))
+              (then
+                (call $reject (i32.ge_u (local.get $count) (i32.const 32768)) (i32.const 4450))
+                (i32.store offset=10616832 (i32.mul (local.get $count) (i32.const 4)) (local.get $t))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                (call $put (i32.const 55071))
+                (if (local.get $id)
+                  (then (call $string (i32.add (i32.load (local.get $id)) (i32.const 1))
+                      (i32.sub (i32.load offset=4 (local.get $id)) (i32.const 1))))
+                  (else (call $put (i32.const 55073))))
+                (call $put (i32.const 55069))))
+            (call $node_text (local.get $t))
+            (if (i32.eq (local.get $key) (i32.const 5100)) (then (call $put (i32.const 55076))))
+            (local.set $t (call $after (local.get $t)))
+            (br $items)))
+        (local.set $p (call $after (local.get $p)))
+        (br $more)))
+    (if (i32.eq (local.get $key) (i32.const 5100)) (then (global.set $param_count (local.get $count)))))
+
+  ;; Only a named group has one binding preceded by another child.
+  (func $named (param $p i32) (result i32) (local $id i32)
+    (local.set $id (i32.add (local.get $p) (i32.const 32)))
+    (i32.and (i32.eq (call $arity (local.get $p)) (i32.const 1))
+      (i32.lt_u (call $after (local.get $id)) (call $after (local.get $p)))))
+
+  ;; The index table is free after export resolution. Reuse it for
+  ;; parameter types while reading test operands of one function.
+  (global $param_count (mut i32) (i32.const 0))
+
+  ;; Field IDs always begin with the actual symbol, even when selected
+  ;; through a different public export.
+  (func $field (param $part i32)
+    (if (global.get $fields) (then (call $put (i32.const 55069))))
+    (global.set $fields (i32.const 1))
+    (call $put (i32.const 55078))
+    (call $display)
+    (call $put (local.get $part)))
+
+  ;; Append the operand spelling, source span and declared type.
+  (func $operand (param $node i32) (param $ty_start i32) (param $ty_size i32)
+    (call $node_text (local.get $node))
+    (call $put (i32.const 55086))
+    (call $span (i32.load offset=8 (local.get $node)) (i32.load (local.get $node)) (call $width (local.get $node)))
+    (call $put (i32.const 55095))
+    (call $string (local.get $ty_start) (local.get $ty_size))
+    (call $put (i32.const 55047)))
+
+  ;; Arguments use parameter order. A draft can have more arguments
+  ;; than its signature, in which case there is no declared type.
+  (func $test_fields (param $test i32) (param $index i32)
+    (local $p i32) (local $arg i32) (local $i i32) (local $t i32)
+    (local.set $p (call $next (local.get $test)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $test))))
+        (local.set $arg (i32.add (local.get $p) (i32.const 32)))
+        (if (call $form (local.get $p) (i32.const 55102))
+          (then
+            (if (i32.lt_u (local.get $arg) (call $after (local.get $p)))
+              (then
+                (call $field (i32.const 55109))
+                (call $number (local.get $index))
+                (call $put (i32.const 55116))
+                (call $operand (local.get $arg) (i32.const 10747904) (i32.sub (call $results) (i32.const 10747904)))))))
+        (if (call $form (local.get $p) (i32.const 55148))
+          (then
+            (local.set $i (i32.const 0))
+            (loop $args
+              (if (i32.lt_u (local.get $arg) (call $after (local.get $p)))
+                (then
+                  (call $field (i32.const 55109))
+                  (call $number (local.get $index))
+                  (call $put (i32.const 55153))
+                  (call $number (local.get $i))
+                  (call $put (i32.const 55159))
+                  (if (i32.lt_u (local.get $i) (global.get $param_count))
+                    (then
+                      (local.set $t (i32.load offset=10616832 (i32.mul (local.get $i) (i32.const 4))))
+                      (call $operand (local.get $arg) (i32.load (local.get $t)) (call $width (local.get $t))))
+                    (else (call $operand (local.get $arg) (i32.const 0) (i32.const 0))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (local.set $arg (call $after (local.get $arg)))
+                  (br $args))))))
+        (local.set $p (call $after (local.get $p)))
+        (br $more))))
+
+  ;; Declarations have no executable operands. Walk other folded forms
+  ;; in evaluation order and handle flat instructions in source order.
+  (data (i32.const 52000) "param\00result\00test\00local\00type\00export\00import\00requires\00ensures\00effects\00property\00\00")
+  ;; Exclude every non-instruction group before entering its children.
+  (func $skip_group (param $p i32) (result i32) (local $key i32)
+    (local.set $key (i32.const 52000))
+    (loop $more
+      (if (call $is (local.get $p) (local.get $key)) (then (return (i32.const 1))))
+      (local.set $key (i32.add (local.get $key) (i32.add (call $length (local.get $key)) (i32.const 1))))
+      (br_if $more (i32.load8_u (local.get $key))))
+    i32.const 0)
+
+  ;; Only the immediate following a .const instruction is editable.
+  (global $constant_count (mut i32) (i32.const 0))
+  (global $producer (mut i32) (i32.const 0))
+  ;; Track the preceding instruction across nested forms.
+  (func $instruction (param $op i32) (local $n i32) (local $prev i32)
+    (if (global.get $selector) (then (call $match_operand (local.get $op)) (return)))
+    (local.set $prev (global.get $producer))
+    (if (local.get $prev)
+      (then
+        (call $field (i32.const 55184))
+        (call $number (global.get $constant_count))
+        (global.set $constant_count (i32.add (global.get $constant_count) (i32.const 1)))
+        (call $put (i32.const 55197))
+        (call $operand (local.get $op) (i32.load (local.get $prev)) (i32.sub (i32.load offset=4 (local.get $prev)) (i32.const 6)))))
+    (global.set $producer (i32.const 0))
+    (local.set $n (i32.load offset=4 (local.get $op)))
+    (if (i32.ge_u (local.get $n) (i32.const 6))
+      (then
+        (if (call $equal (i32.add (i32.load (local.get $op)) (i32.sub (local.get $n) (i32.const 6))) (i32.const 55222) (i32.const 6))
+          (then (global.set $producer (local.get $op)))))))
+
+  ;; Nesting is bounded by the scanner. Children of a folded operator
+  ;; run first, followed by its head and any immediate operands.
+  (func $folded (param $form_node i32) (local $p i32)
+    (local.set $p (call $next (local.get $form_node)))
+    (if (call $skip_group (local.get $p)) (then (return)))
+    (local.set $p (call $next (local.get $p)))
+    (loop $children
+      (if (i32.lt_u (local.get $p) (call $after (local.get $form_node)))
+        (then
+          (if (i32.eq (call $initial (local.get $p)) (i32.const 40)) (then (call $folded (local.get $p))))
+          (local.set $p (call $after (local.get $p)))
+          (br $children))))
+    (local.set $p (call $next (local.get $form_node)))
+    (loop $atoms
+      (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (call $instruction (local.get $p))))
+      (local.set $p (call $after (local.get $p)))
+      (br_if $atoms (i32.lt_u (local.get $p) (call $after (local.get $form_node))))))
+
+  ;; Test fields precede code fields even when declarations are interleaved.
+  (func $body_fields (param $f i32) (local $p i32) (local $index i32)
+    (local.set $p (i32.add (local.get $f) (i32.const 32)))
+    (loop $tests
+      (if (i32.lt_u (local.get $p) (call $after (local.get $f)))
+        (then
+          (if (call $form (local.get $p) (i32.const 4230))
+            (then
+              (call $test_fields (local.get $p) (local.get $index))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+          (local.set $p (call $after (local.get $p)))
+          (br $tests))))
+    (call $code_fields (local.get $f)))
+
+  ;; Visit body instructions without interpreting the optional identifier.
+  (func $code_fields (param $f i32) (local $p i32)
+    (global.set $constant_count (i32.const 0))
+    (global.set $producer (i32.const 0))
+    (local.set $p (i32.add (local.get $f) (i32.const 32)))
+    (if (i32.eq (call $initial (local.get $p)) (i32.const 36)) (then (local.set $p (call $next (local.get $p)))))
+    (loop $code
+      (if (i32.lt_u (local.get $p) (call $after (local.get $f)))
+        (then
+          (if (i32.eq (call $initial (local.get $p)) (i32.const 40))
+            (then (call $folded (local.get $p)))
+            (else (call $instruction (local.get $p))))
+          (local.set $p (call $after (local.get $p)))
+          (br $code)))))
+
+  ;; The five repeatable tags have independent per-symbol counters.
+  (func $ordinal (param $slot i32)
+    (call $put (i32.const 55229))
+    (call $number (i32.load (local.get $slot)))
+    (i32.store (local.get $slot) (i32.add (i32.load (local.get $slot)) (i32.const 1))))
+
+  ;; Reuse parsed tag and type boundaries. Unknown tags remain plain prose.
+  (func $doc_field (param $start i32) (param $key i32) (param $end i32)
+    (param $param i32) (param $returns i32) (local $value i32) (local $id i32) (local $stop i32)
+    (call $field (i32.const 55231))
+    (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end)) (local.get $end)))
+    (block $ready
+      (if (local.get $param)
+        (then
+          (call $put (i32.const 55237))
+          (local.set $id (local.get $value))
+          (local.set $stop (call $until (local.get $id) (local.get $end) (i32.const 0)))
+          (if (i32.and (i32.eq (i32.load8_u (local.get $id)) (i32.const 36))
+              (i32.eqz (call $parameter (local.get $id) (local.get $stop))))
+            (then (local.set $id (i32.add (local.get $id) (i32.const 1)))))
+          (call $escaped (local.get $id) (i32.sub (local.get $stop) (local.get $id)))
+          (local.set $value (call $skip_space (local.get $stop) (local.get $end)))
+          (br $ready)))
+      (if (local.get $returns) (then (call $put (i32.const 55244)) (br $ready)))
+      (if (call $known_tag (local.get $start) (local.get $key))
+        (then
+          (call $raw (i32.add (local.get $start) (i32.const 1)) (i32.sub (i32.sub (local.get $key) (local.get $start)) (i32.const 1)))
+          (if (call $matches (local.get $start) (local.get $key) (i32.const 55252)) (then (call $ordinal (i32.const 53204))))
+          (if (call $matches (local.get $start) (local.get $key) (i32.const 55261)) (then (call $ordinal (i32.const 53208))))
+          (if (call $matches (local.get $start) (local.get $key) (i32.const 55266)) (then (call $ordinal (i32.const 53212))))
+          (if (call $matches (local.get $start) (local.get $key) (i32.const 55272)) (then (call $ordinal (i32.const 53216))))
+          (br $ready)))
+      (call $put (i32.const 55279))
+      (call $ordinal (i32.const 53200))
+      (local.set $value (local.get $start))
+      (global.set $ty (i32.const 0))
+      (global.set $ty_end (i32.const 0)))
+    (call $put (i32.const 55291))
+    (call $string (local.get $value) (i32.sub (local.get $end) (local.get $value)))
+    (call $put (i32.const 55086))
+    (call $span (global.get $row) (local.get $value) (i32.sub (local.get $end) (local.get $value)))
+    (call $put (i32.const 55095))
+    (call $string (global.get $ty) (i32.sub (global.get $ty_end) (global.get $ty)))
+    (call $put (i32.const 55047)))
+
+  ;; Collect warnings after rendering all symbols. The lint pass may now
+  ;; reuse the symbol arena for locals, as in the text renderer.
+  (func $diagnostic (param $code i32)
+    (if (global.get $warnings) (then (call $put (i32.const 55069))))
+    (global.set $warnings (i32.add (global.get $warnings) (i32.const 1)))
+    (call $put (i32.const 55315))
+    (call $put (local.get $code))
+    (call $put (i32.const 55325)))
+
+  ;; Close one warning after its raw message fragments have been escaped.
+  (func $diagnostic_end (param $line i32) (param $start i32) (param $n i32)
+    (call $put (i32.const 55339))
+    (call $span (local.get $line) (local.get $start) (local.get $n))
+    (call $put (i32.const 55349))
+    (call $filename)
+    (call $put (i32.const 55047)))
+
+  ;; An unused local points to a name. An addition spans three tokens.
+  (func $lint_json (param $node i32) (param $message i32) (local $n i32) (local $add i32)
+    (local.set $n (i32.load offset=4 (local.get $node)))
+    (if (i32.eq (local.get $message) (i32.const 5000))
+      (then
+        (call $diagnostic (i32.const 55358))
+        (call $put (i32.const 55371))
+        (call $escaped (i32.load (local.get $node)) (local.get $n)))
+      (else
+        (call $diagnostic (i32.const 55385))
+        (call $put (i32.const 55404))
+        (local.set $add (call $after (call $after (local.get $node))))
+        (local.set $n (i32.sub (i32.add (i32.load (local.get $add)) (i32.const 7)) (i32.load (local.get $node))))))
+    (call $diagnostic_end (i32.load offset=8 (local.get $node)) (i32.load (local.get $node)) (local.get $n)))
+
+  ;; Preserve the tag or parameter span, including any optional dollar.
+  (func $tag_json (param $start i32) (param $message i32) (local $n i32)
+    (local.set $n (i32.sub (global.get $tag_end) (local.get $start)))
+    (if (i32.eq (local.get $message) (i32.const 5550))
+      (then
+        (call $diagnostic (i32.const 55433))
+        (call $display)
+        (call $put (i32.const 5580))
+        (call $escaped (i32.const 10747904) (i32.sub (call $results) (i32.const 10747904)))
+        (call $put (i32.const 55449)))
+      (else
+        (if (i32.eq (local.get $message) (i32.const 5500))
+          (then (call $diagnostic (i32.const 55451)) (call $put (i32.const 55466)))
+          (else
+            (call $diagnostic (i32.const 55486))
+            (call $display)
+            (call $put (i32.const 5460))))
+        (call $escaped (local.get $start) (local.get $n))))
+    (call $diagnostic_end (global.get $row) (local.get $start) (local.get $n)))
+
+  ;; Tasks belong to the entire input, even outside the selected symbol.
+  (func $task_json (param $tag i32) (param $start i32) (param $n i32) (param $p i32) (param $end i32)
+    (if (global.get $fields) (then (call $put (i32.const 55069))))
+    (global.set $fields (i32.const 1))
+    (call $put (i32.const 55504))
+    (call $put (local.get $tag))
+    (call $put (i32.const 55507))
+    (call $string (local.get $p) (i32.sub (local.get $end) (local.get $p)))
+    (call $put (i32.const 55069))
+    (call $span (global.get $row) (local.get $start) (local.get $n))
+    (call $put (i32.const 55069))
+    (call $filename)
+    (call $put (i32.const 55076)))
+
+  ;; Resolve a symbol exactly once. A dollar prefix applies only to
+  ;; identifiers, while public names may themselves begin with a dollar.
+  (func $choose (param $s i32) (local $saved i32)
+    (call $select_name (i32.load (local.get $s)) (i32.load offset=4 (local.get $s)))
+    (local.set $saved (global.get $filter))
+    (if (i32.eq (i32.load8_u (local.get $saved)) (i32.const 36))
+      (then
+        (global.set $filter (i32.add (local.get $saved) (i32.const 1)))
+        (call $select_name (i32.load (local.get $s)) (i32.load offset=4 (local.get $s)))
+        (global.set $filter (local.get $saved))))
+    (call $exports (i32.load offset=12 (local.get $s)) (i32.const 0)))
+
+  ;; Emit one function with its raw declaration span, effective signature,
+  ;; documentation, inline tests and editable constants.
+  (func $json_symbol (param $top i32) (param $f i32)
+    (call $put (i32.const 55510))
+    (call $display)
+    (call $put (i32.const 55520))
+    (call $exports (local.get $f) (i32.const 1))
+    (call $put (i32.const 55534))
+    (call $span (i32.load offset=8 (local.get $f)) (i32.load (local.get $f)) (call $width (local.get $f)))
+    (call $put (i32.const 55544))
+    (call $types (local.get $f) (i32.const 5100))
+    (call $put (i32.const 55556))
+    (call $types (local.get $f) (i32.const 4910))
+    (call $put (i32.const 55570))
+    (global.set $fields (i32.const 0))
+    (memory.fill (i32.const 53200) (i32.const 0) (i32.const 20))
+    (call $bind (local.get $top))
+    (if (global.get $template) (then (call $bind (local.get $f))))
+    (call $body_fields (local.get $f))
+    (call $put (i32.const 55583)))
+
+  ;; The optional lookup pass rejects ambiguity before any output.
+  (func $json_symbols (param $lookup i32) (local $top i32) (local $comma i32)
+    (global.set $symbol (global.get $slots))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (global.get $symbol) (global.get $symbols)))
+        (local.set $top (i32.load offset=8 (global.get $symbol)))
+        (if (call $form (local.get $top) (i32.const 4210)) (then (global.set $template (local.get $top))))
+        (if (local.get $lookup)
+          (then (call $choose (global.get $symbol)))
+          (else
+            (if (i32.or (i32.eqz (global.get $filter)) (i32.eq (global.get $selected) (global.get $symbol)))
+              (then
+                (if (local.get $comma) (then (call $put (i32.const 55069))))
+                (local.set $comma (i32.const 1))
+                (call $json_symbol (local.get $top) (i32.load offset=12 (global.get $symbol)))))))
+        (global.set $template (i32.const 0))
+        (global.set $symbol (i32.add (global.get $symbol) (i32.const 32)))
+        (br $more))))
+
+  ;; The selector grammar is a fixed sequence of tokens. A question mark
+  ;; captures one atom. The five 16-byte records at 57000 hold the export,
+  ;; operation, operand number, constant instruction and expected literal.
+  (data (i32.const 56000) "--select\00")
+  (data (i32.const 56020) "Invalid selector. See help query.\0a\00")
+  (data (i32.const 56060) "Expected one matching operand.\0a\00")
+  (data (i32.const 56100) "\22,\22node\22:\00")
+  (data (i32.const 56120) ",\22diagnostics\22:[\00")
+  (data (i32.const 56140) ".get\00.add\00.sub\00.mul\00")
+  (data (i32.const 56200)
+    "(\00select\00(\00export\00?\00)\00(\00descendant\00(\00op\00?\00)\00)\00"
+    "(\00operand\00?\00)\00(\00where\00(\00op\00?\00)\00(\00value\00?\00)\00)\00)\00\00")
+  (global $selector (mut i32) (i32.const 0))
+  (global $target (mut i32) (i32.const 0))
+  (global $side (mut i32) (i32.const 0))
+  (global $depth (mut i32) (i32.const 0))
+  (global $hit (mut i32) (i32.const 0))
+  (global $hit_index (mut i32) (i32.const 0))
+
+  ;; Match a four-byte suffix on a raw atom.
+  (func $ends (param $op i32) (param $key i32) (result i32) (local $n i32)
+    (local.set $n (i32.load offset=4 (local.get $op)))
+    (if (i32.lt_u (local.get $n) (i32.const 5)) (then (return (i32.const 0))))
+    (call $equal (i32.add (i32.load (local.get $op)) (i32.sub (local.get $n) (i32.const 4))) (local.get $key) (i32.const 4)))
+
+  ;; Arithmetic is the only supported binary producer in a selector.
+  (func $arithmetic (param $op i32) (result i32)
+    (i32.or (call $ends (local.get $op) (i32.const 56145))
+      (i32.or (call $ends (local.get $op) (i32.const 56150)) (call $ends (local.get $op) (i32.const 56155)))))
+
+  ;; Use the source lexer on the bounded argument. Never interpret text
+  ;; following its terminator as part of an unfinished comment.
+  (func $parse_selector (local $key i32) (local $slot i32) (local $saved i32)
+    (local $start i32) (local $kind i32) (local $n i32)
+    (local.set $saved (global.get $end))
+    (global.set $cursor (global.get $selector))
+    (global.set $end (i32.add (global.get $selector) (call $length (global.get $selector))))
+    (local.set $slot (i32.const 57000))
+    (local.set $key (i32.const 56200))
+    (block $done
+      (loop $read_next
+        (call $trivia)
+        (br_if $done (i32.eq (global.get $cursor) (global.get $end)))
+        (local.set $start (global.get $cursor))
+        (local.set $kind (call $token))
+        (br_if $read_next (i32.eq (local.get $kind) (i32.const 59)))
+        (if (i32.eq (i32.load8_u (local.get $key)) (i32.const 63))
+          (then
+            (call $reject (i32.ne (local.get $kind) (i32.const 1)) (i32.const 56020))
+            (i32.store (local.get $slot) (local.get $start))
+            (i32.store offset=4 (local.get $slot) (i32.sub (global.get $cursor) (local.get $start)))
+            (local.set $slot (call $next (local.get $slot))))
+          (else (call $reject (i32.eqz (call $word (local.get $start) (local.get $key))) (i32.const 56020))))
+        (local.set $key (i32.add (local.get $key) (i32.add (call $length (local.get $key)) (i32.const 1))))
+        (br $read_next)))
+    (call $reject (i32.load8_u (local.get $key)) (i32.const 56020))
+    (global.set $end (local.get $saved))
+    (global.set $side (call $is (i32.const 57032) (i32.const 4260)))
+    (call $reject (i32.eqz (i32.or (global.get $side) (call $is (i32.const 57032) (i32.const 56400)))) (i32.const 56020))
+    (call $reject (i32.eqz (call $arithmetic (i32.const 57016))) (i32.const 56020))
+    (local.set $n (i32.sub (i32.load (i32.const 57020)) (i32.const 4)))
+    (call $reject (i32.ne (i32.load (i32.const 57052)) (i32.add (local.get $n) (i32.const 6))) (i32.const 56020))
+    (call $reject (i32.eqz (call $equal (i32.load (i32.const 57016)) (i32.load (i32.const 57048)) (local.get $n))) (i32.const 56020))
+    (call $reject (i32.eqz (call $equal (i32.add (i32.load (i32.const 57048)) (local.get $n))
+          (i32.const 55222) (i32.const 6))) (i32.const 56020))
+    (local.set $start (global.get $names))
+    (call $export_name (i32.const 57000))
+    (i32.store (i32.const 57000) (local.get $start))
+    (i32.store (i32.const 57004) (i32.sub (global.get $names) (local.get $start))))
+  (data (i32.const 56400) "1\00")
+
+  ;; Before writing JSON, borrow the empty output arena for the stack.
+  ;; Each syntax record contributes at most one pair of words.
+  (func $push_operand (param $node i32)
+    (i32.store offset=12582912 (global.get $depth) (local.get $node))
+    (i32.store offset=12582916 (global.get $depth) (global.get $constant_count))
+    (global.set $depth (i32.add (global.get $depth) (i32.const 8))))
+
+  ;; Pop right then left. An unknown value can never match a literal.
+  (func $binary_operand (param $op i32) (local $entry i32) (local $node i32)
+    (local.set $entry (i32.sub (global.get $depth) (i32.shl (global.get $side) (i32.const 3))))
+    (if (i32.and (i32.ge_s (local.get $entry) (i32.const 8)) (call $same_name (local.get $op) (i32.const 57016)))
+      (then
+        (local.set $node (i32.load offset=12582904 (local.get $entry)))
+        (if (local.get $node)
+          (then
+            (call $reject (global.get $hit) (i32.const 56060))
+            (global.set $hit (local.get $node))
+            (global.set $hit_index (i32.load offset=12582908 (local.get $entry)))))))
+    (global.set $depth (select (i32.sub (global.get $depth) (i32.const 16)) (i32.const 0)
+        (i32.ge_u (global.get $depth) (i32.const 16))))
+    (call $push_operand (i32.const 0)))
+
+  ;; Share the exact folded instruction order and constant numbering of
+  ;; the complete snapshot. A get consumes its own immediate.
+  (func $match_operand (param $op i32) (local $n i32)
+    (if (global.get $producer)
+      (then
+        (if (i32.eq (global.get $producer) (i32.const 1))
+          (then (call $push_operand (i32.const 0)))
+          (else
+            (call $push_operand (select (local.get $op) (i32.const 0)
+                (i32.and (call $same_name (global.get $producer) (i32.const 57048))
+                  (call $same_name (local.get $op) (i32.const 57064)))))
+            (global.set $constant_count (i32.add (global.get $constant_count) (i32.const 1)))))
+        (global.set $producer (i32.const 0))
+        (return)))
+    (local.set $n (i32.load offset=4 (local.get $op)))
+    (if (i32.gt_u (local.get $n) (i32.const 6))
+      (then
+        (if (call $equal (i32.add (i32.load (local.get $op)) (i32.sub (local.get $n) (i32.const 6))) (i32.const 55222) (i32.const 6))
+          (then (global.set $producer (local.get $op)) (return)))))
+    (if (call $ends (local.get $op) (i32.const 56140)) (then (global.set $producer (i32.const 1)) (return)))
+    (if (call $arithmetic (local.get $op)) (then (call $binary_operand (local.get $op)) (return)))
+    (global.set $depth (i32.const 0)))
+
+  ;; Resolve only a public export in the optional symbol scope. Imports
+  ;; and generic templates have no directly editable module body.
+  (func $find_operand (local $f i32)
+    (call $parse_selector)
+    (global.set $symbol (global.get $slots))
+    (loop $more
+      (if (i32.lt_u (global.get $symbol) (global.get $symbols))
+        (then
+          (local.set $f (i32.load offset=12 (global.get $symbol)))
+          (if (i32.and (i32.eq (local.get $f) (i32.load offset=8 (global.get $symbol)))
+              (i32.or (i32.eqz (global.get $selected)) (i32.eq (global.get $selected) (global.get $symbol))))
+            (then (call $exports (local.get $f) (i32.const 2))))
+          (global.set $symbol (i32.add (global.get $symbol) (i32.const 32)))
+          (br $more))))
+    (call $reject (i32.eqz (global.get $target)) (i32.const 56060))
+    (global.set $symbol (global.get $target))
+    (call $code_fields (i32.load offset=12 (global.get $symbol)))
+    (call $reject (i32.eqz (global.get $hit)) (i32.const 56060)))
+
+  ;; Emit one selected field using the same value and span renderer.
+  (func $selected_field
+    (call $put (i32.const 56100))
+    (global.set $fields (i32.const 0))
+    (call $field (i32.const 55184))
+    (call $number (global.get $hit_index))
+    (call $put (i32.const 55197))
+    (call $operand (global.get $hit) (i32.load (i32.const 57048)) (i32.sub (i32.load (i32.const 57052)) (i32.const 6)))
+    (call $put (i32.const 56120)))
+
+  ;; Build the shared doc, lint, query and REPL snapshot. Hash only the
+  ;; original bytes. Padding lives in the lookahead page after the input.
+  (func $snapshot (local $id i32)
+    (call $collect)
+    (if (global.get $filter)
+      (then
+        (call $json_symbols (i32.const 1))
+        (call $reject (i32.eqz (global.get $selected)) (i32.const 55586))))
+    (if (global.get $selector) (then (call $find_operand)))
+    (call $put (i32.const 55604))
+    (call $digest (global.get $input) (i32.sub (global.get $end) (global.get $input)) (i32.const 50900))
+    (memory.fill (global.get $end) (i32.const 0) (i32.const 72))
+    (call $raw (i32.const 50900) (i32.const 64))
+    (if (global.get $selector)
+      (then (call $selected_field))
+      (else
+        (call $put (i32.const 55618))
+        (call $filename)
+        (call $put (i32.const 55628))
+        (local.set $id (i32.add (global.get $output) (i32.const 32)))
+        (if (i32.and (i32.lt_u (local.get $id) (call $after (global.get $output))) (i32.eq (call $initial (local.get $id)) (i32.const 36)))
+          (then (call $node_text (local.get $id)))
+          (else (call $put (i32.const 55073))))
+        (call $put (i32.const 55639))
+        (call $json_symbols (i32.const 0))
+        (call $put (i32.const 55652))))
+    (call $document_symbols (i32.const 1))
+    (if (i32.eqz (global.get $doc)) (then (call $lint)))
+    (if (i32.eqz (global.get $selector))
+      (then
+        (call $put (i32.const 55670))
+        (global.set $fields (i32.const 0))
+        (call $all_tasks)))
+    (call $put (i32.const 55682))
+    (call $send (i32.const 1) (i32.const 12582912) (i32.sub (global.get $write_at) (i32.const 12582912))))
+
   ;; The host normalizes the source path. Options occupy the remaining
   ;; argument slots. Duplicate and incompatible options fail before I/O.
   (func (export "_start") (local $count i32) (local $i i32) (local $arg i32)
     (local $mode i32) (local $strict i32) (local $specified i32)
     (call $reject (call $sizes (i32.const 32) (i32.const 36)) (i32.const 4400))
     (local.set $count (i32.load (i32.const 32)))
-    (call $reject (i32.gt_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 4)) (i32.const 4300))
+    (call $reject (i32.gt_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 6)) (i32.const 4300))
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
     (global.set $format (call $option (i32.load (i32.const 260)) (i32.const 4096)))
-    (global.set $doc (call $option (i32.load (i32.const 260)) (i32.const 5170)))
+    (global.set $repl (call $option (i32.load (i32.const 260)) (i32.const 51100)))
+    (global.set $query (i32.or (global.get $repl) (call $option (i32.load (i32.const 260)) (i32.const 51000))))
+    (global.set $doc (i32.or (global.get $query) (call $option (i32.load (i32.const 260)) (i32.const 5170))))
     (call $reject (i32.eqz (i32.or (i32.or (global.get $format) (global.get $doc))
           (call $option (i32.load (i32.const 260)) (i32.const 4100)))) (i32.const 4300))
     (local.set $i (i32.const 3))
@@ -1404,15 +2329,43 @@
                   (i32.mul (i32.const 2) (call $option (local.get $arg) (i32.const 4120)))))
               (call $reject (i32.eqz (local.get $mode)) (i32.const 4300)))
             (else
+              (if (call $option (local.get $arg) (i32.const 51010))
+                (then
+                  (call $reject (i32.or (i32.eqz (global.get $query)) (global.get $filter)) (i32.const 4300))
+                  (call $reject (i32.ge_u (local.get $i) (local.get $count)) (i32.const 4300))
+                  (global.set $filter (i32.load offset=256 (i32.mul (local.get $i) (i32.const 4))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $options)))
+              (if (call $option (local.get $arg) (i32.const 56000))
+                (then
+                  (call $reject (i32.or (i32.eqz (global.get $query)) (global.get $selector)) (i32.const 4300))
+                  (call $reject (i32.ge_u (local.get $i) (local.get $count)) (i32.const 4300))
+                  (global.set $selector (i32.load offset=256 (i32.mul (local.get $i) (i32.const 4))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $options)))
+              (if (call $option (local.get $arg) (i32.const 51020))
+                (then
+                  (call $reject (i32.or (local.get $specified) (global.get $query)) (i32.const 4300))
+                  (local.set $specified (i32.const 1))
+                  (global.set $json (i32.const 1))
+                  (br $options)))
               (if (call $option (local.get $arg) (i32.const 5180))
                 (then
                   (call $reject (i32.or (local.get $specified) (i32.ge_u (local.get $i) (local.get $count))) (i32.const 4300))
                   (local.set $specified (i32.const 1))
                   (local.set $arg (i32.load offset=256 (i32.mul (local.get $i) (i32.const 4))))
                   (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (global.set $json (call $option (local.get $arg) (i32.const 51030)))
+                  (br_if $options (global.get $json))
+                  (if (global.get $query)
+                    (then
+                      (global.set $raw_source (call $option (local.get $arg) (i32.const 51040)))
+                      (call $reject (i32.eqz (global.get $raw_source)) (i32.const 4300))
+                      (br $options)))
                   (global.set $tasks (call $option (local.get $arg) (i32.const 5200)))
                   (call $reject (i32.eqz (i32.or (global.get $tasks) (call $option (local.get $arg) (i32.const 5190)))) (i32.const 4300))
                   (br $options)))
+              (call $reject (global.get $query) (i32.const 4300))
               (if (call $option (local.get $arg) (i32.const 4140))
                 (then
                   (call $reject (global.get $style) (i32.const 4300))
@@ -1422,14 +2375,20 @@
                       (i32.eqz (call $option (local.get $arg) (i32.const 4130)))) (i32.const 4300))
                   (local.set $strict (i32.const 1))))))
           (br $options))))
-    (call $reject (i32.and (global.get $style) (i32.or (global.get $doc) (global.get $tasks))) (i32.const 4300))
+    (global.set $json (i32.or (global.get $query) (global.get $json)))
+    (call $reject (i32.and (global.get $style) (i32.or (global.get $json)
+          (i32.or (global.get $doc) (global.get $tasks)))) (i32.const 4300))
     (call $load)
     (call $scan)
     (if (global.get $format) (then (call $formatted (local.get $mode)) (return)))
     (global.set $aliases (i32.or (call $child (global.get $output) (i32.const 5120))
         (call $child (global.get $output) (i32.const 5130))))
-    (if (i32.eqz (global.get $style)) (then (call $documentation)))
-    (if (i32.eqz (global.get $doc)) (then (call $lint)))
+    (if (global.get $raw_source) (then (call $text (global.get $input) (global.get $end)) (return)))
+    (if (global.get $json)
+      (then (call $snapshot))
+      (else
+        (if (i32.eqz (global.get $style)) (then (call $documentation)))
+        (if (i32.eqz (global.get $doc)) (then (call $lint)))))
     (if (i32.and (local.get $strict) (i32.ne (global.get $warnings) (i32.const 0))) (then (call $exit (i32.const 1))))))
 
 ;; @copyright 2026 Sendanor <info@sendanor.fi>

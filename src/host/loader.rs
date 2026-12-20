@@ -116,6 +116,21 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
             disk.directory_change(&path, args[0] == "mkdir")?;
         }
         ("repl", [_]) => {} // UI mode notification. The guest owns stdin.
+        ("eval", [operation, source]) if operation == "doc" => {
+            let program = std::path::Path::new("source.wasm");
+            let mut input = Disk::new(std::path::Path::new(""));
+            input.insert("source.wasm", disk.get("source.wasm")?.to_vec())?;
+            input.insert("repl", source.as_bytes().to_vec())?;
+            let args = ["repl", "repl"].map(String::from);
+            let (status, _) = execute(
+                program,
+                &args,
+                Workspace::Image(input),
+                Role::Inspector,
+                None,
+            )?;
+            return Ok(status.into());
+        }
         ("eval", [operation, source]) if matches!(operation.as_str(), "value" | "type") => {
             let result = expression(disk, source, operation == "type")
                 .unwrap_or_else(super::expression::failure);
@@ -439,7 +454,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
 
 pub(super) fn install(linker: &mut Linker<Command>, role: Role) -> Result<()> {
     match role {
-        Role::Plain | Role::Checker | Role::Library => {}
+        Role::Plain | Role::Checker | Role::Inspector | Role::Library => {}
         Role::Shell => {
             // Store-local counter, shared by every launch from this shell.
             linker.func_wrap(ABI, "launch", launch)?;

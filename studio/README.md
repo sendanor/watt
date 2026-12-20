@@ -21,7 +21,7 @@ rmdir src
 
 Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two passing tests. The last three commands move your copy back to `/home` and remove the empty directory. Use `cd` to return home. The explorer and terminal share a working directory for the tab. The editor keeps its open file when you change directories. Type `help` for the other commands.
 
-The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized data. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 256 KiB. A browser library import can send up to 512 KiB at once. Other requests, including MCP, have a 400,000-byte limit. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
+The disk holds up to 128 files including build artifacts, 128 directories and 512 KiB of serialized workspace data. A separate 128 KiB allowance holds the compiled profile tools. Use relative paths or paths under `/home`. Each `.wat` or `.watt` file can hold 256 KiB. A browser library import can send up to 512 KiB at once. Other requests, including MCP, have a 400,000-byte limit. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
 Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Tests can import the target module. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
 
@@ -57,7 +57,9 @@ Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for 
 
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file.
 
-Run `doc` to read the open file’s documentation or `doc --format tasks` to list tasks with line and column numbers. Run `lint --strict` to check parameter and return annotations, unused named locals and redundant additions. Use `lint --style main.watt` to include functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.
+Run `query main.watt --symbol square` for a JSON snapshot of the starter function. Try `repl :doc (module (func $draft (export "try me")))` to inspect a one-line draft without saving. The [source tool](../bootstrap/source-tools.md#preview-a-precise-change) can also locate a specific operand with `query --select`. Rebuild older local tools from updated shell and source files to use these commands.
+
+Run `doc` to read the open file’s documentation or `doc --format tasks` to list tasks with line and column numbers. Use `doc --json` or `lint --json` to include source locations and diagnostics in one report. Run `lint --strict` to check parameter and return annotations, unused named locals and redundant additions. Use `lint --style main.watt` to include functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.
 
 The local host can launch WASI children from a mounted disk. Studio runs bundled commands directly and custom tools inside a bounded interpreter. The editor, public catalog bytes and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
 
@@ -65,7 +67,7 @@ The local host can launch WASI children from a mounted disk. Studio runs bundled
 
 1. Select **Library → Copy WATT toolchain**. Edit and save the five sources under `watt/bootstrap`. [Try a compiler for one command](../docs/develop-toolchain.md) before changing the profile.
 2. Open **Settings → WATT toolset → Use a local toolset**. Review the folder and choose **Build and activate**. The bundled compiler builds all five tools. A failed build, failed startup check, stale revision or full disk leaves the previous selection intact.
-3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its storage quota. A byte-identical compiler artifact and pinned compiler share one copy within the saved disk revision. Editing or deleting the artifact leaves the selected compiler unchanged. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
+3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its toolset allowance. A byte-identical compiler artifact and pinned compiler share one copy within the saved disk revision. Editing or deleting the artifact leaves the selected compiler unchanged. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
 
 The profile covers the library command, shell, file tools, formatter, linter, documentation generator and compiler used for editor builds, runs, tests and MCP compilation. The bundled shell independently checks the exact launch sequence. A custom shell can change help and output. New host actions or different argument lists require a trusted host update. The REPL and AI draft checks retain the bundled compiler. The settings and provider controls remain on the host.
 

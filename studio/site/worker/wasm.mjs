@@ -157,6 +157,8 @@ export function compile(compiler, files, path, test = false) {
 // disk, private compiler or other tool is part of this evaluation.
 export function evaluate(modules, operation, source) {
   try {
+    if (operation === "doc")
+      return executeWasi(modules.source, ["source.wasm", "repl", "repl"], { repl: source }, "").output;
     const binary = compile(modules.compiler, { "expr.watt": source }, "expr.watt");
     const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
     const start = vm.prepare(binary.length);

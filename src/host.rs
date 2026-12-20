@@ -26,6 +26,7 @@ enum Role {
     Shell,
     Child,
     Checker,
+    Inspector,
     Library,
 }
 
@@ -417,6 +418,11 @@ fn execute(
                 if args.first().is_some_and(|op| op == "install") {
                     mount.listing = crate::library::destinations();
                 }
+            }
+            if role == Role::Inspector {
+                // A :doc tool may print a snapshot but must never consume the
+                // following commands in the parent shell.
+                mount.disconnect_input();
             }
             if role == Role::Checker {
                 mount.diagnostics = Some(Vec::new());

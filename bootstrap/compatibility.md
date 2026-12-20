@@ -2,7 +2,9 @@
 
 The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://wattlang.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
 
-The [numeric REPL](source-tools.md#evaluate-a-line) accepts flat and folded instructions in the shared profile. The native CLI, virtual shell and Studio distinguish `value`, `type`, `diagnostic`, `trap` and `budget` records. Message wording and the instruction cost of a loop can differ between Wasmtime and Wasmi. Tests check the result category, numeric type and value. The guest excludes comments, strings and the native `:doc` command.
+The [numeric REPL](source-tools.md#evaluate-a-line) accepts flat and folded instructions in the shared profile. The native CLI, virtual shell and Studio distinguish `value`, `type`, `diagnostic`, `trap` and `budget` records. Message wording and the instruction cost of a loop can differ between Wasmtime and Wasmi. Tests check the result category, numeric type and value. Numeric expressions in the guest exclude comments and strings. The separate `:doc MODULE` command accepts a one-line module with comments and quoted exports.
+
+The [source tools](source-tools.md) compare `query`, `doc --format json` and `lint --format json` snapshots with the native versions across tracked files. The guest can inspect syntax before compilation. Run `check FILE` separately to test the guest compiler’s acceptance. External documentation, configurable roots and the complete native set of compiler diagnostics remain outside this comparison.
 
 ## Reproduce the comparison
 

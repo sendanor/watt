@@ -64,6 +64,10 @@ impl Mount {
         }
     }
 
+    pub(crate) fn disconnect_input(&mut self) {
+        self.closed[0] = true;
+    }
+
     fn home(&self, fd: u32) -> Wasi<()> {
         if fd != 3 || self.closed[3] {
             Err(BADF)

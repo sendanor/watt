@@ -41,12 +41,15 @@ for (const file of files) {
   if (file.startsWith("bootstrap/")) run("lint", file, "--style", "--strict")
   run("check", file)
   run("lint", file, "--strict")
-  run("doc", file, "--strict", "--format", "json")
+  for (const command of ["doc", "lint", "query"]) {
+    const args = [command, file, "--format", "json"]
+    const guest = run("run", "--wasi", "--root", ".", sourceTool, "--", ...args)
+    assert.deepEqual(JSON.parse(guest), JSON.parse(run(...args)), file + " " + command)
+  }
   for (const format of ["markdown", "tasks"]) {
     const args = ["doc", file, "--strict", "--format", format]
     assert.equal(run("run", "--wasi", "--root", ".", sourceTool, "--", ...args), run(...args), file)
   }
-  run("query", file)
   const review = JSON.parse(run("review", file))
   if (file === "examples/compat/bindings.watt") {
     console.log("Native import supplied by scripts/compat.sh")

@@ -124,7 +124,8 @@ export async function shell(env, owner, body, modules) {
         if (op === "eval") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           result.output = evaluate(modules, name, args[2]);
-          result.passed = ["type", "value"].includes(JSON.parse(result.output).kind);
+          const line = JSON.parse(result.output);
+          result.passed = name === "doc" ? Array.isArray(line.symbols) : ["type", "value"].includes(line.kind);
           return result;
         }
         if (op === "pwd" || op === "cd") {
@@ -171,7 +172,20 @@ export async function shell(env, owner, body, modules) {
         // Only a formatter followed by a validation build can write.
         // Direct exec gets a read-only snapshot.
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
-        const run = tool(modules, toolset, "source", args, files, outputs);
+        let run;
+        try {
+          run = tool(modules, toolset, "source", args, files, outputs);
+        } catch (error) {
+          // A strict report is complete even when warnings fail the command.
+          // Wasmi prefixes the guest log with its exit message. Keep the
+          // report on the failed, read-only path and discard any writes.
+          const start = error.message.indexOf('{"revision":');
+          if (start < 0 || outputs.length || !args.includes("--strict")) throw error;
+          const output = error.message.slice(start).trim();
+          const report = JSON.parse(output);
+          if (!Array.isArray(report.diagnostics)) throw error;
+          return { revision, output, passed: false };
+        }
         result.output = run.output;
         if (run.writes.has(path)) {
           const bytes = run.writes.get(path);

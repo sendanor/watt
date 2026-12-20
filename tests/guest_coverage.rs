@@ -624,6 +624,26 @@ fn shell_and_tools_source_lines() -> Result<()> {
         ("source.watt", include_str!("../bootstrap/source.watt")),
     ] {
         let (bytes, base, lines) = instrument(source)?;
+        // An overlapping initializer can silently change an unrelated command.
+        // Check the actual assembled byte ranges, including escaped terminators.
+        let mut occupied = BTreeSet::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+            if let wasmparser::Payload::DataSection(section) = payload? {
+                for segment in section {
+                    let segment = segment?;
+                    if let wasmparser::DataKind::Active { offset_expr, .. } = segment.kind {
+                        let wasmparser::Operator::I32Const { value } =
+                            offset_expr.get_operators_reader().read()?
+                        else {
+                            anyhow::bail!("expected a constant bootstrap data offset")
+                        };
+                        for index in value as usize..value as usize + segment.data.len() {
+                            assert!(occupied.insert(index), "{name} overlapping data at {index}");
+                        }
+                    }
+                }
+            }
+        }
         let mut missing = lines.clone();
         let module = Module::from_binary(&engine, &bytes)?;
         let mut run = |args: &[&str], input: &str, status: i32| -> Result<Vec<u8>> {
@@ -741,7 +761,25 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["fmt", "--check"], "", 0)?;
             run(&["lint", "a", "b"], "", 2)?;
             run(&["lint", "--strict", "--style", "--strict"], "", 2)?;
-            run(&["query", "x"], "", 2)?;
+            run(&["review", "x"], "", 2)?;
+            run(&["query", "x"], "", 0)?;
+            run(
+                &[
+                    "query", "--select", "s", "--format", "json", "x", "--symbol", "f",
+                ],
+                "",
+                0,
+            )?;
+            run(&["query", "--format", "json", "x", "--symbol", "f"], "", 0)?;
+            run(&["query", "x", "--symbol", "f", "--symbol", "g"], "", 2)?;
+            run(&["repl"], ":doc (module)\n:quit\n", 0)?;
+            run(
+                &[],
+                "watt repl :doc (module (func (export \"x\")))\nrepl :doc (module)\n",
+                0,
+            )?;
+            run(&[], "cat :doc plain\ncat x :doc plain\n:doc x\n", 2)?;
+            run(&["repl", ":doc", &"x".repeat(3501)], "", 2)?;
             run(&[], "lint x --strict\nfmt x --write\nfmt x --check\n", 0)?;
             run(&[], "cat 'broken\n", 2)?;
             run(&["bad"], "", 2)?;
@@ -838,6 +876,11 @@ i32.add))"#
                 .replace('\n', "\r\n");
             let file = dir.0.join("example");
             fs::write(&file, code)?;
+            let view = run(&["lint", "example", "--json"], "", 0)?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&view)?["diagnostics"][0]["code"],
+                "REDUNDANT_ADD_ZERO"
+            );
             let preview = run(&["fmt", "example"], "", 0)?;
             assert!(String::from_utf8_lossy(&preview).contains("\r\n    if\r\n      block"));
             run(&["fmt", "example", "--check"], "", 1)?;
@@ -849,8 +892,54 @@ i32.add))"#
             for code in ["REDUNDANT_ADD_ZERO", "MISSING_DOC", "NO_INLINE_TEST"] {
                 assert_eq!(text.matches(code).count(), 1, "{text}");
             }
+            let sum = r#"(module (func $f (export "sum") (param i32) (result i32) nop (i32.add (local.get 0) (i32.const 2))))"#;
+            let select = r#"(select (; target ;) (export "sum") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"#;
+            fs::write(&file, sum)?;
+            let single = run(
+                &[
+                    "query", "example", "--select", select, "--symbol", "f", "--format", "json",
+                ],
+                "",
+                0,
+            )?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&single)?["node"]["id"],
+                "f/code/const/0"
+            );
+            for invalid in [
+                select.replace("sum", "no"),
+                select.replace("value 2", "value 3"),
+                select.replace("operand 1", "operand 0"),
+                select.replace("i32.const", "i64.const"),
+                select.replace("i32.add", "x"),
+                select.replace("i32.add", "i32.div"),
+                select.replace("operand", "op"),
+                format!("{select} x"),
+            ] {
+                run(&["query", "example", "--select", &invalid], "", 2)?;
+            }
+            fs::write(
+                &file,
+                sum.replace("nop", "i32.const 1 i32.const 2 i32.add drop"),
+            )?;
+            run(&["query", "example", "--select", select], "", 2)?;
             let annotated = include_str!("doc-comments.txt");
             fs::write(&file, annotated)?;
+            let view = run(&["doc", "example", "--format", "json", "--strict"], "", 1)?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&view)?["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            run(&["query", "example", "--symbol", "$$foo"], "", 0)?;
+            run(&["query", "example", "--symbol", "start"], "", 0)?;
+            run(&["query", "example", "--symbol", "missing"], "", 2)?;
+            assert_eq!(
+                run(&["query", "example", "--format", "source"], "", 0)?,
+                annotated.as_bytes()
+            );
             let report = String::from_utf8(run(
                 &["doc", "example", "--format", "markdown", "--strict"],
                 "",
@@ -906,6 +995,8 @@ i32.add))"#
               ;; TASKS
               )"#;
             fs::write(&file, raw.replace(";; TASKS", ";; TODO: one\n;; FIXME two"))?;
+            run(&["query", "example", "--symbol", "main"], "", 2)?;
+            run(&["repl", "example"], "", 0)?;
             let text = String::from_utf8(run(&["doc", "example"], "", 0)?)?;
             assert!(
                 text.contains("## `#1`") && text.contains("## `main#3`"),
@@ -918,6 +1009,23 @@ i32.add))"#
             assert!(text.contains("## `Aa`\n\nÉclair") && text.contains("## `B@`"));
             let tasks = String::from_utf8(run(&["lint", "example", "--format", "tasks"], "", 0)?)?;
             assert!(tasks.contains("TODO one") && tasks.contains("FIXME two"));
+            fs::write(
+                &file,
+                r#"(module $m
+              ;; @fixme note
+              (func $f (param i32) (result i32) (local $a i32)
+                (test (args 1 2) (expect 3))
+                (i32.add (i32.const 1) (i32.const 2)))
+              (export "a" (func $f))
+              (export "b" (func 0)))"#,
+            )?;
+            run(&["lint", "example", "--json"], "", 0)?;
+            fs::write(&file, "(broken)")?;
+            let bad = run(&["repl", "example"], "", 0)?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bad)?["kind"],
+                "diagnostic"
+            );
             let spaced =
                 "(module\n;; \u{85}\u{a0}\u{2003}\u{1680}\u{205f}\u{3000}Hello\u{202f}\n(func))";
             fs::write(&file, spaced)?;
