@@ -1,0 +1,4 @@
+[
+  {"id":"A","samples_ns_per_op":[79,80,81],"result":1764,"proof":true},
+  {"id":"B","samples_ns_per_op":[49,50,51],"result":1763,"proof":false}
+]

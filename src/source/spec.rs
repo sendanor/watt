@@ -179,8 +179,26 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
     };
     let mut tests = vec![];
     let mut contracts = vec![];
+    let mut workloads = vec![];
+    let mut dependencies = vec![];
+    let mut code = text.as_bytes().to_owned();
     for root in &roots {
         for (index, member) in root.children.iter().enumerate() {
+            if member.head() == "import-source" {
+                dependencies.push(
+                    member
+                        .children
+                        .get(1)
+                        .context("missing import path")?
+                        .string()?,
+                );
+            }
+            if member.head() == "benchmark" {
+                workloads.push(serde_json::json!([root.identifier(), member.text]));
+            }
+            if matches!(member.head(), "test" | "benchmark") {
+                super::blank(&mut code[member.start..member.start + member.text.len()]);
+            }
             if member.head() == "test" {
                 tests.push(serde_json::json!([root.identifier(), member.text]));
             }
@@ -199,12 +217,32 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
                     head if contract::annotation(head) => {
                         contracts.push(serde_json::json!([index, owner, item.text]))
                     }
-                    _ => {}
+                    "benchmark" => workloads.push(serde_json::json!([index, owner, item.text])),
+                    _ => continue,
                 }
+                super::blank(&mut code[item.start..item.start + item.text.len()]);
             }
         }
     }
-    Ok(serde_json::json!({"coverage":minimum(text)?,"tests":tests,"contracts":contracts}))
+    // A changed expectation or limit alone must not count as a code edit.
+    // Hash length-delimited tokens so whitespace and comments do not matter.
+    use sha2::{Digest, Sha256};
+    let mut implementation = Sha256::new();
+    let code = std::str::from_utf8(&code)?;
+    for token in lex(code)? {
+        if !matches!(
+            token.kind,
+            TokenKind::Whitespace | TokenKind::LineComment | TokenKind::BlockComment
+        ) {
+            let t = token.src(code);
+            implementation.update((t.len() as u64).to_le_bytes());
+            implementation.update(t);
+        }
+    }
+    Ok(
+        serde_json::json!({"coverage":minimum(text)?,"tests":tests,"contracts":contracts,
+       "workloads":workloads,"dependencies":dependencies,"implementation":format!("{:x}",implementation.finalize())}),
+    )
 }
 
 pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Case> {

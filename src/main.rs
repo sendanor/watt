@@ -27,6 +27,11 @@ const HELP: &str = "WATT seed compiler (C0)
   watt repl
   watt lsp
   watt review SOURCE
+  watt index FILE... [--root DIR] [--json]
+  watt generate TASK --output FILE --suite CHECKS [--use LIB] [--claims SPEC]
+  watt optimize FILE --suite CHECKS --benchmark SUITE [--claims SPEC]
+  Both accept --mock FILE or --openai MODEL, --write, --root DIR and --json.
+  watt optimize --target cpu --baseline REPORT --mock-candidates FILE
   watt bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--seed N]
   watt bench SOURCE --emit-wasm -o HARNESS.wasm
   watt bench SUITE --target MODULE [--max-ns N] [--baseline REPORT] [--baseline-target MODULE]
@@ -109,6 +114,24 @@ fn cli() -> Result<u8> {
         "doc" | "lint" | "fmt" | "query" | "patch" | "tool" | "expand" | "repl" | "lsp"
     ) {
         return source::tools::cli(&command, args.collect());
+    }
+    if matches!(command.as_str(), "index" | "generate" | "optimize") {
+        // Bundle the trusted adapter. Never resolve a script from the project.
+        // Ordinary builds and guest programs never start this optional host.
+        let status = std::process::Command::new("node")
+            .env_remove("NODE_OPTIONS")
+            .arg("-e")
+            .arg(concat!(
+                include_str!("../scripts/agent.cjs"),
+                "\nmain(process.argv.slice(1)).then(code=>{process.exitCode=code;});"
+            ))
+            .arg("--")
+            .arg(env::current_exe()?)
+            .arg(command)
+            .args(args)
+            .status()
+            .context("start Node.js 24 agent host")?;
+        return Ok(status.code().unwrap_or(2) as u8);
     }
     if matches!(command.as_str(), "bench" | "profile") {
         return measure::cli(&command, args.collect());

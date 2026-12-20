@@ -1,0 +1,6 @@
+(interface $Math
+  (func $add (param i32 i32) (result i32)))
+(test-suite $Independent
+  (target $Math)
+  (test $add (args 2 3) (expect 5))
+  (test $add (args -1 1) (expect 0)))

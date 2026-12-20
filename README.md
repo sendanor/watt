@@ -118,7 +118,18 @@ The REPL returns `8`. Change `@param cents` to `@param missing` in a copy of the
 
 The [source tools guide](bootstrap/source-tools.md) shows how to format a file, connect an editor and preview a patch from a WATT program.
 
-## Connect a coding agent
+## Preview an agent edit offline
+
+With Node.js 24, try the optional coding agent using a scripted response. The [local library](examples/agent/math.watt) already implements addition.
+
+```sh
+target/debug/watt generate "Reuse add" --root examples/agent \
+  --use math.watt --suite checks.watt --output answer.watt --mock reuse.json
+```
+
+Look for `import-source` and `Preview passed`. WATT checks two sums against [independent tests](examples/agent/checks.watt). The preview needs no key and leaves the project unchanged. The [agent guide](bootstrap/agent.md) covers saving an edit, connecting an OpenAI model and rejecting a faster draft that breaks a test.
+
+## Connect an external coding agent
 
 Give an MCP client access to a [private WATT workspace](bootstrap/mcp.md). With Node.js 24 and a local build, create a new disk and start a read-only server over standard input and output.
 
@@ -127,7 +138,7 @@ scripts/workspace.sh --dir my-disk
 node scripts/mcp/server.cjs --disk my-disk
 ```
 
-Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs. The client supplies the model. WATT needs no model API key.
+Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs. The client supplies the model. The MCP server needs no model API key.
 
 ## Explore the tools
 
@@ -137,7 +148,7 @@ Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits.
 
-WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes proposals for agent-assisted development.
+WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) distinguishes implemented milestones from future proposals.
 
 ## License
 

@@ -120,3 +120,27 @@ assert.equal(report.wasm_sha256, require("node:crypto").createHash("sha256").upd
 assert.equal(report.growth_bytes, 65536);
 JS
 echo "Checked the benchmark ABI with C3 and Node and verified unchanged production Wasm."
+
+# Once accepted, the source must rebuild with neither Node nor an agent on PATH.
+mkdir "$work/author"
+cp examples/agent/math.watt examples/agent/checks.watt examples/agent/reuse.json "$work/author/"
+"$watt" generate 'Reuse add' --root "$work/author" --use math.watt --suite checks.watt \
+    --output answer.watt --mock reuse.json --write
+PATH=/nonexistent "$watt" build "$work/author/answer.watt" -o "$work/author/c0.wasm"
+guest c3 build author/answer.watt -o author/c3.wasm
+for compiler in c0 c3; do
+    validate "$work/author/$compiler.wasm"
+    "$watt" test "$work/author/checks.watt" --target "$work/author/$compiler.wasm"
+done
+node - "$work/author" <<'JS'
+const assert = require("node:assert/strict");
+for (const name of ["c0", "c3"]) {
+    const bytes = require("node:fs").readFileSync(process.argv[2] + "/" + name + ".wasm");
+    const module = new WebAssembly.Module(bytes);
+    assert.deepEqual(WebAssembly.Module.imports(module), []);
+    const {add} = new WebAssembly.Instance(module).exports;
+    assert.equal(add(2, 3), 5);
+    assert.equal(add(2147483647, 1), -2147483648);
+}
+JS
+echo "Rebuilt the accepted agent draft offline with C0 and C3."

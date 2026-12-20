@@ -209,3 +209,26 @@ test('startup refuses missing disk and missing HTTP secret', () => {
     assert.throws(() => start([]), /Usage/);
     assert.throws(() => start(['--http','0','--disk','unused']), /WATT_MCP_TOKEN/);
 });
+
+test('the embedded authoring agent can read an explicitly granted disk tool', async t => {
+    const {disk, tmp, cli} = project(t);
+    const child = server(t, disk, '--http', '0');
+    const [banner] = await once(child.stderr, 'data');
+    const {port} = new URL(banner.toString().trim().split(' ').at(-1));
+    const before = cli('snapshot', disk);
+    fs.copyFileSync('examples/agent/math.watt', join(tmp, 'math.watt'));
+    fs.copyFileSync('examples/agent/checks.watt', join(tmp, 'checks.watt'));
+    fs.writeFileSync(join(tmp, 'steps.json'), JSON.stringify([
+        {tool:'read_source', arguments:{path:lib}},
+        {reuse:{file:'math.watt', export:'add'}},
+    ]));
+    const out = execFileSync(watt, ['generate', 'Reuse add', '--root', tmp, '--use', 'math.watt',
+        '--suite', 'checks.watt', '--output', 'answer.watt', '--mock', 'steps.json', '--json',
+        '--mcp-port', port, '--allow-tool', 'read_source'],
+        {env:{...process.env, WATT_MCP_TOKEN:token}, encoding:'utf8'});
+    assert(!out.includes(token));
+    const result = JSON.parse(out);
+    assert.equal(result.attempts[0].tool, 'read_source');
+    assert.equal(result.passed, true);
+    assert.equal(cli('snapshot', disk), before);
+});

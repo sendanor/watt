@@ -56,6 +56,10 @@ Use [offline proof checking](proof.md) for stateless i32 functions. The CLI can 
 
 Use [benchmarks and profiles](measure.md) to time exported functions, compare workloads and map runtime samples and memory growth back to source. Only the Rust CLI extracts benchmark suites and instruments a private copy for profiling.
 
+## Draft a source change
+
+The [optional authoring agent](agent.md) runs only for `index`, `generate` and `optimize`. These commands and the full CLI test suite need Node.js 24. Accepted source builds offline with C0 alone.
+
 ## Self-hosting
 
 Run `scripts/bootstrap.sh` after building C0. It produces `target/bootstrap/c1.wasm`, `c2.wasm` and `c3.wasm`, compares the second and third generations, and checks shared fixtures with Wasmtime, WABT and Node.js 24. See the [guest profile and manual commands](README.md) for the supported subset and trusted inputs.
@@ -109,18 +113,19 @@ scripts/compat.sh
 scripts/disk.sh
 scripts/environment.sh
 scripts/mcp.sh
+scripts/agent.sh
 scripts/coverage.sh
 ```
 
 `scripts/coverage.sh` requires `llvm-cov` and `llvm-profdata` matching rustc. Install them with `rustup component add llvm-tools-preview` or put matching tools on PATH. It requires 100% line and function coverage across `src/`. See `target/coverage/rust.txt` and `target/coverage/rust.lcov` for details. With vendored crates use `scripts/coverage.sh --config scripts/vendor.toml --offline`.
 
-The regular Cargo tests require 100% executable line coverage of the compiler, shell and tools under `bootstrap/`. They instrument test-only modules in memory and record executed instruction locations on an extra page. Structural delimiters and data declarations have no executable instructions. The coverage targets exclude dependencies, examples, tests and verification scripts. The [MCP server](mcp.md) has a separate Node.js 24 check in `scripts/mcp.sh`. It enforces full line and function coverage in `scripts/mcp/`. Branch coverage is informational.
+The regular Cargo tests require 100% executable line coverage of the compiler, shell and tools under `bootstrap/`. They instrument test-only modules in memory and record executed instruction locations on an extra page. Structural delimiters and data declarations have no executable instructions. The coverage targets exclude dependencies, examples, tests and verification scripts. The [MCP server](mcp.md) has a separate Node.js 24 check in `scripts/mcp.sh`. It enforces full line and function coverage in `scripts/mcp/`. The authoring adapter has the same line and function requirements in `scripts/agent.sh`. Branch coverage is informational.
 
 `scripts/environment.sh` uses Git, WABT and `sha256sum` to check offline rebuilds and restarts on both disk formats. Supply `WATT_SEED=path/to/seed.wasm` to use an existing seed.
 
 The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-validate`) and Node.js. It assembles reference modules, validates C0 output, checks imports and exports and runs the same suite in a second engine. The expected results are `1,1,0`. Set `WATT` to an absolute executable path to check another build. Tested with Rust 1.98.1, Wasmtime 25.0.3, WABT 1.0.41 and Node.js 24.
 
-Run `scripts/seed.sh` with registry access once to vendor the locked crates, test the vendored build and create `target/watt-c0.tar.gz`. The generated vendor tree and archive stay outside Git. Transfer the archive to a machine with the pinned Rust toolchain and a native linker. In a fresh directory, extract it and run these commands without registry access.
+Run `scripts/seed.sh` with registry access once to vendor the locked crates, test the vendored build and create `target/watt-c0.tar.gz`. The generated vendor tree and archive stay outside Git. Transfer the archive to a machine with the pinned Rust toolchain, a native linker and Node.js 24 for the tests. In a fresh directory, extract it and run these commands without registry access.
 
 ```sh
 cargo --config scripts/vendor.toml build --frozen
