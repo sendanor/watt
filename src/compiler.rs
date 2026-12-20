@@ -305,7 +305,7 @@ impl Linker {
         )?)?;
         if let Err(e) = validate(&source.wasm) {
             let at = source.location(&e).unwrap_or_default();
-            return Err(e.context(format!("near byte {at}")));
+            return Err(e.context(source::expand::Located(at, format!("near byte {at}"))));
         }
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.

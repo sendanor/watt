@@ -1036,3 +1036,20 @@ fn typed_project_leaves_room_for_the_compiler_or_fails_before_linking() {
     assert!(!p.0.join("out.wasm").exists());
     assert_eq!(p.read("main.watt"), entry.as_bytes());
 }
+
+#[cfg(unix)]
+#[test]
+fn invalid_os_arguments_are_usage_errors() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+    for prefix in [vec![], vec!["check"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .args(&prefix)
+            .arg(OsStr::from_bytes(&[0xff]))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("UTF-8 command arguments"), "{error}");
+        assert_eq!(error.contains("watt check --help"), !prefix.is_empty());
+    }
+}

@@ -222,7 +222,7 @@ impl Editor {
                         }
                         let symbol = if let Some(word) = reference {
                             if let Some(index) = super::super::index(word) {
-                                view.symbols.get(index)
+                                view.symbols.iter().find(|s| s.index == Some(index))
                             } else {
                                 view.symbols
                                     .iter()

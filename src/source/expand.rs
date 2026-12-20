@@ -25,22 +25,24 @@ struct Change {
     replacement: String,
 }
 
-// The guest reports byte offsets on stderr. The Rust text parser
-// attaches a typed span, and the binary validator supplies an offset
-// translated by Source::location. Use the same position in every client.
+// Attach the location when creating the error. A rendered chain may contain
+// arbitrary source lines, comments and paths that look like diagnostics.
+#[derive(Debug)]
+pub struct Located(pub usize, pub String);
+
+impl std::error::Error for Located {}
+
+impl std::fmt::Display for Located {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.1)
+    }
+}
+
 pub fn offset(error: &anyhow::Error) -> usize {
-    // TODO: Prefer structured locations and parse only guest diagnostics.
-    // For a bad.op on line 2, appending ;; near byte 0 moves the query
-    // span to line 1. A filename like "near byte 3 example.wat" also
-    // overrides the parser's correct location.
-    format!("{error:#}")
-        .rsplit_once("near byte ")
-        .and_then(|(_, n)| n.split([':', ' ', '\n']).next()?.parse().ok())
-        .or_else(|| {
-            error
-                .downcast_ref::<wast::Error>()
-                .map(|e| e.span().offset())
-        })
+    error
+        .downcast_ref::<wast::Error>()
+        .map(|e| e.span().offset())
+        .or_else(|| error.downcast_ref::<Located>().map(|e| e.0))
         .unwrap_or_default()
 }
 
@@ -276,7 +278,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
             let name = fresh(src, helpers.len());
             let site = node.span(src);
             let helper = pipeline(&root, node, &name, fuse)
-                .with_context(|| format!("{site} near byte {}", site.start))?;
+                .with_context(|| Located(site.start, format!("{site} near byte {}", site.start)))?;
             generated += helper.len();
             ensure!(generated <= 4 << 20, "expanded source too large");
             helpers.push((site.clone(), helper));
@@ -328,9 +330,14 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 if let [kind, id] = target.children.as_slice() {
                     ensure!(
                         kind.text != "func" || super::index(id.text).is_none_or(|n| n < declared),
-                        "{}: cannot export generated helper near byte {}",
-                        id.span(src),
-                        id.start
+                        Located(
+                            id.start,
+                            format!(
+                                "{}: cannot export generated helper near byte {}",
+                                id.span(src),
+                                id.start
+                            )
+                        )
                     );
                 }
             }

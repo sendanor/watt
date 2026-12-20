@@ -107,11 +107,7 @@ fn module_name(path: &Path) -> Result<&str> {
     path.to_str().context("invalid module path")
 }
 
-fn cli() -> Result<u8> {
-    // TODO: Read OS arguments once, including for the error path in main.
-    // On Unix, a single 0xff byte as the command or check path makes
-    // env::args panic (101) instead of reporting invalid input (2).
-    let args: Vec<_> = env::args().skip(1).collect();
+fn cli(args: Vec<String>) -> Result<u8> {
     if help::show(&args)? {
         return Ok(0);
     }
@@ -379,11 +375,24 @@ fn cli() -> Result<u8> {
 }
 
 fn main() -> ExitCode {
-    match cli() {
+    let mut args = env::args_os().skip(1).peekable();
+    let hint = args
+        .peek()
+        .and_then(|arg| arg.to_str())
+        .filter(|s| help::known(s))
+        .map(str::to_owned);
+    let parsed = args
+        .map(|arg| {
+            arg.into_string()
+                .ok()
+                .context("expected UTF-8 command arguments")
+        })
+        .collect::<Result<Vec<_>>>();
+    match parsed.and_then(cli) {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
             eprintln!("error: {error:#}");
-            if let Some(command) = env::args().nth(1).filter(|s| help::known(s)) {
+            if let Some(command) = hint {
                 eprintln!("Try 'watt {command} --help' for usage and an example.");
             }
             ExitCode::from(2)

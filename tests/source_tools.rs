@@ -739,3 +739,61 @@ fn wat_names_indices_and_doc_locations_are_unambiguous() {
         .unwrap()
         .contains("@param x Input value"));
 }
+
+#[test]
+fn diagnostics_ignore_location_text_in_source_and_paths() {
+    let p = Project::new("source-offset");
+    for (name, suffix) in [
+        ("broken.wat", " ;; near byte 0"),
+        ("near byte 3 example.wat", ""),
+    ] {
+        let source = format!("(module (func\n bad.op)){suffix}");
+        p.put(name, &source);
+        let d = parse(&p.cli(&["query", name], 0));
+        assert_eq!(
+            d["diagnostics"][0]["span"]["start"],
+            source.find("bad.op").unwrap(),
+            "{d}"
+        );
+    }
+    let typed = "(module (alias $A i32)\n (func (result $A) bad.op))";
+    p.put("near byte 1 typed.watt", typed);
+    let d = parse(&p.cli(&["query", "near byte 1 typed.watt"], 0));
+    assert_eq!(d["diagnostics"][0]["span"]["line"], 2, "{d}");
+}
+
+#[test]
+fn generic_functions_keep_source_fields_outside_numeric_indices() {
+    let p = Project::new("generic-source");
+    let source = include_str!("../examples/types/generics.watt");
+    let edit = source.replacen("expect 42", "expect 43", 1);
+    let mut reports = vec![];
+    for (name, text) in [("original", source), ("changed", &edit)] {
+        p.put(name, text);
+        reports.push(parse(&p.cli(&["review", name], 0)));
+        p.cli(&["build", name, "-o", &format!("{name}.wasm")], 0);
+    }
+    assert_eq!(p.read("original.wasm"), p.read("changed.wasm"));
+    assert_eq!(reports[0]["implementation"], reports[1]["implementation"]);
+    assert_ne!(reports[0]["tests"], reports[1]["tests"]);
+    assert_eq!(reports[0]["tests"].as_array().unwrap().len(), 3);
+    let query = parse(&p.cli(&["query", "original", "--symbol", "id"], 0));
+    let sym = &query["symbols"][0];
+    assert_eq!(sym["params"], json!([["x", "$T"]]));
+    assert_eq!(sym["fields"][0]["id"], "id/test/0/arg/0");
+    assert_eq!(sym["fields"][1]["value"], "42");
+    p.put(
+        "docs",
+        &source.replace("(func $id ", ";; @param missing Invalid\n    (func $id "),
+    );
+    let doc = parse(&p.cli(&["doc", "docs", "--strict", "--json"], 1));
+    assert_eq!(doc["diagnostics"][0]["code"], "UNKNOWN_DOC_PARAM");
+    p.put(
+        "numeric",
+        r#"(module
+      (generic $id (param $T scalar) (func $id (param $x $T) (result $T) local.get $x))
+      (func $real) (export "actual" (func 0)))"#,
+    );
+    let numeric = parse(&p.cli(&["query", "numeric", "--symbol", "actual"], 0));
+    assert_eq!(numeric["symbols"][0]["name"], "real");
+}

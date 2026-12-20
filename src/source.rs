@@ -63,6 +63,16 @@ impl<'a> Form<'a> {
         self.children.first().map_or("", |n| n.text)
     }
 
+    // Both forms own a body in the source. Only an ordinary function takes
+    // a function index here. Templates are instantiated by the typed compiler.
+    fn function_body(&self) -> Option<&Self> {
+        match self.head() {
+            "func" => Some(self),
+            "generic" => self.children.iter().find(|f| f.head() == "func"),
+            _ => None,
+        }
+    }
+
     fn span(&self, source: &str) -> Span {
         Span::at(source, self.start, self.text.len())
     }

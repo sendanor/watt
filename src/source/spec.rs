@@ -205,13 +205,9 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
             if member.head() == "test" {
                 tests.push(serde_json::json!([root.identifier(), member.text]));
             }
-            // TODO: Review tests inside generic functions too. Changing the first
-            // expect 42 to 43 in examples/types/generics.watt leaves tests
-            // unchanged in review and changes the implementation hash even
-            // though id32 and id64 fail and production Wasm is identical.
-            if member.head() != "func" {
+            let Some(member) = member.function_body() else {
                 continue;
-            }
+            };
             let mut owner = vec![member.identifier()];
             for item in &member.children {
                 if item.head() == "export" {

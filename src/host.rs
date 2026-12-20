@@ -293,11 +293,18 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
             None,
         )?;
         let mount = mount.context("missing compiler disk")?;
-        ensure!(
-            status == 0,
-            "{}",
-            String::from_utf8_lossy(&mount.diagnostics.unwrap_or_default()).trim()
-        );
+        if status != 0 {
+            let bytes = mount.diagnostics.unwrap_or_default();
+            let message = String::from_utf8_lossy(&bytes);
+            let message = message.trim();
+            // Only the bundled compiler writes this diagnostic. The filename
+            // can itself contain a copy of the marker, so use the last one.
+            let at = message
+                .rsplit_once(": compiler: invalid or unsupported source near byte ")
+                .and_then(|(_, n)| n.parse().ok())
+                .unwrap_or_default();
+            bail!(crate::source::expand::Located(at, message.into()));
+        }
         Ok(mount.disk)
     };
     disk = run(disk, &["build", source, "-o", &output])?;

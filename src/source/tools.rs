@@ -37,6 +37,8 @@ struct Field {
 #[derive(Clone, Serialize)]
 struct Symbol {
     name: String,
+    #[serde(skip)]
+    index: Option<usize>,
     exports: Vec<String>,
     span: Span,
     params: Vec<(String, String)>,
@@ -151,13 +153,10 @@ impl<'a> Tree<'a> {
             diagnostics: vec![],
             tasks: vec![],
         };
-        // TODO: Index generic function definitions separately from concrete
-        // function indices. Query lists only main in examples/types/generics.watt
-        // and doc --strict misses an unknown @param above the nested $id.
         let mut declarations = vec![];
         for top in &self.root.children {
-            if top.head() == "func" {
-                declarations.push((top, top));
+            if let Some(func) = top.function_body() {
+                declarations.push((top, func));
             }
             if let Some(func) = top
                 .children
@@ -171,7 +170,13 @@ impl<'a> Tree<'a> {
             .iter()
             .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
             .collect();
-        for (index, (top, func)) in declarations.iter().enumerate() {
+        let mut next_index = 0;
+        for (ordinal, (top, func)) in declarations.iter().enumerate() {
+            let index = (top.head() != "generic").then(|| {
+                let i = next_index;
+                next_index += 1;
+                i
+            });
             let mut exports = vec![];
             for alias in func.children.iter().filter(|f| f.head() == "export") {
                 exports.push(
@@ -186,7 +191,9 @@ impl<'a> Tree<'a> {
                 if let [_, name, target] = alias.children.as_slice() {
                     if target.head() == "func"
                         && target.children.get(1).is_some_and(|id| {
-                            id.text == func.identifier() || super::index(id.text) == Some(index)
+                            index.is_some_and(|i| {
+                                id.text == func.identifier() || super::index(id.text) == Some(i)
+                            })
                         })
                     {
                         exports.push(name.string()?);
@@ -194,6 +201,7 @@ impl<'a> Tree<'a> {
                 }
             }
             let name = if func.identifier().is_empty() {
+                let index = index.unwrap_or(ordinal);
                 let mut key = exports
                     .first()
                     .cloned()
@@ -208,6 +216,7 @@ impl<'a> Tree<'a> {
             };
             let mut symbol = Symbol {
                 name,
+                index,
                 exports,
                 span: func.span(src),
                 params: vec![],
@@ -261,6 +270,9 @@ impl<'a> Tree<'a> {
                 }
             }
             doc::bind(self, top, &mut symbol, &mut view);
+            if top.head() == "generic" {
+                doc::bind(self, func, &mut symbol, &mut view);
+            }
             edit::fields(src, func, &mut symbol);
             view.symbols.push(symbol);
         }
@@ -298,7 +310,7 @@ impl Snapshot {
     }
 
     fn lint(&mut self, tree: &Tree<'_>) {
-        for f in tree.root.children.iter().filter(|f| f.head() == "func") {
+        for f in tree.root.children.iter().filter_map(Form::function_body) {
             let mut blocks = vec![f];
             while let Some(block) = blocks.pop() {
                 blocks.extend(block.children.iter().filter(|n| !n.children.is_empty()));
