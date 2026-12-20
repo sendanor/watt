@@ -1245,6 +1245,67 @@ test("WATT measurements preserve names, checksums and the last passing report", 
   await assert.rejects(inspect(altered), /does not match declarations/);
 });
 
+test("WATT rechecks report samples and guards benchmark comparisons", async t => {
+  const owner = "policy";
+  const send = data => post(data, owner);
+  const cmd = (raw, revision = 4) => send({ action: "shell", raw, revision, cwd: "pkg" });
+  const entries = [
+    ["pkg/a.watt", read("examples/measure/square.watt", "utf8")],
+    ["pkg/b.watt", '(module (func $id (export "id") (param i32) (result i32) (benchmark "id" (args 1)) local.get 0))'],
+    ["other/c.watt", read("examples/measure/square.watt", "utf8")],
+  ];
+  assert.equal((await send({ action: "install", entries, revision: 0 })).revision, 1);
+  let now = 0;
+  t.mock.method(performance, "now", () => ++now);
+  const base = "bench a.watt --root . --iterations 1000 --samples 3 --seed 18446744073709551615";
+  const first = await cmd(base + " --report old.json --json", 1);
+  assert.equal(first.revision, 2, first.error);
+  assert.equal(JSON.parse(first.output).runtime[0].median_ns_per_op, 1000);
+  const artifact = await cmd("bench a.watt --root . --emit-wasm -o cases.wasm", 2);
+  assert.equal(artifact.download.path, "pkg/cases.wasm");
+  const check = "bench --recheck old.json --max-ns ";
+  const replay = await cmd(check + "1001 --report replay.json --json", 3);
+  assert.equal(replay.revision, 4, replay.error);
+  assert.match(replay.output, /"seed":18446744073709551615/);
+  assert.equal(replay.output.match(/"checksum":-?\d+/)[0], first.output.match(/"checksum":-?\d+/)[0]);
+  assert.deepEqual(JSON.parse(replay.output).changes, [{
+    kind: "THRESHOLD_CHANGED", old_max_ns: null, new_max_ns: 1001, old_passed: true, new_passed: true,
+  }]);
+  const before = await snapshot(env.DB, owner);
+  assert.equal((await cmd(check + "1000 --report replay.json")).passed, false);
+  assert.match((await cmd(base + " --baseline old.json")).output, /ENVIRONMENT_CHANGED_OR_UNKNOWN/);
+  const changed = await cmd("bench a.watt --baseline old.json --json");
+  assert.equal(JSON.parse(changed.output).comparisons[0].reason, "WORKLOAD_CHANGED");
+  const same = await cmd("bench a.watt --baseline old.json --baseline-target a.watt --json");
+  assert.deepEqual(JSON.parse(same.output).comparisons.map(c => c.reason),
+    ["ENVIRONMENT_CHANGED_OR_UNKNOWN", "ENVIRONMENT_CHANGED_OR_UNKNOWN"]);
+  const diff = await cmd("bench b.watt --baseline old.json --baseline-target a.watt --json");
+  assert.deepEqual(JSON.parse(diff.output).comparisons.map(c => c.reason), ["CROSS_RUN_FAILED", "CROSS_RUN_FAILED"]);
+  for (const raw of [
+    "bench a.watt --baseline old.json --baseline-target b.watt",
+    "bench --recheck old.json --max-ns 1 --report ./old.json",
+    "bench a.watt --baseline old.json --report ../pkg/old.json",
+    "bench --recheck old.json --max-ns 1001 --samples 3",
+    "bench a.watt --baseline-target a.watt",
+    "bench a.watt --root missing",
+    "bench ../other/c.watt --root .",
+    "bench cases.wasm --root . --emit-wasm -o output.wasm",
+    "bench a.watt --baseline absent.json",
+  ]) assert((await cmd(raw)).error, raw);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+
+  const inspect = text => benchmark(modules, { artifacts: { "old.json": encode(new TextEncoder().encode(text)) } },
+    ["bench", "", "", "", "", "1000", "7", "42", "1100", "json", "", "", "", "old.json", ""],
+    x => x, () => { throw Error("Recheck must never load a module."); });
+  for (const [pattern, replacement] of [
+    [/"seed":\d+/, '"seed":-1'], [/"seed":\d+/, '"seed":"42"'],
+    [/"samples":3/, '"samples":0'], [/"iterations":1000/, '"iterations":999'],
+    [/"result":1764/, '"result":1'], [/"samples_ns_per_op":\[1000/, '"samples_ns_per_op":[0'],
+  ]) await assert.rejects(inspect(first.output.replace(pattern, replacement)), /Invalid|out of range/);
+  const measured = await inspect(first.output.replace('"median_ns_per_op":1000', '"median_ns_per_op":30'));
+  assert.equal(JSON.parse(measured.output).runtime[0].median_ns_per_op, 1000);
+});
+
 test("one compilation produces a reusable suite, matching binary and report", async () => {
   const owner = "paired";
   const cmd = (raw, revision) =>

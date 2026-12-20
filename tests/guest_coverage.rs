@@ -759,8 +759,19 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "bench x --json --iterations 7 --samples 3 --seed 18446744073709551615 --max-ns 0 --report a.json",
                 "--compiler private.wasm bench x --target app.wasm",
                 "bench x --suite s",
+                "bench --recheck a.json --max-ns 1",
+                "bench --baseline b.json x --baseline-target prev --root src",
+                "bench x --root src --emit-wasm -o test.wasm",
             ] { run(&[], &format!("{line}\n"),0)?; }
             for command in [
+                "bench x --baseline old --baseline old",
+                "bench x --baseline-target x",
+                "bench x --baseline b --emit-wasm -o x.wasm",
+                "bench x --recheck saved --max-ns 1",
+                "bench --recheck saved --max-ns 1 --baseline a",
+                "bench --recheck saved --max-ns 1 --samples 3",
+                "bench --recheck saved",
+                "bench --recheck saved --seed 1 --max-ns 1",
                 "bench x --json --json",
                 "bench x --seed 18446744073709551616",
                 "bench x --iterations 0",
@@ -1571,6 +1582,39 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     assert_eq!(passes.call(&mut store, (4, 1))?, 0);
     assert!(observe.call(&mut store, 1).is_err());
+    let plan = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "comparison")?;
+    for (flags, code) in [
+        ((1, 0, 1), 0),
+        ((0, 0, 0), 1),
+        ((0, 0, 1), 2),
+        ((0, 1, 0), 3),
+        ((1, 1, 0), 4),
+    ] {
+        assert_eq!(plan.call(&mut store, flags)?, code);
+    }
+    let reset = driver.get_typed_func::<(), ()>(&mut store, "reset")?;
+    let record = driver.get_typed_func::<f64, ()>(&mut store, "record")?;
+    let remember = driver.get_typed_func::<(), ()>(&mut store, "remember")?;
+    let verdict = driver.get_typed_func::<u32, u32>(&mut store, "verdict")?;
+    for invalid in [f64::NAN, f64::INFINITY, 0.0, -0.01] {
+        reset.call(&mut store, ())?;
+        record.call(&mut store, invalid)?;
+        assert_eq!(passes.call(&mut store, (0, 0))?, 0);
+    }
+    for (value, code) in [(1.0, 2), (2.0, 0), (3.0, 0), (4.0, 0), (5.0, 3)] {
+        reset.call(&mut store, ())?;
+        for ns in [4.0, 2.0, 3.0] {
+            record.call(&mut store, ns)?;
+        }
+        remember.call(&mut store, ())?;
+        for _ in 0..2 {
+            record.call(&mut store, value)?;
+        }
+        assert_eq!(verdict.call(&mut store, 0)?, 0);
+        record.call(&mut store, value)?;
+        assert_eq!(verdict.call(&mut store, 0)?, code);
+        assert_eq!(verdict.call(&mut store, 1)?, 1);
+    }
     let memory = driver.get_memory(&mut store, "memory").unwrap();
     let missing = lines
         .iter()

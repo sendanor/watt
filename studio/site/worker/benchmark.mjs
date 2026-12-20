@@ -1,6 +1,6 @@
 // Only the two bundled modules run directly in the Worker. Targets,
 // harnesses and private compilers stay inside fresh Wasmi interpreters.
-import { compiler } from "./toolset.mjs";
+import { compiler, decode } from "./toolset.mjs";
 import { pathOf } from "./disk.mjs";
 
 const utf8 = new TextEncoder();
@@ -11,7 +11,7 @@ const sha = async bytes =>
 // Rendering decimal i64 fields separately keeps all their bits when
 // the report is consumed by a native tool. Never interpolate user text.
 function exact(object) {
-  return JSON.stringify(object).replace(/"(checksum|seed|max_ns)":"(-?\d+)"/g, '"$1":$2');
+  return JSON.stringify(object).replace(/"(checksum|seed|max_ns|old_max_ns|new_max_ns)":"(-?\d+)"/g, '"$1":$2');
 }
 
 // Only a canonical harness may call the target. Rebuild the declaration
@@ -35,8 +35,9 @@ function validate(modules, bytes, cases) {
   const source = "(interface $I " + members.join("") + ")(benchmark-suite $B (target $I)" + specs.join("") + ")";
   const args = ["compiler.wasm", "bench", "--emit-wasm", "suite.watt", "-o", "check.wasm"];
   const canonical = compiler(modules, null, args, { "suite.watt": source }, ["check.wasm"]).writes.get("check.wasm");
-  if (bytes.length !== canonical.length || !bytes.every((b, i) => b === canonical[i]))
+  if (bytes && (bytes.length !== canonical.length || !bytes.every((b, i) => b === canonical[i])))
     throw Error("Benchmark harness does not match declarations.");
+  return canonical;
 }
 
 function execute(modules, target, harness, iterations, samples, seed, max) {
@@ -94,28 +95,173 @@ function execute(modules, target, harness, iterations, samples, seed, max) {
   return { cases, runtime, clock, passed };
 }
 
+// Preserve the original decimal token for 64-bit fields. If the engine
+// lacks JSON source access, reject unsafe integers instead of rounding.
+function integer(key, value, context) {
+  if (!["seed", "checksum", "max_ns", "old_max_ns", "new_max_ns"].includes(key) || value === null) return value;
+  const token = context?.source ?? (Number.isSafeInteger(value) ? String(value) : "");
+  if (!/^-?\d+$/.test(token) || token.length > 20) throw Error("Invalid benchmark integer.");
+  const number = BigInt(token);
+  const clipped = key === "checksum" ? BigInt.asIntN(64, number) : BigInt.asUintN(64, number);
+  if (number !== clipped) throw Error("Benchmark integer out of range.");
+  return String(number);
+}
+
+function evaluate(meter, report, max) {
+  let passed = true;
+  const { workload, runtime } = report;
+  for (const [i, row] of runtime.entries()) {
+    const { name, expected } = workload.cases[i];
+    if (row.name !== name || row.result !== (row.result | 0) || (expected !== null && row.result !== expected) ||
+        typeof row.checksum !== "string" || !Array.isArray(row.samples_ns_per_op) ||
+        row.samples_ns_per_op.length !== workload.samples || !row.samples_ns_per_op.every(Number.isFinite))
+      throw Error("Invalid baseline samples.");
+    meter.reset();
+    for (const ns of row.samples_ns_per_op) meter.record(ns);
+    if (!meter.passes(0n, 0) || !Number.isFinite(meter.median()) || !Number.isFinite(meter.rate()))
+      throw Error("Invalid baseline statistics.");
+    row.median_ns_per_op = meter.median();
+    row.mad_ns_per_op = meter.mad();
+    row.ops_per_second = meter.rate();
+    if (max !== null && !meter.passes(BigInt(max), 1)) passed = false;
+  }
+  report.max_ns = max;
+  report.passed = passed;
+}
+
+async function saved(modules, meter, encoded) {
+  const report = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decode(encoded)), integer);
+  const { cases, iterations, samples, seed } = report.workload;
+  if (!Array.isArray(cases) || !Array.isArray(report.runtime) || report.runtime.length !== cases.length ||
+      iterations !== (iterations >>> 0) || samples !== (samples >>> 0) || typeof seed !== "string" ||
+      !meter.allowed(cases.length, iterations, samples) || !/^[a-f0-9]{64}$/.test(report.target_sha256) ||
+      !Array.isArray(report.unavailable) || !report.build || !report.environment ||
+      !(report.max_ns === null || typeof report.max_ns === "string")) throw Error("Invalid baseline workload.");
+  // Canonical field order matches serde even when a JSON editor reordered keys.
+  report.workload = { cases: cases.map(({ target, name, input, expected, range }) =>
+    ({ target, name, input, expected, range })), iterations, samples, seed };
+  const harness = validate(modules, null, report.workload.cases);
+  if (await sha(harness) !== report.harness_sha256 || await sha(utf8.encode(exact(report.workload))) !== report.workload_sha256)
+    throw Error("Invalid baseline digest.");
+  report.changes = [];
+  report.comparisons = [];
+  evaluate(meter, report, report.max_ns);
+  return { report, harness };
+}
+
+function threshold(report, old) {
+  if (report.max_ns !== old.max_ns) report.changes.push({
+    kind: "THRESHOLD_CHANGED", old_max_ns: old.max_ns, new_max_ns: report.max_ns,
+    old_passed: old.passed, new_passed: report.passed,
+  });
+}
+
+// Wasmi does not identify the physical CPU. Even two successful cross-runs
+// cannot establish a speedup. Keep execution failures distinct from that case.
+function cross(modules, meter, workload, harness, before, candidate) {
+  const { iterations, samples, seed } = workload.workload;
+  function run(bytes) {
+    try {
+      execute(modules, bytes, harness, iterations, samples, BigInt(seed), null);
+      return null;
+    } catch (error) {
+      return error.message;
+    }
+  }
+  const baseline_error = run(before);
+  const candidate_error = candidate ? run(candidate) : null;
+  if (baseline_error || candidate_error) return {
+    workload_sha256: workload.workload_sha256, status: "incomparable",
+    reason: "CROSS_RUN_FAILED", baseline_error, candidate_error,
+  };
+  return unmatched(meter.comparison(0, 0, 0));
+}
+
+function unmatched(plan) {
+  return { status: "incomparable", reason: plan === 0 ? "WORKLOAD_CHANGED" : "ENVIRONMENT_CHANGED_OR_UNKNOWN" };
+}
+
+async function compare(modules, meter, saved, report, target, harness, before) {
+  const old = saved.report;
+  threshold(report, old);
+  if (old.target_sha256 !== report.target_sha256) report.changes.push({
+    kind: "IMPLEMENTATION_CHANGED", old: old.target_sha256, new: report.target_sha256,
+  });
+  const changed = old.workload_sha256 !== report.workload_sha256;
+  if (changed) report.changes.push({
+    kind: "WORKLOAD_CHANGED", old: old.workload, new: report.workload,
+    old_sha256: old.workload_sha256, new_sha256: report.workload_sha256,
+  });
+  const plan = meter.comparison(+changed, +!!before, 0);
+  if (!before) {
+    report.comparisons.push(unmatched(plan));
+    return;
+  }
+  if (await sha(before) !== old.target_sha256) throw Error("Baseline target digest mismatch.");
+  if (plan === 4) report.comparisons.push(cross(modules, meter, old, saved.harness, before, target));
+  report.comparisons.push(cross(modules, meter, report, harness, before, null));
+}
+
+function finish(report, path, format) {
+  const { runtime, passed, max_ns: limit, workload: { iterations, samples } } = report;
+  const lines = runtime.map(t => t.name + " result=" + t.result + " iterations=" + iterations + " samples=" + samples +
+    (t.median_ns_per_op === null ? " timing unavailable" :
+      " median=" + t.median_ns_per_op.toFixed(2) + " ns/op MAD=" + t.mad_ns_per_op.toFixed(2) +
+      " throughput=" + t.ops_per_second.toFixed(0) + " ops/s"));
+  for (const row of [...report.changes, ...report.comparisons]) lines.push(exact(row));
+  lines.push((passed ? "PASS" : "FAIL") + (limit ? " max_ns=" + limit : ""));
+  const json = exact(report);
+  return { path, json, passed, output: format === "json" ? json : lines.join("\n") };
+}
+
 export async function benchmark(modules, disk, args, resolve, binary) {
-  const [, program, source, impl, suite, count, repeats, initial, limit, format, report] = args;
+  const [, program, source, impl, suite, count, repeats, initial, limit, format, report,
+    baseline, previous, recheck, root] = args;
   const path = report ? pathOf(resolve(report), true) : "";
+  const folder = root ? resolve(root) : "";
+  if (folder && !disk.directories.includes(folder)) throw Error("Directory not found.");
+  const meter = new WebAssembly.Instance(modules.measure, {}).exports;
+  const max = limit ? BigInt(limit) : null;
+  async function read(name) {
+    const file = pathOf(resolve(name), true);
+    if (path === file || !file.endsWith(".json") || !Object.hasOwn(disk.artifacts, file))
+      throw Error("Choose an existing JSON report and a separate output.");
+    return saved(modules, meter, disk.artifacts[file]);
+  }
+  if (recheck) {
+    const { report: result } = await read(recheck);
+    const old = { max_ns: result.max_ns, passed: result.passed };
+    evaluate(meter, result, max.toString());
+    threshold(result, old);
+    return finish(result, path, format);
+  }
+  const old = baseline ? await read(baseline) : null;
   const override = program ? binary(resolve(program)) : undefined;
   const snapshot = disk.toolset?.bench ? disk.toolset : null;
+  const files = folder ? Object.fromEntries(Object.entries(disk.files).filter(([name]) =>
+    name.startsWith(folder + "/"))) : disk.files;
   function artifact(input, bench) {
     const name = resolve(input);
     if (name.endsWith(".wasm") && !(bench && suite)) return binary(name);
     if (!name.endsWith(".wasm")) pathOf(name);
     const cmd = ["compiler.wasm", ...(bench ? ["bench", "--emit-wasm"] : ["build"]), name, "-o", "work.wasm"];
     if (bench && suite) cmd.push("--suite", pathOf(resolve(suite)));
-    return compiler(modules, snapshot, cmd, disk.files, ["work.wasm"], override).writes.get("work.wasm");
+    return compiler(modules, snapshot, cmd, files, ["work.wasm"], override).writes.get("work.wasm");
   }
   const harness = artifact(source, true);
+  if (format === "emit") {
+    if (!path.endsWith(".wasm") || path === resolve(source) || (program && path === resolve(program)) ||
+        (source.endsWith(".wasm") && !suite)) throw Error("Invalid benchmark output.");
+    return { path, bytes: harness, passed: true, output: "" };
+  }
   const target = artifact(impl || source, false);
   const iterations = Number(count), samples = Number(repeats);
-  const seed = BigInt(initial), max = limit ? BigInt(limit) : null;
+  const seed = BigInt(initial);
   const { cases, runtime, clock, passed } = execute(modules, target, harness, iterations, samples, seed, max);
   const workload = { cases, iterations, samples, seed: seed.toString() };
   const unavailable = ["allocations_per_op", "allocated_bytes_per_op", "source_build_ns", "cold_compile_ns", "instantiate_ns"];
   if (!clock) unavailable.push("timing");
-  const json = exact({
+  const result = {
     target_sha256: await sha(target), harness_sha256: await sha(harness),
     workload_sha256: await sha(utf8.encode(exact(workload))),
     environment: { runtime: "wasmi-0.46.0", engine: "interpreter", driver: "watt.measure.v1",
@@ -123,11 +269,7 @@ export async function benchmark(modules, disk, args, resolve, binary) {
     workload, max_ns: max === null ? null : max.toString(),
     build: { wasm_bytes: target.length, source_build_ns: null, cold_compile_ns: null, instantiate_ns: null },
     runtime, unavailable, passed, changes: [], comparisons: [],
-  });
-  const lines = runtime.map(t => t.name + " result=" + t.result + " iterations=" + count + " samples=" + repeats +
-    (t.median_ns_per_op === null ? " timing unavailable" :
-      " median=" + t.median_ns_per_op.toFixed(2) + " ns/op MAD=" + t.mad_ns_per_op.toFixed(2) +
-      " throughput=" + t.ops_per_second.toFixed(0) + " ops/s"));
-  lines.push((passed ? "PASS" : "FAIL") + (limit ? " max_ns=" + limit : ""));
-  return { path, json, passed, output: format === "json" ? json : lines.join("\n") };
+  };
+  if (old) await compare(modules, meter, old, result, target, harness, previous && artifact(previous, false));
+  return finish(result, path, format);
 }

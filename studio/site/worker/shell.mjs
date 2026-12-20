@@ -154,7 +154,8 @@ export async function shell(env, owner, body, modules) {
           const report = await benchmark(modules, disk, args, resolve, binary);
           if (report.path && report.passed) {
             parents(report.path, files, directories);
-            artifacts[report.path] = encode(utf8.encode(report.json));
+            artifacts[report.path] = encode(report.bytes ?? utf8.encode(report.json));
+            if (report.bytes) result.download = { path: report.path, wasm: artifacts[report.path] };
             Object.assign(result, await commit(env.DB, owner, disk));
           }
           return { ...result, output: report.output, passed: report.passed };

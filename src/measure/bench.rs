@@ -274,31 +274,43 @@ fn target(path: &Path, root: &Path) -> Result<(Vec<u8>, Option<u64>)> {
 
 impl Report {
     fn load(path: &Path) -> Result<Self> {
-        let mut r: Self = serde_json::from_slice(&read(path)?)?;
-        r.workload.check()?;
-        ensure!(
-            sha(&serde_json::to_vec(&r.workload)?) == r.workload_sha256
-                && sha(&harness(&r.workload.cases)?) == r.harness_sha256
-                && r.runtime.len() == r.workload.cases.len(),
-            "invalid baseline workload"
-        );
-        for (t, c) in r.runtime.iter_mut().zip(&r.workload.cases) {
-            ensure!(
-                t.name == c.name
-                    && t.samples_ns_per_op.len() == r.workload.samples as usize
-                    && t.samples_ns_per_op
-                        .iter()
-                        .all(|n| *n > 0.0 && n.is_finite()),
-                "invalid baseline samples"
-            );
+        let mut r = Self::validated(&read(path)?)?;
+        for t in &mut r.runtime {
             *t = Timing::new(
-                c.name.clone(),
+                t.name.clone(),
                 t.result,
                 t.checksum,
                 std::mem::take(&mut t.samples_ns_per_op),
             );
         }
         r.evaluate();
+        Ok(r)
+    }
+
+    // Decode raw observations before choosing the native or WATT statistics
+    // implementation. Derived fields are never evidence of a passing run.
+    fn validated(bytes: &[u8]) -> Result<Self> {
+        let r: Self = serde_json::from_slice(bytes)?;
+        r.workload.check()?;
+        ensure!(
+            r.target_sha256.len() == 64
+                && r.target_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                && sha(&serde_json::to_vec(&r.workload)?) == r.workload_sha256
+                && sha(&harness(&r.workload.cases)?) == r.harness_sha256
+                && r.runtime.len() == r.workload.cases.len(),
+            "invalid baseline workload"
+        );
+        for (t, c) in r.runtime.iter().zip(&r.workload.cases) {
+            ensure!(
+                t.name == c.name
+                    && c.expected.is_none_or(|v| v == t.result)
+                    && t.samples_ns_per_op.len() == r.workload.samples as usize
+                    && t.samples_ns_per_op
+                        .iter()
+                        .all(|n| *n > 0.0 && n.is_finite()),
+                "invalid baseline samples"
+            );
+        }
         Ok(r)
     }
 
@@ -318,13 +330,7 @@ impl Report {
         }
     }
 
-    fn compare(
-        &mut self,
-        old: &Self,
-        old_target: Option<&Path>,
-        bytes: &[u8],
-        root: &Path,
-    ) -> Result<()> {
+    fn note_changes(&mut self, old: &Self) -> bool {
         self.compare_policy(old.max_ns, old.passed);
         if self.target_sha256 != old.target_sha256 {
             self.changes.push(json!({"kind":"IMPLEMENTATION_CHANGED","old":old.target_sha256,"new":self.target_sha256}));
@@ -336,6 +342,17 @@ impl Report {
                 "old_sha256":old.workload_sha256,"new_sha256":self.workload_sha256}),
             );
         }
+        changed
+    }
+
+    fn compare(
+        &mut self,
+        old: &Self,
+        old_target: Option<&Path>,
+        bytes: &[u8],
+        root: &Path,
+    ) -> Result<()> {
+        let changed = self.note_changes(old);
         if let Some(path) = old_target {
             let (before, _) = target(path, root)?;
             ensure!(

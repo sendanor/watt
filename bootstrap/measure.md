@@ -60,7 +60,23 @@ The [WATT driver](measure.watt) generates inputs, warms up each case, computes a
 
 Studio runs the target and harness in Wasmi with a combined 1 MiB module limit and two million fuel units per command. A clock that stays still during any batch makes that case's timing unavailable. Studio keeps the result and checksum, returns an empty sample list and null statistics, and fails any requested time limit. Its report also marks build times unavailable.
 
-Use the Rust CLI for baseline comparisons, rechecks and profiling. Time both candidates in the same environment. The two shells identify their driver as `watt.measure.v1` and use different engines. To time a Studio harness with the native runner, download `inline.wasm` into the repository's `target` directory and run the following command.
+### Recheck or compare in either shell
+
+If `run.json` contains timings, try these commands in the same directory.
+
+```sh
+bench --recheck run.json --max-ns 1000000 --report policy.json
+bench square.watt --baseline run.json --json
+bench square.watt --root . --iterations 100 --baseline run.json --baseline-target square.watt
+```
+
+The first command recalculates the median, MAD, throughput and both verdicts from the original observations. It runs without a target or compiler on disk. A successful recheck can save a new report. The output path must differ from the input even after resolving `.` and `..`. Missing timings, invalid sample counts, nonpositive samples, changed workload digests or inconsistent fixture results stop the command.
+
+The second command compares the current run with saved samples. The third changes the batch size and supplies the original implementation. The shell checks its digest, then runs both implementations on both workloads. If you have edited the original, pass a saved copy of the old Wasm as `--baseline-target`. A missing export on either side produces a `CROSS_RUN_FAILED` row. Studio reports `ENVIRONMENT_CHANGED_OR_UNKNOWN` when it lacks a CPU identity. It can still recheck a limit with complete timings.
+
+Use `--root DIR` to restrict the compiler's source snapshot, including imports and suites. Name the entry relative to the working directory. Wasm and JSON operands still refer to the current disk. Use the Rust CLI for profiling.
+
+Time both candidates in the same environment. The two shells identify their driver as `watt.measure.v1` and use different engines. To time a Studio harness with the native runner, download `inline.wasm` into the repository's `target` directory and run the following command.
 
 ```sh
 target/debug/watt bench target/inline.wasm --target examples/measure/square.watt

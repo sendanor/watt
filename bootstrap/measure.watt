@@ -14,6 +14,11 @@
   (export "median" (func $median))
   (export "mad" (func $mad))
   (export "rate" (func $rate))
+  (export "reset" (func $reset))
+  (export "record" (func $record))
+  (export "remember" (func $remember))
+  (export "verdict" (func $verdict))
+  (export "comparison" (func $comparison))
   (export "passes" (func $passes))
   ;; Space for at most 1,000,000 precomputed i32 inputs.
   (memory (export "memory") 62)
@@ -23,6 +28,9 @@
   ;; At most 31 f64 observations at 4000000. The second array at
   ;; 4000256 is scratch for the sorted samples and absolute deviations.
   (global $size (mut i32) (i32.const 0))
+  (global $smallest (mut f64) (f64.const inf))
+  (global $old_low (mut f64) (f64.const 0))
+  (global $old_high (mut f64) (f64.const 0))
   (global $largest (mut f64) (f64.const 0))
   (global $timed (mut i32) (i32.const 0))
 
@@ -71,9 +79,7 @@
       (drop (call $call_at (i32.rem_u (local.get $i) (local.get $iterations))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $warm (i32.lt_u (local.get $i) (i32.const 32))))
-    (global.set $size (i32.const 0))
-    (global.set $largest (f64.const 0))
-    (global.set $timed (i32.const 1))
+    (call $reset)
     (global.set $checksum (i64.const 0))
     (global.set $count (local.get $iterations)))
 
@@ -89,17 +95,61 @@
       (br_if $calls (i32.lt_u (local.get $i) (global.get $count))))
     (global.get $checksum))
 
+  ;; Clear the active series. Keep the saved baseline bounds until
+  ;; remember replaces them. Rechecking never calls the target or timer.
+  (func $reset
+    (global.set $size (i32.const 0))
+    (global.set $smallest (f64.const inf))
+    (global.set $largest (f64.const 0))
+    (global.set $timed (i32.const 1)))
+
+  ;; Both live and saved samples use the same statistics. Reject NaNs,
+  ;; infinities and nonpositive measurements before using either bound.
+  ;; @param value Nanoseconds per operation.
+  (func $record (param $value f64)
+    (if (i32.ge_u (global.get $size) (i32.const 248)) (then unreachable))
+    (if (i32.eqz (i32.and (f64.gt (local.get $value) (f64.const 0)) (f64.lt (local.get $value) (f64.const inf))))
+      (then (global.set $timed (i32.const 0))))
+    (f64.store offset=4000000 (global.get $size) (local.get $value))
+    (global.set $size (i32.add (global.get $size) (i32.const 8)))
+    (global.set $smallest (f64.min (global.get $smallest) (local.get $value)))
+    (global.set $largest (f64.max (global.get $largest) (local.get $value))))
+
   ;; A clock that did not advance cannot establish a positive rate.
   ;; @param ns Elapsed nanoseconds for the complete batch or zero.
   ;; @returns {f64} Average nanoseconds per operation in this batch.
   (func $observe (param $ns i64) (result f64) (local $value f64)
-    (if (i32.ge_u (global.get $size) (i32.const 248)) (then unreachable))
-    (if (i64.eqz (local.get $ns)) (then (global.set $timed (i32.const 0))))
     (local.set $value (f64.div (f64.convert_i64_u (local.get $ns)) (f64.convert_i32_u (global.get $count))))
-    (f64.store offset=4000000 (global.get $size) (local.get $value))
-    (global.set $size (i32.add (global.get $size) (i32.const 8)))
-    (global.set $largest (f64.max (global.get $largest) (local.get $value)))
+    (call $record (local.get $value))
     (local.get $value))
+
+  ;; Choose which measurements can be paired. Replaying a different
+  ;; workload requires both targets on both sets of inputs.
+  ;; @param changed One if the canonical workloads differ.
+  ;; @param replay One if a verified previous target is available.
+  ;; @param compatible One for identical environments with a known CPU.
+  ;; @returns {i32} 0 workload mismatch, 1 unknown environment, 2 compare, 3 rerun current, 4 rerun both.
+  (func $comparison (param $changed i32) (param $replay i32) (param $compatible i32) (result i32)
+    (if (local.get $replay) (then (return (i32.add (i32.const 3) (local.get $changed)))))
+    (if (local.get $changed) (then (return (i32.const 0))))
+    (i32.add (i32.const 1) (local.get $compatible)))
+
+  ;; Save the range of a validated baseline series before loading its peer.
+  (func $remember
+    (global.set $old_low (global.get $smallest))
+    (global.set $old_high (global.get $largest))
+    (call $reset))
+
+  ;; Compare equal-length series from one workload and environment.
+  ;; Only nonoverlapping ranges with at least three samples establish order.
+  ;; @param different One if either the result or rolling checksum differs.
+  ;; @returns {i32} 0 inconclusive, 1 changed result, 2 faster, 3 slower.
+  (func $verdict (param $different i32) (result i32)
+    (if (local.get $different) (then (return (i32.const 1))))
+    (if (i32.lt_u (global.get $size) (i32.const 24)) (then (return (i32.const 0))))
+    (if (f64.lt (global.get $largest) (global.get $old_low)) (then (return (i32.const 2))))
+    (if (f64.gt (global.get $smallest) (global.get $old_high)) (then (return (i32.const 3))))
+    i32.const 0)
 
   ;; Insertion sort is bounded to 31 samples. Subtract the center on the
   ;; second pass to compute the median absolute deviation without losing

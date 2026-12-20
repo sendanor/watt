@@ -2016,3 +2016,237 @@ fn watt_benchmark_driver_runs_in_both_disk_formats() {
         assert_eq!(p.cli(&["disk", "cat", "dev", "pkg/saved.json"], 0), saved);
     }
 }
+
+#[test]
+fn watt_saved_measurements_recheck_and_replay_only_verified_inputs() {
+    use serde_json::{json, Value};
+    let p = workspace("policy", true);
+    put(
+        &p,
+        "pkg/a.watt",
+        include_str!("../examples/measure/square.watt"),
+    );
+    put(
+        &p,
+        "pkg/b.watt",
+        r#"(module (func $id (export "id") (param i32) (result i32)
+      (benchmark "id" (args 1)) local.get 0))"#,
+    );
+    let read = |file: &str| p.cli(&["disk", "cat", "dev", file], 0);
+    let run = |args: &[&str]| -> Value {
+        let out = shell(&p, &[args, &["--json"]].concat(), 0);
+        serde_json::from_str(&out).unwrap()
+    };
+    let args = [
+        "bench",
+        "pkg/a.watt",
+        "--root",
+        "pkg",
+        "--iterations",
+        "5",
+        "--samples",
+        "3",
+    ];
+    let mut report = run(&[&args[..], &["--report", "old.json"]].concat());
+    let original = read("old.json");
+    shell(
+        &p,
+        &[
+            "bench",
+            "pkg/a.watt",
+            "--root",
+            "pkg",
+            "--emit-wasm",
+            "-o",
+            "suite.wasm",
+        ],
+        0,
+    );
+    shell(&p, &["build", "pkg/a.watt", "first.wasm"], 0);
+    // Previous installations still send the eleven original arguments.
+    command(
+        &p,
+        "legacy",
+        r#"(module
+      (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "\40\00\00\00\45\00\00\00\50\00\00\00\60\00\00\00\45\00\00\00\70\00\00\00\70\00\00\00\70\00\00\00\45\00\00\00\72\00\00\00\45\00\00\00")
+      (data (i32.const 64) "bench\00") (data (i32.const 80) "suite.wasm\00")
+      (data (i32.const 96) "first.wasm\00") (data (i32.const 112) "1\00text\00")
+      (func (export "_start") i32.const 3 i32.const 11 i32.const 0 call $launch drop))"#,
+    );
+    assert!(p
+        .cli(&["run", "--shell", "--disk", "dev", "legacy.wasm"], 0)
+        .contains("PASS"));
+
+    report["max_ns"] = json!(90);
+    report["passed"] = json!(true);
+    report["comparisons"] = json!([{"status":"obsolete"}]);
+    for row in report["runtime"].as_array_mut().unwrap() {
+        row["samples_ns_per_op"] = json!([101, 99, 100]);
+        row["median_ns_per_op"] = json!(8);
+    }
+    put(&p, "history.json", &report.to_string());
+    let before = read("history.json");
+    let checked = run(&[
+        "bench",
+        "--recheck",
+        "history.json",
+        "--max-ns",
+        "110",
+        "--report",
+        "checked.json",
+    ]);
+    assert_eq!(checked["runtime"][0]["median_ns_per_op"], 100.0);
+    assert_eq!(checked["runtime"][0]["mad_ns_per_op"], 1.0);
+    assert_eq!(checked["comparisons"], json!([]));
+    assert_eq!(
+        checked["changes"],
+        json!([{"kind":"THRESHOLD_CHANGED","old_max_ns":90,"new_max_ns":110,"old_passed":false,"new_passed":true}])
+    );
+    p.put("native.json", &before);
+    let native: Value = serde_json::from_str(&p.cli(
+        &[
+            "bench",
+            "--recheck",
+            "native.json",
+            "--max-ns",
+            "110",
+            "--json",
+        ],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(checked, native);
+    let saved = read("checked.json");
+    shell(
+        &p,
+        &[
+            "bench",
+            "--recheck",
+            "history.json",
+            "--max-ns",
+            "101",
+            "--report",
+            "checked.json",
+        ],
+        1,
+    );
+    assert_eq!(read("checked.json"), saved);
+    let same = run(&[&args[..], &["--baseline", "old.json"]].concat());
+    assert_eq!(same["changes"], json!([]));
+    if report["environment"]["cpu"].is_string() {
+        assert_eq!(same["comparisons"][0]["cases"][0]["case"], "small");
+    }
+    report["environment"]["cpu"] = Value::Null;
+    put(&p, "unknown.json", &report.to_string());
+    let unknown = run(&[&args[..], &["--baseline", "unknown.json"]].concat());
+    assert_eq!(
+        unknown["comparisons"][0]["reason"],
+        "ENVIRONMENT_CHANGED_OR_UNKNOWN"
+    );
+    // Supplying the old target with unchanged inputs needs just one
+    // comparison, even if the original report came from an unknown CPU.
+    let matched = run(&[
+        &args[..],
+        &[
+            "--baseline",
+            "unknown.json",
+            "--baseline-target",
+            "first.wasm",
+        ],
+    ]
+    .concat());
+    assert_eq!(matched["comparisons"].as_array().unwrap().len(), 1);
+    if same["environment"]["cpu"].is_string() {
+        assert_eq!(
+            matched["comparisons"][0]["workload_sha256"],
+            same["workload_sha256"]
+        );
+    }
+    let diff = run(&["bench", "pkg/a.watt", "--baseline", "old.json"]);
+    assert_eq!(diff["comparisons"][0]["reason"], "WORKLOAD_CHANGED");
+    let replay = run(&[
+        "bench",
+        "pkg/a.watt",
+        "--baseline",
+        "old.json",
+        "--baseline-target",
+        "first.wasm",
+    ]);
+    assert_eq!(replay["comparisons"].as_array().unwrap().len(), 2);
+    let failed = run(&[
+        "bench",
+        "pkg/b.watt",
+        "--baseline",
+        "old.json",
+        "--baseline-target",
+        "pkg/a.watt",
+    ]);
+    for row in failed["comparisons"].as_array().unwrap() {
+        assert_eq!(row["reason"], "CROSS_RUN_FAILED");
+    }
+    for line in [
+        "bench --recheck history.json --max-ns 110 --report ./history.json",
+        "bench pkg/a.watt --baseline old.json --report pkg/../old.json",
+        "bench pkg/a.watt --baseline old.json --baseline-target pkg/b.watt",
+        "bench pkg/a.watt --root absent",
+        "bench compiler.watt --root pkg",
+        "bench pkg/a.watt --root pkg --emit-wasm -o compiler.wasm",
+    ] {
+        script(&p, line, 2);
+    }
+    for (pointer, value) in [
+        ("/workload/seed", json!(43)),
+        ("/runtime/0/result", json!(1)),
+        ("/runtime/0/samples_ns_per_op", json!([0, 2, 3])),
+        ("/harness_sha256", json!("invalid")),
+    ] {
+        let mut bad = report.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        put(&p, "bad.json", &bad.to_string());
+        shell(&p, &["bench", "--recheck", "bad.json", "--max-ns", "1"], 2);
+    }
+    assert_eq!(read("history.json"), before);
+    assert_eq!(read("old.json"), original);
+}
+
+#[test]
+fn recheck_full_workload_without_a_compiler_or_target() {
+    let p = Project::new("max-policy");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    let cases = (0..32)
+        .map(|i| format!(r#"(benchmark "a{i}" (args 1))"#))
+        .collect::<String>();
+    p.put(
+        "full.watt",
+        &format!(
+            r#"(module (func $id (export "id") (param i32) (result i32) {cases} local.get 0))"#
+        ),
+    );
+    let mut report: serde_json::Value = serde_json::from_str(&p.cli(
+        &[
+            "bench",
+            "full.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "31",
+            "--json",
+        ],
+        0,
+    ))
+    .unwrap();
+    // Descending input forces the maximum number of insertion sort moves.
+    for row in report["runtime"].as_array_mut().unwrap() {
+        row["samples_ns_per_op"] = serde_json::json!((1..=31).rev().collect::<Vec<_>>());
+    }
+    put(&p, "full.json", &report.to_string());
+    let result = shell(
+        &p,
+        &["bench", "--recheck", "full.json", "--max-ns", "32"],
+        0,
+    );
+    assert_eq!(result.matches("median=16.00 ns/op MAD=8.00").count(), 32);
+}

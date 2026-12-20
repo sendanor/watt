@@ -69,11 +69,188 @@ pub(super) fn sample(
     Ok((timing, ok))
 }
 
+// A policy instance owns just the two bounded sample series. No target is
+// instantiated when rechecking stored observations.
+struct Policy {
+    store: Store<StoreLimits>,
+    meter: Instance,
+}
+
+impl Policy {
+    fn new(work: &Workload) -> Result<Self> {
+        let mut store = host::store(&host::engine()?)?;
+        let meter = driver(&mut store, work)?;
+        Ok(Self { store, meter })
+    }
+
+    fn series(&mut self, samples: &[f64]) -> Result<()> {
+        // Sorting 31 descending samples for each statistic across 32 cases
+        // can exhaust a single store allowance. Bound each series separately.
+        // This store runs only the bundled driver and never contains a target.
+        self.store.set_fuel(250_000)?;
+        let record = self
+            .meter
+            .get_typed_func::<f64, ()>(&mut self.store, "record")?;
+        for &value in samples {
+            record.call(&mut self.store, value)?;
+        }
+        Ok(())
+    }
+
+    fn invoke(&mut self, name: &str) -> Result<()> {
+        self.meter
+            .get_typed_func::<(), ()>(&mut self.store, name)?
+            .call(&mut self.store, ())
+    }
+
+    fn evaluate(&mut self, report: &mut Report) -> Result<()> {
+        let passes = self
+            .meter
+            .get_typed_func::<(u64, u32), u32>(&mut self.store, "passes")?;
+        let policy = (
+            report.max_ns.unwrap_or_default(),
+            u32::from(report.max_ns.is_some()),
+        );
+        report.passed = true;
+        for t in &mut report.runtime {
+            self.invoke("reset")?;
+            self.series(&t.samples_ns_per_op)?;
+            report.passed &= passes.call(&mut self.store, policy)? != 0;
+            let mut stat = |name| {
+                self.meter
+                    .get_typed_func::<(), f64>(&mut self.store, name)?
+                    .call(&mut self.store, ())
+            };
+            t.median_ns_per_op = stat("median")?;
+            t.mad_ns_per_op = stat("mad")?;
+            t.ops_per_second = stat("rate")?;
+            ensure!(
+                t.median_ns_per_op.is_finite() && t.ops_per_second.is_finite(),
+                "invalid baseline statistics"
+            );
+        }
+        Ok(())
+    }
+
+    fn plan(&mut self, a: &Report, b: &Report, replay: bool) -> Result<u32> {
+        let compatible = a.environment == b.environment
+            && a.environment["cpu"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty());
+        let flags = (
+            u32::from(a.workload != b.workload),
+            u32::from(replay),
+            u32::from(compatible),
+        );
+        self.meter
+            .get_typed_func::<(u32, u32, u32), u32>(&mut self.store, "comparison")?
+            .call(&mut self.store, flags)
+    }
+
+    fn pair(&mut self, a: &Report, b: &Report) -> Result<Value> {
+        match self.plan(a, b, false)? {
+            0 => return Ok(json!({"status":"incomparable","reason":"WORKLOAD_CHANGED"})),
+            1 => {
+                return Ok(
+                    json!({"status":"incomparable","reason":"ENVIRONMENT_CHANGED_OR_UNKNOWN"}),
+                )
+            }
+            _ => {}
+        }
+        let verdict = self
+            .meter
+            .get_typed_func::<u32, u32>(&mut self.store, "verdict")?;
+        let mut cases = vec![];
+        for (old, new) in a.runtime.iter().zip(&b.runtime) {
+            self.invoke("reset")?;
+            self.series(&old.samples_ns_per_op)?;
+            self.invoke("remember")?;
+            self.series(&new.samples_ns_per_op)?;
+            let different = old.result != new.result || old.checksum != new.checksum;
+            let code = verdict.call(&mut self.store, u32::from(different))?;
+            let status = ["inconclusive", "result_changed", "faster", "slower"][code as usize];
+            cases.push(json!({"case":old.name,"status":status,"baseline_ns_per_op":old.samples_ns_per_op,"candidate_ns_per_op":new.samples_ns_per_op}));
+        }
+        Ok(json!({"workload_sha256":b.workload_sha256,"cases":cases}))
+    }
+
+    fn replay(
+        &mut self,
+        before: &[u8],
+        inputs: &Report,
+        candidate: Result<&Report, &anyhow::Error>,
+    ) -> Result<Value> {
+        // Keep the workload and the digest used for a failed row together.
+        let base = inputs.workload.execute(before, None, None, true);
+        match (base, candidate) {
+            (Ok(a), Ok(b)) => self.pair(&a, b),
+            (a, b) => Ok(
+                json!({"workload_sha256":inputs.workload_sha256,"status":"incomparable","reason":"CROSS_RUN_FAILED",
+                "baseline_error":a.err().map(|e|e.to_string()),"candidate_error":b.err().map(|e|e.to_string())}),
+            ),
+        }
+    }
+
+    fn compare(
+        &mut self,
+        old: &Report,
+        current: &mut Report,
+        previous: Option<&[u8]>,
+        target: &[u8],
+    ) -> Result<()> {
+        current.note_changes(old);
+        if let Some(before) = previous {
+            ensure!(
+                sha(before) == old.target_sha256,
+                "baseline target digest mismatch"
+            );
+            if self.plan(old, current, true)? == 4 {
+                let candidate = old.workload.execute(target, None, None, true);
+                let row = self.replay(before, old, candidate.as_ref())?;
+                current.comparisons.push(row);
+            }
+            let row = self.replay(before, current, Ok(current))?;
+            current.comparisons.push(row);
+        } else {
+            current.comparisons.push(self.pair(old, current)?);
+        }
+        Ok(())
+    }
+}
+
+fn saved(bytes: &[u8]) -> Result<(Report, Policy)> {
+    let mut report = Report::validated(bytes)?;
+    let mut policy = Policy::new(&report.workload)?;
+    policy.evaluate(&mut report)?;
+    report.changes.clear();
+    report.comparisons.clear();
+    Ok((report, policy))
+}
+
+fn finish(report: Report, format: &str) -> Result<(u32, Vec<u8>)> {
+    let status = report.finish(&Options {
+        json: format == "json",
+        ..Default::default()
+    })?;
+    Ok((status.into(), serde_json::to_vec_pretty(&report)?))
+}
+
+pub(crate) fn recheck_guest(bytes: &[u8], limit: &str, format: &str) -> Result<(u32, Vec<u8>)> {
+    let (mut report, mut policy) = saved(bytes)?;
+    let (old, passed) = (report.max_ns, report.passed);
+    report.max_ns = Some(limit.parse()?);
+    policy.evaluate(&mut report)?;
+    report.compare_policy(old, passed);
+    finish(report, format)
+}
+
 pub(crate) fn measure_guest(
     target: &[u8],
     suite: &[u8],
     build_ns: Option<u64>,
     options: [&str; 5],
+    baseline: Option<&[u8]>,
+    previous: Option<&[u8]>,
 ) -> Result<(u32, Vec<u8>)> {
     let [iterations, samples, seed, limit, format] = options;
     let workload = Workload {
@@ -87,10 +264,10 @@ pub(crate) fn measure_guest(
     } else {
         Some(limit.parse()?)
     };
-    let report = workload.execute(target, build_ns, limit, true)?;
-    let status = report.finish(&Options {
-        json: format == "json",
-        ..Default::default()
-    })?;
-    Ok((status.into(), serde_json::to_vec_pretty(&report)?))
+    let mut report = workload.execute(target, build_ns, limit, true)?;
+    if let Some(bytes) = baseline {
+        let (old, mut policy) = saved(bytes)?;
+        policy.compare(&old, &mut report, previous, target)?;
+    }
+    finish(report, format)
 }

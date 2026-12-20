@@ -1,7 +1,7 @@
 //! Resolve only the inputs named by the shell. Keep compiler writes in
 //! disposable snapshots, including when a user selects a private compiler.
 use super::{compile_private, resolve, Disk, Mount};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::time::Instant;
 
 fn artifact(disk: &Disk, compiler: &str, path: &str, bench: bool, suite: &str) -> Result<Vec<u8>> {
@@ -27,59 +27,152 @@ fn artifact(disk: &Disk, compiler: &str, path: &str, bench: bool, suite: &str) -
     Ok(compile_private(disk, &args)?.get(out)?.to_vec())
 }
 
+// Filtering the source snapshot confines even an alternative compiler to
+// the requested tree. Keep virtual names intact for relative imports.
+fn scoped(disk: &Disk, compiler: &str, prefix: &str) -> Result<Disk> {
+    let mut copy = Disk::new(std::path::Path::new(""));
+    for file in disk.sources(prefix) {
+        let path = format!("{prefix}{file}");
+        copy.insert(&path, disk.get(&path)?.to_vec())?;
+    }
+    copy.insert(compiler, disk.get(compiler)?.to_vec())?;
+    Ok(copy)
+}
+
 pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
-    let [_, program, file, implementation, external, iterations, samples, seed, limit, format, report] =
-        args
+    // Pre-comparison shells have no optional report or root fields.
+    let mut fields = args.to_vec();
+    if fields.len() == 11 {
+        fields.resize(15, String::new());
+    }
+    let [_, program, file, implementation, external, iterations, samples, seed, limit, format, report, baseline, previous, recheck, root] =
+        fields.as_slice()
     else {
         bail!("invalid measurement request")
     };
     let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
-    let compiler = if program.is_empty() {
-        "compiler.wasm".into()
-    } else {
-        local(program)?
-    };
-    crate::module_name(compiler.as_ref())?;
-    let source = |s: &str| -> Result<String> {
-        let name = local(s)?;
-        ensure!(
-            name.ends_with(".wat") || name.ends_with(".watt") || name.ends_with(".wasm"),
-            "expected source or Wasm"
-        );
-        Ok(name)
-    };
-    let file = source(file)?;
-    let target = if implementation.is_empty() {
-        file.clone()
-    } else {
-        source(implementation)?
-    };
-    let extra = if external.is_empty() {
+    let prefix = if root.is_empty() {
         String::new()
     } else {
-        source(external)?
+        local(root)?
     };
-    ensure!(
-        extra.is_empty() || (implementation.is_empty() && !extra.ends_with(".wasm")),
-        "expected independent benchmark source"
-    );
+    ensure!(mount.disk.is_dir(&prefix), "directory not found");
+    let prefix = if prefix.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}/")
+    };
+    let json_path = |path: &str| -> Result<String> {
+        let path = local(path)?;
+        ensure!(path.ends_with(".json"), "expected JSON report");
+        Ok(path)
+    };
+    let emit = format == "emit";
     let output = if report.is_empty() {
         None
+    } else if emit {
+        Some(local(report)?)
     } else {
-        let name = local(report)?;
-        ensure!(name.ends_with(".json"), "expected JSON report");
-        Some(name)
+        Some(json_path(report)?)
     };
-    let suite = artifact(&mount.disk, &compiler, &file, true, &extra)?;
-    let start = Instant::now();
-    let bytes = artifact(&mount.disk, &compiler, &target, false, "")?;
-    let build = (!target.ends_with(".wasm")).then(|| start.elapsed().as_nanos() as u64);
-    let (status, json) = crate::measure::measure_guest(
-        &bytes,
-        &suite,
-        build,
-        [iterations, samples, seed, limit, format],
-    )?;
+    let read = |name: &str| -> Result<&[u8]> {
+        let path = json_path(name)?;
+        ensure!(
+            output.as_ref() != Some(&path),
+            "refusing to overwrite input"
+        );
+        mount.disk.get(&path)
+    };
+    let (status, json) = if !recheck.is_empty() {
+        ensure!(
+            !emit && file.is_empty() && baseline.is_empty() && previous.is_empty(),
+            "invalid recheck request"
+        );
+        crate::measure::recheck_guest(read(recheck)?, limit, format)?
+    } else {
+        let compiler = if program.is_empty() {
+            "compiler.wasm".into()
+        } else {
+            local(program)?
+        };
+        crate::module_name(compiler.as_ref())?;
+        let source = |s: &str| -> Result<String> {
+            let name = local(s)?;
+            ensure!(
+                name.ends_with(".wat") || name.ends_with(".watt") || name.ends_with(".wasm"),
+                "expected source or Wasm"
+            );
+            ensure!(
+                name.ends_with(".wasm") || name.starts_with(&prefix),
+                "source outside benchmark root"
+            );
+            Ok(name)
+        };
+        let file = source(file)?;
+        let target = if implementation.is_empty() {
+            file.clone()
+        } else {
+            source(implementation)?
+        };
+        let extra = if external.is_empty() {
+            String::new()
+        } else {
+            source(external)?
+        };
+        ensure!(
+            extra.is_empty() || (implementation.is_empty() && !extra.ends_with(".wasm")),
+            "expected independent benchmark source"
+        );
+        let filtered;
+        let disk = if prefix.is_empty() {
+            &mount.disk
+        } else {
+            filtered = scoped(&mount.disk, &compiler, &prefix)?;
+            &filtered
+        };
+        let build = |path: &str, bench: bool, suite: &str| {
+            let inputs = if path.ends_with(".wasm") && suite.is_empty() {
+                &mount.disk
+            } else {
+                disk
+            };
+            artifact(inputs, &compiler, path, bench, suite)
+        };
+        let suite = build(&file, true, &extra)?;
+        if emit {
+            let out = output.as_ref().context("missing benchmark output")?;
+            ensure!(
+                out.ends_with(".wasm")
+                    && out != &compiler
+                    && out != &file
+                    && (!file.ends_with(".wasm") || !extra.is_empty()),
+                "invalid benchmark output"
+            );
+            mount.disk.insert(out, suite)?;
+            return Ok(0);
+        }
+        let base = (!baseline.is_empty()).then(|| read(baseline)).transpose()?;
+        ensure!(
+            previous.is_empty() || base.is_some(),
+            "--baseline-target requires --baseline"
+        );
+        let before = if previous.is_empty() {
+            None
+        } else {
+            Some(build(&source(previous)?, false, "")?)
+        };
+        let start = Instant::now();
+        let bytes = build(&target, false, "")?;
+        let elapsed = (!target.ends_with(".wasm")).then(|| start.elapsed().as_nanos() as u64);
+        crate::measure::measure_guest(
+            &bytes,
+            &suite,
+            elapsed,
+            [iterations, samples, seed, limit, format],
+            base,
+            before.as_deref(),
+        )?
+    };
     if let Some(path) = output {
         if status == 0 {
             mount.disk.insert(&path, json)?;

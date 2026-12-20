@@ -19,7 +19,8 @@ Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and
 | [ ] `prove`, `verify` | [Rust proof engine](../src/proof.rs) | Check the same evidence in a bounded guest. Fail closed on unsupported claims. |
 | [x] `bench --emit-wasm` from source | [WATT workload extraction](../bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell) for inline and standalone benchmarks | Match C0 bytes, run C3 harnesses in Wasmtime and Node, check explicit suites, private compilers, limits, aliases and failed writes. |
 | [x] Bounded `bench` execution | [WATT measurement driver](../bootstrap/measure.watt) in both shells | Check inline, independent and saved workloads, private compilers, fixture order, precise seeds and checksums, statistics, missing timing, traps and report rollback. |
-| [ ] Full `bench`, `profile` | [Native measurement](../src/measure.rs) | Use explicit clock and counter capabilities. Match workload reports, baseline comparisons and rechecks. Export pprof. |
+| [x] Benchmark comparisons and rechecks | [WATT policy](../bootstrap/measure.watt) in both shells | Validate saved observations, root restrictions, thresholds, changed workloads and reruns. Preserve unknown timing and CPU status. |
+| [ ] Full `bench`, `profile` | [Native measurement](../src/measure.rs) | Audit remaining report and diagnostic differences. Port profiling with clock and counter capabilities. Export pprof. |
 | [ ] `disk`, `run` | [Native mounts](../src/disk.rs), WASI and child commands | Support scoped virtual mounts, bounded guest command execution and transactional updates. Keep host paths inaccessible. |
 | [x] Inline test compilation, suite export and binary replay | The [guest compiler](../bootstrap/README.md#guest-commands) emits both modules in one call. The shell supports `test --emit-wasm` with optional `--report` and `test SUITE.wasm --target TARGET.wasm`. | Compare modules and reports with separate builds. Check failed transactions, profile isolation, and saved suites against correct and faulty targets. |
 | [x] Standalone numeric suites | The guest accepts an interface and a test suite. Both shells run `test SUITE --impl TARGET` and `--target`. | Replay source and binary pairs, validate interface signatures and report spans, and reject mismatched implementations and oversized suites. |
@@ -81,7 +82,7 @@ Move workload execution, comparisons and profiling into WATT. Hosts expose bound
 
 - [x] Run inline, external and saved workloads on source and binary targets. Compare fixture results, seeds, input sequences, warmups, checksums, budgets and artifact digests with [native measurements](../tests/measure.rs).
 - [x] Verify sample statistics and strict limits with deterministic observations. Exercise JSON, saved reports, missing timing and rollback. See the [driver tests](../tests/guest_coverage.rs), [virtual disk tests](../tests/environment.rs) and [Studio tests](test.mjs).
-- [ ] Match `--root`, baselines, baseline targets, changed workloads and `--recheck`. Reject invalid reports. Never infer speedups across incomparable environments.
+- [x] Match `--root`, baselines, baseline targets, changed workloads and `--recheck`. Reject invalid reports. Never infer speedups across incomparable environments.
 - [ ] Exercise `profile` with selected exports, repeat counts, sampling enabled and disabled, instruction counts, stack locations and memory growth. Decode `--pprof` output with an independent reader. Check that measurement leaves the production Wasm byte-identical.
 
 ### 6. Virtual disks and execution
