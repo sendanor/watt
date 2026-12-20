@@ -2,11 +2,11 @@
 
 WATT lets you write tests next to WebAssembly Text (WAT) functions, link local source files and compile them to standard WebAssembly. You can run the same tests against different implementations. The production module contains no test code.
 
-[Visit the WATT website](https://watt-lang.jheusala.chatgpt.site/) · [Try WATT in the browser](https://watt-lang.jheusala.chatgpt.site/playground)
+[Visit the WATT website](https://wattlang.site/) · [Try WATT in the browser](https://wattlang.site/playground)
 
 ## Try it in the browser
 
-Open the [Playground](https://watt-lang.jheusala.chatgpt.site/playground) and select **Compile & run**. The [square example](examples/square/square.watt) checks that five squared equals 25.
+Open the [Playground](https://wattlang.site/playground) and select **Compile & run**. The [square example](examples/square/square.watt) checks that five squared equals 25.
 
 ```watt
 (module
@@ -87,7 +87,7 @@ The [source tools guide](bootstrap/source-tools.md) shows how to format a file, 
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits. Inline tests take integer arguments and expect one integer result.
 
-WATT is experimental. The [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp) includes future work on contracts and verification.
+WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes future work on contracts and verification.
 
 ## License
 

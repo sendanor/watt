@@ -1,6 +1,6 @@
 # MVP 3 compiler compatibility
 
-The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://watt-lang.jheusala.chatgpt.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
+The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://wattlang.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
 
 ## Reproduce the comparison
 
@@ -47,7 +47,7 @@ The compatibility script compares typed suites, executes both builds under Node 
 
 ## Local bindings
 
-The [module model](https://watt-lang.jheusala.chatgpt.site/docs/modules) separates local source lookup from runtime imports. The shared type-only form below is a project convention. It checks a named function export and introduces a local WAT function type.
+The [module model](https://wattlang.site/docs/modules) separates local source lookup from runtime imports. The shared type-only form below is a project convention. It checks a named function export and introduces a local WAT function type.
 
 ```watt
 (module

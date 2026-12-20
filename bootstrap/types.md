@@ -1,6 +1,6 @@
 # Types and memory
 
-Use the local CLI or the self-hosted compiler for the [MVP 4 features](https://watt-lang.jheusala.chatgpt.site/docs/mvp). Both run the same [checker](compiler.watt). The browser Playground uses a pinned compiler.
+Use the local CLI or the self-hosted compiler for the [MVP 4 features](https://wattlang.site/docs/mvp). Both run the same [checker](compiler.watt). The browser Playground uses a pinned compiler.
 
 From the repository root, build the CLI and run these examples.
 
