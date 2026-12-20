@@ -7,6 +7,8 @@ mkdir -p target
 work=$(mktemp -d target/compat.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 cp examples/compat/* bootstrap/compiler.watt "$work/"
+node scripts/scalars.cjs > "$work/scalars.wat"
+echo "Reference assembler: WABT $(wat2wasm --version)"
 guest() {
     module=$1
     shift
@@ -26,9 +28,22 @@ for src in "$work"/*.wat "$work"/*.watt; do
     "$watt" build "$src" -o "$work/c0-$name.wasm"
     guest c3 build "$file" -o "c3-$name.wasm"
 done
-for name in aliases bindings report type-only; do
+for name in aliases bindings linked-pair report type-only; do
     "$watt" test --emit-wasm "$work/$name.watt" -o "$work/c0-$name-tests.wasm" --report "$work/c0-$name.json"
     guest c3 test --emit-wasm "$name.watt" -o "c3-$name-tests.wasm" --report "c3-$name.json"
 done
-for file in "$work"/*.wasm; do wasm-validate "$file"; done
+validate() {
+    wasm-validate --disable-reference-types --disable-simd "$1"
+}
+for file in "$work"/*.wasm; do validate "$file"; done
+# Some inputs assemble under a newer proposal but fail profile validation.
+while IFS= read -r source; do
+    printf '%s\n' "$source" > "$work/invalid.wat"
+    if wat2wasm "$work/invalid.wat" -o "$work/reference.wasm" 2>"$work/diagnostic" &&
+        validate "$work/reference.wasm" 2>"$work/diagnostic"; then
+        echo "Reference accepted invalid module $source" >&2
+        exit 1
+    fi
+    test -s "$work/diagnostic"
+done < tests/compat-invalid.txt
 node scripts/compat.cjs "$work"

@@ -637,7 +637,22 @@ fn shared_type_imports_bindings_and_invalid_modules() {
         "reexport.watt",
         include_str!("../examples/compat/reexport.watt"),
     );
+    p.put(
+        "bad-test.watt",
+        r#"(module (func (export "f") (result i32) (test (args 2) (expect 1)) i32.const 1))"#,
+    );
+    p.put(
+        "bad-state.watt",
+        r#"(module (func (export "f") (result i32) memory.size))"#,
+    );
+    p.put("pairs.watt", include_str!("../examples/compat/pairs.watt"));
     for (name, source, functions, imports) in [
+        (
+            "linked-pair",
+            include_str!("../examples/compat/linked-pair.watt"),
+            2,
+            0,
+        ),
         (
             "type-only",
             include_str!("../examples/compat/type-only.watt"),
@@ -728,6 +743,10 @@ fn shared_type_imports_bindings_and_invalid_modules() {
         r#"(module (func $f (export "x")) (export "x" (func $f)))"#,
         "(module (func $f (param i32)) (start $f))",
         "(module (memory 2 1))",
+        r#"(module (import-source "bad-test.watt" "f" (func $f (result i32))))"#,
+        r#"(module (import "state" "ram" (memory 1)) (import-source "bad-state.watt" "f" (func $f (result i32))))"#,
+        r#"(module (import-source "pairs.watt" "pair" (func $pair (param i32) (result i32 i32))))"#,
+        r#"(module (func (export "f") (result i32 i32) (test (args) (expect 1)) i32.const 1 i32.const 2))"#,
         "(module (func data.drop 0))",
         "(module (func (result i32) (result i32) i32.const 1))",
         "(module (func (block (block (result i32) i32.const 0 i32.const 1 br_table 0 1) drop)))",
@@ -798,4 +817,50 @@ fn guest_reports_protect_inputs_and_track_expectation_changes() {
     );
     assert_ne!(initial["suite_sha256"], changed["suite_sha256"]);
     assert_eq!(changed["tests"][0]["expect"], 26);
+}
+
+#[test]
+fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
+    let p = Project::new("core-profile");
+    p.seed();
+    for (name, source, expected) in [
+        (
+            "multivalue",
+            include_str!("../examples/compat/multivalue.wat"),
+            Some("42\n"),
+        ),
+        (
+            "native",
+            include_str!("../examples/compat/native.wat"),
+            None,
+        ),
+        (
+            "segments",
+            include_str!("../examples/compat/segments.wat"),
+            Some("42\n"),
+        ),
+        (
+            "text",
+            include_str!("../examples/compat/text.wat"),
+            Some("164\n"),
+        ),
+    ] {
+        p.put("input.wat", source);
+        p.cli(&["build", "input.wat", "-o", "seed.wasm"], 0);
+        p.guest("c1.wasm", &["build", "input.wat", "-o", "guest.wasm"], 0);
+        for binary in ["seed.wasm", "guest.wasm"] {
+            if let Some(result) = expected {
+                assert_eq!(p.cli(&["run", binary], 0), result, "{name}");
+            } else {
+                let bytes = p.read(binary);
+                wasmparser::Validator::new().validate_all(&bytes).unwrap();
+            }
+        }
+    }
+    p.put("keep.wasm", "original");
+    for invalid in include_str!("compat-invalid.txt").lines() {
+        p.put("input.wat", invalid);
+        p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
+        assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");
+    }
 }

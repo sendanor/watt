@@ -169,12 +169,21 @@ fn compiler_source_lines() -> Result<()> {
     for wat in [
         include_str!("../examples/compat/dispatch.wat"),
         include_str!("../examples/compat/control.wat"),
+        include_str!("../examples/compat/multivalue.wat"),
+        include_str!("../examples/compat/native.wat"),
+        include_str!("../examples/compat/segments.wat"),
+        include_str!("../examples/compat/text.wat"),
+        r#"(module (memory $m 1) (data $d "*") (func i32.const 0 i32.const 0 i32.const 1 memory.init $m $d memory.size $m drop))"#,
+        r#"(module (memory 1) (data (i32.const 0) "\u{1_f355}"))"#,
         include_str!("../examples/compat/bulk.wat"),
         include_str!("../examples/compat/numeric.wat"),
         include_str!("../examples/compat/floats.wat"),
         "(module (func (result f64) f64.const -1e-1101))",
     ] {
         run(wat, &build, 0, Host::Normal)?;
+    }
+    for wat in include_str!("compat-invalid.txt").lines() {
+        run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
     }
     for src in [
         include_str!("../examples/compat/type-only.watt"),

@@ -1,0 +1,7 @@
+(module
+  (import-source "pairs.watt" "pair" (type $split (func (param i32) (result i32 i64))))
+  (import-source "pairs.watt" "pair" (func $pair (type $split)))
+  (export "pair" (func $pair))
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 40 call $pair i32.wrap_i64 i32.add))

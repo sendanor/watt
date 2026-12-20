@@ -1,23 +1,12 @@
-# WATT
+# WATT — WebAssembly Typed Text
 
-WATT extends WebAssembly Text (WAT) with semantic types, inline tests, and contracts. It targets standard WebAssembly without requiring a language runtime.
+WATT lets you write tests next to WebAssembly Text (WAT) functions, link local source files and compile them to standard WebAssembly. You can run the same tests against different implementations. The production module contains no test code.
 
-The Rust seed compiler (C0) and the [self-hosted WATT compiler](bootstrap/README.md) both emit core WebAssembly, link local functions and extract integer test suites. The [MVP 2 environment](bootstrap/mvp2.md) runs a WATT shell and tools on a virtual disk. The [MVP 3 compatibility guide](bootstrap/compatibility.md) lists shared WAT features, type-only imports, JSON reports and remaining gaps. Semantic types and contracts remain on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
+[Visit the WATT website](https://watt-lang.jheusala.chatgpt.site/) · [Try WATT in the browser](https://watt-lang.jheusala.chatgpt.site/playground)
 
-## Try it
+## Try it in the browser
 
-Use the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml) with a native linker. Rustup selects the pinned version automatically. Build from the repository root.
-
-```sh
-cargo build --locked
-watt=target/debug/watt
-"$watt" build examples/hello.wat -o target/hello.wasm
-"$watt" run target/hello.wasm                 # 42
-"$watt" run examples/link/src/main.watt      # 8
-"$watt" test examples/bytes.watt             # five passing tests
-```
-
-The [square example](examples/square/square.watt) includes an expectation in the function body.
+Open the [Playground](https://watt-lang.jheusala.chatgpt.site/playground) and select **Compile & run**. The [square example](examples/square/square.watt) checks that five squared equals 25.
 
 ```watt
 (module
@@ -26,88 +15,47 @@ The [square example](examples/square/square.watt) includes an expectation in the
     local.get $x local.get $x i32.mul))
 ```
 
-Build production code and the [reusable suite](https://watt-lang.jheusala.chatgpt.site/docs/test-artifacts) separately. Reuse the same suite bytes with three targets.
+Change `i32.mul` to `i32.add` and run again. The function returns 10. The test still expects 25, so it fails.
+
+The Playground runs one file at a time with a pinned compiler. Build locally for the latest features and multi-file projects.
+
+## Run locally
+
+Clone the repository. You need Git, Rust with Cargo and a native linker. Rustup reads the [pinned toolchain](rust-toolchain.toml). The first build downloads dependencies unless you use the [offline bundle](bootstrap/seed.md#verify-and-rebuild).
 
 ```sh
-src=examples/square/square.watt
-"$watt" check "$src"
-"$watt" build "$src" -o target/square.wasm
-"$watt" test "$src"
-"$watt" test --emit-wasm "$src" -o target/suite.wasm --report target/tests.json
-"$watt" test target/suite.wasm --target examples/square/a.wat
-"$watt" test target/suite.wasm --target examples/square/b.wat
-"$watt" test target/suite.wasm --target examples/square/bad.wat  # intentional failure, exit 1
-```
-
-The suite imports `target.square` and exports `test_square`. A test returns 1 for equality and 0 for inequality. The CLI exits 0 on success, 1 on failed expectations and 2 on invalid input, setup errors or traps. Missing and incompatible bindings have separate diagnostics.
-
-Change the expectation while keeping production bytes identical.
-
-```sh
-sed 's/expect 25/expect 26/' "$src" > target/changed.watt
-"$watt" test --emit-wasm target/changed.watt -o target/changed.wasm --compare target/tests.json
-"$watt" build target/changed.watt -o target/production.wasm
-cmp target/square.wasm target/production.wasm
-```
-
-The comparison identifies the edited test and reports suite and implementation changes separately. The JSON report records the generator version, two SHA-256 digests and tests in source order. Each test depends on one exported target function. Its record includes the name, ABI, arguments, expectation and source span. Lines and columns start at 1. Byte ranges are zero-based and end-exclusive. IDs use the export name and occurrence within that function. Inserting a test before another test in the same function can renumber it.
-
-## Self-hosting
-
-Run `scripts/bootstrap.sh` after building C0. It produces `target/bootstrap/c1.wasm`, `c2.wasm` and `c3.wasm`, compares the second and third generations, and checks shared fixtures with Wasmtime, WABT and Node.js 24. See the [guest profile and manual commands](bootstrap/README.md) for the supported subset and trusted inputs.
-
-Use `watt run --wasi [--root DIR] COMMAND.wasm -- [ARGS...]` for WASI Preview 1 commands. The optional directory grants read and write access at `/home`. The default grants no directories. Arguments after `--` go directly to the guest.
-
-## Offline workspace
-
-Create a new directory disk with the compiler, shell, tools and examples. The guest sees `my-disk/files/` as `/home`. The following example links two source files, runs a separate test suite and prints 8.
-
-```sh
-scripts/workspace.sh --dir my-disk
-target/debug/watt run --shell --disk my-disk shell.wasm -- test src/main.watt main.wasm cases.wasm
-target/debug/watt run --shell --disk my-disk shell.wasm -- run main.wasm
-```
-
-Edit ordinary files under `my-disk/files/` between runs. Git can track the entire disk including the version marker. No metadata database is needed. Use `scripts/workspace.sh my-disk.wdisk` for one binary image. Use `watt disk create --dir DIR` or `watt disk create IMAGE` to start empty.
-
-Run `watt run --shell --disk my-disk shell.wasm --` to read commands from stdin. Finish with `exit` or EOF to publish the session. A failed command discards session writes. Grant the loader only to a trusted shell. See the [commands, disk formats, host ABI and limits](bootstrap/mvp2.md).
-
-## C0 profile
-
-- **Source** — One UTF-8 text module per file. Use explicit WAT signatures. The lexer handles line comments, nested block comments and string escapes. Parenthesis nesting is limited to 256 levels.
-- **Core** — The validator uses the WebAssembly 2.0 feature set without SIMD or the reference-types extension. It supports i32, i64, f32, f64, functions, locals, globals, structured control flow, tables, memory32, data segments and bulk memory. The [byte buffer example](examples/bytes.watt) parses decimal integers, copies UTF-8 bytes and encodes unsigned LEB128. C0 strips custom sections, including debug names. Annotations, threads, GC, memory64 and components are unsupported.
-- **Linking** — An ordinary `import` stays in the binary even if its module name looks like a path. [`import-source`](https://watt-lang.jheusala.chatgpt.site/docs/modules) resolves relative to the importing file. The entry and resolved files must be inside `--root DIR` (default current directory). C0 checks canonical paths, rejects cycles and links each file once per build in depth-first declaration order. The import depth limit is 64 modules. Libraries may define functions and import other local functions. Only the entry may own state, initialization or host imports. Signatures must match exactly. C0 links all functions of runtime source dependencies and exposes only entry exports. A [type-only import](bootstrap/compatibility.md#local-bindings) checks the function signature without linking its implementation.
-- **Tests** — Write `(test (args ...) (expect integer))` directly inside an exported function. Use i32 or i64 parameters and exactly one integer result. C0 checks all declarations and emits only the entry file's tests. For multiple exports of one function the lexicographically first name is the binding. Test libraries by passing them as entries.
-- **Execution** — `run` calls a zero-argument i32 export named `main` or selected by `--invoke NAME`. Use .wasm for binaries and .wat or .watt for text. Pure invocations and test targets receive no WASI or native imports. Each invocation or test gets fresh instances and 1,000,000 fuel units, with 16 MiB per memory and 10,000 elements per table. These limits apply to guest execution. Use trusted local sources and modules.
-
-## Verify and rebuild
-
-```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+git clone --branch develop https://github.com/sendanor/watt.git
+cd watt
 cargo build --locked
-scripts/verify.sh
-scripts/bootstrap.sh
-scripts/compat.sh
-scripts/disk.sh
-scripts/environment.sh
-scripts/coverage.sh
+target/debug/watt test examples/square/square.watt
 ```
 
-`scripts/coverage.sh` requires `llvm-cov` and `llvm-profdata` matching rustc. Install them with `rustup component add llvm-tools-preview` or put matching tools on PATH. It requires 100% line and function coverage across `src/`. See `target/coverage/rust.txt` and `target/coverage/rust.lcov` for details. With vendored crates use `scripts/coverage.sh --config scripts/vendor.toml --offline`.
+Expect `PASS test_square (1)`. The 1 means the test passed.
 
-The regular Cargo tests require 100% executable line coverage of the compiler, shell and tools under `bootstrap/`. They instrument test-only modules in memory and record executed instruction locations on an extra page. Structural delimiters and data declarations have no executable instructions. The coverage targets exclude dependencies, examples, tests and verification scripts. They do not measure branch coverage.
+## Reuse a test suite
 
-`scripts/environment.sh` uses Git, WABT and `sha256sum` to check offline rebuilds and restarts on both disk formats. Supply `WATT_SEED=path/to/seed.wasm` to use an existing seed.
-
-The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-validate`) and Node.js. It assembles reference modules, validates C0 output, checks imports and exports and runs the same suite in a second engine. The expected results are `1,1,0`. Set `WATT` to an absolute executable path to check another build. Tested with Rust 1.98.1, Wasmtime 25.0.3, WABT 1.0.41 and Node.js 24.
-
-Run `scripts/seed.sh` with registry access once to vendor the locked crates, test the vendored build and create `target/watt-c0.tar.gz`. The generated vendor tree and archive stay outside Git. Transfer the archive to a machine with the pinned Rust toolchain and a native linker. In a fresh directory, extract it and run these commands without registry access.
+Build the production module and its tests separately. Run the tests against the original and an [alternative implementation](examples/square/b.wat).
 
 ```sh
-cargo --config scripts/vendor.toml build --frozen
-cargo --config scripts/vendor.toml test --frozen
+watt=target/debug/watt
+src=examples/square/square.watt
+"$watt" build "$src" -o target/square.wasm
+"$watt" test --emit-wasm "$src" -o target/tests.wasm --report target/tests.json
+"$watt" test target/tests.wasm --target target/square.wasm
+"$watt" test target/tests.wasm --target examples/square/b.wat
 ```
 
-The Rust dependencies belong to C0 and its host. Generated modules need only a compatible WebAssembly host and any explicit native bindings.
+Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs, expected values, source locations and hashes of both modules.
+
+## Explore the tools
+
+- **Link files.** Run `target/debug/watt run examples/link/src/main.watt`. The [example](examples/link/src/main.watt) imports a local function and prints `8`.
+- **Build WATT with WATT.** The [Rust compiler](bootstrap/seed.md) builds the first [WATT compiler](bootstrap/README.md). That compiler can rebuild itself.
+- **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
+- **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits. Inline tests take integer arguments and expect one integer result.
+
+WATT is experimental. Semantic types and contracts are on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
+
+## License
+
+[MIT](LICENSE) © 2026 Sendanor

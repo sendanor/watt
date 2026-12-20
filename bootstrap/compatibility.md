@@ -1,10 +1,10 @@
 # MVP 3 compiler compatibility
 
-[The roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp) calls for agreement between C0 and the guest compiler. This page tracks the shared profile and remaining gaps. Full WAT conformance is still open.
+The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://watt-lang.jheusala.chatgpt.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
 
 ## Reproduce the comparison
 
-Build C0, then run these checks from the repository root with WABT and Node.js 24 on PATH. The [offline build](../README.md#verify-and-rebuild) uses the same scripts after vendoring.
+Build C0, then run these checks from the repository root with WABT 1.0.41 and Node.js 24 on PATH. The [offline build](seed.md#verify-and-rebuild) uses the same scripts after vendoring.
 
 ```sh
 cargo build --locked
@@ -16,24 +16,28 @@ scripts/environment.sh
 
 - The CLI tests check successful compilation, invalid syntax, type mismatches, bad imports and preservation of existing output on compilation errors.
 - The bootstrap check rebuilds the compiler through C3, compares C2 and C3 byte for byte and repeats the last rebuild in Node's WASI host. It checks passing and failing implementations across generations.
-- The compatibility check rebuilds C3 with an empty guest tool search path. It feeds unchanged [WAT fixtures](../examples/compat) to C0, C3 and WABT. WABT validates the binaries. Node executes them and checks values, memory, initialization, table calls and traps. For WATT inputs it checks native imports, re-exports, report contents, SHA-256 digests and both directions of suite reuse.
+- The compatibility check rebuilds C3 with an empty guest tool search path. C0, C3 and WABT compile the same nine [WAT files](../examples/compat) and one [generated module](../scripts/scalars.cjs). WABT validates the binaries with SIMD and reference types disabled. Node runs 151 scalar checks and compares results, memory, initialization, table calls and traps.
+- Node runs C3 independently and compares its output byte for byte with C3 running under Wasmtime. C0, C3 and WABT must reject the same [35 invalid modules](../tests/compat-invalid.txt) during compilation or validation.
+- For WATT inputs, Node checks import bindings, re-exports, report contents and SHA-256 digests. It runs each compiler's suites against both compilers' outputs.
 - The environment check repeats the guest rebuild and shell tests on an image and a Git-backed directory. It exercises report generation on both disks and after both restarts.
 
 ## Shared source profile
 
-| Area | Supported guest input |
-| --- | --- |
-| Source | One anonymous UTF-8 text module. Line and nested block comments, common string escapes and hex byte escapes. |
-| Functions | Explicit function types, named or numeric type uses, parameters, locals and zero or one result. Numeric types are i32, i64, f32 and f64. Use one declaration per named parameter or local. |
-| Bindings | Native function imports and local source imports before functions. Forward calls, separate exports, multiple function aliases and re-exports. One optional start function with no arguments or results. |
-| Control | Flat or folded scalar instructions. Folded `block`, `loop` and `if` with no parameters and up to one result. Named and numeric block labels, `br`, `br_if`, `br_table`, `return`, `unreachable`, `nop`, `drop` and untyped `select`. End a sequence after an unconditional transfer. |
-| Numbers | Core scalar arithmetic, comparisons, conversions, reinterpretation, sign extension and saturating truncation. Decimal and hexadecimal literals, separators, exponents, infinities and NaNs with optional payload. The guest rounds ratios directly to the target precision with ties to even. Limit floating literals to 768 mantissa digits and exponent magnitudes to 4096. |
-| State | Mutable and immutable numeric globals with matching constant initializers. One optional memory32 and one optional funcref table with minimum and optional maximum. Use at most one inline export per state declaration. |
-| Memory | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, active data at constant i32 offsets, passive data, `memory.init` and `data.drop`. |
-| Table | Active element segments with a constant i32 offset and function indices. Indirect calls use an explicit `(type ...)` on table zero. |
-| Tests | Inline integer tests in exported entry functions, separate Wasm suites and JSON reports. Tests precede instructions. The lexicographically first export names the binding. |
+The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the reference-types extension disabled. Use explicit function signatures. The following forms work in both compilers.
 
-See the [guest limits](README.md#limits-and-host-boundary) for resource bounds. The [C0 profile](../README.md#c0-profile) is wider. Outstanding work includes multi-value signatures, flat structured control, general unreachable-code validation, non-function native imports, more WAT abbreviations and the broader conformance corpus. Keep validating generated modules independently.
+| Area | Supported input |
+| --- | --- |
+| [Text](../examples/compat/text.wat) | One named or anonymous UTF-8 module. Line and nested block comments. Quoted strings support common escapes, hex bytes and Unicode escapes such as `\u{41}`. Import and export names require UTF-8. Data can contain arbitrary bytes. |
+| [Functions](../examples/compat/multivalue.wat) | Numeric types `i32`, `i64`, `f32` and `f64`. Named or numeric type uses and inline signatures. Grouped or repeated parameters, results and locals. Declare each named parameter or local separately. Forward calls and multiple results. |
+| [Bindings](../examples/compat/native.wat) | Standalone or inline native imports of functions, globals, memory and tables. Put imports before definitions. Inline and separate exports, aliases and re-exports. One optional start function with no arguments or results. Local imports bind functions or check signatures. |
+| [Control](../examples/compat/control.wat) | Flat and folded `block`, `loop` and `if` with parameters, results and type uses. Named and numeric labels, `br`, `br_if`, `br_table`, `return`, `unreachable`, `nop`, `drop` and untyped `select`. Loop branches take inputs. Block and function branches take results. Unreachable code follows Wasm stack polymorphism rules. |
+| [Numbers](../examples/compat/floats.wat) | Scalar arithmetic, comparisons, conversions, reinterpretation, sign extension and saturating truncation. Decimal and hexadecimal literals, separators, exponents, infinities and NaNs with optional payload. The guest rounds to nearest with ties to even. Limit floating literals to 768 mantissa digits and exponent magnitudes to 4096. |
+| State | Mutable and immutable numeric globals. Initialize with a constant or an immutable imported global of the same type. One memory32 and one `funcref` table, each optional, with a minimum and optional maximum. Active segments accept an `i32` constant or immutable imported `i32` global as the offset. |
+| [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. |
+| [Table](../examples/compat/segments.wat) | Active, passive and declarative function-index segments. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls accept type uses or inline signatures. |
+| [Tests](../examples/compat/report.watt) | Place tests before instructions in exported functions. Use integer arguments and one expected integer result. The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
+
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
 ## Local bindings
 
@@ -46,7 +50,7 @@ The [module model](https://watt-lang.jheusala.chatgpt.site/docs/modules) separat
     local.get 0 i32.const 2 i32.mul))
 ```
 
-Both compilers check the library, including the exact parameter and result types. This edge contributes no runtime function, import or export. Check [type-only.watt](../examples/compat/type-only.watt) for the same check through a re-export. A type-only check can read a file again when another edge links its code.
+Both compilers check the library, including the exact parameter and result types. This edge contributes no runtime function, import or export. [type-only.watt](../examples/compat/type-only.watt) checks a re-export. [linked-pair.watt](../examples/compat/linked-pair.watt) also links a function that returns two values. A type-only check can read a file again when another edge links its code.
 
 [bindings.watt](../examples/compat/bindings.watt) uses the same module and item strings for two different bindings. The `import-source` function resolves through [reexport.watt](../examples/compat/reexport.watt) to the local increment function. The ordinary `import` stays in the binary. The test host supplies a doubling function for it. With input 3 the two bindings return 4 and 6.
 
@@ -64,4 +68,4 @@ cp examples/compat/*.watt "$work/"
 cat "$work/tests.json"
 ```
 
-The guest writes `generator` as `watt-guest/1`. Its `tests` records follow the [C0 report format](../README.md#try-it). Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts, write the report and run the suite in one disk session.
+The guest writes `generator` as `watt-guest/1`. Its `tests` records follow the [C0 report format](seed.md#build-c0). Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts, write the report and run the suite in one disk session.

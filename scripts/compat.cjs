@@ -10,6 +10,28 @@ const load = name => new Module(read(name + ".wasm"))
 const hash = name => createHash("sha256").update(read(name + ".wasm")).digest("hex")
 const stages = ["c0", "c3"]
 
+// Every WAT fixture has the same observable interface in all three builds.
+// Export order can differ after expanding inline exports.
+const refs = fs.readdirSync(process.argv[2]).filter(n => n.startsWith("ref-") && n.endsWith(".wasm"))
+const exportsOf = m => Module.exports(m).sort((a, b) => a.name.localeCompare(b.name))
+for (const file of refs) {
+  const name = file.slice(3, -5)
+  const reference = load("ref" + name)
+  for (const stage of stages) {
+    const actual = load(stage + name)
+    assert.deepEqual(Module.imports(actual), Module.imports(reference), name)
+    assert.deepEqual(exportsOf(actual), exportsOf(reference), name)
+  }
+}
+const reference = new Instance(load("ref-scalars")).exports
+for (const stage of stages) {
+  const actual = new Instance(load(stage + "-scalars")).exports
+  for (const name of Object.keys(reference)) {
+    assert.equal(actual[name](), reference[name](), stage + " " + name)
+  }
+}
+console.log("PASS", refs.length, "unchanged WAT modules and", Object.keys(reference).length, "scalar checks")
+
 for (const stage of ["ref", ...stages]) {
   const {main, memory, grow, trap} = new Instance(load(stage + "-dispatch")).exports
   assert.equal(main(), 42)
@@ -18,6 +40,48 @@ for (const stage of ["ref", ...stages]) {
   assert.equal(grow(), 2)
   assert.equal(grow(), 2)
   assert.equal(new Instance(load(stage + "-numeric")).exports.main(), 42)
+  const segments = new Instance(load(stage + "-segments")).exports
+  assert.deepEqual([...new Uint8Array(segments.memory.buffer, 0, 3)], [65, 66, 67])
+  assert.equal(segments.dispatch.get(2)(), 1)
+  assert.equal(segments.main(), 42)
+  assert.equal(segments.dispatch.get(2)(), 42)
+  assert.throws(segments.main, RuntimeError)
+  const text = new Instance(load(stage + "-text")).exports
+  assert.equal(text.bytes, text.memory)
+  assert.equal(text["🍕"](), 42)
+  assert.deepEqual([...new Uint8Array(text.bytes.buffer, 0, 12)], [...Buffer.from("Aä€🍕'"), 255])
+  const native = load(stage + "-native")
+  assert.deepEqual(Module.imports(native), [
+    ["base", "global"], ["ram", "memory"], ["dispatch", "table"], ["value", "global"], ["inc", "function"]
+  ].map(([name, kind]) => ({module: "state", name, kind})))
+  const state = {
+    base: 6,
+    ram: new WebAssembly.Memory({initial: 1, maximum: 2}),
+    dispatch: new WebAssembly.Table({initial: 1, maximum: 3, element: "anyfunc"}),
+    value: new WebAssembly.Global({value: "i32", mutable: true}, 0),
+    inc: x => x + 1,
+  }
+  const host = new Instance(native, {state}).exports
+  assert.equal(host.initial.value, 6)
+  assert.equal(host.memory, state.ram)
+  assert.equal(host.dispatch, state.dispatch)
+  assert.equal(host.value, state.value)
+  assert.equal(host.inc, state.dispatch.get(0))
+  assert.equal(new Uint8Array(state.ram.buffer)[6], 41)
+  assert.equal(host.main(), 42)
+  assert.equal(state.value.value, 42)
+  const multi = new Instance(load(stage + "-multivalue")).exports
+  assert.deepEqual(multi.pair(4), [4, 2n])
+  assert.deepEqual(multi.branch(0), [11, 12n])
+  assert.deepEqual(multi.branch(1), [40, 2n])
+  assert.deepEqual(multi.choose(0), [7, 9n])
+  assert.deepEqual(multi.choose(1), [7, 8n])
+  assert.deepEqual(multi.folded(), [4n, 0.5])
+  assert.equal(multi.repeat(8), 0)
+  assert.equal(multi.identity(99), 99)
+  assert.equal(multi.dead(), 42)
+  assert.throws(multi.trap, RuntimeError)
+  assert.equal(multi.main(), 42)
   const bulk = new Instance(load(stage + "-bulk")).exports
   assert.equal(bulk.main(), 42)
   assert.equal(bulk.answer.value, 42)
@@ -52,6 +116,9 @@ for (const stage of ["ref", ...stages]) {
 console.log("PASS unchanged WAT, initialization, traps, memory, integer and floating-point results")
 
 for (const stage of stages) {
+  const linked = new Instance(load(stage + "-linked-pair")).exports
+  assert.deepEqual(linked.pair(12), [12, 2n])
+  assert.equal(linked.main(), 42)
   const local = load(stage + "-type-only")
   assert.deepEqual(Module.imports(local), [])
   assert.equal(new Instance(local).exports.main(), 42)
@@ -65,7 +132,7 @@ for (const stage of stages) {
 }
 console.log("PASS type-only, re-exported local and native bindings")
 
-for (const name of ["aliases", "bindings", "report", "type-only"]) {
+for (const name of ["aliases", "bindings", "linked-pair", "report", "type-only"]) {
   const cases = stages.map(stage => {
     const base = stage + "-" + name
     const report = JSON.parse(read(base + ".json"))
@@ -84,3 +151,36 @@ for (const name of ["aliases", "bindings", "report", "type-only"]) {
   assert.deepEqual(cases[0], cases[1])
 }
 console.log("PASS report metadata, digests and cross-compiler suites")
+
+// Reuse compiled C3 with a fresh instance and workspace grant for each run.
+// stderr goes to the scratch directory so expected rejections stay quiet.
+const { WASI } = require("node:wasi")
+const root = process.argv[2]
+const compiler = load("c3")
+function guest(file, output) {
+  const stderr = fs.openSync(path.join(root, "diagnostic"), "w")
+  try {
+    const wasi = new WASI({
+      version: "preview1", returnOnExit: true, stderr,
+      args: ["c3.wasm", "build", file, "-o", output],
+      preopens: { "/home": root },
+    })
+    return wasi.start(new Instance(compiler, wasi.getImportObject()))
+  } finally {
+    fs.closeSync(stderr)
+  }
+}
+for (const file of refs) {
+  const name = file.slice(4, -5)
+  assert.equal(guest(name + ".wat", "repeat.wasm"), 0, name)
+  assert.deepEqual(read("repeat.wasm"), read("c3-" + name + ".wasm"), name)
+}
+const invalid = fs.readFileSync("tests/compat-invalid.txt", "utf8").trimEnd().split("\n")
+fs.writeFileSync(path.join(root, "keep.wasm"), "unchanged")
+for (const source of invalid) {
+  fs.writeFileSync(path.join(root, "invalid.wat"), source)
+  assert.equal(guest("invalid.wat", "keep.wasm"), 2, source)
+  assert.ok(read("diagnostic").length, source)
+  assert.equal(read("keep.wasm").toString(), "unchanged", source)
+}
+console.log("PASS independent C3 rebuilds and", invalid.length, "rejected modules")
