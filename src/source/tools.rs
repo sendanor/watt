@@ -318,6 +318,9 @@ impl Snapshot {
                     index += loc.children.len() - 1;
                     continue;
                 }
+                // TODO: Parse indices with WAT integer syntax. With no parameters
+                // and (local $x i32), local.get 0x0 runs but triggers UNUSED_LOCAL
+                // under lint --strict, while local.get 0 passes.
                 let used = refs.windows(2).any(|pair| {
                     matches!(pair[0], "local.get" | "local.tee" | "local.set")
                         && (pair[1] == name || pair[1].parse::<usize>() == Ok(index))

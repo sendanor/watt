@@ -236,6 +236,9 @@ pub(super) fn apply(src: &str, view: &Snapshot, patch: Patch) -> Result<(String,
     for (field, val) in &edits {
         ensure!(field.span.start >= pos, "overlapping edits");
         next.push_str(&src[pos..field.span.start]);
+        // TODO: Supply a separator when filling an empty doc field after a
+        // name. Patching ";; @param x" with "Input value" produces "xInput"
+        // and fails validation, although query exposes an editable empty field.
         next.push_str(val);
         pos = field.span.end;
     }

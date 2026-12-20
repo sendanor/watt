@@ -37,6 +37,9 @@ fn check(uri: &str, text: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = uri.strip_prefix("file://") {
+        // TODO: Decode local file URIs before lookup, keeping workspace checks.
+        // Copy examples/link under "a b" and open src/main.watt via a%20b.
+        // The CLI resolves the import but LSP falls back to isolated mode.
         let path = Path::new(name);
         if path.is_file() {
             compiler::snapshot(path, Path::new("."), Some(text))?;
@@ -130,6 +133,9 @@ impl Editor {
                         self.documents.get(uri).is_some_and(|(v, _)| *v < version),
                         "stale document version"
                     );
+                    // TODO: Process all full replacements in order. A didChange
+                    // with modules defining $first then $second leaves
+                    // documentSymbol reporting $first at the new version.
                     ensure!(
                         params["contentChanges"][0]["range"].is_null(),
                         "expected a full document"
@@ -233,6 +239,9 @@ fn evaluate(line: &str) -> Result<Value> {
     let value = match results[0] {
         wasmtime::Val::I32(n) => json!(n),
         wasmtime::Val::I64(n) => json!(n),
+        // TODO: Preserve non-finite REPL results in JSON. The inputs
+        // f64.const inf, -inf and nan (with the f64 prefix) all return
+        // a successful null value, losing the distinction between them.
         wasmtime::Val::F32(n) => json!(f32::from_bits(n)),
         v => json!(v.f64().context("expected a numeric result")?),
     };
