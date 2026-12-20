@@ -152,22 +152,32 @@ export async function shell(env, owner, body, modules) {
         if (op === "bench" || op === "profile") {
           if (body.dirty) return { save: true };
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          let report;
           if (op === "profile") {
-            const [, program, source, entry, count, format] = args;
+            const [, program, source, entry, count, format, root, destination] = args;
+            const path = destination ? pathOf(resolve(destination), true) : "";
+            requireInput(!destination || path.endsWith(".json"), "Choose a JSON report.");
+            const folder = root ? resolve(root) : "";
+            requireInput(!folder || directories.includes(folder), "Directory not found.");
             const input = resolve(source);
+            requireInput(!folder || input.endsWith(".wasm") || input.startsWith(folder + "/"), "Source outside profile root.");
+            const sources = folder ? Object.fromEntries(Object.entries(files).filter(([key]) =>
+              key.startsWith(folder + "/"))) : files;
             const bytes = input.endsWith(".wasm") ? binary(input) : compileWith(modules, toolset,
-              ["compiler.wasm", "build", pathOf(input), "-o", "work.wasm"], files, ["work.wasm"],
+              ["compiler.wasm", "build", pathOf(input), "-o", "work.wasm"], sources, ["work.wasm"],
               program ? binary(resolve(program)) : undefined).writes.get("work.wasm");
             const { results, sites } = collectCounters(modules, bytes, entry, Number(count));
             const instructions = sites.reduce((sum, s) => sum + s.hits, 0);
             const growth_bytes = sites.reduce((sum, s) => sum + s.growth_pages * 65536, 0);
-            const output = format === "json" ? JSON.stringify({ export: entry, results, instructions,
+            const json = JSON.stringify({ export: entry, results, instructions,
               growth_bytes, sites, cpu: { enabled: false, samples: 0, stacks: [] },
-              unavailable: ["cpu_samples", "source_locations", "timing"] }) :
+              unavailable: ["cpu_samples", "source_locations", "timing"] });
+            const output = format === "json" ? json :
               `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes}\nCPU samples unavailable`;
-            return { ...result, output, passed: true };
+            report = { path, json, output, passed: true };
+          } else {
+            report = await benchmark(modules, disk, args, resolve, binary);
           }
-          const report = await benchmark(modules, disk, args, resolve, binary);
           if (report.path && report.passed) {
             parents(report.path, files, directories);
             artifacts[report.path] = encode(report.bytes ?? utf8.encode(report.json));

@@ -756,7 +756,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 0,
             )?;
             for line in [
-                "profile x --invoke f --iterations 2 --no-sampling --json",
+                "profile x --root src --report counts.json --invoke f --iterations 2 --no-sampling --json",
                 "bench x --json --iterations 7 --samples 3 --seed 18446744073709551615 --max-ns 0 --report a.json",
                 "--compiler private.wasm bench x --target app.wasm",
                 "bench x --suite s",

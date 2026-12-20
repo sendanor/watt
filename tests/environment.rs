@@ -2289,7 +2289,49 @@ fn profile_counts_on_the_virtual_disk() {
         0
     )
     .contains("instructions=2"));
+    shell(&p, &["mkdir", "pkg"], 0);
+    shell(&p, &["cp", "count.watt", "pkg/count.watt"], 0);
+    shell(
+        &p,
+        &[
+            "profile",
+            "pkg/count.watt",
+            "--root",
+            "pkg",
+            "--report",
+            "log.json",
+            "--iterations",
+            "2",
+        ],
+        0,
+    );
+    let read = || p.cli(&["disk", "cat", "dev", "log.json"], 0);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read()).unwrap(),
+        r
+    );
+    shell(
+        &p,
+        &[
+            "profile",
+            "pkg/count.watt",
+            "--invoke",
+            "missing",
+            "--report",
+            "log.json",
+        ],
+        2,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read()).unwrap(),
+        r
+    );
     for bad in [
+        "--root pkg",
+        "--root missing",
+        "--report count.watt",
+        "--report a.json --report b.json",
+        "--root pkg --root pkg",
         "--iterations 101",
         "--iterations 0",
         "--invoke main --invoke main",
@@ -2303,6 +2345,20 @@ fn profile_counts_on_the_virtual_disk() {
         shell(&p, &line.split_whitespace().collect::<Vec<_>>(), 2);
     }
     shell(&p, &["profile", "count.watt", "--invoke", "absent"], 2);
+    command(
+        &p,
+        "oldprofile",
+        r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\40\00\00\00\47\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00\47")
+        (data (i32.const 64) "profile") (data (i32.const 80) "count.wasm")
+        (data (i32.const 96) "main\001")
+        (func (export "_start") i32.const 3 i32.const 6 i32.const 0 call $launch drop))"#,
+    );
+    assert!(p
+        .cli(&["run", "--shell", "--disk", "dev", "oldprofile.wasm"], 0)
+        .contains("instructions=2"));
     command(
         &p,
         "shortprofile",

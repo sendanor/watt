@@ -1278,10 +1278,11 @@ test("each benchmark command starts fresh and warms up exactly 32 calls per case
   }
 });
 
-test("the shared profile command counts source and binary instructions without saving", async () => {
+test("the shared profile command counts source and binary instructions and saves only successful reports", async () => {
   const owner = "profile-counts";
   const cmd = (raw, revision = 1) => post({ action: "shell", raw, revision }, owner);
   const entries = [["count.watt", '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))']];
+  entries.push(["pkg/count.watt", entries[0][1]]);
   await post({ action: "install", entries, revision: 0 }, owner);
   const report = JSON.parse((await cmd("profile count.watt --iterations 2 --no-sampling --json")).output);
   assert.deepEqual(report.results, [1, -1]);
@@ -1289,6 +1290,16 @@ test("the shared profile command counts source and binary instructions without s
   assert.equal(report.growth_bytes, 65536);
   await cmd("build count.watt count.wasm");
   assert.match((await cmd("profile count.wasm --invoke main", 2)).output, /instructions=2/);
+  const saved = await cmd("profile pkg/count.watt --root pkg --iterations 2 --report log.json", 2);
+  assert.equal(saved.revision, 3, saved.error);
+  assert.deepEqual(JSON.parse((await cmd("cat log.json", 3)).output), report);
+  const before = await snapshot(env.DB, owner);
+  for (const raw of ["profile count.watt --root pkg", "profile count.watt --root missing",
+    "profile count.watt --invoke absent", "profile count.watt --report second.json"]) {
+    assert.ok((await cmd(raw + " --report log.json", 3)).error, raw);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+
 });
 
 test("WATT measurements preserve names, checksums and the last passing report", async t => {

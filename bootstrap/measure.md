@@ -175,7 +175,9 @@ The WATT measurement module can instrument a private copy of a closed Wasm binar
 
 Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls return 1 and -1. Only the first grows memory, so the report counts four instructions and 65,536 bytes of growth. Use `--invoke NAME` for another zero-argument i32 export. A saved Wasm binary works too. Each run starts fresh and repeats 1 to 100 times. Both the original and the counted copy must finish within their respective execution limits and agree on every result.
 
-Both shells currently collect counters only. JSON lists CPU samples, timing and source positions as unavailable. Use the native CLI for those fields, report files and pprof output.
+Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. The root limits source lookup, so an already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
+
+Both shells currently collect counters only. JSON lists CPU samples, timing and source positions as unavailable. Use the native CLI for those fields and pprof output.
 
 ### Driver ABI
 

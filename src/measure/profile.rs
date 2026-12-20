@@ -181,7 +181,7 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
 
 // Run the trusted rewriter in its own store. Only original offsets are
 // available for a binary, so never synthesize source positions.
-pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> Result<()> {
+pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> Result<String> {
     ensure!(
         bytes.len() <= 1048576 && (1..=100).contains(&n),
         "invalid profile size or iterations"
@@ -229,12 +229,21 @@ pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> R
     ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
+    let sites: Vec<_> = sites
+        .iter()
+        .map(|s| {
+            json!({"function":s.function,"offset":s.offset,"hits":s.hits,
+            "growth_pages":s.growth_pages.unwrap_or(0)})
+        })
+        .collect();
+    let report = json!({"export":name,"results":results,"instructions":instructions,
+        "growth_bytes":growth_bytes,"sites":sites,"cpu":{"enabled":false,"samples":0,"stacks":[]},
+        "unavailable":["cpu_samples","source_locations","timing"]})
+    .to_string();
     if format == "json" {
-        let sites:Vec<_> = sites.iter().map(|s|json!({"function":s.function,"offset":s.offset,"hits":s.hits,"growth_pages":s.growth_pages.unwrap_or(0)})).collect();
-        let report = json!({"export":name,"results":results,"instructions":instructions,"growth_bytes":growth_bytes,"sites":sites,"cpu":{"enabled":false,"samples":0,"stacks":[]},"unavailable":["cpu_samples","source_locations","timing"]});
         println!("{report}");
     } else {
         println!("{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes}\nCPU samples unavailable");
     }
-    Ok(())
+    Ok(report)
 }
