@@ -1,6 +1,6 @@
 # MVP 2 development environment
 
-The [MVP 2 roadmap](https://wattlang.site/docs/mvp) describes an offline workspace. The trusted host supplies Wasm execution, standard streams, file operations and an explicit module loader. The [compiler](compiler.watt) resolves and links source imports. The [shell](shell.watt) parses commands, builds programs and orchestrates tests. The [file utilities](tools.watt) list, display and copy files. All three are WATT sources.
+The [MVP 2 roadmap](https://wattlang.site/docs/mvp) describes an offline workspace. The trusted host supplies Wasm execution, standard streams, file operations and an explicit module loader. The [compiler](compiler.watt) resolves and links source imports. The [shell](shell.watt) parses commands, builds programs and orchestrates tests. The [file utilities](tools.watt) list, display and copy files. The [source utilities](source.watt) format files and check style. Each runs as a WATT program.
 
 ## Shared CLI and shell
 
@@ -42,6 +42,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `library orgs`, `library projects [ORG]`, `library list`, `library search TEXT`, `library show PATH`, `library install PATH` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
+| `fmt FILE [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
+| `lint FILE [--style] [--strict]` | Compile on a disposable disk, then check for redundant additions. Add `--style` for missing documentation and inline tests. |
 | `build SRC [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
 | `test SRC`, `check SRC` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build, extract the suite, optionally write the [report](compatibility.md#guest-reports) and run the suite against the output. |
@@ -120,7 +122,7 @@ Each synchronous launch gets a fresh store. A shell can make 32 launches with up
 
 Run `scripts/environment.sh` after building the host. It needs Git, WABT and `sha256sum` for setup and independent checks. Set `WATT_SEED` to an existing trusted compiler Wasm to skip C0 entirely. By default C0 creates the initial seed. The script records the seed and source digests in `target/mvp2-inputs.sha256`. Review seed provenance before use. The runtime is Wasmtime 25.0.3 with WASI Preview 1 and the [locked Rust dependencies](../Cargo.lock). The [guest feature set](README.md#supported-input) includes core memory32, numeric operations, tables and bulk memory.
 
-Both backends start with only the seed and sources. The guest rebuilds the compiler twice with an empty tool search path. The script checks C2 and C3 byte equality and validates compiler and tool binaries. The new shell rebuilds all three tools and compares their bytes, links a local dependency, runs pure and WASI programs and checks extracted suites against good and bad implementations. The shell also builds the [record example](../examples/types/records.watt), writes its JSON report and runs its layout and field access tests. The script repeats the workflow in fresh processes from a copied image and a checkout reconstructed from Git's index. Final file contents must match.
+Both backends start with only the seed and sources. The guest rebuilds the compiler twice with an empty tool search path. The script checks C2 and C3 byte equality and validates compiler and tool binaries. The new shell rebuilds all four programs and compares their bytes, links a local dependency, runs pure and WASI programs and checks extracted suites against good and bad implementations. The shell also builds the [record example](../examples/types/records.watt), writes its JSON report and runs its layout and field access tests. The script repeats the workflow in fresh processes from a copied image and a checkout reconstructed from Git's index. Final file contents must match.
 
 ## Offline source editing
 

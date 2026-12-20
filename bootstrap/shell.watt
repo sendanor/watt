@@ -15,6 +15,7 @@
   (data (i32.const 4104) "cp\00")
   (data (i32.const 4112) "disk command failed\0a\00")
 
+  ;; Count bytes in a NUL-terminated argument or command name.
   (func $len (param $text i32) (result i32) (local $length i32)
     (loop $more
       (if (i32.load8_u (i32.add (local.get $text) (local.get $length)))
@@ -35,6 +36,7 @@
       (br_if $compare (local.get $byte)))
     i32.const 1)
 
+  ;; Stop the command on a failed disk operation or invalid argument.
   (func $check (param $error i32)
     (if (local.get $error)
       (then
@@ -68,7 +70,7 @@
   (data (i32.const 4490) "--help\00")
   (data (i32.const 4550) "--report\00")
   ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  [watt] COMMAND  |  help  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library [orgs | projects [ORG] | list | search TEXT | show PATH | install PATH]\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 4600) "WATT shell  /home\0a  [watt] COMMAND  |  help  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt FILE [--check|--write] | lint FILE [--style] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library [orgs | projects [ORG] | list | search TEXT | show PATH | install PATH]\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 6040) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -81,10 +83,15 @@
   ;; Double NUL terminates each command table. Host extensions never fall
   ;; through to exec. A host may refuse any capability it does not offer.
   (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00repl\00index\00explain\00generate\00optimize\00ask\00model\00models\00\00")
-  (data (i32.const 6500) "doc\00lint\00fmt\00query\00review\00patch\00tool\00expand\00lsp\00prove\00verify\00bench\00profile\00\00")
+  (data (i32.const 6500) "doc\00query\00review\00patch\00tool\00expand\00lsp\00prove\00verify\00bench\00profile\00\00")
+  (data (i32.const 6700) "source.wasm\00")
+  (data (i32.const 6720) "fmt\00")
+  (data (i32.const 6730) "lint\00")
+  (data (i32.const 6740) "--write\00")
   (global $current (mut i32) (i32.const 6050))
   (global $scratch (mut i32) (i32.const 0))
 
+  ;; Find a command in a double-NUL-terminated table of names.
   (func $listed (param $name i32) (param $table i32) (result i32)
     (loop $next
       (if (call $same (local.get $name) (local.get $table)) (then (return (i32.const 1))))
@@ -92,6 +99,7 @@
       (br_if $next (i32.load8_u (local.get $table))))
     i32.const 0)
 
+  ;; Send the whole message, even when the host accepts only a prefix.
   (func $message (param $fd i32) (param $text i32)
     (local $remaining i32) (local $written i32)
     (local.set $remaining (call $len (local.get $text)))
@@ -124,6 +132,7 @@
     (i32.store (i32.const 6016) (local.get $out))
     (call $invoke (i32.const 0) (i32.const 5) (i32.const 6000)))
 
+  ;; Build implementation and suite separately, then test the exact output.
   (func $test (param $src i32) (param $out i32) (param $suite i32) (param $report i32)
     (call $check (call $same (local.get $out) (local.get $suite)))
     (call $build (local.get $src) (local.get $out))
@@ -142,6 +151,7 @@
     (i32.store (i32.const 6024) (local.get $out))
     (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020)))
 
+  ;; Reject invalid syntax without launching any child.
   (func $usage
     (call $message (i32.const 2) (i32.const 4340))
     (call $exit (i32.const 2)))
@@ -208,6 +218,25 @@
         (i32.store (local.get $operands) (global.get $current))
         (local.set $argc (i32.const 2))))
     (local.set $src (i32.load (local.get $operands)))
+    ;; Validate before linting and after formatting in place. A failed
+    ;; validation aborts publication of the modified workspace.
+    (if (i32.or (call $same (local.get $command) (i32.const 6720))
+        (call $same (local.get $command) (i32.const 6730)))
+      (then
+        (if (call $same (local.get $command) (i32.const 6730))
+          (then
+            (global.set $scratch (i32.const 4))
+            (call $build (local.get $src) (i32.const 6060))
+            (global.set $scratch (i32.const 0))))
+        (i32.store (i32.sub (local.get $argv) (i32.const 4)) (i32.const 6700))
+        (call $invoke (i32.const 0) (i32.add (local.get $argc) (i32.const 1)) (i32.sub (local.get $argv) (i32.const 4)))
+        (if (i32.eq (local.get $argc) (i32.const 3))
+          (then
+            (if (call $same (i32.load offset=4 (local.get $operands)) (i32.const 6740))
+              (then
+                (global.set $scratch (i32.const 4))
+                (call $build (local.get $src) (i32.const 6060))))))
+        (return)))
     (if (call $same (local.get $command) (i32.const 4290))
       (then (call $run (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 4310))

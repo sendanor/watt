@@ -2,7 +2,7 @@
 
 Use English for code, comments, diagnostics, documentation and tests. This is a public, standalone project. Keep credentials, private material, machine-specific paths and sibling repository dependencies out of the tree.
 
-Before writing or reviewing WATT, follow [Writing clear WATT](docs/writing-watt.md). Select the intended compiler generation first. Use named bindings, typed representations and small functions to make invariants visible. Document memory ownership and ABI boundaries. Run `watt fmt FILE --check` and `watt lint FILE --strict` on changed WATT programs, then test them with their actual compiler and host.
+Before writing or reviewing WATT, follow [Writing clear WATT](docs/writing-watt.md). Select the intended compiler generation first. Use named bindings, typed representations and small functions to make invariants visible. Document memory ownership and ABI boundaries. Run `watt fmt FILE --check` and `watt lint FILE --strict` on changed WATT programs, then test them with their actual compiler and host. Run `watt lint FILE --style` to review missing documentation and inline tests. Add `--strict` on every bootstrap program. Check separate suites before assuming a missing inline case means missing coverage.
 
 Read [the implemented profile](bootstrap/seed.md) before changing C0. Keep the [README](README.md) current for people trying WATT. Verify commands and describe planned features separately. Read [the bootstrap profile](bootstrap/README.md) before changing the guest compiler or command host. Read the [types and memory guide](bootstrap/types.md) before changing semantic checks or layout. The public [roadmap](https://wattlang.site/docs/mvp) includes future features. Keep the distinction visible in examples and diagnostics.
 

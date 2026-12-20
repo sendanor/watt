@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root after staging the three Worker modules.
+# Run from the repository root after staging the Worker modules.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/studio-runtime"

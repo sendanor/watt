@@ -41,7 +41,9 @@ cat report.json
 
 Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
 
-The local host can launch WASI children from a mounted disk. Studio restricts WASI child launches to bundled compiler and file tools. It runs user modules inside a bounded interpreter. Studio's editor, library and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
+Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file. Run `lint main.watt --style` to find functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.
+
+The local host can launch WASI children from a mounted disk. Studio restricts WASI child launches to the bundled compiler, file tools and source tools. It runs user modules inside a bounded interpreter. Studio's editor, library and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
 
 ## Source library
 
@@ -117,7 +119,7 @@ studio/check.sh
 (cd target/sites/watt-studio && node node_modules/typescript/bin/tsc --noEmit)
 ```
 
-The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [WATT prompt command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The WATT compiler builds `watt.wasm` and `tools.wasm` from the workspace sources during staging. The browser UI and the Sites host adapter use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
+The build bundles the [WATT compiler](../bootstrap/compiler.watt), the [WATT prompt command](../examples/ask.watt) and a [Rust interpreter adapter](runtime/src/lib.rs). The WATT compiler builds `watt.wasm`, `tools.wasm` and `source.wasm` from the workspace sources during staging. The browser UI and the Sites host adapter use TypeScript and JavaScript. The test gate measures executable lines and functions in the Rust adapter and Worker JavaScript modules. Provider tests use synthetic responses.
 
 Apply the migrations in order to the `DB` binding. Preserve the Sites authentication boundary. Never expose a raw origin where callers can supply identity headers. Review the operator, contact details, privacy notice, allowed callbacks and [rate limits](site/worker/access.mjs) for your deployment. Start with a private audience. External OAuth clients need access to the discovery and MCP routes.
 

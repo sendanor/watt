@@ -1,12 +1,15 @@
 # Porting the WATT CLI to Studio
 
-The [WATT CLI](../bootstrap/shell.watt) is shared by the virtual disk and Studio. Both run the same `watt.wasm` and `tools.wasm`. The CLI accepts commands with or without the `watt` prefix. Run `help` for current syntax. Studio uses the guest compiler, a bounded interpreter and a private source disk. The native CLI remains the reference for the features below. Each unchecked item needs a WATT implementation that runs as Wasm without a native WATT process, Node.js or a system shell.
+The [WATT CLI](../bootstrap/shell.watt) is shared by the virtual disk and Studio. Both run the same `watt.wasm`, `tools.wasm` and `source.wasm`. The CLI accepts commands with or without the `watt` prefix. Run `help` for current syntax. Studio uses the guest compiler, a bounded interpreter and a private source disk. The native CLI remains the reference for the features below. Each unchecked item needs a WATT implementation that runs as Wasm without a native WATT process, Node.js or a system shell.
 
 Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and `cp`. Both hosts support `pwd`, `cd`, `mkdir`, `rmdir` and the read-only library catalog with installation to the current disk. Local WASI child execution, Studio editor actions and provider settings depend on host permissions. The remaining work covers full native option support and moving host-specific tools into WATT.
 
 | Task | Current boundary | Completion test |
 | --- | --- | --- |
-| [ ] `doc`, `lint`, `fmt`, `query`, `review`, `expand` | [Rust source tools](../src/source/tools.rs) | Match CLI diagnostics, stable field IDs, output and source maps on the shared fixtures. |
+| [x] `fmt` preview, check and save for guest programs | [WATT source tools](../bootstrap/source.watt) | Check the tracked sources with both formatters and roll back invalid edits in both hosts. |
+| [x] `lint --style` | [WATT style checks](../bootstrap/source-tools.md#check-documentation-and-inline-tests) | Detect undocumented functions and missing inline tests. Run strict checks on every bootstrap tool. |
+| [ ] Full `lint` and `fmt` options | Guest checks redundant additions and style. Saving requires guest compilation. | Match native unused locals, doc validation, external docs, JSON, argument ordering and all C0 sources. |
+| [ ] `doc`, `query`, `review`, `expand` | [Rust source tools](../src/source/tools.rs) | Match CLI diagnostics, stable field IDs, output and source maps on the shared fixtures. |
 | [ ] `patch`, `tool`, `lsp` | Native editing, tool handles and language server transport | Run edits with revision checks. Match unsaved buffer diagnostics and hover results over a message channel. |
 | [ ] `prove`, `verify` | [Rust proof engine](../src/proof.rs) | Check the same evidence in a bounded guest. Fail closed on unsupported claims. |
 | [ ] `bench`, `profile` | [Native measurement](../src/measure.rs) | Use explicit clock and counter capabilities. Match workload reports and export pprof. |

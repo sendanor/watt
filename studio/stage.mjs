@@ -43,6 +43,7 @@ const compiler = new WebAssembly.Module(readFileSync(join(site, "worker/compiler
 for (const [source, name] of [
   ["shell.watt", "watt"],
   ["tools.watt", "tools"],
+  ["source.watt", "source"],
 ]) {
   const files = { [source]: readFileSync(join(root, "bootstrap", source), "utf8") };
   writeFileSync(join(site, "worker", name + ".wasm"), compile(compiler, files, source));

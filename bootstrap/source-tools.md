@@ -1,6 +1,18 @@
 # Source tools
 
-Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. The Rust host owns the source tree, formatting, editor protocol, expansion and writes. You can also [write a transformation in WATT](#write-a-tool-in-watt).
+Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. Both shells run the [WATT formatter and linter](source.watt). The native CLI provides additional source queries, editing, validation and language server features. You can also [write a transformation in WATT](#write-a-tool-in-watt).
+
+## Check documentation and inline tests
+
+Run `watt lint FILE --style` for text diagnostics. Add `--strict` to fail on a finding. This mode works offline with the same WATT checker in the native CLI, the virtual shell and Studio. The native CLI accepts the file outside the virtual disk and passes an isolated copy to the checker.
+
+- `MISSING_DOC` asks for a comment immediately above a function. Describe the behavior, units, ownership or failure conditions that a caller needs to know.
+- `NO_INLINE_TEST` flags a function with an inline export or a generic function that declares a result and lacks an inline test or property. Check separate suites before adding a duplicate test. Standalone export declarations and external suites are outside this rule.
+- `REDUNDANT_ADD_ZERO` identifies the flat sequence `i32.const 0 i32.add` inside a body.
+
+The checker reports up to 100 findings per file. Use ordinary native `lint --strict` as well for parameter documentation and unused locals. The native `--json` and `--external` options apply to that ordinary pass. Neither pass runs your tests or measures coverage.
+
+For a second opinion in a configured Studio session, use `explain main.watt --question "Review the public contracts, memory ownership and missing boundary cases. Cite lines and suggest tests."` This sends the selected source to the configured provider. Review the advice locally. The offline checks never trigger a model call.
 
 ## Read a function
 
@@ -110,7 +122,7 @@ After [building C0](seed.md#build-c0), run this command from the checkout with G
 node scripts/check-watt.cjs
 ```
 
-The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It also builds a local index of the compiler, shell and file tools. Set `WATT` to select another CLI binary.
+The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It checks each tracked file with both formatters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
 
 The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. Typed examples run without line probes. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
 

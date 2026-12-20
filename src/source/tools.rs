@@ -407,6 +407,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let mut select = None;
     let mut disk = None;
     let mut fuse = true;
+    let style = command == "lint" && flag(&mut args, "--style");
     match command {
         "doc" | "lint" => {
             strict = flag(&mut args, "--strict");
@@ -505,6 +506,14 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
         }
         "doc" | "lint" => {
+            if style {
+                ensure!(
+                    format == "markdown" && external.is_none(),
+                    "style checks use local text diagnostics"
+                );
+                check(&text)?;
+                return host::style(file, &text, strict);
+            }
             if let Some(p) = external {
                 doc::merge(&mut view, &p)?;
             }

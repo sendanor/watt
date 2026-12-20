@@ -140,6 +140,23 @@ export async function shell(env, owner, body, modules) {
         requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
         compute = true;
       }
+      if (kind === 0 && args[0] === "source.wasm") {
+        const path = pathOf(resolve(args[2]));
+        args[2] = path;
+        // Only a formatter followed by a validation build can write.
+        // Direct exec gets a read-only snapshot.
+        const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
+        const run = executeWasi(modules.source, args, files, "", null, { outputs });
+        result.output = run.output;
+        if (run.writes.has(path)) {
+          const bytes = run.writes.get(path);
+          requireInput(bytes.length <= 196608, "Formatted source exceeds 192 KiB.");
+          files[path] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          result.open = path;
+          changed = true;
+        }
+        continue;
+      }
       if (kind === 0) {
         requireInput(args[0] === "compiler.wasm", "This host only launches the bundled compiler and tools.");
         compiler(args, mode >= 4);

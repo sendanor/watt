@@ -24,7 +24,7 @@ shell() {
     PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
 }
 exercise() {
-    for tool in c2 compiler shell tools; do
+    for tool in c2 compiler shell tools source; do
         "$watt" disk cat "$disk" "$tool.wasm" > "$work/$tool.wasm"
         wasm-validate "$work/$tool.wasm"
     done
@@ -36,6 +36,9 @@ exercise() {
 build compiler.watt rebuilt.wasm
 build shell.watt rebuilt-shell.wasm
 build tools.watt rebuilt-tools.wasm
+build source.watt rebuilt-source.wasm
+fmt source.watt --check
+lint source.watt --style --strict
 cp square.watt copy.watt
 test copy.watt square.wasm square-tests.wasm square.json
 test src/main.watt linked.wasm linked-tests.wasm
@@ -47,7 +50,7 @@ build bad.wat bad.wasm
 ls
 exit
 COMMANDS
-    for name in compiler shell tools; do
+    for name in compiler shell tools source; do
         rebuilt=rebuilt-$name
         if [ "$name" = compiler ]; then rebuilt=rebuilt; fi
         "$watt" disk cat "$disk" "$rebuilt.wasm" > "$work/$rebuilt.wasm"

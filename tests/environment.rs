@@ -17,6 +17,7 @@ fn workspace(name: &str, directory: bool) -> Project {
         ("compiler", include_str!("../bootstrap/compiler.watt")),
         ("shell", include_str!("../bootstrap/shell.watt")),
         ("tools", include_str!("../bootstrap/tools.watt")),
+        ("source", include_str!("../bootstrap/source.watt")),
     ] {
         command(&p, name, source);
     }
@@ -240,6 +241,7 @@ fn writing_guide_and_guest_utilities_stay_checked() {
         ("count.watt", example),
         ("shell.watt", include_str!("../bootstrap/shell.watt")),
         ("tools.watt", include_str!("../bootstrap/tools.watt")),
+        ("source.watt", include_str!("../bootstrap/source.watt")),
     ] {
         p.put(name, src);
         p.cli(&["fmt", name, "--check"], 0);
@@ -348,4 +350,40 @@ fn cli_scalar_invocation_checks_argument_types() {
             2,
         );
     }
+}
+
+#[test]
+fn shared_formatter_and_style_checks_keep_edits_transactional() {
+    let p = workspace("source-tools", false);
+    let code = "(module\n(func $main (export \"main\") (result i32)\n;; (test (args) (expect 1))\ni32.const 1))\n";
+    p.put("main.watt", code);
+    put(&p, "main.watt", code);
+    let native = p.cli(&["lint", "main.watt", "--style", "--strict"], 1);
+    assert!(native.contains("MISSING_DOC") && native.contains("NO_INLINE_TEST"));
+    assert_eq!(
+        shell(&p, &["lint", "main.watt", "--strict", "--style"], 1),
+        native
+    );
+    assert!(p
+        .cli(&["lint", "./main.watt", "--style"], 0)
+        .contains("NO_INLINE_TEST"));
+    p.cli(&["lint", "main.watt", "--style", "--json"], 2);
+    let expected = p.cli(&["fmt", "main.watt"], 0);
+    assert_eq!(shell(&p, &["fmt"], 0), expected);
+    shell(&p, &["fmt", "main.watt", "--check"], 1);
+    assert_eq!(shell(&p, &["cat", "main.watt"], 0), code);
+    shell(&p, &["fmt", "main.watt", "--write"], 0);
+    shell(&p, &["fmt", "main.watt", "--check"], 0);
+    assert_eq!(shell(&p, &["cat", "main.watt"], 0), expected);
+    let broken = "(module\n(func bad.op))";
+    put(&p, "broken.watt", broken);
+    shell(&p, &["fmt", "broken.watt", "--write"], 2);
+    assert_eq!(shell(&p, &["cat", "broken.watt"], 0), broken);
+    let ok = include_str!("../bootstrap/source.watt");
+    put(&p, "src/tool.watt", ok);
+    script(
+        &p,
+        "cd src\nfmt tool.watt --check\nlint tool.watt --style --strict\n",
+        0,
+    );
 }

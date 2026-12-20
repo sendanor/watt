@@ -10,7 +10,7 @@ import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
 const modules = Object.fromEntries(
-  ["compiler", "runtime", "ask", "watt", "tools"].map((name) => [
+  ["compiler", "runtime", "ask", "watt", "tools", "source"].map((name) => [
     name,
     new WebAssembly.Module(read(dir + "/worker/" + name + ".wasm")),
   ]),
@@ -855,7 +855,7 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
   assert.match((await cmd("help")).output, /explain/);
-  assert.match((await cmd("watt lint x")).error, /native CLI/);
+  assert.match((await cmd("watt query x")).error, /native CLI/);
   assert.match((await cmd("unknown")).error, /usage/);
   for (const raw of ["pwd\nrm main.watt", "x".repeat(3584), "ls\0other"])
     assert((await cmd(raw)).error);
@@ -1091,4 +1091,30 @@ test("profile agents explain unfinished excerpts, test drafts, preserve files an
     "models",
   ])
     assert((await rpc("tools/call", { name, arguments: {} }, user)).error);
+});
+
+test("WATT source tools preview and validate edits before publishing", async () => {
+  const user = "cli-source";
+  const path = "src/demo.watt";
+  const source = '(module\n(func (export "f") (result i32) i32.const 5))\n';
+  const save = (source, revision) =>
+    post({ action: "write_source", path, source, revision }, user);
+  const cmd = (raw, revision = 1) =>
+    post({ action: "shell", raw, revision, cwd: "src" }, user);
+  assert.equal((await save(source, 0)).revision, 1);
+  const preview = await cmd("watt fmt demo.watt");
+  assert.equal(preview.output, source.replace("\n(", "\n  ("));
+  assert.match((await cmd("fmt demo.watt --check")).error, /would change/);
+  const warnings = await cmd("lint demo.watt --style");
+  assert.match(warnings.output, /MISSING_DOC/);
+  assert.match(warnings.output, /NO_INLINE_TEST/);
+  assert.match((await cmd("lint demo.watt --style --strict")).error, /MISSING_DOC/);
+  assert((await cmd("exec source.wasm fmt demo.watt --write")).error);
+  assert.equal((await post({ action: "workspace" }, user)).files[path], source);
+  assert.equal((await cmd("fmt demo.watt --write")).revision, 2);
+  assert.equal((await post({ action: "workspace" }, user)).files[path], preview.output);
+  assert.equal((await cmd("fmt demo.watt --check", 2)).passed, true);
+  assert.equal((await save("(module\n(func bad.op))", 2)).revision, 3);
+  assert((await cmd("fmt demo.watt --write", 3)).error);
+  assert.equal((await post({ action: "workspace" }, user)).revision, 3);
 });

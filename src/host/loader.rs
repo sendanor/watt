@@ -203,6 +203,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 }
             }
         }
+        (0, "source.wasm") if args.len() >= 3 => {
+            args[2] = local(&args[2])?;
+        }
         (0, "compiler.wasm") => {
             let source = if args.get(1).is_some_and(|s| s == "test") {
                 3

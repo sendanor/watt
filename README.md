@@ -55,7 +55,17 @@ exit
 COMMANDS
 ```
 
-Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. Type `help` in either shell for syntax. The Rust CLI still provides additional commands such as `lint`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
+Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. Type `help` in either shell for syntax. The Rust CLI still provides additional commands such as `query`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
+
+### Check a file in either shell
+
+```sh
+watt fmt main.watt --check
+watt lint main.watt --style
+watt test main.watt
+```
+
+Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. The [WATT style checker](bootstrap/source-tools.md#check-documentation-and-inline-tests) points out missing function descriptions and inline tests. Run your test suite to verify behavior.
 
 ## Copy a working example
 

@@ -262,6 +262,28 @@ pub fn command(
     Ok(status)
 }
 
+// The style checker sees only this snapshot. No host paths or provider
+// grants are available, and no guest writes are published.
+pub fn style(file: &str, text: &str, strict: bool) -> Result<u8> {
+    let mut disk = Disk::new(Path::new(""));
+    let path = "source.wasm";
+    let checker = wat::parse_str(include_str!("../bootstrap/source.watt"))?;
+    disk.insert(path, checker)?;
+    let name = if crate::disk::valid(file) && !disk.exists(file) && !disk.conflicts(file) {
+        file
+    } else {
+        "input.watt"
+    };
+    disk.insert(name, text.as_bytes().to_vec())?;
+    let mut args = vec!["lint".into(), name.into(), "--style".into()];
+    if strict {
+        args.push("--strict".into());
+    }
+    let workspace = Workspace::Image(disk);
+    let (status, _) = execute(Path::new(path), &args, workspace, Role::Plain, None)?;
+    Ok(status)
+}
+
 // Assemble the trusted compiler source with the seed assembler. Its own
 // source uses only WAT, so the first build needs no prior compiler binary.
 pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compiler::Build> {

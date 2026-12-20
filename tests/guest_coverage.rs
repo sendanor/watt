@@ -369,12 +369,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
     for (name, source) in [
         ("shell.watt", include_str!("../bootstrap/shell.watt")),
         ("tools.watt", include_str!("../bootstrap/tools.watt")),
+        ("source.watt", include_str!("../bootstrap/source.watt")),
     ] {
         let (bytes, base, lines) = instrument(source)?;
         let mut missing = lines.clone();
         let module = Module::from_binary(&engine, &bytes)?;
         let mut run = |args: &[&str], input: &str, status: i32| -> Result<Vec<u8>> {
-            let out = MemoryOutputPipe::new(1024);
+            let out = MemoryOutputPipe::new(65536);
             let mut builder = WasiCtxBuilder::new();
             builder
                 .arg(name)
@@ -383,7 +384,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 .stdout(out.clone())
                 .preopened_dir(&dir.0, "/home", DirPerms::all(), FilePerms::all())?;
             let mut store = Store::new(&engine, builder.build_p1());
-            store.set_fuel(1_000_000)?;
+            store.set_fuel(10_000_000)?;
             let mut linker = Linker::new(&engine);
             preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
             linker.func_wrap("watt_host_v1", "launch", |mode: i32, _: i32, _: i32| {
@@ -431,10 +432,80 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["--editor", "a.watt"], "test\n", 0)?;
             run(&["run", "x", "--invoke"], "", 2)?;
             run(&["build", "--help"], "", 0)?;
-            run(&["lint", "x"], "", 2)?;
+            run(&["query", "x"], "", 2)?;
+            run(&[], "lint x --strict\nfmt x --write\nfmt x --check\n", 0)?;
             run(&[], "cat 'broken\n", 2)?;
             run(&["bad"], "", 2)?;
             run(&["test", "a", "b", "b"], "", 2)?;
+        } else if name == "source.watt" {
+            let code = r#"(module
+(; Parent (; nested ;) ;)
+(generic $id (param $T scalar)
+  (func $id (param $x $T) (result $T)
+    (test (args 1) (expect 1)) local.get $x))
+(func (import "env" "inc") (result i32))
+
+(func $x (export "a\"b") (result i32)
+i32.const 1
+if
+  block
+  end
+else
+  loop
+  end
+end
+i32.const 3 i32.const 0 ;; trivia
+i32.add))"#
+                .replace('\n', "\r\n");
+            let file = dir.0.join("example");
+            fs::write(&file, code)?;
+            let preview = run(&["fmt", "example"], "", 0)?;
+            assert!(String::from_utf8_lossy(&preview).contains("\r\n    if\r\n      block"));
+            run(&["fmt", "example", "--check"], "", 1)?;
+            run(&["fmt", "example", "--write"], "", 0)?;
+            assert_eq!(fs::read(&file)?, preview);
+            run(&["fmt", "example", "--check"], "", 0)?;
+            let diagnostics = run(&["lint", "example", "--style", "--strict"], "", 1)?;
+            let text = String::from_utf8(diagnostics)?;
+            for code in ["REDUNDANT_ADD_ZERO", "MISSING_DOC", "NO_INLINE_TEST"] {
+                assert_eq!(text.matches(code).count(), 1, "{text}");
+            }
+            for args in [
+                vec!["fmt"],
+                vec!["lint", "example", "--style", "--style"],
+                vec!["fmt", "example", "--check", "--write"],
+                vec!["fmt", "example", "--unknown"],
+                vec!["other", "example"],
+                vec!["lint", "example", "--check"],
+            ] {
+                run(&args, "", 2)?;
+            }
+            for invalid in [
+                "()",
+                "(",
+                ")",
+                "x",
+                "(bad)",
+                "(module)(module)",
+                "(module (;",
+                "(module \"",
+                "(module ;)",
+                "(interface $A)(module)",
+            ] {
+                fs::write(&file, invalid)?;
+                run(&["fmt", "example", "--write"], "", 2)?;
+                assert_eq!(fs::read_to_string(&file)?, invalid);
+            }
+            fs::write(&file, "(interface $A)\n(test-suite $T (target $A))")?;
+            run(&["fmt", "example", "--check"], "", 0)?;
+            fs::write(&file, format!("(module {})", "(func)".repeat(101)))?;
+            let report = run(&["lint", "example", "--style"], "", 0)?;
+            assert_eq!(String::from_utf8(report)?.lines().count(), 100);
+            fs::write(
+                &file,
+                format!("(module (func {} \nend))", "loop ".repeat(260)),
+            )?;
+            run(&["fmt", "example"], "", 0)?;
         } else {
             assert_eq!(run(&["ls"], "", 0)?, b"src\n");
             assert_eq!(run(&["cat", "src"], "", 0)?, b"data");

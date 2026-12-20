@@ -49,6 +49,7 @@
   (data (i32.const 4700) ": \00")
   (data (i32.const 4640) "compiler: refusing to overwrite input\0a\00")
 
+  ;; Count bytes before a string terminator.
   (func $len (param $s i32) (result i32) (local $i i32)
     (loop $more
       (if (i32.load8_u (i32.add (local.get $s) (local.get $i)))
@@ -57,6 +58,7 @@
           (br $more))))
     local.get $i)
 
+  ;; Compare exactly n bytes without relying on a terminator.
   (func $equal (param $a i32) (param $b i32) (param $n i32) (result i32)
     (block $done
       (loop $more
@@ -68,6 +70,7 @@
         (br $more)))
     i32.const 1)
 
+  ;; Compare two NUL-terminated command arguments.
   (func $same (param $a i32) (param $b i32) (result i32)
     (if (i32.ne (call $len (local.get $a)) (call $len (local.get $b)))
       (then (return (i32.const 0))))
@@ -87,17 +90,21 @@
       (local.set $n (i32.sub (local.get $n) (local.get $k)))
       (br $more)))
 
+  ;; Print a fatal diagnostic to stderr and exit with status 2.
   (func $fail (param $message i32)
     (call $send (i32.const 2) (local.get $message) (call $len (local.get $message)))
     (call $exit (i32.const 2))
     unreachable)
 
+  ;; Propagate a nonzero WASI error before consuming its result.
   (func $io (param $errno i32)
     (if (local.get $errno) (then (call $fail (i32.const 4352)))))
 
+  ;; Reject a size above the inclusive capacity of its arena.
   (func $limit (param $n i32) (param $max i32)
     (if (i32.gt_u (local.get $n) (local.get $max)) (then (call $fail (i32.const 4544)))))
 
+  ;; Report a token or cursor relative to the current source file.
   (func $bad (param $t i32) (local $n i32) (local $p i32)
     (local.set $n (global.get $cursor))
     (if (local.get $t) (then (local.set $n (i32.load (local.get $t)))))
@@ -116,6 +123,7 @@
     (call $exit (i32.const 2))
     unreachable)
 
+  ;; Attribute a failed syntax check to the supplied token.
   (func $require (param $ok i32) (param $t i32)
     (if (i32.eqz (local.get $ok)) (then (call $bad (local.get $t)))))
 
@@ -126,6 +134,7 @@
     (call $io (call $dirname (i32.const 3) (i32.const 96) (i32.const 5)))
     (if (i32.eqz (call $same (i32.const 96) (i32.const 4160))) (then (call $fail (i32.const 4400)))))
 
+  ;; Validate an argument and strip its optional /home/ prefix.
   (func $path (param $p i32) (result i32) (local $i i32) (local $n i32)
     (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 47))
       (then
@@ -154,6 +163,7 @@
         (then (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $part))))
     local.get $p)
 
+  ;; Open a workspace file and attribute import failures to the caller.
   (func $file (param $path i32) (param $flags i32) (param $rights i64) (param $via i32) (result i32)
     (local $error i32)
     (local.set $error (call $open (i32.const 3) (i32.const 0) (local.get $path) (call $len (local.get $path))
@@ -162,6 +172,7 @@
     (call $io (local.get $error))
     (i32.load (i32.const 88)))
 
+  ;; Append a complete file to the shared source arena and close its fd.
   (func $input (param $fd i32) (local $k i32)
     (global.set $cursor (global.get $end))
     (loop $more
@@ -176,27 +187,40 @@
   ;; Each token holds source address, length, next sibling and kind. A list
   ;; starts with its opening token and ends with a kind-zero sentinel.
   (func $size (param $t i32) (result i32) (i32.load offset=4 (local.get $t)))
+  ;; Return the sibling after this token and any nested children.
   (func $next (param $t i32) (result i32) (i32.load offset=8 (local.get $t)))
+  ;; Read the token tag. Zero marks the end of a list.
   (func $kind (param $t i32) (result i32) (i32.load offset=12 (local.get $t)))
+  ;; Return the token immediately after a list opener.
   (func $head (param $t i32) (result i32) (i32.add (local.get $t) (i32.const 16)))
+  ;; Skip the opener and keyword to reach the first operand.
   (func $first (param $t i32) (result i32) (i32.add (local.get $t) (i32.const 32)))
+  ;; Recognize an identifier token without inspecting its spelling.
   (func $id (param $t i32) (result i32) (i32.eq (call $kind (local.get $t)) (i32.const 2)))
+  ;; Check for a list opener before following child pointers.
   (func $list (param $t i32) (result i32) (i32.eq (call $kind (local.get $t)) (i32.const 4)))
+  ;; Compare an atom with a terminated vocabulary entry.
   (func $is (param $t i32) (param $word i32) (result i32)
     (if (i32.ne (call $kind (local.get $t)) (i32.const 1)) (then (return (i32.const 0))))
     (if (i32.ne (call $size (local.get $t)) (call $len (local.get $word))) (then (return (i32.const 0))))
     (call $equal (i32.load (local.get $t)) (local.get $word) (call $size (local.get $t))))
+  ;; Check the list tag and its leading keyword together.
   (func $form (param $t i32) (param $word i32) (result i32)
     (i32.and (call $list (local.get $t)) (call $is (call $head (local.get $t)) (local.get $word))))
+  ;; Reject unconsumed operands at the end of a form.
   (func $finish (param $t i32)
     (call $require (i32.eqz (call $kind (local.get $t))) (local.get $t)))
 
+  ;; Inspect the current source byte without consuming it.
   (func $peek (result i32) (i32.load8_u (global.get $cursor)))
+  ;; Move the scan cursor forward by one byte.
   (func $advance (global.set $cursor (i32.add (global.get $cursor) (i32.const 1))))
+  ;; Consume a source byte after checking the input boundary.
   (func $take (result i32)
     (call $require (i32.lt_u (global.get $cursor) (global.get $end)) (i32.const 0))
     call $peek call $advance)
 
+  ;; Skip whitespace, line comments and balanced nested comments.
   (func $skip (local $n i32)
     (loop $more
       (if (i32.ge_u (global.get $cursor) (global.get $end)) (then (return)))
@@ -220,6 +244,7 @@
             (br_if $comment (local.get $n)))
           (br $more)))))
 
+  ;; Decode one hexadecimal digit in either case.
   (func $hex (param $c i32) (result i32)
     (local.set $c (i32.sub (local.get $c) (i32.const 48)))
     (if (i32.lt_u (local.get $c) (i32.const 10)) (then (return (local.get $c))))
@@ -256,6 +281,7 @@
         (call $scalar (local.get $cp) (local.get $t))
         (br $more))))
 
+  ;; Encode one Unicode scalar into the decoded string buffer.
   (func $scalar (param $cp i32) (param $t i32)
     (call $require (i32.le_u (local.get $cp) (i32.const 0x10ffff)) (local.get $t))
     (call $require (i32.eqz (call $range (local.get $cp) (i32.const 0xd800) (i32.const 0xdfff))) (local.get $t)))
@@ -289,6 +315,7 @@
     (i32.store8 (local.get $p) (i32.or (local.get $cp) (i32.shl (i32.const -1) (i32.sub (i32.const 7) (local.get $n)))))
     (i32.add (local.get $n) (i32.const 1)))
 
+  ;; Decode a named escape or a pair of hex digits into one byte.
   (func $escape (result i32) (local $c i32)
     (local.set $c (call $take))
     (if (i32.eq (local.get $c) (i32.const 110)) (then (return (i32.const 10))))
@@ -299,6 +326,7 @@
     (if (i32.eq (local.get $c) (i32.const 92)) (then (return (local.get $c))))
     (i32.add (i32.mul (call $hex (local.get $c)) (i32.const 16)) (call $hex (call $take))))
 
+  ;; Allocate a token and link its children within the nesting limit.
   (func $scan (param $level i32) (result i32)
     (local $t i32) (local $p i32) (local $c i32) (local $k i32) (local $n i32)
     (call $limit (local.get $level) (i32.const 128))
@@ -413,6 +441,7 @@
         (i32.store offset=4 (i32.add (local.get $a) (local.get $i)) (i32.wrap_i64 (local.get $carry)))
         (i32.store (local.get $a) (i32.add (local.get $i) (i32.const 4))))))
 
+  ;; Compare the unsigned scratch integers by magnitude.
   (func $compare (result i32) (local $i i32) (local $a i32) (local $b i32)
     (local.set $i (i32.load (i32.const 40000)))
     (local.set $b (i32.load (i32.const 44000)))
@@ -425,6 +454,7 @@
       (br_if $more (local.tee $i (i32.sub (local.get $i) (i32.const 4)))))
     i32.const 0)
 
+  ;; Subtract the second scratch magnitude from the first.
   (func $subtract (local $i i32) (local $v i64) (local $borrow i64)
     (loop $more
       (local.set $i (i32.add (local.get $i) (i32.const 4)))
@@ -442,6 +472,7 @@
         (br $trim)))
     (i32.store (i32.const 40000) (local.get $i)))
 
+  ;; Round the significand once at the target precision.
   (func $rounded (param $t i32) (param $e i32) (param $bits i32) (param $bias i32) (result i64)
     (local $n i32) (local $v i64) (local $cmp i32)
     (if (i32.eqz (i32.load (i32.const 40000))) (then (return (i64.const 0))))
@@ -481,6 +512,7 @@
       (then (local.set $v (i64.add (local.get $v) (i64.const 1)))))
     local.get $v)
 
+  ;; Convert a literal to the requested IEEE floating-point layout.
   (func $float-bits (param $t i32) (param $bits i32) (param $bias i32) (result i64)
     (local $p i32) (local $endp i32) (local $sign i64) (local $inf i64) (local $v i64)
     (local $base i32) (local $c i32) (local $point i32) (local $digits i32) (local $prev i32)
@@ -580,12 +612,14 @@
     (call $require (i64.lt_u (local.get $v) (local.get $inf)) (local.get $t))
     (i64.or (local.get $sign) (local.get $v)))
 
+  ;; Write a floating-point immediate in the selected width.
   (func $float (param $t i32) (param $wide i32)
     (if (local.get $wide)
       (then (i64.store (call $reserve (i32.const 8)) (call $float-bits (local.get $t) (i32.const 52) (i32.const 1023))))
       (else (i32.store (call $reserve (i32.const 4))
           (i32.wrap_i64 (call $float-bits (local.get $t) (i32.const 23) (i32.const 127)))))))
 
+  ;; Parse an unsigned index starting with a decimal digit.
   (func $nat (param $t i32) (result i32)
     (call $require (call $range (i32.load8_u (i32.load (local.get $t))) (i32.const 48) (i32.const 57)) (local.get $t))
     (i32.wrap_i64 (call $integer (local.get $t) (i32.const 0) (i32.const 0))))
@@ -811,6 +845,7 @@
     "\dfvalue.get\00" "\e0value.len\00"
     "\ff")
 
+  ;; Look up the instruction spelling in the compact opcode table.
   (func $opcode (param $t i32) (result i32) (local $p i32) (local $name i32)
     (local.set $p (i32.const 8192))
     (loop $more
@@ -826,19 +861,25 @@
   ;; Section zero is the final concatenation buffer.
   (func $descriptor (param $id i32) (result i32)
     (i32.add (i32.const 16384) (i32.mul (local.get $id) (i32.const 8))))
+  ;; Locate the output arena for a section or the final module.
   (func $base (param $id i32) (result i32)
     (if (i32.eqz (local.get $id)) (then (return (i32.const 8388608))))
     (i32.add (i32.const 4194304) (i32.mul (local.get $id) (i32.const 262144))))
+  ;; Read the number of items recorded for a section.
   (func $count (param $id i32) (result i32)
     (i32.load offset=4 (call $descriptor (local.get $id))))
+  ;; Switch subsequent writes to a section without resetting it.
   (func $select (param $id i32)
     (global.set $section (local.get $id)))
+  ;; Select a section and account for one new entry.
   (func $item (param $id i32)
     (call $select (local.get $id))
     (i32.store offset=4 (call $descriptor (local.get $id))
       (i32.add (call $count (local.get $id)) (i32.const 1))))
+  ;; Read the next write address in the selected section.
   (func $pos (result i32)
     (i32.load (call $descriptor (global.get $section))))
+  ;; Check capacity and advance the section cursor by n bytes.
   (func $reserve (param $n i32) (result i32) (local $p i32) (local $max i32)
     (local.set $p (call $pos))
     (local.set $max (i32.const 262144))
@@ -846,15 +887,19 @@
     (call $limit (i32.sub (i32.add (local.get $p) (local.get $n)) (call $base (global.get $section))) (local.get $max))
     (i32.store (call $descriptor (global.get $section)) (i32.add (local.get $p) (local.get $n)))
     local.get $p)
+  ;; Append the low byte of a value to the selected section.
   (func $byte (param $v i32) (i32.store8 (call $reserve (i32.const 1)) (local.get $v)))
+  ;; Append an exact byte range to the selected section.
   (func $copy (param $p i32) (param $n i32)
     (memory.copy (call $reserve (local.get $n)) (local.get $p) (local.get $n)))
+  ;; Encode an unsigned immediate in base 128, low groups first.
   (func $uleb (param $v i32)
     (loop $more
       (if (i32.lt_u (local.get $v) (i32.const 128)) (then (call $byte (local.get $v)) (return)))
       (call $byte (i32.or (local.get $v) (i32.const 128)))
       (local.set $v (i32.shr_u (local.get $v) (i32.const 7)))
       (br $more)))
+  ;; End the signed encoding when the remaining bits are sign extension.
   (func $sleb (param $v i64) (local $b i32)
     (loop $more
       (local.set $b (i32.and (i32.wrap_i64 (local.get $v)) (i32.const 127)))
@@ -863,6 +908,7 @@
       (call $byte (i32.or (local.get $b) (i32.const 128)))
       (local.set $v (i64.shr_s (local.get $v) (i64.const 7)))
       (br $more)))
+  ;; Encode an integer constant at its declared width.
   (func $literal (param $t i32) (param $wide i32) (local $v i64)
     (local.set $v (call $integer (local.get $t) (local.get $wide) (i32.const 0)))
     (if (i32.eqz (local.get $wide))
@@ -878,6 +924,7 @@
       (local.set $v (i32.shr_u (local.get $v) (i32.const 7)))
       (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (i32.store8 (local.get $p) (local.get $v)))
+  ;; Write the length and bytes of a string token.
   (func $string (param $t i32)
     (call $require (i32.eq (call $kind (local.get $t)) (i32.const 3)) (local.get $t))
     (call $utf8 (i32.load (local.get $t)) (call $size (local.get $t)) (local.get $t))
@@ -886,6 +933,7 @@
   (global $needs-count (mut i32) (i32.const 0))
   (global $inline-table (mut i32) (i32.const 0))
   (global $inline-memory (mut i32) (i32.const 0))
+  ;; Lay out the module header and populated sections in Wasm order.
   (func $assemble (local $id i32) (local $p i32)
     (call $select (i32.const 0))
     (call $copy (i32.const 4208) (i32.const 8))
@@ -913,6 +961,7 @@
   ;; Functions at 3145728, globals at 3178496, locals at 3211264, labels at 3244032.
   (func $slot (param $base i32) (param $i i32) (result i32)
     (i32.add (local.get $base) (i32.mul (local.get $i) (i32.const 8))))
+  ;; Search the bounded name table for a matching identifier.
   (func $find (param $base i32) (param $count i32) (param $t i32) (result i32)
     (local $s i32)
     (block $done
@@ -926,6 +975,7 @@
               (then (return (local.get $count))))))
         (br $more)))
     i32.const -1)
+  ;; Record a declaration and guard against duplicate identifiers.
   (func $bind (param $base i32) (param $count i32) (param $t i32) (param $type i32) (result i32)
     (local $p i32)
     (call $limit (local.get $count) (i32.const 4095))
@@ -939,6 +989,7 @@
     (i32.store (local.get $p) (local.get $t))
     (i32.store offset=4 (local.get $p) (local.get $type))
     (i32.add (local.get $count) (i32.const 1)))
+  ;; Resolve an identifier or check a numeric index against its namespace.
   (func $resolve (param $base i32) (param $count i32) (param $t i32) (result i32) (local $i i32)
     (if (call $id (local.get $t))
       (then
@@ -981,18 +1032,23 @@
   (data (i32.const 6540) "INVALID_LIFETIME: \00")
   (data (i32.const 6580) "UNKNOWN_FIELD: \00")
 
+  ;; Prefix a failed source check with a semantic diagnostic.
   (func $check (param $ok i32) (param $error i32) (param $t i32)
     (if (i32.eqz (local.get $ok))
       (then
         (call $send (i32.const 2) (local.get $error) (call $len (local.get $error)))
         (call $bad (local.get $t)))))
+  ;; Compare token spellings by length and bytes.
   (func $matches (param $a i32) (param $b i32) (result i32)
     (if (i32.ne (call $size (local.get $a)) (call $size (local.get $b))) (then (return (i32.const 0))))
     (call $equal (i32.load (local.get $a)) (i32.load (local.get $b)) (call $size (local.get $a))))
+  ;; Locate the fixed-size descriptor for a semantic type ID.
   (func $desc (param $id i32) (result i32)
     (i32.add (i32.const 13700000) (i32.mul (local.get $id) (i32.const 64))))
+  ;; Retrieve the source declaration stored in a type descriptor.
   (func $definition (param $id i32) (result i32)
     (i32.load offset=4 (call $desc (local.get $id))))
+  ;; Look up a semantic name within the active type environment.
   (func $lookup (param $name i32) (result i32) (local $i i32) (local $d i32)
     (local.set $i (global.get $semantic))
     (loop $more
@@ -1004,29 +1060,37 @@
           (if (call $matches (local.get $name) (i32.load (local.get $d)))
             (then (return (i32.load offset=20 (local.get $d)))))))
       (br $more)) unreachable)
+  ;; Require an identifier resolving to a known semantic type.
   (func $named (param $name i32) (result i32) (local $id i32)
     (call $require (call $id (local.get $name)) (local.get $name))
     (local.set $id (call $lookup (local.get $name)))
     (call $require (local.get $id) (local.get $name))
     local.get $id)
+  ;; Erase a semantic scalar to its Wasm representation.
   (func $rep (param $ty i32) (result i32)
     (if (i32.ge_u (local.get $ty) (i32.const 124)) (then (return (local.get $ty))))
     (i32.load offset=8 (call $desc (local.get $ty))))
+  ;; Return the storage width of a scalar in bytes.
   (func $width (param $ty i32) (result i32)
     (select (i32.const 4) (i32.const 8) (i32.and (call $rep (local.get $ty)) (i32.const 1))))
+  ;; Round a byte offset up to a power-of-two alignment.
   (func $aligned (param $v i32) (param $a i32) (result i32)
     (i32.and (i32.add (local.get $v) (i32.sub (local.get $a) (i32.const 1)))
       (i32.sub (i32.const 0) (local.get $a))))
+  ;; Skip the declaration name to reach the first member.
   (func $members (param $def i32) (result i32)
     (call $next (call $first (local.get $def))))
+  ;; Look up a named field among direct members.
   (func $member (param $def i32) (param $name i32) (result i32) (local $f i32)
     (local.set $f (call $members (local.get $def)))
     (loop $more
       (if (i32.eqz (call $kind (local.get $f))) (then (return (i32.const 0))))
       (if (call $matches (call $first (local.get $f)) (local.get $name)) (then (return (local.get $f))))
       (local.set $f (call $next (local.get $f))) (br $more)) unreachable)
+  ;; Check whether the field restricts writes.
   (func $readonly (param $f i32) (result i32)
     (call $form (call $members (local.get $f)) (i32.const 6080)))
+  ;; Read the declared type after any field modifiers.
   (func $field-type (param $f i32) (result i32) (local $p i32)
     (local.set $p (call $members (local.get $f)))
     (call $finish (call $next (local.get $p)))
@@ -1060,10 +1124,12 @@
     (i32.store offset=12 (local.get $d) (call $aligned (local.get $size) (local.get $align)))
     (i32.store offset=16 (local.get $d) (local.get $align)))
 
+  ;; Require a known record type before accessing its layout.
   (func $record (param $p i32) (result i32) (local $id i32)
     (local.set $id (call $named (local.get $p)))
     (call $require (call $form (call $definition (local.get $id)) (i32.const 6040)) (local.get $p))
     local.get $id)
+  ;; Check the required field types and access permissions.
   (func $conforms (param $interface i32) (param $record i32) (param $error i32)
     (local $f i32) (local $g i32)
     (call $check (call $form (local.get $record) (i32.const 6040)) (local.get $error) (local.get $interface))
@@ -1185,6 +1251,7 @@
     (i32.store offset=4 (local.get $d) (local.get $copy))
     local.get $copy)
 
+  ;; Register semantic declarations before emitting function bodies.
   (func $semantics (param $root i32) (local $prev i32) (local $t i32) (local $d i32)
     (local $name i32) (local $id i32) (local $ty i32) (local $alias i32)
     (local.set $prev (call $head (local.get $root)))
@@ -1230,6 +1297,7 @@
           (else (call $layout (local.get $d) (local.get $t)))))
       (local.set $prev (local.get $t)) (br $more)))
 
+  ;; Emit an i32 constant and its immediate.
   (func $constant (param $v i32)
     (call $byte (i32.const 65)) (call $sleb (i64.extend_i32_s (local.get $v))))
 
@@ -1239,6 +1307,7 @@
   ;; surrounding block must discharge all borrows before its scope ends.
   (global $pages (mut i32) (i32.const 0))
   (global $objects (mut i32) (i32.const 0))
+  ;; Validate a named borrow and its exclusive memory bound.
   (func $object (param $p i32) (local $name i32) (local $id i32)
     (local $base i32) (local $bytes i32) (local $size i32) (local $endp i64)
     (local.set $name (local.get $p))
@@ -1263,6 +1332,7 @@
     (call $finish (call $control (i32.const 2) (call $next (local.get $p)) (i32.const 1)))
     (global.set $objects (i32.sub (global.get $objects) (i32.const 1))))
 
+  ;; Emit a checked object address for a literal or dynamic offset.
   (func $address (param $name i32) (param $dynamic i32) (param $p i32) (param $folded i32) (result i32)
     (local $i i32) (local $slot i32) (local $offset i32) (local $base i32) (local $max i32)
     (call $require (call $id (local.get $name)) (local.get $name))
@@ -1299,6 +1369,7 @@
     (call $push (i32.load offset=4 (call $slot (i32.const 13710000) (local.get $i))))
     local.get $p)
 
+  ;; Select a field load or store from its type and write permission.
   (func $access (param $id i32) (param $f i32) (param $write i32) (param $t i32)
     (local $ty i32) (local $ref i32) (local $op i32)
     (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $t))
@@ -1321,13 +1392,16 @@
   ;; element. Appending shares a prefix, whose slots are never reassigned.
   ;; The public local namespace ends before all compiler-generated slots.
   (global $values (mut i32) (i32.const 0))
+  ;; Locate an immutable binding by its lexical slot.
   (func $value-slot (param $i i32) (result i32)
     (i32.add (i32.const 13720000) (i32.mul (local.get $i) (i32.const 24))))
+  ;; Resolve an immutable binding in the active scope.
   (func $value-index (param $p i32) (result i32) (local $i i32)
     (call $require (call $id (local.get $p)) (local.get $p))
     (local.set $i (call $find (i32.const 13715000) (global.get $values) (local.get $p)))
     (call $require (i32.lt_u (local.get $i) (global.get $values)) (local.get $p))
     (call $value-slot (local.get $i)))
+  ;; Allocate private locals for fixed values and appended elements.
   (func $bindings (param $p i32) (param $argc i32) (result i32)
     (local $v i32) (local $name i32) (local $a i32) (local $parent i32) (local $i i32)
     (local $start i32) (local $n i32) (local $ty i32) (local $len i32) (local $scratch i32)
@@ -1400,6 +1474,7 @@
         (global.set $values (i32.add (global.get $values) (i32.const 1))) (br $init)))
     local.get $p)
 
+  ;; Lower an immutable value operation to its stored local slots.
   (func $value-op (param $v i32) (param $p i32) (param $op i32) (result i32) (local $i i32)
     (if (i32.eq (local.get $op) (i32.const 224))
       (then
@@ -1415,6 +1490,7 @@
     (call $push (i32.load offset=8 (local.get $v)))
     (call $next (local.get $p)))
 
+  ;; Dispatch type-aware operations before ordinary Wasm encoding.
   (func $typed-op (param $t i32) (param $op i32) (param $folded i32) (result i32)
     (local $p i32) (local $ty i32) (local $arg i32) (local $f i32) (local $d i32)
     (local.set $arg (call $next (local.get $t)))
@@ -1454,6 +1530,7 @@
       (else (call $access (local.get $ty) (local.get $f) (i32.eq (local.get $op) (i32.const 218)) (local.get $t))))
     local.get $p)
 
+  ;; Resolve a scalar spelling to its semantic or core type ID.
   (func $type (param $t i32) (result i32) (local $id i32)
     (if (call $id (local.get $t))
       (then
@@ -1465,9 +1542,11 @@
     (if (call $is (local.get $t) (i32.const 5220)) (then (return (i32.const 127))))
     (if (call $is (local.get $t) (i32.const 5240)) (then (return (i32.const 126))))
     (call $bad (local.get $t)) unreachable)
+  ;; Skip an optional identifier while retaining unnamed operands.
   (func $after-name (param $t i32) (result i32)
     (if (call $id (local.get $t)) (then (return (call $next (local.get $t)))))
     local.get $t)
+  ;; Test an inclusive unsigned interval using one subtraction.
   (func $range (param $v i32) (param $lo i32) (param $hi i32) (result i32)
     (i32.le_u (i32.sub (local.get $v) (local.get $lo)) (i32.sub (local.get $hi) (local.get $lo))))
 
@@ -1476,12 +1555,16 @@
   ;; point at the target vector, including loop inputs and function results.
   (func $signature (param $index i32) (result i32)
     (i32.add (i32.const 3276800) (i32.mul (local.get $index) (i32.const 128))))
+  ;; Return a parameter type from the packed signature.
   (func $param-type (param $sig i32) (param $i i32) (result i32)
     (i32.load8_u offset=1 (i32.add (local.get $sig) (local.get $i))))
+  ;; Locate the result vector following the parameter vector.
   (func $results (param $sig i32) (result i32)
     (i32.add (i32.add (local.get $sig) (i32.const 1)) (i32.load8_u (local.get $sig))))
+  ;; Count the bytes occupied by a packed signature.
   (func $sig-size (param $sig i32) (result i32)
     (i32.sub (call $results (call $results (local.get $sig))) (local.get $sig)))
+  ;; Compare vectors including their lengths and semantic IDs.
   (func $same-types (param $a i32) (param $b i32) (result i32)
     (call $equal (local.get $a) (local.get $b) (i32.add (i32.const 1) (i32.load8_u (local.get $a)))))
 
@@ -1490,6 +1573,7 @@
   (global $floor (mut i32) (i32.const 0))
   (global $dead (mut i32) (i32.const 0))
   (global $result (mut i32) (i32.const 0))
+  ;; Add a type to the bounded validation stack.
   (func $push (param $type i32)
     (if (local.get $type)
       (then
@@ -1503,10 +1587,12 @@
       (then (call $require (global.get $dead) (local.get $t)) (return (i32.const 1))))
     (global.set $sp (i32.sub (global.get $sp) (i32.const 1)))
     (i32.load8_u offset=3801088 (global.get $sp)))
+  ;; Require the next operand to match the expected type.
   (func $pop (param $type i32) (param $t i32) (local $v i32)
     (local.set $v (call $pop-any (local.get $t)))
     (call $check (i32.or (i32.eq (local.get $v) (i32.const 1))
         (i32.eq (local.get $type) (local.get $v))) (i32.const 6300) (local.get $t)))
+  ;; Pop signature inputs in reverse evaluation order.
   (func $consume (param $v i32) (param $t i32) (local $n i32)
     (local.set $n (i32.load8_u (local.get $v)))
     (loop $more
@@ -1514,6 +1600,7 @@
         (then
           (call $pop (i32.load8_u (i32.add (local.get $v) (local.get $n))) (local.get $t))
           (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br $more)))))
+  ;; Push signature outputs in declaration order.
   (func $produce (param $v i32) (local $i i32)
     (loop $more
       (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $v)))
@@ -1558,6 +1645,7 @@
   ;; Saturating conversions follow the same numeric type rules as truncation.
   (data (i32.const 36591) "\7d\01\7f\7d\01\7f\7c\01\7f\7c\01\7f\7d\01\7e\7d\01\7e\7c\01\7e\7c\01\7e")
 
+  ;; Resolve the value types consumed by a branch target.
   (func $branch-type (param $i i32) (result i32)
     (i32.load offset=4 (call $slot (i32.const 3244032)
         (i32.sub (i32.sub (global.get $depth) (i32.const 1)) (local.get $i)))))
@@ -1587,6 +1675,7 @@
       (br_if $emit-labels (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     local.get $p)
 
+  ;; Apply the instruction's operand and result types to the stack.
   (func $effect (param $op i32) (param $i i32) (param $t i32)
     (local $sig i32) (local $b i32) (local $a i32)
     (if (call $range (local.get $op) (i32.const 16) (i32.const 17))
@@ -1672,18 +1761,22 @@
       (br_if $more (call $kind (local.get $t))))
     local.get $t)
 
+  ;; Require a complete instruction sequence with no trailing marker.
   (func $seq (param $t i32) (call $finish (call $sequence (local.get $t))))
 
   ;; Signatures for nested control instructions and indirect calls live in
   ;; the unused space before section 1. Folded operands may nest before
   ;; the enclosing label becomes visible, so track this depth separately.
   (global $frames (mut i32) (i32.const 0))
+  ;; Reserve a bounded control frame for a nested construct.
   (func $frame (result i32)
     (call $limit (global.get $frames) (i32.const 127))
     (global.set $frames (i32.add (global.get $frames) (i32.const 1)))
     (i32.add (i32.const 4194304) (i32.mul (global.get $frames) (i32.const 128))))
+  ;; Release the innermost active control frame.
   (func $unframe (global.set $frames (i32.sub (global.get $frames) (i32.const 1))))
 
+  ;; Check a nested body and restore the enclosing stack boundary.
   (func $scope (param $t i32) (param $sig i32) (result i32)
     (local $old i32) (local $dead i32)
     (local.set $old (global.get $floor))
@@ -1698,6 +1791,7 @@
     (global.set $floor (local.get $old))
     local.get $t)
 
+  ;; Consume a control marker and check its optional closing label.
   (func $after-marker (param $p i32) (param $label i32) (result i32)
     (local.set $p (call $next (local.get $p)))
     (if (call $id (local.get $p))
@@ -1709,6 +1803,7 @@
         (local.set $p (call $next (local.get $p)))))
     local.get $p)
 
+  ;; Encode a block signature for structured control.
   (func $block-type (param $sig i32) (local $out i32)
     (local.set $out (call $results (local.get $sig)))
     (if (i32.and (i32.eqz (i32.load8_u (local.get $sig))) (i32.le_u (i32.load8_u (local.get $out)) (i32.const 1)))
@@ -1719,6 +1814,7 @@
         (call $types (local.get $sig)) (call $select (i32.const 10))
         (call $sleb (i64.extend_i32_u (i32.sub (call $count (i32.const 1)) (i32.const 1)))))))
 
+  ;; Lower flat and folded control flow through the same scopes.
   (func $control (param $op i32) (param $p i32) (param $folded i32) (result i32)
     (local $label i32) (local $sig i32) (local $out i32) (local $if i32) (local $has-else i32)
     (local.set $label (local.get $p))
@@ -1774,14 +1870,17 @@
 
   ;; Maximum alignment exponents for opcodes 0x28 through 0x3e.
   (data (i32.const 37140) "\02\03\02\03\00\00\01\01\00\00\01\01\02\02\02\03\02\03\00\01\00\01\02")
+  ;; Parse the numeric suffix of a memory instruction attribute.
   (func $attribute (param $t i32) (param $skip i32) (result i32)
     (call $require (call $range (i32.load8_u (i32.add (i32.load (local.get $t)) (local.get $skip)))
         (i32.const 48) (i32.const 57)) (local.get $t))
     (i32.wrap_i64 (call $integer (local.get $t) (i32.const 0) (local.get $skip))))
 
+  ;; Recognize a named or numeric index operand.
   (func $index-token (param $t i32) (result i32)
     (i32.or (call $id (local.get $t)) (i32.and (i32.eq (call $kind (local.get $t)) (i32.const 1))
         (call $range (i32.load8_u (i32.load (local.get $t))) (i32.const 48) (i32.const 57)))))
+  ;; Resolve an explicit or implicit table or memory reference.
   (func $state-index (param $p i32) (param $table i32) (result i32)
     (drop (call $resolve (select (i32.const 3990008) (i32.const 3990000) (local.get $table))
         (select (global.get $tables) (global.get $memories) (local.get $table)) (local.get $p)))
@@ -1804,6 +1903,7 @@
             (if (local.get $copy) (then (local.set $p (call $state-index (local.get $p) (local.get $table)))))))))
     local.get $p)
 
+  ;; Dispatch a single operation and advance past its immediates.
   (func $instruction (param $t i32) (param $folded i32) (result i32)
     (local $op i32) (local $p i32) (local $arg i32) (local $i i32) (local $imm i32) (local $align i32) (local $value i32)
     (local.set $op (call $opcode (local.get $t)))
@@ -1907,12 +2007,14 @@
       (then (call $byte (local.get $align)) (call $uleb (local.get $i))))
     local.get $p)
 
+  ;; Require exactly one operand following the form keyword.
   (func $one (param $form i32) (result i32) (local $v i32)
     (local.set $v (call $first (local.get $form)))
     (call $require (call $kind (local.get $v)) (local.get $form))
     (call $finish (call $next (local.get $v)))
     local.get $v)
 
+  ;; Emit a uniquely named export for the given kind and index.
   (func $export (param $name i32) (param $kind i32) (param $index i32)
     (call $require (i32.eq (call $bind-name (local.get $name)) (i32.const 1)) (local.get $name))
     (i32.store offset=4 (call $slot (i32.const 3900000) (call $count (i32.const 7)))
@@ -1922,6 +2024,7 @@
     (call $byte (local.get $kind))
     (call $uleb (local.get $index)))
 
+  ;; Reserve an export spelling before writing its descriptor.
   (func $bind-name (param $name i32) (result i32) (local $n i32)
     (local.set $n (call $count (i32.const 7)))
     (call $limit (local.get $n) (i32.const 4095))
@@ -1938,6 +2041,7 @@
   (data (i32.const 5560) "declare\00")
   (data (i32.const 5750) "offset\00")
 
+  ;; Validate and encode a resource minimum and optional maximum.
   (func $limits (param $p i32) (param $cap i32) (result i32) (local $min i32) (local $max i32)
     (local.set $min (call $nat (local.get $p)))
     (call $limit (local.get $min) (local.get $cap))
@@ -1967,8 +2071,10 @@
         (if (i32.eq (local.get $mode) (i32.const 2)) (then (local.set $p (call $next (local.get $p)))))))
     local.get $p)
 
+  ;; Encode limits for a resource with a known size.
   (func $fixed-limits (param $n i32)
     (call $byte (i32.const 1)) (call $uleb (local.get $n)) (call $uleb (local.get $n)))
+  ;; Process a memory declaration or import and its inline data.
   (func $memory (param $t i32) (param $mode i32) (local $p i32) (local $q i32) (local $n i32)
     (call $require (i32.eqz (global.get $memories)) (local.get $t))
     (global.set $memories (call $bind (i32.const 3990000) (i32.const 0) (call $first (local.get $t)) (i32.const 0)))
@@ -1990,6 +2096,7 @@
     (global.set $pages (call $nat (local.get $p)))
     (call $finish (call $limits (local.get $p) (i32.const 65536))))
 
+  ;; Process a table declaration or import and its inline elements.
   (func $table (param $t i32) (param $mode i32) (local $p i32) (local $last i32)
     (call $require (i32.eqz (global.get $tables)) (local.get $t))
     (global.set $tables (call $bind (i32.const 3990008) (i32.const 0) (call $first (local.get $t)) (i32.const 0)))
@@ -2008,6 +2115,7 @@
     (call $require (call $is (local.get $last) (i32.const 5460)) (local.get $t))
     (call $finish (call $next (local.get $last))))
 
+  ;; Count sibling tokens up to the list sentinel.
   (func $length (param $p i32) (result i32) (local $n i32)
     (loop $more
       (if (call $kind (local.get $p))
@@ -2068,6 +2176,7 @@
       (if (i32.eq (local.get $v) (local.get $sig))
         (then (local.set $v (call $results (local.get $sig))) (br $vectors)))))
 
+  ;; Emit a table element segment with resolved function indices.
   (func $elements (param $t i32) (param $inline i32) (local $p i32)
     (local.set $p (call $segment (local.get $t) (i32.const 1) (local.get $inline)))
     (if (call $is (local.get $p) (i32.const 5020)) (then (local.set $p (call $next (local.get $p)))))
@@ -2080,12 +2189,14 @@
           (local.set $p (call $next (local.get $p)))
           (br $entries)))))
 
+  ;; Validate and emit the module's start function.
   (func $start (param $t i32) (local $i i32)
     (call $require (i32.eqz (call $count (i32.const 8))) (local.get $t))
     (local.set $i (call $callee (call $one (local.get $t))))
     (call $require (i32.eqz (i32.load16_u (call $signature (local.get $i)))) (local.get $t))
     (call $item (i32.const 8)) (call $uleb (local.get $i)))
 
+  ;; Check and encode a constant initializer of the requested type.
   (func $init (param $p i32) (param $ty i32) (result i32)
     (local $i i32) (local $op i32) (local $arg i32)
     (if (call $list (local.get $p))
@@ -2111,6 +2222,7 @@
     (call $byte (i32.const 11))
     (call $next (local.get $p)))
 
+  ;; Encode the data segment and preserve its decoded bytes.
   (func $data (param $t i32) (param $inline i32) (local $p i32) (local $mark i32)
     (local.set $p (call $segment (local.get $t) (i32.const 0) (local.get $inline)))
     (local.set $mark (call $reserve (i32.const 5)))
@@ -2123,6 +2235,7 @@
         (br $more)))
     (call $patch (local.get $mark)))
 
+  ;; Register a global and encode its type and initializer.
   (func $global (param $t i32) (param $mode i32) (local $p i32) (local $ty i32) (local $mutable i32) (local $first i32)
     (local.set $first (call $first (local.get $t)))
     (local.set $p (call $descriptor-body (local.get $t) (local.get $mode) (i32.const 3) (global.get $globals)))
@@ -2149,6 +2262,7 @@
         (then
           (call $byte (call $rep (call $param-type (local.get $v) (local.get $i))))
           (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more)))))
+  ;; Emit the core function type for a checked signature.
   (func $types (param $sig i32)
     (call $item (i32.const 1)) (call $byte (i32.const 96))
     (call $emit-vector (local.get $sig)) (call $emit-vector (call $results (local.get $sig))))
@@ -2159,6 +2273,7 @@
     (if (i32.eqz (call $id (local.get $p))) (then (return (i32.const 0))))
     (i32.eqz (call $lookup (local.get $p))))
 
+  ;; Collect consecutive parameter or result declarations.
   (func $parse-vector (param $p i32) (param $word i32) (param $v i32) (param $endp i32) (result i32)
     (local $a i32) (local $out i32)
     (local.set $out (local.get $v))
@@ -2184,6 +2299,7 @@
     (i32.store8 (local.get $v) (i32.sub (local.get $out) (local.get $v)))
     local.get $p)
 
+  ;; Read the parameter and result vectors into a bounded signature.
   (func $parse-signature (param $p i32) (param $sig i32) (result i32)
     (local.set $p (call $parse-vector (local.get $p) (i32.const 5160) (local.get $sig)
         (i32.add (local.get $sig) (i32.const 126))))
@@ -2221,6 +2337,7 @@
         (call $item (i32.const 3))))
     (call $uleb (i32.sub (call $count (i32.const 1)) (i32.const 1))))
 
+  ;; Dispatch a declaration according to its kind and import mode.
   (func $field (param $t i32) (param $mode i32)
     (if (call $form (local.get $t) (i32.const 5020))
       (then
@@ -2244,6 +2361,7 @@
         (then (local.set $p (call $next (local.get $p))) (br $more))))
     (select (local.get $p) (i32.const 0) (call $form (local.get $p) (i32.const 5040))))
 
+  ;; Normalize inline and standalone imports into the import section.
   (func $import-field (param $t i32) (param $import i32) (local $p i32)
     (local.set $p (call $first (local.get $import)))
     (call $item (i32.const 2))
@@ -2255,9 +2373,11 @@
       (then (call $field (local.get $p) (i32.const 1)) (call $finish (call $next (local.get $p))))
       (else (call $finish (local.get $p)) (call $field (local.get $t) (i32.const 2)))))
 
+  ;; Locate a function entry by its assigned index.
   (func $function (param $i i32) (result i32)
     (i32.load offset=4 (call $slot (i32.const 3145728) (local.get $i))))
 
+  ;; Emit the local declarations and checked instructions for a function.
   (func $body (param $i i32)
     (local $t i32) (local $p i32) (local $a i32) (local $ty i32) (local $param i32)
     (local $argc i32) (local $mark i32) (local $tested i32)
@@ -2331,6 +2451,7 @@
     (call $byte (i32.const 11))
     (call $patch (local.get $mark)))
 
+  ;; Clear module state before another compilation pass.
   (func $reset (local $id i32)
     (global.set $needs-count (i32.const 0))
     (loop $more
@@ -2346,6 +2467,7 @@
       (then (call $decimal (i32.div_u (local.get $v) (i32.const 10)))))
     (call $byte (i32.add (i32.const 48) (i32.rem_u (local.get $v) (i32.const 10)))))
 
+  ;; Build a unique test export name using its ordinal.
   (func $test-name (param $name i32) (param $ordinal i32) (param $t i32) (param $sig i32)
     (local $p i32) (local $i i32) (local $c i32)
     (call $item (i32.const 7))
@@ -2370,6 +2492,7 @@
     ;; All imported targets precede the defined test functions.
     (call $uleb (i32.add (global.get $cases) (call $count (i32.const 3)))))
 
+  ;; Emit a checked test operand for its declared scalar type.
   (func $test-value (param $t i32) (param $ty i32) (local $wide i32)
     (local.set $ty (call $rep (local.get $ty)))
     (call $require (i32.ge_u (local.get $ty) (i32.const 126)) (local.get $t))
@@ -2379,6 +2502,7 @@
     (call $byte (i32.add (i32.const 65) (local.get $wide)))
     (call $literal (local.get $t) (local.get $wide)))
 
+  ;; Encode the arguments and comparison for one inline test.
   (func $case (param $t i32) (param $sig i32)
     (local $a i32) (local $e i32) (local $i i32) (local $mark i32) (local $ty i32)
     (local.set $a (call $first (local.get $t)))
@@ -2412,6 +2536,7 @@
     (call $byte (i32.const 11))
     (call $patch (local.get $mark)))
 
+  ;; Collect the inline cases belonging to a function.
   (func $tests (param $index i32)
     (local $p i32) (local $name i32) (local $sig i32) (local $ordinal i32)
     (local.set $sig (call $signature (local.get $index)))
@@ -2435,6 +2560,7 @@
       (local.set $p (call $next (local.get $p)))
       (br_if $more (call $kind (local.get $p)))))
 
+  ;; Construct a separate suite without adding tests to production code.
   (func $extract (local $i i32)
     (local.set $i (global.get $entry-index))
     (call $reset)
@@ -2477,6 +2603,7 @@
         (br $more)))
     local.get $n)
 
+  ;; Resolve a source import relative to its parent within the workspace.
   (func $join (param $path i32) (param $t i32) (result i32)
     (local $out i32) (local $p i32) (local $endp i32) (local $n i32)
     (local $c i32) (local $part i32) (local $k i32)
@@ -2522,13 +2649,16 @@
         (br $parts)))
     local.get $out)
 
+  ;; Bind a local function name to a linked function index.
   (func $alias (param $t i32) (param $index i32)
     (global.set $names (call $bind (i32.const 7550000) (global.get $names) (call $first (local.get $t)) (local.get $index))))
 
+  ;; Resolve a call target through the current module's aliases.
   (func $callee (param $p i32) (result i32)
     (i32.load offset=4 (call $slot (i32.const 7550000)
         (call $resolve (i32.const 7550000) (global.get $names) (local.get $p)))))
 
+  ;; Record a library function for later source imports.
   (func $library-export (param $name i32) (param $index i32)
     (local $base i32) (local $n i32)
     (call $require (i32.eq (call $kind (local.get $name)) (i32.const 3)) (local.get $name))
@@ -2543,6 +2673,7 @@
     (global.set $exports (i32.add (global.get $exports) (i32.const 8)))
     (i32.store offset=8 (global.get $owner) (i32.add (local.get $n) (i32.const 1))))
 
+  ;; Match an imported name and signature to a linked library export.
   (func $reference (param $t i32)
     (local $m i32) (local $base i32) (local $name i32) (local $f i32)
     (local $i i32) (local $sig i32)
@@ -2572,9 +2703,11 @@
   (global $type-count (mut i32) (i32.const 0))
   (global $type-top (mut i32) (i32.const 0))
 
+  ;; Locate the declaration within a source import.
   (func $import-decl (param $t i32) (result i32)
     (call $next (call $next (call $first (local.get $t)))))
 
+  ;; Add a type declaration to the current module's type namespace.
   (func $register-type (param $t i32)
     (local $name i32) (local $f i32) (local $sig i32)
     (local.set $name (call $first (local.get $t)))
@@ -2588,6 +2721,7 @@
     (global.set $type-top (i32.add (global.get $type-top) (i32.const 1)))
     (i32.store offset=4 (local.get $t) (local.get $sig)))
 
+  ;; Process local and imported type declarations before their uses.
   (func $type-definitions (param $root i32) (local $t i32) (local $decl i32)
     (global.set $type-base (call $slot (i32.const 7700000) (global.get $type-top)))
     (global.set $type-count (i32.const 0))
@@ -2606,14 +2740,17 @@
         (local.set $t (call $next (local.get $t)))
         (br $more))))
 
+  ;; Resolve a type reference in the current module.
   (func $lookup-type (param $p i32) (result i32)
     (i32.load offset=4 (call $slot (global.get $type-base)
         (call $resolve (global.get $type-base) (global.get $type-count) (call $one (local.get $p))))))
 
+  ;; Reject incompatible signatures at the original use site.
   (func $check-signature (param $a i32) (param $b i32) (param $where i32)
     (call $require (call $equal (local.get $a) (local.get $b)
         (call $sig-size (local.get $a))) (local.get $where)))
 
+  ;; Resolve an optional type use and its explicit signature.
   (func $use-signature (param $p i32) (param $sig i32) (result i32)
     (local $expected i32) (local $start i32)
     (if (i32.eqz (call $form (local.get $p) (i32.const 5420)))
@@ -2675,6 +2812,7 @@
         (br $compare)))
     (i32.lt_u (call $size (local.get $a)) (call $size (local.get $b))))
 
+  ;; Route a function export to the entry module or library table.
   (func $function-export (param $name i32) (param $index i32) (local $slot i32)
     (if (global.get $owner)
       (then (call $library-export (local.get $name) (local.get $index)))
@@ -2683,6 +2821,7 @@
     (if (call $earlier (local.get $name) (i32.load (local.get $slot)))
       (then (i32.store (local.get $slot) (local.get $name)))))
 
+  ;; Resolve a standalone export to its declared namespace.
   (func $external (param $t i32) (local $name i32) (local $def i32)
     (local.set $name (call $first (local.get $t)))
     (local.set $def (call $next (local.get $name)))
@@ -2852,10 +2991,12 @@
     "\67\e6\09\6a\85\ae\67\bb\72\f3\6e\3c\3a\f5\4f\a5\7f\52\0e\51\8c\68\05\9b\ab\d9\83\1f\19\cd\e0\5b"
   )
   (data (i32.const 30800) "0123456789abcdef")
+  ;; Convert one word between little-endian memory and big-endian bytes.
   (func $be32 (param $v i32) (result i32)
     (i32.or (i32.and (i32.rotl (local.get $v) (i32.const 8)) (i32.const 0x00ff00ff))
       (i32.and (i32.rotr (local.get $v) (i32.const 8)) (i32.const 0xff00ff00))))
 
+  ;; Process a single message block for the report digest.
   (func $compress (param $p i32) (local $i i32) (local $x i32) (local $y i32)
     (local $a i32) (local $b i32) (local $c i32) (local $d i32)
     (local $e i32) (local $f i32) (local $g i32) (local $h i32)
@@ -2961,8 +3102,10 @@
   (data (i32.const 32600) "\\u00\00")
   (data (i32.const 32700) "]}\0a\00")
 
+  ;; Append a terminated string without its final NUL byte.
   (func $text (param $s i32) (call $copy (local.get $s) (call $len (local.get $s))))
 
+  ;; Quote a byte range for inclusion in the test report.
   (func $json-string (param $p i32) (param $len i32) (local $c i32)
     (call $byte (i32.const 34))
     (block $end
@@ -2981,17 +3124,20 @@
         (br $more)))
     (call $byte (i32.const 34)))
 
+  ;; Write the scalar type name used in the test report.
   (func $json-type (param $ty i32)
     (local.set $ty (call $rep (local.get $ty)))
     (if (i32.eq (local.get $ty) (i32.const 127))
       (then (call $text (i32.const 32400)))
       (else (call $text (i32.const 32500)))))
 
+  ;; Emit decimal digits of an unsigned report value.
   (func $unsigned (param $v i64)
     (if (i64.ge_u (local.get $v) (i64.const 10))
       (then (call $unsigned (i64.div_u (local.get $v) (i64.const 10)))))
     (call $byte (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $v) (i64.const 10))))))
 
+  ;; Serialize a test literal according to its declared type.
   (func $json-number (param $t i32) (param $ty i32) (local $v i64)
     (local.set $ty (call $rep (local.get $ty)))
     (local.set $v (call $integer (local.get $t) (i32.eq (local.get $ty) (i32.const 126)) (i32.const 0)))
@@ -3029,6 +3175,7 @@
     (call $text (i32.const 31800))
     (call $decimal (i32.sub (i32.load (i32.sub (call $next (local.get $t)) (i32.const 16))) (i32.const 65535))))
 
+  ;; Write one test record with its name, signature and source location.
   (func $report-case (param $t i32) (param $sig i32) (param $name i32) (param $id i32)
     (local $i i32) (local $a i32) (local $e i32)
     (call $select (i32.const 4))
@@ -3065,6 +3212,7 @@
     (call $byte (i32.const 125))
     (call $select (i32.const 7)))
 
+  ;; Link and assemble the entry, optionally extracting a test suite.
   (func $compile (param $src i32) (result i32) (local $size i32)
     (call $reset)
     (drop (call $link (local.get $src) (i32.const 0)))
@@ -3083,6 +3231,7 @@
         (call $select (i32.const 4)) (call $text (i32.const 32700))))
     local.get $size)
 
+  ;; Validate command arguments and publish only completed outputs.
   (func (export "_start")
     (local $argc i32) (local $src i32) (local $dst i32) (local $size i32) (local $fd i32)
     (call $io (call $sizes (i32.const 32) (i32.const 36)))

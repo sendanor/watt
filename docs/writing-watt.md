@@ -15,7 +15,7 @@ Use this guide when adding or reviewing WATT. Keep the public API small. Show ho
 | [Shell](../bootstrap/shell.watt) and [disk utilities](../bootstrap/tools.watt) | Features understood by the guest compiler, its WASI host and the coverage harness | Rebuild and restart both disk formats with `scripts/environment.sh`. |
 | [Compiler seed](../bootstrap/compiler.watt) | WAT that the initial assembler and subsequent WATT generations can both compile | Run `scripts/bootstrap.sh`. C2, C3 and the independent WASI rebuild must agree byte for byte. |
 
-Check the actual build path. The current host assembles the embedded compiler directly. Its source must remain self-contained until the seed supports linking that source graph. The guest coverage harness also parses the three bootstrap sources directly as WAT. Update and verify every consumer before introducing syntax it cannot read. The [roadmap](https://wattlang.site/docs/mvp) includes proposals.
+Check the actual build path. The current host assembles the embedded compiler directly. Its source must remain self-contained until the seed supports linking that source graph. The guest coverage harness also parses the bootstrap sources directly as WAT. Update and verify every consumer before introducing syntax it cannot read. The [roadmap](https://wattlang.site/docs/mvp) includes proposals.
 
 ## Start with one visible behavior
 
@@ -79,7 +79,7 @@ The [shell](../bootstrap/shell.watt) keeps shell arguments live while constructi
 
 ## Review the result
 
-1. Read the diff and run `watt fmt FILE --check` and `watt lint FILE --strict`. Formatting changes trivia. Lint checks documentation, unused named locals and redundant flat additions of zero. Review naming, ownership, branching and signedness yourself.
+1. Read the diff and run `watt fmt FILE --check`, `watt lint FILE --strict` and [`watt lint FILE --style`](../bootstrap/source-tools.md#check-documentation-and-inline-tests). Check every missing test against the actual suites. Document each implementation immediately above its declaration. Review naming, ownership, branching and signedness yourself.
 2. Run examples at both boundaries. Include failures, overflow, exhausted space and traps when relevant. Derive expected values independently. Keep the old tests when fixing an implementation. Explain changed expectations and thresholds separately.
 3. Exercise the exported ABI with a second implementation or host. Compare release bytes before and after a test-only edit. Keep tests and instrumentation out of production Wasm.
 4. For a tool that edits WATT, query the current revision, preview the smallest field patch, then reparse and type-check before writing. Retain all unrelated text. See [the editing API](../bootstrap/source-tools.md#preview-a-precise-change).

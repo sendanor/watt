@@ -34,7 +34,13 @@ const ORGANIZATIONS: &[Organization] = &[Organization {
     id: "watt",
     owner: "Sendanor",
     projects: &[
-        project!("bootstrap", "compiler.watt", "shell.watt", "tools.watt",),
+        project!(
+            "bootstrap",
+            "compiler.watt",
+            "shell.watt",
+            "source.watt",
+            "tools.watt",
+        ),
         project!(
             "examples",
             "agent/checks.watt",

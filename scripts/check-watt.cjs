@@ -2,6 +2,7 @@
 const { execFileSync } = require("node:child_process")
 const assert = require("node:assert/strict")
 const { resolve } = require("node:path")
+const { mkdtempSync, rmSync } = require("node:fs")
 
 process.chdir(resolve(__dirname, ".."))
 const watt = process.env.WATT || "target/debug/watt"
@@ -26,9 +27,17 @@ for (const [suite, target] of suites) {
   assert(files.includes(suite) && files.includes(target), `Missing ${suite} or ${target}`)
 }
 let tested = 0
+// Compare the WATT formatter with the native formatter on the whole
+// corpus. Use a fresh module so a stale workspace cannot mask a change.
+const tmp = mkdtempSync(resolve("target", "source-check-"))
+process.on("exit", () => rmSync(tmp, { recursive: true, force: true }))
+const sourceTool = resolve(tmp, "source.wasm")
+run("build", "bootstrap/source.watt", "-o", sourceTool)
 for (const file of files) {
   console.log(file)
   run("fmt", file, "--check")
+  run("run", "--wasi", "--root", ".", sourceTool, "--", "fmt", file, "--check")
+  if (file.startsWith("bootstrap/")) run("lint", file, "--style", "--strict")
   run("check", file)
   run("lint", file, "--strict")
   run("doc", file, "--strict", "--format", "json")
@@ -50,5 +59,5 @@ for (const file of files) {
   }
   tested++
 }
-run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "--json")
+run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "bootstrap/source.watt", "--json")
 console.log(`PASS checked ${files.length} sources and ran ${tested} test suites`)
