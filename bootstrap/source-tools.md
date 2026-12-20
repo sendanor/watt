@@ -95,12 +95,24 @@ A failed lookup, a short buffer, an invalid handle or a trap aborts the transact
 
 ## Format and connect an editor
 
-`watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.
+`watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. Flat `block`, `loop` and `if` bodies indent one level. The matching `else` and `end` align with the opener. See the [mixed flat and folded example](../examples/compat/multivalue.wat). `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.
 
 `watt lsp` speaks JSON-RPC over standard input and output with `Content-Length` framing. Start it in the workspace root. Send full text on open and change, increasing the document version on each change. Diagnostics use zero-based lines and UTF-16 columns. The server supports hover, document symbols and whole-document formatting. Existing local file paths use workspace resolution. Untitled buffers cannot import local source files.
 
 - `watt/query` takes `textDocument.uri` and an optional `select` string.
 - `watt/patch` takes `textDocument.uri` and a `patch` object. It returns checked text and a diff. The editor decides whether to apply it.
+
+## Check the repository
+
+After [building C0](seed.md#build-c0), run this command from the checkout with Git and Node.js 24.
+
+```sh
+node scripts/check-watt.cjs
+```
+
+The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It also builds a local index of the compiler, shell and file tools. Set `WATT` to select another CLI binary.
+
+The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. Typed examples run without line probes. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
 
 ## Evaluate a line
 

@@ -91,6 +91,10 @@ impl<'a> Tree<'a> {
         // string escapes, flat instructions, line endings and blank lines.
         let mut out = String::new();
         let mut depth = 0usize;
+        // A flat block adds indentation inside its enclosing form. Restore
+        // the parent's depth even when editing a block with a missing end.
+        let mut parents = Vec::new();
+        let mut form_head = false;
         let mut last = None;
         let mut line = true;
         for t in &self.tokens {
@@ -102,18 +106,32 @@ impl<'a> Tree<'a> {
                 }
                 continue;
             }
+            let flat = !form_head && matches!(raw, "block" | "loop" | "if" | "else" | "end");
             if t.kind == TokenKind::RParen {
-                depth -= 1;
+                depth = parents.pop().expect("balanced source tree");
+            } else if flat && matches!(raw, "else" | "end") {
+                depth = depth
+                    .saturating_sub(1)
+                    .max(parents.last().copied().unwrap_or(0) + 1);
             }
             if line {
-                out.push_str(&"  ".repeat(depth));
+                // Flat sequences do not pass through the parser's nesting limit.
+                out.push_str(&"  ".repeat(depth.min(256)));
             } else if last != Some(TokenKind::LParen) && t.kind != TokenKind::RParen {
                 out.push(' ');
             }
             out.push_str(raw);
             line = false;
             last = Some(t.kind);
-            depth += usize::from(t.kind == TokenKind::LParen);
+            if !matches!(t.kind, TokenKind::LineComment | TokenKind::BlockComment) {
+                form_head = t.kind == TokenKind::LParen;
+            }
+            if t.kind == TokenKind::LParen {
+                parents.push(depth);
+                depth += 1;
+            } else if flat && raw != "end" {
+                depth += 1;
+            }
         }
         out
     }

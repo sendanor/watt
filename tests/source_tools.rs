@@ -175,6 +175,33 @@ fn docs_check_names_types_and_external_locations() {
 }
 
 #[test]
+fn flat_control_indentation() {
+    let p = Project::new("flat-format");
+    let source = include_str!("../examples/compat/multivalue.wat");
+    p.put("flat.wat", &source.replace("      ", "    "));
+    p.cli(&["fmt", "flat.wat", "--check"], 1);
+    p.cli(&["fmt", "flat.wat", "--write"], 0);
+    assert_eq!(p.read("flat.wat"), source.as_bytes());
+    p.cli(&["fmt", "flat.wat", "--check"], 0);
+
+    let nested = "(module
+  (func
+    block
+      loop
+        i32.const 0 if
+          (; end ;) nop
+        else
+          (block
+            nop)
+        end
+      end
+    end))";
+    p.put("nested.wat", nested);
+    p.cli(&["fmt", "nested.wat", "--check"], 0);
+    p.cli(&["check", "nested.wat"], 0);
+}
+
+#[test]
 fn formatting_and_lint() {
     let p = Project::new("format");
     let text="  ( module  ;; 🎵 \r\n(func    (param i32)(local $x i32)(local $y i32)\r\nlocal.get 0   local.set $x local.get $x i32.const 0 i32.add drop)\r\n (data \"a  b\")  )\r\n";

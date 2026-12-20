@@ -118,6 +118,8 @@ The REPL returns `8`. Change `@param cents` to `@param missing` in a copy of the
 
 The [source tools guide](bootstrap/source-tools.md) shows how to format a file, connect an editor and preview a patch from a WATT program.
 
+To check WATT's own compiler, shell, file tools and examples, build the debug CLI and run `node scripts/check-watt.cjs` with Node.js 24. See [which tests run and how coverage is measured](bootstrap/source-tools.md#check-the-repository).
+
 ## Preview an agent edit offline
 
 With Node.js 24, try the optional coding agent using a scripted response. The [local library](examples/agent/math.watt) already implements addition.

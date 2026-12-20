@@ -1,0 +1,54 @@
+// Exercise the public CLI on every tracked WATT program and WAT fixture.
+const { execFileSync } = require("node:child_process")
+const assert = require("node:assert/strict")
+const { resolve } = require("node:path")
+
+process.chdir(resolve(__dirname, ".."))
+const watt = process.env.WATT || "target/debug/watt"
+const files = execFileSync("git", ["ls-files", "-z", "--", "*.watt", "*.wat"], {
+  encoding: "utf8"
+}).split("\0").filter(Boolean)
+
+function run(...args) {
+  return execFileSync(watt, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 8 << 20 })
+}
+
+// Pair independent test specifications with their passing implementations.
+// The clamp example needs both its inline and external cases for coverage.
+const suites = new Map([
+  ["examples/agent/checks.watt", "examples/agent/math.watt"],
+  ["examples/contracts/clamp-tests.watt", "examples/contracts/clamp.watt"],
+  ["examples/contracts/percentage-tests.watt", "examples/contracts/percentage.watt"],
+  ["examples/proof/identity-spec.watt", "examples/proof/identity.wat"]
+])
+const paired = new Set(suites.values())
+for (const [suite, target] of suites) {
+  assert(files.includes(suite) && files.includes(target), `Missing ${suite} or ${target}`)
+}
+let tested = 0
+for (const file of files) {
+  console.log(file)
+  run("fmt", file, "--check")
+  run("check", file)
+  run("lint", file, "--strict")
+  run("doc", file, "--strict", "--format", "json")
+  run("query", file)
+  const review = JSON.parse(run("review", file))
+  if (file === "examples/compat/bindings.watt") {
+    console.log("Native import supplied by scripts/compat.sh")
+    continue
+  }
+  if (!suites.has(file) && (!review.tests.length || paired.has(file))) continue
+  const args = suites.has(file) ? [suites.get(file), "--suite", file] : [file]
+  if (file.startsWith("examples/types/")) {
+    // The line probe cannot yet instrument the typed source profile.
+    process.stdout.write(run("test", ...args))
+  } else {
+    const result = run("test", ...args, "--coverage")
+    process.stdout.write(result)
+    assert.match(result, /^PASS coverage \d+\/\d+ lines, missing \[\]$/m, file)
+  }
+  tested++
+}
+run("index", "bootstrap/compiler.watt", "bootstrap/shell.watt", "bootstrap/tools.watt", "--json")
+console.log(`PASS checked ${files.length} sources and ran ${tested} test suites`)
