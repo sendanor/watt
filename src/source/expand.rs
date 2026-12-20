@@ -231,6 +231,9 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 .collect(),
         });
     }
+    // TODO: Handle calls inside macro bodies or diagnose them at the call.
+    // When $bar invokes $foo, the helper still contains ($foo) and the
+    // user sees a WAT instruction error in generated code.
     let mut nodes: Vec<_> = root
         .children
         .iter()

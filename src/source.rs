@@ -149,6 +149,9 @@ impl<'a> Form<'a> {
         } else {
             None
         };
+        // TODO: Describe numeric and trap expectations in both syntax errors.
+        // An empty (expect) suggests integers only, although the cases in
+        // examples/contracts/numbers.watt also accept floats and traps.
         let [args, expect] = items else {
             bail!("{span}: expected (test (args ...) (expect integer))");
         };

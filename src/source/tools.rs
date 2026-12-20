@@ -44,6 +44,8 @@ struct Symbol {
 
 impl Symbol {
     fn matches(&self, name: &str) -> bool {
+        // TODO: Strip at most the identifier prefix. Query lists (func $$foo)
+        // as $foo but --symbol accepts neither $foo nor $$foo.
         self.name == name.trim_start_matches('$') || self.exports.iter().any(|e| e == name)
     }
     fn field(&mut self, kind: &'static str, key: &str, text: &str, span: Span, ty: &str) {
