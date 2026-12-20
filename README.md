@@ -32,6 +32,24 @@ target/debug/watt test examples/square/square.watt
 
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
+## Catch mixed-up IDs
+
+A user ID and a file ID can both fit in an `i32`. Declare them as distinct types to catch a mix-up before running your program.
+
+```watt
+(module
+  (distinct $UserId i32)
+  (distinct $FileId i32)
+  (func $get (param $id $UserId))
+  (func $caller (local $user $UserId)
+    local.get $user
+    call $get))
+```
+
+Save this as `ids.watt` and run `target/debug/watt check ids.watt`. Change the local's type to `$FileId` and check again. The call now fails with `TYPE_MISMATCH`. Both types still compile to plain `i32`.
+
+Try `target/debug/watt test examples/types/records.watt` for a memory example. The [types and memory guide](bootstrap/types.md) covers interfaces, generics, record layouts and immutable values.
+
 ## Reuse a test suite
 
 Build the production module and its tests separately. Run the tests against the original and an [alternative implementation](examples/square/b.wat).
@@ -54,7 +72,7 @@ Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits. Inline tests take integer arguments and expect one integer result.
 
-WATT is experimental. Semantic types and contracts are on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
+WATT is experimental. Source tools and contracts are on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
 
 ## License
 

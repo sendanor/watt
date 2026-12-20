@@ -75,14 +75,65 @@ pub fn build(entry: &Path, root: &Path) -> Result<Build> {
         ..Default::default()
     };
     linker.stack.push(entry.clone());
-    let (_, wasm) = linker
-        .compile(&entry, true)
-        .with_context(|| entry.display().to_string())?;
+    let (_, wasm) = match linker.compile(&entry, true) {
+        Err(err) if err.is::<source::Typed>() => {
+            return typed(&entry, &linker.root).context(source::Typed)
+        }
+        result => result.with_context(|| entry.display().to_string())?,
+    };
     validate(&wasm)?;
     Ok(Build {
         wasm,
         tests: linker.tests,
     })
+}
+
+// Share one WATT checker between the CLI and the self-hosted compiler.
+// Only copy reachable regular files into a private, unpublished RAM disk.
+// Preserve paths across the handoff so the guest resolves each edge exactly
+// as it would on disk. Reject symlink aliases that would change that graph.
+fn typed(entry: &Path, root: &Path) -> Result<Build> {
+    let mut disk = crate::disk::Disk::new(Path::new(""));
+    let mut pending = vec![entry.to_path_buf()];
+    let mut tests = false;
+    while let Some(file) = pending.pop() {
+        let name = file
+            .strip_prefix(root)?
+            .to_str()
+            .context("non-UTF-8 path")?;
+        if disk.exists(name) {
+            continue;
+        }
+        ensure!(
+            file.is_file() && file.canonicalize()? == file,
+            "expected a regular source inside the workspace"
+        );
+        let text = fs::read_to_string(&file)?;
+        let (paths, cases) = source::dependencies(&text)?;
+        tests |= file == entry && cases;
+        disk.insert(name, text.into_bytes())?;
+        for path in paths {
+            ensure!(
+                Path::new(&path).is_relative(),
+                "expected a relative local source path"
+            );
+            let mut dep = file.parent().context("missing parent")?.to_owned();
+            for component in Path::new(&path).components() {
+                if component == std::path::Component::ParentDir {
+                    ensure!(dep != root, "source escapes workspace");
+                    dep.pop();
+                } else {
+                    dep.push(component);
+                }
+            }
+            pending.push(dep);
+        }
+    }
+    let name = entry
+        .strip_prefix(root)?
+        .to_str()
+        .context("non-UTF-8 path")?;
+    crate::host::typed(disk, name, tests).with_context(|| entry.display().to_string())
 }
 
 impl Linker {

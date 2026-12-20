@@ -132,7 +132,7 @@ for (const stage of stages) {
 }
 console.log("PASS type-only, re-exported local and native bindings")
 
-for (const name of ["aliases", "bindings", "linked-pair", "report", "type-only"]) {
+for (const name of ["aliases", "bindings", "linked-pair", "report", "type-only", "branches", "identity", "records", "generics", "immutable", "link"]) {
   const cases = stages.map(stage => {
     const base = stage + "-" + name
     const report = JSON.parse(read(base + ".json"))
@@ -184,3 +184,47 @@ for (const source of invalid) {
   assert.equal(read("keep.wasm").toString(), "unchanged", source)
 }
 console.log("PASS independent C3 rebuilds and", invalid.length, "rejected modules")
+
+// Inspect the same layouts through an independent host's linear memory.
+// Out-of-object addresses must trap even inside the first memory page.
+for (const stage of stages) {
+  const example = name => new Instance(load(stage + "-" + name)).exports
+  assert.equal(example("identity").identity(-17), -17)
+  assert.equal(example("branches").main(), 42)
+  assert.equal(example("interfaces").read(42, 0), 42)
+  assert.equal(example("link").main(), 42)
+  const pair = example("generics")
+  assert.equal(pair.id32, pair.same)
+  assert.equal(pair.id32(42), 42)
+  assert.equal(pair.id64(42n), 42n)
+  assert.equal(pair.main(), 42)
+  const person = example("records")
+  assert.deepEqual([person.size(), person.alignment(), person.salary()], [16, 8, 8])
+  assert.equal(person.age(0), 42)
+  assert.equal(person.age(16), 42)
+  for (const offset of [17, 32, -1, -64]) assert.throws(() => person.age(offset), RuntimeError)
+  const bytes = new Uint8Array(person.memory.buffer)
+  assert.deepEqual([...bytes.slice(68, 72)], [42, 0, 0, 0])
+  assert.equal(bytes[84], 42)
+  assert.equal(bytes[4], 0)
+  const points = example("points")
+  const data = new DataView(points.memory.buffer)
+  data.setFloat64(0, 3.25, true)
+  data.setFloat64(8, -9.5, true)
+  assert.equal(points.readA(), 3.25)
+  assert.equal(points.readB(), -9.5)
+  const values = example("immutable")
+  assert.deepEqual(values.append(3), [3, 1, 2, 3, 2, 1, 2])
+  assert.deepEqual(values.append(-5), [3, 1, 2, -5, 2, 1, 2])
+}
+const errors = fs.readFileSync("tests/types-invalid.txt", "utf8").trimEnd().split("\n")
+for (const line of errors) {
+  const split = line.indexOf(" ")
+  const source = line.slice(split + 1)
+  fs.writeFileSync(path.join(root, "invalid.watt"), source)
+  assert.equal(guest("invalid.watt", "keep.wasm"), 2, source)
+  assert.ok(read("diagnostic").includes(line.slice(0, split)), line)
+  assert.equal(read("keep.wasm").toString(), "unchanged")
+}
+console.log("PASS semantic types, structural interfaces, specialization, record bounds and immutable values")
+console.log("PASS", errors.length, "invalid typed modules rejected independently")

@@ -1,0 +1,5 @@
+(module
+  (import-source "interfaces.watt" "read" (func $read (param i32 i32) (result i32)))
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 42 i32.const 0 call $read))

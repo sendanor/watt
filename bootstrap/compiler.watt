@@ -15,7 +15,8 @@
   ;; 65536..1048576 source, 1..3 MiB tokens, 3..4 MiB symbol tables
   ;; 4..7 MiB section buffers, 8..12 MiB final module
   ;; One padding page, then 1 MiB for the original source when reporting.
-  (memory (export "memory") 209)
+  ;; One page for semantic types, lexical objects and immutable bindings.
+  (memory (export "memory") 210)
   (global $source (mut i32) (i32.const 0))
   (global $cursor (mut i32) (i32.const 65536))
   (global $end (mut i32) (i32.const 65536))
@@ -803,6 +804,11 @@
     "\d1table.init\00"
     "\d2elem.drop\00"
     "\d3table.copy\00"
+    "\d4wrap\00" "\d5unwrap\00"
+    "\d6sizeof\00" "\d7alignof\00" "\d8offsetof\00"
+    "\d9record.get\00" "\darecord.set\00" "\dbreadonly\00"
+    "\dcwith-object\00" "\ddobject.at\00" "\deobject.addr\00"
+    "\dfvalue.get\00" "\e0value.len\00"
     "\ff")
 
   (func $opcode (param $t i32) (result i32) (local $p i32) (local $name i32)
@@ -949,7 +955,511 @@
   (data (i32.const 5650) "nan\00")
   (data (i32.const 5660) "nan:0x\00")
 
-  (func $type (param $t i32) (result i32)
+  ;; Semantic IDs 2..123 fit the validator's one-byte stack and signatures.
+  ;; 124..127 remain Wasm numeric types. Bit 7 marks a read-only record view.
+  ;; Descriptors hold name, declaration, representation, size, alignment,
+  ;; canonical ID, source module, specialization key and template.
+  (global $semantic (mut i32) (i32.const 2))
+  (data (i32.const 6000) "alias\00")
+  (data (i32.const 6020) "distinct\00")
+  (data (i32.const 6040) "record\00")
+  (data (i32.const 6060) "field\00")
+  (data (i32.const 6080) "readonly\00")
+  (data (i32.const 6100) "interface\00")
+  (data (i32.const 6120) "implements\00")
+  (data (i32.const 6140) "generic\00")
+  (data (i32.const 6160) "specialize\00")
+  (data (i32.const 6180) "scalar\00")
+  (data (i32.const 6200) "value\00")
+  (data (i32.const 6220) "append\00")
+  (data (i32.const 6300) "TYPE_MISMATCH: \00")
+  (data (i32.const 6340) "INTERFACE_MISMATCH: \00")
+  (data (i32.const 6380) "READONLY_WRITE: \00")
+  (data (i32.const 6420) "UNSATISFIED_CONSTRAINT: \00")
+  (data (i32.const 6460) "OBJECT_BOUNDS: \00")
+  (data (i32.const 6500) "ADDRESS_OVERFLOW: \00")
+  (data (i32.const 6540) "INVALID_LIFETIME: \00")
+  (data (i32.const 6580) "UNKNOWN_FIELD: \00")
+
+  (func $check (param $ok i32) (param $error i32) (param $t i32)
+    (if (i32.eqz (local.get $ok))
+      (then
+        (call $send (i32.const 2) (local.get $error) (call $len (local.get $error)))
+        (call $bad (local.get $t)))))
+  (func $matches (param $a i32) (param $b i32) (result i32)
+    (if (i32.ne (call $size (local.get $a)) (call $size (local.get $b))) (then (return (i32.const 0))))
+    (call $equal (i32.load (local.get $a)) (i32.load (local.get $b)) (call $size (local.get $a))))
+  (func $desc (param $id i32) (result i32)
+    (i32.add (i32.const 13700000) (i32.mul (local.get $id) (i32.const 64))))
+  (func $definition (param $id i32) (result i32)
+    (i32.load offset=4 (call $desc (local.get $id))))
+  (func $lookup (param $name i32) (result i32) (local $i i32) (local $d i32)
+    (local.set $i (global.get $semantic))
+    (loop $more
+      (if (i32.eq (local.get $i) (i32.const 2)) (then (return (i32.const 0))))
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (local.set $d (call $desc (local.get $i)))
+      (if (i32.eq (i32.load offset=24 (local.get $d)) (global.get $source))
+        (then
+          (if (call $matches (local.get $name) (i32.load (local.get $d)))
+            (then (return (i32.load offset=20 (local.get $d)))))))
+      (br $more)) unreachable)
+  (func $named (param $name i32) (result i32) (local $id i32)
+    (call $require (call $id (local.get $name)) (local.get $name))
+    (local.set $id (call $lookup (local.get $name)))
+    (call $require (local.get $id) (local.get $name))
+    local.get $id)
+  (func $rep (param $ty i32) (result i32)
+    (if (i32.ge_u (local.get $ty) (i32.const 124)) (then (return (local.get $ty))))
+    (i32.load offset=8 (call $desc (local.get $ty))))
+  (func $width (param $ty i32) (result i32)
+    (select (i32.const 4) (i32.const 8) (i32.and (call $rep (local.get $ty)) (i32.const 1))))
+  (func $aligned (param $v i32) (param $a i32) (result i32)
+    (i32.and (i32.add (local.get $v) (i32.sub (local.get $a) (i32.const 1)))
+      (i32.sub (i32.const 0) (local.get $a))))
+  (func $members (param $def i32) (result i32)
+    (call $next (call $first (local.get $def))))
+  (func $member (param $def i32) (param $name i32) (result i32) (local $f i32)
+    (local.set $f (call $members (local.get $def)))
+    (loop $more
+      (if (i32.eqz (call $kind (local.get $f))) (then (return (i32.const 0))))
+      (if (call $matches (call $first (local.get $f)) (local.get $name)) (then (return (local.get $f))))
+      (local.set $f (call $next (local.get $f))) (br $more)) unreachable)
+  (func $readonly (param $f i32) (result i32)
+    (call $form (call $members (local.get $f)) (i32.const 6080)))
+  (func $field-type (param $f i32) (result i32) (local $p i32)
+    (local.set $p (call $members (local.get $f)))
+    (call $finish (call $next (local.get $p)))
+    (if (call $readonly (local.get $f)) (then (local.set $p (call $one (local.get $p)))))
+    (call $type (local.get $p)))
+
+  ;; Record fields cache their byte offset in the unused list length.
+  (func $layout (param $d i32) (param $t i32) (local $f i32) (local $size i32)
+    (local $align i32) (local $w i32) (local $method i32)
+    (local.set $f (call $members (local.get $t)))
+    (call $require (call $kind (local.get $f)) (local.get $t))
+    (local.set $method (call $form (local.get $f) (i32.const 5020)))
+    (if (local.get $method)
+      (then (call $require (call $form (local.get $t) (i32.const 6100)) (local.get $t))))
+    (loop $fields
+      (call $require (call $id (call $first (local.get $f))) (local.get $f))
+      (call $require (i32.eq (local.get $f) (call $member (local.get $t) (call $first (local.get $f)))) (local.get $f))
+      (if (local.get $method)
+        (then
+          (call $require (call $form (local.get $f) (i32.const 5020)) (local.get $f))
+          (call $finish (call $parse-signature (call $members (local.get $f)) (i32.const 7600000))))
+        (else
+          (call $require (call $form (local.get $f) (i32.const 6060)) (local.get $f))
+          (local.set $w (call $width (call $field-type (local.get $f))))
+          (local.set $align (select (local.get $w) (local.get $align) (i32.gt_u (local.get $w) (local.get $align))))
+          (local.set $size (call $aligned (local.get $size) (local.get $w)))
+          (i32.store offset=4 (local.get $f) (local.get $size))
+          (local.set $size (i32.add (local.get $size) (local.get $w)))))
+      (local.set $f (call $next (local.get $f)))
+      (br_if $fields (call $kind (local.get $f))))
+    (i32.store offset=12 (local.get $d) (call $aligned (local.get $size) (local.get $align)))
+    (i32.store offset=16 (local.get $d) (local.get $align)))
+
+  (func $record (param $p i32) (result i32) (local $id i32)
+    (local.set $id (call $named (local.get $p)))
+    (call $require (call $form (call $definition (local.get $id)) (i32.const 6040)) (local.get $p))
+    local.get $id)
+  (func $conforms (param $interface i32) (param $record i32) (param $error i32)
+    (local $f i32) (local $g i32)
+    (call $check (call $form (local.get $record) (i32.const 6040)) (local.get $error) (local.get $interface))
+    (local.set $f (call $members (local.get $interface)))
+    (loop $fields
+      (call $check (call $form (local.get $f) (i32.const 6060)) (local.get $error) (local.get $f))
+      (local.set $g (call $member (local.get $record) (call $first (local.get $f))))
+      (call $check (local.get $g) (local.get $error) (local.get $f))
+      (call $check (i32.eq (call $field-type (local.get $f)) (call $field-type (local.get $g))) (local.get $error) (local.get $g))
+      (call $check (i32.ge_u (call $readonly (local.get $f)) (call $readonly (local.get $g))) (local.get $error) (local.get $g))
+      (local.set $f (call $next (local.get $f)))
+      (br_if $fields (call $kind (local.get $f)))))
+
+  ;; All aliases, including separate exports, must be available before a
+  ;; structural check. Skip the leading dollar of a method's identifier.
+  (func $implements (param $t i32) (local $def i32) (local $f i32) (local $name i32)
+    (local $slot i32) (local $i i32) (local $sig i32) (local $base i32) (local $n i32)
+    (local.set $def (call $definition (call $named (call $first (local.get $t)))))
+    (call $require (call $form (local.get $def) (i32.const 6100)) (local.get $t))
+    (local.set $f (call $members (local.get $def)))
+    (if (call $form (local.get $f) (i32.const 6060))
+      (then
+        (call $conforms (local.get $def) (call $definition (call $record (call $members (local.get $t)))) (i32.const 6340))
+        (call $finish (call $next (call $members (local.get $t)))) (return)))
+    (call $finish (call $members (local.get $t)))
+    (local.set $base (i32.const 3900000)) (local.set $n (call $count (i32.const 7)))
+    (if (global.get $owner)
+      (then (local.set $base (i32.load offset=4 (global.get $owner))) (local.set $n (i32.load offset=8 (global.get $owner)))))
+    (loop $methods
+      (local.set $name (call $first (local.get $f)))
+      (i32.store (i32.const 7600200) (i32.add (i32.load (local.get $name)) (i32.const 1)))
+      (i32.store (i32.const 7600204) (i32.sub (call $size (local.get $name)) (i32.const 1)))
+      (local.set $i (call $find (local.get $base) (local.get $n) (i32.const 7600200)))
+      (call $check (i32.lt_u (local.get $i) (local.get $n)) (i32.const 6340) (local.get $f))
+      (local.set $slot (call $slot (local.get $base) (local.get $i)))
+      (local.set $i (i32.load offset=4 (local.get $slot)))
+      (call $check (i32.lt_u (local.get $i) (global.get $functions)) (i32.const 6340) (local.get $f))
+      (local.set $sig (i32.const 7600000))
+      (call $finish (call $parse-signature (call $members (local.get $f)) (local.get $sig)))
+      (call $check (call $equal (local.get $sig) (call $signature (local.get $i)) (call $sig-size (local.get $sig)))
+        (i32.const 6340) (local.get $f))
+      (local.set $f (call $next (local.get $f)))
+      (br_if $methods (call $kind (local.get $f)))))
+
+  ;; Substitute in a private token copy. A template can only produce a
+  ;; concrete record or function. No recursive expansion is possible.
+  (func $instantiate (param $d i32) (param $t i32) (result i32)
+    (local $generic i32) (local $body i32) (local $args i32) (local $p i32) (local $a i32)
+    (local $c i32) (local $id i32) (local $n i32) (local $i i32) (local $other i32)
+    (local $copy i32) (local $endp i32) (local $delta i32) (local $token i32) (local $j i32)
+    (local.set $generic (call $definition (call $named (call $members (local.get $t)))))
+    (call $require (call $form (local.get $generic) (i32.const 6140)) (local.get $t))
+    (i32.store offset=28 (local.get $d) (local.get $generic))
+    (local.set $body (call $members (local.get $generic)))
+    (local.set $args (call $next (call $members (local.get $t))))
+    (local.set $a (local.get $args))
+    (block $done
+      (loop $params
+        (br_if $done (i32.eqz (call $form (local.get $body) (i32.const 5160))))
+        (call $limit (local.get $n) (i32.const 15))
+        (local.set $p (call $first (local.get $body)))
+        (call $require (call $id (local.get $p)) (local.get $p))
+        (drop (call $bind (i32.const 13709000) (local.get $n) (local.get $p) (local.get $a)))
+        (local.set $c (call $next (local.get $p)))
+        (call $finish (call $next (local.get $c)))
+        (if (call $id (local.get $a))
+          (then (local.set $id (call $named (local.get $a))))
+          (else (local.set $id (call $type (local.get $a)))))
+        (if (call $is (local.get $c) (i32.const 6180))
+          (then (call $check (call $rep (local.get $id)) (i32.const 6420) (local.get $a)))
+          (else
+            (local.set $c (call $definition (call $named (local.get $c))))
+            (call $require (call $form (local.get $c) (i32.const 6100)) (local.get $c))
+            (call $conforms (local.get $c) (call $definition (local.get $id)) (i32.const 6420))))
+        (i32.store8 offset=32 (i32.add (local.get $d) (local.get $n)) (local.get $id))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (local.set $a (call $next (local.get $a)))
+        (local.set $body (call $next (local.get $body))) (br $params)))
+    (call $finish (local.get $a))
+    (call $require (local.get $n) (local.get $generic))
+    (call $finish (call $next (local.get $body)))
+    (call $require (i32.or (call $form (local.get $body) (i32.const 6040))
+      (call $form (local.get $body) (i32.const 5020))) (local.get $body))
+    (call $require (call $matches (call $first (local.get $body)) (call $first (local.get $generic))) (local.get $body))
+    ;; Key = template identity plus canonical argument IDs, including
+    ;; distinct IDs even if the underlying Wasm representations coincide.
+    (local.set $i (i32.const 2))
+    (loop $cache
+      (local.set $other (call $desc (local.get $i)))
+      (if (i32.ne (local.get $other) (local.get $d))
+        (then
+          (if (call $equal (i32.add (local.get $other) (i32.const 28)) (i32.add (local.get $d) (i32.const 28)) (i32.const 20))
+            (then
+              (i32.store offset=20 (local.get $d) (local.get $i))
+              (i32.store offset=4 (local.get $t) (call $definition (local.get $i)))
+              (return (local.get $t))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $cache))))
+    (drop (call $bind (i32.const 13709000) (local.get $n) (call $first (local.get $generic)) (call $first (local.get $t))))
+    (local.set $copy (global.get $free))
+    (local.set $delta (i32.sub (local.get $copy) (local.get $body)))
+    (local.set $endp (i32.add (call $next (local.get $body)) (local.get $delta)))
+    (call $limit (local.get $endp) (i32.const 3145680))
+    (global.set $free (local.get $endp))
+    (memory.copy (local.get $copy) (local.get $body) (i32.sub (local.get $endp) (local.get $copy)))
+    (local.set $token (local.get $copy))
+    (loop $tokens
+      (i32.store offset=8 (local.get $token) (i32.add (call $next (local.get $token)) (local.get $delta)))
+      (if (call $id (local.get $token))
+        (then
+          (local.set $j (call $find (i32.const 13709000) (i32.add (local.get $n) (i32.const 1)) (local.get $token)))
+          (if (i32.le_u (local.get $j) (local.get $n))
+            (then
+              (local.set $a (i32.load offset=4 (call $slot (i32.const 13709000) (local.get $j))))
+              (i64.store (local.get $token) (i64.load (local.get $a)))
+              (i32.store offset=12 (local.get $token) (call $kind (local.get $a)))))))
+      (local.set $token (call $head (local.get $token)))
+      (br_if $tokens (i32.lt_u (local.get $token) (local.get $endp))))
+    (i32.store offset=8 (local.get $copy) (call $next (local.get $t)))
+    (i32.store offset=4 (local.get $d) (local.get $copy))
+    local.get $copy)
+
+  (func $semantics (param $root i32) (local $prev i32) (local $t i32) (local $d i32)
+    (local $name i32) (local $id i32) (local $ty i32) (local $alias i32)
+    (local.set $prev (call $head (local.get $root)))
+    (if (call $id (call $next (local.get $prev))) (then (local.set $prev (call $next (local.get $prev)))))
+    (loop $more
+      (local.set $t (call $next (local.get $prev)))
+      (if (i32.eqz (call $kind (local.get $t))) (then (return)))
+      (block $skip
+        (if (call $form (local.get $t) (i32.const 6120))
+          (then (i32.store offset=4 (local.get $t) (i32.const 1)) (br $skip)))
+        (local.set $alias (call $form (local.get $t) (i32.const 6000)))
+        (br_if $skip (i32.eqz (i32.or (i32.or (local.get $alias) (call $form (local.get $t) (i32.const 6020)))
+          (i32.or (i32.or (call $form (local.get $t) (i32.const 6040)) (call $form (local.get $t) (i32.const 6100)))
+            (i32.or (call $form (local.get $t) (i32.const 6140)) (call $form (local.get $t) (i32.const 6160)))))))
+        (local.set $name (call $first (local.get $t)))
+        (call $require (call $id (local.get $name)) (local.get $t))
+        (call $require (i32.eqz (call $lookup (local.get $name))) (local.get $name))
+        (local.set $id (global.get $semantic))
+        (call $limit (local.get $id) (i32.const 123))
+        (local.set $d (call $desc (local.get $id)))
+        (memory.fill (local.get $d) (i32.const 0) (i32.const 64))
+        (i32.store (local.get $d) (local.get $name))
+        (i32.store offset=4 (local.get $d) (local.get $t))
+        (i32.store offset=20 (local.get $d) (local.get $id))
+        (i32.store offset=24 (local.get $d) (global.get $source))
+        (global.set $semantic (i32.add (local.get $id) (i32.const 1)))
+        (i32.store offset=4 (local.get $t) (i32.const 1))
+        (if (call $form (local.get $t) (i32.const 6160))
+          (then
+            (local.set $t (call $instantiate (local.get $d) (local.get $t)))
+            (i32.store offset=8 (local.get $prev) (local.get $t))
+            (br_if $skip (call $form (local.get $t) (i32.const 6160)))
+            (br_if $skip (call $form (local.get $t) (i32.const 5020)))
+            (i32.store offset=4 (local.get $t) (i32.const 1))))
+        (br_if $skip (call $form (local.get $t) (i32.const 6140)))
+        (if (i32.or (local.get $alias) (call $form (local.get $t) (i32.const 6020)))
+          (then
+            (local.set $ty (call $type (call $members (local.get $t))))
+            (call $finish (call $next (call $members (local.get $t))))
+            (if (local.get $alias)
+              (then (i32.store offset=20 (local.get $d) (local.get $ty)))
+              (else (i32.store offset=8 (local.get $d) (call $rep (local.get $ty))))))
+          (else (call $layout (local.get $d) (local.get $t)))))
+      (local.set $prev (local.get $t)) (br $more)))
+
+  (func $constant (param $v i32)
+    (call $byte (i32.const 65)) (call $sleb (i64.extend_i32_s (local.get $v))))
+
+  ;; Lexical borrows refer to a fixed range of memory32. A module may
+  ;; grow its memory but cannot shrink the initial pages. An object address
+  ;; has no scalar type, so it cannot be saved, returned or forged. The
+  ;; surrounding block must discharge all borrows before its scope ends.
+  (global $pages (mut i32) (i32.const 0))
+  (global $objects (mut i32) (i32.const 0))
+  (func $object (param $p i32) (local $name i32) (local $id i32)
+    (local $base i32) (local $bytes i32) (local $size i32) (local $endp i64)
+    (local.set $name (local.get $p))
+    (call $require (call $id (local.get $name)) (local.get $p))
+    (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $p))
+    (local.set $p (call $next (local.get $p)))
+    (local.set $id (call $record (local.get $p)))
+    (local.set $size (i32.load offset=12 (call $desc (local.get $id))))
+    (local.set $p (call $next (local.get $p)))
+    (local.set $base (call $nat (local.get $p)))
+    (local.set $p (call $next (local.get $p)))
+    (local.set $bytes (call $nat (local.get $p)))
+    (local.set $endp (i64.add (i64.extend_i32_u (local.get $base)) (i64.extend_i32_u (local.get $bytes))))
+    (call $check (i64.le_u (local.get $endp) (i64.const 4294967296)) (i32.const 6500) (local.get $p))
+    (call $check (i64.le_u (local.get $endp) (i64.shl (i64.extend_i32_u (global.get $pages)) (i64.const 16)))
+      (i32.const 6460) (local.get $p))
+    (call $check (i32.ge_u (local.get $bytes) (local.get $size)) (i32.const 6460) (local.get $p))
+    (global.set $objects (call $bind (i32.const 13710000) (global.get $objects) (local.get $name) (local.get $id)))
+    ;; Two words per scope store the base and maximum legal byte offset.
+    (i32.store (call $slot (i32.const 13712000) (global.get $objects)) (local.get $base))
+    (i32.store offset=4 (call $slot (i32.const 13712000) (global.get $objects)) (i32.sub (local.get $bytes) (local.get $size)))
+    (call $finish (call $control (i32.const 2) (call $next (local.get $p)) (i32.const 1)))
+    (global.set $objects (i32.sub (global.get $objects) (i32.const 1))))
+
+  (func $address (param $name i32) (param $dynamic i32) (param $p i32) (param $folded i32) (result i32)
+    (local $i i32) (local $slot i32) (local $offset i32) (local $base i32) (local $max i32)
+    (call $require (call $id (local.get $name)) (local.get $name))
+    (local.set $i (call $find (i32.const 13710000) (global.get $objects) (local.get $name)))
+    (call $check (i32.lt_u (local.get $i) (global.get $objects)) (i32.const 6540) (local.get $name))
+    (local.set $slot (call $slot (i32.const 13712008) (local.get $i)))
+    (local.set $base (i32.load (local.get $slot)))
+    (local.set $max (i32.load offset=4 (local.get $slot)))
+    (if (local.get $dynamic)
+      (then
+        ;; A folded literal is already known when checking the borrow.
+        (if (i32.and (local.get $folded) (call $list (local.get $p)))
+          (then
+            (if (i32.and (i32.eqz (call $kind (call $next (local.get $p))))
+                         (i32.eq (call $opcode (call $head (local.get $p))) (i32.const 65)))
+              (then
+                (local.set $offset (i32.wrap_i64 (call $integer (call $one (local.get $p)) (i32.const 0) (i32.const 0))))
+                (call $check (i32.le_u (local.get $offset) (local.get $max)) (i32.const 6460) (local.get $p))))))
+        (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+        (call $pop (i32.const 127) (local.get $name))
+        ;; Unsigned check before addition. The private scratch local
+        ;; captures the offset once, even if its producer has side effects.
+        (call $byte (i32.const 34)) (call $uleb (global.get $locals))
+        (call $constant (local.get $max)) (call $byte (i32.const 75))
+        (call $byte (i32.const 4)) (call $byte (i32.const 64))
+        (call $byte (i32.const 0)) (call $byte (i32.const 11))
+        (call $byte (i32.const 32)) (call $uleb (global.get $locals))
+        (call $constant (local.get $base)) (call $byte (i32.const 106)))
+      (else
+        (local.set $offset (call $nat (local.get $p)))
+        (call $check (i32.le_u (local.get $offset) (local.get $max)) (i32.const 6460) (local.get $p))
+        (call $constant (i32.add (local.get $base) (local.get $offset)))
+        (local.set $p (call $next (local.get $p)))))
+    (call $push (i32.load offset=4 (call $slot (i32.const 13710000) (local.get $i))))
+    local.get $p)
+
+  (func $access (param $id i32) (param $f i32) (param $write i32) (param $t i32)
+    (local $ty i32) (local $ref i32) (local $op i32)
+    (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $t))
+    (local.set $ty (call $field-type (local.get $f)))
+    (if (local.get $write) (then (call $pop (local.get $ty) (local.get $t))))
+    (local.set $ref (call $pop-any (local.get $t)))
+    (call $check (i32.or (i32.eq (local.get $ref) (i32.const 1))
+      (i32.eq (i32.and (local.get $ref) (i32.const 127)) (local.get $id))) (i32.const 6300) (local.get $t))
+    (if (local.get $write)
+      (then
+        (call $check (i32.eqz (i32.or (call $readonly (local.get $f)) (i32.shr_u (local.get $ref) (i32.const 7))))
+          (i32.const 6380) (local.get $t))
+        (local.set $op (i32.const 54)))
+      (else (call $push (local.get $ty)) (local.set $op (i32.const 40))))
+    (call $byte (i32.add (local.get $op) (i32.sub (i32.const 127) (call $rep (local.get $ty)))))
+    (call $byte (i32.ctz (call $width (local.get $ty))))
+    (call $uleb (call $size (local.get $f))))
+
+  ;; Persistent scalar sequences. One private Wasm local holds each new
+  ;; element. Appending shares a prefix, whose slots are never reassigned.
+  ;; The public local namespace ends before all compiler-generated slots.
+  (global $values (mut i32) (i32.const 0))
+  (func $value-slot (param $i i32) (result i32)
+    (i32.add (i32.const 13720000) (i32.mul (local.get $i) (i32.const 24))))
+  (func $value-index (param $p i32) (result i32) (local $i i32)
+    (call $require (call $id (local.get $p)) (local.get $p))
+    (local.set $i (call $find (i32.const 13715000) (global.get $values) (local.get $p)))
+    (call $require (i32.lt_u (local.get $i) (global.get $values)) (local.get $p))
+    (call $value-slot (local.get $i)))
+  (func $bindings (param $p i32) (param $argc i32) (result i32)
+    (local $v i32) (local $name i32) (local $a i32) (local $parent i32) (local $i i32)
+    (local $start i32) (local $n i32) (local $ty i32) (local $len i32) (local $scratch i32)
+    (global.set $values (i32.const 0))
+    (local.set $scratch (i32.and (global.get $memories) (i32.gt_u (global.get $semantic) (i32.const 2))))
+    (local.set $start (i32.add (global.get $locals) (local.get $scratch)))
+    (block $done
+      (loop $decls
+        (br_if $done (i32.eqz (i32.or (call $form (local.get $p) (i32.const 6200)) (call $form (local.get $p) (i32.const 6220)))))
+        (call $limit (global.get $values) (i32.const 511))
+        (local.set $v (call $value-slot (global.get $values)))
+        (local.set $name (call $first (local.get $p)))
+        (call $require (call $id (local.get $name)) (local.get $p))
+        (local.set $a (call $next (local.get $name)))
+        (local.set $len (i32.const 0))
+        (if (call $form (local.get $p) (i32.const 6220))
+          (then
+            (local.set $parent (call $value-index (local.get $a)))
+            (i32.store (local.get $v) (local.get $parent))
+            (local.set $len (i32.load offset=4 (local.get $parent)))
+            (local.set $ty (i32.load offset=8 (local.get $parent))))
+          (else (local.set $ty (call $type (local.get $a)))))
+        (local.set $a (call $next (local.get $a)))
+        (local.set $n (call $length (local.get $a)))
+        (i32.store offset=4 (local.get $v) (i32.add (local.get $len) (local.get $n)))
+        (i32.store offset=8 (local.get $v) (local.get $ty))
+        (i32.store offset=12 (local.get $v) (local.get $start))
+        (i32.store offset=16 (local.get $v) (local.get $a))
+        (i32.store offset=20 (local.get $v) (local.get $len))
+        (global.set $values (call $bind (i32.const 13715000) (global.get $values) (local.get $name) (local.get $v)))
+        (local.set $start (i32.add (local.get $start) (local.get $n)))
+        (call $limit (local.get $start) (i32.const 8192))
+        (local.set $p (call $next (local.get $p))) (br $decls)))
+    (call $uleb (i32.add (i32.sub (global.get $locals) (local.get $argc)) (i32.add (local.get $scratch) (global.get $values))))
+    (local.set $i (local.get $argc))
+    (block $done
+      (loop $vars
+        (br_if $done (i32.eq (local.get $i) (global.get $locals)))
+        (call $byte (i32.const 1))
+        (call $byte (call $rep (i32.load offset=4 (call $slot (i32.const 3211264) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $vars)))
+    (if (local.get $scratch) (then (call $byte (i32.const 1)) (call $byte (i32.const 127))))
+    (local.set $n (global.get $values))
+    (local.set $i (i32.const 0))
+    (block $done
+      (loop $groups
+        (br_if $done (i32.eq (local.get $i) (local.get $n)))
+        (local.set $v (call $value-slot (local.get $i)))
+        (call $uleb (i32.sub (i32.load offset=4 (local.get $v)) (i32.load offset=20 (local.get $v))))
+        (call $byte (call $rep (i32.load offset=8 (local.get $v))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $groups)))
+    ;; Initializers can only read earlier bindings.
+    (global.set $values (i32.const 0))
+    (block $done
+      (loop $init
+        (br_if $done (i32.eq (global.get $values) (local.get $n)))
+        (local.set $v (call $value-slot (global.get $values)))
+        (local.set $a (i32.load offset=16 (local.get $v)))
+        (local.set $i (i32.load offset=12 (local.get $v)))
+        (loop $items
+          (if (call $kind (local.get $a))
+            (then
+              (call $require (call $list (local.get $a)) (local.get $a))
+              (call $finish (call $instruction (call $head (local.get $a)) (i32.const 1)))
+              (call $pop (i32.load offset=8 (local.get $v)) (local.get $a))
+              (call $require (i32.eqz (global.get $sp)) (local.get $a))
+              (call $byte (i32.const 33)) (call $uleb (local.get $i))
+              (local.set $a (call $next (local.get $a)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $items))))
+        (global.set $values (i32.add (global.get $values) (i32.const 1))) (br $init)))
+    local.get $p)
+
+  (func $value-op (param $v i32) (param $p i32) (param $op i32) (result i32) (local $i i32)
+    (if (i32.eq (local.get $op) (i32.const 224))
+      (then
+        (call $constant (i32.load offset=4 (local.get $v))) (call $push (i32.const 127))
+        (return (local.get $p))))
+    (local.set $i (call $nat (local.get $p)))
+    (call $check (i32.lt_u (local.get $i) (i32.load offset=4 (local.get $v))) (i32.const 6460) (local.get $p))
+    (loop $prefix
+      (if (i32.lt_u (local.get $i) (i32.load offset=20 (local.get $v)))
+        (then (local.set $v (i32.load (local.get $v))) (br $prefix))))
+    (call $byte (i32.const 32))
+    (call $uleb (i32.add (i32.load offset=12 (local.get $v)) (i32.sub (local.get $i) (i32.load offset=20 (local.get $v)))))
+    (call $push (i32.load offset=8 (local.get $v)))
+    (call $next (local.get $p)))
+
+  (func $typed-op (param $t i32) (param $op i32) (param $folded i32) (result i32)
+    (local $p i32) (local $ty i32) (local $arg i32) (local $f i32) (local $d i32)
+    (local.set $arg (call $next (local.get $t)))
+    (local.set $p (call $next (local.get $arg)))
+    (if (i32.ge_u (local.get $op) (i32.const 223))
+      (then (return (call $value-op (call $value-index (local.get $arg)) (local.get $p) (local.get $op)))))
+    (if (i32.eq (local.get $op) (i32.const 220))
+      (then (call $require (local.get $folded) (local.get $t)) (call $object (local.get $arg)) (return (i32.const 0))))
+    (if (i32.ge_u (local.get $op) (i32.const 221))
+      (then (return (call $address (local.get $arg) (i32.eq (local.get $op) (i32.const 222)) (local.get $p) (local.get $folded)))))
+    (if (i32.lt_u (local.get $op) (i32.const 214))
+      (then
+        (local.set $ty (call $type (local.get $arg)))
+        (call $require (i32.lt_u (local.get $ty) (i32.const 124)) (local.get $arg))
+        (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+        (if (i32.eq (local.get $op) (i32.const 212))
+          (then (call $pop (call $rep (local.get $ty)) (local.get $t)) (call $push (local.get $ty)))
+          (else (call $pop (local.get $ty) (local.get $t)) (call $push (call $rep (local.get $ty)))))
+        (return (local.get $p))))
+    (local.set $ty (call $record (local.get $arg)))
+    (local.set $d (call $desc (local.get $ty)))
+    (if (call $range (local.get $op) (i32.const 216) (i32.const 218))
+      (then
+        (call $require (call $id (local.get $p)) (local.get $p))
+        (local.set $f (call $member (call $definition (local.get $ty)) (local.get $p)))
+        (call $check (local.get $f) (i32.const 6580) (local.get $p))
+        (local.set $p (call $next (local.get $p)))))
+    (if (i32.le_u (local.get $op) (i32.const 216))
+      (then
+        (call $constant (select (call $size (local.get $f))
+          (select (i32.load offset=12 (local.get $d)) (i32.load offset=16 (local.get $d)) (i32.eq (local.get $op) (i32.const 214)))
+          (i32.eq (local.get $op) (i32.const 216))))
+        (call $push (i32.const 127)) (return (local.get $p))))
+    (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+    (if (i32.eq (local.get $op) (i32.const 219))
+      (then (call $pop (local.get $ty) (local.get $t)) (call $push (i32.or (local.get $ty) (i32.const 128))))
+      (else (call $access (local.get $ty) (local.get $f) (i32.eq (local.get $op) (i32.const 218)) (local.get $t))))
+    local.get $p)
+
+  (func $type (param $t i32) (result i32) (local $id i32)
+    (if (call $id (local.get $t))
+      (then
+        (local.set $id (call $named (local.get $t)))
+        (call $require (call $rep (local.get $id)) (local.get $t))
+        (return (local.get $id))))
     (if (call $is (local.get $t) (i32.const 5580)) (then (return (i32.const 125))))
     (if (call $is (local.get $t) (i32.const 5600)) (then (return (i32.const 124))))
     (if (call $is (local.get $t) (i32.const 5220)) (then (return (i32.const 127))))
@@ -995,8 +1505,8 @@
     (i32.load8_u offset=3801088 (global.get $sp)))
   (func $pop (param $type i32) (param $t i32) (local $v i32)
     (local.set $v (call $pop-any (local.get $t)))
-    (call $require (i32.or (i32.eq (local.get $v) (i32.const 1))
-      (i32.eq (local.get $type) (local.get $v))) (local.get $t)))
+    (call $check (i32.or (i32.eq (local.get $v) (i32.const 1))
+      (i32.eq (local.get $type) (local.get $v))) (i32.const 6300) (local.get $t)))
   (func $consume (param $v i32) (param $t i32) (local $n i32)
     (local.set $n (i32.load8_u (local.get $v)))
     (loop $more
@@ -1105,8 +1615,8 @@
         (local.set $a (call $pop-any (local.get $t)))
         (local.set $b (call $pop-any (local.get $t)))
         (if (i32.eq (local.get $a) (i32.const 1)) (then (local.set $a (local.get $b))))
-        (call $require (i32.or (i32.eq (local.get $b) (i32.const 1))
-          (i32.eq (local.get $a) (local.get $b))) (local.get $t))
+        (call $check (i32.or (i32.eq (local.get $b) (i32.const 1))
+          (i32.eq (local.get $a) (local.get $b))) (i32.const 6300) (local.get $t))
         (call $push (local.get $a)) (return)))
     (if (call $range (local.get $op) (i32.const 63) (i32.const 64))
       (then
@@ -1203,7 +1713,7 @@
     (local.set $out (call $results (local.get $sig)))
     (if (i32.and (i32.eqz (i32.load8_u (local.get $sig))) (i32.le_u (i32.load8_u (local.get $out)) (i32.const 1)))
       (then
-        (call $byte (select (i32.load8_u offset=1 (local.get $out)) (i32.const 64) (i32.load8_u (local.get $out)))))
+        (call $byte (select (call $rep (i32.load8_u offset=1 (local.get $out))) (i32.const 64) (i32.load8_u (local.get $out)))))
       (else
         ;; A block type index is signed LEB33 even for positive indices.
         (call $types (local.get $sig)) (call $select (i32.const 10))
@@ -1297,6 +1807,8 @@
   (func $instruction (param $t i32) (param $folded i32) (result i32)
     (local $op i32) (local $p i32) (local $arg i32) (local $i i32) (local $imm i32) (local $align i32) (local $value i32)
     (local.set $op (call $opcode (local.get $t)))
+    (if (i32.ge_u (local.get $op) (i32.const 212))
+      (then (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
     ;; A source library cannot address the entry's imported state by index.
     (if (global.get $owner)
       (then (call $require (i32.eqz (i32.or (i32.eq (local.get $op) (i32.const 17))
@@ -1319,7 +1831,8 @@
         (call $require (global.get $tables) (local.get $t))
         (if (call $index-token (local.get $p)) (then (local.set $p (call $state-index (local.get $p) (i32.const 1)))))
         (local.set $i (call $frame))
-        (local.set $p (call $use-signature (local.get $p) (local.get $i)))))
+        (local.set $p (call $use-signature (local.get $p) (local.get $i)))
+        (call $table-signature (local.get $i) (local.get $t))))
     (if (call $range (local.get $op) (i32.const 32) (i32.const 34))
       (then (local.set $imm (i32.const 1))
         (local.set $i (call $resolve (i32.const 3211264) (global.get $locals) (local.get $p)))))
@@ -1402,6 +1915,8 @@
 
   (func $export (param $name i32) (param $kind i32) (param $index i32)
     (call $require (i32.eq (call $bind-name (local.get $name)) (i32.const 1)) (local.get $name))
+    (i32.store offset=4 (call $slot (i32.const 3900000) (call $count (i32.const 7)))
+      (select (i32.const -1) (local.get $index) (local.get $kind)))
     (call $item (i32.const 7))
     (call $string (local.get $name))
     (call $byte (local.get $kind))
@@ -1470,7 +1985,9 @@
             (then
               (local.set $n (i32.add (local.get $n) (call $size (local.get $q))))
               (local.set $q (call $next (local.get $q))) (br $bytes))))
+        (global.set $pages (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16)))
         (call $fixed-limits (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16))) (return)))
+    (global.set $pages (call $nat (local.get $p)))
     (call $finish (call $limits (local.get $p) (i32.const 65536))))
 
   (func $table (param $t i32) (param $mode i32) (local $p i32) (local $last i32)
@@ -1536,6 +2053,21 @@
                 (call $byte (i32.const 0))))))
     local.get $p)
 
+  ;; Wasm tables compare erased machine types. Allow only plain
+  ;; signatures at that boundary, including passive element segments.
+  (func $table-signature (param $sig i32) (param $t i32) (local $v i32) (local $i i32)
+    (local.set $v (local.get $sig))
+    (loop $vectors
+      (local.set $i (i32.load8_u (local.get $v)))
+      (loop $items
+        (if (local.get $i)
+          (then
+            (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+            (call $check (i32.ge_u (call $param-type (local.get $v) (local.get $i)) (i32.const 124))
+              (i32.const 6300) (local.get $t)) (br $items))))
+      (if (i32.eq (local.get $v) (local.get $sig))
+        (then (local.set $v (call $results (local.get $sig))) (br $vectors)))))
+
   (func $elements (param $t i32) (param $inline i32) (local $p i32)
     (local.set $p (call $segment (local.get $t) (i32.const 1) (local.get $inline)))
     (if (call $is (local.get $p) (i32.const 5020)) (then (local.set $p (call $next (local.get $p)))))
@@ -1543,6 +2075,7 @@
     (loop $entries
       (if (call $kind (local.get $p))
         (then
+          (call $table-signature (call $signature (call $callee (local.get $p))) (local.get $p))
           (call $uleb (call $callee (local.get $p)))
           (local.set $p (call $next (local.get $p)))
           (br $entries)))))
@@ -1570,6 +2103,7 @@
         (call $require (i32.eq (local.get $ty) (i32.load offset=4 (call $slot (i32.const 3178496) (local.get $i)))) (local.get $p))
         (call $uleb (local.get $i)))
       (else
+        (local.set $ty (call $rep (local.get $ty)))
         (call $require (i32.eq (local.get $op) (i32.sub (i32.const 192) (local.get $ty))) (local.get $p))
         (if (i32.lt_u (local.get $ty) (i32.const 126))
           (then (call $float (local.get $arg) (i32.eq (local.get $ty) (i32.const 124))))
@@ -1599,16 +2133,31 @@
     (i32.store8 offset=7660000 (global.get $globals) (local.get $mutable))
     (global.set $globals (call $bind (i32.const 3178496) (global.get $globals) (local.get $first) (local.get $ty)))
     (if (i32.eqz (local.get $mode)) (then (call $item (i32.const 6))))
-    (call $byte (local.get $ty)) (call $byte (local.get $mutable))
+    (call $byte (call $rep (local.get $ty))) (call $byte (local.get $mutable))
     (local.set $p (call $next (local.get $p)))
     (if (local.get $mode)
       (then (global.set $imported-globals (global.get $globals)))
       (else (local.set $p (call $init (local.get $p) (local.get $ty)))))
     (call $finish (local.get $p)))
 
+  ;; Erase only at binary emission. The stack, labels and signature
+  ;; comparisons keep their semantic IDs throughout validation.
+  (func $emit-vector (param $v i32) (local $i i32)
+    (call $byte (i32.load8_u (local.get $v)))
+    (loop $more
+      (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $v)))
+        (then
+          (call $byte (call $rep (call $param-type (local.get $v) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more)))))
   (func $types (param $sig i32)
     (call $item (i32.const 1)) (call $byte (i32.const 96))
-    (call $copy (local.get $sig) (call $sig-size (local.get $sig))))
+    (call $emit-vector (local.get $sig)) (call $emit-vector (call $results (local.get $sig))))
+
+  ;; A leading declared type starts an unnamed group, as in
+  ;; (param $UserId $FileId). Other leading identifiers name a single slot.
+  (func $has-name (param $p i32) (result i32)
+    (if (i32.eqz (call $id (local.get $p))) (then (return (i32.const 0))))
+    (i32.eqz (call $lookup (local.get $p))))
 
   (func $parse-vector (param $p i32) (param $word i32) (param $v i32) (param $endp i32) (result i32)
     (local $a i32) (local $out i32)
@@ -1617,9 +2166,8 @@
       (loop $groups
         (br_if $done (i32.eqz (call $form (local.get $p) (local.get $word))))
         (local.set $a (call $first (local.get $p)))
-        (if (call $id (local.get $a))
+        (if (i32.and (i32.eq (local.get $word) (i32.const 5160)) (call $has-name (local.get $a)))
           (then
-            (call $require (i32.eq (local.get $word) (i32.const 5160)) (local.get $a))
             (local.set $a (call $next (local.get $a)))
             (call $require (call $kind (local.get $a)) (local.get $p))
             (call $finish (call $next (local.get $a)))))
@@ -1712,7 +2260,7 @@
 
   (func $body (param $i i32)
     (local $t i32) (local $p i32) (local $a i32) (local $ty i32) (local $param i32)
-    (local $argc i32) (local $mark i32) (local $n i32) (local $tested i32)
+    (local $argc i32) (local $mark i32) (local $tested i32)
     (local.set $t (call $function (local.get $i)))
     (local.set $p (call $after-name (call $first (local.get $t))))
     (global.set $locals (i32.const 0))
@@ -1748,12 +2296,12 @@
             (local.set $a (call $first (local.get $p)))
             (if (i32.eqz (call $kind (local.get $a)))
               (then (local.set $p (call $next (local.get $p))) (br $decls)))
-            (if (call $id (local.get $a))
+            (if (call $has-name (local.get $a))
               (then (call $finish (call $next (call $next (local.get $a))))))
             (loop $var
-              (local.set $ty (call $after-name (local.get $a)))
+              (local.set $ty (select (call $next (local.get $a)) (local.get $a) (call $has-name (local.get $a))))
               (global.set $locals (call $bind (i32.const 3211264) (global.get $locals)
-                (local.get $a) (call $type (local.get $ty))))
+                (select (i32.const 0) (local.get $a) (i32.eq (local.get $a) (local.get $ty))) (call $type (local.get $ty))))
               (local.set $argc (i32.add (local.get $argc) (local.get $param)))
               (local.set $a (call $next (local.get $ty)))
               (br_if $var (call $kind (local.get $a)))))
@@ -1776,15 +2324,7 @@
     (call $require (i32.eq (local.get $argc) (i32.load8_u (call $signature (local.get $i)))) (local.get $t))
     (call $item (i32.const 10))
     (local.set $mark (call $reserve (i32.const 5)))
-    (call $uleb (i32.sub (global.get $locals) (local.get $argc)))
-    (local.set $n (local.get $argc))
-    (block $done
-      (loop $vars
-        (br_if $done (i32.eq (local.get $n) (global.get $locals)))
-        (call $byte (i32.const 1))
-        (call $byte (i32.load offset=4 (call $slot (i32.const 3211264) (local.get $n))))
-        (local.set $n (i32.add (local.get $n) (i32.const 1)))
-        (br $vars)))
+    (local.set $p (call $bindings (local.get $p) (local.get $argc)))
     (call $seq (local.get $p))
     (call $consume (global.get $result) (local.get $t))
     (call $require (i32.eqz (global.get $sp)) (local.get $t))
@@ -1831,6 +2371,7 @@
     (call $uleb (i32.add (global.get $cases) (call $count (i32.const 3)))))
 
   (func $test-value (param $t i32) (param $ty i32) (local $wide i32)
+    (local.set $ty (call $rep (local.get $ty)))
     (call $require (i32.ge_u (local.get $ty) (i32.const 126)) (local.get $t))
     (local.set $wide (i32.eq (local.get $ty) (i32.const 126)))
     (if (global.get $owner)
@@ -1846,7 +2387,7 @@
     (call $require (call $form (local.get $e) (i32.const 5300)) (local.get $t))
     (call $finish (call $next (local.get $e)))
     (call $require (i32.eq (i32.load8_u (call $results (local.get $sig))) (i32.const 1)) (local.get $t))
-    (local.set $ty (i32.load8_u offset=1 (call $results (local.get $sig))))
+    (local.set $ty (call $rep (i32.load8_u offset=1 (call $results (local.get $sig)))))
     (if (i32.eqz (global.get $owner))
       (then
         (call $item (i32.const 3)) (call $uleb (i32.const 0))
@@ -2088,11 +2629,12 @@
   ;; Resolve type-only edges with the normal linker, then restore the output
   ;; cursors and namespaces. No library bodies or runtime imports survive.
   (func $dependency (param $path i32) (param $t i32)
-    (local $base i32) (local $count i32) (local $top i32) (local $source-file i32)
+    (local $base i32) (local $count i32) (local $top i32) (local $source-file i32) (local $saved-types i32)
     (local $cache i32) (local $n i32) (local $f i32) (local $e i32) (local $only i32)
     (local.set $base (global.get $type-base))
     (local.set $count (global.get $type-count))
     (local.set $top (global.get $type-top))
+    (local.set $saved-types (global.get $semantic))
     (local.set $source-file (global.get $source))
     (local.set $only (call $form (call $import-decl (local.get $t)) (i32.const 5420)))
     (local.set $n (global.get $modules))
@@ -2110,6 +2652,7 @@
       (then
         (call $reference (local.get $t))
         (memory.copy (i32.const 16384) (local.get $cache) (i32.const 96))
+        (global.set $semantic (local.get $saved-types))
         (global.set $type-top (local.get $top))
         (global.set $modules (local.get $n))
         (global.set $functions (local.get $f))
@@ -2193,6 +2736,7 @@
     (call $skip)
     (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
     (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
+    (call $semantics (local.get $root))
     (call $type-definitions (local.get $root))
     ;; Emit all entry native imports ahead of any linked definitions.
     (local.set $t (call $after-name (call $first (local.get $root))))
@@ -2243,6 +2787,11 @@
           (br_if $next-field (call $form (local.get $t) (i32.const 5060)))
           (if (i32.or (call $form (local.get $t) (i32.const 5480)) (call $form (local.get $t) (i32.const 5500)))
             (then (call $require (i32.eqz (local.get $via)) (local.get $t)) (br $next-field)))
+          (if (call $form (local.get $t) (i32.const 6160))
+            (then
+              (if (call $form (call $size (local.get $t)) (i32.const 5020))
+                (then (call $alias (local.get $t) (call $callee (call $first (call $size (local.get $t)))))))
+              (br $next-field)))
           (if (call $size (local.get $t))
             (then
               (local.set $import (local.get $t))
@@ -2271,6 +2820,11 @@
         (if (call $form (local.get $t) (i32.const 5060)) (then (call $external (local.get $t))))
         (local.set $t (call $next (local.get $t)))
         (br $late)))
+    (local.set $t (call $after-name (call $first (local.get $root))))
+    (loop $interfaces
+      (if (call $form (local.get $t) (i32.const 6120)) (then (call $implements (local.get $t))))
+      (local.set $t (call $next (local.get $t)))
+      (br_if $interfaces (call $kind (local.get $t))))
     (local.set $i (local.get $start))
     (block $done
       (loop $more
@@ -2428,6 +2982,7 @@
     (call $byte (i32.const 34)))
 
   (func $json-type (param $ty i32)
+    (local.set $ty (call $rep (local.get $ty)))
     (if (i32.eq (local.get $ty) (i32.const 127))
       (then (call $text (i32.const 32400)))
       (else (call $text (i32.const 32500)))))
@@ -2438,6 +2993,7 @@
     (call $byte (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $v) (i64.const 10))))))
 
   (func $json-number (param $t i32) (param $ty i32) (local $v i64)
+    (local.set $ty (call $rep (local.get $ty)))
     (local.set $v (call $integer (local.get $t) (i32.eq (local.get $ty) (i32.const 126)) (i32.const 0)))
     (if (i32.eq (local.get $ty) (i32.const 127))
       (then (local.set $v (i64.extend_i32_s (i32.wrap_i64 (local.get $v))))))
@@ -2445,10 +3001,15 @@
       (then (call $byte (i32.const 45)) (local.set $v (i64.sub (i64.const 0) (local.get $v)))))
     (call $unsigned (local.get $v)))
 
-  ;; Scan the unescaped entry text once in declaration order. Count Unicode
-  ;; scalar values for columns and bytes for the half-open source range.
+  ;; Count Unicode scalars for columns and bytes for the half-open span.
+  ;; A specialization can refer back to a test in an earlier template.
   (func $json-span (param $t i32) (local $start i32) (local $c i32)
     (local.set $start (i32.sub (i32.load (local.get $t)) (i32.const 65536)))
+    (if (i32.lt_u (local.get $start) (global.get $report-pos))
+      (then
+        (global.set $report-pos (i32.const 0))
+        (global.set $report-line (i32.const 1))
+        (global.set $report-column (i32.const 1))))
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (global.get $report-pos) (local.get $start)))

@@ -1,0 +1,28 @@
+(module
+  (generic $Pair (param $A scalar) (param $B scalar)
+    (record $Pair (field $first $A) (field $second $B)))
+  (alias $Integer i32)
+  (specialize $Wide $Pair i32 i64)
+  (specialize $Again $Pair $Integer i64)
+  (specialize $Small $Pair i32 i32)
+  (generic $id (param $T scalar)
+    (func $id (param $x $T) (result $T)
+      (test (args 42) (expect 42))
+      (test (args 0) (expect 0))
+      local.get $x))
+  (specialize $id32 $id i32)
+  (specialize $same $id $Integer)
+  (specialize $id64 $id i64)
+  (export "id32" (func $id32))
+  (export "same" (func $same))
+  (export "id64" (func $id64))
+  (memory 1)
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    (with-object $p $Wide 0 16 (result i32)
+      (record.set $Again $second (object.at $p 0) (call $id64 (i64.const 10)))
+      (i32.wrap_i64 (record.get $Wide $second (object.at $p 0)))
+      sizeof $Again i32.add
+      sizeof $Small i32.add
+      offsetof $Wide $second i32.add
+      call $same)))

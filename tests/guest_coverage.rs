@@ -158,6 +158,45 @@ fn compiler_source_lines() -> Result<()> {
     let build = ["build", "input.watt", "-o", "output.wasm"];
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     run(SOURCE, &build, 0, Host::Normal)?;
+    for source in [
+        include_str!("../examples/types/identity.watt"),
+        include_str!("../examples/types/branches.watt"),
+        include_str!("../examples/types/interfaces.watt"),
+        include_str!("../examples/types/generics.watt"),
+        include_str!("../examples/types/points.watt"),
+        include_str!("../examples/types/records.watt"),
+        include_str!("../examples/types/immutable.watt"),
+    ] {
+        run(source, &build, 0, Host::Normal)?;
+    }
+    fs::write(
+        dir.0.join("interfaces.watt"),
+        include_str!("../examples/types/interfaces.watt"),
+    )?;
+    run(
+        include_str!("../examples/types/link.watt"),
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        include_str!("../examples/types/generics.watt"),
+        &[
+            "test",
+            "--emit-wasm",
+            "input.watt",
+            "-o",
+            "output.wasm",
+            "--report",
+            "generic.json",
+        ],
+        0,
+        Host::Normal,
+    )?;
+    for line in include_str!("types-invalid.txt").lines() {
+        let (_, source) = line.split_once(' ').unwrap();
+        run(source, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{source}: {e:#}"));
+    }
     fs::write(
         dir.0.join("library.watt"),
         include_str!("../examples/compat/library.watt"),

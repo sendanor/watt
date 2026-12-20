@@ -1,0 +1,11 @@
+(module
+  (alias $Integer i32)
+  (distinct $UserId $Integer)
+  (distinct $FileId i32)
+  (func $get (param $id $UserId) (result $UserId)
+    local.get $id)
+  (func (export "identity") (param $n $Integer) (result i32)
+    (test (args 42) (expect 42))
+    (local $user $UserId)
+    (local.set $user (wrap $UserId (local.get $n)))
+    (unwrap $UserId (call $get (local.get $user)))))

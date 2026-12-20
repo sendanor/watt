@@ -1,0 +1,105 @@
+# Types and memory
+
+Use the local CLI or the self-hosted compiler for the [MVP 4 features](https://watt-lang.jheusala.chatgpt.site/docs/mvp). Both run the same [checker](compiler.watt). The browser Playground uses a pinned compiler.
+
+From the repository root, build the CLI and run these examples.
+
+```sh
+cargo build --locked
+watt=target/debug/watt
+"$watt" test examples/types/identity.watt
+"$watt" test examples/types/branches.watt
+"$watt" test examples/types/generics.watt
+"$watt" test examples/types/records.watt
+"$watt" run examples/types/immutable.watt
+```
+
+The tests pass. The last command prints `42`.
+
+## Keep IDs separate
+
+```watt
+(alias $Integer i32)
+(distinct $UserId $Integer)
+(distinct $FileId i32)
+```
+
+An alias names an existing type. Each `distinct` declaration creates a fresh identity in its own module. The checker tracks it across parameters, locals, globals, calls, returns, branches and stack operations. Passing a file ID to a function expecting a user ID fails with `TYPE_MISMATCH`.
+
+Use `wrap $UserId` to construct a user ID from its machine representation. Use `unwrap $UserId` to recover the scalar. Neither instruction emits code. See [identity.watt](../examples/types/identity.watt) and [branches.watt](../examples/types/branches.watt).
+
+Declare types before referring to them in another type declaration. A declared type at the start of a parameter or local group introduces unnamed slots. Give named parameters and locals identifiers distinct from type names.
+
+Semantic identities disappear at the Wasm ABI. Integer tests and JSON reports use the machine representation. Native callers must honor the declared meaning. Source imports compare semantic signatures, so declaring the same distinct name twice cannot create a shared ID. Use a scalar adapter at that boundary. Tables and indirect calls require plain scalar signatures because Wasm cannot distinguish erased IDs.
+
+## Check an interface
+
+```watt
+(interface $Reader (func $read (param i32 i32) (result i32)))
+(implements $Reader)
+```
+
+This checks the module's `read` export, including separate exports and re-exports. The function can have any internal name. Missing exports and incompatible signatures fail with `INTERFACE_MISMATCH`. See [interfaces.watt](../examples/types/interfaces.watt) and its [caller](../examples/types/link.watt).
+
+For records, use `(implements $Point $A)` to check a concrete layout. Fields match by name, type and write permission. Order and extra fields do not affect a match. A requirement such as `(field $x (readonly f64))` accepts writable or read-only storage. A writable requirement rejects read-only storage. An interface describes either fields or functions.
+
+## Specialize a generic
+
+```watt
+(generic $Pair (param $A scalar) (param $B scalar)
+  (record $Pair (field $first $A) (field $second $B)))
+(specialize $Wide $Pair i32 i64)
+```
+
+Use one named record or function with the template's name. Reserve the parameter identifiers for type substitution. A `scalar` argument must be a numeric type, alias or distinct scalar. A field interface constrains a record argument. An invalid argument fails with `UNSATISFIED_CONSTRAINT`.
+
+Each explicit request checks the concrete body. The compiler keys the result by template and canonical type arguments. Repeating a request through a scalar alias reuses the same layout or function. Distinct types have separate keys. Templates cannot generate further specialization requests.
+
+[generics.watt](../examples/types/generics.watt) builds two pair layouts and shares an integer function between two exports. [points.watt](../examples/types/points.watt) specializes one field read for two records. The same `$x` field uses `f64.load` at offsets 0 and 8.
+
+## Access a record
+
+[records.watt](../examples/types/records.watt) stores two people in 32 bytes starting at address 64.
+
+```watt
+(record $Person (field $id i32) (field $age i32) (field $salary i64))
+```
+
+| Field | Offset | Bytes |
+| --- | ---: | ---: |
+| `$id` | 0 | 4 |
+| `$age` | 4 | 4 |
+| `$salary` | 8 | 8 |
+
+Fields use natural alignment and little-endian storage. The largest field determines the record alignment. The compiler rounds the total size up to that alignment. `sizeof $Person`, `alignof $Person` and `offsetof $Person $salary` emit the constants 16, 8 and 8.
+
+```watt
+(with-object $people $Person 64 32 (result i32)
+  (record.get $Person $age (object.at $people 16)))
+```
+
+The two numbers after the type are the base address and length in bytes. This block borrows existing memory. It reads the second person's age at address 84. Use `record.set` with an address followed by the field value to write.
+
+- The range must fit the initial memory. The compiler checks the exclusive end in 64 bits and rejects address wrap with `ADDRESS_OVERFLOW`.
+- `object.at` takes a literal byte offset. `object.addr` takes an unsigned `i32` from the stack. The entire record must fit. A known invalid offset fails with `OBJECT_BOUNDS`. For a dynamic offset, Wasm checks the offset against the length minus the record size before adding the base. An invalid offset traps before access.
+- A borrow lives inside its block. An address cannot escape through a local, function, result or branch. Using a name after the block fails with `INVALID_LIFETIME`. The backing pages stay live because memory32 cannot shrink in this profile.
+- `readonly $Person` converts a writable view to a read-only view. Writing through it or to a read-only field fails with `READONLY_WRITE`. Other views, raw WAT stores and the host can still change the bytes. These checks cover typed operations. Ordinary memory instructions retain Wasm semantics.
+
+## Keep the original value
+
+[immutable.watt](../examples/types/immutable.watt) captures runtime scalars in immutable sequences.
+
+```watt
+(value $original i32 (i32.const 1) (i32.const 2))
+(append $extended $original (i32.const 3))
+```
+
+Put bindings after function declarations and tests, before instructions. Each folded initializer runs once. `value.get $extended 2` returns 3 and `value.len $original` still returns 2. Indices start at zero and must be literals.
+
+Each new element occupies a private local. Appending shares the original prefix. Neither source local indices nor memory aliases can mutate these slots. The independent check reads back both sequences after changing the input parameter.
+
+## Limits
+
+The [guest limits](README.md#limits-and-host-boundary) also apply to [typed CLI projects](seed.md#typed-projects). Up to 122 semantic declarations share a build. A template accepts up to 16 parameters. Copies use the token arena and generated code shares the ordinary section limits. A function can declare 512 sequence bindings. The compiler limits the combined local count, including private slots, to 8,192 when adding sequences.
+
+Run `cargo test --locked` and `scripts/compat.sh` after building the CLI. They check the [negative cases](../tests/types-invalid.txt), compare compiler outputs and verify results in Wasmtime and Node. See the [reproduction guide](compatibility.md#reproduce-the-comparison) for prerequisites.

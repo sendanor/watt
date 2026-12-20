@@ -864,3 +864,171 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
         assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");
     }
 }
+
+#[test]
+fn semantic_types_are_checked_before_erasure() {
+    let p = Project::new("types");
+    p.seed();
+    p.put(
+        "interfaces.watt",
+        include_str!("../examples/types/interfaces.watt"),
+    );
+    for (name, source) in [
+        ("identity", include_str!("../examples/types/identity.watt")),
+        ("branches", include_str!("../examples/types/branches.watt")),
+        ("records", include_str!("../examples/types/records.watt")),
+        ("generics", include_str!("../examples/types/generics.watt")),
+        (
+            "immutable",
+            include_str!("../examples/types/immutable.watt"),
+        ),
+        ("link", include_str!("../examples/types/link.watt")),
+    ] {
+        p.put("example.watt", source);
+        p.cli(&["build", "example.watt", "-o", "seed.wasm"], 0);
+        p.guest("c1.wasm", &["build", "example.watt", "-o", "guest.wasm"], 0);
+        assert_eq!(p.read("seed.wasm"), p.read("guest.wasm"), "{name}");
+        p.cli(
+            &["test", "--emit-wasm", "example.watt", "-o", "tests.wasm"],
+            0,
+        );
+        p.cli(&["test", "tests.wasm", "--target", "guest.wasm"], 0);
+    }
+    // A module may have the same name as a private build artifact.
+    p.put(
+        "compiler.wasm",
+        include_str!("../examples/types/points.watt"),
+    );
+    p.cli(&["build", "compiler.wasm", "-o", "out.wasm"], 0);
+    p.put("out.wasm", "original");
+    for line in include_str!("types-invalid.txt").lines() {
+        let (diagnostic, source) = line.split_once(' ').unwrap();
+        p.put("invalid.watt", source);
+        let log = p.cli(&["build", "invalid.watt", "-o", "out.wasm"], 2);
+        assert!(log.contains(diagnostic), "{line}: {log}");
+        assert_eq!(p.read("out.wasm"), b"original");
+    }
+}
+
+#[test]
+fn typed_dependencies_share_the_workspace_boundary() {
+    let p = Project::new("types-import");
+    p.put(
+        "lib.watt",
+        r#"(module (distinct $Id i32)
+            (func (export "accept") (param $Id))
+            (func (export "answer") (result i32) i32.const 42))"#,
+    );
+    // Both paths resolve to the same module. The isolated type-only
+    // dependency must not leave the distinct type in the runtime namespace.
+    p.put(
+        "src/main.watt",
+        r#"(module
+        (import-source "../lib.watt" "answer" (type $T (func (result i32))))
+        (import-source "../lib.watt" "answer" (func $answer (type $T)))
+        (func (export "main") (result i32) call $answer))"#,
+    );
+    assert_eq!(p.cli(&["run", "src/main.watt"], 0), "42\n");
+    for path in ["../lib.watt", "/lib.watt", "missing.watt"] {
+        p.put(
+            "bad.watt",
+            &format!(
+                r#"(module (alias $I i32)
+            (import-source "{path}" "answer" (func $answer (result $I))))"#
+            ),
+        );
+        p.cli(&["check", "bad.watt"], 2);
+    }
+    p.put(
+        "bad.watt",
+        r#"(module (distinct $Id i32)
+        (import-source "lib.watt" "accept" (func $accept (param $Id))))"#,
+    );
+    p.cli(&["check", "bad.watt"], 2);
+}
+
+#[test]
+fn nominal_identity_erases_to_a_plain_integer() {
+    let p = Project::new("types-abi");
+    p.put(
+        "typed.watt",
+        r#"(module (distinct $Id i32)
+        (func (export "id") (param $Id) (result $Id) local.get 0))"#,
+    );
+    p.put(
+        "plain.wat",
+        r#"(module (func (export "id") (param i32) (result i32) local.get 0))"#,
+    );
+    p.seed();
+    p.cli(&["build", "typed.watt", "-o", "typed.wasm"], 0);
+    p.guest("c1.wasm", &["build", "plain.wat", "-o", "plain.wasm"], 0);
+    assert_eq!(p.read("typed.wasm"), p.read("plain.wasm"));
+
+    p.put(
+        "specialized.watt",
+        r#"(module
+        (generic $id (param $T scalar)
+          (func $id (param $T) (result $T)
+            (test (args 1) (expect 1))
+            (test (args 2) (expect 2))
+            local.get 0))
+        (specialize $a $id i32)
+        (specialize $b $id i64)
+        (export "left" (func $a))
+        (export "right" (func $b)))"#,
+    );
+    p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "specialized.watt",
+            "-o",
+            "suite.wasm",
+            "--report",
+            "tests.json",
+        ],
+        0,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&p.read("tests.json")).unwrap();
+    let cases = report["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    assert_eq!(cases[0]["span"], cases[2]["span"]);
+    assert_eq!(cases[1]["span"], cases[3]["span"]);
+    assert_eq!(cases[0]["result"], "i32");
+    assert_eq!(cases[2]["result"], "i64");
+}
+
+#[test]
+fn typed_build_propagates_resource_limits_without_truncating_output() {
+    let p = Project::new("types-limits");
+    // Long common prefixes make duplicate-name checks expensive enough to
+    // exhaust command fuel while the file remains inside the source quota.
+    let mut source = String::from("(module (alias $I i32)");
+    for i in 0..4096 {
+        source.push_str(&format!("(func $function{i:04})"));
+    }
+    source.push(')');
+    p.put("large.watt", &source);
+    p.put("keep.wasm", "original");
+    let log = p.cli(&["build", "large.watt", "-o", "keep.wasm"], 2);
+    assert!(log.contains("fuel"), "{log}");
+    assert_eq!(p.read("keep.wasm"), b"original");
+}
+
+#[test]
+fn typed_project_leaves_room_for_the_compiler_or_fails_before_linking() {
+    // The entry and its dependencies fill the RAM disk's 1,024 slots.
+    // The CLI must report the quota error without overwriting any input.
+    let p = Project::new("types-full");
+    let mut entry = String::from("(module (alias $I i32)");
+    for i in 0..1023 {
+        p.put(&format!("{i}.watt"), r#"(module (func (export "f")))"#);
+        entry.push_str(&format!(r#"(import-source "{i}.watt" "f" (func $f{i}))"#));
+    }
+    entry.push(')');
+    p.put("main.watt", &entry);
+    let log = p.cli(&["build", "main.watt", "-o", "out.wasm"], 2);
+    assert!(log.contains("disk entry limit"), "{log}");
+    assert!(!p.0.join("out.wasm").exists());
+    assert_eq!(p.read("main.watt"), entry.as_bytes());
+}

@@ -155,7 +155,7 @@ pub struct Report {
     generator: String,
     suite_sha256: String,
     implementation_sha256: String,
-    tests: Vec<Case>,
+    pub(crate) tests: Vec<Case>,
 }
 
 impl Report {

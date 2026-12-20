@@ -39,6 +39,12 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the
 
 The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
+## Typed WATT
+
+The CLI and C3 share the [MVP 4 checker](types.md). It checks semantic types and structural interfaces before emitting Wasm. It specializes generic functions and records, checks lexical memory views and lowers immutable sequences to private locals. The [examples](../examples/types) use these extensions.
+
+The compatibility script compares typed suites, executes both builds under Node and checks memory bytes, offsets, traps, specialization reuse and immutable values. C3 must diagnose each [invalid typed input](../tests/types-invalid.txt) without replacing the existing output. CLI tests check the same failures and compare an erased identity function with its plain WAT equivalent byte for byte.
+
 ## Local bindings
 
 The [module model](https://watt-lang.jheusala.chatgpt.site/docs/modules) separates local source lookup from runtime imports. The shared type-only form below is a project convention. It checks a named function export and introduces a local WAT function type.

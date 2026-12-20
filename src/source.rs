@@ -148,7 +148,7 @@ fn blank(bytes: &mut [u8]) {
     }
 }
 
-pub fn parse(source: &str) -> Result<Source> {
+fn module(source: &str) -> Result<Form<'_>> {
     let tokens = Lexer::new(source)
         .iter(0)
         .filter(|t| {
@@ -169,6 +169,68 @@ pub fn parse(source: &str) -> Result<Source> {
         "expected one text (module ...)"
     );
 
+    Ok(module)
+}
+
+// A semantic signature must survive until all source imports have been
+// resolved. Restart at the entry if a dependency requests the typed frontend.
+#[derive(Debug)]
+pub struct Typed;
+
+impl fmt::Display for Typed {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("checking typed WATT sources")
+    }
+}
+
+pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
+    let mut paths = Vec::new();
+    let mut tests = false;
+    let module = module(source)?;
+    let specializations = module
+        .children
+        .iter()
+        .filter(|f| f.head() == "specialize")
+        .filter_map(|f| f.children.get(2).map(|name| name.text))
+        .collect::<std::collections::BTreeSet<_>>();
+    for field in &module.children {
+        if field.head() == "import-source" {
+            paths.push(
+                field
+                    .children
+                    .get(1)
+                    .context("missing import path")?
+                    .string()?,
+            );
+        }
+        let has_tests = |f: &Form<'_>| {
+            f.head() == "func" && f.children.iter().any(|item| item.head() == "test")
+        };
+        tests |= has_tests(field)
+            || field.head() == "generic"
+                && field
+                    .children
+                    .get(1)
+                    .is_some_and(|id| specializations.contains(id.text))
+                && field.children.iter().any(has_tests);
+    }
+    Ok((paths, tests))
+}
+
+pub fn parse(source: &str) -> Result<Source> {
+    let module = module(source)?;
+    if module.children.iter().any(|field| {
+        matches!(
+            field.head(),
+            "alias" | "distinct" | "interface" | "record" | "generic" | "specialize" | "implements"
+        ) || field.head() == "func"
+            && field
+                .children
+                .iter()
+                .any(|f| matches!(f.head(), "value" | "append"))
+    }) {
+        return Err(anyhow::anyhow!(Typed));
+    }
     let mut tests = Vec::new();
     let mut imports = BTreeMap::new();
     let mut type_imports = Vec::new();

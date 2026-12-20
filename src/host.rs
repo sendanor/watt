@@ -1,6 +1,7 @@
 //! Only explicit command invocations receive WASI capabilities.
 use crate::{compiler::validate, disk::Disk, disk_wasi::Mount};
 use anyhow::{bail, ensure, Context, Result};
+use std::path::Path;
 use wasmtime::{
     Config, Engine, ExternType, FuncType, Instance, Module, Store, StoreLimits, StoreLimitsBuilder,
 };
@@ -133,6 +134,61 @@ pub fn command(
         }
     }
     Ok(status)
+}
+
+// Assemble the trusted compiler source with the seed assembler. Its own
+// source uses only WAT, so the first build needs no prior compiler binary.
+pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compiler::Build> {
+    // Reserve private filenames without replacing a source file.
+    let mut prefix = String::new();
+    while ["compiler.wasm", "module.wasm", "tests.wasm", "tests.json"]
+        .iter()
+        .any(|file| {
+            disk.conflicts(&format!("{prefix}{file}")) || disk.exists(&format!("{prefix}{file}"))
+        })
+    {
+        prefix.push('_');
+    }
+    let executable = format!("{prefix}compiler.wasm");
+    let output = format!("{prefix}module.wasm");
+    let suite = format!("{prefix}tests.wasm");
+    let report = format!("{prefix}tests.json");
+    disk.insert(
+        &executable,
+        wat::parse_str(include_str!("../bootstrap/compiler.watt"))?,
+    )?;
+    let run = |disk, args: &[&str]| -> Result<Disk> {
+        let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let (status, mount) = execute(
+            Path::new(&executable),
+            &args,
+            Workspace::Image(disk),
+            Role::Plain,
+        )?;
+        ensure!(status == 0, "typed compilation failed");
+        Ok(mount.context("missing compiler disk")?.disk)
+    };
+    disk = run(disk, &["build", source, "-o", &output])?;
+    let wasm = disk.get(&output)?.to_vec();
+    validate(&wasm)?;
+    let tests = if cases {
+        disk = run(
+            disk,
+            &[
+                "test",
+                "--emit-wasm",
+                source,
+                "-o",
+                &suite,
+                "--report",
+                &report,
+            ],
+        )?;
+        serde_json::from_slice::<crate::suite::Report>(disk.get(&report)?)?.tests
+    } else {
+        Vec::new()
+    };
+    Ok(crate::compiler::Build { wasm, tests })
 }
 
 fn execute(

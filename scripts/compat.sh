@@ -6,7 +6,7 @@ watt=${WATT:-target/debug/watt}
 mkdir -p target
 work=$(mktemp -d target/compat.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
-cp examples/compat/* bootstrap/compiler.watt "$work/"
+cp examples/compat/* examples/types/* bootstrap/compiler.watt "$work/"
 node scripts/scalars.cjs > "$work/scalars.wat"
 echo "Reference assembler: WABT $(wat2wasm --version)"
 guest() {
@@ -28,7 +28,7 @@ for src in "$work"/*.wat "$work"/*.watt; do
     "$watt" build "$src" -o "$work/c0-$name.wasm"
     guest c3 build "$file" -o "c3-$name.wasm"
 done
-for name in aliases bindings linked-pair report type-only; do
+for name in aliases bindings linked-pair report type-only branches identity records generics immutable link; do
     "$watt" test --emit-wasm "$work/$name.watt" -o "$work/c0-$name-tests.wasm" --report "$work/c0-$name.json"
     guest c3 test --emit-wasm "$name.watt" -o "c3-$name-tests.wasm" --report "c3-$name.json"
 done

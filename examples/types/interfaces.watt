@@ -1,0 +1,10 @@
+(module
+  (interface $Reader (func $read (param i32 i32) (result i32)))
+  (implements $Reader)
+  (interface $Point (field $x (readonly f64)) (field $y f64))
+  (record $A (field $x f64) (field $y f64))
+  (record $B (field $y f64) (field $x (readonly f64)))
+  (implements $Point $A)
+  (implements $Point $B)
+  (func $read (param i32 i32) (result i32) local.get 0)
+  (export "read" (func $read)))

@@ -68,6 +68,12 @@ Edit ordinary files under `my-disk/files/` between runs. Git can track the entir
 
 Run `watt run --shell --disk my-disk shell.wasm --` to read commands from stdin. Finish with `exit` or EOF to publish the session. A failed command discards session writes. Grant the loader only to a trusted shell. See the [commands, disk formats, host ABI and limits](mvp2.md).
 
+## Typed projects
+
+The CLI builds plain WAT and the bootstrap compiler with the Rust seed. If any reachable source needs [semantic checking](types.md), the CLI assembles the embedded WATT compiler with the seed assembler. It passes the entire source graph to that compiler on a private RAM disk. This preserves semantic signatures through linking. No generated compiler binary or network access is required.
+
+The RAM disk contains only reachable source files and private build artifacts. The CLI rejects workspace escapes and dependency paths that resolve through symlinks. The host validates the resulting Wasm. When the entry has tests, the CLI reads the guest's case metadata and emits its own suite and report.
+
 ## C0 profile
 
 - **Source** — One UTF-8 text module per file. Use explicit WAT signatures. The lexer handles line comments, nested block comments and string escapes. Parenthesis nesting is limited to 256 levels.

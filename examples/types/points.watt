@@ -1,0 +1,13 @@
+(module
+  (memory (export "memory") 1)
+  (interface $Point (field $x (readonly f64)) (field $y f64))
+  (record $A (field $x f64) (field $y f64))
+  (record $B (field $y f64) (field $x (readonly f64)))
+  (generic $readX (param $T $Point)
+    (func $readX (result f64)
+      (with-object $p $T 0 16 (result f64)
+        (record.get $T $x (object.at $p 0)))))
+  (specialize $readA $readX $A)
+  (specialize $readB $readX $B)
+  (export "readA" (func $readA))
+  (export "readB" (func $readB)))

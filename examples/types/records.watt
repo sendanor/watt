@@ -1,0 +1,11 @@
+(module
+  (memory (export "memory") 1)
+  (record $Person (field $id i32) (field $age i32) (field $salary i64))
+  (func (export "size") (result i32) (test (args) (expect 16)) sizeof $Person)
+  (func (export "alignment") (result i32) (test (args) (expect 8)) alignof $Person)
+  (func (export "salary") (result i32) (test (args) (expect 8)) offsetof $Person $salary)
+  (func (export "age") (param $offset i32) (result i32)
+    (test (args 16) (expect 42))
+    (with-object $people $Person 64 32 (result i32)
+      (record.set $Person $age (object.addr $people (local.get $offset)) (i32.const 42))
+      (record.get $Person $age (readonly $Person (object.addr $people (local.get $offset)))))))

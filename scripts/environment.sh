@@ -14,10 +14,11 @@ else
 fi
 (cd "$work" && sha256sum seed.wasm) > "$work/inputs.sha256"
 sha256sum bootstrap/*.watt examples/hello-wasi.wat examples/square/square.watt examples/square/bad.wat \
-    examples/link/src/main.watt examples/link/lib/math.watt >> "$work/inputs.sha256"
+    examples/link/src/main.watt examples/link/lib/math.watt examples/types/records.watt >> "$work/inputs.sha256"
 
 seed_disk() {
     WATT_SEED="$work/seed.wasm" WATT="$watt" scripts/workspace.sh "$@"
+    "$watt" disk put "$disk" records.watt examples/types/records.watt
 }
 shell() {
     PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
@@ -35,6 +36,7 @@ build tools.watt rebuilt-tools.wasm
 cp square.watt copy.watt
 test copy.watt square.wasm square-tests.wasm square.json
 test src/main.watt linked.wasm linked-tests.wasm
+test records.watt records.wasm record-tests.wasm records.json
 run linked.wasm
 build hello-wasi.wat hello.wasm
 exec hello.wasm
@@ -52,6 +54,7 @@ COMMANDS
     grep -Fq '"test_square"' "$work/report.json"
     grep -Fx 'PASS test_square (1)' "$work/session"
     grep -Fx 'PASS test_main (1)' "$work/session"
+    grep -Fx 'PASS test_age (1)' "$work/session"
     grep -Fx '8' "$work/session"
     grep -Fx 'Hello world!' "$work/session"
     grep -Fx 'linked.wasm' "$work/session"
