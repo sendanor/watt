@@ -41,6 +41,8 @@ cat report.json
 
 Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
 
+Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for the CLI version. Try `generate --help` to inspect the syntax without sending a request to a provider. If you mistype a command, check the suggestion before entering it yourself.
+
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file.
 
 Run `doc` to read the open file’s documentation or `doc --format tasks` to list tasks with line and column numbers. Run `lint --strict` to check parameter and return annotations, unused named locals and redundant additions. Use `lint --style main.watt` to include functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.

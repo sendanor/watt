@@ -38,7 +38,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | Command | Effect |
 | --- | --- |
 | `[watt] --compiler FILE.wasm COMMAND` | [Try a candidate](../docs/develop-toolchain.md) for a source build, check, test or run. The next command returns to the default. |
-| `help`, `-h`, `--help` | Show shell commands on stdout and continue the session. |
+| `help [COMMAND]`, `-h`, `--help` | Show the overview or one topic. Try `help disk cat` or `build -h`. Help flags before `--` stop the command before launch. A spelling suggestion never runs a command. |
+| `--version`, `-V` | Print the WATT CLI version. |
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
 | `ls [DIR]` | List immediate children with a trailing slash for directories. |

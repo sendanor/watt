@@ -66,11 +66,9 @@
   (data (i32.const 4320) "exit\00")
   (data (i32.const 4330) "help\00")
   (data (i32.const 4340) "usage: type help to list commands. Check the command and its arguments.\0a\00")
-  (data (i32.const 4480) "-h\00")
-  (data (i32.const 4490) "--help\00")
   (data (i32.const 4550) "--report\00")
   ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--format markdown|tasks] [--strict]\0a  lint [FILE] [--style | --format markdown|tasks] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--format markdown|tasks] [--strict]\0a  lint [FILE] [--style | --format markdown|tasks] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 6040) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -83,7 +81,6 @@
   ;; Double NUL terminates each command table. Host extensions never fall
   ;; through to exec. A host may refuse any capability it does not offer.
   (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00repl\00index\00explain\00generate\00optimize\00ask\00model\00models\00\00")
-  (data (i32.const 6500) "query\00review\00patch\00tool\00expand\00lsp\00prove\00verify\00bench\00profile\00\00")
   (data (i32.const 6700) "source.wasm\00")
   (data (i32.const 6720) "fmt\00")
   (data (i32.const 6730) "lint\00")
@@ -161,6 +158,179 @@
   (func $usage
     (call $message (i32.const 2) (i32.const 4340))
     (call $exit (i32.const 2)))
+
+  ;; Help text starts after the line buffer. Bytes 11776..11839 hold
+  ;; "disk " and a bounded subcommand. Only trusted topics are printed.
+  (data (i32.const 11840) "--version\00-V\00\00")
+  (data (i32.const 11856) "watt 0.1.0\0a\00")
+  (data (i32.const 11872) "-h\00--help\00\00")
+  (data (i32.const 11888) "--\00")
+  (data (i32.const 11900) "disk\00")
+  (data (i32.const 11776) "disk ")
+  (data (i32.const 11920) "Unknown command. Did you mean 'watt \00")
+  (data (i32.const 11968) "'? Run 'watt help' for usage.\0a\00")
+  (data (i32.const 12016) "Unknown command. Run 'watt help' for usage.\0a\00")
+  (data (i32.const 12080) "Usage\0a  watt \00")
+  (data (i32.const 12112) "\0a\0aThis command requires the native CLI. Run 'watt help \00")
+  (data (i32.const 12192) "' there for options.\0a\00")
+  ;; Each entry is a NUL-terminated command followed by its usage
+  ;; suffix, notes and example. An empty command ends the table.
+  (data (i32.const 12288)
+    "library\00 orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export | install PATH [--disk /home]\0a\0aInstall a file or tree under /home. Existing files are never replaced.\0a\0aExample\0a  watt library install watt/examples/link\0a\00"
+    "check\00 [SOURCE] | SUITE.wasm TARGET.wasm\0a\0aCheck source on a temporary disk or run a suite against a module.\0a\0aExample\0a  watt check main.watt\0a\00"
+    "build\00 [SOURCE] [-o OUT.wasm]\0a\0aCompile without test cases. The default output is out.wasm.\0a\0aExample\0a  watt build main.watt -o app.wasm\0a\00"
+    "run\00 [SOURCE|MODULE.wasm] [--invoke] [EXPORT] [ARGS...]\0a\0aRun a scalar export. The default is main. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
+    "test\00 [SOURCE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a\0aRun tests. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
+    "doc\00 [FILE] [--format markdown|tasks] [--strict]\0a\0aRead documentation or list source tasks. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
+    "lint\00 [FILE] [--style | --format markdown|tasks] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
+    "fmt\00 [FILE] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
+    "repl\00 EXPR\0a\0aEvaluate an i32 expression when the host permits it.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
+    "disk\00 list | cat FILE\0a\0aInspect the mounted disk in Studio. Creating and mounting disks requires the native CLI.\0a\0aExample\0a  watt disk list\0a\00"
+    "disk list\00\0a\0aList workspace files in Studio.\0a\0aExample\0a  watt disk list\0a\00"
+    "disk cat\00 FILE\0a\0aRead one source file in Studio.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
+    "explain\00 [FILE] [--lines N-M] [--question TEXT]\0a\0aSend the selected code to the configured provider without modifying it.\0a\0aExample\0a  watt explain main.watt --lines 2-5\0a\00"
+    "index\00 [FILE...]\0a\0aInspect source files using the host index.\0a\0aExample\0a  watt index main.watt\0a\00"
+    "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aAsk the configured provider for a new program. Choose an unused path.\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
+    "optimize\00 [FILE] [--suite FILE]\0a\0aAsk the configured provider for a tested candidate.\0a\0aExample\0a  watt optimize main.watt\0a\00"
+    "help\00 [COMMAND]\0a\0aShow help without executing a command. Flags after -- belong to the child.\0a\0aExample\0a  watt help run\0a\00"
+    "exec\00 COMMAND.wasm [ARGS...]\0a\0aRun a WASI command when the host permits it.\0a\0aExample\0a  watt exec hello.wasm\0a\00"
+    "pwd\00\0a\0aPrint the current directory.\0a\00"
+    "cd\00 [DIR]\0a\0aChange directory. The default is /home.\0a\00"
+    "ls\00 [DIR]\0a\0aList files and directories.\0a\00"
+    "mkdir\00 DIR\0a\0aCreate a directory.\0a\00"
+    "rmdir\00 DIR\0a\0aRemove an empty directory.\0a\00"
+    "cp\00 SRC DST\0a\0aCopy a file on the mounted disk.\0a\00"
+    "cat\00 PATH\0a\0aPrint file contents.\0a\00"
+    "open\00 FILE\0a\0aOpen a source file in Studio.\0a\00"
+    "new\00 FILE\0a\0aCreate a source file in Studio.\0a\00"
+    "mv\00 FROM TO\0a\0aRename a file in Studio.\0a\00"
+    "rm\00 FILE\0a\0aRemove a file in Studio after confirmation.\0a\00"
+    "clear\00\0a\0aClear the Studio terminal.\0a\00"
+    "ask\00 TEXT\0a\0aSend a question to the configured provider.\0a\00"
+    "models\00\0a\0aList configured provider models.\0a\00"
+    "model\00 [ID]\0a\0aShow or change the selected model.\0a\00"
+    "exit\00\0a\0aEnd the shell session.\0a\00"
+    "disk create\00\00"
+    "disk put\00\00"
+    "disk snapshot\00\00"
+    "query\00\00"
+    "review\00\00"
+    "patch\00\00"
+    "tool\00\00"
+    "expand\00\00"
+    "lsp\00\00"
+    "prove\00\00"
+    "verify\00\00"
+    "bench\00\00"
+    "profile\00\00"
+    "\00")
+
+  ;; Compare a possible typo with an ASCII command. Allow one missing,
+  ;; extra or substituted byte, or one adjacent swap. Suggestions are
+  ;; printed only and never become arguments to the dispatcher.
+  (func $similar (param $a i32) (param $b i32) (result i32) (local $x i32) (local $y i32)
+    (loop $prefix
+      (local.set $x (i32.load8_u (local.get $a)))
+      (local.set $y (i32.load8_u (local.get $b)))
+      (if (i32.eq (local.get $x) (local.get $y))
+        (then
+          (if (i32.eqz (local.get $x)) (then (return (i32.const 0))))
+          (local.set $a (i32.add (local.get $a) (i32.const 1)))
+          (local.set $b (i32.add (local.get $b) (i32.const 1)))
+          (br $prefix))))
+    (if (i32.gt_u (local.get $x) (i32.const 127)) (then (return (i32.const 0))))
+    (if (local.get $x)
+      (then (if (call $same (i32.add (local.get $a) (i32.const 1)) (local.get $b)) (then (return (i32.const 1))))))
+    (if (local.get $y)
+      (then (if (call $same (local.get $a) (i32.add (local.get $b) (i32.const 1))) (then (return (i32.const 1))))))
+    (if (i32.or (i32.eqz (local.get $x)) (i32.eqz (local.get $y))) (then (return (i32.const 0))))
+    (if (call $same (i32.add (local.get $a) (i32.const 1)) (i32.add (local.get $b) (i32.const 1)))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.ne (i32.load8_u offset=1 (local.get $a)) (local.get $y))
+        (i32.ne (i32.load8_u offset=1 (local.get $b)) (local.get $x)))
+      (then (return (i32.const 0))))
+    (call $same (i32.add (local.get $a) (i32.const 2)) (i32.add (local.get $b) (i32.const 2))))
+
+  ;; Advance past a NUL-terminated string in the help table.
+  (func $after (param $p i32) (result i32)
+    (i32.add (local.get $p) (i32.add (call $len (local.get $p)) (i32.const 1))))
+
+  ;; Resolve an exact topic before offering the first spelling suggestion.
+  ;; Empty usage text identifies a native-only command.
+  (func $topic (param $name i32) (param $show i32)
+    (local $p i32) (local $body i32) (local $hint i32)
+    (local.set $p (i32.const 12288))
+    (loop $more
+      (local.set $body (call $after (local.get $p)))
+      (if (call $same (local.get $name) (local.get $p))
+        (then
+          (if (i32.eqz (local.get $show))
+            (then
+              (if (i32.load8_u (local.get $body)) (then (return)))
+              (call $message (i32.const 2) (i32.const 6190))
+              (call $exit (i32.const 2))))
+          (call $message (i32.const 1) (i32.const 12080))
+          (call $message (i32.const 1) (local.get $p))
+          (if (i32.load8_u (local.get $body))
+            (then (call $message (i32.const 1) (local.get $body)))
+            (else
+              (call $message (i32.const 1) (i32.const 12112))
+              (call $message (i32.const 1) (local.get $p))
+              (call $message (i32.const 1) (i32.const 12192))))
+          (return)))
+      (if (i32.eqz (local.get $hint))
+        (then (if (call $similar (local.get $name) (local.get $p)) (then (local.set $hint (local.get $p))))))
+      (local.set $p (call $after (local.get $body)))
+      (br_if $more (i32.load8_u (local.get $p))))
+    (if (local.get $hint)
+      (then
+        (call $message (i32.const 2) (i32.const 11920))
+        (call $message (i32.const 2) (local.get $hint))
+        (call $message (i32.const 2) (i32.const 11968)))
+      (else (call $message (i32.const 2) (i32.const 12016))))
+    (call $exit (i32.const 2)))
+
+  ;; Stop at -- so a child can use its own help flags.
+  (func $help_flag (param $count i32) (param $args i32) (result i32) (local $arg i32)
+    (loop $more
+      (local.set $arg (i32.load (local.get $args)))
+      (if (call $same (local.get $arg) (i32.const 11888)) (then (return (i32.const 0))))
+      (if (call $listed (local.get $arg) (i32.const 11872)) (then (return (i32.const 1))))
+      (local.set $args (i32.add (local.get $args) (i32.const 4)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br_if $more (local.get $count)))
+    i32.const 0)
+
+  ;; Resolve version and help without granting disk or launch capabilities.
+  ;; An explicit help prefix consumes one word before disk subcommand lookup.
+  (func $inform (param $count i32) (param $args i32) (result i32)
+    (local $name i32) (local $show i32) (local $sub i32) (local $n i32)
+    (if (local.get $count)
+      (then
+        (local.set $name (i32.load (local.get $args)))
+        (if (call $listed (local.get $name) (i32.const 11840))
+          (then (call $message (i32.const 1) (i32.const 11856)) (return (i32.const 1))))
+        (if (i32.or (call $same (local.get $name) (i32.const 4330)) (call $listed (local.get $name) (i32.const 11872)))
+          (then
+            (local.set $show (i32.const 1))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+            (local.set $args (i32.add (local.get $args) (i32.const 4))))
+          (else (local.set $show (call $help_flag (local.get $count) (local.get $args)))))))
+    (if (i32.eqz (local.get $count))
+      (then (call $message (i32.const 1) (i32.const 4600)) (return (i32.const 1))))
+    (local.set $name (i32.load (local.get $args)))
+    (if (i32.and (call $same (local.get $name) (i32.const 11900)) (i32.gt_u (local.get $count) (i32.const 1)))
+      (then
+        (local.set $sub (i32.load offset=4 (local.get $args)))
+        (if (i32.ne (i32.load8_u (local.get $sub)) (i32.const 45))
+          (then
+            (local.set $n (i32.add (call $len (local.get $sub)) (i32.const 1)))
+            (if (i32.gt_u (local.get $n) (i32.const 59)) (then (call $usage)))
+            (memory.copy (i32.const 11781) (local.get $sub) (local.get $n))
+            (local.set $name (i32.const 11776))))))
+    (if (i32.or (local.get $show) (i32.eq (local.get $name) (i32.const 11776)))
+      (then (call $topic (local.get $name) (local.get $show))))
+    local.get $show)
 
   ;; A source run builds in a temporary snapshot. Replace its argument
   ;; with the temporary module without changing the export arguments.
@@ -257,16 +427,9 @@
         (global.set $compile-mode (i32.const 8))
         (local.set $argc (i32.sub (local.get $argc) (i32.const 2)))
         (local.set $argv (i32.add (local.get $argv) (i32.const 8)))))
+    (if (call $inform (local.get $argc) (local.get $argv)) (then (return)))
     (local.set $command (i32.load (local.get $argv)))
     (local.set $operands (i32.add (local.get $argv) (i32.const 4)))
-    (if (i32.or (i32.eqz (local.get $argc))
-        (i32.or (call $same (local.get $command) (i32.const 4330))
-          (i32.or (call $same (local.get $command) (i32.const 4480)) (call $same (local.get $command) (i32.const 4490)))))
-      (then (call $message (i32.const 1) (i32.const 4600)) (return)))
-    (if (i32.gt_u (local.get $argc) (i32.const 1))
-      (then
-        (if (call $same (i32.load (local.get $operands)) (i32.const 4490))
-          (then (call $message (i32.const 1) (i32.const 4600)) (return)))))
     (if (i32.or (call $same (local.get $command) (i32.const 4096))
         (i32.or (call $same (local.get $command) (i32.const 4100)) (call $same (local.get $command) (i32.const 4104))))
       (then
@@ -279,10 +442,6 @@
       (then (call $invoke (i32.const 0) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $listed (local.get $command) (i32.const 6300))
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
-    (if (call $listed (local.get $command) (i32.const 6500))
-      (then
-        (call $message (i32.const 2) (i32.const 6190))
-        (call $exit (i32.const 2))))
     (if (i32.or (call $same (local.get $command) (i32.const 6720))
         (i32.or (call $same (local.get $command) (i32.const 6730))
           (call $same (local.get $command) (i32.const 6800))))
@@ -330,6 +489,7 @@
         (call $test (local.get $src) (i32.load offset=4 (local.get $operands))
           (i32.load offset=8 (local.get $operands)) (i32.load offset=12 (local.get $operands)))
         (return)))
+    (call $topic (local.get $command) (i32.const 0))
     (call $usage))
 
   ;; Consume a byte at a time so an exec command can inherit unread stdin.

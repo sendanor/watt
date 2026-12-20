@@ -221,7 +221,10 @@ fn command_names_are_exact_and_copy_spans_multiple_buffers() {
     let bytes = "abc".repeat(22000);
     put(&p, "input", &bytes);
     for cmd in ["ca", "cats"] {
-        assert!(shell(&p, &[cmd, "input"], 2).contains("usage:"));
+        let error = shell(&p, &[cmd, "input"], 2);
+        assert!(error.contains("Unknown command. Did you mean 'watt "));
+        assert!(error.contains("Run 'watt help' for usage."));
+        assert!(!error.contains("abc"));
     }
     shell(&p, &["cp", "input", "input-copy"], 0);
     assert_eq!(shell(&p, &["cat", "input-copy"], 0), bytes);
@@ -611,6 +614,35 @@ fn guest_lint_matches_native_local_indices_columns_and_block_order() {
     shell(&p, &["lint", "main.watt", "other.watt"], 2);
     shell(&p, &["lint", "--strict", "--style", "--strict"], 2);
     shell(&p, &["fmt", "--check", "--write", "main.watt"], 2);
+}
+
+#[test]
+fn guest_help_resolves_before_running_a_command() {
+    let p = workspace("guest-help", false);
+    let version = p.cli(&["--version"], 0);
+    assert_eq!(shell(&p, &["watt", "-V"], 0), version);
+    assert_eq!(script(&p, "watt --version\n", 0), version);
+    let build = shell(&p, &["help", "build"], 0);
+    assert!(build.starts_with("Usage\n  watt build ") && build.contains("Example"));
+    assert_eq!(
+        script(&p, "build missing.watt -o out.wasm --help\n", 0),
+        build
+    );
+    assert_eq!(
+        shell(&p, &["--compiler", "absent.wasm", "build", "-h"], 0),
+        build
+    );
+    assert_eq!(shell(&p, &["-h", "build"], 0), build);
+    let disk = shell(&p, &["help", "disk", "cat"], 0);
+    assert!(disk.contains("watt disk cat FILE"));
+    assert_eq!(script(&p, "disk cat --help\n", 0), disk);
+    assert!(shell(&p, &["disk", "snapshot", "--help"], 0).contains("native CLI"));
+    assert!(shell(&p, &["disk", "lsit"], 2).contains("Did you mean 'watt disk list'?"));
+    assert!(shell(&p, &["help", "buidl"], 2).contains("Did you mean 'watt build'?"));
+    assert!(shell(&p, &["buiLd"], 2).contains("Did you mean 'watt build'?"));
+    assert!(shell(&p, &["unknown", "-h"], 2).contains("Unknown command"));
+    assert!(!shell(&p, &["exec", "absent.wasm", "--", "--help"], 2).contains("Usage"));
+    assert!(!p.cli(&["disk", "list", "dev"], 0).contains("out.wasm"));
 }
 
 #[test]

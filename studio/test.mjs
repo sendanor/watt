@@ -827,6 +827,48 @@ test("install the exact public CLI catalog atomically, including compiler source
   assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
 });
 
+test("shell help never requests a provider, saves edits or launches a tool", async () => {
+  const owner = "help";
+  const cmd = (raw) =>
+    post({ action: "shell", raw, revision: 0, dirty: true }, owner);
+  const version = JSON.parse(
+    read("Cargo.toml", "utf8").match(/^version = (".*")/m)[1],
+  );
+  for (const raw of ["watt --version", "-V"]) {
+    assert.equal((await cmd(raw)).output, "watt " + version + "\n");
+  }
+  for (const topic of [
+    "generate",
+    "explain",
+    "rm",
+    "build",
+    "disk cat",
+    "disk list",
+    "disk create",
+    "profile",
+  ]) {
+    const help = (await cmd("watt help " + topic)).output;
+    assert(help.startsWith("Usage\n  watt " + topic));
+    for (const raw of [topic + " main.watt --help", "-h " + topic]) {
+      const result = await cmd(raw);
+      assert.equal(result.output, help);
+      assert.equal(result.intent, undefined);
+      assert.equal(result.save, undefined);
+    }
+  }
+  assert.match((await cmd("disk lsit")).error, /Did you mean 'watt disk list'/);
+  assert.match(
+    (await cmd("genrate draft")).error,
+    /Did you mean 'watt generate'/,
+  );
+  assert.deepEqual((await cmd("ask -- --help")).intent, [
+    "ask",
+    "--",
+    "--help",
+  ]);
+  assert.equal((await post({ action: "workspace" }, owner)).revision, 0);
+});
+
 test("the WATT CLI parses host requests and quoted strings without invoking providers", async () => {
   const cmd = (raw) =>
     post({ action: "shell", raw, revision: 0 }, "cli-parser");

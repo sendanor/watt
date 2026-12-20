@@ -428,6 +428,25 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));
             assert_eq!(help, run(&["--help"], "", 0)?);
             assert_eq!(help, run(&["-h"], "", 0)?);
+            assert_eq!(help, run(&["watt"], "", 0)?);
+            assert_eq!(
+                run(&["-V"], "", 0)?,
+                format!("watt {}\n", env!("CARGO_PKG_VERSION")).as_bytes()
+            );
+            let topic = run(&["help", "build"], "", 0)?;
+            assert_eq!(topic, run(&["build", "demo.watt", "-h"], "", 0)?);
+            assert!(topic.starts_with(b"Usage\n  watt build "));
+            run(&["help", "disk", "create"], "", 0)?;
+            run(&["disk", "list"], "", 0)?;
+            run(&["disk", "--help"], "", 0)?;
+            run(&["disk", &"x".repeat(59)], "", 2)?;
+            run(&["help", "disk", "lsit"], "", 2)?;
+            run(&["buil"], "", 2)?;
+            run(&["builx"], "", 2)?;
+            run(&["builds"], "", 2)?;
+            run(&["hélp"], "", 2)?;
+            run(&["exec", "x", "--", "-h"], "", 0)?;
+            run(&["exit", "wrong"], "", 2)?;
             run(&["--compiler", "dev.wasm", "test", "x"], "", 0)?;
             run(&["--compiler", "dev.wasm"], "", 2)?;
             run(&["--compiler", "dev.wasm", "exec"], "", 2)?;

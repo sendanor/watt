@@ -57,7 +57,9 @@ exit
 COMMANDS
 ```
 
-Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. Type `help` in either shell for syntax. The Rust CLI still provides additional commands such as `query`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
+Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file.
+
+Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `query`, `prove` and `profile`. See [command support](studio/PORTABILITY.md).
 
 ### Check a file in either shell
 
