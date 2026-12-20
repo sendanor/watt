@@ -16,6 +16,21 @@ fi
 sha256sum bootstrap/*.watt examples/hello-wasi.wat examples/square/square.watt examples/square/bad.wat \
     examples/link/src/main.watt examples/link/lib/math.watt examples/types/records.watt examples/agent/checks.watt examples/agent/math.watt >> "$work/inputs.sha256"
 
+# Compare numeric records byte for byte, including results that would lose
+# precision if parsed through JavaScript numbers. Trap wording is host-specific.
+cat > "$work/expressions" <<'EXPRESSIONS'
+(i32.add (i32.const 5) (i32.const 3))
+i32.const -2147483648
+i64 i64.const 9223372036854775807
+f32 f32.const 0.125
+f64 f64.const -inf
+f64 f64.const nan
+:check i64 unreachable
+i32.const 7
+:quit
+EXPRESSIONS
+"$watt" repl < "$work/expressions" > "$work/reference.jsonl"
+
 seed_disk() {
     WATT_SEED="$work/seed.wasm" WATT="$watt" scripts/workspace.sh "$@"
     "$watt" disk put "$disk" checks.watt examples/agent/checks.watt
@@ -33,6 +48,8 @@ exercise() {
     cmp "$work/c2.wasm" "$work/compiler.wasm"
     "$watt" disk cat "$disk" watt.wasm > "$work/watt.wasm"
     cmp "$work/watt.wasm" "$work/shell.wasm"
+    shell repl < "$work/expressions" > "$work/guest.jsonl"
+    cmp "$work/reference.jsonl" "$work/guest.jsonl"
     test "$(PATH=/nonexistent "$watt" run --shell --disk "$disk" watt.wasm -- run square.watt --invoke square 9)" = 81
     shell <<'COMMANDS' > "$work/session"
 build compiler.watt rebuilt.wasm

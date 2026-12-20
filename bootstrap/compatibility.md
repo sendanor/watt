@@ -2,6 +2,8 @@
 
 The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://wattlang.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
 
+The [numeric REPL](source-tools.md#evaluate-a-line) accepts flat and folded instructions in the shared profile. The native CLI, virtual shell and Studio distinguish `value`, `type`, `diagnostic`, `trap` and `budget` records. Message wording and the instruction cost of a loop can differ between Wasmtime and Wasmi. Tests check the result category, numeric type and value. The guest excludes comments, strings and the native `:doc` command.
+
 ## Reproduce the comparison
 
 Build C0, then run these checks from the repository root with WABT 1.0.41 and Node.js 24 on PATH. The [offline build](seed.md#verify-and-rebuild) uses the same scripts after vendoring.
@@ -19,7 +21,7 @@ scripts/environment.sh
 - The compatibility check rebuilds C3 with an empty guest tool search path. C0, C3 and WABT compile the same nine [WAT files](../examples/compat) and one [generated module](../scripts/scalars.cjs). WABT validates the binaries with SIMD and reference types disabled. Node runs 151 scalar checks and compares results, memory, initialization, table calls and traps.
 - Node runs C3 independently and compares its output byte for byte with C3 running under Wasmtime. C0, C3 and WABT must reject the same [35 invalid modules](../tests/compat-invalid.txt) during compilation or validation.
 - For WATT inputs, Node checks import bindings, re-exports, report contents and SHA-256 digests. It runs each compiler's suites against both compilers' outputs.
-- The environment check repeats the guest rebuild and shell tests on an image and a Git-backed directory. It exercises report generation on both disks and after both restarts.
+- The environment check repeats the guest rebuild and shell tests on an image and a Git-backed directory. It compares numeric REPL records byte for byte with the native CLI and exercises report generation on both disks and after both restarts.
 
 ## Shared source profile
 

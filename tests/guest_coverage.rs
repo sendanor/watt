@@ -674,6 +674,16 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 0,
             )?;
             run(&[], "  ls", 0)?;
+            run(
+                &["repl"],
+                "i32.const 7\n:check i64 i64.const 2\nunreachable\n:quit\n",
+                0,
+            )?;
+            run(&[], "repl\nf32 f32.const 1\n:quit\npwd\n", 0)?;
+            run(&["repl", "(i32.const 2)"], "", 0)?;
+            for bad in [") (", ";;", "("] {
+                assert!(String::from_utf8(run(&["repl", bad], "", 0)?)?.contains("diagnostic"));
+            }
             run(&["ls"], "", 0)?;
             let help = run(&["help"], "", 0)?;
             assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));

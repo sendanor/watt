@@ -401,3 +401,37 @@ fn trap_expectations_belong_to_the_suite_and_match_only_the_declared_kind() {
         );
     }
 }
+
+#[test]
+fn isolated_numeric_expressions() {
+    let line = |body: &str, check| {
+        INPUT.with_borrow_mut(|input| {
+            *input = wat::parse_str(format!(r#"(module (func (export "main") {body}))"#)).unwrap()
+        });
+        let size = evaluate(check);
+        OUTPUT.with_borrow(|out| {
+            assert_eq!(size, out.len());
+            serde_json::from_str::<serde_json::Value>(out).unwrap()
+        })
+    };
+    for (body, expected) in [
+        ("(result i32) i32.const 5", "5"),
+        (
+            "(result i64) i64.const 9223372036854775807",
+            "9223372036854775807",
+        ),
+        ("(result f32) f32.const 0.25", "0.25"),
+        ("(result f64) f64.const nan", r#""nan""#),
+        ("(result f64) f64.const -inf", r#""-inf""#),
+    ] {
+        assert_eq!(line(body, false)["value"].to_string(), expected);
+    }
+    for (body, check, kind) in [
+        ("(result i64) unreachable", true, "type"),
+        ("(result i64) unreachable", false, "trap"),
+        ("(result i32) (loop br 0) unreachable", false, "budget"),
+        ("", true, "diagnostic"),
+    ] {
+        assert_eq!(line(body, check)["kind"], kind);
+    }
+}

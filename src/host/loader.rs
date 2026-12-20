@@ -115,6 +115,12 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
             );
             disk.directory_change(&path, args[0] == "mkdir")?;
         }
+        ("repl", [_]) => {} // UI mode notification. The guest owns stdin.
+        ("eval", [operation, source]) if matches!(operation.as_str(), "value" | "type") => {
+            let result = expression(disk, source, operation == "type")
+                .unwrap_or_else(super::expression::failure);
+            println!("{result}");
+        }
         ("library", ops) => {
             let workspace = Workspace::Image(disk.clone());
             let module = std::path::Path::new("library.wasm");
@@ -130,6 +136,17 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
         ),
     }
     Ok(0)
+}
+
+// Only the compiler and a single scratch file exist on this ephemeral disk.
+// No writes or inherited provider credentials can cross the boundary.
+fn expression(disk: &Disk, source: &str, check: bool) -> Result<serde_json::Value> {
+    let mut input = Disk::new(std::path::Path::new(""));
+    input.insert("compiler.wasm", disk.get("compiler.wasm")?.to_vec())?;
+    input.insert("expr.watt", source.as_bytes().to_vec())?;
+    let args = ["compiler.wasm", "build", "expr.watt", "-o", "result.wasm"].map(String::from);
+    let outputs = compile_private(&input, &args)?;
+    super::expression::run(outputs.get("result.wasm")?, check)
 }
 
 // The scalar ABI is intentionally separate from the WASI loader.

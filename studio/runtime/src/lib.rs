@@ -189,6 +189,92 @@ pub extern "C" fn output() -> *const u8 {
     OUTPUT.with_borrow(|out| out.as_ptr())
 }
 
+type Session = (
+    Store<wasmi::StoreLimits>,
+    wasmi::Instance,
+    Linker<wasmi::StoreLimits>,
+);
+
+fn fresh(
+    engine: &Engine,
+    module: &Module,
+    fuel: u64,
+) -> Result<Session, Box<dyn std::error::Error>> {
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(8 << 20)
+        .table_elements(4096)
+        .instances(2)
+        .memories(2)
+        .tables(2)
+        .build();
+    let mut store = Store::new(engine, limits);
+    store.limiter(|limits| limits);
+    store.set_fuel(fuel)?;
+    let linker = Linker::new(engine);
+    let instance = linker
+        .instantiate(&mut store, module)?
+        .ensure_no_start(&mut store)?;
+    Ok((store, instance, linker))
+}
+
+// The REPL receives a validated module, never a path or a disk handle.
+// Keep numeric JSON in Rust to avoid rounding i64 values in JavaScript.
+#[no_mangle]
+pub extern "C" fn evaluate(check: bool) -> usize {
+    use serde_json::json;
+    let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module = Module::new(&engine, bytes.as_slice())?;
+        let (mut store, instance, _) = fresh(&engine, &module, 1_000_000)?;
+        let main = instance.get_func(&store, "main").ok_or("Missing main")?;
+        let signature = main.ty(&store);
+        use wasmi::core::ValType;
+        let ty = match (signature.params(), signature.results()) {
+            ([], [ValType::I32]) => "i32",
+            ([], [ValType::I64]) => "i64",
+            ([], [ValType::F32]) => "f32",
+            ([], [ValType::F64]) => "f64",
+            _ => return Err("Expected one numeric result".into()),
+        };
+        if check {
+            return Ok(json!({"kind":"type","type":ty}));
+        }
+        let mut values = [Val::I32(0)];
+        if let Err(e) = main.call(&mut store, &[], &mut values) {
+            let kind = if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+                "budget"
+            } else {
+                "trap"
+            };
+            return Ok(json!({"kind":kind,"message":e.to_string()}));
+        }
+        let float = |n: f64| {
+            if n.is_nan() {
+                json!("nan")
+            } else if n.is_infinite() {
+                json!(n.to_string())
+            } else {
+                json!(n)
+            }
+        };
+        let value = match &values[0] {
+            Val::I32(n) => json!(n),
+            Val::I64(n) => json!(n),
+            Val::F32(n) => float(f32::from(*n).into()),
+            v => float(f64::from(v.f64().ok_or("Expected f64")?)),
+        };
+        Ok(json!({"kind":"value","type":ty,"value":value}))
+    });
+    OUTPUT.with_borrow_mut(|out| {
+        *out = result
+            .unwrap_or_else(|e| json!({"kind":"diagnostic","message":e.to_string()}))
+            .to_string();
+        out.len()
+    })
+}
+
 fn run(
     engine: &Engine,
     module: &Module,
@@ -199,23 +285,6 @@ fn run(
 ) -> Result<String, Box<dyn std::error::Error>> {
     // Reuse compiled code only. A case must never inherit globals, memory,
     // tables or suite state. Keep one fuel budget across all cases.
-    let fresh = |fuel| -> Result<_, Box<dyn std::error::Error>> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(8 << 20)
-            .table_elements(4096)
-            .instances(2)
-            .memories(2)
-            .tables(2)
-            .build();
-        let mut store = Store::new(engine, limits);
-        store.limiter(|limits| limits);
-        store.set_fuel(fuel)?;
-        let linker = Linker::new(engine);
-        let instance = linker
-            .instantiate(&mut store, module)?
-            .ensure_no_start(&mut store)?;
-        Ok((store, instance, linker))
-    };
     let mut fuel = 2_000_000;
     if let Some(tests) = suite {
         let mut lines = vec![];
@@ -224,7 +293,7 @@ fn run(
             if lines.len() >= 1024 || name.len() > 512 || !name.starts_with("test_") {
                 return Err("Invalid test suite export or limit exceeded".into());
             }
-            let (mut store, instance, mut linker) = fresh(fuel)?;
+            let (mut store, instance, mut linker) = fresh(engine, module, fuel)?;
             linker.instance(&mut store, "target", instance)?;
             let linked = linker
                 .instantiate(&mut store, tests)?
@@ -260,7 +329,7 @@ fn run(
         }
         return Ok(lines.join("\n"));
     }
-    let (mut store, instance, _) = fresh(fuel)?;
+    let (mut store, instance, _) = fresh(engine, module, fuel)?;
     let mut words = command.split_whitespace();
     let name = words.next().ok_or("Missing export")?;
     let function = instance

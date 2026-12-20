@@ -45,9 +45,14 @@ fn shell(p: &Project, args: &[&str], code: i32) -> String {
 }
 
 fn script(p: &Project, input: &str, code: i32) -> String {
+    session(p, &[], input, code)
+}
+
+fn session(p: &Project, args: &[&str], input: &str, code: i32) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
         .current_dir(&p.0)
         .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1346,4 +1351,60 @@ fn guest_numeric_suites_match_native_traps_names_and_float_bits() {
     let reference = p.cli(&["test", "typed.watt"], 0);
     assert!(reference.contains("test_choose@two"));
     assert_eq!(shell(&p, &["test", "typed.watt"], 0), reference);
+}
+
+#[test]
+fn guest_repl_is_typed_bounded_and_disposable() {
+    let p = workspace("repl", false);
+    put(&p, "expr.watt", "do not replace");
+    put(&p, "result.wasm", "do not load");
+    let before = std::fs::read(p.0.join("dev")).unwrap();
+    let input = "(i32.add (i32.const 5) (i32.const 3))
+i64 i64.const -1
+f32 f32.const 0.5
+f64 f64.const 2
+:check i64 unreachable
+unreachable
+(loop br 0) unreachable
+i64.const 3
+i32.const 0
+i32.const 1) (func $hidden
+:quit
+mkdir forbidden
+";
+    let output = session(&p, &["repl"], input, 0);
+    let rows = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 10, "{output}");
+    for (row, kind) in rows.iter().zip([
+        "value",
+        "value",
+        "value",
+        "value",
+        "type",
+        "trap",
+        "budget",
+        "diagnostic",
+        "value",
+        "diagnostic",
+    ]) {
+        assert_eq!(row["kind"], kind, "{output}");
+    }
+    assert_eq!(rows[0]["value"], 8);
+    assert_eq!(rows[1]["value"], -1);
+    assert_eq!(rows[2]["value"], 0.5);
+    assert_eq!(rows[3]["value"], 2.0);
+    assert_eq!(rows[4]["type"], "i64");
+    assert_eq!(rows[8]["value"], 0);
+    assert_eq!(
+        shell(&p, &["repl", "i32.const", "0"], 0),
+        format!("{}\n", rows[8])
+    );
+    assert_eq!(
+        script(&p, "repl\n:check i64 unreachable\n:quit\npwd\n", 0),
+        format!("{}\n/home\n", rows[4])
+    );
+    assert_eq!(std::fs::read(p.0.join("dev")).unwrap(), before);
 }

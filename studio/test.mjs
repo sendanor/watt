@@ -971,6 +971,7 @@ test("previously pinned tools retain only the original two compiler grants", () 
   assert.equal(plan("run a.watt").calls.length, 2);
   assert.equal(plan("test a.wasm --target b.watt").calls[0][1][1], "build");
   assert.equal(plan("help").calls.length, 0);
+  assert.equal(plan("repl i32.const 5").calls[0][1][0], "eval");
   const files = { "a.watt": read("examples/square/square.watt", "utf8") };
   assert.deepEqual(
     build(modules, profile, files, "a.watt", true),
@@ -1455,6 +1456,10 @@ test("owner-pinned tools self-host, stay isolated across accounts and recover in
     4,
   );
   assert.deepEqual((await local("workspace")).toolset, { folder, revision: 3 });
+  assert.equal(
+    JSON.parse((await cmd("repl :check f64 unreachable", 4)).output).type,
+    "f64",
+  );
   assert.equal((await cmd("library orgs", 4)).output, "watt  Sendanor\n");
   assert.match((await cmd("help", 4)).output, /Private CLI/);
   assert.match((await cmd("ls", 4)).output, /main.watt/);
@@ -2099,4 +2104,52 @@ test("a pinned compiler survives deleting and overwriting identical artifacts", 
   assert(stored().compiler);
   assert.match((await cmd("check bad.watt", 6)).error, /pinned compiler/);
   assert.match((await cmd("test main.watt", 6)).output, /PASS test_square/);
+});
+
+test("the WATT REPL runs one numeric expression in isolation without saving the editor", async () => {
+  const owner = "expressions";
+  const cmd = (raw) =>
+    post({ action: "shell", raw, revision: 0, dirty: true }, owner);
+  const original = await post({ action: "workspace" }, owner);
+  assert.deepEqual((await cmd("watt repl")).intent, ["repl", "enter"]);
+  for (const [expr, expected] of [
+    [
+      "(i32.add (i32.const 2) (i32.const 3))",
+      { kind: "value", type: "i32", value: 5 },
+    ],
+    ["i64 i64.const -1", { kind: "value", type: "i64", value: -1 }],
+    ["'f32 f32.const 0.125'", { kind: "value", type: "f32", value: 0.125 }],
+    ["f64 f64.const -inf", { kind: "value", type: "f64", value: "-inf" }],
+    [":check i64 unreachable", { kind: "type", type: "i64" }],
+  ]) {
+    const reply = await cmd("repl " + expr);
+    assert.equal(reply.passed, true, JSON.stringify(reply));
+    assert.deepEqual(JSON.parse(reply.output), expected);
+  }
+  assert.match(
+    (await cmd("repl i64 i64.const 9223372036854775807")).output,
+    /9223372036854775807/,
+  );
+  for (const [expr, kind] of [
+    ["i64.const 3", "diagnostic"],
+    ["i32.const 1) (func $helper", "diagnostic"],
+    ["i32.const 2 (;", "diagnostic"],
+    ["x".repeat(3501), "diagnostic"],
+    ["unreachable", "trap"],
+    ["(loop br 0) unreachable", "budget"],
+  ]) {
+    const reply = await cmd("repl " + expr);
+    assert.equal(reply.passed, false, JSON.stringify(reply));
+    assert.equal(JSON.parse(reply.output).kind, kind);
+  }
+  assert.equal(JSON.parse((await cmd("repl i32.const 0")).output).value, 0);
+  assert.deepEqual((await cmd("repl :quit")).intent, ["repl", "leave"]);
+  for (const expr of [
+    "i32.const 1\nmkdir x",
+    "i32.const 2) (func $f",
+    ":quit",
+  ]) {
+    assert((await post({ action: "repl", expr }, owner)).error);
+  }
+  assert.deepEqual(await post({ action: "workspace" }, owner), original);
 });

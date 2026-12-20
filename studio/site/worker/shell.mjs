@@ -1,4 +1,4 @@
-import { invoke } from "./wasm.mjs";
+import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
@@ -116,10 +116,17 @@ export async function shell(env, owner, body, modules) {
     }
     const { output, calls } = dispatch(modules, toolset, args, raw + "\n");
     result.output = output;
+    if (output.startsWith('{"kind":"diagnostic"')) result.passed = false;
     for (const [mode, args] of calls) {
       const kind = mode & 3;
       if (kind === 3) {
         const [op, name] = args;
+        if (op === "eval") {
+          if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          result.output = evaluate(modules, name, args[2]);
+          result.passed = ["type", "value"].includes(JSON.parse(result.output).kind);
+          return result;
+        }
         if (op === "pwd" || op === "cd") {
           requireInput(args.length <= (op === "pwd" ? 1 : 2), "Expected one directory.");
           const next = op === "pwd" ? cwd : name ? directory(disk, cwd, name) : "";

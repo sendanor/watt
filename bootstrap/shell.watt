@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--format markdown|tasks] [--strict]\0a  lint [FILE] [--style | --format markdown|tasks] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--format markdown|tasks] [--strict]\0a  lint [FILE] [--style | --format markdown|tasks] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -90,7 +90,7 @@
   (data (i32.const 6190) "requires the native CLI\0a\00")
   ;; Double NUL terminates each command table. Host extensions never fall
   ;; through to exec. A host may refuse any capability it does not offer.
-  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00repl\00index\00explain\00generate\00optimize\00ask\00model\00models\00\00")
+  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00index\00explain\00generate\00optimize\00ask\00model\00models\00\00")
   (data (i32.const 6700) "source.wasm\00")
   (data (i32.const 6720) "fmt\00")
   (data (i32.const 6730) "lint\00")
@@ -353,7 +353,7 @@
     "doc\00 [FILE] [--format markdown|tasks] [--strict]\0a\0aRead documentation or list source tasks. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
     "lint\00 [FILE] [--style | --format markdown|tasks] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
     "fmt\00 [FILE] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
-    "repl\00 EXPR\0a\0aEvaluate an i32 expression when the host permits it.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
+    "repl\00 [[:check] [i32|i64|f32|f64] EXPR]\0a\0aEvaluate one expression or enter a session. Default i32. Use :check to skip execution and :quit to leave.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
     "disk\00 list | cat FILE\0a\0aInspect the mounted disk in Studio. Creating and mounting disks requires the native CLI.\0a\0aExample\0a  watt disk list\0a\00"
     "disk list\00\0a\0aList workspace files in Studio.\0a\0aExample\0a  watt disk list\0a\00"
     "disk cat\00 FILE\0a\0aRead one source file in Studio.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
@@ -572,11 +572,109 @@
             (global.set $scratch (i32.const 4))
             (call $build (local.get $file) (i32.const 6060)))))))
 
+  ;; Keep session state inside the shell. A direct argv session ends at
+  ;; :quit even if the remaining stdin contains valid disk commands.
+  (global $session (mut i32) (i32.const 0))
+  (data (i32.const 18000) "repl\00enter\00leave\00")
+  (data (i32.const 18020) ":quit\00:check\00")
+  (data (i32.const 18040) "i32\00i64\00f32\00f64\00\00")
+  (data (i32.const 18060) "eval\00value\00type\00")
+  (data (i32.const 18100) "{\22kind\22:\22diagnostic\22,\22message\22:\22Expected balanced numeric instructions up to 3500 bytes without strings or comments.\22}\0a\00")
+  (data (i32.const 24000) "(module (func (export \22main\22) (result i32) ")
+
+  ;; Split one prefix from the joined line, leaving a NUL-terminated word.
+  ;; @returns {i32} First non-space after the word, or the end of the line.
+  (func $word (param $p i32) (result i32)
+    (loop $scan
+      (if (i32.eqz (i32.load8_u (local.get $p))) (then (return (local.get $p))))
+      (if (i32.gt_u (i32.load8_u (local.get $p)) (i32.const 32))
+        (then (local.set $p (i32.add (local.get $p) (i32.const 1))) (br $scan))))
+    (i32.store8 (local.get $p) (i32.const 0))
+    (loop $space
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $space (i32.eq (i32.load8_u (local.get $p)) (i32.const 32))))
+    (local.get $p))
+
+  ;; Exclude strings and comments so parentheses always delimit instructions.
+  ;; No prefix may close the surrounding function or introduce another field.
+  (func $balanced (param $p i32) (result i32) (local $depth i32) (local $c i32)
+    (loop $scan
+      (local.set $c (i32.load8_u (local.get $p)))
+      (if (i32.eqz (local.get $c)) (then (return (i32.eqz (local.get $depth)))))
+      (if (i32.or (i32.eq (local.get $c) (i32.const 34)) (i32.eq (local.get $c) (i32.const 59)))
+        (then (return (i32.const 0))))
+      (if (i32.eq (local.get $c) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $c) (i32.const 41))
+        (then
+          (if (i32.eqz (local.get $depth)) (then (return (i32.const 0))))
+          (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br $scan)) unreachable)
+
+  ;; Join shell operands at 20000..23584 and build one import-free module
+  ;; at 24000. The host sees only an operation and the full source string.
+  (func $expression (param $count i32) (param $args i32)
+    (local $p i32) (local $next i32) (local $size i32) (local $type i32) (local $arg i32)
+    (i32.store (i32.const 6000) (i32.const 18000))
+    (if (i32.eqz (local.get $count))
+      (then
+        (global.set $session (i32.const 1))
+        (i32.store (i32.const 6004) (i32.const 18005))
+        (call $invoke (i32.const 3) (i32.const 2) (i32.const 6000))
+        (return)))
+    (local.set $p (i32.const 20000))
+    (loop $join
+      (local.set $arg (i32.load (local.get $args)))
+      (local.set $size (call $len (local.get $arg)))
+      (memory.copy (local.get $p) (local.get $arg) (local.get $size))
+      (local.set $p (i32.add (local.get $p) (local.get $size)))
+      (i32.store8 (local.get $p) (i32.const 32))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (local.set $args (i32.add (local.get $args) (i32.const 4)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br_if $join (local.get $count)))
+    (i32.store8 (i32.sub (local.get $p) (i32.const 1)) (i32.const 0))
+    (local.set $p (i32.const 20000))
+    (if (call $same (local.get $p) (i32.const 18020))
+      (then
+        (if (i32.eq (global.get $session) (i32.const 2)) (then (call $exit (i32.const 0))))
+        (global.set $session (i32.const 0))
+        (i32.store (i32.const 6004) (i32.const 18011))
+        (call $invoke (i32.const 3) (i32.const 2) (i32.const 6000))
+        (return)))
+    (i32.store (i32.const 6000) (i32.const 18060))
+    (i32.store (i32.const 6004) (i32.const 18065))
+    (local.set $next (call $word (local.get $p)))
+    (if (call $same (local.get $p) (i32.const 18026))
+      (then
+        (i32.store (i32.const 6004) (i32.const 18071))
+        (local.set $p (local.get $next))
+        (local.set $next (call $word (local.get $p)))))
+    (local.set $type (i32.const 18040))
+    (if (call $listed (local.get $p) (i32.const 18040))
+      (then (local.set $type (local.get $p)) (local.set $p (local.get $next)))
+      (else
+        ;; Restore the delimiter after the first instruction, if present.
+        (local.set $size (call $len (local.get $p)))
+        (if (i32.gt_u (local.get $next) (i32.add (local.get $p) (local.get $size)))
+          (then (i32.store8 (i32.add (local.get $p) (local.get $size)) (i32.const 32))))))
+    (local.set $size (call $len (local.get $p)))
+    (if (i32.or (i32.gt_u (local.get $size) (i32.const 3500)) (i32.eqz (call $balanced (local.get $p))))
+      (then (call $message (i32.const 1) (i32.const 18100)) (return)))
+    (memory.copy (i32.const 24038) (local.get $type) (i32.const 3))
+    (memory.copy (i32.const 24043) (local.get $p) (local.get $size))
+    ;; Two closing parentheses and a NUL, including after a longer line.
+    (i32.store offset=24043 (local.get $size) (i32.const 10537))
+    (i32.store (i32.const 6008) (i32.const 24000))
+    (call $invoke (i32.const 3) (i32.const 3) (i32.const 6000)))
+
   ;; An editor may supply a default file. For the CLI it is main.watt.
   (func $dispatch (param $argc i32) (param $argv i32)
     (local $command i32) (local $operands i32) (local $src i32)
     (global.set $scratch (i32.const 0))
     (if (i32.eqz (local.get $argc)) (then (return)))
+    (if (global.get $session)
+      (then (call $expression (local.get $argc) (local.get $argv)) (return)))
     (if (call $same (i32.load (local.get $argv)) (i32.const 4520))
       (then
         (local.set $argc (i32.sub (local.get $argc) (i32.const 1)))
@@ -609,6 +707,8 @@
       (then (call $exit (i32.const 0))))
     (if (i32.and (i32.gt_u (local.get $argc) (i32.const 1)) (call $same (local.get $command) (i32.const 4300)))
       (then (call $invoke (i32.const 0) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (call $same (local.get $command) (i32.const 18000))
+      (then (call $expression (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $listed (local.get $command) (i32.const 6300))
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
     (if (i32.or (call $same (local.get $command) (i32.const 6720))
@@ -661,7 +761,10 @@
       (then
         (if (i32.and (i32.eq (local.get $argc) (i32.const 3)) (call $same (i32.load (i32.const 260)) (i32.const 6110)))
           (then (global.set $current (i32.load (i32.const 264))))
-          (else (call $dispatch (i32.sub (local.get $argc) (i32.const 1)) (i32.const 260)) (return)))))
+          (else
+            (call $dispatch (i32.sub (local.get $argc) (i32.const 1)) (i32.const 260))
+            (if (i32.eqz (global.get $session)) (then (return)))
+            (global.set $session (i32.const 2))))))
     (loop $lines
       (local.set $argc (i32.const 0))
       (local.set $cursor (i32.const 8192))

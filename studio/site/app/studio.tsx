@@ -127,6 +127,7 @@ export default function Studio({
   const [busy, setBusy] = useState(true);
   const [menu, setMenu] = useState(false);
   const [lines, setLines] = useState<Line[]>([]);
+  const [repl, setRepl] = useState(false);
   const [cmd, setCmd] = useState("");
   const [pos, setPos] = useState([1, 1]);
   const [error, setError] = useState("");
@@ -319,12 +320,16 @@ export default function Studio({
       );
       return print(raw, lines.join("\n"));
     }
-    if (verb === "repl")
+    if (verb === "repl") {
+      const active = args[0] === "enter";
+      setRepl(active);
       return print(
         raw,
-        (await request<{ output: string }>("repl", { expr: args.join(" ") }))
-          .output,
+        active
+          ? "Enter a numeric expression. Use :check to inspect its type or :quit to leave."
+          : "Back in the shell.",
       );
+    }
     if (
       ["model", "models", "ask", "explain", "generate", "optimize"].includes(
         verb,
@@ -725,15 +730,21 @@ export default function Studio({
             onSubmit={(e) => {
               e.preventDefault();
               if (!busy) {
-                action(cmd);
+                action(repl ? "repl " + cmd : cmd);
                 setCmd("");
               }
             }}
           >
-            <em title={absolute(cwd)}>{absolute(cwd)} $</em>
+            <em title={absolute(cwd)}>
+              {repl ? "repl >" : absolute(cwd) + " $"}
+            </em>
             <input
               aria-label="Terminal command"
-              placeholder="run main.watt square 9"
+              placeholder={
+                repl
+                  ? "(i32.add (i32.const 5) (i32.const 3))"
+                  : "run main.watt square 9"
+              }
               autoComplete="off"
               spellCheck={false}
               readOnly={busy}
@@ -808,10 +819,11 @@ export default function Studio({
               </summary>
               <p>
                 In Library, choose Copy WATT toolchain. Review compiler.watt,
-                shell.watt, source.watt and tools.watt. These tools can read your
-                source files and change build and test results, including those
-                returned to MCP clients. The optional library.watt receives only
-                the public catalog. Rebuild to activate later edits.
+                shell.watt, source.watt and tools.watt. These tools can read
+                your source files and change build and test results, including
+                those returned to MCP clients. The optional library.watt
+                receives only the public catalog. Rebuild to activate later
+                edits.
               </p>
               <form
                 onSubmit={(event) => {

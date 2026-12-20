@@ -220,7 +220,9 @@ watt=target/debug/watt
 printf '%s\n' '(i32.add (i32.const 5) (i32.const 3))' | "$watt" repl
 ```
 
-The REPL returns `8`. Change `@param cents` to `@param missing` in a copy of the example. The linter points to `missing` with `UNKNOWN_DOC_PARAM`. The program and its test still compile to the same bytes.
+The REPL returns `8` in the JSON `value` field. Try the same expression in [Studio](https://studio.wattlang.site/) or the [virtual shell](bootstrap/mvp2.md) with `repl (i32.add (i32.const 5) (i32.const 3))`. Type `repl` on its own for a session, then `:quit` to leave.
+
+Change `@param cents` to `@param missing` in a copy of the example. The linter points to `missing` with `UNKNOWN_DOC_PARAM`. The program and its test still compile to the same bytes.
 
 The [source tools guide](bootstrap/source-tools.md) shows how to format a file, connect an editor and preview a patch from a WATT program.
 

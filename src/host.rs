@@ -16,6 +16,7 @@ use wasmtime_wasi::preview1;
 
 mod ai;
 mod cache;
+pub(crate) mod expression;
 use cache::load;
 mod loader;
 

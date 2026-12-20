@@ -29,6 +29,8 @@ Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel bud
 
 Studio sends one command at a time to the same [WATT program](../bootstrap/shell.watt) that runs on a [local virtual disk](../bootstrap/mvp2.md). Run, Test and Build use that command path too. The shell accepts single or double quotes and an optional `watt` prefix. The tab remembers your current directory and open file. Every successful disk mutation commits its own revision.
 
+For a quick calculation, type `repl (i32.add (i32.const 2) (i32.const 3))`. Look for `"value":5`. Type `repl` alone for a [session](../bootstrap/source-tools.md#evaluate-a-line). At the `repl >` prompt, try `:check f64 unreachable` to validate the type without running the expression. Type `:quit` to return to the shell. Each expression uses a fresh interpreter with one million fuel units. The editor stays unsaved and your files stay unchanged.
+
 Try these commands from `/home` with the starter program.
 
 ```sh

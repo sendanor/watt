@@ -57,6 +57,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `test --emit-wasm SRC -o SUITE.wasm [--report FILE.json]` | Save the suite and optional report without running any tests. |
 | `test SUITE --target TARGET`, `test SUITE --impl TARGET` | Run just the selected suite against another implementation. Either path may point to source or a saved `.wasm` binary. Compile source on a disposable snapshot. |
 | `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
+| `repl [EXPR]` | [Evaluate numeric instructions](source-tools.md#evaluate-a-line) once or enter a session. Use `:check` to validate without calling the function and `:quit` to leave. |
 | `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
 | `exec COMMAND.wasm [ARGS...]` | Start a WASI command with arguments and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
@@ -117,6 +118,8 @@ Both backends use relative, case-sensitive UTF-8 paths up to 512 bytes. Empty co
 Use the [compiler command profile](README.md#limits-and-host-boundary) for plain WASI commands. The disk adapter supplies fd 3 at `/home`, with the two preopen queries, relative `path_open`, `fd_read`, `fd_write` and `fd_close`. It supports read and write rights, creation, exclusive creation and truncation. Each command has up to 64 open file handles. Transfers accept at most 1,024 vectors and use up to 64 KiB from the first nonempty vector. Guests must resume partial transfers. Disk commands share an 8 MiB stdout and stderr allowance per invocation.
 
 The loader requires `run --shell --disk DISK`. It accepts validated disk binaries only. Standard WASI mode cannot request the loader. No native command, network socket, host directory, external assembler or nested shell capability is provided.
+
+For numeric expressions, mode 3 accepts `eval value SOURCE` or `eval type SOURCE`. The WATT shell supplies one complete module with a zero-argument `main` export. Only the disk's `compiler.wasm` and that source enter a new scratch disk. Studio uses its bundled compiler. The runner receives the resulting bytes without filesystem, AI or loader imports. The host prints a JSON record. A bad expression yields a diagnostic and the session continues. Each evaluation and each `repl enter` or `repl leave` notification counts toward the local shell's launch limit. When started with `-- repl`, the guest stops reading at `:quit`. In a shell script, `:quit` returns to the shell.
 
 Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
 

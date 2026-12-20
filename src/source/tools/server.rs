@@ -269,18 +269,6 @@ impl Editor {
     }
 }
 
-fn float(n: f64) -> Value {
-    if n.is_nan() {
-        json!("nan")
-    } else if n == f64::INFINITY {
-        json!("inf")
-    } else if n == f64::NEG_INFINITY {
-        json!("-inf")
-    } else {
-        json!(n)
-    }
-}
-
 fn evaluate(line: &str) -> Result<Value> {
     if let Some(src) = line.strip_prefix(":doc ") {
         return Ok(serde_json::to_value(Tree::parse(src)?.analyze("repl")?)?);
@@ -296,27 +284,7 @@ fn evaluate(line: &str) -> Result<Value> {
     let tree = Tree::parse(&src)?;
     ensure!(tree.root.children.len() == 2, "expected one expression");
     let wasm = super::super::parse(&src)?.wasm;
-    compiler::validate(&wasm)?;
-    if check_only {
-        return Ok(json!({"kind":"type","type":ty}));
-    }
-    let engine = host::engine()?;
-    let module = wasmtime::Module::from_binary(&engine, &wasm)?;
-    let mut store = wasmtime::Store::new(&engine, ());
-    store.set_fuel(1_000_000)?;
-    let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
-    let f = instance
-        .get_func(&mut store, "main")
-        .context("missing main")?;
-    let mut results = [wasmtime::Val::I32(0)];
-    f.call(&mut store, &[], &mut results)?;
-    let value = match results[0] {
-        wasmtime::Val::I32(n) => json!(n),
-        wasmtime::Val::I64(n) => json!(n),
-        wasmtime::Val::F32(n) => float(f32::from_bits(n).into()),
-        v => float(v.f64().context("expected a numeric result")?),
-    };
-    Ok(json!({"kind":"value","type":ty,"value":value}))
+    host::expression::run(&wasm, check_only)
 }
 
 pub(super) fn session(command: &str) -> Result<u8> {
@@ -333,14 +301,7 @@ pub(super) fn session(command: &str) -> Result<u8> {
             if line.trim() == ":quit" {
                 break;
             }
-            let result = evaluate(line.trim()).unwrap_or_else(|e| {
-                let kind = match e.downcast_ref::<wasmtime::Trap>() {
-                    Some(wasmtime::Trap::OutOfFuel) => "budget",
-                    Some(_) => "trap",
-                    None => "diagnostic",
-                };
-                json!({"kind":kind,"message":format!("{e:#}")})
-            });
+            let result = evaluate(line.trim()).unwrap_or_else(host::expression::failure);
             writeln!(output, "{result}")?;
         } else {
             let mut size = None;

@@ -3,7 +3,8 @@ import { author } from "./agent.mjs";
 import { DiskError, maxDiskBytes, operate, snapshot } from "./disk.mjs";
 import { seal, requestText, listModels, changeModel } from "./settings.mjs";
 import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
-import { ask, compile, invoke } from "./wasm.mjs";
+import { dispatch } from "./toolset.mjs";
+import { ask, evaluate } from "./wasm.mjs";
 
 const path = { type: "string", description: "Relative .watt or .wat path" };
 const compiler = { type: "string", description: "Optional compiler source on this disk for this call only." };
@@ -190,14 +191,16 @@ async function browser(body, env, owner, modules, audience) {
     return { configured: false };
   }
   if (action === "repl") {
-    if (typeof body.expr !== "string" || body.expr.length > 4096)
+    // Existing editor tabs expect an unwrapped i32. Pass the entire input
+    // as one operand so it cannot enqueue a second shell command.
+    if (typeof body.expr !== "string" || /[\0\r\n]/.test(body.expr) || new TextEncoder().encode(body.expr).length > 3500)
       throw new DiskError("Enter a short expression.");
-    const module = compile(
-      modules.compiler,
-      { "expr.watt": '(module (func (export "main") (result i32) ' + body.expr + "))" },
-      "expr.watt",
-    );
-    return { output: invoke(modules.runtime, module) };
+    const { calls } = dispatch(modules, null, ["watt.wasm", "repl", body.expr], "");
+    const args = calls[0]?.[1];
+    if (args?.[0] !== "eval") throw new DiskError("Expected a numeric expression.");
+    const output = evaluate(modules, args[1], args[2]);
+    const line = JSON.parse(output);
+    return { output: line.kind === "value" && line.type === "i32" ? String(line.value) : output };
   }
   if (["ask", "explain", "generate", "optimize"].includes(action)) {
     const settings = await db

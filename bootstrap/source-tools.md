@@ -133,7 +133,7 @@ The script runs inline tests and pairs external suites with their passing target
 
 ## Evaluate a line
 
-Start `watt repl` and enter one expression per line.
+Start the native `watt repl` and enter one expression per line.
 
 ```text
 (i32.add (i32.const 5) (i32.const 3))
@@ -143,6 +143,19 @@ Start `watt repl` and enter one expression per line.
 ```
 
 The first expression returns 8. Prefix a line with `i64`, `f32` or `f64` to change the default result type of `i32`. Each expression runs in a fresh module without imports, with one million fuel units. The JSON result distinguishes values, type checks, diagnostics, traps and exhausted budgets. Non-finite floating point values appear as the strings `nan`, `inf` and `-inf`. A failed line leaves the next evaluation independent.
+
+The [WATT shell](mvp2.md) and [Studio](../studio/README.md) accept `repl` as a session or `repl EXPR` for one line. Both use the guest compiler. Try these commands in the shell.
+
+```text
+repl :check f64 unreachable
+repl
+i64 i64.const -1
+(i32.div_s (i32.const 1) (i32.const 0))
+i32.const 7
+:quit
+```
+
+Expect a type record for `f64`, the value `-1`, a trap and the value `7`. The guest accepts balanced numeric instructions up to 3,500 bytes within the shell argument limits. Omit comments and string literals. The native CLI also supports `:doc` for the full symbol snapshot.
 
 ## Inspect expansion
 

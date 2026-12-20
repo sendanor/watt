@@ -153,6 +153,21 @@ export function compile(compiler, files, path, test = false) {
   return artifact;
 }
 
+// The WATT shell supplies a complete module. No source on the user's
+// disk, private compiler or other tool is part of this evaluation.
+export function evaluate(modules, operation, source) {
+  try {
+    const binary = compile(modules.compiler, { "expr.watt": source }, "expr.watt");
+    const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
+    const start = vm.prepare(binary.length);
+    new Uint8Array(vm.memory.buffer, start, binary.length).set(binary);
+    const length = vm.evaluate(operation === "type");
+    return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
+  } catch (e) {
+    return JSON.stringify({ kind: "diagnostic", message: e.message.slice(0, 600) });
+  }
+}
+
 export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure) {
   const vm = new WebAssembly.Instance(runtime, {}).exports;
   const input = probes ?? utf8.encode(call);
