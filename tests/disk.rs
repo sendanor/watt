@@ -1,0 +1,484 @@
+mod common;
+use common::Project;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+#[test]
+fn canonical_images_and_workspace_paths() {
+    let p = Project::new("paths");
+    p.put("a", "hello");
+    p.put("b", "world");
+    p.cli(&["disk", "create", "one.wdisk", "b", "a"], 0);
+    p.cli(&["disk", "create", "two.wdisk", "a", "b"], 0);
+    let initial = p.read("one.wdisk");
+    assert_eq!(initial, p.read("two.wdisk"));
+    p.cli(&["disk", "create", "one.wdisk"], 2);
+    for name in [
+        "/tmp/a",
+        "/home/../a",
+        "a/b",
+        "a/",
+        "./b",
+        "a//c",
+        "a\\b",
+        "",
+        "dir/../b",
+    ] {
+        p.cli(&["disk", "put", "one.wdisk", name, "a"], 2);
+    }
+    assert_eq!(p.read("one.wdisk"), initial);
+    p.cli(&["disk", "put", "one.wdisk", "/home/lib/ä ö", "b"], 0);
+    p.cli(&["disk", "put", "one.wdisk", "lib", "a"], 2);
+    assert_eq!(p.cli(&["disk", "cat", "one.wdisk", "lib/ä ö"], 0), "world");
+    assert_eq!(
+        p.cli(&["disk", "list", "one.wdisk"], 0),
+        "/home/a\n/home/b\n/home/lib/ä ö\n"
+    );
+    fs::write(p.0.join("large"), vec![0; 4 * 1024 * 1024 + 1]).unwrap();
+    p.cli(&["disk", "put", "two.wdisk", "big", "large"], 2);
+    assert_eq!(p.read("two.wdisk"), initial);
+}
+
+#[test]
+fn malformed_images_are_rejected_before_exposing_any_entry() {
+    let p = Project::new("invalid-disk");
+    p.put("a", "hello");
+    p.put("b", "world");
+    p.cli(&["disk", "create", "ok", "a", "b"], 0);
+    p.put("bad", "short");
+    assert!(p.cli(&["disk", "list", "bad"], 2).contains("truncated"));
+    for (body, reason) in [
+        (b"WATTDISK\x02".as_slice(), "format"),
+        (b"WATTDISK\x01\0", "truncated"),
+        (b"WATTDISK\x01\x01\x04\0\0", "too many"),
+        (b"WATTDISK\x01\0\0\0\0x", "trailing"),
+        (b"WATTDISK\x01\x01\0\0\0\x01\0\0\0\0\0\xff", "utf-8"),
+    ] {
+        let mut bytes = body.to_vec();
+        bytes.extend(Sha256::digest(body));
+        fs::write(p.0.join("bad"), bytes).unwrap();
+        let log = p.cli(&["disk", "list", "bad"], 2);
+        assert!(log.contains(reason), "{log}");
+    }
+    let mut broken = p.read("ok");
+    broken[20] ^= 1;
+    fs::write(p.0.join("bad"), &broken).unwrap();
+    assert!(p.cli(&["disk", "list", "bad"], 2).contains("checksum"));
+    // Recompute the digest so each malformed table reaches structural validation.
+    for names in [["a", "a"], ["b", "a"], ["a", "a/b"], ["a", "../b"]] {
+        let mut bytes = b"WATTDISK\x01\x02\0\0\0".to_vec();
+        for name in names {
+            bytes.extend((name.len() as u16).to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(name.as_bytes());
+        }
+        bytes.extend(Sha256::digest(&bytes));
+        fs::write(p.0.join("bad"), &bytes).unwrap();
+        let log = p.cli(&["disk", "list", "bad"], 2);
+        assert!(
+            log.starts_with("error:") && !log.contains("checksum"),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn guest_build_and_test_reopen_the_image_without_host_files() {
+    let p = Project::new("reopen");
+    p.put("compiler.watt", include_str!("../bootstrap/compiler.watt"));
+    p.put(
+        "square.watt",
+        include_str!("../examples/square/square.watt"),
+    );
+    p.cli(&["build", "compiler.watt", "-o", "seed.wasm"], 0);
+    p.cli(&["disk", "create", "dev", "seed.wasm", "square.watt"], 0);
+    p.put("square.watt", "invalid host source");
+    p.cli(
+        &[
+            "test",
+            "--disk",
+            "dev",
+            "seed.wasm",
+            "--target",
+            "seed.wasm",
+        ],
+        2,
+    );
+    p.cli(
+        &[
+            "run",
+            "--wasi",
+            "--disk",
+            "dev",
+            "seed.wasm",
+            "--",
+            "build",
+            "square.watt",
+            "-o",
+            "bin/square.wasm",
+        ],
+        0,
+    );
+    p.cli(
+        &[
+            "run",
+            "--wasi",
+            "--disk",
+            "dev",
+            "seed.wasm",
+            "--",
+            "test",
+            "--emit-wasm",
+            "square.watt",
+            "-o",
+            "suite.wasm",
+        ],
+        0,
+    );
+    p.cli(
+        &[
+            "test",
+            "--disk",
+            "dev",
+            "suite.wasm",
+            "--target",
+            "/home/bin/square.wasm",
+        ],
+        0,
+    );
+    p.cli(
+        &["run", "--wasi", "--disk", "dev", "--root", ".", "seed.wasm"],
+        2,
+    );
+    p.cli(&["build", "compiler.watt", "-o", "host.wasm"], 0);
+    assert!(p
+        .cli(&["run", "--wasi", "--disk", "dev", "host.wasm"], 2)
+        .contains("missing disk file"));
+    p.cli(
+        &[
+            "run",
+            "--wasi",
+            "--disk",
+            "dev",
+            "seed.wasm",
+            "--",
+            "build",
+            "compiler.watt",
+            "-o",
+            "forbidden.wasm",
+        ],
+        2,
+    );
+    assert!(!p.0.join("forbidden.wasm").exists());
+    assert!(!p.0.join("bin").exists());
+}
+
+// Write "new" to a preexisting file, then execute the supplied termination path.
+fn writer(p: &Project, finish: &str) {
+    p.put("writer.wat",&format!(r#"(module
+      (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "file")
+      (data (i32.const 80) "new\0a")
+      (func (export "_start")
+        (if (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 4) (i32.const 8)
+          (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 0)) (then unreachable))
+        (i32.store (i32.const 4) (i32.const 80))
+        (i32.store (i32.const 8) (i32.const 3))
+        (if (call $write (i32.load (i32.const 0)) (i32.const 4) (i32.const 1) (i32.const 12)) (then unreachable))
+        {finish}))"#));
+    p.cli(&["build", "writer.wat", "-o", "writer.wasm"], 0);
+    p.cli(&["disk", "put", "dev", "writer.wasm", "writer.wasm"], 0);
+}
+
+#[test]
+fn only_successful_commands_publish_writes() {
+    let p = Project::new("commit");
+    p.put("file", "original");
+    p.cli(&["disk", "create", "dev", "file"], 0);
+    for (finish, status) in [
+        ("i32.const 12 call $exit", 12),
+        ("unreachable", 2),
+        ("i32.const 0 call $exit", 0),
+    ] {
+        writer(&p, finish);
+        let before = p.read("dev");
+        p.cli(&["run", "--wasi", "--disk", "dev", "writer.wasm"], status);
+        if status != 0 {
+            assert_eq!(p.read("dev"), before);
+        }
+    }
+    assert_eq!(p.cli(&["disk", "cat", "dev", "file"], 0), "new");
+    assert_eq!(p.read("file"), b"original");
+}
+
+#[test]
+fn delayed_command_cannot_replace_a_newer_image() {
+    let p = Project::new("conflict");
+    p.put("file", "original");
+    p.cli(&["disk", "create", "dev", "file"], 0);
+    delayed_writer(&p, || {
+        p.put("file", "second writer");
+        p.cli(&["disk", "put", "dev", "file", "file"], 0);
+    });
+}
+
+fn delayed_writer(p: &Project, edit: impl FnOnce()) {
+    writer(
+        p,
+        r#"
+        (i32.store (i32.const 8) (i32.const 4))
+        (drop (call $write (i32.const 1) (i32.const 4) (i32.const 1) (i32.const 12)))
+        (drop (call $read (i32.const 0) (i32.const 4) (i32.const 1) (i32.const 12)))"#,
+    );
+    let mut slow = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(["run", "--wasi", "--disk", "dev", "writer.wasm"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut signal = [0; 4];
+    slow.stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut signal)
+        .unwrap();
+    assert_eq!(&signal, b"new\n");
+    edit();
+    slow.stdin.take().unwrap().write_all(b"ok\n").unwrap();
+    let output = slow.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("disk changed"));
+    assert_eq!(p.cli(&["disk", "cat", "dev", "file"], 0), "second writer");
+    assert!(!p.0.join("dev.writing").exists());
+}
+
+#[test]
+fn pure_modules_idempotent_updates_and_busy_images() {
+    let p = Project::new("idempotent");
+    p.put("hello.wat", include_str!("../examples/hello.wat"));
+    p.put("command.wat", include_str!("../examples/hello-wasi.wat"));
+    for name in ["hello", "command"] {
+        p.cli(
+            &[
+                "build",
+                &format!("{name}.wat"),
+                "-o",
+                &format!("{name}.wasm"),
+            ],
+            0,
+        );
+    }
+    p.cli(&["disk", "create", "dev", "hello.wasm", "command.wasm"], 0);
+    let before = p.read("dev");
+    assert_eq!(p.cli(&["run", "--disk", "dev", "hello.wasm"], 0), "42\n");
+    assert_eq!(
+        p.cli(&["run", "--wasi", "--disk", "dev", "command.wasm"], 0),
+        "Hello world!\n"
+    );
+    p.cli(&["disk", "put", "dev", "hello.wasm", "hello.wasm"], 0);
+    assert!(!p.0.join("dev.writing").exists());
+    p.put("dev.writing", "pending");
+    assert!(p
+        .cli(&["disk", "put", "dev", "hello.wasm", "command.wasm"], 2)
+        .contains("cannot reserve"));
+    assert_eq!(p.read("dev"), before);
+    assert_eq!(p.read("dev.writing"), b"pending");
+}
+
+#[test]
+fn disk_wasi_checks_rights_descriptors_flags_and_guest_memory() {
+    let p = Project::new("wasi-contract");
+    // Run each check in the guest so errors can be checked before the next
+    // operation and invalid calls cannot silently mutate a file or descriptor.
+    let mut body = String::new();
+    let mut check = |expression: &str, errno: u32| {
+        body.push_str(&format!(
+            "(if (i32.ne {expression} (i32.const {errno})) (then unreachable))\n"
+        ));
+    };
+    check("(call $prestat (i32.const 7) (i32.const 0))", 8);
+    check("(call $dir (i32.const 3) (i32.const 0) (i32.const 4))", 28);
+    check(
+        "(call $dir (i32.const 3) (i32.const 65532) (i32.const 5))",
+        21,
+    );
+    for (lookup, ptr, len, flags, rights, errno) in [
+        (1, 64, 4, 0, 2, 58),
+        (0, 64, 513, 0, 2, 28),
+        (0, 64, 6, 0, 2, 54),
+        (0, 80, 4, 0, 2, 76),
+        (0, 64, 4, 2, 2, 58),
+        (0, 64, 4, 8, 2, 76),
+        (0, 64, 4, 4, 64, 28),
+        (0, 64, 4, 5, 64, 20),
+        (0, 64, 4, 0, 64, 0),
+    ] {
+        check(&format!("(call $open (i32.const 3) (i32.const {lookup}) (i32.const {ptr}) (i32.const {len}) (i32.const {flags}) (i64.const {rights}) (i64.const 0) (i32.const 0) (i32.const 0))"),errno);
+    }
+    for (op, fd, count, errno) in [
+        ("write", 4, 1, 0),
+        ("read", 4, 1, 76),
+        ("write", 0, 1, 8),
+        ("write", 4, 1025, 28),
+        ("write", 2, 1, 0),
+    ] {
+        check(
+            &format!(
+                "(call ${op} (i32.const {fd}) (i32.const 16) (i32.const {count}) (i32.const 24))"
+            ),
+            errno,
+        );
+    }
+    check("(call $close (i32.const 4))", 0);
+    check("(call $close (i32.const 4))", 8);
+    let open = "(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 4) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 0))";
+    for _ in 0..64 {
+        check(open, 0);
+    }
+    check(open, 33);
+    check("(call $close (i32.const 67))", 0);
+    check(open, 0);
+    check("(call $close (i32.const 0))", 0);
+    check("(call $close (i32.const 0))", 8);
+    check(
+        "(call $read (i32.const 0) (i32.const 16) (i32.const 1) (i32.const 24))",
+        8,
+    );
+    p.put("probe.wat",&format!(r#"(module
+        (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $dir (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1) (data (i32.const 64) "file/x") (data (i32.const 80) "../x")
+        (func (export "_start") {body}))"#));
+    p.put("file", "original");
+    p.cli(&["build", "probe.wat", "-o", "probe.wasm"], 0);
+    p.cli(&["disk", "create", "dev", "probe.wasm", "file"], 0);
+    p.cli(&["run", "--wasi", "--disk", "dev", "probe.wasm"], 0);
+    assert_eq!(p.cli(&["disk", "cat", "dev", "file"], 0), "original");
+}
+
+#[test]
+fn checkout_is_authoritative_and_private_state_stays_outside_files() {
+    let p = Project::new("checkout");
+    p.put("a", "initial");
+    p.cli(&["disk", "create", "--dir", "tree", "a"], 0);
+    assert_eq!(p.read("tree/files/a"), b"initial");
+    p.cli(&["disk", "create", "--dir", "tree"], 2);
+    p.cli(&["disk", "create", "--dir"], 2);
+    p.cli(&["disk", "create", "--unknown"], 2);
+    p.put("tree/files/a", "checked out");
+    p.put("tree/files/path/b", "b");
+    p.put("tree/.git/config", "private");
+    assert_eq!(
+        p.cli(&["disk", "list", "tree"], 0),
+        "/home/a\n/home/path/b\n"
+    );
+    assert_eq!(p.cli(&["disk", "cat", "tree", "a"], 0), "checked out");
+    let mut previous = fs::File::open(p.0.join("tree/files/a")).unwrap();
+    p.cli(&["disk", "put", "tree", "a", "a"], 0);
+    let mut old = String::new();
+    previous.read_to_string(&mut old).unwrap();
+    assert_eq!(old, "checked out");
+    assert_eq!(p.read("tree/files/a"), b"initial");
+    p.cli(&["disk", "put", "tree", "a", "a"], 0);
+    assert!(!p.0.join("tree/.watt-stage").exists());
+    for name in [
+        ".git/config",
+        "d/.Git/hooks/x",
+        ".gitattributes",
+        "../.watt-disk",
+        "path",
+    ] {
+        p.cli(&["disk", "put", "tree", name, "a"], 2);
+    }
+    assert_eq!(p.read("tree/.git/config"), b"private");
+    let marker = fs::File::open(p.0.join("tree/.watt-disk")).unwrap();
+    marker.try_lock().unwrap();
+    assert!(p.cli(&["disk", "list", "tree"], 2).contains("busy"));
+    drop(marker);
+    p.put("copy/.watt-disk", "WATT files 1\n");
+    p.cli(&["disk", "list", "copy"], 0);
+    p.put("copy/.watt-disk", "wrong");
+    p.cli(&["disk", "list", "copy"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_rejects_links_and_special_paths() {
+    use std::os::unix::fs::symlink;
+    let p = Project::new("links");
+    p.cli(&["disk", "create", "--dir", "tree"], 0);
+    p.put("outside/private", "secret");
+    let link = p.0.join("tree/files/x");
+    symlink(p.0.join("outside"), &link).unwrap();
+    p.cli(&["disk", "put", "tree", "x/private", "outside/private"], 2);
+    p.cli(&["disk", "cat", "tree", "x/private"], 2);
+    fs::remove_file(&link).unwrap();
+    fs::hard_link(p.0.join("outside/private"), &link).unwrap();
+    p.cli(&["disk", "list", "tree"], 2);
+    fs::remove_file(&link).unwrap();
+    symlink(p.0.join("outside"), p.0.join("tree/.watt-stage")).unwrap();
+    p.cli(&["disk", "list", "tree"], 2);
+    assert_eq!(p.read("outside/private"), b"secret");
+}
+
+#[test]
+fn directory_recovers_only_committed_verified_changes() {
+    let p = Project::new("recovery");
+    p.cli(&["disk", "create", "--dir", "dev"], 0);
+    p.put("dev/.watt-stage/0", "discard");
+    p.put("dev/.watt-stage/plan", "incomplete");
+    p.cli(&["disk", "list", "dev"], 0);
+    assert!(!p.0.join("dev/.watt-stage").exists());
+    let hash = |s: &str| Sha256::digest(s).to_vec();
+    let plan = serde_json::json!([
+        {"name":"a","before":null,"after":hash("a")},
+        {"name":"dir/b","before":hash("old"),"after":hash("b")}
+    ]);
+    p.put("dev/files/a", "a");
+    p.put("dev/files/dir/b", "old");
+    p.put("dev/.watt-stage/1", "corrupt");
+    p.put("dev/.watt-stage/pending", &plan.to_string());
+    p.cli(&["disk", "list", "dev"], 2);
+    assert_eq!(p.read("dev/files/dir/b"), b"old");
+    p.put("dev/.watt-stage/1", "b");
+    p.put("dev/files/dir/b", "external edit");
+    p.cli(&["disk", "list", "dev"], 2);
+    assert_eq!(p.read("dev/files/dir/b"), b"external edit");
+    p.put("dev/files/dir/b", "old");
+    for _ in 0..2 {
+        assert_eq!(p.cli(&["disk", "cat", "dev", "dir/b"], 0), "b");
+    }
+    assert_eq!(p.read("dev/files/dir/b"), b"b");
+    assert!(!p.0.join("dev/.watt-stage").exists());
+    let mut forged = plan;
+    forged[0]["name"] = "../outside".into();
+    p.put("dev/.watt-stage/pending", &forged.to_string());
+    p.cli(&["disk", "list", "dev"], 2);
+    assert!(!p.0.join("outside").exists());
+}
+
+#[test]
+fn directory_guest_rollback_and_conflict_with_host_editor() {
+    let p = Project::new("dir-command");
+    p.put("file", "original");
+    p.cli(&["disk", "create", "--dir", "dev", "file"], 0);
+    writer(&p, "unreachable");
+    p.cli(&["run", "--wasi", "--disk", "dev", "writer.wasm"], 2);
+    assert_eq!(p.read("dev/files/file"), b"original");
+    writer(&p, "");
+    p.cli(&["run", "--wasi", "--disk", "dev", "writer.wasm"], 0);
+    assert_eq!(p.read("dev/files/file"), b"new");
+    delayed_writer(&p, || p.put("dev/files/file", "second writer"));
+}

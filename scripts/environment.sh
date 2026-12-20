@@ -1,0 +1,86 @@
+#!/bin/sh
+# Bootstrap on both disks. Native tools prepare inputs and observe results.
+# Guest builds, the shell and all its children run without a tool search path.
+set -eu
+cd "$(dirname "$0")/.."
+watt=${WATT:-target/debug/watt}
+mkdir -p target
+work=$(mktemp -d "$PWD/target/environment.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+if [ -n "${WATT_SEED:-}" ]; then
+    cp "$WATT_SEED" "$work/seed.wasm"
+else
+    "$watt" build bootstrap/compiler.watt -o "$work/seed.wasm"
+fi
+(cd "$work" && sha256sum seed.wasm) > "$work/inputs.sha256"
+sha256sum bootstrap/*.watt examples/hello-wasi.wat examples/square/square.watt examples/square/bad.wat \
+    examples/link/src/main.watt examples/link/lib/math.watt >> "$work/inputs.sha256"
+
+seed_disk() {
+    WATT_SEED="$work/seed.wasm" WATT="$watt" scripts/workspace.sh "$@"
+}
+shell() {
+    PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
+}
+exercise() {
+    for tool in c2 compiler shell tools; do
+        "$watt" disk cat "$disk" "$tool.wasm" > "$work/$tool.wasm"
+        wasm-validate "$work/$tool.wasm"
+    done
+    cmp "$work/c2.wasm" "$work/compiler.wasm"
+    shell <<'COMMANDS' > "$work/session"
+build compiler.watt rebuilt.wasm
+build shell.watt rebuilt-shell.wasm
+build tools.watt rebuilt-tools.wasm
+cp square.watt copy.watt
+test copy.watt square.wasm square-tests.wasm
+test src/main.watt linked.wasm linked-tests.wasm
+run linked.wasm
+build hello-wasi.wat hello.wasm
+exec hello.wasm
+build bad.wat bad.wasm
+ls
+exit
+COMMANDS
+    for name in compiler shell tools; do
+        rebuilt=rebuilt-$name
+        if [ "$name" = compiler ]; then rebuilt=rebuilt; fi
+        "$watt" disk cat "$disk" "$rebuilt.wasm" > "$work/$rebuilt.wasm"
+        cmp "$work/$name.wasm" "$work/$rebuilt.wasm"
+    done
+    grep -Fx 'PASS test_square (1)' "$work/session"
+    grep -Fx 'PASS test_main (1)' "$work/session"
+    grep -Fx '8' "$work/session"
+    grep -Fx 'Hello world!' "$work/session"
+    grep -Fx 'linked.wasm' "$work/session"
+    shell cat copy.watt > "$work/copy"
+    cmp examples/square/square.watt "$work/copy"
+    status=0
+    shell check square-tests.wasm bad.wasm > "$work/mutant" || status=$?
+    test "$status" = 1
+    grep -Fxq 'FAIL test_square (0)' "$work/mutant"
+    echo 'PASS mutant rejected'
+}
+
+disk="$work/image.wdisk"
+seed_disk "$disk"
+exercise
+cp "$disk" "$work/restarted.wdisk"
+disk="$work/restarted.wdisk"
+exercise
+cmp "$work/image.wdisk" "$disk"
+
+disk="$work/tree"
+seed_disk --dir "$disk"
+exercise
+# Reconstruct the tree only from Git's index. No metadata cache is copied.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+git -C "$disk" init -q
+git -C "$disk" add -- .
+git -C "$disk" checkout-index --all --prefix="$work/checkout/"
+disk="$work/checkout"
+test "$(shell run linked.wasm)" = 8
+exercise
+diff -r "$work/tree/files" "$disk/files"
+cp "$work/inputs.sha256" target/mvp2-inputs.sha256
+echo "PASS offline guest bootstrap, shell, local linking, suites and both restarts"

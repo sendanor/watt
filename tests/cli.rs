@@ -1,47 +1,7 @@
 //! Exercise the same CLI and file formats that a successor compiler can implement.
-use std::{fs, path::PathBuf, process::Command};
-
-struct Project(PathBuf);
-
-impl Project {
-    fn new(name: &str) -> Self {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{}-{name}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn put(&self, name: &str, text: &str) {
-        let path = self.0.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn read(&self, name: &str) -> Vec<u8> {
-        fs::read(self.0.join(name)).unwrap()
-    }
-
-    fn cli(&self, args: &[&str], code: i32) -> String {
-        let result = Command::new(env!("CARGO_BIN_EXE_watt"))
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap();
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(result.status.code(), Some(code), "{args:?}: {log}");
-        log
-    }
-}
-
-impl Drop for Project {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+mod common;
+use common::Project;
+use std::fs;
 
 const SQUARE: &str = include_str!("../examples/square/square.watt");
 
@@ -542,5 +502,125 @@ fn wasi_status_streams_and_limits() {
         p.cli(&["build", "command.wat", "-o", "command.wasm"], 0);
         let log = p.cli(&["run", "--wasi", "command.wasm"], code);
         assert!(log.contains(reason), "{log}");
+    }
+}
+
+#[test]
+fn usage_and_file_errors_explain_what_failed() {
+    let p = Project::new("usage");
+    p.put("ok.wat", "(module)");
+    assert!(p.cli(&["--help"], 0).contains("watt disk create"));
+    for (args, reason) in [
+        (&["check", "--wrong"][..], "unexpected argument"),
+        (&["unknown", "ok.wat"], "unknown command"),
+        (&["disk", "wrong"], "expected disk create"),
+        (&["run", "--invoke"], "missing value"),
+        (
+            &["build", "ok.wat", "-o", "missing/out.wasm"],
+            "output missing",
+        ),
+        (&["build", "ok.wat", "-o", "."], "write ."),
+        (&["run", "missing.wasm"], "read missing"),
+        (&["check", "missing.wat"], "source missing"),
+        (
+            &["check", "ok.wat", "--root", "missing"],
+            "workspace missing",
+        ),
+        (&["disk", "list", "missing"], "open missing"),
+    ] {
+        let log = p.cli(args, 2);
+        assert!(log.contains(reason), "{args:?}: {log}");
+    }
+}
+
+#[test]
+fn unsupported_tokens_and_test_operands_are_diagnosed() {
+    let p = Project::new("operands");
+    for (source,reason) in [
+        (r#"(module (func (export "f") (param f32) (result i32) (test (args 1) (expect 0)) i32.const 0))"#, "only i32 and i64"),
+        (")","unexpected closing parenthesis"),
+        ("(module (@custom \"x\"))","unsupported annotation"),
+        ("(module (func (export \"f\") (param i32) (result f32) (test (args 1) (expect 0)) f32.const 0))","only i32 and i64"),
+        ("(module (func (export \"f\") (param i32) (result i32) (test (args 0x100000000) (expect 0)) i32.const 0))","invalid argument"),
+    ] {
+        p.put("bad.watt",source);
+        assert!(p.cli(&["check","bad.watt"],2).contains(reason));
+    }
+}
+
+#[test]
+fn preserve_native_memory_import_and_passive_data_count() {
+    let p = Project::new("passive");
+    p.put(
+        "import.wat",
+        r#"(module (import "host" "memory" (memory 1)))"#,
+    );
+    p.cli(&["build", "import.wat", "-o", "import.wasm"], 0);
+    assert_eq!(
+        p.read("import.wasm"),
+        wat::parse_str("(module (import \"host\" \"memory\" (memory 1)))").unwrap()
+    );
+    p.put(
+        "init.wat",
+        r#"(module (memory 1) (data "*")
+        (func (export "value") (result i32)
+          i32.const 0 i32.const 0 i32.const 1 memory.init 0 data.drop 0
+          i32.const 0 i32.load8_u))"#,
+    );
+    assert_eq!(p.cli(&["run", "init.wat", "--invoke", "value"], 0), "42\n");
+}
+
+#[test]
+fn compare_reports_changed_inputs_abi_and_test_membership() {
+    let p = Project::new("compare");
+    p.put(
+        "old.watt",
+        SQUARE
+            .replace(
+                "    local.get",
+                "    (test (args 2) (expect 4))\n    local.get",
+            )
+            .as_str(),
+    );
+    p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "old.watt",
+            "-o",
+            "suite.wasm",
+            "--report",
+            "old.json",
+        ],
+        0,
+    );
+    p.put(
+        "new.watt",
+        r#"(module
+        (func (export "square") (param i64) (result i64)
+          (test (args -5) (expect 25)) local.get 0 local.get 0 i64.mul)
+        (func (export "added") (result i32)
+          (test (args) (expect 1)) i32.const 1))"#,
+    );
+    let log = p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "new.watt",
+            "-o",
+            "suite.wasm",
+            "--compare",
+            "old.json",
+        ],
+        0,
+    );
+    for phrase in [
+        "implementation changed",
+        "arguments changed",
+        "target ABI changed",
+        "test_added: added",
+        "test_square#2: removed",
+    ] {
+        assert!(log.contains(phrase), "{log}");
     }
 }

@@ -351,3 +351,7 @@ impl Linker {
         Ok(module.finish())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/compiler.rs"]
+mod tests;

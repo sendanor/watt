@@ -1,0 +1,66 @@
+use super::*;
+
+#[test]
+fn reencoder_refuses_unknown_sections_even_without_the_frontend() {
+    let mut module = enc::Module::new();
+    module.section(&enc::RawSection { id: 99, data: &[] });
+    let mut map = Indices {
+        type_base: 0,
+        functions: vec![],
+    };
+    let err = Linker::default()
+        .encode(&module.finish(), &BTreeMap::new(), &mut map, true)
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported module section"));
+}
+
+#[test]
+fn reencoder_preserves_entry_state_and_remaps_references() -> Result<()> {
+    // Put the library between the native import and the entry functions.
+    // The start function, direct call and table must use the remapped indices.
+    let library = source::parse("(module (func (export \"init\") (result i32) i32.const 42))")?;
+    let entry = source::parse(
+        r#"(module
+        (type $ret (func (result i32)))
+        (import "host" "adjust" (global $adjust i32))
+        (import-source "lib.watt" "init" (func $init (result i32)))
+        (import "host" "log" (func (param i32)))
+        (memory 1) (data "*") (table 1 funcref) (elem (i32.const 0) $init)
+        (global $n (mut i32) (i32.const 0))
+        (func $start call $init global.set $n data.drop 0)
+        (start $start)
+        (func (export "value") (result i32) global.get $n
+            i32.const 0 call_indirect (type $ret) i32.add global.get $adjust i32.add))"#,
+    )?;
+    let mut linker = Linker::default();
+    let mut lib_map = Indices {
+        type_base: 0,
+        functions: vec![1],
+    };
+    assert!(linker
+        .encode(&library.wasm, &library.imports, &mut lib_map, false)?
+        .is_empty());
+    let mut entry_map = Indices {
+        type_base: 1,
+        functions: vec![1, 0, 2, 3],
+    };
+    let bytes = linker.encode(&entry.wasm, &entry.imports, &mut entry_map, true)?;
+    validate(&bytes)?;
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::from_binary(&engine, &bytes)?;
+    let mut store = wasmtime::Store::new(&engine, ());
+    let log = wasmtime::Func::wrap(&mut store, |_: i32| {});
+    let adjust = wasmtime::Global::new(
+        &mut store,
+        wasmtime::GlobalType::new(wasmtime::ValType::I32, wasmtime::Mutability::Const),
+        wasmtime::Val::I32(1),
+    )?;
+    let instance = wasmtime::Instance::new(&mut store, &module, &[adjust.into(), log.into()])?;
+    assert_eq!(
+        instance
+            .get_typed_func::<(), i32>(&mut store, "value")?
+            .call(&mut store, ())?,
+        85
+    );
+    Ok(())
+}

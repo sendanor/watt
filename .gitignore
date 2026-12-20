@@ -160,3 +160,7 @@ vite.config.ts.timestamp-*
 /target/
 /vendor/
 *.wasm
+
+# Local virtual disk images and pending writes
+*.wdisk
+*.wdisk.writing

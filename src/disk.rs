@@ -1,0 +1,298 @@
+//! Single-workspace disk. The guest sees only relative UTF-8 names and bytes.
+//! Only the host adapters see native paths.
+
+mod directory;
+use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8] = b"WATTDISK\x01";
+const MAX_FILES: usize = 1024;
+pub const MAX_PATH: usize = 512;
+const MAX_FILE: usize = 4 << 20;
+const MAX_DATA: usize = 16 << 20;
+const MAX_IMAGE: usize = MAGIC.len() + 4 + MAX_FILES * (6 + MAX_PATH) + MAX_DATA + 32;
+
+#[derive(Clone)]
+pub struct Disk {
+    path: PathBuf,
+    original: Option<[u8; 32]>,
+    directory: bool,
+    files: BTreeMap<String, Vec<u8>>,
+    used: usize,
+    dirty: bool,
+}
+
+pub fn valid(name: &str) -> bool {
+    name.len() <= MAX_PATH
+        && !name.contains(['\\', ':'])
+        && !name.chars().any(char::is_control)
+        && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn relative(name: &str) -> Result<&str> {
+    let path = name.strip_prefix("/home/").unwrap_or(name);
+    ensure!(valid(path), "invalid virtual path {name:?}");
+    Ok(path)
+}
+
+fn read_limited(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= max, "file exceeds {max} bytes");
+    Ok(bytes)
+}
+
+fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    input.split_off(..len).context("truncated disk image")
+}
+
+fn u32_field(input: &mut &[u8]) -> Result<usize> {
+    Ok(u32::from_le_bytes(take(input, 4)?.try_into()?) as usize)
+}
+
+impl Disk {
+    pub(crate) fn new(path: &Path) -> Self {
+        Self {
+            path: path.into(),
+            original: None,
+            directory: false,
+            files: BTreeMap::new(),
+            used: 0,
+            dirty: true,
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            return directory::open(path);
+        }
+        let bytes = read_limited(path, MAX_IMAGE)?;
+        let mut disk = Self::new(path);
+        let end = bytes
+            .len()
+            .checked_sub(32)
+            .context("truncated disk image")?;
+        let (mut input, checksum) = bytes.split_at(end);
+        ensure!(
+            Sha256::digest(input).as_slice() == checksum,
+            "disk checksum mismatch"
+        );
+        disk.original = Some(checksum.try_into()?);
+        ensure!(
+            take(&mut input, MAGIC.len())? == MAGIC,
+            "unsupported disk format"
+        );
+        let count = u32_field(&mut input)?;
+        ensure!(count <= MAX_FILES, "too many disk entries");
+        for _ in 0..count {
+            let n = u16::from_le_bytes(take(&mut input, 2)?.try_into()?) as usize;
+            let size = u32_field(&mut input)?;
+            let name = std::str::from_utf8(take(&mut input, n)?)?;
+            ensure!(
+                disk.files
+                    .last_key_value()
+                    .is_none_or(|(last, _)| last.as_str() < name),
+                "duplicate or unordered disk entry"
+            );
+            ensure!(size <= MAX_FILE, "disk file too large");
+            disk.insert(name, take(&mut input, size)?.to_vec())?;
+        }
+        ensure!(input.is_empty(), "trailing disk content");
+        disk.dirty = false;
+        Ok(disk)
+    }
+
+    pub fn get(&self, name: &str) -> Result<&[u8]> {
+        let name = relative(name)?;
+        self.files
+            .get(name)
+            .map(Vec::as_slice)
+            .with_context(|| format!("missing disk file /home/{name}"))
+    }
+
+    pub fn accepts(&self, name: &str) -> bool {
+        valid(name) && (!self.directory || directory::allowed(name))
+    }
+
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.files.keys().nth(index).map(String::as_str)
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+    }
+
+    // Directories are implicit. Reject a file that would hide a subtree or
+    // require another file to act as its parent.
+    pub fn conflicts(&self, name: &str) -> bool {
+        let prefix = format!("{name}/");
+        name.match_indices('/')
+            .any(|(i, _)| self.exists(&name[..i]))
+            || self
+                .files
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&prefix))
+    }
+
+    pub fn insert(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+        ensure!(
+            self.accepts(name) && !self.conflicts(name),
+            "invalid or conflicting disk path {name:?}"
+        );
+        let old = self.files.get(name);
+        ensure!(
+            old.is_some() || self.files.len() < MAX_FILES,
+            "disk entry limit exceeded"
+        );
+        let used = self.used - old.map_or(0, Vec::len) + data.len();
+        ensure!(
+            data.len() <= MAX_FILE && used <= MAX_DATA,
+            "disk quota exceeded"
+        );
+        self.used = used;
+        self.files.insert(name.into(), data);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn write(&mut self, name: &str, offset: usize, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let bytes = self.files.get_mut(name).context("missing open file")?;
+        let end = offset.checked_add(data.len()).context("file too large")?;
+        let growth = end.saturating_sub(bytes.len());
+        ensure!(
+            end <= MAX_FILE && growth <= MAX_DATA - self.used,
+            "disk quota exceeded"
+        );
+        self.used += growth;
+        bytes.resize(bytes.len() + growth, 0);
+        bytes[offset..end].copy_from_slice(data);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.used + self.files.len() * 24 + 45);
+        bytes.extend(MAGIC);
+        bytes.extend((self.files.len() as u32).to_le_bytes());
+        for (name, data) in &self.files {
+            bytes.extend((name.len() as u16).to_le_bytes());
+            bytes.extend((data.len() as u32).to_le_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend(data);
+        }
+        bytes.extend(Sha256::digest(&bytes));
+        bytes
+    }
+
+    pub fn publish(self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if self.directory {
+            return directory::publish(&self);
+        }
+        let bytes = self.encode();
+        // One exclusive sibling doubles as the writer lock. Recheck the
+        // snapshot while holding it so a slow command cannot lose an update.
+        let mut temp = self.path.as_os_str().to_owned();
+        temp.push(".writing");
+        let temp = PathBuf::from(temp);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("cannot reserve {}", temp.display()))?;
+        let result = (|| -> Result<()> {
+            let old = self.path.symlink_metadata();
+            if let Some(expected) = self.original {
+                ensure!(old?.is_file(), "expected a regular disk image");
+                let current = read_limited(&self.path, MAX_IMAGE)?;
+                ensure!(
+                    current.len() >= 32
+                        && Sha256::digest(&current[..current.len() - 32]).as_slice() == expected
+                        && current.ends_with(&expected),
+                    "disk changed during execution"
+                );
+                if current == bytes {
+                    drop(file);
+                    fs::remove_file(&temp)?;
+                    return Ok(());
+                }
+            } else {
+                ensure!(
+                    matches!(old, Err(e) if e.kind()==io::ErrorKind::NotFound),
+                    "disk already exists"
+                );
+            }
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &self.path)?;
+            Ok(())
+        })();
+        // Never unlink the path after a successful rename. A different writer
+        // may already have reserved the same name.
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+}
+
+pub fn cli(args: &[String]) -> Result<()> {
+    match args {
+        [op, rest @ ..] if op == "create" => {
+            let directory = rest.first().is_some_and(|s| s == "--dir");
+            let (path, files) = rest[usize::from(directory)..]
+                .split_first()
+                .context("missing disk path")?;
+            ensure!(!path.starts_with("--"), "unknown disk option {path}");
+            let mut disk = Disk::new(Path::new(path));
+            disk.directory = directory;
+            for file in files {
+                let name = Path::new(file)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .context("missing file name")?;
+                ensure!(!disk.exists(name), "duplicate disk file {name:?}");
+                disk.insert(name, read_limited(Path::new(file), MAX_FILE)?)?;
+            }
+            disk.publish()
+        }
+        [op, path, name, file] if op == "put" => {
+            let mut disk = Disk::open(Path::new(path))?;
+            disk.insert(relative(name)?, read_limited(Path::new(file), MAX_FILE)?)?;
+            disk.publish()
+        }
+        [op, path] if op == "list" => {
+            for name in Disk::open(Path::new(path))?.files.keys() {
+                println!("/home/{name}");
+            }
+            Ok(())
+        }
+        [op, path, name] if op == "cat" => {
+            io::stdout().write_all(Disk::open(Path::new(path))?.get(name)?)?;
+            Ok(())
+        }
+        _ => bail!("expected disk create, put, list or cat (see watt --help)"),
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/disk.rs"]
+mod tests;

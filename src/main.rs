@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod compiler;
+mod disk;
+mod disk_wasi;
 mod host;
 mod source;
 mod suite;
@@ -16,15 +18,23 @@ const HELP: &str = "WATT seed compiler (C0)
 
   watt check SOURCE
   watt build SOURCE -o MODULE.wasm
-  watt run MODULE [--invoke main]
-  watt run --wasi [--root DIR] COMMAND.wasm -- [ARGS...]
+  watt run [--disk DISK] MODULE [--invoke main]
+  watt run --shell --disk DISK SHELL.wasm -- [ARGS...]
+  watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm -- [ARGS...]
   watt test SOURCE [--target MODULE]
   watt test --emit-wasm SOURCE -o SUITE.wasm [--report FILE] [--compare OLD]
-  watt test SUITE.wasm --target MODULE
+  watt test [--disk DISK] SUITE.wasm --target MODULE
+  watt disk create [--dir] DISK [HOST_FILE...]
+  watt disk put DISK GUEST_PATH HOST_FILE
+  watt disk list DISK
+  watt disk cat DISK GUEST_PATH
 
+DISK is an image or a directory initialized with disk create --dir.
+Directory disks store /home paths as ordinary files under DISK/files/.
 MODULE accepts .wat, .watt or .wasm. Use --root DIR to set the workspace
 for source imports (default: current directory). WASI has no filesystem
-access unless --root grants a directory as /home. WASI returns the guest
+access unless --root or --disk grants /home. With --disk, modules must
+be .wasm files on the disk. WASI returns the guest
 exit status. For other commands, exit 1 means a failed
 expectation. Exit 2 means a build, setup or execution error.";
 
@@ -60,6 +70,11 @@ fn load(path: &Path, root: &Path) -> Result<Vec<u8>> {
     }
 }
 
+fn module_name(path: &Path) -> Result<&str> {
+    ensure!(binary(path), "disk execution requires a .wasm module");
+    path.to_str().context("invalid module path")
+}
+
 fn cli() -> Result<u8> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_default();
@@ -67,9 +82,15 @@ fn cli() -> Result<u8> {
         println!("{HELP}");
         return Ok(0);
     }
+    if command == "disk" {
+        disk::cli(&args.collect::<Vec<_>>())?;
+        return Ok(0);
+    }
+    let mut image = None;
     let mut input = None;
     let mut root = None;
     let mut wasi = false;
+    let mut shell = false;
     let mut guest_args = Vec::new();
     let mut output = None;
     let mut target = None;
@@ -83,8 +104,15 @@ fn cli() -> Result<u8> {
                 .with_context(|| format!("missing value for {arg}"))
         };
         match arg.as_str() {
+            "--disk" if command == "run" || command == "test" => {
+                image = Some(PathBuf::from(value()?))
+            }
             "--root" => root = Some(PathBuf::from(value()?)),
-            "--wasi" if command == "run" => wasi = true,
+            "--wasi" if command == "run" && !wasi => wasi = true,
+            "--shell" if command == "run" && !wasi => {
+                shell = true;
+                wasi = true;
+            }
             "--" if wasi => {
                 guest_args.extend(args);
                 break;
@@ -102,16 +130,41 @@ fn cli() -> Result<u8> {
         }
     }
     let path = input.context("missing input file")?;
+    ensure!(
+        image.is_none() || root.is_none(),
+        "cannot combine --root and --disk"
+    );
     if wasi {
         ensure!(
             invoke.is_none() && binary(&path),
             "WASI requires a .wasm command with _start"
         );
-        let name = path
-            .file_name()
-            .context("missing module name")?
-            .to_string_lossy();
-        return host::command(&read(&path)?, &name, &guest_args, root.as_deref());
+        ensure!(!shell || image.is_some(), "--shell requires --disk");
+        let workspace = match image {
+            Some(image) => host::Workspace::Image(disk::Disk::open(&image)?),
+            None => host::Workspace::Host(root.as_deref()),
+        };
+        return host::command(&path, &guest_args, workspace, shell);
+    }
+    if let Some(image) = image {
+        ensure!(
+            !emit && output.is_none() && report.is_none() && compare.is_none(),
+            "run the guest compiler to emit a suite on a disk"
+        );
+        let disk = disk::Disk::open(&image)?;
+        let module = disk.get(module_name(&path)?)?;
+        if command == "test" {
+            let target = target.context("a compiled suite requires --target")?;
+            return Ok(u8::from(!host::test(
+                module,
+                disk.get(module_name(&target)?)?,
+            )?));
+        }
+        println!(
+            "{}",
+            host::run(module, invoke.as_deref().unwrap_or("main"))?
+        );
+        return Ok(0);
     }
     let root = root.unwrap_or_else(|| PathBuf::from("."));
     let mut destinations = Vec::new();

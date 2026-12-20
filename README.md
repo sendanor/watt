@@ -2,7 +2,7 @@
 
 WATT extends WebAssembly Text (WAT) with semantic types, inline tests, and contracts. It targets standard WebAssembly without requiring a language runtime.
 
-This repository includes a Rust seed compiler (C0) and a [self-hosted compiler written in WATT](bootstrap/README.md) for [MVP 1](https://watt-lang.jheusala.chatgpt.site/docs/mvp). Both emit core WebAssembly and separate integer test suites. C0 also links local source functions. Semantic types, contracts and the virtual development environment remain future work.
+The Rust seed compiler (C0) and the [self-hosted WATT compiler](bootstrap/README.md) both emit core WebAssembly, link local functions and extract integer test suites. The [MVP 2 environment](bootstrap/mvp2.md) runs a WATT shell and tools on a virtual disk. Semantic types and contracts remain on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
 
 ## Try it
 
@@ -58,6 +58,20 @@ Run `scripts/bootstrap.sh` after building C0. It produces `target/bootstrap/c1.w
 
 Use `watt run --wasi [--root DIR] COMMAND.wasm -- [ARGS...]` for WASI Preview 1 commands. The optional directory grants read and write access at `/home`. The default grants no directories. Arguments after `--` go directly to the guest.
 
+## Offline workspace
+
+Create a new directory disk with the compiler, shell, tools and examples. The guest sees `my-disk/files/` as `/home`. The following example links two source files, runs a separate test suite and prints 8.
+
+```sh
+scripts/workspace.sh --dir my-disk
+target/debug/watt run --shell --disk my-disk shell.wasm -- test src/main.watt main.wasm cases.wasm
+target/debug/watt run --shell --disk my-disk shell.wasm -- run main.wasm
+```
+
+Edit ordinary files under `my-disk/files/` between runs. Git can track the entire disk including the version marker. No metadata database is needed. Use `scripts/workspace.sh my-disk.wdisk` for one binary image. Use `watt disk create --dir DIR` or `watt disk create IMAGE` to start empty.
+
+Run `watt run --shell --disk my-disk shell.wasm --` to read commands from stdin. Finish with `exit` or EOF to publish the session. A failed command discards session writes. Grant the loader only to a trusted shell. See the [commands, disk formats, host ABI and limits](bootstrap/mvp2.md).
+
 ## C0 profile
 
 - **Source** — One UTF-8 text module per file. Use explicit WAT signatures. The lexer handles line comments, nested block comments and string escapes. Parenthesis nesting is limited to 256 levels.
@@ -75,7 +89,16 @@ cargo test --locked
 cargo build --locked
 scripts/verify.sh
 scripts/bootstrap.sh
+scripts/disk.sh
+scripts/environment.sh
+scripts/coverage.sh
 ```
+
+`scripts/coverage.sh` requires `llvm-cov` and `llvm-profdata` matching rustc. Install them with `rustup component add llvm-tools-preview` or put matching tools on PATH. It requires 100% line and function coverage across `src/`. See `target/coverage/rust.txt` and `target/coverage/rust.lcov` for details. With vendored crates use `scripts/coverage.sh --config scripts/vendor.toml --offline`.
+
+The regular Cargo tests require 100% executable line coverage of the compiler, shell and tools under `bootstrap/`. They instrument test-only modules in memory and record executed instruction locations on an extra page. Structural delimiters and data declarations have no executable instructions. The coverage targets exclude dependencies, examples, tests and verification scripts. They do not measure branch coverage.
+
+`scripts/environment.sh` uses Git, WABT and `sha256sum` to check offline rebuilds and restarts on both disk formats. Supply `WATT_SEED=path/to/seed.wasm` to use an existing seed.
 
 The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-validate`) and Node.js. It assembles reference modules, validates C0 output, checks imports and exports and runs the same suite in a second engine. The expected results are `1,1,0`. Set `WATT` to an absolute executable path to check another build. Tested with Rust 1.98.1, Wasmtime 25.0.3, WABT 1.0.41 and Node.js 24.
 

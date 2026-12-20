@@ -1,0 +1,345 @@
+//! Instrument only an in-memory copy of each guest. One byte per source
+//! line lives on a separate page beyond all production memory arenas.
+use anyhow::{ensure, Result};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use wasmparser::Validator;
+use wasmtime::{Engine, Linker, Module, Store};
+use wasmtime_wasi::{preview1, DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+use wast::core::{FuncKind, Instruction, MemArg, MemoryKind, ModuleField, ModuleKind};
+use wast::parser::{parse, ParseBuffer};
+use wast::token::Index;
+
+const SOURCE: &str = include_str!("../bootstrap/compiler.watt");
+const PAGE: usize = 65536;
+
+fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
+    let mut buffer = ParseBuffer::new(source)?;
+    buffer.track_instr_spans(true);
+    let wast::Wat::Module(mut module) = parse(&buffer)? else {
+        anyhow::bail!("expected a core module")
+    };
+    let ModuleKind::Text(fields) = &mut module.kind else {
+        anyhow::bail!("expected source text")
+    };
+    let mut base = None;
+    for field in fields.iter_mut() {
+        if let ModuleField::Memory(memory) = field {
+            if let MemoryKind::Normal(ty) = &mut memory.kind {
+                base = Some(ty.limits.min as usize * PAGE);
+                ty.limits.min += 1;
+            }
+        }
+    }
+    let base = base.unwrap();
+    let mut lines = BTreeSet::new();
+    for field in fields {
+        let ModuleField::Func(function) = field else {
+            continue;
+        };
+        let FuncKind::Inline { expression, .. } = &mut function.kind else {
+            continue;
+        };
+        let spans = expression.instr_spans.take().unwrap();
+        assert_eq!(spans.len(), expression.instrs.len());
+        let mut code = Vec::new();
+        for (op, span) in expression.instrs.iter().zip(spans.iter()) {
+            // End and Else delimit folded expressions. There is no source
+            // operation to run at a closing parenthesis.
+            if !matches!(op, Instruction::End(_) | Instruction::Else(_)) {
+                let line = span.linecol_in(source).0 + 1;
+                assert!(line < PAGE);
+                lines.insert(line);
+                code.push(Instruction::I32Const((base + line) as i32));
+                code.push(Instruction::I32Const(1));
+                code.push(Instruction::I32Store8(MemArg {
+                    align: 1,
+                    offset: 0,
+                    memory: Index::Num(0, *span),
+                }));
+            }
+            code.push(op.clone());
+        }
+        expression.instrs = code.into_boxed_slice();
+    }
+    let bytes = module.encode()?;
+    Validator::new().validate_all(&bytes)?;
+    Ok((bytes, base, lines))
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Host {
+    Normal,
+    ReturningExit,
+    WriteError,
+}
+
+#[test]
+fn compiler_source_lines() -> Result<()> {
+    let (bytes, base, lines) = instrument(SOURCE)?;
+    let engine = Engine::new(wasmtime::Config::new().consume_fuel(true))?;
+    let module = Module::from_binary(&engine, &bytes)?;
+    let dir = Scratch(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("coverage-{}", std::process::id())),
+    );
+    fs::create_dir_all(&dir.0)?;
+    let input = dir.0.join("input.watt");
+    let output = dir.0.join("output.wasm");
+    let mut missing = lines.clone();
+    let mut run = |source: &str, args: &[&str], status: i32, host: Host| -> Result<()> {
+        fs::write(&input, source)?;
+        if output.exists() {
+            fs::remove_file(&output)?;
+        }
+        let mut builder = WasiCtxBuilder::new();
+        builder.arg("compiler.wasm").args(args).preopened_dir(
+            &dir.0,
+            "/home",
+            DirPerms::all(),
+            FilePerms::all(),
+        )?;
+        let mut store = Store::new(&engine, builder.build_p1());
+        store.set_fuel(1_000_000_000)?;
+        let mut linker = Linker::new(&engine);
+        preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
+        if host == Host::ReturningExit {
+            // A nonconforming host returning from proc_exit must still trap.
+            linker.allow_shadowing(true).func_wrap(
+                "wasi_snapshot_preview1",
+                "proc_exit",
+                |_: i32| {},
+            )?;
+        }
+        if host == Host::WriteError {
+            linker.allow_shadowing(true).func_wrap(
+                "wasi_snapshot_preview1",
+                "fd_write",
+                |_: i32, _: i32, _: i32, _: i32| 29i32,
+            )?;
+        }
+        let instance = linker.instantiate(&mut store, &module)?;
+        let result = instance
+            .get_typed_func::<(), ()>(&mut store, "_start")?
+            .call(&mut store, ());
+        if host == Host::ReturningExit {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<wasmtime::Trap>(),
+                Some(&wasmtime::Trap::UnreachableCodeReached)
+            );
+        } else if status == 0 {
+            result?;
+            Validator::new().validate_all(&fs::read(&output)?)?;
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<I32Exit>().map(|e| e.0),
+                Some(status),
+                "{err:#}"
+            );
+        }
+        if host == Host::WriteError {
+            assert!(fs::read(&output)?.is_empty());
+        } else if status != 0 {
+            ensure!(!output.exists(), "failed compilation wrote output");
+        }
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        missing.retain(|line| memory.data(&store)[base + line] == 0);
+        Ok(())
+    };
+    let build = ["build", "input.watt", "-o", "output.wasm"];
+    let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
+    run(SOURCE, &build, 0, Host::Normal)?;
+    for src in [
+        include_str!("../examples/bytes.watt"),
+        include_str!("../examples/square/square.watt"),
+        r#"(module (; (;nested;) ;)
+            (func (export "wide#%") (param i64) (result i64)
+              (test (args 0xffff_ffff_ffff_ffff) (expect -1))
+              (test (args 0) (expect 0)) local.get 0))"#,
+    ] {
+        run(src, &build, 0, Host::Normal)?;
+        run(src, &tests, 0, Host::Normal)?;
+    }
+    run(
+        r#"(module (memory 1) (data (i32.const 0) "\n\r\t\"\\")
+        (func (result i32) (block (br 0)) i32.const 42))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        "(module)",
+        &["build", "/home/input.watt", "-o", "/home/output.wasm"],
+        0,
+        Host::Normal,
+    )?;
+    run("(module)", &[], 2, Host::ReturningExit)?;
+    run("(module (invalid))", &build, 2, Host::ReturningExit)?;
+    run("(module (func unknown))", &build, 2, Host::Normal)?;
+    run(
+        "(module (func (result f32) f32.const 0))",
+        &build,
+        2,
+        Host::Normal,
+    )?;
+    run("(module)", &tests, 2, Host::Normal)?;
+    run("(module)", &build, 2, Host::WriteError)?;
+    run(
+        "(module)",
+        &["build", "input.watt", "-x", "output.wasm"],
+        2,
+        Host::Normal,
+    )?;
+    run(
+        r#"(module (func (export "f")) (func (export "f")))"#,
+        &build,
+        2,
+        Host::Normal,
+    )?;
+    let cases = "(test (args) (expect 1))".repeat(10);
+    let ten = format!(r#"(module (func (export "f") (result i32) {cases} i32.const 1))"#);
+    run(&ten, &tests, 0, Host::Normal)?;
+    let suite = Module::from_binary(&engine, &fs::read(&output)?)?;
+    assert!(suite.get_export("test_f#10").is_some());
+    for name in [
+        "missing",
+        "/other/input.watt",
+        "../input.watt",
+        "./input.watt",
+        "input.watt/",
+        "input.watt",
+    ] {
+        run(
+            "(module)",
+            &["build", name, "-o", "input.watt"],
+            2,
+            Host::Normal,
+        )?;
+    }
+    fs::create_dir(dir.0.join("lib"))?;
+    fs::write(
+        dir.0.join("lib/add.watt"),
+        include_str!("../examples/link/lib/math.watt"),
+    )?;
+    fs::write(
+        dir.0.join("lib/helper.watt"),
+        r#"(module
+        (import-source "../lib/add.watt" "add" (func $sum (param i32 i32) (result i32)))
+        (func (export "double") (param i32) (result i32) local.get 0 local.get 0 call $sum))"#,
+    )?;
+    let linked = r#"(module
+        (import-source "./lib/helper.watt" "double" (func $double (param i32) (result i32)))
+        (import-source "lib/add.watt" "add" (func $add (param i32 i32) (result i32)))
+        (func (export "main") (result i32) (test (args) (expect 8))
+            i32.const 3 call $double i32.const 2 call $add))"#;
+    run(linked, &build, 0, Host::Normal)?;
+    run(linked, &tests, 0, Host::Normal)?;
+    report("compiler.watt", SOURCE, &missing, lines.len());
+    Ok(())
+}
+
+fn report(name: &str, source: &str, missing: &BTreeSet<usize>, total: usize) {
+    for line in missing {
+        eprintln!(
+            "uncovered {line}: {}",
+            source.lines().nth(*line - 1).unwrap()
+        );
+    }
+    println!(
+        "{name}: {} of {total} executable lines",
+        total - missing.len()
+    );
+    assert!(total > 0 && missing.is_empty());
+}
+
+// Exercise the guest control flow with repeatable input and status codes.
+// tests/environment.rs also runs the unmodified programs on the real loader.
+#[test]
+fn shell_and_tools_source_lines() -> Result<()> {
+    use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
+    let engine = Engine::new(wasmtime::Config::new().consume_fuel(true))?;
+    let dir = Scratch(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tools-{}", std::process::id())),
+    );
+    fs::create_dir_all(&dir.0)?;
+    fs::write(dir.0.join("src"), "data")?;
+    for (name, source) in [
+        ("shell.watt", include_str!("../bootstrap/shell.watt")),
+        ("tools.watt", include_str!("../bootstrap/tools.watt")),
+    ] {
+        let (bytes, base, lines) = instrument(source)?;
+        let mut missing = lines.clone();
+        let module = Module::from_binary(&engine, &bytes)?;
+        let mut run = |args: &[&str], input: &str, status: i32| -> Result<Vec<u8>> {
+            let out = MemoryOutputPipe::new(1024);
+            let mut builder = WasiCtxBuilder::new();
+            builder
+                .arg(name)
+                .args(args)
+                .stdin(MemoryInputPipe::new(input.as_bytes().to_vec()))
+                .stdout(out.clone())
+                .preopened_dir(&dir.0, "/home", DirPerms::all(), FilePerms::all())?;
+            let mut store = Store::new(&engine, builder.build_p1());
+            store.set_fuel(1_000_000)?;
+            let mut linker = Linker::new(&engine);
+            preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
+            linker.func_wrap("watt_host_v1", "launch", |mode: i32, _: i32, _: i32| {
+                i32::from(mode == 1)
+            })?;
+            linker.func_wrap(
+                "watt_host_v1",
+                "name",
+                |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>, i: u32, p: u32| {
+                    if i != 0 {
+                        return 0;
+                    }
+                    let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
+                    memory.write(&mut caller, p as usize, b"src").unwrap();
+                    3
+                },
+            )?;
+            let instance = linker.instantiate(&mut store, &module)?;
+            let result = instance
+                .get_typed_func::<(), ()>(&mut store, "_start")?
+                .call(&mut store, ());
+            let actual = match result {
+                Ok(()) => 0,
+                Err(err) => err.downcast::<I32Exit>()?.0,
+            };
+            assert_eq!(actual, status, "{name} {args:?}");
+            let memory = instance.get_memory(&mut store, "memory").unwrap();
+            missing.retain(|line| memory.data(&store)[base + line] == 0);
+            Ok(out.contents().to_vec())
+        };
+        if name == "shell.watt" {
+            run(
+                &[],
+                "\nls\ncat x\ncp x y\nbuild x y\ntest a b c\ncheck c b\nexec b x\nexit\n",
+                0,
+            )?;
+            run(&[], "  ls", 0)?;
+            run(&["ls"], "", 0)?;
+            run(&["run", "a"], "", 1)?;
+            run(&["bad"], "", 2)?;
+            run(&["test", "a", "b", "b"], "", 2)?;
+        } else {
+            assert_eq!(run(&["ls"], "", 0)?, b"src\n");
+            assert_eq!(run(&["cat", "src"], "", 0)?, b"data");
+            run(&["cp", "src", "dst"], "", 0)?;
+            assert_eq!(fs::read(dir.0.join("dst"))?, b"data");
+            run(&["cp", "src", "src"], "", 2)?;
+            run(&["bad", "src"], "", 2)?;
+        }
+        report(name, source, &missing, lines.len());
+    }
+    Ok(())
+}

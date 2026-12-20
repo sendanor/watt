@@ -1,0 +1,214 @@
+mod common;
+use common::Project;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn workspace(name: &str, directory: bool) -> Project {
+    let p = Project::new(name);
+    p.cli(
+        if directory {
+            &["disk", "create", "--dir", "dev"]
+        } else {
+            &["disk", "create", "dev"]
+        },
+        0,
+    );
+    for (name, source) in [
+        ("compiler", include_str!("../bootstrap/compiler.watt")),
+        ("shell", include_str!("../bootstrap/shell.watt")),
+        ("tools", include_str!("../bootstrap/tools.watt")),
+    ] {
+        command(&p, name, source);
+    }
+    p
+}
+
+fn command(p: &Project, name: &str, source: &str) {
+    let source_name = format!("{name}.watt");
+    let module = format!("{name}.wasm");
+    p.put(&source_name, source);
+    p.cli(&["build", &source_name, "-o", &module], 0);
+    p.cli(&["disk", "put", "dev", &module, &module], 0);
+}
+
+fn put(p: &Project, name: &str, content: &str) {
+    p.put("seed", content);
+    p.cli(&["disk", "put", "dev", name, "seed"], 0);
+}
+
+fn shell(p: &Project, args: &[&str], code: i32) -> String {
+    let mut cmd = vec!["run", "--shell", "--disk", "dev", "shell.wasm", "--"];
+    cmd.extend(args);
+    p.cli(&cmd, code)
+}
+
+fn script(p: &Project, input: &str, code: i32) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(code), "{log}");
+    log
+}
+
+#[test]
+fn shell_commits_one_batch_and_propagates_child_status() {
+    let p = workspace("session", true);
+    put(&p, "hello.wat", include_str!("../examples/hello.wat"));
+    put(
+        &p,
+        "square.watt",
+        include_str!("../examples/square/square.watt"),
+    );
+    put(&p, "bad.wat", include_str!("../examples/square/bad.wat"));
+    assert_eq!(script(&p,"cp hello.wat clone\nbuild clone hello.wasm\nrun hello.wasm\ntest square.watt sq.wasm cases.wasm\nbuild bad.wat bad.wasm\nexit\n",0),"42\nPASS test_square (1)\n");
+    assert_eq!(shell(&p, &["run", "hello.wasm"], 0), "42\n");
+    assert!(shell(&p, &["check", "cases.wasm", "hello.wasm"], 2).contains("missing binding"));
+    assert_eq!(
+        shell(&p, &["check", "cases.wasm", "bad.wasm"], 1),
+        "FAIL test_square (0)\n"
+    );
+    script(&p, "cp clone temporary\ncheck cases.wasm bad.wasm\n", 1);
+    assert!(!p.0.join("dev/files/temporary").exists());
+    shell(&p, &["cp", "hello.wat", "name with spaces"], 0);
+    assert_eq!(
+        shell(&p, &["cat", "name with spaces"], 0),
+        include_str!("../examples/hello.wat")
+    );
+    assert!(shell(&p, &["ls"], 0).contains("name with spaces\n"));
+    shell(&p, &["cp", "clone", "clone"], 2);
+    shell(&p, &["cp", "clone", ".git/config"], 2);
+    shell(&p, &["cat", "../.watt-disk"], 2);
+    shell(&p, &["exec", "shell.wasm", "ls"], 2);
+    shell(&p, &["run", "../hello.wasm"], 2);
+    shell(&p, &["run", "hello.wat"], 2);
+    shell(&p, &["run", "host-only.wasm"], 2);
+    shell(&p, &["unknown"], 2);
+    p.cli(&["run", "--wasi", "--disk", "dev", "shell.wasm"], 2);
+    p.cli(&["run", "--shell", "shell.wasm"], 2);
+    assert!(script(&p, &"ls\n".repeat(33), 2).contains("launch limit"));
+}
+
+#[test]
+fn guest_linker_resolves_a_diamond_and_preserves_native_imports() {
+    let p = workspace("resolve", true);
+    put(
+        &p,
+        "lib/add.watt",
+        include_str!("../examples/link/lib/math.watt"),
+    );
+    put(
+        &p,
+        "lib/more.watt",
+        r#"(module
+        (import-source "add.watt" "add" (func $x (param i32 i32) (result i32)))
+        (func $double (export "double") (param i32) (result i32) local.get 0 local.get 0 call 0))"#,
+    );
+    let entry = r#"(module
+        (import-source "../lib/more.watt" "double" (func $x (param i32) (result i32)))
+        (import-source "../lib/./add.watt" "add" (func $add (param i32 i32) (result i32)))
+        (func (export "main") (result i32) (test (args) (expect 8))
+            (call $add (call $x (i32.const 3)) (i32.const 2))))"#;
+    put(&p, "src/main.watt", entry);
+    shell(&p, &["test", "src/main.watt", "main.wasm", "tests.wasm"], 0);
+    assert_eq!(shell(&p, &["run", "main.wasm"], 0), "8\n");
+    let module =
+        wasmtime::Module::from_binary(&wasmtime::Engine::default(), &p.read("dev/files/main.wasm"))
+            .unwrap();
+    assert_eq!(module.imports().len(), 0);
+    assert_eq!(module.exports().len(), 1);
+    let control = entry.replace(
+        "(func (export",
+        r#"(import "../missing.watt" "native" (func $native)) (func (export"#,
+    );
+    put(&p, "src/main.watt", &control);
+    shell(&p, &["build", "src/main.watt", "control.wasm"], 0);
+    let module = wasmtime::Module::from_binary(
+        &wasmtime::Engine::default(),
+        &p.read("dev/files/control.wasm"),
+    )
+    .unwrap();
+    let imports = module
+        .imports()
+        .map(|i| (i.module(), i.name()))
+        .collect::<Vec<_>>();
+    assert_eq!(imports, [("../missing.watt", "native")]);
+    let previous = p.read("dev/files/main.wasm");
+    for broken in [
+        entry.replace("../lib/more.watt", "main.watt"),
+        entry.replace("../lib/more.watt", "../../escape.watt"),
+        entry.replace("../lib/more.watt", "/lib/more.watt"),
+        entry.replace("../lib/more.watt", "https://example.test"),
+        entry.replace("../lib/more.watt", "missing.watt"),
+        entry.replace("\"double\"", "\"missing\""),
+        entry.replace("(param i32)", "(param i64)"),
+    ] {
+        put(&p, "src/main.watt", &broken);
+        let error = shell(&p, &["build", "src/main.watt", "main.wasm"], 2);
+        assert!(
+            error.contains("src/main.watt: compiler:") && error.contains("near byte"),
+            "{error}"
+        );
+        assert_eq!(p.read("dev/files/main.wasm"), previous);
+    }
+    put(&p, "src/main.watt", entry);
+    shell(&p, &["build", "src/main.watt", "lib/add.watt"], 2);
+    put(&p, "lib/more.watt", r#"(module (memory 1))"#);
+    shell(&p, &["build", "src/main.watt", "main.wasm"], 2);
+}
+
+#[test]
+fn malformed_loader_requests_and_stream_quota_fail_closed() {
+    let p = workspace("bad-loader", false);
+    for (mode, count, ptr) in [(0, 0, 0), (0, 1, 65535), (9, 1, 0), (2, 1, 0)] {
+        command(
+            &p,
+            "probe",
+            &format!(
+                r#"(module
+          (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1) (data (i32.const 8) "tools.wasm\00")
+          (func (export "_start") i32.const 0 i32.const 8 i32.store
+            i32.const {mode} i32.const {count} i32.const {ptr} call $launch drop))"#
+            ),
+        );
+        p.cli(&["run", "--shell", "--disk", "dev", "probe.wasm"], 2);
+    }
+    command(
+        &p,
+        "flood",
+        r#"(module
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start") (local $i i32)
+           i32.const 4 i32.const 65536 i32.store
+           (loop $more
+             (if (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)) (then unreachable))
+             (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 128))))
+           (if (i32.ne (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)) (i32.const 51))
+              (then unreachable))))"#,
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(["run", "--wasi", "--disk", "dev", "flood.wasm"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

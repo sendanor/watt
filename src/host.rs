@@ -1,9 +1,30 @@
 //! Only explicit command invocations receive WASI capabilities.
-use crate::compiler::validate;
+use crate::{compiler::validate, disk::Disk, disk_wasi::Mount};
 use anyhow::{bail, ensure, Context, Result};
 use wasmtime::{
     Config, Engine, ExternType, FuncType, Instance, Module, Store, StoreLimits, StoreLimitsBuilder,
 };
+use wasmtime_wasi::preview1;
+
+mod loader;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Plain,
+    Shell,
+    Child,
+}
+
+pub struct Command {
+    wasi: preview1::WasiP1Ctx,
+    limits: StoreLimits,
+    pub mount: Option<Mount>,
+}
+
+pub enum Workspace<'a> {
+    Host(Option<&'a std::path::Path>),
+    Image(Disk),
+}
 
 fn engine() -> Result<Engine> {
     Engine::new(Config::new().consume_fuel(true))
@@ -60,8 +81,10 @@ pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
     }
     let mut passed = true;
     ensure!(suite.exports().len() > 0, "suite has no tests");
+    ensure!(suite.exports().len() <= 1024, "suite exceeds test limit");
     for export in suite.exports() {
         let name = export.name();
+        ensure!(name.len() <= 512, "test name too long");
         ensure!(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
@@ -97,29 +120,63 @@ pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
 }
 
 pub fn command(
-    bytes: &[u8],
-    name: &str,
+    path: &std::path::Path,
     args: &[String],
-    root: Option<&std::path::Path>,
+    workspace: Workspace<'_>,
+    shell: bool,
 ) -> Result<u8> {
-    use wasmtime_wasi::{preview1, DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+    let role = if shell { Role::Shell } else { Role::Plain };
+    let (status, mount) = execute(path, args, workspace, role)?;
+    if status == 0 {
+        if let Some(mount) = mount {
+            mount.disk.publish()?;
+        }
+    }
+    Ok(status)
+}
+
+fn execute(
+    path: &std::path::Path,
+    args: &[String],
+    workspace: Workspace<'_>,
+    role: Role,
+) -> Result<(u8, Option<Mount>)> {
+    use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
     let engine = Engine::new(Config::new().consume_fuel(true).epoch_interruption(true))?;
-    let module = load(&engine, bytes)?;
+    let name = path
+        .file_name()
+        .context("missing module name")?
+        .to_string_lossy();
+    let mut builder = WasiCtxBuilder::new();
+    builder.inherit_stdio().arg(name).args(args);
+    let (module, mount) = match workspace {
+        Workspace::Host(root) => {
+            if let Some(dir) = root {
+                builder.preopened_dir(dir, "/home", DirPerms::all(), FilePerms::all())?;
+            }
+            (load(&engine, &crate::read(path)?)?, None)
+        }
+        Workspace::Image(disk) => {
+            let bytes = disk.get(path.to_str().context("invalid command path")?)?;
+            (load(&engine, bytes)?, Some(Mount::new(disk)))
+        }
+    };
     for import in module.imports() {
         ensure!(
-            import.module() == "wasi_snapshot_preview1"
-                && matches!(
-                    import.name(),
-                    "args_sizes_get"
-                        | "args_get"
-                        | "fd_prestat_get"
-                        | "fd_prestat_dir_name"
-                        | "path_open"
-                        | "fd_read"
-                        | "fd_write"
-                        | "fd_close"
-                        | "proc_exit"
-                ),
+            loader::allows(role, import.module(), import.name())
+                || import.module() == "wasi_snapshot_preview1"
+                    && matches!(
+                        import.name(),
+                        "args_sizes_get"
+                            | "args_get"
+                            | "fd_prestat_get"
+                            | "fd_prestat_dir_name"
+                            | "path_open"
+                            | "fd_read"
+                            | "fd_write"
+                            | "fd_close"
+                            | "proc_exit"
+                    ),
             "unsupported command import {}.{}",
             import.module(),
             import.name()
@@ -134,40 +191,54 @@ pub fn command(
         Some(ExternType::Func(f)) if f.params().len() == 0 && f.results().len() == 0),
         "command must export _start with no parameters or results"
     );
-    let mut builder = WasiCtxBuilder::new();
-    builder.inherit_stdio().arg(name).args(args);
-    if let Some(dir) = root {
-        builder.preopened_dir(dir, "/home", DirPerms::all(), FilePerms::all())?;
-    }
-    let mut store = Store::new(&engine, (builder.build_p1(), limits()));
-    store.limiter(|state| &mut state.1);
+    let mut store = Store::new(
+        &engine,
+        Command {
+            wasi: builder.build_p1(),
+            limits: limits(),
+            mount,
+        },
+    );
+    store.limiter(|state| &mut state.limits);
     // Reassembling the entire compiler needs more fuel than a scalar test.
     store.set_fuel(500_000_000)?;
     let mut linker = wasmtime::Linker::new(&engine);
-    preview1::add_to_linker_sync(
-        &mut linker,
-        |state: &mut (preview1::WasiP1Ctx, StoreLimits)| &mut state.0,
-    )?;
+    preview1::add_to_linker_sync(&mut linker, |state: &mut Command| &mut state.wasi)?;
+    if store.data().mount.is_some() {
+        crate::disk_wasi::install(&mut linker)?;
+        loader::install(&mut linker, role)?;
+    }
     // Interrupt guest execution after 30 seconds. Dropping the sender on
     // return wakes the timer immediately. Blocking host I/O is outside Wasm.
     store.set_epoch_deadline(1);
-    let (_cancel, timer) = std::sync::mpsc::channel::<()>();
-    let clock = engine.clone();
-    std::thread::Builder::new().spawn(move || {
-        if matches!(
-            timer.recv_timeout(std::time::Duration::from_secs(30)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ) {
-            clock.increment_epoch();
-        }
-    })?;
+    let _cancel = start_timer(&engine, std::time::Duration::from_secs(30))?;
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-    match start.call(&mut store, ()) {
-        Ok(()) => Ok(0),
+    let status = match start.call(&mut store, ()) {
+        Ok(()) => 0,
         Err(error) => match error.downcast_ref::<I32Exit>() {
-            Some(code) => Ok(u8::try_from(code.0).context("invalid command exit status")?),
-            None => Err(error.context("command trapped")),
+            Some(code) => u8::try_from(code.0).context("invalid command exit status")?,
+            None => return Err(error.context("command trapped")),
         },
-    }
+    };
+    Ok((status, store.into_data().mount))
 }
+
+fn start_timer(
+    engine: &Engine,
+    timeout: std::time::Duration,
+) -> Result<std::sync::mpsc::Sender<()>> {
+    let (cancel, timer) = std::sync::mpsc::channel::<()>();
+    let clock = engine.clone();
+    let interrupt = move || {
+        if timer.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            clock.increment_epoch();
+        }
+    };
+    std::thread::Builder::new().spawn(interrupt)?;
+    Ok(cancel)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/host.rs"]
+mod tests;
