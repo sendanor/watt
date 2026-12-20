@@ -241,7 +241,7 @@ export default function Studio({
     const link = document.createElement("a");
     const mime = name.endsWith(".json")
       ? "application/json"
-      : "application/wasm";
+      : name.endsWith(".wasm") ? "application/wasm" : "application/octet-stream";
     link.href = "data:" + mime + ";base64," + data;
     link.download = name.split("/").pop()!;
     link.click();

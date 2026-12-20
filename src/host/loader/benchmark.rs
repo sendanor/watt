@@ -182,12 +182,12 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
 }
 
 pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
-    // Previous disk installations sent only the first six fields.
+    // Previous disk installations sent six or eight fields.
     let mut fields = args.to_vec();
-    if fields.len() == 6 {
-        fields.resize(8, String::new());
+    if matches!(fields.len(), 6 | 8) {
+        fields.resize(9, String::new());
     }
-    let [_, program, file, name, count, format, root, report] = fields.as_slice() else {
+    let [_, program, file, name, count, format, root, report, pprof] = fields.as_slice() else {
         bail!("invalid profile request")
     };
     let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
@@ -225,7 +225,20 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         &filtered
     };
     let bytes = artifact(disk, &compiler, &file, false, "")?;
-    let json = crate::measure::profile_guest(&bytes, name, count.parse()?, format)?;
+    let mut profile = None;
+    if !pprof.is_empty() {
+        let path = local(pprof)?;
+        ensure!(
+            path.ends_with(".pb") || path.ends_with(".pprof"),
+            "expected pprof output"
+        );
+        profile = Some(path);
+    }
+    let (json, encoded) =
+        crate::measure::profile_guest(&bytes, name, count.parse()?, format, profile.is_some())?;
+    if let Some(path) = profile {
+        mount.disk.insert(&path, encoded)?;
+    }
     if let Some(path) = output {
         mount.disk.insert(&path, json.into_bytes())?;
     }

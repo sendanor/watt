@@ -22,7 +22,7 @@ Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and
 | [x] Benchmark comparisons and rechecks | [WATT policy](../bootstrap/measure.watt) in both shells | Validate saved observations, root restrictions, thresholds, changed workloads and reruns. Preserve unknown timing and CPU status. |
 | [x] Private Wasm counter instrumentation | [WATT binary rewriter](../bootstrap/measure.md#portable-instruction-counters) | Compare mapped counts with native reports. Check original bytes, export collisions and failed growth in offline tests. Both shells collect counters with `profile` on source and binary inputs. Test scoped source lookup and preserve the previous JSON report on failure. |
 | [x] Portable pprof encoding | [WATT profile encoder](../bootstrap/measure.md#portable-pprof-encoder) | Match native bytes with and without stacks. Verify growth, function and location IDs, stack limits and independent decoding. |
-| [ ] Full `bench`, `profile` | [Native measurement](../src/measure.rs) | Audit remaining report and diagnostic differences. Port profiling with clock and counter capabilities. Export pprof. |
+| [ ] Full `bench`, `profile` | [Native measurement](../src/measure.rs) | Audit remaining report and diagnostic differences. Port profiling with clock and counter capabilities. Verify sampled pprof output and source locations. |
 | [ ] `disk`, `run` | [Native mounts](../src/disk.rs), WASI and child commands | Support scoped virtual mounts, bounded guest command execution and transactional updates. Keep host paths inaccessible. |
 | [x] Inline test compilation, suite export and binary replay | The [guest compiler](../bootstrap/README.md#guest-commands) emits both modules in one call. The shell supports `test --emit-wasm` with optional `--report` and `test SUITE.wasm --target TARGET.wasm`. | Compare modules and reports with separate builds. Check failed transactions, profile isolation, and saved suites against correct and faulty targets. |
 | [x] Standalone numeric suites | The guest accepts an interface and a test suite. Both shells run `test SUITE --impl TARGET` and `--target`. | Replay source and binary pairs, validate interface signatures and report spans, and reject mismatched implementations and oversized suites. |
@@ -44,7 +44,7 @@ Keep both successful and rejected cases in CLI and Studio tests. Remove the corr
 
 ## Studio counter collection
 
-The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection. Source mapping and sampling remain open. Use the native CLI for complete profiles.
+The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection and [pprof export](../bootstrap/measure.md#export-a-counter-profile). Source mapping and sampling remain open. Use the native CLI for complete profiles.
 
 The runtime input contains Wasm bytes followed by a UTF-8 export name, at most 1 MiB combined. Call `profile(binary_size, iterations, prefix_length)` for a no-argument i32 export. A zero prefix length disables counter collection. The counted copy uses the [driver's namespace](../bootstrap/measure.md#portable-instruction-counters). Read the returned byte count from `output()` as JSON with either an error or results and counters.
 

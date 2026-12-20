@@ -58,3 +58,20 @@ if (report.cpu.samples) {
 }
 JS
 echo "PASS pprof source attribution and counter-only fallback"
+
+# Read a real shell export independently of the native profiler.
+"$watt" disk create "$work/dev"
+for name in shell compiler; do
+    "$watt" build "bootstrap/$name.watt" -o "$work/$name.wasm"
+    "$watt" disk put "$work/dev" "$name.wasm" "$work/$name.wasm"
+done
+echo '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))' > "$work/count.watt"
+"$watt" disk put "$work/dev" count.watt "$work/count.watt"
+"$watt" run --shell --disk "$work/dev" shell.wasm -- profile count.watt --iterations 2 --pprof count.pb
+"$watt" disk cat "$work/dev" count.pb > "$work/count.pb"
+pprof -top "$work/count.pb" > "$work/instructions.txt"
+pprof -top -sample_index=growth -unit=bytes "$work/count.pb" > "$work/growth.txt"
+grep -F 'of 4 total' "$work/instructions.txt"
+grep -F 'wasm-function[0]' "$work/instructions.txt"
+grep -F 'of 65536B total' "$work/growth.txt"
+echo "PASS shell pprof instructions and growth"

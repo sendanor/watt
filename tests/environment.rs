@@ -2300,11 +2300,43 @@ fn profile_counts_on_the_virtual_disk() {
             "pkg",
             "--report",
             "log.json",
+            "--pprof",
+            "count.pb",
             "--iterations",
             "2",
         ],
         0,
     );
+    let encoded = || {
+        Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["disk", "cat", "dev", "count.pb"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let original = encoded();
+    use sha2::Digest;
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(&original)),
+        "610d23ef1ca2d97cebe40266cef3c3c2c82191ae7a1f72f9c0b137d1f23f08b4"
+    );
+    assert!(original.starts_with(&[112, 1]));
+    assert!(original.windows(16).any(|s| s == b"wasm-function[0]"));
+    shell(&p, &["mkdir", "blocked.json"], 0);
+    shell(
+        &p,
+        &[
+            "profile",
+            "count.wasm",
+            "--pprof",
+            "count.pb",
+            "--report",
+            "blocked.json",
+        ],
+        2,
+    );
+    assert_eq!(encoded(), original);
     let read = || p.cli(&["disk", "cat", "dev", "log.json"], 0);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&read()).unwrap(),
@@ -2330,6 +2362,8 @@ fn profile_counts_on_the_virtual_disk() {
         "--root pkg",
         "--root missing",
         "--report count.watt",
+        "--pprof count.watt",
+        "--pprof a.pb --pprof b.pb",
         "--report a.json --report b.json",
         "--root pkg --root pkg",
         "--iterations 101",

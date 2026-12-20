@@ -181,7 +181,13 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
 
 // Run the trusted rewriter in its own store. Only original offsets are
 // available for a binary, so never synthesize source positions.
-pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> Result<String> {
+pub(crate) fn profile_guest(
+    bytes: &[u8],
+    name: &str,
+    n: u32,
+    format: &str,
+    pprof: bool,
+) -> Result<(String, Vec<u8>)> {
     ensure!(
         bytes.len() <= 1048576 && (1..=100).contains(&n),
         "invalid profile size or iterations"
@@ -229,6 +235,13 @@ pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> R
     ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
+    let digest = sha(bytes);
+    let unavailable = ["cpu_samples", "source_locations", "timing"];
+    let encoded = if pprof {
+        encode_counters(&engine, &code, &sites, &digest, &unavailable)?
+    } else {
+        Vec::new()
+    };
     let sites: Vec<_> = sites
         .iter()
         .map(|s| {
@@ -236,14 +249,82 @@ pub(crate) fn profile_guest(bytes: &[u8], name: &str, n: u32, format: &str) -> R
             "growth_pages":s.growth_pages.unwrap_or(0)})
         })
         .collect();
-    let report = json!({"export":name,"results":results,"instructions":instructions,
+    let report =
+        json!({"wasm_sha256":digest,"export":name,"results":results,"instructions":instructions,
         "growth_bytes":growth_bytes,"sites":sites,"cpu":{"enabled":false,"samples":0,"stacks":[]},
-        "unavailable":["cpu_samples","source_locations","timing"]})
-    .to_string();
+        "unavailable":unavailable})
+        .to_string();
     if format == "json" {
         println!("{report}");
     } else {
         println!("{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes}\nCPU samples unavailable");
     }
-    Ok(report)
+    Ok((report, encoded))
+}
+
+// Marshal original byte offsets into the WATT encoder's little-endian ABI.
+// Use a fresh instance because rewriting and serialization share scratch space.
+fn encode_counters(
+    engine: &Engine,
+    code: &[u8],
+    sites: &[Site],
+    digest: &str,
+    unavailable: &[&str],
+) -> Result<Vec<u8>> {
+    let mut input = Vec::new();
+    let mut functions = BTreeSet::new();
+    for site in sites {
+        functions.insert(site.function);
+        for word in [site.function, site.offset as u32, 0, 0] {
+            input.extend(word.to_le_bytes());
+        }
+        input.extend(site.hits.to_le_bytes());
+        input.extend(site.growth_pages.unwrap_or_default().to_le_bytes());
+    }
+    for id in &functions {
+        input.extend(id.to_le_bytes());
+    }
+    let mut label = |text: &str| {
+        input.extend((text.len() as u32).to_le_bytes());
+        input.extend(text.as_bytes());
+    };
+    label(&format!("Wasm SHA-256 {digest}"));
+    label(&format!(
+        "Unavailable measurements: {}",
+        unavailable.join(", ")
+    ));
+    for id in &functions {
+        label(&format!("wasm-function[{id}]"));
+        label("module.wasm");
+    }
+    let mut store = host::store(engine)?;
+    store.set_fuel(100_000_000)?;
+    let meter = Instance::new(&mut store, &Module::from_binary(engine, code)?, &[])?;
+    let memory = meter
+        .get_memory(&mut store, "memory")
+        .context("missing encoder memory")?;
+    memory.write(&mut store, 0, &input)?;
+    let encode = meter.get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "pprof")?;
+    let dimensions = (
+        input.len() as u32,
+        sites.len() as u32,
+        functions.len() as u32,
+        0,
+    );
+    let size = encode
+        .call(&mut store, dimensions)
+        .context("encode WATT counter profile")?;
+    Ok(memory.data(&store)[2097152..2097152 + size as usize].to_vec())
+}
+
+#[test]
+fn oversized_profile_metadata_propagates_the_encoder_trap() {
+    let code = wat::parse_str(include_str!("../../bootstrap/measure.watt")).unwrap();
+    let engine = host::engine().unwrap();
+    let oversized = "x".repeat(2 << 20);
+    let error = encode_counters(&engine, &code, &[], "test", &[&oversized]).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::UnreachableCodeReached)
+    );
 }

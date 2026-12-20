@@ -1,4 +1,4 @@
-import { collectCounters } from "./pprof.mjs";
+import { collectCounters, encodeProfile } from "./pprof.mjs";
 import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
@@ -154,9 +154,11 @@ export async function shell(env, owner, body, modules) {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           let report;
           if (op === "profile") {
-            const [, program, source, entry, count, format, root, destination] = args;
+            const [, program, source, entry, count, format, root, destination, profile] = args;
             const path = destination ? pathOf(resolve(destination), true) : "";
             requireInput(!destination || path.endsWith(".json"), "Choose a JSON report.");
+            const pb = profile ? pathOf(resolve(profile), true) : "";
+            requireInput(!profile || pb.endsWith(".pb") || pb.endsWith(".pprof"), "Choose a pprof output.");
             const folder = root ? resolve(root) : "";
             requireInput(!folder || directories.includes(folder), "Directory not found.");
             const input = resolve(source);
@@ -169,12 +171,24 @@ export async function shell(env, owner, body, modules) {
             const { results, sites } = collectCounters(modules, bytes, entry, Number(count));
             const instructions = sites.reduce((sum, s) => sum + s.hits, 0);
             const growth_bytes = sites.reduce((sum, s) => sum + s.growth_pages * 65536, 0);
-            const json = JSON.stringify({ export: entry, results, instructions,
+            const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+            const wasm_sha256 = Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
+            const data = { wasm_sha256, export: entry, results, instructions,
               growth_bytes, sites, cpu: { enabled: false, samples: 0, stacks: [] },
-              unavailable: ["cpu_samples", "source_locations", "timing"] });
+              unavailable: ["cpu_samples", "source_locations", "timing"] };
+            if (pb) {
+              const mapped = sites.map(site => ({ ...site, line: 0, column: 0,
+                name: `wasm-function[${site.function}]`, file: "module.wasm" }));
+              parents(pb, files, directories);
+              artifacts[pb] = encode(encodeProfile(modules.measure, { ...data, sites: mapped }));
+              result.download = { path: pb, wasm: artifacts[pb] };
+            }
+            const json = JSON.stringify(data);
             const output = format === "json" ? json :
               `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes}\nCPU samples unavailable`;
+            // Stage both artifacts in one revision, even if only pprof was requested.
             report = { path, json, output, passed: true };
+            if (pb && !path) Object.assign(result, await commit(env.DB, owner, disk));
           } else {
             report = await benchmark(modules, disk, args, resolve, binary);
           }

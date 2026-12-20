@@ -177,7 +177,19 @@ Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls retur
 
 Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. The root limits source lookup, so an already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
 
-Both shells currently collect counters only. JSON lists CPU samples, timing and source positions as unavailable. Use the native CLI for those fields and pprof output.
+Both shells currently collect counters only. JSON lists CPU samples, timing and source positions as unavailable. Use the native CLI for those fields.
+
+### Export a counter profile
+
+Run `profile grow.watt --iterations 2 --report counts.json --pprof counts.pb` in either shell. A successful command saves both files together. Use a `.pb` or `.pprof` suffix. Studio also offers the binary as a download. For a local virtual disk named `dev`, run these commands on the host.
+
+```sh
+target/debug/watt disk cat dev counts.pb > counts.pb
+go tool pprof -top counts.pb
+go tool pprof -top -sample_index=growth -unit=bytes counts.pb
+```
+
+Look for four instructions and 65,536 bytes of growth in `wasm-function[0]`. The name identifies a function index in the original binary. The profile uses `module.wasm` as a generic label and zero for unknown line and column numbers. Compare the SHA-256 comment with `wasm_sha256` in the JSON report to identify the exact program.
 
 ### Driver ABI
 
@@ -190,7 +202,7 @@ Offsets are decimal positions in the original binary. Counters include generated
 
 ## Portable pprof encoder
 
-The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. The native CLI still collects these observations. The virtual shell and Studio do not yet expose a `profile` command.
+The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. The virtual shell and Studio pass instruction and growth counters to the encoder with an empty stack list.
 
 Instantiate a fresh module for each profile. The host owns the input buffer starting at offset 0. Call `pprof(input_bytes, site_count, function_count, stack_count)` with four unsigned 32-bit arguments. On success, read the returned number of bytes at offset 2,097,152. Discard the instance and any partial output on a trap. The encoder has no imports and does not run the program.
 
