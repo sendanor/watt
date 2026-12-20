@@ -1763,13 +1763,46 @@ fn measurement_driver_source_lines() -> Result<()> {
         ]
     );
     assert_eq!(&arena.data(&store)[..recursive.len()], recursive);
+    let start = wat::parse_str("(module (func $f nop) (start $f))")?;
+    arena.write(&mut store, 0, &start)?;
+    assert!(trace.call(&mut store, start.len() as u32).is_err());
+
+    // Shifting function 127 expands the LEB in initializers and code.
+    let boundary = format!(
+        r#"(module
+        (type $answer (func (result i32)))
+        (table 2 funcref) (table $other 2 funcref)
+        {}
+        (func $f (result i32) i32.const 42)
+        (global funcref (ref.func $f))
+        (elem (i32.const 0) funcref (ref.func $f) (ref.null func))
+        (elem (table $other) (i32.const 1) func $f)
+        (elem (table $other) (i32.const 0) funcref (ref.func $f))
+        (elem funcref (ref.func $f))
+        (elem declare funcref (ref.func $f))
+        (func (export "main") (result i32)
+          ref.null func ref.is_null drop ref.func $f drop
+          i32.const 0 call_indirect (type $answer)))"#,
+        "(func nop)".repeat(127)
+    );
     for text in [
-        r#"(module (func $f nop) (start $f))"#,
-        r#"(module (table 1 funcref) (func $f nop) (elem (i32.const 0) $f))"#,
+        include_str!("../examples/compat/segments.wat"),
+        boundary.as_str(),
     ] {
         let bytes = wat::parse_str(text)?;
         arena.write(&mut store, 0, &bytes)?;
-        assert!(trace.call(&mut store, bytes.len() as u32).is_err());
+        let n = trace.call(&mut store, bytes.len() as u32)? as usize;
+        assert_eq!(&arena.data(&store)[..bytes.len()], bytes);
+        let module = Module::new(&engine, &arena.data(&store)[2097152..2097152 + n])?;
+        observer.data_mut().clear();
+        let copy = linker.instantiate(&mut observer, &module)?;
+        assert_eq!(
+            copy.get_typed_func::<(), i32>(&mut observer, "main")?
+                .call(&mut observer, ())?,
+            42
+        );
+        assert!(observer.data().iter().any(|id| (16384..32768).contains(id)));
+        assert_eq!(observer.data().last(), Some(&32768));
     }
     for text in [
         include_str!("../examples/measure/profile.watt"),

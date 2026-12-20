@@ -2413,6 +2413,14 @@ fn profile_counts_on_the_virtual_disk() {
         assert_eq!(site["exclusive"], exclusive[index]);
         assert_eq!(site["inclusive"], inclusive[index]);
     }
+    put(
+        &p,
+        "segments.wat",
+        include_str!("../examples/compat/segments.wat"),
+    );
+    let indirect: serde_json::Value =
+        serde_json::from_str(&shell(&p, &["profile", "segments.wat", "--json"], 0)).unwrap();
+    assert_eq!(indirect["results"], serde_json::json!([42]));
     assert_eq!(r["growth_bytes"], 65536);
     assert_eq!(
         r["wasm_sha256"],

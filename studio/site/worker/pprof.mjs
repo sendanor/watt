@@ -88,13 +88,7 @@ export function collectCounters(modules, binary, name, iterations, requested = f
   const sampler = new WebAssembly.Instance(modules.measure).exports;
   const memory = new Uint8Array(sampler.memory.buffer);
   memory.set(binary);
-  let length;
-  try {
-    length = sampler.trace(binary.length);
-  } catch {
-    // A module with element segments cannot safely shift function indices.
-    return report;
-  }
+  const length = sampler.trace(binary.length);
   const sampled = run(memory.subarray(2097152, 2097152 + length), 2, sampler);
   if (results.some((n, i) => sampled.results[i] !== n)) throw Error("Sampled results differ.");
   cpu.enabled = true;

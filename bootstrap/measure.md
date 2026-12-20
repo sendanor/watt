@@ -189,7 +189,7 @@ Read `timing.plain_ns` and `timing.instrumented_ns` for the total time across al
 
 Studio runs a third, private Wasm copy under the same interpreter limits. It pauses every 64 trace events and records at most one stack when 200 microseconds have elapsed since the previous sample. The clock stays outside the guest. The interpreter, probes and pause handling contribute to sampled time. Periodic loops can bias observations toward particular instructions. Use the plain run for elapsed time.
 
-A short run or a stationary clock can yield zero samples. Check `cpu.samples` before drawing conclusions. Modules with element segments currently run with counters only because the sampler cannot remap their function references. In this case `cpu.requested` is true and `cpu.enabled` is false. Use `--no-sampling` to skip the third run. A trap or a result mismatch in that run prevents publication.
+A short run or a stationary clock can yield zero samples. Check `cpu.samples` before drawing conclusions. The sampler follows direct calls and `call_indirect` through function tables. An uninitialized table entry traps just as it does in the ordinary run. Use `--no-sampling` to skip the third run. A trap or a result mismatch in that run prevents publication.
 
 Source profiling needs a guest compiler with the `mapped` command. If your private compiler predates it, rebuild the toolset or profile a saved binary for offset-only results.
 
@@ -230,9 +230,9 @@ Offsets are decimal positions in the original binary. Counters include generated
 
 ### Trace ABI
 
-Call `trace(size)` on a fresh instance with the same validated, closed input as `instrument`. Read the returned byte count at 2097152. The trace copy imports only `watt.tick(i32)` at index zero. Direct calls and function exports shift by one. Start and element sections are rejected. Validate the trace copy independently and discard it after execution.
+Call `trace(size)` on a fresh instance with the same validated, closed input as `instrument`. Read the returned byte count at 2097152. The trace copy imports only `watt.tick(i32)` at index zero. Direct calls, function exports, element function indices and `ref.func` references shift by one. The rewriter preserves table and type indices, segment order and null references. It handles active, passive and declarative segments. Start sections are rejected. Validate the trace copy independently and discard it after execution.
 
-Feed each event in order to `capture(event, due)` on a dedicated driver instance. IDs 0 through 16383 identify original instruction sites. A call emits its site plus 16384 before entering the callee and 32768 on normal return. A nonzero `due` requests a snapshot before the operation. Copy the returned number of leaf-first u32 IDs from offset zero before the next event. Returns pop the caller and yield no snapshot. Only the nearest 64 frames are retained in a sample. The private caller stack starts at 1048576 and holds at most 16384 entries. Discard the instance on any trap. Supply at most 4096 snapshots to `attribute`.
+Feed each event in order to `capture(event, due)` on a dedicated driver instance. IDs 0 through 16383 identify original instruction sites. A direct or indirect call emits its site plus 16384 before entering the callee and 32768 on normal return. A nonzero `due` requests a snapshot before the operation. Copy the returned number of leaf-first u32 IDs from offset zero before the next event. Returns pop the caller and yield no snapshot. Only the nearest 64 frames are retained in a sample. The private caller stack starts at 1048576 and holds at most 16384 entries. Discard the instance on any trap. Supply at most 4096 snapshots to `attribute`.
 
 ## Portable pprof encoder
 

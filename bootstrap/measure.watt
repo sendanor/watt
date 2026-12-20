@@ -299,6 +299,9 @@
         (if (i32.gt_u (local.get $op) (i32.const 14)) (then unreachable))
         (call $skip (i32.sub (i32.const 2) (i32.and (local.get $op) (i32.const 1))))
         (return)))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 208)) (i32.eq (local.get $op) (i32.const 210)))
+      (then (drop (call $leb)) (return)))
+    (if (i32.eq (local.get $op) (i32.const 209)) (then (return)))
     (if (i32.gt_u (local.get $op) (i32.const 196)) (then unreachable))
     (if (i32.eq (local.get $op) (i32.const 14))
       (then (call $skip (i32.add (call $leb) (i32.const 1))) (return)))
@@ -362,20 +365,23 @@
     (call $byte (i32.const 16))
     (call $byte (i32.const 0)))
 
-  ;; Push the caller site before a direct call and pop only on normal
-  ;; return. Branches and explicit returns in the callee need no rewriting.
-  (func $trace-op (param $at i32) (param $op i32) (local $site i32)
+  ;; The tick import shifts the function index space by one.
+  (func $shift-function
+    (call $varint (i64.extend_i32_u (i32.add (call $leb) (i32.const 1)))))
+
+  ;; Push the caller before either kind of call. A call_indirect retains
+  ;; its original type and table indices. Only direct references shift.
+  (func $trace-op (param $at i32) (param $op i32) (local $site i32) (local $calling i32)
     (local.set $site (i32.sub (global.get $sites) (i32.const 1)))
-    (if (i32.eq (local.get $op) (i32.const 16))
+    (local.set $calling (i32.lt_u (i32.sub (local.get $op) (i32.const 16)) (i32.const 2)))
+    (call $tick (i32.add (local.get $site) (i32.shl (local.get $calling) (i32.const 14))))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 16)) (i32.eq (local.get $op) (i32.const 210)))
       (then
-        (call $tick (i32.add (local.get $site) (i32.const 16384)))
-        (call $byte (i32.const 16))
+        (call $byte (local.get $op))
         (global.set $cursor (i32.add (local.get $at) (i32.const 1)))
-        (call $varint (i64.extend_i32_u (i32.add (call $leb) (i32.const 1))))
-        (call $tick (i32.const 32768)))
-      (else
-        (call $tick (local.get $site))
-        (call $copy (local.get $at) (i32.sub (global.get $cursor) (local.get $at))))))
+        (call $shift-function))
+      (else (call $copy (local.get $at) (i32.sub (global.get $cursor) (local.get $at)))))
+    (if (local.get $calling) (then (call $tick (i32.const 32768)))))
 
   ;; Keep function indices and absolute offsets in the original binary.
   (func $instruction (param $function i32)
@@ -529,13 +535,73 @@
     (call $varint (i64.extend_i32_u (local.get $length)))
     (call $copy (i32.const 1310720) (local.get $length)))
 
-  ;; Reject start and element sections until all their indices can be
-  ;; remapped. Empty import sections are replaced by the tick import.
+  ;; Preserve signed constants verbatim. Initializers can contain
+  ;; ref.func, which follows the same index shift as a direct call.
+  (func $initializer (local $op i32) (local $p i32)
+    (loop $more
+      (local.set $op (call $octet))
+      (call $byte (local.get $op))
+      (if (i32.eq (local.get $op) (i32.const 11)) (then (return)))
+      (if (i32.eq (local.get $op) (i32.const 210))
+        (then (call $shift-function))
+        (else
+          (local.set $p (global.get $cursor))
+          (call $operands (local.get $op))
+          (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))))
+      (br $more)))
+
+  ;; Segment flags encode mode in bits 0 and 1 and expressions in bit 2.
+  ;; Active segments carry offsets. Only mode 2 names a table explicitly.
+  (func $segment (local $flags i32) (local $mode i32) (local $n i32)
+    (local.set $flags (call $leb))
+    (if (i32.gt_u (local.get $flags) (i32.const 7)) (then unreachable))
+    (call $byte (local.get $flags))
+    (local.set $mode (i32.and (local.get $flags) (i32.const 3)))
+    (if (i32.eq (local.get $mode) (i32.const 2))
+      (then (call $varint (i64.extend_i32_u (call $leb)))))
+    (if (i32.eqz (i32.and (local.get $mode) (i32.const 1))) (then (call $initializer)))
+    (if (local.get $mode) (then (call $byte (call $octet))))
+    (local.set $n (call $leb))
+    (call $varint (i64.extend_i32_u (local.get $n)))
+    (block $done
+      (loop $items
+        (br_if $done (i32.eqz (local.get $n)))
+        (if (i32.and (local.get $flags) (i32.const 4))
+          (then (call $initializer))
+          (else (call $shift-function)))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br $items))))
+
+  ;; Recompute global and element section lengths when a shifted index
+  ;; crosses a LEB boundary. Both sections contain constant expressions.
+  (func $trace-vector (param $id i32) (param $stop i32) (local $mark i32) (local $n i32)
+    (call $byte (local.get $id))
+    (local.set $mark (call $reserve (i32.const 5)))
+    (local.set $n (call $leb))
+    (call $varint (i64.extend_i32_u (local.get $n)))
+    (block $done
+      (loop $items
+        (br_if $done (i32.eqz (local.get $n)))
+        (if (i32.eq (local.get $id) (i32.const 9))
+          (then (call $segment))
+          (else
+            (call $byte (call $octet))
+            (call $byte (call $octet))
+            (call $initializer)))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br $items)))
+    (if (i32.ne (global.get $cursor) (local.get $stop)) (then unreachable))
+    (call $patch (local.get $mark)))
+
+  ;; Replace empty import sections with the tick import. Start functions
+  ;; remain outside the closed profiling ABI.
   (func $trace-section (param $id i32) (param $p i32) (param $stop i32)
     (if (i32.eq (local.get $id) (i32.const 1)) (then (call $trace-types (local.get $stop)) (return)))
     (if (i32.eq (local.get $id) (i32.const 2)) (then (return)))
     (if (i32.eq (local.get $id) (i32.const 7)) (then (call $trace-exports) (return)))
-    (if (i32.lt_u (i32.sub (local.get $id) (i32.const 8)) (i32.const 2)) (then unreachable))
+    (if (i32.eq (local.get $id) (i32.const 8)) (then unreachable))
+    (if (i32.or (i32.eq (local.get $id) (i32.const 6)) (i32.eq (local.get $id) (i32.const 9)))
+      (then (call $trace-vector (local.get $id) (local.get $stop)) (return)))
     (if (i32.eq (local.get $id) (i32.const 10)) (then (call $emit-code) (return)))
     (call $copy (local.get $p) (i32.sub (local.get $stop) (local.get $p))))
 

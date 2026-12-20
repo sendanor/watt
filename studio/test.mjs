@@ -1352,9 +1352,19 @@ test("Studio samples recursive WATT calls only at timed interpreter pauses", asy
   assert.ok(Buffer.from(saved.download.wasm, "base64").includes("samples"));
   moving = false;
   assert.equal(sample().cpu.samples, 0);
-  const table = compile(modules.compiler, { "main.watt":
-    '(module (table 1 funcref) (elem (i32.const 0) $f) (func $f (export "main") (result i32) (i32.const 8)))' }, "main.watt");
-  assert.equal(collectCounters(modules, table, "main", 1, true).cpu.enabled, false);
+  moving = true;
+  const tableSource = source.replace("(func $down", "(type $unary (func (param i32) (result i32))) (table 2 funcref) (elem (i32.const 0) $down) (func $down")
+    .replace("(call $down (i32.const 32))", "(call_indirect (type $unary) (i32.const 32) (i32.const 0))");
+  const table = compile(modules.compiler, { "main.watt": tableSource }, "main.watt");
+  const indirect = collectCounters(modules, table, "main", 2, true);
+  assert.deepEqual(indirect.results, [42, 42]);
+  assert.ok(indirect.cpu.samples > 0);
+  assert.ok(indirect.cpu.stacks.every(s => table[indirect.sites[s.at(-1)].offset] === 0x11));
+  const trap = compile(modules.compiler, { "main.watt": tableSource.replace("(i32.const 0))", "(i32.const 1))") }, "main.watt");
+  assert.throws(() => collectCounters(modules, trap, "main", 1, true));
+  const segments = read("examples/compat/segments.wat","utf8");
+  const passive = compile(modules.compiler, { "main.watt": segments }, "main.watt");
+  assert.deepEqual(collectCounters(modules, passive, "main", 1, true).results, [42]);
 });
 
 test("the shared profile command counts source and binary instructions and saves only successful reports", async t => {
