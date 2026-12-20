@@ -165,3 +165,41 @@ pub fn is_suite(text: &str) -> Result<bool> {
             .find(|t| t.kind == TokenKind::Keyword)
             .is_some_and(|t| t.src(text) == "interface"))
 }
+
+// Keep review independent of code execution. Parse forms so comments and
+// string literals cannot hide or impersonate a test or a contract.
+pub fn review(text: &str) -> Result<serde_json::Value> {
+    let roots = if is_suite(text)? {
+        Vec::from(declarations(text)?)
+    } else {
+        vec![super::module(text)?]
+    };
+    let mut tests = vec![];
+    let mut contracts = vec![];
+    for root in &roots {
+        for (index, member) in root.children.iter().enumerate() {
+            if member.head() == "test" {
+                tests.push(serde_json::json!([root.identifier(), member.text]));
+            }
+            if member.head() != "func" {
+                continue;
+            }
+            let mut owner = vec![member.identifier()];
+            for item in &member.children {
+                if item.head() == "export" {
+                    owner.push(item.text);
+                }
+            }
+            for item in &member.children {
+                match item.head() {
+                    "test" | "property" => tests.push(serde_json::json!([index, owner, item.text])),
+                    head if contract::annotation(head) => {
+                        contracts.push(serde_json::json!([index, owner, item.text]))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({"coverage":minimum(text)?,"tests":tests,"contracts":contracts}))
+}

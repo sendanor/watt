@@ -71,7 +71,7 @@ pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
 }
 
 pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
-    Ok(measure(suite, implementation, None, None)?.passed)
+    Ok(measure(suite, implementation, None, None, &[])?.passed)
 }
 
 #[derive(serde::Serialize)]
@@ -79,6 +79,7 @@ pub struct Run {
     pub passed: bool,
     pub coverage: Option<Summary>,
     pub counterexamples: Vec<serde_json::Value>,
+    pub failures: Vec<serde_json::Value>,
 }
 
 pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
@@ -99,6 +100,7 @@ pub fn measure(
     implementation: &[u8],
     instrumented: Option<&Instrumented>,
     minimum: Option<u8>,
+    cases: &[suite::Case],
 ) -> Result<Run> {
     let engine = engine()?;
     let suite = load(&engine, bytes)?;
@@ -113,11 +115,15 @@ pub fn measure(
         passed: true,
         coverage: None,
         counterexamples: vec![],
+        failures: vec![],
     };
     let mut hits = std::collections::BTreeSet::new();
-    let results = execute_cases(&engine, &suite, implementation, &meta, None, &mut hits)?;
+    let target = load(&engine, implementation)?;
+    let results = execute_cases(&engine, &suite, &target, &meta, None, &mut hits)?;
     if let Some(copy) = instrumented {
-        let checked = execute_cases(&engine, &suite, &copy.wasm, &meta, Some(copy), &mut hits)?;
+        let probed = load(&engine, &copy.wasm)?;
+        let checked = execute_cases(&engine, &suite, &probed, &meta, Some(copy), &mut hits)
+            .context("coverage unavailable: instrumented execution failed")?;
         ensure!(
             results == checked,
             "coverage unavailable: instrumented results differ"
@@ -133,6 +139,15 @@ pub fn measure(
             "{} {name} ({result})",
             if result == 1 { "PASS" } else { "FAIL" }
         );
+        if result == 0 {
+            if let Some(case) = cases.iter().find(|case| case.export == name) {
+                // The portable suite returns a boolean. Reproduce the actual
+                // value in a fresh pure instance, outside coverage accounting.
+                let mut store = store(&engine)?;
+                let instance = Instance::new(&mut store, &target, &[])?;
+                run.failures.push(case.failure(&mut store, instance)?);
+            }
+        }
         if let Some((sample, args)) = meta.samples.get(name).filter(|_| result == 0) {
             let failure = serde_json::json!({"sample":sample,"args":args});
             println!("counterexample {failure}");
@@ -145,12 +160,11 @@ pub fn measure(
 fn execute_cases(
     engine: &Engine,
     suite: &Module,
-    implementation: &[u8],
+    target: &Module,
     meta: &Metadata,
     copy: Option<&Instrumented>,
     hits: &mut std::collections::BTreeSet<usize>,
 ) -> Result<Vec<i32>> {
-    let target = load(engine, implementation)?;
     let mut results = vec![];
     for import in suite.imports() {
         let name = import.name();
@@ -178,7 +192,7 @@ fn execute_cases(
         );
         let mut store = store(engine)?;
         let instance =
-            Instance::new(&mut store, &target, &[]).context("target instantiation failed")?;
+            Instance::new(&mut store, target, &[]).context("target instantiation failed")?;
         let bindings = suite
             .imports()
             .map(|import| {

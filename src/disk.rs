@@ -108,6 +108,15 @@ impl Disk {
         Ok(disk)
     }
 
+    // Use the entire disk as the compare-and-swap boundary. Changing a
+    // dependency invalidates a preview even if the entry itself is unchanged.
+    fn revision(&self) -> Result<String> {
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(self.original.context("unpublished disk")?)
+        ))
+    }
+
     pub fn get(&self, name: &str) -> Result<&[u8]> {
         let name = relative(name)?;
         self.files
@@ -274,8 +283,28 @@ pub fn cli(args: &[String]) -> Result<()> {
             }
             disk.publish()
         }
-        [op, path, name, file] if op == "put" => {
+        [op, path] if op == "snapshot" => {
+            let disk = Disk::open(Path::new(path))?;
+            let mut files = vec![];
+            for (name, data) in &disk.files {
+                if name.ends_with(".watt") || name.ends_with(".wat") {
+                    files.push((name, std::str::from_utf8(data)?));
+                }
+            }
+            let snapshot = serde_json::json!({"revision": disk.revision()?, "files":files});
+            serde_json::to_writer(io::stdout().lock(), &snapshot).context("write disk snapshot")
+        }
+        [op, path, name, file, options @ ..] if op == "put" => {
             let mut disk = Disk::open(Path::new(path))?;
+            if !options.is_empty() {
+                let [flag, expected] = options else {
+                    bail!("expected --revision SHA256");
+                };
+                ensure!(
+                    flag == "--revision" && *expected == disk.revision()?,
+                    "stale or invalid disk revision"
+                );
+            }
             disk.insert(relative(name)?, read_limited(Path::new(file), MAX_FILE)?)?;
             disk.publish()
         }

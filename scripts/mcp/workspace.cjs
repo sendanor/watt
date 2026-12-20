@@ -1,0 +1,170 @@
+'use strict';
+
+const {createHash, randomUUID} = require('node:crypto');
+const {execFile} = require('node:child_process');
+const fs = require('node:fs/promises');
+const {tmpdir} = require('node:os');
+const {dirname, join} = require('node:path');
+const {promisify} = require('node:util');
+
+const execute = promisify(execFile);
+const digest = data => createHash('sha256').update(data).digest('hex');
+const source = name => /\.watt?$/.test(name) && !/[\\:\x00-\x1f\x7f]/.test(name)
+    && !name.split('/').some(part => !part || part === '.' || part === '..');
+const definitions = [
+    ['list_files', 'List WAT and WATT source paths and the current disk revision.', 'read', []],
+    ['read_source', 'Read UTF-8 source at a relative project path.', 'read', ['path']],
+    ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts and coverage before applying.', 'write', ['path', 'revision', 'text']],
+    ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
+    ['build', 'Build a source entry. Keep its Wasm for get_artifact.', 'execute', ['path']],
+    ['test', 'Run inline tests, optionally combined with an external suite.', 'execute', ['path'], ['suite']],
+    ['run', 'Run the pure zero-argument i32 main without WASI.', 'execute', ['path']],
+    ['get_artifact', 'Read the most recent build from this session as base64 Wasm.', 'execute', ['artifact']],
+];
+
+class ToolError extends Error {}
+
+function tools(permissions) {
+    return definitions.filter(([, , grant]) => permissions.has(grant))
+        .map(([name, description, , required, optional = []]) => ({
+            name, description,
+            inputSchema: {
+                type: 'object', additionalProperties: false, required,
+                properties: Object.fromEntries([...required, ...optional].map(key => [key, {type: 'string'}])),
+            },
+        }));
+}
+
+function validate(list, name, args) {
+    const tool = list.find(t => t.name === name);
+    if (!tool) throw new ToolError('Tool unavailable or permission denied.');
+    const {required, properties} = tool.inputSchema;
+    if (!args || typeof args !== 'object' || Array.isArray(args)
+        || required.some(key => !Object.hasOwn(args, key))
+        || Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key)
+            || typeof value !== 'string' || !value.isWellFormed()
+            || (['path', 'suite'].includes(key) && !source(value)))) {
+        throw new ToolError('Invalid tool arguments or source path.');
+    }
+}
+
+// One contiguous hunk keeps time and space linear even for large rewrites.
+function diff(before, after) {
+    const a = before.split('\n'), b = after.split('\n');
+    let start = 0, end = a.length, next = b.length;
+    while (start < Math.min(end, next) && a[start] === b[start]) start++;
+    while (end > start && next > start && a[end - 1] === b[next - 1]) { end--; next--; }
+    return {line: start + 1, removed: a.slice(start, end), added: b.slice(start, next)};
+}
+
+async function call(session, name, args, signal) {
+    validate(session.tools, name, args);
+    if (name === 'get_artifact') {
+        if (session.build?.artifact !== args.artifact) throw new ToolError('Unknown artifact.');
+        return session.build;
+    }
+
+    const {watt, disk} = session.config;
+    const temp = await fs.mkdtemp(join(tmpdir(), 'watt-mcp-'));
+    const root = join(temp, 'src');
+    // Keep host credentials, stdio and executable lookup outside the guest.
+    // The client supplies neither a command nor an option, even for "-x.watt".
+    async function cli(argv, {publish = false, maxBuffer = 8 << 20} = {}) {
+        signal.throwIfAborted();
+        const result = await execute(watt, argv, {
+            cwd: root, signal: publish ? undefined : signal,
+            killSignal: 'SIGKILL', env: {}, maxBuffer,
+        }).catch(error => {
+            if (![1, 2].includes(error.code)) throw error;
+            return error;
+        });
+        if (!publish) signal.throwIfAborted();
+        return {exitStatus: result.code ?? 0, stdout: result.stdout, stderr: result.stderr.replaceAll(root, '.')};
+    }
+    try {
+        await fs.mkdir(root);
+        const snapshot = await cli(['disk', 'snapshot', disk], {maxBuffer: 100 << 20});
+        if (snapshot.exitStatus) throw new ToolError('Cannot open workspace.');
+        const {revision, files} = JSON.parse(snapshot.stdout);
+        const entries = new Map(files);
+        if (name === 'list_files') return {revision, paths: [...entries.keys()]};
+        if (name === 'apply_edit') {
+            const edit = session.edit;
+            if (edit?.preview !== args.preview) throw new ToolError('Unknown preview.');
+            session.edit = undefined;
+            if (edit.revision !== revision) throw new ToolError('Stale revision.');
+            const file = join(temp, 'replacement');
+            await fs.writeFile(file, edit.text);
+            // Publication is a short, atomic disk transaction. Once it starts,
+            // let the host finish even if the client disconnects.
+            const saved = await cli(['disk', 'put', disk, edit.path, file, '--revision', revision],
+                {publish: true});
+            if (saved.exitStatus) throw new ToolError('Disk changed or write denied.');
+            return {path: edit.path, saved: true};
+        }
+
+        const {path, suite} = args;
+        if ((!entries.has(path) && name !== 'preview_edit') || (suite !== undefined && !entries.has(suite))) {
+            throw new ToolError('Source file not found.');
+        }
+        const original = entries.get(path) ?? '';
+        if (name === 'read_source') return {revision, path, text: original};
+        if (name === 'preview_edit' && revision !== args.revision) throw new ToolError('Stale revision.');
+
+        // Materialize only the selected disk's text snapshot under a fresh
+        // private root. No tool can write artifacts back as project inputs.
+        for (const [file, text] of entries) {
+            signal.throwIfAborted();
+            if (!source(file)) throw new ToolError('Invalid disk entry.');
+            const dest = join(root, file);
+            await fs.mkdir(dirname(dest), {recursive: true});
+            await fs.writeFile(dest, text, {flag: 'wx'});
+        }
+        const input = './' + path;
+        if (name === 'preview_edit') {
+            const before = await cli(['review', input]);
+            await fs.mkdir(dirname(join(root, path)), {recursive:true});
+            await fs.writeFile(join(root, path), args.text);
+            const check = await cli(['check', input]);
+            if (check.exitStatus) return check;
+            const after = await cli(['review', input]);
+            if (after.exitStatus) return after;
+            const previous = before.exitStatus ? {tests: [], contracts: [], coverage: null} : JSON.parse(before.stdout);
+            const current = JSON.parse(after.stdout);
+            const changes = {};
+            for (const key of ['tests', 'contracts', 'coverage']) {
+                if (JSON.stringify(previous[key]) !== JSON.stringify(current[key])) {
+                    changes[key] = {before: previous[key] ?? null, after: current[key]};
+                }
+            }
+            const preview = randomUUID();
+            session.edit = {preview, revision, path, text: args.text};
+            return {preview, revision, path, changes, diff: diff(original, args.text)};
+        }
+        if (name === 'run') return {revision, ...await cli(['run', input])};
+        if (name === 'test') {
+            const report = join(temp, 'report.json');
+            const extra = suite === undefined ? [] : ['--suite', './' + suite];
+            const result = await cli(['test', input, ...extra, '--report', report]);
+            if (result.exitStatus === 2) return {revision, ...result};
+            const {run, suite_sha256} = JSON.parse(await fs.readFile(report, 'utf8'),
+                (_, value, context) => typeof value === 'number' && !Number.isSafeInteger(value) ? context.source : value);
+            for (const failure of run.failures) failure.file ??= path;
+            return {revision, ...result, run, suite_sha256};
+        }
+
+        // All other tool names return above or fail argument validation.
+        const output = join(temp, 'out.wasm');
+        const result = await cli(['build', input, '-o', output]);
+        if (result.exitStatus) return {revision, ...result};
+        const data = await fs.readFile(output);
+        if (data.length > 4 << 20) throw new ToolError('Artifact exceeds 4 MiB.');
+        const info = {revision, artifact: digest(data), bytes: data.length};
+        session.build = {...info, wasm: data.toString('base64')};
+        return {...info, ...result};
+    } finally {
+        await fs.rm(temp, {recursive: true, force: true});
+    }
+}
+
+module.exports = {call, tools, ToolError};

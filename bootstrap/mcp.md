@@ -1,0 +1,78 @@
+# Give an MCP client a WATT workspace
+
+The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project on a private [WATT disk](mvp2.md). The owner chooses the disk and permissions when starting the server. WATT needs no model API key. The server uses Node.js built-ins and the local Rust CLI. Neither the guest shell nor the agent can choose the compiler executable.
+
+## Try a local project
+
+Use Node.js 24 and a [local build](seed.md). Run these commands from the repository root with a new disk path.
+
+```sh
+cargo build --locked
+scripts/workspace.sh --dir my-disk
+node scripts/mcp/server.cjs --disk my-disk --write --execute
+```
+
+The last command waits for newline-delimited JSON-RPC on standard input. Normally the MCP client starts it. In a client that accepts a JSON server configuration, substitute your own absolute paths.
+
+```json
+{
+  "mcpServers": {
+    "watt": {
+      "command": "node",
+      "args": [
+        "/path/to/watt/scripts/mcp/server.cjs",
+        "--disk", "/path/to/my-disk",
+        "--write", "--execute"
+      ],
+      "env": { "WATT": "/path/to/watt/target/debug/watt" }
+    }
+  }
+}
+```
+
+For read-only access omit both flags. You can grant either flag independently. Choose a dedicated project disk with no secrets. A client with read access can send source to its own model provider. A client with write access can change tests and compiler source stored on the disk. Review changes before using modified programs elsewhere.
+
+## Reproduce a failure
+
+Try this on a disposable disk. The [scripted client](../tests/mcp.cjs) performs the same round trip with no model or terminal tool.
+
+1. Call `list_files` and `read_source` for `src/main.watt` and `lib/math.watt`. Run `test` on the entry. Save `suite_sha256`.
+2. Call `preview_edit` with the library path, the disk revision and the full library text with `i32.add` changed to `i32.sub`. Read the diff and the separate changes to tests, contracts and coverage.
+3. Call `apply_edit` with the returned preview ID. Build and test the entry. The suite digest stays the same. Exit status 1 and `run.failures[0]` show that the test on line 5 expected 8 and got 2.
+4. Read the new revision. Preview and apply the original library text. Test again. Use `build` and pass its artifact ID to `get_artifact`. Decode the `wasm` field from base64. Its SHA-256 digest is the artifact ID.
+5. Restart with the same disk. Call `run` on `src/main.watt`. It prints 8.
+
+## Tool reference
+
+Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.watt` sources are available. Tools return structured results and an equivalent JSON text block.
+
+| Permission | Tool | Arguments | Result |
+| --- | --- | --- | --- |
+| Read | `list_files` | None | Paths and current disk revision |
+| Read | `read_source` | `path` | Source text and revision |
+| Write | `preview_edit` | `path`, `revision`, `text` | Checked replacement or new file, diff and single-use preview ID |
+| Write | `apply_edit` | `preview` | Save the latest preview for this session |
+| Execute | `build` | `path` | Build status, size and artifact ID |
+| Execute | `test` | `path`, optional `suite` | [Test results](contracts.md), failures and any required coverage |
+| Execute | `run` | `path` | Pure zero-argument i32 `main` result on stdout |
+| Execute | `get_artifact` | `artifact` | Most recent successful build in this session, up to 4 MiB |
+
+A preview checks the edited file with `watt check`. Test the entry again after changing a dependency. The host compares the revision of the entire disk before saving and at publication. A stale preview fails. Read again and review a new diff. A preview is an opportunity for review. The client can apply it without a separate human confirmation.
+
+Builds and tests use a private temporary copy. They never publish changes. The host invokes fixed CLI operations without a shell or inherited credentials. Clients cannot request WASI, host paths or command-line options. The server accepts one active tool per session and messages up to 5 MiB. The default deadline is 10 seconds. Choose 1 to 60000 milliseconds with `--timeout`. The client can send `notifications/cancelled` with the request ID. Cancellation stops pending work. A disk publication that has already started finishes under the [disk transaction rules](mvp2.md). Read the revision after a lost response. As with the CLI, run the service on a trusted host and use operating system limits for compiler CPU and memory. Wasm fuel limits apply to guest execution.
+
+## Connect over Streamable HTTP
+
+Start one process per owner and disk. Set `WATT_MCP_TOKEN` through the host's secret manager to a unique random token, for example 32 random bytes encoded as hex. Pass it to authorized clients through their secret settings. Keep it out of source, URLs and logs.
+
+```sh
+node scripts/mcp/server.cjs --disk my-disk --execute --http 8787
+```
+
+Use `http://127.0.0.1:8787/mcp` locally. For remote use, provide an authenticated encrypted tunnel or a trusted HTTPS gateway with the upstream Host set to `127.0.0.1:8787`. The server binds to IPv4 loopback, rejects browser Origin headers and checks the bearer token on every request. It provides no TLS termination or OAuth discovery. Each token grants the configured disk permissions to its holder. Use separate processes, disks and secrets for different users.
+
+The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. Up to eight sessions can be active. Sessions expire after 15 idle minutes. Previews and downloads are private to each session.
+
+## Verify the server
+
+After building the CLI, run `scripts/mcp.sh`. The tests use temporary images and directory disks, start a loopback listener, check permissions, stale edits, interruption and recovery, and require 100% line and function coverage in the server. Set `WATT` to select a trusted host binary.

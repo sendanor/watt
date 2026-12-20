@@ -100,12 +100,13 @@ scripts/bootstrap.sh
 scripts/compat.sh
 scripts/disk.sh
 scripts/environment.sh
+scripts/mcp.sh
 scripts/coverage.sh
 ```
 
 `scripts/coverage.sh` requires `llvm-cov` and `llvm-profdata` matching rustc. Install them with `rustup component add llvm-tools-preview` or put matching tools on PATH. It requires 100% line and function coverage across `src/`. See `target/coverage/rust.txt` and `target/coverage/rust.lcov` for details. With vendored crates use `scripts/coverage.sh --config scripts/vendor.toml --offline`.
 
-The regular Cargo tests require 100% executable line coverage of the compiler, shell and tools under `bootstrap/`. They instrument test-only modules in memory and record executed instruction locations on an extra page. Structural delimiters and data declarations have no executable instructions. The coverage targets exclude dependencies, examples, tests and verification scripts. They do not measure branch coverage.
+The regular Cargo tests require 100% executable line coverage of the compiler, shell and tools under `bootstrap/`. They instrument test-only modules in memory and record executed instruction locations on an extra page. Structural delimiters and data declarations have no executable instructions. The coverage targets exclude dependencies, examples, tests and verification scripts. The [MCP server](mcp.md) has a separate Node.js 24 check in `scripts/mcp.sh`. It enforces full line and function coverage in `scripts/mcp/`. Branch coverage is informational.
 
 `scripts/environment.sh` uses Git, WABT and `sha256sum` to check offline rebuilds and restarts on both disk formats. Supply `WATT_SEED=path/to/seed.wasm` to use an existing seed.
 

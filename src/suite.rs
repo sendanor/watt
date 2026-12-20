@@ -187,6 +187,42 @@ fn automatic_id(name: &str, args: &[i64]) -> String {
 }
 
 impl Case {
+    pub fn failure(
+        &self,
+        store: &mut wasmtime::Store<wasmtime::StoreLimits>,
+        instance: wasmtime::Instance,
+    ) -> Result<serde_json::Value> {
+        use wasmtime::Val;
+        let function = instance
+            .get_func(&mut *store, &self.target)
+            .context("missing failed target")?;
+        let inputs = self
+            .params
+            .iter()
+            .zip(&self.args)
+            .map(|(ty, &value)| match ty {
+                Scalar::I32 => Val::I32(value as i32),
+                Scalar::I64 => Val::I64(value),
+                Scalar::F32 => Val::F32(value as u32),
+                Scalar::F64 => Val::F64(value as u64),
+            })
+            .collect::<Vec<_>>();
+        let mut results = [Val::I32(0)];
+        function.call(store, &inputs, &mut results)?;
+        let actual = match self.result {
+            Scalar::I32 => results[0].i32().map(i64::from),
+            Scalar::I64 => results[0].i64(),
+            Scalar::F32 => results[0].f32().map(f32::to_bits).map(i64::from),
+            Scalar::F64 => results[0].f64().map(|value| value.to_bits() as i64),
+        }
+        .context("unexpected result type")?;
+        Ok(serde_json::json!({
+            "id":self.id, "target":self.target, "file":self.file, "span":self.span,
+            "args":self.args, "expected":self.expect, "trap":self.trap,
+            "predicate":self.predicate, "actual":actual, "result":self.result,
+        }))
+    }
+
     pub fn compatible(&self, other: &Self) -> bool {
         self.params == other.params && self.result == other.result
     }

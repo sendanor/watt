@@ -160,7 +160,7 @@ impl Options {
             } else {
                 None
             };
-            let run = host::measure(&bytes, &production, copy.as_ref(), minimum)?;
+            let run = host::measure(&bytes, &production, copy.as_ref(), minimum, &current.tests)?;
             status = u8::from(!run.passed);
             current.run = Some(serde_json::to_value(run)?);
         }

@@ -1,0 +1,211 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {join, resolve} = require('node:path');
+const {tmpdir} = require('node:os');
+const {spawn, execFileSync} = require('node:child_process');
+const {once} = require('node:events');
+const {randomBytes} = require('node:crypto');
+const {createInterface} = require('node:readline');
+
+const watt = resolve(process.env.WATT || 'target/debug/watt');
+const version = '2025-11-25';
+const main = 'src/main.watt', lib = 'lib/math.watt';
+const token = randomBytes(32).toString('hex');
+const message = (id, method, params) => ({jsonrpc:'2.0', id, method, params});
+const init = message(0, 'initialize', {protocolVersion: version, capabilities: {}, clientInfo: {name:'fixture',version:'1'}});
+const ready = message(undefined, 'notifications/initialized');
+const tool = (id, name, args) => message(id, 'tools/call', {name, arguments: args});
+
+function project(t, dir = false) {
+    const tmp = fs.mkdtempSync(join(tmpdir(), 'watt-client-'));
+    t.after(() => fs.rmSync(tmp, {recursive:true, force:true}));
+    const disk = join(tmp, 'project');
+    const cli = (...args) => execFileSync(watt, ['disk', ...args], {encoding:'utf8'});
+    cli('create', ...dir ? ['--dir'] : [], disk);
+    for (const path of [main, lib]) cli('put', disk, path, 'examples/link/' + path);
+    return {disk, tmp, cli};
+}
+
+function server(t, disk, ...options) {
+    const child = spawn(process.execPath, ['scripts/mcp/server.cjs','--disk',disk,...options],
+        {env:{...process.env,WATT:watt,WATT_MCP_TOKEN:token}});
+    t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+            const done = once(child, 'exit');
+            if (options.includes('--http')) child.kill();
+            else child.stdin.end();
+            await done;
+        }
+    });
+    return child;
+}
+
+async function stdio(t, disk, ...options) {
+    const child = server(t, disk, ...options);
+    const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+    const send = msg => child.stdin.write((typeof msg === 'string' ? msg : JSON.stringify(msg)) + '\n');
+    const next = async () => JSON.parse((await lines.next()).value);
+    const request = async msg => { send(msg); return next(); };
+    assert.equal((await request(message(1,'tools/list'))).error.code,-32002);
+    assert.equal((await request(init)).result.protocolVersion,version);
+    send(ready);
+    assert.deepEqual((await request(message(2,'ping'))).result,{});
+    let id = 10;
+    const call = async (name, args, fails = false) => {
+        const response = await request(tool(++id,name,args));
+        assert.equal(response.id,id);
+        assert.equal(response.result?.isError,fails,JSON.stringify(response));
+        return response.result.structuredContent ?? response.result.content[0].text;
+    };
+    return {child, send, next, request, call};
+}
+
+test('stdio client repairs a linked library and reopens its saved project', async t => {
+    const {disk} = project(t, true);
+    const {call, child, request} = await stdio(t, disk, '--write','--execute');
+    assert.equal((await request(message(3,'tools/list'))).result.tools.length,8);
+    const {paths,revision} = await call('list_files');
+    assert.deepEqual(paths,[lib,main]);
+    const entry = await call('read_source',{path:main});
+    const library = await call('read_source',{path:lib});
+    assert.match(entry.text,/expect 8/);
+    const original = await call('test',{path:main});
+    assert.equal(original.exitStatus,0);
+    const edit = await call('preview_edit',{path:lib,revision,text:library.text.replace('i32.add','i32.sub')});
+    assert.deepEqual(edit.changes,{});
+    assert.match(edit.diff.added[0],/i32.sub/);
+    assert.deepEqual(await call('read_source',{path:lib}),library);
+    await call('apply_edit',{preview:edit.preview});
+    await call('apply_edit',{preview:edit.preview},true);
+    await call('build',{path:main});
+    const failed = await call('test',{path:main},true);
+    assert.equal(failed.exitStatus,1);
+    assert.equal(failed.suite_sha256,original.suite_sha256);
+    const failure = failed.run.failures[0];
+    assert.equal(failure.actual,2);
+    assert.equal(failure.expected,8);
+    assert.equal(failure.span.line,5);
+    assert.equal(failure.file,main);
+    assert.equal(failure.target,'main');
+    assert.equal((await call('run',{path:main})).stdout,'2\n');
+    const repair = await call('preview_edit',{path:lib,revision:failed.revision,text:library.text});
+    await call('apply_edit',{preview:repair.preview});
+    assert.equal((await call('test',{path:main})).suite_sha256,original.suite_sha256);
+    const {artifact} = await call('build',{path:main});
+    const {wasm} = await call('get_artifact',{artifact});
+    const bytes = Buffer.from(wasm,'base64');
+    assert.equal((await WebAssembly.instantiate(bytes)).instance.exports.main(),8);
+    child.stdin.end();
+    await once(child,'exit');
+    const reopened = await stdio(t,disk,'--execute');
+    assert.equal((await reopened.call('run',{path:main})).stdout,'8\n');
+    await reopened.call('get_artifact',{artifact},true);
+});
+
+test('scopes, review, stale writes and cancellation preserve disk bytes', async t => {
+    const {disk,cli,tmp} = project(t);
+    const reader = await stdio(t,disk);
+    assert.equal((await reader.request(message(3,'tools/list'))).result.tools.length,2);
+    for (const name of ['preview_edit','apply_edit','run','test','build','get_artifact','shell']) {
+        assert.match(await reader.call(name,{},true),/permission denied/);
+    }
+    for (const args of [{path:'/etc/passwd.watt'}, {path:'../private.watt'}, {path:main,disk:tmp}, {path:42}, {}, []]) {
+        assert.match(await reader.call('read_source',args,true),/Invalid/);
+    }
+    await reader.call('read_source',{path:'unknown.watt'},true);
+    assert.equal((await reader.request('{')).error.code,-32700);
+    assert.equal((await reader.request([])).error.code,-32600);
+    assert.equal((await reader.request(message(4,'unknown'))).error.code,-32601);
+    const editor = await stdio(t,disk,'--write','--execute');
+    const {call,send,next} = editor;
+    const {text,revision} = await call('read_source',{path:main});
+    const invalid = await call('preview_edit',{revision,path:main,text:'('},true);
+    assert.equal(invalid.exitStatus,2);
+    const revised = ';; @coverage lines >= 100%\n' + text.replace('(test','(effects) (test').replace('expect 8','expect 2');
+    const preview = await call('preview_edit',{revision,path:main,text:revised});
+    assert.deepEqual(Object.keys(preview.changes),['tests','contracts','coverage']);
+    assert.equal(preview.changes.coverage.after,100);
+    cli('put',disk,'other.watt','examples/contracts/clamp.watt');
+    assert.match(await call('apply_edit',{preview:preview.preview},true),/Stale/);
+    assert.match(await call('preview_edit',{path:main,revision,text},true),/Stale/);
+    cli('put',disk,'bounds.watt','examples/contracts/clamp-tests.watt');
+    assert.equal((await call('test',{path:'other.watt',suite:'bounds.watt'})).run.coverage.covered,3);
+    const created = await call('preview_edit',{path:'new/app.watt',revision:(await call('list_files')).revision,text});
+    await call('apply_edit',{preview:created.preview});
+    assert.equal((await call('read_source',{path:'new/app.watt'})).text,text);
+    const big = join(tmp,'large.watt');
+    fs.writeFileSync(big,';; ' + 'x'.repeat(256*1024));
+    cli('put',disk,'large.watt',big);
+    assert.ok((await call('read_source',{path:'large.watt'})).text.length > 256*1024);
+    const limited = await stdio(t,disk,'--timeout','1','--execute');
+    assert.equal((await limited.request(tool(9,'run',{path:main}))).error.code,-32800);
+    const loop = '(module (func (export "main") (result i32) (loop br 0) i32.const 0))';
+    const unbounded = await call('preview_edit',{path:'loop.watt',revision:(await call('list_files')).revision,text:loop});
+    await call('apply_edit',{preview:unbounded.preview});
+    const saved = fs.readFileSync(disk);
+    assert.match((await call('run',{path:'loop.watt'},true)).stderr,/fuel/);
+    const invalidLink = '(module (import-source "../../outside.watt" "f" (func)))';
+    const rejected = await call('preview_edit',{path:'escape.watt',revision:(await call('list_files')).revision,text:invalidLink},true);
+    assert.equal(rejected.exitStatus,2);
+    assert.equal(rejected.stderr.includes(tmp),false);
+    assert.equal((await call('test',{path:lib},true)).exitStatus,2);
+    send(tool(99,'run',{path:main}));
+    send(tool(100,'build',{path:main}));
+    send(message(undefined,'notifications/cancelled',{requestId:99}));
+    const replies = [await next(), await next()];
+    assert.deepEqual(replies.map(r=>r.error.code).sort(),[-32001,-32800].sort());
+    assert.deepEqual(fs.readFileSync(disk),saved);
+    const absent = await stdio(t,join(tmp,'absent'));
+    assert.equal(await absent.call('list_files',{},true),'Cannot open workspace.');
+});
+
+test('Streamable HTTP authenticates every request and isolates sessions', async t => {
+    const {disk} = project(t);
+    const child = server(t,disk,'--http','0','--execute');
+    const [banner] = await once(child.stderr,'data');
+    const url = banner.toString().trim().split(' ').at(-1);
+    assert.match(url,/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    const headers = {authorization:'Bearer '+token, accept:'application/json, text/event-stream','content-type':'application/json'};
+    const send = (msg,extra={},method='POST') => fetch(url,{method,headers:{...headers,...extra},body:JSON.stringify(msg)});
+    assert.equal((await fetch(url + '/other')).status,404);
+    assert.equal((await send(init,{authorization:'Bearer wrong'})).status,401);
+    assert.equal((await send({method:'initialize'})).status,400);
+    assert.equal((await send(init,{origin:'https://invalid.example'})).status,403);
+    assert.equal((await send(init,{accept:'text/plain'})).status,406);
+    assert.equal((await send(init,{'content-type':'text/plain'})).status,415);
+    assert.equal((await send(undefined,{},'GET')).status,405);
+    assert.equal((await send(tool(3,'list_files'))).status,400);
+    assert.equal((await fetch(url,{method:'POST',headers,body:'{'})).status,400);
+    const start = await send(init);
+    const key = start.headers.get('mcp-session-id');
+    assert.ok(key);
+    const auth = {'mcp-session-id':key,'mcp-protocol-version':version};
+    assert.equal((await send(ready,auth)).status,202);
+    assert.equal((await send(ready,{...auth, 'mcp-protocol-version':'bad'})).status,400);
+    const read = tool(3,'read_source',{path:lib});
+    assert.equal((await send(read,{...auth,authorization:'Bearer second-user'})).status,401);
+    assert.equal((await send(read,{...auth,'mcp-session-id':'other'})).status,404);
+    assert.match((await (await send(read,auth)).json()).result.structuredContent.text,/i32.add/);
+    const result = await (await send(tool(6,'run',{path:main}),auth)).json();
+    assert.equal(result.result.structuredContent.stdout,'8\n');
+    const write = await (await send(tool(7,'apply_edit',{preview:'x'}),auth)).json();
+    assert.equal(write.result.isError,true);
+    const build = await (await send(tool(4,'build',{path:main}),auth)).json();
+    const second = {...auth,'mcp-session-id':(await send(init)).headers.get('mcp-session-id')};
+    await send(ready,second);
+    const get = tool(5,'get_artifact',{artifact:build.result.structuredContent.artifact});
+    assert.equal((await (await send(get,second)).json()).result.isError,true);
+    assert.equal((await send(undefined,auth,'DELETE')).status,204);
+    assert.equal((await send(read,auth)).status,404);
+});
+
+test('startup refuses missing disk and missing HTTP secret', () => {
+    const start = args => execFileSync(process.execPath,['scripts/mcp/server.cjs', ...args],{
+        env:{...process.env,WATT_MCP_TOKEN:''},stdio:'pipe',
+    });
+    assert.throws(() => start([]), /Usage/);
+    assert.throws(() => start(['--http','0','--disk','unused']), /WATT_MCP_TOKEN/);
+});

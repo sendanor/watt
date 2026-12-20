@@ -24,6 +24,7 @@ const HELP: &str = "WATT seed compiler (C0)
   watt expand SOURCE [--unfused] [--json]
   watt repl
   watt lsp
+  watt review SOURCE
   watt check SOURCE
   watt build SOURCE -o MODULE.wasm
   watt run [--disk DISK] MODULE [--invoke main]
@@ -34,7 +35,8 @@ const HELP: &str = "WATT seed compiler (C0)
   watt test --emit-wasm SOURCE -o SUITE.wasm [--report FILE] [--compare OLD]
   watt test [--disk DISK] SUITE.wasm --target MODULE
   watt disk create [--dir] DISK [HOST_FILE...]
-  watt disk put DISK GUEST_PATH HOST_FILE
+  watt disk snapshot DISK
+  watt disk put DISK GUEST_PATH HOST_FILE [--revision SHA256]
   watt disk list DISK
   watt disk cat DISK GUEST_PATH
 
@@ -208,6 +210,10 @@ fn cli() -> Result<u8> {
         destinations.push(dest);
     }
     match command.as_str() {
+        "review" => {
+            let reviewed = source::spec::review(&fs::read_to_string(&path)?)?;
+            println!("{reviewed}");
+        }
         "check" if !binary(&path) => {
             let text =
                 fs::read_to_string(&path).with_context(|| format!("source {}", path.display()))?;

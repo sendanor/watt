@@ -93,6 +93,17 @@ The REPL returns `8`. Change `@param cents` to `@param missing` in a copy of the
 
 The [source tools guide](bootstrap/source-tools.md) shows how to format a file, connect an editor and preview a patch from a WATT program.
 
+## Connect a coding agent
+
+Give an MCP client access to a [private WATT workspace](bootstrap/mcp.md). With Node.js 24 and a local build, create a new disk and start a read-only server over standard input and output.
+
+```sh
+scripts/workspace.sh --dir my-disk
+node scripts/mcp/server.cjs --disk my-disk
+```
+
+Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs. The client supplies the model. WATT needs no model API key.
+
 ## Explore the tools
 
 - **Write clear WATT.** The [writing guide](docs/writing-watt.md) shows how to choose types, name bindings and document memory ownership.

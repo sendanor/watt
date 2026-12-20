@@ -69,6 +69,10 @@ Use a trusted local Linux filesystem with case-sensitive paths, file locks and a
 
 WATT takes an exclusive marker lock during snapshot reads and publication. It rechecks the full starting revision before committing. Conflicts fail without retrying the command. Changed files are prepared and synced in staging. Renaming the plan to `pending` commits the batch. WATT verifies the old and new digests and publishes individual files by rename, shrinking files first to respect quotas. On interruption, the next open discards uncommitted preparations or finishes the committed plan. If a staged file is damaged or the destination was edited, resolve the conflict before retrying. Do not delete a committed plan. External readers can see a partially published batch. Use the WATT disk interface for a consistent snapshot. Recovery covers process interruption. Power-loss durability and hostile concurrent changes to native paths are outside this model.
 
+## Share source with an MCP client
+
+The [sandbox MCP server](mcp.md) uses either disk format. `watt disk snapshot DISK` returns JSON containing a revision and a sorted array of UTF-8 WAT and WATT path and text pairs. All files contribute to the revision. Use `watt disk put DISK GUEST_PATH HOST_FILE --revision SHA256` to reject changes since a snapshot. The existing publication check still runs. This adds no files to either disk format.
+
 ## Binary images
 
 The image is a deterministic sorted snapshot. `disk put` creates or replaces one path. `disk list` and `disk cat` read the image without extracting it. Publishing writes a new sibling ending in `.writing`, checks the starting digest, syncs the file and renames it over the image. A killed writer can leave a reservation. Confirm the writer has stopped before removing it.

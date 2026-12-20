@@ -131,3 +131,7 @@ A [macro](../examples/source/macro.watt) has a function signature and body. C0 t
 The [pipeline](../examples/source/pipeline.watt) filters positive integers, squares them and sums the results from zero. Both versions return 10. The staged version keeps intermediate values in locals. Fusion uses one loop over 1 to 64 signed decimal `i32` literals. Filter and map each take one `i32`. Reduce takes two. All return one `i32`. Fusion accepts only local reads, constants and a small set of total integer operations. Calls, observable effects and potentially trapping operations produce `UNSAFE_FUSION`. Use `--unfused` to inspect the staged program.
 
 C0 expands these forms automatically. To compile them directly with C3, pass the expanded files. The [compatibility checks](compatibility.md#source-tools) also compare their results with WABT.
+
+## Review test changes
+
+Run `watt review FILE` to print the test and property declarations, contract clauses and coverage minimum as JSON. This parses the source without running the target. The [MCP server](mcp.md) compares these groups when previewing an edit.
