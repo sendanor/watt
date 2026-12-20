@@ -42,6 +42,10 @@ for (const file of files) {
   run("check", file)
   run("lint", file, "--strict")
   run("doc", file, "--strict", "--format", "json")
+  for (const format of ["markdown", "tasks"]) {
+    const args = ["doc", file, "--strict", "--format", format]
+    assert.equal(run("run", "--wasi", "--root", ".", sourceTool, "--", ...args), run(...args), file)
+  }
   run("query", file)
   const review = JSON.parse(run("review", file))
   if (file === "examples/compat/bindings.watt") {

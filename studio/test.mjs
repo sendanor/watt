@@ -1186,6 +1186,44 @@ test("guest lint resolves local references and reports only the unused name in t
   assert.equal(disk.revision, 1);
 });
 
+test("guest doc and lint bind comments to the current source without saving changes", async () => {
+  const owner = "guest-doc";
+  const current = "src/doc.watt";
+  const source = read("tests/doc-comments.txt", "utf8");
+  const cmd = (raw) =>
+    post({ action: "shell", raw, current, revision: 1, cwd: "src" }, owner);
+  const saved = await post(
+    { action: "write_source", path: current, source, revision: 0 },
+    owner,
+  );
+  assert.equal(saved.revision, 1);
+  const markdown = (await cmd("doc")).output;
+  assert.match(markdown, /Title &amp; &lt;example>/);
+  assert(markdown.includes("**param slot/0** First slot"));
+  assert(!markdown.includes("hidden"));
+  assert.equal(
+    (await cmd("watt doc --format markdown doc.watt")).output,
+    markdown,
+  );
+  const warnings = [
+    "src/doc.watt:4:21 UNKNOWN_DOC_PARAM $foo has no parameter named z",
+    "src/doc.watt:16:19 DOC_PARAM_TYPE Incorrect type for x",
+    "src/doc.watt:17:6 DOC_RETURN_TYPE a🍕 returns ()",
+  ].join("\n");
+  assert(markdown.endsWith(warnings + "\n"));
+  const tasks =
+    "src/doc.watt:19:6 TODO Check price\nsrc/doc.watt:20:6 FIXME Later\n";
+  for (const raw of ["doc --format tasks", "lint doc.watt --format tasks"]) {
+    assert.equal((await cmd(raw)).output, tasks + warnings + "\n");
+  }
+  assert.equal((await cmd("lint --strict")).error, warnings);
+  assert((await cmd("doc --format other")).error);
+  assert((await cmd("doc --write")).error);
+  const workspace = await post({ action: "workspace" }, owner);
+  assert.equal(workspace.revision, 1);
+  assert.equal(workspace.files[current], source);
+});
+
 test("owner-pinned tools self-host, stay isolated across accounts and recover independently", async () => {
   const owner = "tools-alice";
   const other = "tools-bob";
@@ -1250,6 +1288,7 @@ test("owner-pinned tools self-host, stay isolated across accounts and recover in
   assert.match((await cmd("help", 4)).output, /Private CLI/);
   assert.match((await cmd("ls", 4)).output, /main.watt/);
   assert.equal((await cmd("fmt main.watt --check", 4)).passed, true);
+  assert.match((await cmd("doc main.watt --strict", 4)).output, /## `square`/);
   assert.equal(
     (await cmd("lint --strict " + folder + "/source.watt", 4)).output,
     "",

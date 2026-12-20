@@ -1,0 +1,25 @@
+(module
+  (type $T (func (param $z i32) (result i32)))
+  ;; Title & <example>
+  (; * @param {i32} z No inherited names
+     * @returns {i32} Result
+     (; @param ignored
+     @todo hidden
+     ;)
+  ;)
+  (func $$foo (type 0x0) local.get 0)
+  ;; @param {i32} $$arg Amount
+  ;; @param {i32} $arg Amount
+  ;; @return {i32 i64} Values
+  ;; @see Link
+  (func $multi (param $$arg i32) (result i32 i64) local.get 0 i64.const 5)
+  ;; @param {i64} x Cost
+  ;; @returns {i32} Not void
+  (func (export "a\u{1f355}") (param $x i32))
+  ;; @todo Check price
+  ;; @fixme: Later
+  (func)
+  (export "start" (func 0x3))
+  ;; @param a/b Ratio
+  ;; @param slot/0 First slot
+  (func $read (param $a/b i32) (param $slot/0 i32)))

@@ -201,12 +201,15 @@ pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
             println!("## `{}`\n", sym.name);
             for f in sym.fields.iter().filter(|f| f.kind == "doc") {
                 let key = &f.id[sym.name.len() + 5..];
-                let label = key
-                    .rsplit_once('/')
-                    .filter(|(k, n)| *k != "param" && n.parse::<usize>().is_ok())
-                    .map_or(key, |(k, _)| k);
-                if label != "description" {
-                    print!("**{}** ", label.replace('/', " "));
+                // Only repeatable tags get an ordinal. Everything after
+                // "param/" belongs to the name, including slashes and digits.
+                if let Some(name) = key.strip_prefix("param/") {
+                    print!("**param {name}** ");
+                } else {
+                    let label = key.split_once('/').map_or(key, |(tag, _)| tag);
+                    if label != "description" {
+                        print!("**{label}** ");
+                    }
                 }
                 if !f.ty.is_empty() {
                     print!("`{}` ", f.ty);

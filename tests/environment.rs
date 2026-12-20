@@ -612,3 +612,41 @@ fn guest_lint_matches_native_local_indices_columns_and_block_order() {
     shell(&p, &["lint", "--strict", "--style", "--strict"], 2);
     shell(&p, &["fmt", "--check", "--write", "main.watt"], 2);
 }
+
+#[test]
+fn guest_docs_check_signatures_and_match_native_output_without_edits() {
+    let p = workspace("guest-doc", false);
+    let source = include_str!("doc-comments.txt").replace('\n', "\r\n");
+    p.put("main.watt", &source);
+    put(&p, "main.watt", &source);
+    for (args, status) in [
+        (vec!["doc", "main.watt"], 0),
+        (
+            vec!["doc", "--strict", "main.watt", "--format", "markdown"],
+            1,
+        ),
+        (vec!["doc", "--format", "tasks", "main.watt"], 0),
+        (
+            vec!["lint", "--format", "tasks", "main.watt", "--strict"],
+            1,
+        ),
+        (vec!["lint", "main.watt", "--strict"], 1),
+    ] {
+        let expected = p.cli(&args, status);
+        assert!(expected.contains("UNKNOWN_DOC_PARAM") && expected.contains("DOC_RETURN_TYPE"));
+        assert_eq!(shell(&p, &args, status), expected, "{args:?}");
+    }
+    shell(&p, &["doc", "--format"], 2);
+    shell(&p, &["doc", "--format", "tasks", "--format", "markdown"], 2);
+    shell(&p, &["doc", "--write"], 2);
+    assert_eq!(shell(&p, &["cat", "main.watt"], 0), source);
+    let valid = include_str!("../examples/source/docs.watt");
+    p.put("main.watt", valid);
+    put(&p, "main.watt", valid);
+    assert_eq!(
+        shell(&p, &["doc", "--strict"], 0),
+        p.cli(&["doc", "main.watt", "--strict"], 0)
+    );
+    put(&p, "broken.watt", "(module (func unknown.op))");
+    shell(&p, &["doc", "broken.watt"], 2);
+}

@@ -1,6 +1,6 @@
 # Source tools
 
-Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. Both shells run the [WATT formatter and linter](source.watt). The native CLI provides additional source queries, editing, validation and language server features. You can also [write a transformation in WATT](#write-a-tool-in-watt).
+Use the local CLI after [building C0](seed.md#build-c0). Commands below run from the repository root. They work offline. Both shells run the [WATT formatter, documentation generator and linter](source.watt). The native CLI provides additional source queries, editing, validation and language server features. You can also [write a transformation in WATT](#write-a-tool-in-watt).
 
 ## Check documentation and inline tests
 
@@ -11,9 +11,9 @@ Run `watt lint FILE --style` for text diagnostics. Add `--strict` to fail on a f
 - `UNUSED_LOCAL` points to a named local without a `local.get`, `local.set` or `local.tee` reference in its function. The checker counts decimal and hexadecimal indices after all parameters and preceding unnamed locals. Type aliases and generic type parameters can start an unnamed group.
 - `REDUNDANT_ADD_ZERO` identifies the flat sequence `i32.const 0 i32.add` inside a body, including nested blocks.
 
-In either shell, `lint --strict FILE` runs the last two checks. Options also work after the file. Omitting `FILE` selects the editor buffer after saving, or `main.watt` in a local shell. Both checks use one-based line and column numbers. A UTF-8 character counts as one column.
+In either shell, `lint --strict FILE` runs the last two checks and validates [parameter and return tags](#read-a-function). Options also work after the file. Omitting `FILE` selects the editor buffer after saving, or `main.watt` in a local shell. Diagnostics use one-based line and column numbers. A UTF-8 character counts as one column.
 
-The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. Use ordinary native `lint --strict` as well for parameter documentation. The native `--json` and `--external` options apply to that ordinary pass. Neither pass runs your tests or measures coverage.
+The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. Use native `lint` for `--json` or `--external`. Neither pass runs your tests or measures coverage.
 
 For a second opinion in a configured Studio session, use `explain main.watt --question "Review the public contracts, memory ownership and missing boundary cases. Cite lines and suggest tests."` This sends the selected source to the configured provider. Review the advice locally. The offline checks never trigger a model call.
 
@@ -28,6 +28,8 @@ src=examples/source/docs.watt
 "$watt" query "$src" --symbol double
 "$watt" lint "$src" --strict
 ```
+
+In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use the native CLI for JSON, external comments and source queries.
 
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
@@ -47,7 +49,7 @@ To add external documentation, save this signature stub as `target/prices-docs.w
 
 Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
 
-The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both `doc` and `lint` accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
+The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both native commands accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 
 ## Preview a precise change
 

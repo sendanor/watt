@@ -436,6 +436,16 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["--editor", "a.watt"], "test\n", 0)?;
             run(&["run", "x", "--invoke"], "", 2)?;
             run(&["build", "--help"], "", 0)?;
+            run(&["doc", "--format", "tasks", "file", "--strict"], "", 0)?;
+            run(&["doc", "--format"], "", 2)?;
+            run(&["doc", "--format", "tasks", "--format", "tasks"], "", 2)?;
+            run(
+                &[
+                    "lint", "--style", "--strict", "--format", "markdown", "--strict",
+                ],
+                "",
+                2,
+            )?;
             run(&["fmt", "--check"], "", 0)?;
             run(&["lint", "a", "b"], "", 2)?;
             run(&["lint", "--strict", "--style", "--strict"], "", 2)?;
@@ -518,6 +528,89 @@ i32.add))"#
             for code in ["REDUNDANT_ADD_ZERO", "MISSING_DOC", "NO_INLINE_TEST"] {
                 assert_eq!(text.matches(code).count(), 1, "{text}");
             }
+            let annotated = include_str!("doc-comments.txt");
+            fs::write(&file, annotated)?;
+            let report = String::from_utf8(run(
+                &["doc", "example", "--format", "markdown", "--strict"],
+                "",
+                1,
+            )?)?;
+            for expected in [
+                "## `$foo`",
+                "## `a🍕`",
+                "## `start`",
+                "Title &amp; &lt;example>",
+                "**param $arg** `i32` Amount",
+                "**param a/b** Ratio",
+                "**param slot/0** First slot",
+                "UNKNOWN_DOC_PARAM",
+                "DOC_PARAM_TYPE",
+                "DOC_RETURN_TYPE",
+            ] {
+                assert!(report.contains(expected), "{expected} in {report}");
+            }
+            assert!(!report.contains("hidden"));
+            let tasks = String::from_utf8(run(&["doc", "example", "--format", "tasks"], "", 0)?)?;
+            assert!(tasks.starts_with("example:19:6 TODO Check price\nexample:20:6 FIXME Later\n"));
+            let raw = r#"(module
+              (import "env" "go" (func $go))
+              (import "env" "memory" (memory 1))
+              (export "memory" (memory 0))
+              (export "again" (func $go))
+              ;; @param {i32} bad Detached
+
+              (func)
+              (func $main)
+              (func (export "main"))
+              (func (export ""))
+              (func (export "\u{0_041}\u{e4}\u{20ac}\u{1f355}\n\r\t\'\"\\\6a"))
+              (; Header (not a tag)
+                 * (; hidden ;)
+                 ** @example demo
+                 @since 1.0
+                 @unknown stuff
+                 @param {i32} foo ok
+                 @param {open value
+                 @returns ok
+                 @return {i64} wrong
+              ;)
+              (func $typed (param $foo i32) (result i32) local.get $foo)
+              ;; Template
+              (generic $g (param $T scalar)
+                ;; @param $x works
+                (func $g (param $x $T)))
+              ;; Éclair
+              (func $Aa)
+              (func $B@)
+              ;; TASKS
+              )"#;
+            fs::write(&file, raw.replace(";; TASKS", ";; TODO: one\n;; FIXME two"))?;
+            let text = String::from_utf8(run(&["doc", "example"], "", 0)?)?;
+            assert!(
+                text.contains("## `#1`") && text.contains("## `main#3`"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Aä€🍕") && !text.contains("Detached"),
+                "{text}"
+            );
+            assert!(text.contains("## `Aa`\n\nÉclair") && text.contains("## `B@`"));
+            let tasks = String::from_utf8(run(&["lint", "example", "--format", "tasks"], "", 0)?)?;
+            assert!(tasks.contains("TODO one") && tasks.contains("FIXME two"));
+            let spaced =
+                "(module\n;; \u{85}\u{a0}\u{2003}\u{1680}\u{205f}\u{3000}Hello\u{202f}\n(func))";
+            fs::write(&file, spaced)?;
+            assert_eq!(run(&["doc", "example"], "", 0)?, b"## `#0`\n\nHello\n\n");
+            fs::write(
+                &file,
+                format!("(module\n{}(func))", ";; @param missing\n".repeat(101)),
+            )?;
+            assert_eq!(
+                String::from_utf8(run(&["lint", "example"], "", 0)?)?
+                    .lines()
+                    .count(),
+                100
+            );
             let locals = r#"(module
   (type $T (func (param i32 i32)))
   (func $a (type $T) (local i32 i32)
@@ -569,6 +662,13 @@ i32.add))"#
             );
             for args in [
                 vec!["fmt"],
+                vec![
+                    "doc", "example", "--format", "tasks", "--format", "markdown",
+                ],
+                vec!["doc", "example", "--style"],
+                vec!["doc", "example", "--format", "other"],
+                vec!["doc", "example", "--format"],
+                vec!["lint", "example", "--format", "tasks", "--style"],
                 vec!["lint", "example", "--style", "--style"],
                 vec!["fmt", "example", "--check", "--write"],
                 vec!["fmt", "example", "--unknown"],

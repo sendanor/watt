@@ -53,7 +53,7 @@ watt=target/debug/watt
 - Put declarations before bodies. Within a function, place exports and the signature first, then tests, locals and value bindings, then executable code. Keep one logical operation per line when it has its own effect, trap or branch.
 - Use two spaces per nesting level. Prefer folded expressions for short calculations and calls. Use flat sequences when their stack flow is easier to read. Name an intermediate if readers must mentally reconstruct a deep expression. Use `local.tee` when the saved and immediately consumed values are intentionally identical.
 - Give loops a descriptive label, a visible stop condition and an update that makes progress. Keep each branch's stack shape explicit. Use a result-bearing `if` when both arms produce a value. A `select` evaluates both candidates, so avoid it when either candidate can trap or has effects.
-- Write comments in English. Explain ownership, byte units, signedness, bounds, observable ordering and failure behavior. Put documentation immediately before its declaration. Use `@param` without the leading dollar sign and check `@returns` with `watt doc FILE --strict`.
+- Write comments in English. Explain ownership, byte units, signedness, bounds, observable ordering and failure behavior. Put documentation immediately before its declaration. Use `@param` without the leading dollar sign and check `@returns` with `watt doc FILE --strict` in the native CLI, virtual shell or Studio. Verify the rendered names and types, especially on anonymous exports and type references.
 
 ## Choose a representation
 

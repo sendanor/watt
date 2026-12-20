@@ -63,11 +63,15 @@ Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke sq
 
 ```sh
 watt fmt main.watt --check
+watt doc main.watt
+watt lint main.watt --strict
 watt lint main.watt --style
 watt test main.watt
 ```
 
-Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Run `lint --strict main.watt` to catch unused locals and redundant additions. Add [`--style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) for missing function descriptions and inline tests. In Studio, `lint --strict` checks the open file. Run your test suite to verify behavior.
+Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Read a function’s comments with `doc main.watt` or list outstanding tasks with `doc main.watt --format tasks`. In Studio, omit the filename to use the open file.
+
+Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests.
 
 ## Copy a working example
 
