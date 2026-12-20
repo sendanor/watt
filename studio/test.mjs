@@ -1,4 +1,4 @@
-import { encodeProfile } from "./site/worker/pprof.mjs";
+import { collectCounters, encodeProfile } from "./site/worker/pprof.mjs";
 import { createHash } from "node:crypto";
 import { benchmark } from "./site/worker/benchmark.mjs";
 import { sources, folders, group, search } from "./site/worker/library.mjs";
@@ -1153,6 +1153,22 @@ test("the bundled WATT driver counts a private copy and only successful growth",
     (func (export "__wattx_hits_2") (result i32) (i32.const 8))
     (func (export "main") (result i32) (memory.grow (i32.const 1))))`;
   const code = compile(modules.compiler, { "main.watt": source }, "main.watt");
+  const collect = () => collectCounters(modules, code, "main", 2);
+  const report = collect();
+  assert.deepEqual(report.results, [1, -1]);
+  assert.deepEqual(collect(), report);
+  assert.deepEqual(report.sites.filter(s => s.growth_pages).map(s => [s.hits, s.growth_pages]), [[2, 1]]);
+  assert.throws(() => collectCounters(modules, code, "missing", 1));
+  assert.throws(() => collectCounters(modules, new Uint8Array(1048576), "main", 1), /1 MiB/);
+  const grow = report.sites.find(s => s.growth_pages).offset;
+  const fake = { ...modules, measure: new WebAssembly.Module(compile(modules.compiler, {
+    "fake.watt": `(module (memory (export "memory") 64)
+      (func (export "instrument") (param i32) (result i32)
+        (memory.copy (i32.const 2097152) (i32.const 0) (local.get 0))
+        (i32.store8 (i32.const ${2097152 + grow - 1}) (i32.const 0))
+        (local.get 0)))`
+  }, "fake.watt")) };
+  assert.throws(() => collectCounters(fake, code, "main", 2), /results differ/);
   const driver = new WebAssembly.Instance(modules.measure).exports;
   const bytes = new Uint8Array(driver.memory.buffer);
   bytes.set(code);

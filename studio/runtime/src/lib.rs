@@ -218,6 +218,90 @@ fn fresh(
     Ok((store, instance, linker))
 }
 
+// Input is a closed module followed by the UTF-8 export name. A zero
+// prefix length runs the original without interpreting any user exports
+// as counters. Each call creates a private instance with one shared budget.
+#[no_mangle]
+pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize {
+    use serde_json::json;
+    let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
+        if size > bytes.len()
+            || !(1..=100).contains(&iterations)
+            || !(prefix == 0 || (6..=16384).contains(&prefix))
+        {
+            return Err("Invalid profile request".into());
+        }
+        let (binary, name) = bytes.split_at(size);
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module = Module::new(&engine, binary)?;
+        let (mut store, instance, _) = fresh(&engine, &module, 2_000_000)?;
+        let call = instance.get_typed_func::<(), i32>(&store, std::str::from_utf8(name)?)?;
+        let mut results = Vec::new();
+        for _ in 0..iterations {
+            results.push(call.call(&mut store, ())?);
+        }
+        let mut counters = std::collections::BTreeMap::new();
+        if prefix != 0 {
+            let namespace = format!("__watt{}_", "x".repeat(prefix - 6));
+            for export in module.exports() {
+                if let Some(key) = export.name().strip_prefix(&namespace) {
+                    let global = instance
+                        .get_global(&store, export.name())
+                        .ok_or("Expected profile global")?;
+                    let count = global.get(&store).i64().ok_or("Expected i64 counter")?;
+                    counters.insert(key, count);
+                }
+            }
+        }
+        Ok(json!({"results":results,"counters":counters}))
+    });
+    OUTPUT.with_borrow_mut(|out| {
+        *out = result
+            .unwrap_or_else(|e| json!({"error":e.to_string()}))
+            .to_string();
+        out.len()
+    })
+}
+
+#[test]
+fn isolated_profiles() {
+    let run_profile = |body: &str, n, prefix| {
+        let binary = wat::parse_str(format!("(module {body})")).unwrap();
+        INPUT.with_borrow_mut(|bytes| {
+            bytes.clone_from(&binary);
+            bytes.extend_from_slice(b"main");
+        });
+        profile(binary.len(), n, prefix);
+        OUTPUT.with_borrow(|out| serde_json::from_str::<serde_json::Value>(out).unwrap())
+    };
+    let body = r#"(global $g (export "__watt_hits_9") (mut i64) (i64.const 0))
+        (func (export "main") (result i32)
+          global.get $g i64.const 1 i64.add global.set $g global.get $g i32.wrap_i64)"#;
+    assert_eq!(
+        run_profile(body, 2, 6),
+        serde_json::json!({"results":[1,2],"counters":{"hits_9":2}})
+    );
+    assert_eq!(
+        run_profile(body, 1, 0),
+        serde_json::json!({"results":[1],"counters":{}})
+    );
+    for (source, n, prefix) in [
+        (body, 101, 0),
+        (body, 1, 1),
+        (
+            "(func (export \"main\") (result i32) (loop br 0) unreachable)",
+            1,
+            0,
+        ),
+        ("(import \"env\" \"read\" (func))", 1, 0),
+        ("(func $f) (start $f)", 1, 0),
+    ] {
+        assert!(run_profile(source, n, prefix)["error"].is_string());
+    }
+}
+
 // The REPL receives a validated module, never a path or a disk handle.
 // Keep numeric JSON in Rust to avoid rounding i64 values in JavaScript.
 #[no_mangle]

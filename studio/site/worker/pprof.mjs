@@ -1,3 +1,38 @@
+// Instantiate only the bundled driver and interpreter in the Worker.
+// The interpreter validates and executes both binaries without capabilities.
+export function collectCounters(modules, binary, name, iterations) {
+  const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
+  const label = new TextEncoder().encode(name);
+  function run(code, prefix) {
+    const size = code.length + label.length;
+    if (size > 1048576) throw Error("Profile input exceeds 1 MiB.");
+    const start = vm.prepare(size);
+    const input = new Uint8Array(vm.memory.buffer, start, size);
+    input.set(code);
+    input.set(label, code.length);
+    const length = vm.profile(code.length, iterations, prefix);
+    const result = JSON.parse(new TextDecoder().decode(new Uint8Array(vm.memory.buffer, vm.output(), length)));
+    if (result.error) throw Error(result.error);
+    return result;
+  }
+  const { results } = run(binary, 0);
+  const meter = new WebAssembly.Instance(modules.measure).exports;
+  const bytes = new Uint8Array(meter.memory.buffer);
+  bytes.set(binary);
+  const size = meter.instrument(binary.length);
+  const view = new DataView(bytes.buffer);
+  const word = at => view.getUint32(at, true);
+  const measured = run(bytes.subarray(2097152, 2097152 + size), word(4001204));
+  if (results.some((n, i) => measured.results[i] !== n)) throw Error("Instrumented results differ.");
+  const sites = Array.from({ length: word(4001200) }, (_, i) => {
+    const at = 1048576 + 16 * i;
+    const offset = word(at + 4);
+    return { function: word(at), offset, hits: measured.counters["hits_" + offset],
+      growth_pages: word(at + 12) ? measured.counters["pages_" + offset] : 0 };
+  });
+  return { results, sites };
+}
+
 // Adapt trusted runtime observations to the WATT measurement ABI. Use a
 // separate instance so serialization cannot affect a running measurement.
 export function encodeProfile(measure, report) {

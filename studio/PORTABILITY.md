@@ -42,6 +42,14 @@ Shared guest operations include `build`, `test`, `check`, `run`, `ls`, `cat` and
 
 Keep both successful and rejected cases in CLI and Studio tests. Remove the corresponding `TODO(portability)` only when the guest runs the operation end to end.
 
+## Studio counter collection
+
+The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell still needs command routing, source mapping and sampling. Use the native CLI for complete profiles.
+
+The runtime input contains Wasm bytes followed by a UTF-8 export name, at most 1 MiB combined. Call `profile(binary_size, iterations, prefix_length)` for a no-argument i32 export. A zero prefix length disables counter collection. The counted copy uses the [driver's namespace](../bootstrap/measure.md#portable-instruction-counters). Read the returned byte count from `output()` as JSON with either an error or results and counters.
+
+Each binary gets a separate instance with a two-million-unit fuel budget shared across 1 to 100 calls. Instrumentation consumes fuel too. Discard both runs on failure or mismatched return values. The [offline tests](test.mjs) exercise this boundary without exposing a new network endpoint.
+
 ## Migration goal and definition of done
 
 Port **every Rust CLI command, subcommand and option** to WATT. Keep the Rust CLI available as the reference and an alternative. The local virtual shell and Studio must execute the same WATT implementations. Hosts provide narrowly scoped storage, execution, clocks, transport, credentials and consent. A wrapper that calls the native CLI, Node.js or a system shell does not complete a port.
