@@ -1,0 +1,11 @@
+(interface $Percentage
+  (func $inverse (param $x i32) (result i32)
+    (effects)
+    (requires (i32.le_u (local.get $x) (i32.const 100)))
+    (ensures (i32.le_u (local.get $result) (i32.const 100)))
+    (property $inverse_value
+      (seed 42) (cases 12) (range 0 100)
+      (oracle (i32.sub (i32.const 100) (local.get $x))))))
+(test-suite $Percentages
+  (target $Percentage)
+  (test $inverse $middle (args 50) (expect 50)))

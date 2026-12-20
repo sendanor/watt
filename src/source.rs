@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use wast::lexer::{Lexer, Token, TokenKind};
 
+pub mod contract;
+pub mod coverage;
+pub mod effects;
 pub mod expand;
+pub mod spec;
 pub mod tools;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,6 +27,8 @@ impl fmt::Display for Span {
 }
 
 pub struct Inline {
+    pub label: Option<String>,
+    pub trap: Option<String>,
     pub function: u32,
     pub span: Span,
     pub args: Vec<String>,
@@ -37,6 +43,7 @@ pub struct TypeImport {
 }
 
 pub struct Source {
+    pub rules: BTreeMap<u32, contract::Rule>,
     pub type_imports: Vec<TypeImport>,
     pub wasm: Vec<u8>,
     pub wat: String,
@@ -132,15 +139,32 @@ impl<'a> Form<'a> {
         })
     }
 
-    fn inline(&self, function: u32, span: Span) -> Result<Inline> {
-        let [_, args, expect] = self.children.as_slice() else {
+    fn inline_from(&self, function: u32, span: Span, first: usize) -> Result<Inline> {
+        let mut items = &self.children[first..];
+        let label = if items.first().is_some_and(|t| t.text.starts_with('$')) {
+            let name = items[0].text[1..].to_string();
+            items = &items[1..];
+            Some(name)
+        } else {
+            None
+        };
+        let [args, expect] = items else {
             bail!("{span}: expected (test (args ...) (expect integer))");
         };
         ensure!(
             args.head() == "args" && expect.head() == "expect" && expect.children.len() == 2,
             "{span}: expected (test (args ...) (expect integer))"
         );
+        let value = &expect.children[1];
+        let trap = if value.head() == "trap" {
+            ensure!(value.children.len() == 2, "expected a trap kind");
+            Some(value.children[1].text.to_owned())
+        } else {
+            None
+        };
         Ok(Inline {
+            label,
+            trap,
             function,
             span,
             args: args.children[1..]
@@ -247,6 +271,7 @@ pub fn parse(source: &str) -> Result<Source> {
         return Err(anyhow::anyhow!(Typed));
     }
     let mut tests = Vec::new();
+    let mut rules = BTreeMap::new();
     let mut imports = BTreeMap::new();
     let mut type_imports = Vec::new();
     let mut function = 0;
@@ -273,10 +298,20 @@ pub fn parse(source: &str) -> Result<Source> {
                 function += u32::from(is_func);
             }
             "func" => {
+                if let Some(rule) = contract::parse(source, field)? {
+                    rules.insert(function, rule);
+                    for clause in field
+                        .children
+                        .iter()
+                        .filter(|n| contract::annotation(n.head()))
+                    {
+                        blank(&mut wat[clause.start..clause.start + clause.text.len()]);
+                    }
+                }
                 for test in field.children.iter().filter(|f| f.head() == "test") {
                     let span = test.span(source);
                     blank(&mut wat[span.start..span.end]);
-                    tests.push(test.inline(function, span)?);
+                    tests.push(test.inline_from(function, span, 1)?);
                 }
                 function += 1;
             }
@@ -286,6 +321,7 @@ pub fn parse(source: &str) -> Result<Source> {
     let wat = String::from_utf8(wat)?;
     let wasm = encode(&wat).context("invalid or unsupported WAT")?;
     Ok(Source {
+        rules,
         wat,
         type_imports,
         wasm,

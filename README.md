@@ -65,6 +65,19 @@ src=examples/square/square.watt
 
 Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs, expected values, source locations and hashes of both modules.
 
+## Catch a faulty implementation
+
+The [percentage tests](examples/contracts/percentage-tests.watt) generate inputs from seed 42 and compute the expected answers independently. Run the same suite twice.
+
+```sh
+watt=target/debug/watt
+dir=examples/contracts
+"$watt" test "$dir/percentage-tests.watt" --impl "$dir/percentage.watt"
+"$watt" test "$dir/percentage-tests.watt" --impl "$dir/faulty.watt" --report target/failure.json
+```
+
+The first run passes. The second exits 1 and saves the failing inputs. See [contracts and generated tests](bootstrap/contracts.md) to replay failures, check effects and enforce line coverage offline.
+
 ## Read and edit source
 
 Generate documentation from [a function with an inline test](examples/source/docs.watt), check its parameter names and try an expression.
@@ -82,12 +95,13 @@ The [source tools guide](bootstrap/source-tools.md) shows how to format a file, 
 
 ## Explore the tools
 
+- **Write clear WATT.** The [writing guide](docs/writing-watt.md) shows how to choose types, name bindings and document memory ownership.
 - **Link files.** Run `target/debug/watt run examples/link/src/main.watt`. The [example](examples/link/src/main.watt) imports a local function and prints `8`.
 - **Build WATT with WATT.** The [Rust seed](bootstrap/seed.md) builds the first [WATT compiler](bootstrap/compiler.watt). Run [the bootstrap check](bootstrap/README.md#reproduce-the-fixed-point) to verify that two successive self-builds produce identical bytes.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
-- **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits. Inline tests take integer arguments and expect one integer result.
+- **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits.
 
-WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes future work on contracts and verification.
+WATT is experimental. The [roadmap](https://wattlang.site/docs/mvp) includes proposals for verification and agent-assisted development.
 
 ## License
 

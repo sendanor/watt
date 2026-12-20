@@ -1,0 +1,170 @@
+//! Check declared upper bounds against the linked call graph. An indirect
+//! call can reach any function, including imports and recursive cycles.
+use super::contract::{Evaluator, Rules};
+use anyhow::{ensure, Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+
+pub type Limits = BTreeMap<String, BTreeSet<String>>;
+pub fn limits(rules: &Rules) -> Limits {
+    rules
+        .iter()
+        .filter_map(|(name, r)| Some((name.clone(), r.contract.effects.clone()?)))
+        .collect()
+}
+
+#[derive(Default)]
+struct Body {
+    direct: BTreeSet<String>,
+    calls: Vec<u32>,
+    indirect: bool,
+}
+
+impl Body {
+    fn observe(&mut self, op: Operator<'_>) {
+        use Operator::*;
+        let effects: &[&str] = match op {
+            Call { function_index } => {
+                self.calls.push(function_index);
+                return;
+            }
+            CallIndirect { .. } => {
+                self.indirect = true;
+                &["indirect", "table.read"]
+            }
+            GlobalGet { .. } => &["global.read"],
+            GlobalSet { .. } => &["global.write"],
+            I32Load { .. }
+            | I32Load8S { .. }
+            | I32Load8U { .. }
+            | I32Load16S { .. }
+            | I32Load16U { .. }
+            | I64Load { .. }
+            | I64Load8S { .. }
+            | I64Load8U { .. }
+            | I64Load16S { .. }
+            | I64Load16U { .. }
+            | I64Load32S { .. }
+            | I64Load32U { .. }
+            | F32Load { .. }
+            | F64Load { .. }
+            | MemorySize { .. } => &["memory.read"],
+            I32Store { .. }
+            | I32Store8 { .. }
+            | I32Store16 { .. }
+            | I64Store { .. }
+            | I64Store8 { .. }
+            | I64Store16 { .. }
+            | I64Store32 { .. }
+            | F32Store { .. }
+            | F64Store { .. }
+            | MemoryFill { .. }
+            | MemoryInit { .. }
+            | DataDrop { .. }
+            | MemoryGrow { .. } => &["memory.write"],
+            MemoryCopy { .. } => &["memory.read", "memory.write"],
+            TableInit { .. } | ElemDrop { .. } => &["table.write"],
+            TableCopy { .. } => &["table.read", "table.write"],
+            _ => return,
+        };
+        self.direct.extend(effects.iter().map(|s| s.to_string()));
+    }
+}
+
+pub fn check(bytes: &[u8], limits: &Limits) -> Result<()> {
+    if limits.is_empty() {
+        return Ok(());
+    }
+    let mut bodies = vec![];
+    let mut exports = BTreeMap::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::ImportSection(imports) => {
+                for i in imports {
+                    let i = i?;
+                    if matches!(i.ty, TypeRef::Func(_)) {
+                        let mut body = Body::default();
+                        body.direct.insert(format!("host.{}.{}", i.module, i.name));
+                        bodies.push(body);
+                    }
+                }
+            }
+            Payload::ExportSection(section) => {
+                for e in section {
+                    let e = e?;
+                    if e.kind == ExternalKind::Func {
+                        exports.insert(e.name, e.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(code) => {
+                let mut body = Body::default();
+                for op in code.get_operators_reader()? {
+                    body.observe(op?);
+                }
+                bodies.push(body);
+            }
+            _ => {}
+        }
+    }
+    for (name, allowed) in limits {
+        let mut pending = vec![*exports
+            .get(name.as_str())
+            .with_context(|| format!("missing binding target.{name}"))?];
+        let mut seen = BTreeSet::new();
+        let mut indirect = false;
+        while let Some(index) = pending.pop() {
+            if !seen.insert(index) {
+                continue;
+            }
+            let body = bodies.get(index as usize).context("invalid effect edge")?;
+            for effect in &body.direct {
+                ensure!(
+                    allowed.contains(effect),
+                    "UNDECLARED_EFFECT {name}: {effect}"
+                );
+            }
+            if body.indirect && !indirect {
+                indirect = true;
+                pending.extend(0..bodies.len() as u32);
+            }
+            pending.extend(&body.calls);
+        }
+    }
+    Ok(())
+}
+
+// Consecutive constants supply known call operands. At any other stack
+// operation forget them and rely on the generated guard for dynamic calls.
+pub fn literal_calls(bytes: &[u8], pre: &mut BTreeMap<u32, (usize, Evaluator)>) -> Result<()> {
+    if pre.is_empty() {
+        return Ok(());
+    }
+    let mut literals = vec![];
+    for item in Parser::new(0).parse_all(bytes) {
+        if let Payload::CodeSectionEntry(body) = item? {
+            for op in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (op, offset) = op?;
+                match op {
+                    Operator::I32Const { value } => {
+                        literals.push(i64::from(value));
+                        continue;
+                    }
+                    Operator::Call { function_index } => {
+                        if let Some((count, check)) = pre.get_mut(&function_index) {
+                            if literals.len() >= *count {
+                                ensure!(
+                                    check.call(&literals[literals.len() - *count..])? != 0,
+                                    "PRECONDITION_FAILED at call offset {offset}"
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                literals.clear();
+            }
+        }
+    }
+    Ok(())
+}

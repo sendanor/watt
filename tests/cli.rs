@@ -130,8 +130,8 @@ fn invalid_features_and_cases_do_not_produce_output() {
     for (body, reason) in [
         ("(func (test (args) (expect 0)))", "exported function"),
         (
-            "(func (export \"f\") (result f32) (test (args) (expect 1)) f32.const 1)",
-            "only i32 and i64",
+            "(func (export \"f\") (result f32) (test (args) (expect 1e99)) f32.const 1)",
+            "invalid expectation",
         ),
         (
             "(func (export \"f\") (result i32) (test (args 1) (expect 1)) i32.const 1)",
@@ -537,10 +537,10 @@ fn usage_and_file_errors_explain_what_failed() {
 fn unsupported_tokens_and_test_operands_are_diagnosed() {
     let p = Project::new("operands");
     for (source,reason) in [
-        (r#"(module (func (export "f") (param f32) (result i32) (test (args 1) (expect 0)) i32.const 0))"#, "only i32 and i64"),
+        (r#"(module (func (export "f") (param f32) (result i32) (test (args nan:0x800000) (expect 0)) i32.const 0))"#, "invalid argument"),
         (")","unexpected closing parenthesis"),
         ("(module (@custom \"x\"))","unsupported annotation"),
-        ("(module (func (export \"f\") (param i32) (result f32) (test (args 1) (expect 0)) f32.const 0))","only i32 and i64"),
+        ("(module (func (export \"f\") (param i32) (result f32) (test (args 1) (expect bad)) f32.const 0))","invalid expectation"),
         ("(module (func (export \"f\") (param i32) (result i32) (test (args 0x100000000) (expect 0)) i32.const 0))","invalid argument"),
     ] {
         p.put("bad.watt",source);
@@ -722,7 +722,11 @@ fn shared_type_imports_bindings_and_invalid_modules() {
         p.guest("c1.wasm", &args, 0);
         let report = p.read("guest.json");
         let guest: serde_json::Value = serde_json::from_slice(&report).unwrap();
-        let seed: serde_json::Value = serde_json::from_slice(&p.read("c0.json")).unwrap();
+        let mut seed: serde_json::Value = serde_json::from_slice(&p.read("c0.json")).unwrap();
+        for case in seed["tests"].as_array_mut().unwrap() {
+            assert!(case["id"].as_str().unwrap().starts_with("case_"));
+            case["id"] = case.as_object_mut().unwrap().remove("export").unwrap();
+        }
         assert_eq!(guest["tests"], seed["tests"], "{name}");
         p.guest("c1.wasm", &args, 0);
         assert_eq!(p.read("guest.json"), report);

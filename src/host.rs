@@ -1,6 +1,13 @@
 //! Only explicit command invocations receive WASI capabilities.
-use crate::{compiler::validate, disk::Disk, disk_wasi::Mount};
+use crate::{
+    compiler::validate,
+    disk::Disk,
+    disk_wasi::Mount,
+    source::coverage::{self, Instrumented, Summary},
+    suite::{self, Metadata},
+};
 use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use wasmtime::{
     Config, Engine, ExternType, FuncType, Instance, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -64,9 +71,87 @@ pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
 }
 
 pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
+    Ok(measure(suite, implementation, None, None)?.passed)
+}
+
+#[derive(serde::Serialize)]
+pub struct Run {
+    pub passed: bool,
+    pub coverage: Option<Summary>,
+    pub counterexamples: Vec<serde_json::Value>,
+}
+
+pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
+    let mut meta = None;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CustomSection(section) = payload? {
+            if section.name() == suite::META {
+                ensure!(meta.is_none(), "duplicate suite metadata");
+                meta = Some(serde_json::from_slice(section.data())?);
+            }
+        }
+    }
+    Ok(meta.unwrap_or_default())
+}
+
+pub fn measure(
+    bytes: &[u8],
+    implementation: &[u8],
+    instrumented: Option<&Instrumented>,
+    minimum: Option<u8>,
+) -> Result<Run> {
     let engine = engine()?;
-    let suite = load(&engine, suite)?;
-    let target = load(&engine, implementation)?;
+    let suite = load(&engine, bytes)?;
+    let meta = metadata(bytes)?;
+    let minimum = minimum.max(meta.minimum);
+    ensure!(
+        minimum.is_none() || instrumented.is_some(),
+        "required coverage unavailable: provide source"
+    );
+    crate::source::effects::check(implementation, &meta.effects)?;
+    let mut run = Run {
+        passed: true,
+        coverage: None,
+        counterexamples: vec![],
+    };
+    let mut hits = std::collections::BTreeSet::new();
+    let results = execute_cases(&engine, &suite, implementation, &meta, None, &mut hits)?;
+    if let Some(copy) = instrumented {
+        let checked = execute_cases(&engine, &suite, &copy.wasm, &meta, Some(copy), &mut hits)?;
+        ensure!(
+            results == checked,
+            "coverage unavailable: instrumented results differ"
+        );
+        let summary = copy.summarize(&hits, minimum);
+        run.passed = summary.passed;
+        run.coverage = Some(summary);
+    }
+    for (export, result) in suite.exports().zip(results) {
+        let name = export.name();
+        run.passed &= result == 1;
+        println!(
+            "{} {name} ({result})",
+            if result == 1 { "PASS" } else { "FAIL" }
+        );
+        if let Some((sample, args)) = meta.samples.get(name).filter(|_| result == 0) {
+            let failure = serde_json::json!({"sample":sample,"args":args});
+            println!("counterexample {failure}");
+            run.counterexamples.push(failure);
+        }
+    }
+    Ok(run)
+}
+
+fn execute_cases(
+    engine: &Engine,
+    suite: &Module,
+    implementation: &[u8],
+    meta: &Metadata,
+    copy: Option<&Instrumented>,
+    hits: &mut std::collections::BTreeSet<usize>,
+) -> Result<Vec<i32>> {
+    let target = load(engine, implementation)?;
+    let mut results = vec![];
     for import in suite.imports() {
         let name = import.name();
         ensure!(
@@ -81,7 +166,7 @@ pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
             _ => bail!("incompatible binding target.{name}"),
         }
     }
-    let mut passed = true;
+
     ensure!(suite.exports().len() > 0, "suite has no tests");
     ensure!(suite.exports().len() <= 1024, "suite exceeds test limit");
     for export in suite.exports() {
@@ -91,7 +176,7 @@ pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
-        let mut store = store(&engine)?;
+        let mut store = store(engine)?;
         let instance =
             Instance::new(&mut store, &target, &[]).context("target instantiation failed")?;
         let bindings = suite
@@ -103,22 +188,38 @@ pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
             })
             .collect::<Result<Vec<_>>>()?;
         let tests =
-            Instance::new(&mut store, &suite, &bindings).context("suite instantiation failed")?;
+            Instance::new(&mut store, suite, &bindings).context("suite instantiation failed")?;
         let case = tests.get_typed_func::<(), i32>(&mut store, name)?;
-        let result = case
-            .call(&mut store, ())
-            .with_context(|| format!("trap in {name}"))?;
+        let actual = case.call(&mut store, ());
+        let result = if let Some(expected) = meta.traps.get(name) {
+            let kind = suite::expected_trap(expected)?;
+            match actual {
+                Ok(_) => 0,
+                Err(e) if e.downcast_ref::<wasmtime::Trap>() == Some(&kind) => 1,
+                Err(e) => {
+                    return Err(e.context(format!("unexpected trap in {name}, expected {expected}")))
+                }
+            }
+        } else {
+            actual.with_context(|| format!("trap in {name}"))?
+        };
+        if let Some(probes) = copy {
+            for &line in &probes.lines {
+                let global = instance
+                    .get_global(&mut store, &coverage::name(line))
+                    .context("missing line probe")?;
+                if global.get(&mut store).i32() == Some(1) {
+                    hits.insert(line);
+                }
+            }
+        }
         ensure!(
             matches!(result, 0 | 1),
             "invalid result from {name}: {result}"
         );
-        passed &= result == 1;
-        println!(
-            "{} {name} ({result})",
-            if result == 1 { "PASS" } else { "FAIL" }
-        );
+        results.push(result);
     }
-    Ok(passed)
+    Ok(results)
 }
 
 pub fn command(
@@ -194,7 +295,12 @@ pub fn typed(mut disk: Disk, source: &str, cases: bool) -> Result<crate::compile
     } else {
         Vec::new()
     };
-    Ok(crate::compiler::Build { wasm, tests })
+    Ok(crate::compiler::Build {
+        code_sha256: format!("{:x}", Sha256::digest(&wasm)),
+        wasm,
+        tests,
+        rules: Default::default(),
+    })
 }
 
 fn execute(

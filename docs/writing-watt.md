@@ -7,6 +7,7 @@ Use this guide when adding or reviewing WATT. Keep the public API small. Show ho
 | Destination | What to use | How to check it |
 | --- | --- | --- |
 | Ordinary application or library | The [shared WAT profile](../bootstrap/compatibility.md), local bindings, typed WATT and inline tests | Build the entry and test each library separately. |
+| Rust CLI tests | [Contracts and generated tests](../bootstrap/contracts.md) | Name boundary cases. Use an independent oracle. Test a faulty implementation with the same suite. |
 | Rust CLI source tools | [Macro expansion, pipelines and source edits](../bootstrap/source-tools.md) | Inspect `watt expand --json`. Pass expanded source to a guest compiler. |
 | [Shell](../bootstrap/shell.watt) and [disk utilities](../bootstrap/tools.watt) | Features understood by the guest compiler, its WASI host and the coverage harness | Rebuild and restart both disk formats with `scripts/environment.sh`. |
 | [Compiler seed](../bootstrap/compiler.watt) | WAT that the initial assembler and subsequent WATT generations can both compile | Run `scripts/bootstrap.sh`. C2, C3 and the independent WASI rebuild must agree byte for byte. |

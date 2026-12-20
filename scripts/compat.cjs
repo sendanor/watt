@@ -139,12 +139,20 @@ for (const name of ["aliases", "bindings", "linked-pair", "report", "type-only",
     assert.equal(report.implementation_sha256, hash(base))
     assert.equal(report.suite_sha256, hash(base + "-tests"))
     const suite = load(base + "-tests")
-    assert.deepEqual(Module.exports(suite).map(e => e.name), report.tests.map(t => t.id))
+    assert.deepEqual(Module.exports(suite).map(e => e.name), report.tests.map(t => t.export ?? t.id))
     for (const other of stages) {
       const imports = {"reexport.watt":{next: x => 2 * x}}
       const target = new Instance(load(other + "-" + name), imports).exports
       const tests = new Instance(suite, {target}).exports
       for (const test of Object.values(tests)) assert.equal(test(), 1)
+    }
+    // Guest reports carry the original ABI names. C0 additionally tracks
+    // case identity across insertions independently of the export ordinal.
+    if (stage === "c0") {
+      const keys = report.tests.map(t => t.id)
+      assert.equal(new Set(keys).size, keys.length)
+      for (const key of keys) assert.match(key, /^case_[0-9a-f]{64}$/)
+      return report.tests.map(({id, export: name, ...abi}) => ({...abi, id: name}))
     }
     return report.tests
   })

@@ -22,7 +22,17 @@ pub(super) struct Edit {
 fn instructions<'a>(f: &'a Form<'a>, out: &mut Vec<&'a Form<'a>>) {
     if matches!(
         f.head(),
-        "param" | "result" | "test" | "local" | "type" | "export" | "import"
+        "param"
+            | "result"
+            | "test"
+            | "local"
+            | "type"
+            | "export"
+            | "import"
+            | "requires"
+            | "ensures"
+            | "effects"
+            | "property"
     ) {
         return;
     }

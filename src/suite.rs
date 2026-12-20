@@ -1,3 +1,9 @@
+pub mod command;
+pub mod generate;
+use crate::source::{
+    contract::{Expression, Rules},
+    effects,
+};
 use crate::source::{Inline, Span};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,17 +18,21 @@ use wast::parser::{parse, ParseBuffer};
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-enum Integer {
+enum Scalar {
     I32,
     I64,
+    F32,
+    F64,
 }
 
-impl Integer {
+impl Scalar {
     fn from_type(ty: &wasmparser::ValType) -> Result<Self> {
         match ty {
             wasmparser::ValType::I32 => Ok(Self::I32),
             wasmparser::ValType::I64 => Ok(Self::I64),
-            _ => bail!("tests support only i32 and i64, found {ty}"),
+            wasmparser::ValType::F32 => Ok(Self::F32),
+            wasmparser::ValType::F64 => Ok(Self::F64),
+            _ => bail!("tests require numeric types, found {ty}"),
         }
     }
 
@@ -30,6 +40,8 @@ impl Integer {
         match self {
             Self::I32 => ValType::I32,
             Self::I64 => ValType::I64,
+            Self::F32 => ValType::F32,
+            Self::F64 => ValType::F64,
         }
     }
 
@@ -38,6 +50,8 @@ impl Integer {
         Ok(match self {
             Self::I32 => i64::from(parse::<i32>(&buf)?),
             Self::I64 => parse::<i64>(&buf)?,
+            Self::F32 => i64::from(parse::<wast::token::F32>(&buf)?.bits),
+            Self::F64 => parse::<wast::token::F64>(&buf)?.bits as i64,
         })
     }
 
@@ -45,19 +59,33 @@ impl Integer {
         match self {
             Self::I32 => Instruction::I32Const(value as i32),
             Self::I64 => Instruction::I64Const(value),
+            Self::F32 => Instruction::F32Const(f32::from_bits(value as u32)),
+            Self::F64 => Instruction::F64Const(f64::from_bits(value as u64)),
         }
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Case {
-    id: String,
+    // The guest ABI uses positional export names. Stable IDs are the
+    // identity used for review and matching across revisions.
+    #[serde(default)]
+    pub(crate) export: String,
+    pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) generated: Option<Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predicate: Option<Expression>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<String>,
     pub(crate) span: Span,
-    target: String,
-    params: Vec<Integer>,
-    result: Integer,
-    args: Vec<i64>,
-    expect: i64,
+    pub(crate) target: String,
+    params: Vec<Scalar>,
+    result: Scalar,
+    pub(crate) args: Vec<i64>,
+    expect: Option<i64>,
 }
 
 impl Case {
@@ -75,26 +103,49 @@ impl Case {
         let params = ty
             .params()
             .iter()
-            .map(Integer::from_type)
+            .map(Scalar::from_type)
             .collect::<Result<Vec<_>>>()
             .with_context(|| span.to_string())?;
-        let result = Integer::from_type(&ty.results()[0]).with_context(|| span.to_string())?;
+        let result = Scalar::from_type(&ty.results()[0]).with_context(|| span.to_string())?;
         let args = params
             .iter()
             .zip(&test.args)
             .map(|(ty, arg)| ty.literal(arg))
             .collect::<Result<Vec<_>>>()
             .with_context(|| format!("{span}: invalid argument"))?;
-        let expect = result
-            .literal(&test.expect)
-            .with_context(|| format!("{span}: invalid expectation"))?;
+        let expect = if let Some(trap) = &test.trap {
+            expected_trap(trap)?;
+            None
+        } else {
+            Some(
+                result
+                    .literal(&test.expect)
+                    .with_context(|| format!("{span}: invalid expectation"))?,
+            )
+        };
         // Reserve '#' for the ordinal. Escape it in export names so IDs stay unique.
-        let mut id = format!("test_{}", name.replace('%', "%25").replace('#', "%23"));
-        if ordinal > 0 {
-            id.push_str(&format!("#{}", ordinal + 1));
-        }
+        let mut export = format!("test_{}", name.replace('%', "%25").replace('#', "%23"));
+        let id = if let Some(label) = test.label {
+            let explicit = format!(
+                "{}@{}",
+                export.replace('@', "%40"),
+                label.replace('%', "%25").replace('@', "%40")
+            );
+            export = explicit.clone();
+            explicit
+        } else {
+            if ordinal > 0 {
+                export.push_str(&format!("#{}", ordinal + 1));
+            }
+            automatic_id(name, &args)
+        };
         Ok(Self {
+            export,
             id,
+            trap: test.trap,
+            generated: None,
+            predicate: None,
+            file: None,
             span,
             target: name.into(),
             params,
@@ -105,12 +156,103 @@ impl Case {
     }
 }
 
-pub fn emit(cases: &[Case]) -> Result<Vec<u8>> {
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sample {
+    pub seed: u64,
+    pub index: u32,
+    pub version: u32,
+    pub property: String,
+}
+
+pub fn expected_trap(name: &str) -> Result<wasmtime::Trap> {
+    use wasmtime::Trap;
+    Ok(match name {
+        "integer-divide-by-zero" => Trap::IntegerDivisionByZero,
+        "integer-overflow" => Trap::IntegerOverflow,
+        "invalid-conversion" => Trap::BadConversionToInteger,
+        "out-of-bounds" => Trap::MemoryOutOfBounds,
+        "unreachable" => Trap::UnreachableCodeReached,
+        _ => bail!("unsupported expected trap {name}"),
+    })
+}
+
+fn automatic_id(name: &str, args: &[i64]) -> String {
+    let mut hash = Sha256::new();
+    hash.update((name.len() as u64).to_le_bytes());
+    hash.update(name.as_bytes());
+    for value in args {
+        hash.update(value.to_le_bytes());
+    }
+    format!("case_{:x}", hash.finalize())
+}
+
+impl Case {
+    pub fn compatible(&self, other: &Self) -> bool {
+        self.params == other.params && self.result == other.result
+    }
+
+    pub fn normalize(cases: &mut [Self]) -> Result<()> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for case in cases {
+            if case.export.is_empty() {
+                // Older reports, including the guest profile, put the ABI
+                // export name in id. Migrate once before matching cases.
+                case.export = std::mem::take(&mut case.id);
+                case.id = automatic_id(&case.target, &case.args);
+            }
+            ensure!(
+                ids.insert(case.id.clone()),
+                "duplicate case identity for {}, add distinct test names",
+                case.target
+            );
+            ensure!(
+                names.insert(case.export.clone()),
+                "duplicate suite export {}",
+                case.export
+            );
+        }
+        Ok(())
+    }
+}
+
+pub const META: &str = "watt.tests.v1";
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Metadata {
+    pub effects: effects::Limits,
+    pub traps: BTreeMap<String, String>,
+    pub samples: BTreeMap<String, (Sample, Vec<i64>)>,
+    pub minimum: Option<u8>,
+}
+
+pub fn emit(
+    cases: &[Case],
+    minimum: Option<u8>,
+    interface: &BTreeMap<String, FuncType>,
+    rules: &Rules,
+) -> Result<Vec<u8>> {
+    let mut meta = Metadata {
+        effects: effects::limits(rules),
+        minimum,
+        ..Default::default()
+    };
     ensure!(!cases.is_empty(), "no inline tests in entry module");
     let mut types = TypeSection::new();
     types.function([], [ValType::I32]);
     let mut imports = ImportSection::new();
     let mut targets = BTreeMap::new();
+    for (name, ty) in interface {
+        targets.insert(name, imports.len());
+        imports.import("target", name, EntityType::Function(types.len()));
+        let numeric = |types: &[wasmparser::ValType]| {
+            types
+                .iter()
+                .map(|t| Scalar::from_type(t).map(Scalar::wasm))
+                .collect::<Result<Vec<_>>>()
+        };
+        types.function(numeric(ty.params())?, numeric(ty.results())?);
+    }
     let mut code = CodeSection::new();
     let mut functions = FunctionSection::new();
     let mut exports = ExportSection::new();
@@ -122,21 +264,73 @@ pub fn emit(cases: &[Case]) -> Result<Vec<u8>> {
             index
         });
         functions.function(0);
-        let mut body = Function::new([]);
+        let mut body = if case.predicate.is_some() {
+            Function::new([(1, ValType::I32)])
+        } else {
+            Function::new([])
+        };
         for (ty, value) in case.params.iter().zip(&case.args) {
             body.instruction(&ty.constant(*value));
         }
-        body.instruction(&Instruction::Call(index))
-            .instruction(&case.result.constant(case.expect))
-            .instruction(&match case.result {
-                Integer::I32 => Instruction::I32Eq,
-                Integer::I64 => Instruction::I64Eq,
-            })
-            .instruction(&Instruction::End);
+        body.instruction(&Instruction::Call(index));
+        if let Some(predicate) = &case.predicate {
+            body.instruction(&Instruction::LocalSet(0));
+            predicate.emit(&mut body, Some(&case.args))?;
+            body.instruction(&Instruction::I32Eqz)
+                .instruction(&Instruction::I32Eqz);
+        } else if let Some(trap) = &case.trap {
+            meta.traps.insert(case.export.clone(), trap.clone());
+            body.instruction(&Instruction::Drop)
+                .instruction(&Instruction::I32Const(0));
+        } else {
+            use Instruction::*;
+            let expected = case.expect.context("missing literal expectation")?;
+            // Compare floats by representation (including the sign of zero).
+            // A NaN expectation accepts any payload and either sign.
+            match case.result {
+                Scalar::I32 | Scalar::I64 => {
+                    body.instruction(&case.result.constant(expected))
+                        .instruction(&if case.result == Scalar::I32 {
+                            I32Eq
+                        } else {
+                            I64Eq
+                        });
+                }
+                Scalar::F32 => {
+                    let bits = expected as u32;
+                    body.instruction(&I32ReinterpretF32);
+                    if f32::from_bits(bits).is_nan() {
+                        body.instruction(&I32Const(i32::MAX))
+                            .instruction(&I32And)
+                            .instruction(&I32Const(0x7f800000))
+                            .instruction(&I32GtU);
+                    } else {
+                        body.instruction(&I32Const(bits as i32)).instruction(&I32Eq);
+                    }
+                }
+                Scalar::F64 => {
+                    let bits = expected;
+                    body.instruction(&I64ReinterpretF64);
+                    if f64::from_bits(bits as u64).is_nan() {
+                        body.instruction(&I64Const(i64::MAX))
+                            .instruction(&I64And)
+                            .instruction(&I64Const(0x7ff0000000000000))
+                            .instruction(&I64GtU);
+                    } else {
+                        body.instruction(&I64Const(bits)).instruction(&I64Eq);
+                    }
+                }
+            }
+        }
+        if let Some(sample) = &case.generated {
+            meta.samples
+                .insert(case.export.clone(), (sample.clone(), case.args.clone()));
+        }
+        body.instruction(&Instruction::End);
         code.function(&body);
     }
     for (i, case) in cases.iter().enumerate() {
-        exports.export(&case.id, ExportKind::Func, imports.len() + i as u32);
+        exports.export(&case.export, ExportKind::Func, imports.len() + i as u32);
     }
     let mut module = Module::new();
     module
@@ -145,6 +339,16 @@ pub fn emit(cases: &[Case]) -> Result<Vec<u8>> {
         .section(&functions)
         .section(&exports)
         .section(&code);
+    if !meta.effects.is_empty()
+        || !meta.traps.is_empty()
+        || !meta.samples.is_empty()
+        || minimum.is_some()
+    {
+        module.section(&wasm_encoder::CustomSection {
+            name: META.into(),
+            data: serde_json::to_vec(&meta)?.into(),
+        });
+    }
     let bytes = module.finish();
     crate::compiler::validate(&bytes)?;
     Ok(bytes)
@@ -152,15 +356,37 @@ pub fn emit(cases: &[Case]) -> Result<Vec<u8>> {
 
 #[derive(Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default)]
+    contracts: Rules,
     generator: String,
     suite_sha256: String,
     implementation_sha256: String,
+    #[serde(default)]
+    code_sha256: Option<String>,
+    #[serde(default)]
+    minimum: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<serde_json::Value>,
+    #[serde(default)]
+    changes: Vec<String>,
     pub(crate) tests: Vec<Case>,
 }
 
 impl Report {
-    pub fn new(tests: Vec<Case>, suite: &[u8], implementation: &[u8]) -> Self {
+    pub fn new(
+        tests: Vec<Case>,
+        suite: &[u8],
+        implementation: &[u8],
+        minimum: Option<u8>,
+        contracts: Rules,
+        code_sha256: Option<String>,
+    ) -> Self {
         Self {
+            minimum,
+            run: None,
+            changes: vec![],
+            contracts,
+            code_sha256,
             generator: concat!("watt-c0/", env!("CARGO_PKG_VERSION")).into(),
             suite_sha256: format!("{:x}", Sha256::digest(suite)),
             implementation_sha256: format!("{:x}", Sha256::digest(implementation)),
@@ -168,38 +394,103 @@ impl Report {
         }
     }
 
-    pub fn compare(&self, old: &Self) {
-        if self.implementation_sha256 != old.implementation_sha256 {
-            println!("implementation changed");
+    pub fn compare(&mut self, mut old: Self) -> Result<()> {
+        Case::normalize(&mut old.tests)?;
+        let changes = &mut self.changes;
+        let binary_changed = self.implementation_sha256 != old.implementation_sha256;
+        let code_changed = match (&old.code_sha256, &self.code_sha256) {
+            (Some(before), Some(after)) => before != after,
+            _ => binary_changed,
+        };
+        if code_changed {
+            changes.push("implementation changed".into());
+        } else if binary_changed {
+            changes.push("production Wasm changed with unchanged implementation bodies".into());
         }
         if self.suite_sha256 != old.suite_sha256 {
-            println!("suite changed");
+            changes.push("suite changed".into());
         }
-        let mut previous: BTreeMap<_, _> = old.tests.iter().map(|t| (&t.id, t)).collect();
-        for test in &self.tests {
-            let id = &test.id;
-            if let Some(before) = previous.remove(id) {
-                if before.expect != test.expect {
-                    println!(
-                        "{id}: expectation changed from {} to {}",
-                        before.expect, test.expect
-                    );
-                }
-                if before.args != test.args {
-                    println!("{id}: arguments changed");
-                }
-                if before.target != test.target
-                    || before.params != test.params
-                    || before.result != test.result
-                {
-                    println!("{id}: target ABI changed");
-                }
-            } else {
-                println!("{id}: added");
+        if self.minimum != old.minimum {
+            changes.push(format!(
+                "coverage minimum changed from {:?} to {:?}",
+                old.minimum, self.minimum
+            ));
+        }
+        let names = old
+            .contracts
+            .keys()
+            .chain(self.contracts.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        for name in names {
+            let before = old.contracts.get(name);
+            let after = self.contracts.get(name);
+            let empty = crate::source::contract::Contract::default();
+            if before.map_or(&empty, |r| &r.contract) != after.map_or(&empty, |r| &r.contract) {
+                let describe = |rule: Option<&crate::source::contract::Rule>| {
+                    serde_json::to_value(rule.map(|r| &r.contract))
+                };
+                changes.push(format!(
+                    "{name}: contract changed from {} to {} (implication unknown)",
+                    describe(before)?,
+                    describe(after)?
+                ));
+            }
+            let properties = |r: Option<&crate::source::contract::Rule>| {
+                r.into_iter()
+                    .flat_map(|r| &r.properties)
+                    .map(|p| serde_json::json!([p.name, p.seed, p.cases, p.ranges, p.oracle]))
+                    .collect::<Vec<_>>()
+            };
+            if properties(before) != properties(after) {
+                changes.push(format!("{name}: generator changed"));
             }
         }
-        for id in previous.keys() {
-            println!("{id}: removed");
+        let current: std::collections::BTreeSet<_> = self.tests.iter().map(|c| &c.id).collect();
+        let mut previous: BTreeMap<_, _> = old.tests.iter().map(|c| (&c.id, c)).collect();
+        for test in &self.tests {
+            let export = &test.export;
+            // Do not match by the old position when insertion moved that
+            // case elsewhere. Fall back only for changed anonymous inputs.
+            let prior = previous.remove(&test.id).or_else(|| {
+                let key = previous
+                    .values()
+                    .find(|c| c.export == *export && !current.contains(&c.id))?;
+                let key = &key.id;
+                previous.remove(key)
+            });
+            if let Some(before) = prior {
+                if before.expect != test.expect
+                    || before.trap != test.trap
+                    || before.predicate != test.predicate
+                {
+                    let expected = |c: &Case| {
+                        c.trap
+                            .clone()
+                            .or_else(|| c.predicate.as_ref().map(|p| p.text.clone()))
+                            .unwrap_or_else(|| c.expect.unwrap_or_default().to_string())
+                    };
+                    changes.push(format!(
+                        "{export}: expectation changed from {} to {}",
+                        expected(before),
+                        expected(test)
+                    ));
+                }
+                if before.args != test.args {
+                    changes.push(format!("{export}: arguments changed"));
+                }
+                if before.target != test.target || !before.compatible(test) {
+                    changes.push(format!("{export}: target ABI changed"));
+                }
+            } else {
+                changes.push(format!("{export}: added"));
+            }
         }
+        for case in previous.values() {
+            changes.push(format!("{}: removed", case.export));
+        }
+        for change in changes {
+            println!("{change}");
+        }
+        Ok(())
     }
 }

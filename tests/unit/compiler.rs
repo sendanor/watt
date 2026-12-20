@@ -78,3 +78,41 @@ fn appended_helpers_keep_the_original_module_boundary() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn reencoder_combines_coverage_and_appended_wrappers() -> Result<()> {
+    let raw = r#"(module (func (export "value") (result i32) i32.const 12))"#;
+    let expansion = source::expand::lower(raw, true)?;
+    let entry = source::parse(raw)?;
+    let mut linker = Linker {
+        probes: Some(source::coverage::Probes::plan(&entry, raw, &expansion)?),
+        ..Linker::default()
+    };
+    let mut wrapper = enc::Function::new([]);
+    wrapper
+        .instruction(&enc::Instruction::Call(0))
+        .instruction(&enc::Instruction::End);
+    linker.wrappers.push((0, wrapper));
+    let mut map = Indices {
+        type_base: 0,
+        functions: vec![1],
+    };
+    let bytes = linker.encode(&entry.wasm, &entry.imports, &mut map, true)?;
+    validate(&bytes)?;
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::from_binary(&engine, &bytes)?;
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+    let probe = instance
+        .get_global(&mut store, &source::coverage::name(1))
+        .unwrap();
+    assert_eq!(probe.get(&mut store).i32(), Some(0));
+    assert_eq!(
+        instance
+            .get_typed_func::<(), i32>(&mut store, "value")?
+            .call(&mut store, ())?,
+        12
+    );
+    assert_eq!(probe.get(&mut store).i32(), Some(1));
+    Ok(())
+}

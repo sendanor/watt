@@ -1,0 +1,4 @@
+(interface $Clamp (func $clamp (param i32) (result i32)))
+(test-suite $Boundaries
+  (target $Clamp)
+  (test $clamp (args 0) (expect 0)))

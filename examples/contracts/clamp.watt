@@ -1,0 +1,8 @@
+;; @coverage lines >= 100%
+(module
+  (func $clamp (export "clamp")
+    (param $x i32) (result i32)
+    (test (args 7) (expect 7))
+    (if (i32.le_s (local.get $x) (i32.const 0))
+      (then (return (i32.const 0))))
+    (local.get $x)))

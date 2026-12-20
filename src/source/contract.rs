@@ -1,0 +1,332 @@
+//! A small, closed expression language for i32 contracts and generators.
+//! Compile each expression in isolation. It has no target import, memory
+//! or mutable state and can only read the declared inputs and result.
+use super::{Form, Span};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use wasm_encoder::{
+    reencode::{Reencode, RoundtripReencoder},
+    Function, Instruction as I, ValType,
+};
+use wasmparser::{Operator, Parser, Payload};
+use wasmtime::{Func, Instance, Module, Store, Val};
+
+pub type Rules = BTreeMap<String, Rule>;
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Contract {
+    pub requires: Option<Expression>,
+    pub ensures: Option<Expression>,
+    pub effects: Option<BTreeSet<String>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Rule {
+    pub span: Span,
+    pub arity: usize,
+    pub contract: Contract,
+    pub properties: Vec<Property>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Property {
+    pub name: String,
+    pub seed: u64,
+    pub cases: u32,
+    pub ranges: Vec<(i32, i32)>,
+    pub oracle: Option<Expression>,
+    pub span: Span,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Expression {
+    pub text: String,
+    inputs: usize,
+}
+
+fn render(node: &Form<'_>, params: &[String]) -> Result<String> {
+    let op = node.head();
+    let operands = &node
+        .children
+        .get(1..)
+        .context("expected a folded predicate")?;
+    let arg = operands.first().context("missing operand")?;
+    if op == "local.get" {
+        let index = params
+            .iter()
+            .position(|p| p == arg.text)
+            .or_else(|| arg.text.parse::<usize>().ok())
+            .context("unknown contract input")?;
+        ensure!(
+            index < params.len() && operands.len() == 1,
+            "invalid contract input"
+        );
+        return Ok(format!("(local.get {index})"));
+    }
+    if op == "i32.const" {
+        ensure!(operands.len() == 1, "expected one constant");
+        let value = wast::parser::parse::<i32>(&wast::parser::ParseBuffer::new(arg.text)?)?;
+        return Ok(format!("(i32.const {value})"));
+    }
+    ensure!(
+        matches!(
+            op,
+            "i32.eqz"
+                | "i32.add"
+                | "i32.sub"
+                | "i32.mul"
+                | "i32.div_s"
+                | "i32.div_u"
+                | "i32.rem_s"
+                | "i32.rem_u"
+                | "i32.and"
+                | "i32.or"
+                | "i32.xor"
+                | "i32.eq"
+                | "i32.ne"
+                | "i32.le_s"
+                | "i32.ge_s"
+                | "i32.lt_s"
+                | "i32.gt_s"
+                | "i32.le_u"
+                | "i32.ge_u"
+                | "i32.lt_u"
+                | "i32.gt_u"
+        ),
+        "unsupported predicate operation {op}"
+    );
+    let nested = operands
+        .iter()
+        .map(|n| render(n, params))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("({op} {})", nested.join(" ")))
+}
+
+impl Expression {
+    fn parse(node: &Form<'_>, params: &[String]) -> Result<Self> {
+        ensure!(node.children.len() == 2, "expected one expression");
+        let value = Self {
+            text: render(&node.children[1], params)?,
+            inputs: params.len(),
+        };
+        crate::compiler::validate(&value.wasm()?).context("invalid predicate")?;
+        Ok(value)
+    }
+
+    fn wasm(&self) -> Result<Vec<u8>> {
+        let params = "(param i32) ".repeat(self.inputs);
+        wat::parse_str(format!(
+            "(module (func (export \"eval\") {params} (result i32) {}))",
+            self.text
+        ))
+        .map_err(Into::into)
+    }
+
+    pub fn evaluator(&self) -> Result<Evaluator> {
+        let engine = crate::host::engine()?;
+        let module = Module::from_binary(&engine, &self.wasm()?)?;
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let func = instance
+            .get_func(&mut store, "eval")
+            .context("missing predicate")?;
+        Ok(Evaluator { store, func })
+    }
+
+    // Wrapper inputs are already locals. In the generated suite only the
+    // observed result lives in a local. Substitute literal arguments there.
+    pub fn emit(&self, body: &mut Function, args: Option<&[i64]>) -> Result<()> {
+        let bytes = self.wasm()?;
+        for entry in Parser::new(0).parse_all(&bytes) {
+            if let Payload::CodeSectionEntry(code) = entry? {
+                for op in code.get_operators_reader()? {
+                    let instruction = match (op?, args) {
+                        (Operator::End, _) => continue,
+                        (Operator::LocalGet { local_index }, Some(values)) => values
+                            .get(local_index as usize)
+                            .map_or(I::LocalGet(0), |v| I::I32Const(*v as i32)),
+                        (op, _) => RoundtripReencoder.instruction(op)?,
+                    };
+                    body.instruction(&instruction);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn guard(&self, body: &mut Function) -> Result<()> {
+        self.emit(body, None)?;
+        body.instruction(&I::I32Eqz)
+            .instruction(&I::If(wasm_encoder::BlockType::Empty))
+            .instruction(&I::Unreachable)
+            .instruction(&I::End);
+        Ok(())
+    }
+}
+
+pub struct Evaluator {
+    store: Store<()>,
+    func: Func,
+}
+
+impl Evaluator {
+    pub fn call(&mut self, values: &[i64]) -> Result<i32> {
+        let params = values
+            .iter()
+            .map(|v| Val::I32(*v as i32))
+            .collect::<Vec<_>>();
+        let mut out = [Val::I32(0)];
+        self.store.set_fuel(100_000)?;
+        self.func
+            .call(&mut self.store, &params, &mut out)
+            .context("predicate trapped")?;
+        out[0].i32().context("invalid predicate result")
+    }
+}
+
+impl Rule {
+    pub fn guarded(&self) -> bool {
+        self.contract.requires.is_some() || self.contract.ensures.is_some()
+    }
+
+    // A wrapper catches early returns as well as fall-through. Its parameter
+    // locals retain their entry values even when the implementation mutates its own.
+    pub fn wrapper(&self, index: u32) -> Result<Function> {
+        let mut body = Function::new([(1, ValType::I32)]);
+        if let Some(pre) = &self.contract.requires {
+            pre.guard(&mut body)?;
+        }
+        for i in 0..self.arity {
+            body.instruction(&I::LocalGet(i as u32));
+        }
+        body.instruction(&I::Call(index));
+        if let Some(post) = &self.contract.ensures {
+            body.instruction(&I::LocalTee(self.arity as u32));
+            post.guard(&mut body)?;
+        }
+        body.instruction(&I::End);
+        Ok(body)
+    }
+
+    pub fn check_type(&self, ty: &wasmparser::FuncType) -> Result<()> {
+        if self.guarded() || !self.properties.is_empty() {
+            ensure!(
+                ty.params() == vec![wasmparser::ValType::I32; self.arity]
+                    && ty.results() == [wasmparser::ValType::I32],
+                "{}: executable predicates require explicit i32 parameters and one i32 result",
+                self.span
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn annotation(head: &str) -> bool {
+    matches!(head, "requires" | "ensures" | "effects" | "property")
+}
+
+pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
+    let mut annotations = func
+        .children
+        .iter()
+        .filter(|n| annotation(n.head()))
+        .peekable();
+    let Some(first) = annotations.peek() else {
+        return Ok(None);
+    };
+    let mut params = vec![];
+    for group in func.children.iter().filter(|n| n.head() == "param") {
+        if group.identifier().is_empty() {
+            params.extend(group.children.iter().skip(1).map(|_| String::new()));
+        } else {
+            ensure!(
+                group.identifier() != "$result",
+                "reserved contract name $result"
+            );
+            params.push(group.identifier().to_string());
+        }
+    }
+    let mut rule = Rule {
+        span: first.span(text),
+        arity: params.len(),
+        contract: Contract::default(),
+        properties: vec![],
+    };
+    let mut post = params.clone();
+    post.push("$result".into());
+    let c = &mut rule.contract;
+    for item in annotations {
+        match item.head() {
+            "requires" if c.requires.is_none() => {
+                c.requires = Some(Expression::parse(item, &params)?)
+            }
+            "ensures" if c.ensures.is_none() => c.ensures = Some(Expression::parse(item, &post)?),
+            "effects" if c.effects.is_none() => {
+                let mut set = BTreeSet::new();
+                for effect in &item.children[1..] {
+                    ensure!(
+                        matches!(
+                            effect.text,
+                            "memory.read"
+                                | "memory.write"
+                                | "global.read"
+                                | "global.write"
+                                | "table.read"
+                                | "table.write"
+                                | "indirect"
+                        ) || effect.text.starts_with("host."),
+                        "unknown effect {}",
+                        effect.text
+                    );
+                    ensure!(set.insert(effect.text.to_owned()), "duplicate effect");
+                }
+                c.effects = Some(set);
+            }
+            "property" => rule.properties.push(property(text, item, &params)?),
+            _ => bail!("{}: duplicate contract clause", item.span(text)),
+        }
+    }
+    Ok(Some(rule))
+}
+
+fn property(text: &str, item: &Form<'_>, params: &[String]) -> Result<Property> {
+    ensure!(!item.identifier().is_empty(), "expected property name");
+    let mut seed = None;
+    let mut cases = None;
+    let mut ranges = vec![];
+    let mut oracle = None;
+    for clause in &item.children[2..] {
+        let arg = clause
+            .children
+            .get(1)
+            .context("empty property clause")?
+            .text;
+        match (clause.head(), clause.children.len()) {
+            ("seed", 2) if seed.is_none() => seed = Some(arg.parse()?),
+            ("cases", 2) if cases.is_none() => cases = Some(arg.parse()?),
+            ("range", 3) => {
+                let lo = arg.parse()?;
+                let hi = clause.children[2].text.parse()?;
+                ensure!(lo <= hi, "unsatisfiable property range");
+                ranges.push((lo, hi));
+            }
+            ("oracle", 2) if oracle.is_none() => oracle = Some(Expression::parse(clause, params)?),
+            _ => bail!("invalid property clause {}", clause.text),
+        }
+    }
+    ensure!(
+        ranges.len() == params.len() && !ranges.is_empty(),
+        "expected one range per input"
+    );
+    let cases = cases.context("missing generation count")?;
+    ensure!((1..=1024).contains(&cases), "invalid generation count");
+    Ok(Property {
+        name: item.identifier()[1..].into(),
+        seed: seed.context("missing seed")?,
+        cases,
+        ranges,
+        oracle,
+        span: item.span(text),
+    })
+}

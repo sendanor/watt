@@ -1,0 +1,139 @@
+//! Generation v1. Endpoints first, then the closest value to zero,
+//! followed by a fixed SplitMix64 sequence over inclusive signed ranges.
+use super::*;
+use crate::source::contract::{Expression, Property, Rule};
+
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut bits = *state;
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
+    bits ^ (bits >> 31)
+}
+
+fn inputs(p: &Property, index: u32, state: &mut u64) -> Vec<i64> {
+    p.ranges
+        .iter()
+        .map(|&(lo, hi)| {
+            let (lo, hi) = (i64::from(lo), i64::from(hi));
+            match index {
+                0 => lo,
+                1 => hi,
+                2 => 0i64.clamp(lo, hi),
+                _ => lo + (next(state) % (hi - lo + 1) as u64) as i64,
+            }
+        })
+        .collect()
+}
+
+pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> Result<()> {
+    rule.check_type(ty)?;
+    let mut pre = rule
+        .contract
+        .requires
+        .as_ref()
+        .map(Expression::evaluator)
+        .transpose()?;
+    for property in &rule.properties {
+        let mut oracle = property
+            .oracle
+            .as_ref()
+            .map(Expression::evaluator)
+            .transpose()?;
+        ensure!(
+            oracle.is_some() || rule.contract.ensures.is_some(),
+            "missing independent oracle for {}",
+            property.name
+        );
+        ensure!(
+            cases.len() + property.cases as usize <= 1024,
+            "suite exceeds test limit"
+        );
+        let mut state = property.seed;
+        let mut attempts = 0;
+        for index in 0..property.cases {
+            let args = loop {
+                ensure!(
+                    attempts < property.cases * 64 + 128,
+                    "unsatisfiable constraints or generation budget exhausted"
+                );
+                let values = inputs(property, attempts, &mut state);
+                attempts += 1;
+                if let Some(check) = &mut pre {
+                    if check.call(&values)? == 0 {
+                        continue;
+                    }
+                }
+                break values;
+            };
+            let expect = match &mut oracle {
+                Some(oracle) => oracle.call(&args)?,
+                None => 0,
+            };
+            let inline = Inline {
+                label: Some(format!("{}-{index}", property.name)),
+                trap: None,
+                function: 0,
+                span: property.span.clone(),
+                args: args.iter().map(i64::to_string).collect(),
+                expect: expect.to_string(),
+            };
+            let mut case = Case::new(name, 0, ty, inline)?;
+            case.generated = Some(Sample {
+                property: property.name.clone(),
+                seed: property.seed,
+                index,
+                version: 1,
+            });
+            if oracle.is_none() {
+                case.expect = None;
+                case.predicate = rule.contract.ensures.clone();
+            }
+            cases.push(case);
+        }
+    }
+    validate(name, rule, cases)
+}
+
+// Check the final set too. A precondition in an interface applies to inline
+// examples and a precondition on the implementation applies to external cases.
+pub fn validate(name: &str, rule: &Rule, cases: &[Case]) -> Result<()> {
+    let mut pre = rule
+        .contract
+        .requires
+        .as_ref()
+        .map(Expression::evaluator)
+        .transpose()?;
+    let mut post = rule
+        .contract
+        .ensures
+        .as_ref()
+        .map(Expression::evaluator)
+        .transpose()?;
+    for case in cases.iter().filter(|case| case.target == name) {
+        if let Some(check) = &mut pre {
+            ensure!(
+                check.call(&case.args)? != 0,
+                "{}: PRECONDITION_FAILED for {}",
+                case.span,
+                case.id
+            );
+        }
+    }
+    if let Some(check) = &mut post {
+        for case in cases
+            .iter()
+            .filter(|c| c.target == name && c.predicate.is_none() && c.trap.is_none())
+        {
+            let mut values = case.args.clone();
+            values.push(case.expect.context("missing expectation")?);
+            ensure!(
+                check.call(&values)? != 0,
+                "{}: expectation contradicts postcondition for {}",
+                case.span,
+                case.id
+            );
+        }
+    }
+    Ok(())
+}

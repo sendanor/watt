@@ -39,6 +39,10 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the
 
 The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
+## Host test extensions
+
+The [MVP 6 CLI](contracts.md) adds stable IDs, standalone suites, contracts, generated cases, trap and float expectations and coverage on C0 source. The guest parser retains the integer subset above. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
+
 ## Typed WATT
 
 The CLI and C3 share the [MVP 4 checker](types.md). It checks semantic types and structural interfaces before emitting Wasm. It specializes generic functions and records, checks lexical memory views and lowers immutable sequences to private locals. The [examples](../examples/types) use these extensions.
@@ -74,7 +78,7 @@ cp examples/compat/*.watt "$work/"
 cat "$work/tests.json"
 ```
 
-The guest writes `generator` as `watt-guest/1`. Its `tests` records follow the [C0 report format](seed.md#build-c0). Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts, write the report and run the suite in one disk session.
+The guest writes `generator` as `watt-guest/1`. Its `id` holds the positional Wasm export. The CLI derives stable case IDs when importing guest records. Each digest covers the bytes produced by that compiler. Different valid Wasm encodings can yield different hashes. Use C0 for `--compare`. The shell accepts `test SRC OUT SUITE REPORT` to build both artifacts, write the report and run the suite in one disk session.
 
 ## Source tools
 

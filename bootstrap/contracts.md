@@ -1,0 +1,66 @@
+# Contracts and generated tests
+
+Use the Rust CLI for these [MVP 6](https://wattlang.site/docs/mvp) features. You can also run a generated suite against a compatible module built by the WATT compiler. The guest compiler still reads the [shared profile](compatibility.md).
+
+## Check a second implementation
+
+The [percentage suite](../examples/contracts/percentage-tests.watt) declares the signature of `inverse`, the allowed inputs and results, and how to calculate a reference answer. The implementation supplies only the function under test. Run these commands from the repository root after building the CLI.
+
+```sh
+watt=target/debug/watt
+dir=examples/contracts
+"$watt" test "$dir/percentage-tests.watt" --impl "$dir/percentage.watt"
+"$watt" test "$dir/percentage-tests.watt" --emit-wasm -o target/percentage-tests.wasm
+"$watt" test target/percentage-tests.wasm --target "$dir/faulty.watt" --report target/failure.json
+```
+
+The last command intentionally exits 1. Inspect `run.counterexamples` in the report. Seed 42 starts with input 0. The expected answer is 100. Repeat the command with the same suite to replay every input. Rebuild from the same source with the same generator to reproduce the suite.
+
+A standalone file contains one named `interface` followed by one named `test-suite`. Its `target` must resolve to that interface. Every member must match a target export, including members without cases. Write `(test $inverse $middle (args 50) (expect 50))` in a suite or omit the target name inside the function. Use `--impl` to run a standalone suite alone. Use `--suite` on an implementation to combine it with inline cases. Identical cases run once. Conflicting declarations are errors.
+
+## State the contract
+
+See [signed division](../examples/contracts/divide.watt). Place annotations before the instructions of an exported function.
+
+- `requires` checks inputs. The compiler rejects invalid test inputs and directly visible calls with consecutive literal arguments. A guard checks dynamic calls.
+- `ensures` checks the result against the original inputs. Use `(local.get $result)` to read the result. A contradictory literal expectation is an error. Inline guards trap with `unreachable` on a false predicate, including after an early return. A standalone interface does not rewrite a supplied target.
+- `(effects)` promises no tracked effects. List allowed effects to relax this bound. Omission leaves effects unchecked. The checker follows calls and conservatively treats indirect calls as reaching all functions. It tracks `global.read`, `global.write`, `memory.read`, `memory.write`, `table.read`, `table.write`, `indirect` and `host.MODULE.NAME`. Declarations grant no host capabilities.
+
+Predicates and generators require explicit i32 parameters and one i32 result. Use folded i32 constants, local reads, arithmetic, bitwise and/or/xor, comparisons and eqz. Nonzero means true. Calls and memory access are forbidden. Evaluation uses Wasm arithmetic and traps.
+
+## Generate independent expectations
+
+```watt
+(property $inverse_value
+  (seed 42) (cases 12) (range 0 100)
+  (oracle (i32.sub (i32.const 100) (local.get $x))))
+```
+
+Specify one inclusive signed range per parameter, an unsigned 64-bit seed and 1 to 1024 cases. Generator v1 tries the lower bounds, upper bounds and nearest values to zero, then draws from SplitMix64. Repeated inputs are possible. It filters by the precondition and stops with an error if the attempt budget runs out. The suite limit is 1024 tests.
+
+An oracle runs in isolation without access to the implementation. Without an oracle the suite checks the postcondition directly on the actual result. Without either, generation fails. Choose an independent formula or invariant that can expose an implementation error. A passing sample is evidence for those inputs only.
+
+## Compare results and revisions
+
+[Numeric examples](../examples/contracts/numbers.watt) cover signed division, floating-point values and traps. Ordinary cases accept i32, i64, f32 and f64 parameters and one numeric result. Compare bits exactly, including the sign of zero. An expected NaN accepts any NaN sign or payload. Reports store float bits as integers, with signed storage for 64-bit patterns.
+
+Use `(expect (trap integer-divide-by-zero))` for a specific Wasm trap. Other supported names are `integer-overflow`, `invalid-conversion`, `unreachable` and `out-of-bounds` (memory). A normal return fails that case. An unexpected trap or exhausted fuel is an execution error. Use the WATT runner so it can interpret the suite's `watt.tests.v1` custom section for traps, effects, generator samples and coverage policy.
+
+Pass `--report before.json` when testing source and `--compare before.json` on the next run. Reports distinguish changes to implementation bodies, production bytes, expectations, signatures, contract expressions, generator settings and coverage minimum. A changed predicate may change production guards. The comparison does not infer logical implication. Changing only an expected value leaves production bytes identical. Save a source report for case-level comparisons. Running an already emitted suite provides execution results without source declarations.
+
+An explicit label gives a stable ID such as `test_inverse@middle`. Unnamed IDs use the target name and normalized input bits. Give distinct labels to cases sharing inputs. Adding an earlier case may change the positional Wasm export name but leaves existing IDs intact.
+
+## Enforce line coverage offline
+
+```sh
+watt=target/debug/watt
+dir=examples/contracts
+"$watt" test "$dir/clamp.watt"
+"$watt" test "$dir/clamp.watt" --suite "$dir/clamp-tests.watt"
+```
+
+[Clamp](../examples/contracts/clamp.watt) requires 100%. The first command deliberately fails with two of three executable lines covered. The [external case](../examples/contracts/clamp-tests.watt) reaches the missing return on line 7. Together they pass. To try other thresholds, change the standalone comment to `;; @coverage lines >= 66%` and then 67%. Two lines pass 66% and fail 67% because the comparison uses exact counts.
+
+Use `--coverage` for a measurement without a minimum. A single directive per file accepts integers from 0 to 100. The strictest requested minimum wins. The runner compares ordinary and instrumented results, unions line hits and lists missing lines in source order. Multiple instructions on one line count once. Uncalled functions count. Comments, tests, generated guards and bare block, loop, else and end markers do not count.
+
+Measurement covers the entry's C0 source. Test libraries as entries to check their own lines. Supply target source for an emitted suite with a minimum. Binary-only targets and guest-only typed syntax cannot supply this line map. Exit 0 means success, 1 means a failed test or missed minimum and 2 means invalid input, an execution error or unavailable required measurement.

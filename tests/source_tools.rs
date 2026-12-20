@@ -544,3 +544,23 @@ fn incomplete_buffers_do_not_break_later_requests() {
     assert_eq!(response["params"]["diagnostics"], json!([]));
     assert!(!p.0.join("new.watt").exists());
 }
+
+#[test]
+fn standalone_suite_is_a_valid_editor_document() {
+    let p = Project::new("external-editor");
+    let text = include_str!("../examples/contracts/percentage-tests.watt");
+    let responses = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":0}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:suite","text":text,"version":1}}}),
+            json!({"method":"shutdown","id":1}),
+            json!({"method":"exit"}),
+        ],
+    );
+    assert_eq!(
+        responses[1]["params"]["diagnostics"],
+        json!([]),
+        "{responses:?}"
+    );
+}

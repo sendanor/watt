@@ -32,6 +32,10 @@ impl Snapshot {
 // Stdio sessions never follow arbitrary file URIs. An existing file under
 // the workspace uses the regular linker. Untitled buffers stay isolated.
 fn check(uri: &str, text: &str) -> Result<()> {
+    if super::super::spec::is_suite(text)? {
+        super::super::spec::external(text, uri)?;
+        return Ok(());
+    }
     if let Some(name) = uri.strip_prefix("file://") {
         let path = Path::new(name);
         if path.is_file() {

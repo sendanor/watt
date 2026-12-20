@@ -1,0 +1,3 @@
+(module
+  (func $inverse (export "inverse") (param $x i32) (result i32)
+    (i32.sub (i32.const 100) (local.get $x))))

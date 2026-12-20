@@ -1,0 +1,687 @@
+mod common;
+use common::Project;
+use serde_json::{json, Value};
+
+const CLAMP: &str = include_str!("../examples/contracts/clamp.watt");
+const BOUNDS: &str = include_str!("../examples/contracts/clamp-tests.watt");
+const NUMBERS: &str = include_str!("../examples/contracts/numbers.watt");
+const DIV: &str = include_str!("../examples/contracts/divide.watt");
+const SUITE: &str = include_str!("../examples/contracts/percentage-tests.watt");
+const GOOD: &str = include_str!("../examples/contracts/percentage.watt");
+const BAD: &str = include_str!("../examples/contracts/faulty.watt");
+
+fn report(p: &Project, name: &str) -> Value {
+    serde_json::from_slice(&p.read(name)).unwrap()
+}
+
+fn emit(p: &Project, file: &str, name: &str) {
+    p.cli(
+        &[
+            "test",
+            file,
+            "--emit-wasm",
+            "-o",
+            &format!("{name}.wasm"),
+            "--report",
+            &format!("{name}.json"),
+        ],
+        0,
+    );
+}
+
+#[test]
+fn exact_coverage_thresholds_and_mixed_suites() {
+    let p = Project::new("line-gates");
+    p.put("bounds.watt", BOUNDS);
+    for (n, status) in [(0, 0), (66, 0), (67, 1), (100, 1)] {
+        p.put("clamp.watt", &CLAMP.replace("100%", &format!("{n}%")));
+        let log = p.cli(&["test", "clamp.watt", "--report", "result"], status);
+        assert!(log.contains("2/3 lines, missing [7]"), "{log}");
+        let v = report(&p, "result");
+        assert_eq!(v["run"]["coverage"]["missing"], json!([7]));
+        assert_eq!(v["run"]["passed"], status == 0);
+    }
+    emit(&p, "clamp.watt", "inline");
+    p.cli(&["build", "clamp.watt", "-o", "original.wasm"], 0);
+    let log = p.cli(
+        &[
+            "test",
+            "clamp.watt",
+            "--suite",
+            "bounds.watt",
+            "--report",
+            "merged",
+        ],
+        0,
+    );
+    assert!(log.contains("3/3 lines"));
+    let v = report(&p, "merged");
+    assert_eq!(v["tests"][1]["file"], "bounds.watt");
+    assert_eq!(v["tests"][1]["span"]["line"], 4);
+    assert_eq!(v["run"]["coverage"]["missing"], json!([]));
+    p.cli(
+        &[
+            "test",
+            "clamp.watt",
+            "--suite",
+            "bounds.watt",
+            "--emit-wasm",
+            "-o",
+            "all.wasm",
+        ],
+        0,
+    );
+    p.cli(&["test", "all.wasm", "--target", "clamp.watt"], 0);
+    assert!(p
+        .cli(&["test", "all.wasm", "--target", "original.wasm"], 2)
+        .contains("coverage unavailable"));
+    p.put("clamp.watt", &CLAMP.replace("100%", "66%"));
+    let log = p.cli(&["test", "clamp.watt", "--compare", "inline.json"], 0);
+    assert!(
+        log.contains("coverage minimum changed") && !log.contains("implementation changed"),
+        "{log}"
+    );
+    p.cli(&["build", "clamp.watt", "-o", "after.wasm"], 0);
+    assert_eq!(p.read("original.wasm"), p.read("after.wasm"));
+    for text in [
+        ";; @coverage lines >= 101%",
+        ";; @coverage lines >= 1.5%",
+        ";; @coverage lines 0",
+        ";; @coverage lines >= 3%\n;; @coverage lines >= 3%",
+        "(module) ;; @coverage lines >= 5%",
+    ] {
+        p.put("bad.watt", &format!("{text}\n{GOOD}"));
+        assert!(p.cli(&["test", "bad.watt"], 2).contains("coverage"));
+    }
+    p.put("none.watt", &format!(";; @coverage lines >= 0%\n{GOOD}"));
+    p.cli(&["test", "none.watt"], 2);
+    p.put(
+        "none.watt",
+        ";; @coverage lines >= 0%\n(module (func (export \"f\")))",
+    );
+    p.cli(&["test", "bounds.watt", "--impl", "none.watt"], 2);
+    p.put(
+        "inactive.watt",
+        &CLAMP
+            .replace("(expect 7)", "(expect 8)")
+            .replace("100%", "0%"),
+    );
+    assert!(p
+        .cli(&["test", "inactive.watt"], 1)
+        .contains("FAIL test_clamp"));
+}
+
+#[test]
+fn probes_preserve_globals_and_count_unreached_functions_once() {
+    let p = Project::new("probes");
+    p.put(
+        "lib.watt",
+        "(module (func (export \"id\") (param i32) (result i32) local.get 0))",
+    );
+    p.put(
+        "main.watt",
+        r#"(module
+    (import-source "lib.watt" "id" (func $id (param i32) (result i32)))
+    (global $n (mut i32) (i32.const 5))
+    (func $dead (result i32)
+      i32.const 2 i32.const 2 i32.add
+      i32.const 3 i32.mul)
+    (func (export "f") (result i32)
+      (test (args) (expect 5))
+      (block
+         global.get $n call $id drop)
+      global.get $n i32.const 0 global.set $n))"#,
+    );
+    let log = p.cli(&["test", "main.watt", "--coverage"], 0);
+    assert!(log.contains("2/4 lines, missing [5, 6]"), "{log}");
+    p.put("source.watt", include_str!("../examples/source/macro.watt"));
+    p.cli(&["test", "source.watt", "--coverage"], 0);
+    p.put("opaque.watt", "(module binary \"\\00asm\\01\\00\\00\\00\")");
+    p.put("external.watt", BOUNDS);
+    assert!(p
+        .cli(
+            &[
+                "test",
+                "external.watt",
+                "--target",
+                "opaque.watt",
+                "--coverage"
+            ],
+            2
+        )
+        .contains("no executable lines"));
+}
+
+#[test]
+fn stable_identity_and_independent_changes() {
+    let p = Project::new("stable");
+    p.put("a.watt", CLAMP);
+    emit(&p, "a.watt", "before");
+    let inserted = CLAMP.replace(
+        "(test (args 7)",
+        "(test (args 0) (expect 0))\n    (test (args 7)",
+    );
+    p.put("a.watt", &inserted);
+    let log = p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "a.watt",
+            "-o",
+            "extra.wasm",
+            "--report",
+            "extra",
+            "--compare",
+            "before.json",
+        ],
+        0,
+    );
+    let original = report(&p, "before.json");
+    let extra = report(&p, "extra");
+    assert_eq!(original["tests"][0]["id"], extra["tests"][1]["id"]);
+    assert!(
+        !log.contains("removed") && !log.contains("arguments changed") && log.contains("added"),
+        "{log}"
+    );
+    p.put("bounds.watt", BOUNDS);
+    emit(&p, "bounds.watt", "external");
+    assert_eq!(
+        extra["tests"][0]["id"],
+        report(&p, "external.json")["tests"][0]["id"]
+    );
+    p.cli(&["build", "a.watt", "-o", "prod.wasm"], 0);
+    p.put("a.watt", &inserted.replace("expect 7", "expect 8"));
+    p.cli(&["build", "a.watt", "-o", "same.wasm"], 0);
+    let changes = p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "a.watt",
+            "-o",
+            "changed.wasm",
+            "--report",
+            "edits",
+            "--compare",
+            "extra",
+        ],
+        0,
+    );
+    assert!(changes.contains("expectation changed") && !changes.contains("implementation changed"));
+    assert_eq!(p.read("prod.wasm"), p.read("same.wasm"));
+    assert_ne!(p.read("extra.wasm"), p.read("changed.wasm"));
+    p.put("a.watt", &inserted.replace("args 0", "args 7"));
+    assert!(p.cli(&["test", "a.watt"], 2).contains("duplicate case"));
+    p.put("a.watt", CLAMP);
+    p.put("other.watt", &BOUNDS.replace("(args 0)", "(args 7)"));
+    let conflict = p.cli(&["test", "a.watt", "--suite", "other.watt"], 2);
+    assert!(conflict.contains("a.watt:5:") && conflict.contains("other.watt:4:"));
+    p.put(
+        "other.watt",
+        &BOUNDS
+            .replace("args 0", "args 7")
+            .replace("expect 0", "expect 7"),
+    );
+    assert_eq!(
+        p.cli(&["test", "a.watt", "--suite", "other.watt"], 1)
+            .matches("PASS test_")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn reusable_numeric_comparisons_and_traps() {
+    let p = Project::new("scalars");
+    p.put("a.watt", NUMBERS);
+    let log = p.cli(&["test", "a.watt", "--coverage"], 0);
+    assert_eq!(log.matches("PASS test_").count(), 7);
+    emit(&p, "a.watt", "cases");
+    p.put(
+        "b.watt",
+        &NUMBERS.replace("local.get 0 local.get 1 i32.div_s", "i32.const 0"),
+    );
+    assert!(p
+        .cli(&["test", "cases.wasm", "--target", "b.watt"], 1)
+        .contains("FAIL test_div@zero"));
+    for (old, new) in [
+        ("expect -0.0", "expect 0.0"),
+        ("expect 0.0", "expect -0.0"),
+        ("expect nan", "expect 1.0"),
+    ] {
+        p.put("b.watt", &NUMBERS.replace(old, new));
+        p.cli(&["test", "b.watt"], 1);
+    }
+    p.put(
+        "b.watt",
+        &NUMBERS.replace("integer-divide-by-zero", "unreachable"),
+    );
+    assert!(p.cli(&["test", "b.watt"], 2).contains("unexpected trap"));
+    for kind in ["wrong", "unreachable extra"] {
+        p.put("b.watt", &NUMBERS.replace("integer-overflow", kind));
+        p.cli(&["check", "b.watt"], 2);
+    }
+    p.put("traps.watt",r#"(module (memory 1)
+      (func (export "bad") (result i32) (test (args) (expect (trap invalid-conversion))) f64.const nan i32.trunc_f64_s)
+      (func (export "read") (result i32) (test (args) (expect (trap out-of-bounds))) i32.const -1 i32.load)
+      (func (export "stop") (result i32) (test (args) (expect (trap unreachable))) unreachable))"#);
+    p.cli(&["test", "traps.watt"], 0);
+}
+
+#[test]
+fn seeded_shared_suite_catches_fault_and_replays() {
+    let p = Project::new("generator");
+    p.put("math.watt", GOOD);
+    p.put("spec.watt", SUITE);
+    p.put("wrong.watt", BAD);
+    for cmd in ["check", "lint"] {
+        p.cli(&[cmd, "spec.watt"], 0);
+    }
+    p.cli(&["fmt", "spec.watt", "--write"], 0);
+    p.cli(&["test", "spec.watt", "--impl", "math.watt"], 0);
+    emit(&p, "spec.watt", "one");
+    emit(&p, "spec.watt", "two");
+    assert_eq!(p.read("one.wasm"), p.read("two.wasm"));
+    assert_eq!(p.read("one.json"), p.read("two.json"));
+    let first = report(&p, "one.json");
+    assert_eq!(first["tests"][1]["args"], json!([0]));
+    assert_eq!(first["tests"][2]["args"], json!([100]));
+    let log = p.cli(
+        &[
+            "test",
+            "one.wasm",
+            "--target",
+            "wrong.watt",
+            "--report",
+            "failed",
+        ],
+        1,
+    );
+    let other = p.cli(
+        &[
+            "test",
+            "spec.watt",
+            "--impl",
+            "wrong.watt",
+            "--report",
+            "failed-again",
+        ],
+        1,
+    );
+    assert_eq!(log, other);
+    let failure = report(&p, "failed")["run"]["counterexamples"][0].clone();
+    assert_eq!(failure["sample"]["seed"], 42);
+    assert_eq!(failure["args"], json!([0]));
+    assert_eq!(
+        failure,
+        report(&p, "failed-again")["run"]["counterexamples"][0]
+    );
+    p.put("spec.watt", &SUITE.replace("seed 42", "seed 81"));
+    let log = p.cli(
+        &[
+            "test",
+            "--emit-wasm",
+            "spec.watt",
+            "-o",
+            "new.wasm",
+            "--compare",
+            "one.json",
+        ],
+        0,
+    );
+    assert!(log.contains("generator changed"), "{log}");
+    p.put(
+        "other.watt",
+        &GOOD
+            .replace("param $x i32", "param $x i64")
+            .replace("(local.get $x)", "(i32.wrap_i64 (local.get $x))"),
+    );
+    assert!(p
+        .cli(&["test", "one.wasm", "--target", "other.watt"], 2)
+        .contains("incompatible binding"));
+}
+
+#[test]
+fn predicate_only_and_invalid_properties() {
+    let p = Project::new("predicates");
+    let source = r#"(module (func (export "f") (param i32) (result i32)
+      (requires (i32.gt_s (local.get 0) (i32.const 0)))
+      (ensures (i32.eq (local.get $result) (local.get 0)))
+      (property $same (range 0 10) (seed 11) (cases 9))
+      local.get 0))"#;
+    p.put("a.watt", source);
+    let result = p.cli(&["test", "a.watt", "--report", "rep"], 0);
+    assert_eq!(result.matches("PASS test_").count(), 9);
+    assert!(report(&p, "rep")["tests"][0]["expect"].is_null());
+    p.put(
+        "wrong.watt",
+        "(module (func (export \"f\") (param i32) (result i32) i32.const 0))",
+    );
+    p.cli(&["test", "a.watt", "--target", "wrong.watt"], 1);
+    for (from, to, reason) in [
+        (
+            "(ensures (i32.eq (local.get $result) (local.get 0)))",
+            "",
+            "missing independent oracle",
+        ),
+        ("range 0 10", "range 3 2", "unsatisfiable"),
+        ("range 0 10", "range -3 -1", "generation budget"),
+        ("cases 9", "cases 0", "generation count"),
+        ("seed 11", "seed 0 11", "property clause"),
+        ("(local.get 0)", "(call $f)", "unsupported predicate"),
+        (
+            "(local.get 0)",
+            "(local.get $invalid)",
+            "unknown contract input",
+        ),
+        (
+            "(requires",
+            "(requires (i32.const 1)) (requires",
+            "duplicate contract",
+        ),
+        (
+            "(i32.const 0)",
+            "(i32.div_s (i32.const 9) (i32.const 0))",
+            "predicate trapped",
+        ),
+    ] {
+        p.put("bad.watt", &source.replace(from, to));
+        let log = p.cli(&["build", "bad.watt", "-o", "bad.wasm"], 2);
+        assert!(log.contains(reason), "{reason} {log}");
+        assert!(!p.0.join("bad.wasm").exists());
+    }
+}
+
+#[test]
+fn checked_calls_guard_inputs_and_returns() {
+    let p = Project::new("guards");
+    p.put("divide.watt", DIV);
+    p.cli(&["test", "divide.watt", "--coverage"], 0);
+    emit(&p, "divide.watt", "old");
+    p.put(
+        "divide.watt",
+        &DIV.replace("(effects)", "(effects memory.read)"),
+    );
+    let diff = p.cli(
+        &[
+            "test",
+            "divide.watt",
+            "--compare",
+            "old.json",
+            "--report",
+            "new",
+        ],
+        0,
+    );
+    assert!(
+        diff.contains("contract changed") && !diff.contains("implementation changed"),
+        "{diff}"
+    );
+    let call = |args: &str| {
+        format!(
+            "{}\n(func (export \"main\") (result i32) {args} call $divide))",
+            DIV.trim_end().strip_suffix(')').unwrap()
+        )
+    };
+    for args in [
+        "i32.const 8 i32.const 0",
+        "i32.const -2147483648 i32.const -1",
+    ] {
+        p.put("bad.watt", &call(args));
+        assert!(p
+            .cli(&["check", "bad.watt"], 2)
+            .contains("PRECONDITION_FAILED"));
+    }
+    p.put(
+        "dynamic.watt",
+        &call("(local $b i32) i32.const 5 local.get $b"),
+    );
+    assert!(p.cli(&["run", "dynamic.watt"], 2).contains("unreachable"));
+    p.put("good.watt", &call("i32.const -7 i32.const 2"));
+    assert_eq!(p.cli(&["run", "good.watt"], 0), "-3\n");
+    p.put("bad.watt", &DIV.replace("(args 8 2)", "(args 8 0)"));
+    assert!(p
+        .cli(&["test", "bad.watt"], 2)
+        .contains("PRECONDITION_FAILED"));
+    p.put("bad.watt", &DIV.replace("expect 4", "expect 5"));
+    assert!(p
+        .cli(&["test", "bad.watt"], 2)
+        .contains("contradicts postcondition"));
+    let early = r#"(module (func (export "main") (result i32) (ensures (i32.eqz (local.get $result))) i32.const 1 return))"#;
+    p.put("early.watt", early);
+    assert!(p.cli(&["run", "early.watt"], 2).contains("unreachable"));
+    p.put("lib.watt", DIV);
+    p.put("entry.watt",r#"(module (import-source "lib.watt" "divide" (func $d (param i32 i32) (result i32))) (func (export "main") (result i32) i32.const 8 i32.const 2 call $d))"#);
+    assert_eq!(p.cli(&["run", "entry.watt"], 0), "4\n");
+}
+
+#[test]
+fn effect_bounds_cover_transitive_indirect_and_native_calls() {
+    let p = Project::new("effects");
+    let effects = r#"(module
+        (type $none (func))
+        (import "device" "flush" (func $flush))
+        (memory 1) (table 1 funcref) (elem declare func $touch)
+        (global $n (mut i32) (i32.const 0))
+        (func $touch
+            global.get $n global.set $n
+            i32.const 0 i32.load drop
+            i32.const 0 i32.const 1 i32.store
+            i32.const 0 i32.const 0 i32.const 1 memory.copy
+            i32.const 0 i32.const 0 i32.const 1 table.copy
+            elem.drop 0 call $flush)
+        (func $through call $touch)
+        (func (export "f") (effects memory.read memory.write table.read table.write global.read global.write host.device.flush indirect)
+            call $through i32.const 0 call_indirect (type $none)))"#;
+    p.put("effects.watt", effects);
+    p.cli(&["check", "effects.watt"], 0);
+    for effect in [
+        "memory.read",
+        "memory.write",
+        "table.read",
+        "table.write",
+        "global.read",
+        "global.write",
+        "host.device.flush",
+        "indirect",
+    ] {
+        p.put("denied.watt", &effects.replace(&format!(" {effect}"), ""));
+        let error = p.cli(&["build", "denied.watt", "-o", "effects.wasm"], 2);
+        assert!(
+            error.contains("UNDECLARED_EFFECT") && error.contains(effect),
+            "{error}"
+        );
+        assert!(!p.0.join("effects.wasm").exists());
+    }
+    let indirect = effects
+        .replace("call $through i32.const 0", "i32.const 0")
+        .replace(" host.device.flush", "");
+    p.put("denied.watt", &indirect);
+    assert!(p
+        .cli(&["check", "denied.watt"], 2)
+        .contains("host.device.flush"));
+    p.put("spec.watt", SUITE);
+    p.put(
+        "stateful.watt",
+        &GOOD
+            .replace("(module", "(module (global $n (mut i32) (i32.const 1))")
+            .replace("(i32.sub", "global.get $n drop (i32.sub"),
+    );
+    emit(&p, "spec.watt", "math");
+    assert!(p
+        .cli(&["test", "math.wasm", "--target", "stateful.watt"], 2)
+        .contains("global.read"));
+    p.put("native.watt",r#"(module (import "device" "flush" (func $flush)) (func (export "main") (result i32) (effects host.device.flush) call $flush i32.const 0))"#);
+    p.cli(&["check", "native.watt"], 0);
+    p.cli(&["run", "native.watt"], 2);
+}
+
+#[test]
+fn interface_checks_all_members_and_pins_declarations() {
+    let p = Project::new("interface");
+    p.put("main.watt", GOOD);
+    p.put(
+        "s.watt",
+        &SUITE.replace(
+            "(interface $Percentage",
+            "(interface $Percentage (func $unused)",
+        ),
+    );
+    assert!(p
+        .cli(&["test", "s.watt", "--impl", "main.watt"], 2)
+        .contains("missing binding target.unused"));
+    for src in [
+        SUITE.replace("target $Percentage", "target $Other"),
+        SUITE.replace("test $inverse", "test $unknown"),
+        SUITE.replace(
+            "(interface $Percentage",
+            "(interface $Percentage (func $inverse)",
+        ),
+        SUITE.replace("test $inverse", "test"),
+        format!("{SUITE}\n(module)"),
+    ] {
+        p.put("s.watt", &src);
+        p.cli(&["test", "s.watt", "--impl", "main.watt"], 2);
+    }
+    p.put("s.watt","(interface $T (func $f (result v128))) (test-suite $S (target $T) (test $f (args) (expect 0)))");
+    assert!(p
+        .cli(&["test", "s.watt", "--impl", "main.watt"], 2)
+        .contains("numeric types"));
+    let ext="(interface $D (func $divide (param i32 i32) (result i32) (effects)))\n(test-suite $Tests (target $D) (test $divide (args 3 2) (expect 1)))";
+    p.put("s.watt", ext);
+    p.put("div.watt", DIV);
+    let log = p.cli(&["test", "div.watt", "--suite", "s.watt"], 2);
+    assert!(p
+        .cli(&["test", "s.watt", "--impl", "div.watt"], 2)
+        .contains("conflicting contracts"));
+    assert!(
+        log.contains("conflicting contracts")
+            && log.contains("div.watt:")
+            && log.contains("s.watt:")
+    );
+    p.put("div.watt","(module (func (export \"divide\") (param i32 i32) (result i32) (effects) local.get 0 local.get 1 i32.div_s))");
+    p.cli(&["test", "div.watt", "--suite", "s.watt"], 0);
+    p.cli(&["test", "s.watt", "--impl", "div.watt"], 0);
+    p.put("s.watt", &ext.replace("result i32", "result i64"));
+    p.put("div.watt","(module (func (export \"divide\") (param i32 i32) (result i32) (test (args 2 2) (expect 1)) local.get 0 local.get 1 i32.div_s))");
+    assert!(p
+        .cli(&["test", "div.watt", "--suite", "s.watt"], 2)
+        .contains("signature mismatch"));
+}
+
+#[test]
+fn compare_changed_trap_and_predicate() {
+    let p = Project::new("comparison");
+    p.put("n.watt", NUMBERS);
+    emit(&p, "n.watt", "before");
+    p.put(
+        "n.watt",
+        &NUMBERS.replace("integer-overflow", "unreachable"),
+    );
+    let log = p.cli(
+        &[
+            "test",
+            "n.watt",
+            "--emit-wasm",
+            "-o",
+            "after.wasm",
+            "--compare",
+            "before.json",
+        ],
+        0,
+    );
+    assert!(log.contains("integer-overflow to unreachable"), "{log}");
+    let predicate="(module (func (export \"f\") (param i32) (result i32) (ensures (i32.lt_s (local.get $result) (i32.const 5))) (property $bound (range 0 3) (seed 2) (cases 2)) local.get 0))";
+    p.put("predicate.watt", predicate);
+    emit(&p, "predicate.watt", "before");
+    p.put("predicate.watt", &predicate.replace("const 5", "const 4"));
+    let log = p.cli(&["test", "predicate.watt", "--compare", "before.json"], 0);
+    assert!(log.contains("contract changed") && log.contains("expectation changed"));
+    assert!(
+        log.contains("unchanged implementation bodies") && !log.contains("implementation changed"),
+        "{log}"
+    );
+}
+
+#[test]
+fn merged_cases_obey_the_implementation_contract() {
+    let p = Project::new("merged");
+    p.put("s.watt", BOUNDS);
+    p.put(
+        "main.watt",
+        r#";; Check positive arguments
+;; @coverage lines >= 0%
+(module
+  (func $clamp (export "clamp") (param i32) (result i32)
+    (requires (i32.gt_s (local.get 0) (i32.const 0)))
+    local.get 0)
+  (func (export "main") (result i32) (local i32)
+    i32.const 1 local.set 0 local.get 0 call $clamp))"#,
+    );
+    for args in [
+        ["test", "s.watt", "--impl", "main.watt"],
+        ["test", "main.watt", "--suite", "s.watt"],
+    ] {
+        assert!(p.cli(&args, 2).contains("PRECONDITION_FAILED"));
+    }
+    p.cli(&["build", "main.watt", "-o", "main.wasm"], 0);
+    p.cli(&["check", "main.wasm"], 0);
+    assert_eq!(p.cli(&["run", "main.wasm"], 0), "1\n");
+    p.put(
+        "s.watt",
+        &BOUNDS
+            .replace("args 0", "args 1")
+            .replace("expect 0", "expect 1"),
+    );
+    p.cli(&["test", "s.watt", "--impl", "main.watt"], 0);
+}
+
+#[test]
+fn invalid_contract_bindings_and_unrelated_sections() {
+    let p = Project::new("declarations");
+    assert!(p
+        .cli(&["build", "absent.watt", "-o", "out.wasm"], 2)
+        .contains("source absent.watt"));
+    p.put("a.watt", "(module (func (effects)))");
+    assert!(p
+        .cli(&["check", "a.watt"], 2)
+        .contains("contract requires an exported function"));
+    p.put("a.watt",r#"(interface $T (func $f (param v128) (result i32))) (test-suite $S (target $T) (test $f (args 0) (expect 0)))"#);
+    assert!(p.cli(&["test", "a.watt"], 2).contains("numeric types"));
+    p.put("s.watt", SUITE);
+    p.put("a.watt", "(module)");
+    assert!(p
+        .cli(&["test", "s.watt", "--impl", "a.watt"], 2)
+        .contains("missing binding target.inverse"));
+    p.put(
+        "a.watt",
+        r#"(module
+      (func $input (result i32) i32.const 5)
+      (func $identity (export "identity") (param i32) (result i32)
+        (requires (local.get 0)) local.get 0)
+      (func (export "main") (result i32)
+        (test (args) (expect 5)) call $input call $identity))"#,
+    );
+    emit(&p, "a.watt", "cases");
+    let mut bytes = p.read("cases.wasm");
+    bytes.extend_from_slice(b"\0\x04\x03foo");
+    std::fs::write(p.0.join("cases.wasm"), bytes).unwrap();
+    p.cli(&["test", "cases.wasm", "--target", "a.watt"], 0);
+}
+
+#[test]
+fn coverage_checks_linked_entry_and_rejects_unreadable_source() {
+    let p = Project::new("linked-coverage");
+    p.put(
+        "lib/math.watt",
+        include_str!("../examples/link/lib/math.watt"),
+    );
+    p.put(
+        "src/main.watt",
+        include_str!("../examples/link/src/main.watt"),
+    );
+    assert!(p
+        .cli(&["test", "src/main.watt", "--coverage"], 0)
+        .contains("1/1 lines"));
+    std::fs::write(p.0.join("src/main.watt"), [0xff]).unwrap();
+    p.cli(&["build", "src/main.watt", "-o", "out.wasm"], 2);
+}

@@ -77,7 +77,12 @@ impl<'a> Tree<'a> {
     fn parse(text: &'a str) -> Result<Self> {
         ensure!(text.len() <= 4 << 20, "source exceeds 4 MiB");
         let tokens = lex(text)?;
-        let root = tree(text, &tokens, "module")?;
+        let root = if super::spec::is_suite(text)? {
+            let [interface, _] = super::spec::declarations(text)?;
+            interface
+        } else {
+            tree(text, &tokens, "module")?
+        };
         Ok(Self { text, tokens, root })
     }
 
@@ -225,7 +230,7 @@ impl<'a> Tree<'a> {
 }
 
 impl Form<'_> {
-    fn identifier(&self) -> &str {
+    pub(super) fn identifier(&self) -> &str {
         self.children
             .get(1)
             .map(|id| id.text)
@@ -388,7 +393,14 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     };
     let tree = Tree::parse(&text)?;
     let mut view = tree.analyze(file)?;
-    let check = |src: &str| compiler::snapshot(path, root, Some(src));
+    let check = |src: &str| -> Result<()> {
+        if super::spec::is_suite(src)? {
+            super::spec::external(src, file)?;
+        } else {
+            compiler::snapshot(path, root, Some(src))?;
+        }
+        Ok(())
+    };
     match command {
         "fmt" => {
             let next = tree.formatted();

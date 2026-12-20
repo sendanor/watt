@@ -3,6 +3,7 @@
 use crate::source::{self, Span};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
@@ -11,6 +12,8 @@ use wasm_encoder::{self as enc, reencode::Reencode};
 use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 pub struct Build {
+    pub code_sha256: String,
+    pub rules: source::contract::Rules,
     pub wasm: Vec<u8>,
     pub tests: Vec<Case>,
 }
@@ -30,7 +33,7 @@ struct Function {
 }
 type Exports = BTreeMap<String, Function>;
 
-struct Indices {
+pub(crate) struct Indices {
     type_base: u32,
     functions: Vec<u32>,
 }
@@ -51,12 +54,35 @@ struct Linker {
     stack: Vec<PathBuf>,
     libraries: BTreeMap<PathBuf, Exports>,
     checking_types: bool,
+    probes: Option<source::coverage::Probes>,
+    code_hash: Sha256,
+    wrappers: Vec<(u32, enc::Function)>,
+    rules: source::contract::Rules,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
     code: enc::CodeSection,
     native_count: u32,
     tests: Vec<Case>,
+}
+
+pub fn instrument(entry: &Path, root: &Path, raw: &str) -> Result<source::coverage::Instrumented> {
+    let entry = entry.canonicalize()?;
+    let root = root.canonicalize()?;
+    ensure!(entry.starts_with(&root), "entry outside workspace");
+    let expansion = source::expand::lower(raw, true)?;
+    let source = source::parse(&expansion.text)?;
+    let probes = source::coverage::Probes::plan(&source, raw, &expansion)?;
+    let lines = probes.lines.clone();
+    let mut linker = Linker {
+        root,
+        stack: vec![entry.clone()],
+        probes: Some(probes),
+        ..Linker::default()
+    };
+    let (_, wasm) = linker.compile(&entry, true, Some(&expansion.text))?;
+    validate(&wasm)?;
+    Ok(source::coverage::Instrumented { wasm, lines })
 }
 
 pub fn build(entry: &Path, root: &Path) -> Result<Build> {
@@ -80,6 +106,7 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
         Some(text) => text.to_owned(),
         None => fs::read_to_string(&entry)?,
     };
+    source::spec::minimum(&raw)?;
     let expansion = source::expand::lower(&raw, true)?;
     let mut linker = Linker {
         root,
@@ -97,6 +124,8 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
                 .with_context(|| entry.display().to_string())?;
             validate(&wasm)?;
             Build {
+                code_sha256: format!("{:x}", linker.code_hash.finalize()),
+                rules: linker.rules,
                 wasm,
                 tests: linker.tests,
             }
@@ -108,6 +137,7 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
             case.span = Span::at(&raw, start, case.span.end - case.span.start);
         }
     }
+    Case::normalize(&mut build.tests)?;
     Ok(build)
 }
 
@@ -366,6 +396,44 @@ impl Linker {
             cases.push(Case::new(name, *ordinal, ty, test)?);
             *ordinal += 1;
         }
+        // Hash normalized bodies before contracts add wrappers. Include all
+        // linked modules and length-prefix each to keep boundaries explicit.
+        self.code_hash
+            .update((source.wasm.len() as u64).to_le_bytes());
+        self.code_hash.update(&source.wasm);
+        let mut preconditions = BTreeMap::new();
+        let mut rules = BTreeMap::new();
+        for (index, rule) in source.rules {
+            ensure!(
+                index >= import_count,
+                "cannot attach a contract to an imported function"
+            );
+            let name = exports
+                .iter()
+                .find(|(_, i)| **i == index)
+                .map(|(name, _)| *name)
+                .with_context(|| {
+                    format!("{}: contract requires an exported function", rule.span)
+                })?;
+            let ty = signatures[index as usize];
+            crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases)?;
+            if let Some(pre) = &rule.contract.requires {
+                preconditions.insert(index, (rule.arity, pre.evaluator()?));
+            }
+            if rule.guarded() {
+                let original = map.function_index(index);
+                // Old indices stay valid inside the code section. Redirect
+                // calls, table entries and exports to appended wrappers.
+                map.functions[index as usize] = self.native_count
+                    + self.functions.len()
+                    + (signatures.len() as u32 - import_count)
+                    + self.wrappers.len() as u32;
+                self.wrappers
+                    .push((map.type_index(ty), rule.wrapper(original)?));
+            }
+            rules.insert(name.to_owned(), rule);
+        }
+        source::effects::literal_calls(&source.wasm, &mut preconditions)?;
         if entry {
             self.tests = cases;
         }
@@ -382,6 +450,15 @@ impl Linker {
             })
             .collect();
         let bytes = self.encode(&source.wasm, &source.imports, &mut map, entry)?;
+        if self.probes.is_none() {
+            source::effects::check(
+                if entry { &bytes } else { &source.wasm },
+                &source::effects::limits(&rules),
+            )?;
+        }
+        if entry {
+            self.rules = rules;
+        }
         Ok((exports, bytes))
     }
 
@@ -420,7 +497,10 @@ impl Linker {
                 Payload::FunctionSection(r) => {
                     map.parse_function_section(&mut self.functions, r)?
                 }
-                Payload::CodeSectionEntry(body) => map.parse_function_body(&mut self.code, body)?,
+                Payload::CodeSectionEntry(body) => match &mut self.probes {
+                    Some(probes) if entry => probes.body(map, &mut self.code, body)?,
+                    _ => map.parse_function_body(&mut self.code, body)?,
+                },
                 Payload::ExportSection(r) if entry => map.parse_export_section(&mut exports, r)?,
                 Payload::StartSection { func, .. } => {
                     start = Some(enc::StartSection {
@@ -443,8 +523,15 @@ impl Linker {
                 _ => bail!("unsupported module section"),
             }
         }
+        for (ty, body) in self.wrappers.drain(..) {
+            self.functions.function(ty);
+            self.code.function(&body);
+        }
         if !entry {
             return Ok(Vec::new());
+        }
+        if let Some(probes) = &self.probes {
+            probes.declare(&mut globals, &mut exports);
         }
         if !self.types.is_empty() {
             module.section(&self.types);

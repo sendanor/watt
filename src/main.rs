@@ -12,7 +12,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use suite::Report;
 
 const HELP: &str = "WATT seed compiler (C0)
 
@@ -30,7 +29,8 @@ const HELP: &str = "WATT seed compiler (C0)
   watt run [--disk DISK] MODULE [--invoke main]
   watt run --shell --disk DISK SHELL.wasm -- [ARGS...]
   watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm -- [ARGS...]
-  watt test SOURCE [--target MODULE]
+  watt test SOURCE [--suite FILE] [--coverage] [--target MODULE] [--report FILE]
+  watt test TESTS.watt --impl MODULE
   watt test --emit-wasm SOURCE -o SUITE.wasm [--report FILE] [--compare OLD]
   watt test [--disk DISK] SUITE.wasm --target MODULE
   watt disk create [--dir] DISK [HOST_FILE...]
@@ -113,6 +113,8 @@ fn cli() -> Result<u8> {
     let mut compare = None;
     let mut invoke = None;
     let mut emit = false;
+    let mut external = None;
+    let mut coverage = false;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -137,7 +139,13 @@ fn cli() -> Result<u8> {
             }
             "--invoke" if command == "run" => invoke = Some(value()?),
             "--emit-wasm" if command == "test" => emit = true,
-            "--target" if command == "test" => target = Some(PathBuf::from(value()?)),
+            "--suite" if command == "test" && external.is_none() => {
+                external = Some(PathBuf::from(value()?))
+            }
+            "--coverage" if command == "test" => coverage = true,
+            "--target" | "--impl" if command == "test" && target.is_none() => {
+                target = Some(PathBuf::from(value()?))
+            }
             "--report" if command == "test" => report = Some(PathBuf::from(value()?)),
             "--compare" if command == "test" => compare = Some(PathBuf::from(value()?)),
             _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
@@ -163,7 +171,12 @@ fn cli() -> Result<u8> {
     }
     if let Some(image) = image {
         ensure!(
-            !emit && output.is_none() && report.is_none() && compare.is_none(),
+            !emit
+                && !coverage
+                && external.is_none()
+                && output.is_none()
+                && report.is_none()
+                && compare.is_none(),
             "run the guest compiler to emit a suite on a disk"
         );
         let disk = disk::Disk::open(&image)?;
@@ -185,7 +198,9 @@ fn cli() -> Result<u8> {
     let mut destinations = Vec::new();
     for file in output.iter().chain(&report) {
         let dest = destination(file).with_context(|| format!("output {}", file.display()))?;
-        ensure!(dest != destination(&path)?, "refusing to overwrite input");
+        for input in std::iter::once(&path).chain(&external).chain(&target) {
+            ensure!(dest != destination(input)?, "refusing to overwrite input");
+        }
         ensure!(
             !destinations.contains(&dest),
             "report and suite need different output files"
@@ -193,6 +208,15 @@ fn cli() -> Result<u8> {
         destinations.push(dest);
     }
     match command.as_str() {
+        "check" if !binary(&path) => {
+            let text =
+                fs::read_to_string(&path).with_context(|| format!("source {}", path.display()))?;
+            if source::spec::is_suite(&text)? {
+                source::spec::external(&text, &path.to_string_lossy())?;
+            } else {
+                compiler::snapshot(&path, &root, Some(&text))?;
+            }
+        }
         "check" => compiler::validate(&load(&path, &root)?)?,
         "build" => {
             let output = output.context("build requires -o")?;
@@ -202,36 +226,17 @@ fn cli() -> Result<u8> {
             "{}",
             host::run(&load(&path, &root)?, invoke.as_deref().unwrap_or("main"))?
         ),
-        "test" if emit => {
-            ensure!(target.is_none(), "cannot combine --emit-wasm with --target");
-            let output = output.context("--emit-wasm requires -o")?;
-            let build = compiler::build(&path, &root)?;
-            let bytes = suite::emit(&build.tests)?;
-            let current = Report::new(build.tests, &bytes, &build.wasm);
-            if let Some(old) = compare {
-                current.compare(&serde_json::from_slice(&read(&old)?)?);
-            }
-            write(&output, &bytes)?;
-            if let Some(report) = report {
-                write(&report, &serde_json::to_vec_pretty(&current)?)?;
-            }
-        }
         "test" => {
-            ensure!(
-                output.is_none() && report.is_none() && compare.is_none(),
-                "use --emit-wasm for suite output or comparison"
-            );
-            let (suite, implementation) = if binary(&path) {
-                (read(&path)?, None)
-            } else {
-                let build = compiler::build(&path, &root)?;
-                (suite::emit(&build.tests)?, Some(build.wasm))
-            };
-            let implementation = match target {
-                Some(file) => load(&file, &root)?,
-                None => implementation.context("a compiled suite requires --target")?,
-            };
-            return Ok(u8::from(!host::test(&suite, &implementation)?));
+            return suite::command::Options {
+                emit,
+                output,
+                report,
+                compare,
+                external,
+                coverage,
+                target,
+            }
+            .run(&path, &root)
         }
         _ => bail!("unknown command {command:?}\n{HELP}"),
     }

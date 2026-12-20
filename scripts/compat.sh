@@ -69,3 +69,16 @@ guest c3 build edit.watt -o edit.wasm
 wat2wasm "$work/main.wat" -o "$work/edited.wasm"
 test "$("$watt" run "$work/edited.wasm")" = 4
 echo "Source tools passed with C0, C3 and WABT."
+
+# One generated suite must discriminate between independently built C3 targets.
+cp examples/contracts/percentage.watt examples/contracts/faulty.watt "$work/"
+guest c3 build percentage.watt -o percentage.wasm
+guest c3 build faulty.watt -o faulty.wasm
+"$watt" test examples/contracts/percentage-tests.watt --emit-wasm -o "$work/property.wasm"
+validate "$work/property.wasm"
+"$watt" test "$work/property.wasm" --target "$work/percentage.wasm"
+status=0
+"$watt" test "$work/property.wasm" --target "$work/faulty.wasm" > "$work/failure" 2>&1 || status=$?
+test "$status" = 1
+grep 'FAIL test_' "$work/failure"
+echo "Shared property suite caught the faulty C3 implementation."
