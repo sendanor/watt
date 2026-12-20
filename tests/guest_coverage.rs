@@ -158,7 +158,28 @@ fn compiler_source_lines() -> Result<()> {
     let build = ["build", "input.watt", "-o", "output.wasm"];
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     run(SOURCE, &build, 0, Host::Normal)?;
+    fs::write(
+        dir.0.join("library.watt"),
+        include_str!("../examples/compat/library.watt"),
+    )?;
+    fs::write(
+        dir.0.join("reexport.watt"),
+        include_str!("../examples/compat/reexport.watt"),
+    )?;
+    for wat in [
+        include_str!("../examples/compat/dispatch.wat"),
+        include_str!("../examples/compat/control.wat"),
+        include_str!("../examples/compat/bulk.wat"),
+        include_str!("../examples/compat/numeric.wat"),
+        include_str!("../examples/compat/floats.wat"),
+        "(module (func (result f64) f64.const -1e-1101))",
+    ] {
+        run(wat, &build, 0, Host::Normal)?;
+    }
     for src in [
+        include_str!("../examples/compat/type-only.watt"),
+        include_str!("../examples/compat/aliases.watt"),
+        include_str!("../examples/compat/bindings.watt"),
         include_str!("../examples/bytes.watt"),
         include_str!("../examples/square/square.watt"),
         r#"(module (; (;nested;) ;)
@@ -184,9 +205,10 @@ fn compiler_source_lines() -> Result<()> {
     )?;
     run("(module)", &[], 2, Host::ReturningExit)?;
     run("(module (invalid))", &build, 2, Host::ReturningExit)?;
+    run("(module (func (result invalid)))", &build, 2, Host::Normal)?;
     run("(module (func unknown))", &build, 2, Host::Normal)?;
     run(
-        "(module (func (result f32) f32.const 0))",
+        "(module (func (result f32) f64.const 0))",
         &build,
         2,
         Host::Normal,
@@ -205,6 +227,30 @@ fn compiler_source_lines() -> Result<()> {
         2,
         Host::Normal,
     )?;
+    let report_source = include_str!("../examples/compat/report.watt");
+    for (flag, name, status) in [
+        ("--bad", "out.json", 2),
+        ("--report", "input.watt", 2),
+        ("--report", "out.json", 0),
+    ] {
+        run(
+            report_source,
+            &[
+                "test",
+                "--emit-wasm",
+                "input.watt",
+                "-o",
+                "output.wasm",
+                flag,
+                name,
+            ],
+            status,
+            Host::Normal,
+        )?;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join("out.json"))?)?;
+    assert_eq!(json["tests"][0]["args"][0], i64::MIN);
+    assert_eq!(json["tests"][1]["expect"], i64::MAX);
     let cases = "(test (args) (expect 1))".repeat(10);
     let ten = format!(r#"(module (func (export "f") (result i32) {cases} i32.const 1))"#);
     run(&ten, &tests, 0, Host::Normal)?;
@@ -323,7 +369,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
         if name == "shell.watt" {
             run(
                 &[],
-                "\nls\ncat x\ncp x y\nbuild x y\ntest a b c\ncheck c b\nexec b x\nexit\n",
+                "\nls\ncat x\ncp x y\nbuild x y\ntest a b c\ntest a b c report.json\ncheck c b\nexec b x\nexit\n",
                 0,
             )?;
             run(&[], "  ls", 0)?;

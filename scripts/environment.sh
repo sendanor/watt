@@ -33,7 +33,7 @@ build compiler.watt rebuilt.wasm
 build shell.watt rebuilt-shell.wasm
 build tools.watt rebuilt-tools.wasm
 cp square.watt copy.watt
-test copy.watt square.wasm square-tests.wasm
+test copy.watt square.wasm square-tests.wasm square.json
 test src/main.watt linked.wasm linked-tests.wasm
 run linked.wasm
 build hello-wasi.wat hello.wasm
@@ -48,6 +48,8 @@ COMMANDS
         "$watt" disk cat "$disk" "$rebuilt.wasm" > "$work/$rebuilt.wasm"
         cmp "$work/$name.wasm" "$work/$rebuilt.wasm"
     done
+    shell cat square.json > "$work/report.json"
+    grep -Fq '"test_square"' "$work/report.json"
     grep -Fx 'PASS test_square (1)' "$work/session"
     grep -Fx 'PASS test_main (1)' "$work/session"
     grep -Fx '8' "$work/session"

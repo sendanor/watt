@@ -2,7 +2,7 @@
 
 WATT extends WebAssembly Text (WAT) with semantic types, inline tests, and contracts. It targets standard WebAssembly without requiring a language runtime.
 
-The Rust seed compiler (C0) and the [self-hosted WATT compiler](bootstrap/README.md) both emit core WebAssembly, link local functions and extract integer test suites. The [MVP 2 environment](bootstrap/mvp2.md) runs a WATT shell and tools on a virtual disk. Semantic types and contracts remain on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
+The Rust seed compiler (C0) and the [self-hosted WATT compiler](bootstrap/README.md) both emit core WebAssembly, link local functions and extract integer test suites. The [MVP 2 environment](bootstrap/mvp2.md) runs a WATT shell and tools on a virtual disk. The [MVP 3 compatibility guide](bootstrap/compatibility.md) lists shared WAT features, type-only imports, JSON reports and remaining gaps. Semantic types and contracts remain on the [roadmap](https://watt-lang.jheusala.chatgpt.site/docs/mvp).
 
 ## Try it
 
@@ -76,7 +76,7 @@ Run `watt run --shell --disk my-disk shell.wasm --` to read commands from stdin.
 
 - **Source** — One UTF-8 text module per file. Use explicit WAT signatures. The lexer handles line comments, nested block comments and string escapes. Parenthesis nesting is limited to 256 levels.
 - **Core** — The validator uses the WebAssembly 2.0 feature set without SIMD or the reference-types extension. It supports i32, i64, f32, f64, functions, locals, globals, structured control flow, tables, memory32, data segments and bulk memory. The [byte buffer example](examples/bytes.watt) parses decimal integers, copies UTF-8 bytes and encodes unsigned LEB128. C0 strips custom sections, including debug names. Annotations, threads, GC, memory64 and components are unsupported.
-- **Linking** — An ordinary `import` stays in the binary even if its module name looks like a path. [`import-source`](https://watt-lang.jheusala.chatgpt.site/docs/modules) resolves relative to the importing file. The entry and resolved files must be inside `--root DIR` (default current directory). C0 checks canonical paths, rejects cycles and links each file once per build in depth-first declaration order. The import depth limit is 64 modules. Libraries may define functions and import other local functions. Only the entry may own state, initialization or host imports. Signatures must match exactly. C0 links all library functions and exposes only entry exports.
+- **Linking** — An ordinary `import` stays in the binary even if its module name looks like a path. [`import-source`](https://watt-lang.jheusala.chatgpt.site/docs/modules) resolves relative to the importing file. The entry and resolved files must be inside `--root DIR` (default current directory). C0 checks canonical paths, rejects cycles and links each file once per build in depth-first declaration order. The import depth limit is 64 modules. Libraries may define functions and import other local functions. Only the entry may own state, initialization or host imports. Signatures must match exactly. C0 links all functions of runtime source dependencies and exposes only entry exports. A [type-only import](bootstrap/compatibility.md#local-bindings) checks the function signature without linking its implementation.
 - **Tests** — Write `(test (args ...) (expect integer))` directly inside an exported function. Use i32 or i64 parameters and exactly one integer result. C0 checks all declarations and emits only the entry file's tests. For multiple exports of one function the lexicographically first name is the binding. Test libraries by passing them as entries.
 - **Execution** — `run` calls a zero-argument i32 export named `main` or selected by `--invoke NAME`. Use .wasm for binaries and .wat or .watt for text. Pure invocations and test targets receive no WASI or native imports. Each invocation or test gets fresh instances and 1,000,000 fuel units, with 16 MiB per memory and 10,000 elements per table. These limits apply to guest execution. Use trusted local sources and modules.
 
@@ -89,6 +89,7 @@ cargo test --locked
 cargo build --locked
 scripts/verify.sh
 scripts/bootstrap.sh
+scripts/compat.sh
 scripts/disk.sh
 scripts/environment.sh
 scripts/coverage.sh

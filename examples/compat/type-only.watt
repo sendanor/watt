@@ -1,0 +1,8 @@
+(module
+  (import-source "reexport.watt" "next" (type $step (func (param i32) (result i32))))
+  (export "step" (func $local))
+  (func $local (type $step)
+    (test (args 6) (expect 12))
+    local.get 0 i32.const 2 i32.mul)
+  (func (export "main") (result i32)
+    i32.const 21 call $local))

@@ -1,6 +1,6 @@
 # C1 bootstrap profile
 
-[compiler.watt](compiler.watt) is a single-file WATT compiler. It reads text from a WASI directory, scans nested lists, resolves function signatures before bodies, checks the integer operand stack and emits WebAssembly binary sections. It has no assembler, compiler or process imports. It can compile its own source.
+[compiler.watt](compiler.watt) is a single-file WATT compiler. It reads text from a WASI directory, scans nested lists, resolves function signatures before bodies, checks the numeric operand stack and emits WebAssembly binary sections. It has no assembler, compiler or process imports. It can compile its own source.
 
 ## Reproduce the fixed point
 
@@ -27,27 +27,21 @@ The last command prints `Hello world!` and a newline.
 ## Guest commands
 
 - `build SOURCE -o MODULE.wasm` emits production code.
-- `test --emit-wasm SOURCE -o SUITE.wasm` emits a separate integer suite. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
+- `test --emit-wasm SOURCE -o SUITE.wasm [--report JSON]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
 
 Both commands require exactly this argument order. Use workspace-relative paths or absolute paths under `/home/`. Command arguments reject empty components, `.` and `..`. The compiler reads the source and checks test declarations before opening the output. Use distinct regular files. Native directory writes truncate the output in place. Disk mode publishes changes only on success. A normal return succeeds. Errors go to stderr with exit status 2. Source diagnostics use zero-based byte offsets.
 
 ## Supported input
 
-The bootstrap compiler implements the subset needed for its own source and shared fixtures. C0 remains available for the wider [seed profile](../README.md#c0-profile).
+The [shared profile](compatibility.md#shared-source-profile) lists supported module fields, scalar types, instructions and validation limits. C0 remains available for the wider [seed profile](../README.md#c0-profile).
 
-- One anonymous text module per file with function imports, functions, one optional memory32, mutable i32 globals and active data segments at constant offsets. Function and memory exports use one inline `(export "name")` per declaration. Imports precede function definitions.
-- Explicit i32 and i64 parameters, locals and at most one result. Use named or numeric references. Functions can call later definitions. Use one name per named parameter or local declaration.
-- Flat or folded scalar instructions from the opcode table in the source. Use folded `block`, `loop` and `if` without result values. Each arm leaves the stack at its entry height. End a block immediately after an unconditional transfer. Use integer loads and stores with optional `offset=N`, and `memory.copy`.
-- Signed or unsigned decimal and hexadecimal integers, line and nested block comments, UTF-8 bytes and common string escapes including hexadecimal byte escapes.
-- Inline `(test (args ...) (expect N))` declarations before the first instruction of an exported function. Multiple tests share a target binding. The same test ABI applies across generations.
+The guest resolves [`import-source`](https://watt-lang.jheusala.chatgpt.site/docs/modules) against the importing file. Relative imports may use `.` and `..` within the workspace. Runtime dependencies link once per normalized path in depth-first declaration order. [Type-only imports](compatibility.md#local-bindings) check an exported signature in isolation. The guest rejects cycles, missing exports and incompatible signatures. Function names and indices are local to each module. Library files may only define functions or import other source functions. Only the entry supplies native imports, state, public exports and suite cases. Compile libraries as entries to run their tests. Ordinary WAT imports retain their exact module and item names.
 
-The guest resolves [`import-source`](https://watt-lang.jheusala.chatgpt.site/docs/modules) against the importing file. Relative imports may use `.` and `..` within the workspace. Each distinct normalized path loads once in depth-first declaration order. The guest rejects cycles, missing exports and incompatible signatures. Function names and indices are local to each module. Library files may only define functions or import other source functions. Only the entry supplies native imports, state, public exports and suite cases. Compile libraries as entries to run their tests. Ordinary WAT imports retain their exact module and item names.
-
-The guest lacks floating point, tables, the general WAT grammar and JSON reports. The parser checks its own subset and does not implement every WAT validation rule. Validate binaries independently before execution.
+The parser checks its own subset and does not implement every WAT validation rule. Validate binaries independently before execution.
 
 ## Limits and host boundary
 
-The guest uses 192 memory pages (12 MiB). The first 64 KiB hold arguments, constants and scratch space. Up to 64 modules share 983,039 bytes of source. Each normalized path fits in 512 bytes. Tokens occupy 16 bytes each in a 2 MiB arena. Nesting is limited to 128 levels. Each namespace has 4,096 slots. A signature holds at most 120 parameters. Each section has 256 KiB and the final module has 4 MiB. The argument string buffer is 3,584 bytes including terminators.
+The guest uses 209 memory pages (13.0625 MiB). The first 64 KiB hold arguments, constants and scratch space. Up to 64 modules share 983,039 bytes of source. Each normalized path fits in 512 bytes. Tokens occupy 16 bytes each in a 2 MiB arena. Nesting is limited to 128 levels. Each namespace has 4,096 slots. A signature holds at most 120 parameters. Each section has 256 KiB and the final module has 4 MiB. The report reuses a 256 KiB section buffer. A 1 MiB copy of the entry text preserves source positions across string decoding. The argument string buffer is 3,584 bytes including terminators.
 
 The trusted inputs are the source tree, pinned Rust seed toolchain and dependencies, Wasmtime and its WASI Preview 1 adapter, and the host's workspace grant. The [command ABI](https://watt-lang.jheusala.chatgpt.site/docs/bootstrap) uses memory32 exports `memory` and `_start` with no arguments or results for the latter. The host supplies the module basename at argv[0], the arguments after `--` unchanged, and stdin, stdout and stderr. Either `--root DIR` or `--disk DISK` grants a preopen at fd 3, named `/home`, with read and write access. The two options are mutually exclusive.
 

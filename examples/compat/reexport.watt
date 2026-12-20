@@ -1,0 +1,4 @@
+(module
+  (import-source "library.watt" "inc" (type $step (func (param i32) (result i32))))
+  (import-source "library.watt" "inc" (func $inc (type $step)))
+  (export "next" (func $inc)))

@@ -394,7 +394,7 @@ fn rejected_guest_builds_preserve_existing_output() {
         "(module (func (test (args) (expect 1))))",
         "(module (func (export \"f\") (result i32) (test (args 1) (expect 1)) i32.const 1))",
         "(module (func (result i32) (i32.const 1))",
-        "(module (func (result f32) f32.const 1))",
+        "(module (func (result f32) f64.const 1))",
     ] {
         p.put("invalid.watt", src);
         let log = p.guest("c1.wasm", &["build", "invalid.watt", "-o", "keep.wasm"], 2);
@@ -623,4 +623,179 @@ fn compare_reports_changed_inputs_abi_and_test_membership() {
     ] {
         assert!(log.contains(phrase), "{log}");
     }
+}
+
+#[test]
+fn shared_type_imports_bindings_and_invalid_modules() {
+    let p = Project::new("compat");
+    p.seed();
+    p.put(
+        "library.watt",
+        include_str!("../examples/compat/library.watt"),
+    );
+    p.put(
+        "reexport.watt",
+        include_str!("../examples/compat/reexport.watt"),
+    );
+    for (name, source, functions, imports) in [
+        (
+            "type-only",
+            include_str!("../examples/compat/type-only.watt"),
+            2,
+            0,
+        ),
+        (
+            "bindings",
+            include_str!("../examples/compat/bindings.watt"),
+            2,
+            1,
+        ),
+        (
+            "aliases",
+            include_str!("../examples/compat/aliases.watt"),
+            1,
+            0,
+        ),
+        (
+            "report",
+            include_str!("../examples/compat/report.watt"),
+            2,
+            0,
+        ),
+    ] {
+        p.put("entry.watt", source);
+        p.cli(&["build", "entry.watt", "-o", "c0.wasm"], 0);
+        p.guest("c1.wasm", &["build", "entry.watt", "-o", "guest.wasm"], 0);
+        for file in ["c0.wasm", "guest.wasm"] {
+            let bytes = p.read(file);
+            let mut function_count = 0;
+            let mut import_count = 0;
+            for section in wasmparser::Parser::new(0).parse_all(&bytes) {
+                match section.unwrap() {
+                    wasmparser::Payload::FunctionSection(r) => function_count = r.count(),
+                    wasmparser::Payload::ImportSection(r) => import_count = r.count(),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (function_count, import_count),
+                (functions, imports),
+                "{name} {file}"
+            );
+        }
+        p.cli(
+            &[
+                "test",
+                "--emit-wasm",
+                "entry.watt",
+                "-o",
+                "c0-suite.wasm",
+                "--report",
+                "c0.json",
+            ],
+            0,
+        );
+        let args = [
+            "test",
+            "--emit-wasm",
+            "entry.watt",
+            "-o",
+            "guest-suite.wasm",
+            "--report",
+            "guest.json",
+        ];
+        p.guest("c1.wasm", &args, 0);
+        let report = p.read("guest.json");
+        let guest: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let seed: serde_json::Value = serde_json::from_slice(&p.read("c0.json")).unwrap();
+        assert_eq!(guest["tests"], seed["tests"], "{name}");
+        p.guest("c1.wasm", &args, 0);
+        assert_eq!(p.read("guest.json"), report);
+        if name != "bindings" {
+            p.cli(&["test", "guest-suite.wasm", "--target", "c0.wasm"], 0);
+            p.cli(&["test", "c0-suite.wasm", "--target", "guest.wasm"], 0);
+        }
+    }
+
+    p.put("keep.wasm", "original");
+    for invalid in [
+        r#"(module (import-source "library.watt" "inc" (type $T (func (param i64) (result i32)))))"#,
+        r#"(module (import-source "library.watt" "inc" (type $T (func)) extra))"#,
+        r#"(module (import-source "library.watt" "missing" (type $T (func))))"#,
+        r#"(module (import-source "entry.watt" "inc" (type $T (func))))"#,
+        r#"(module (type $T (func (param i32))) (func (type $T) (param i64)))"#,
+        r#"(module (export "x" (func $missing)))"#,
+        r#"(module (func $f (export "x")) (export "x" (func $f)))"#,
+        "(module (func $f (param i32)) (start $f))",
+        "(module (memory 2 1))",
+        "(module (func data.drop 0))",
+        "(module (func (result i32) (result i32) i32.const 1))",
+        "(module (func (block (block (result i32) i32.const 0 i32.const 1 br_table 0 1) drop)))",
+        "(module (export \"x\" (memory 0)))",
+        "(module (func (result i32) i32.const 1 i32.trunc_sat_f32_u))",
+        "(module (func (result f32) f32.const 1e39))",
+        "(module (func (result f32) f32.const nan:0x800000))",
+        "(module (func (result f64) f64.const 1.2e+))",
+        "(module (func (result f64) f64.const 1_.0))",
+        "(module (func (result f64) f64.const 0x1p1024))",
+        "(module (table 2 1 funcref))",
+        "(module (func (result i32) (if (result i32) (i32.const 0) (then (i32.const 0)))))",
+        "(module (func (result i32) (block (result i32) br 0)))",
+        "(module (memory 1) (func (result i32) i32.const 0 i32.load align=8))",
+        "(module (memory 1) (func (result i32) i32.const 0 i32.load align=3))",
+        "(module (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 0))))",
+        "(module (func (result i32) i32.const 1 i64.const 2 i32.const 0 select))",
+        "(module (global $n i32 (i32.const 1)) (func i32.const 2 global.set $n))",
+    ] {
+        p.put("entry.watt", invalid);
+        let args = ["build", "entry.watt", "-o", "keep.wasm"];
+        p.cli(&args, 2);
+        p.guest("c1.wasm", &args, 2);
+        assert_eq!(p.read("keep.wasm"), b"original");
+    }
+}
+
+#[test]
+fn guest_reports_protect_inputs_and_track_expectation_changes() {
+    let p = Project::new("guest-reports");
+    p.seed();
+    p.put("square.watt", SQUARE);
+    p.put("suite.wasm", "unchanged");
+    for path in ["suite.wasm", "/home/square.watt"] {
+        p.guest(
+            "c1.wasm",
+            &[
+                "test",
+                "--emit-wasm",
+                "square.watt",
+                "-o",
+                "suite.wasm",
+                "--report",
+                path,
+            ],
+            2,
+        );
+    }
+    assert_eq!(p.read("square.watt"), SQUARE.as_bytes());
+    assert_eq!(p.read("suite.wasm"), b"unchanged");
+    let args = [
+        "test",
+        "--emit-wasm",
+        "square.watt",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "report.json",
+    ];
+    p.guest("c1.wasm", &args, 0);
+    let initial: serde_json::Value = serde_json::from_slice(&p.read("report.json")).unwrap();
+    p.put("square.watt", &SQUARE.replace("expect 25", "expect 26"));
+    p.guest("c1.wasm", &args, 0);
+    let changed: serde_json::Value = serde_json::from_slice(&p.read("report.json")).unwrap();
+    assert_eq!(
+        initial["implementation_sha256"],
+        changed["implementation_sha256"]
+    );
+    assert_ne!(initial["suite_sha256"], changed["suite_sha256"]);
+    assert_eq!(changed["tests"][0]["expect"], 26);
 }

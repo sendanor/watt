@@ -26,7 +26,15 @@ pub struct Inline {
     pub expect: String,
 }
 
+pub struct TypeImport {
+    pub module: String,
+    pub name: String,
+    pub signature: wasmparser::FuncType,
+    pub span: Span,
+}
+
 pub struct Source {
+    pub type_imports: Vec<TypeImport>,
     pub wasm: Vec<u8>,
     pub imports: BTreeMap<u32, Span>,
     pub tests: Vec<Inline>,
@@ -81,6 +89,37 @@ impl<'a> Form<'a> {
         })
     }
 
+    fn string(&self) -> Result<String> {
+        let buffer = wast::parser::ParseBuffer::new(self.text)?;
+        Ok(wast::parser::parse::<&str>(&buffer)?.to_owned())
+    }
+
+    fn type_import(&self, source: &str) -> Result<TypeImport> {
+        let span = self.span(source);
+        let [_, module, name, decl] = self.children.as_slice() else {
+            bail!("{span}: malformed type import");
+        };
+        ensure!(
+            matches!(decl.children.as_slice(), [_, id, func] if id.text.starts_with('$') && func.head() == "func"),
+            "{span}: import-source supports only functions or explicit function types"
+        );
+        // Parse the declaration in isolation so implicit WAT type indices and
+        // earlier declarations cannot change the signature being checked.
+        let bytes = wat::parse_str(format!("(module {})", decl.text))?;
+        let mut signature = None;
+        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+            if let wasmparser::Payload::TypeSection(types) = payload? {
+                signature = types.into_iter_err_on_gc_types().next().transpose()?;
+            }
+        }
+        Ok(TypeImport {
+            span,
+            module: module.string()?,
+            name: name.string()?,
+            signature: signature.context("missing function type")?,
+        })
+    }
+
     fn inline(&self, function: u32, span: Span) -> Result<Inline> {
         let [_, args, expect] = self.children.as_slice() else {
             bail!("{span}: expected (test (args ...) (expect integer))");
@@ -98,6 +137,14 @@ impl<'a> Form<'a> {
                 .collect(),
             expect: expect.children[1].text.to_owned(),
         })
+    }
+}
+
+fn blank(bytes: &mut [u8]) {
+    for b in bytes {
+        if *b != b'\n' {
+            *b = b' ';
+        }
     }
 }
 
@@ -124,6 +171,7 @@ pub fn parse(source: &str) -> Result<Source> {
 
     let mut tests = Vec::new();
     let mut imports = BTreeMap::new();
+    let mut type_imports = Vec::new();
     let mut function = 0;
     let mut wat = source.as_bytes().to_vec();
     // Blank extensions in place so WAT diagnostics retain original byte offsets.
@@ -133,6 +181,13 @@ pub fn parse(source: &str) -> Result<Source> {
                 let is_func = field.children.get(3).is_some_and(|n| n.head() == "func");
                 if field.head() == "import-source" {
                     let span = field.span(source);
+                    if let Some(decl) = field.children.get(3).filter(|n| n.head() == "type") {
+                        type_imports.push(field.type_import(source)?);
+                        // Preserve the inner WAT type and its original offsets.
+                        blank(&mut wat[span.start..decl.start]);
+                        blank(&mut wat[decl.start + decl.text.len()..span.end]);
+                        continue;
+                    }
                     ensure!(is_func, "{span}: import-source supports only functions");
                     imports.insert(function, span);
                     let pos = field.children[0].start;
@@ -143,11 +198,7 @@ pub fn parse(source: &str) -> Result<Source> {
             "func" => {
                 for test in field.children.iter().filter(|f| f.head() == "test") {
                     let span = test.span(source);
-                    for b in &mut wat[span.start..span.end] {
-                        if *b != b'\n' {
-                            *b = b' ';
-                        }
-                    }
+                    blank(&mut wat[span.start..span.end]);
                     tests.push(test.inline(function, span)?);
                 }
                 function += 1;
@@ -157,6 +208,7 @@ pub fn parse(source: &str) -> Result<Source> {
     }
     let wasm = wat::parse_str(String::from_utf8(wat)?).context("invalid or unsupported WAT")?;
     Ok(Source {
+        type_imports,
         wasm,
         imports,
         tests,

@@ -11,7 +11,7 @@ scripts/workspace.sh --dir my-disk
 target/debug/watt run --shell --disk my-disk shell.wasm -- <<'COMMANDS'
 ls
 cat src/main.watt
-test src/main.watt linked.wasm tests.wasm
+test src/main.watt linked.wasm tests.wasm tests.json
 run linked.wasm
 build hello-wasi.wat hello.wasm
 exec hello.wasm
@@ -33,7 +33,7 @@ target/debug/watt run --shell --disk my-disk shell.wasm -- cp src/main.watt "bac
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
 | `build SRC OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. |
-| `test SRC OUT.wasm SUITE.wasm` | Build, extract the suite separately and run it against the output. |
+| `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build, extract the suite, optionally write the [report](compatibility.md#guest-reports) and run the suite against the output. |
 | `check SUITE.wasm TARGET.wasm` | Run an existing suite against another implementation. |
 | `run MODULE.wasm` | Print the i32 return value of the pure `main` export. |
 | `exec COMMAND.wasm [ARGS...]` | Start a WASI command with arguments and inherited standard streams. |
@@ -96,6 +96,6 @@ Each synchronous launch gets a fresh store. A shell can make 32 launches with up
 
 ## Offline acceptance
 
-Run `scripts/environment.sh` after building the host. It needs Git, WABT and `sha256sum` for setup and independent checks. Set `WATT_SEED` to an existing trusted compiler Wasm to skip C0 entirely. By default C0 creates the initial seed. The script records the seed and source digests in `target/mvp2-inputs.sha256`. Review seed provenance before use. The runtime is Wasmtime 25.0.3 with WASI Preview 1 and the [locked Rust dependencies](../Cargo.lock). The [guest feature set](README.md#supported-input) uses core memory32, integer operations and bulk memory.
+Run `scripts/environment.sh` after building the host. It needs Git, WABT and `sha256sum` for setup and independent checks. Set `WATT_SEED` to an existing trusted compiler Wasm to skip C0 entirely. By default C0 creates the initial seed. The script records the seed and source digests in `target/mvp2-inputs.sha256`. Review seed provenance before use. The runtime is Wasmtime 25.0.3 with WASI Preview 1 and the [locked Rust dependencies](../Cargo.lock). The [guest feature set](README.md#supported-input) includes core memory32, numeric operations, tables and bulk memory.
 
 Both backends start with only the seed and sources. The guest rebuilds the compiler twice with an empty tool search path. The script checks C2 and C3 byte equality and validates compiler and tool binaries. The new shell rebuilds all three tools and compares their bytes, links a local dependency, runs pure and WASI programs and checks extracted suites against good and bad implementations. The script repeats the workflow in fresh processes from a copied image and a checkout reconstructed from Git's index. Final file contents must match.

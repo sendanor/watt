@@ -50,6 +50,7 @@ struct Linker {
     root: PathBuf,
     stack: Vec<PathBuf>,
     libraries: BTreeMap<PathBuf, Exports>,
+    checking_types: bool,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
@@ -127,6 +128,34 @@ impl Linker {
     fn compile(&mut self, path: &Path, entry: bool) -> Result<(Exports, Vec<u8>)> {
         let source = source::parse(&fs::read_to_string(path)?)?;
         validate(&source.wasm)?;
+        // Check type-only dependencies in a separate linker. Nothing emitted
+        // during these checks may reserve a runtime function or import.
+        if !source.type_imports.is_empty() {
+            // Reuse the isolated cache through nested checks. Creating another
+            // linker per edge can revisit a diamond exponentially many times.
+            let mut isolated;
+            let checker = if self.checking_types {
+                &mut *self
+            } else {
+                isolated = Linker {
+                    root: self.root.clone(),
+                    stack: self.stack.clone(),
+                    checking_types: true,
+                    ..Default::default()
+                };
+                &mut isolated
+            };
+            for edge in source.type_imports {
+                checker
+                    .resolve(path, &edge.module, &edge.name, &edge.signature)
+                    .with_context(|| {
+                        format!(
+                            "{}: import-source type {:?} {:?}",
+                            edge.span, edge.module, edge.name
+                        )
+                    })?;
+            }
+        }
         let mut types: Vec<FuncType> = Vec::new();
         let mut signatures = Vec::new();
         let mut exports = BTreeMap::new();

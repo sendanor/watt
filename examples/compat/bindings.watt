@@ -1,0 +1,8 @@
+(module
+  (import-source "reexport.watt" "next" (func $local (param i32) (result i32)))
+  (import "reexport.watt" "next" (func $native (param i32) (result i32)))
+  (export "local" (func $local))
+  (export "native" (func $native))
+  (func $combine (export "sum") (export "both") (param i32) (result i32)
+    (test (args 3) (expect 10))
+    (i32.add (call $local (local.get 0)) (call $native (local.get 0)))))

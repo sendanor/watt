@@ -1,0 +1,6 @@
+(module
+  (func (export "ä#%\"\\") (param i64 i32) (result i64)
+    (; höyry ;) (test (args -9223372036854775808 0xffff_ffff) (expect -9223372036854775808))
+    (test (args 0x7fff_ffff_ffff_ffff 0) (expect 9223372036854775807))
+    local.get 0)
+  (func (export "f") (result i32) (test (args) (expect 0xffff_ffff)) i32.const -1))
