@@ -2252,6 +2252,67 @@ fn recheck_full_workload_without_a_compiler_or_target() {
 }
 
 #[test]
+fn profiles_attribute_generated_instructions_to_their_source() {
+    let p = workspace("typed-profile", false);
+    let records = include_str!("../examples/types/records.watt")
+        .replace("(func (export \"age\")", "(func $age (export \"age\")")
+        .replace(
+            "  (memory",
+            "  (func (export \"main\") (result i32) (call $age (i32.const 16)))\n  (memory",
+        );
+    for (source, entry, result, line, column, expected) in [
+        (records.as_str(), "main", 42, 11, 33, 8),
+        (
+            include_str!("../examples/types/immutable.watt"),
+            "main",
+            42,
+            4,
+            27,
+            2,
+        ),
+        (
+            include_str!("../examples/types/points.watt"),
+            "check",
+            1,
+            9,
+            10,
+            2,
+        ),
+    ] {
+        put(&p, "typed.watt", source);
+        let output = shell(
+            &p,
+            &["profile", "typed.watt", "--invoke", entry, "--json"],
+            0,
+        );
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["results"][0], result);
+        let sites = report["sites"].as_array().unwrap();
+        assert!(sites
+            .iter()
+            .all(|s| s["file"] == "typed.watt" && s["line"] != 0 && s["column"] != 0));
+        let generated: Vec<_> = sites
+            .iter()
+            .filter(|s| s["line"] == line && s["column"] == column)
+            .collect();
+        assert_eq!(generated.len(), expected);
+        if expected == 8 {
+            // The trap inside the dynamic bounds check was never taken.
+            assert_eq!(generated.iter().filter(|s| s["hits"] == 0).count(), 1);
+        }
+        shell(&p, &["build", "typed.watt", "typed.wasm"], 0);
+        let binary = shell(
+            &p,
+            &["profile", "typed.wasm", "--invoke", entry, "--json"],
+            0,
+        );
+        let raw: serde_json::Value = serde_json::from_str(&binary).unwrap();
+        assert_eq!(report["wasm_sha256"], raw["wasm_sha256"]);
+        assert_eq!(report["instructions"], raw["instructions"]);
+    }
+}
+
+#[test]
 fn profile_counts_on_the_virtual_disk() {
     let p = workspace("counter-shell", false);
     put(

@@ -177,7 +177,7 @@ Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls retur
 
 Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. The root limits source lookup, so an already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
 
-Both shells report instruction counts and memory growth. Source inputs include the virtual path and one-based line and byte column of each mapped opcode. A linked library keeps its own path and line numbers. The JSON `unavailable` list includes `source_locations` when any site has no mapping, including raw Wasm inputs and synthetic operations. Use the native CLI for CPU samples and timing.
+Both shells report instruction counts and memory growth. Source inputs include the virtual path and one-based line and byte column of each mapped opcode. A linked library keeps its own path and line numbers. The JSON `unavailable` list includes `source_locations` when any site has no mapping, including raw Wasm inputs. Use the native CLI for CPU samples and timing.
 
 Source profiling needs a guest compiler with the `mapped` command. If your private compiler predates it, rebuild the toolset or profile a saved binary for offset-only results.
 
@@ -197,7 +197,9 @@ Look for four instructions and 65,536 bytes of growth in `wasm-function[0]`. The
 
 The guest compiler command `mapped SOURCE -o COPY.wasm` appends one `watt.map.v1` custom section after the normal build. The mapping is temporary. Hosts pass only the original prefix to the execution engine, the digest and the counter rewriter. Raw binary inputs bypass map extraction.
 
-The section payload after its name contains little-endian u32 values. First come the absolute offset of the code vector's first body and the file count. Each of up to 64 paths has a byte length followed by UTF-8 bytes. Each of up to 16,384 records stores the relative opcode offset, zero-based file index, line and column. The last word gives the original binary length. The compiler records locations after folded operands have been emitted. Generated instructions without a direct source token remain unmapped.
+The section payload after its name contains little-endian u32 values. First come the absolute offset of the code vector's first body and the file count. Each of up to 64 paths has a byte length followed by UTF-8 bytes. Each of up to 16,384 records stores the relative opcode offset, zero-based file index, line and column. The last word gives the original binary length. The compiler records locations after folded operands have been emitted. Generated instructions inherit the location of the operation that produced them. For example, the bounds check and address calculation for `object.addr` share a source column. The operand that computes the dynamic offset keeps its own location. A zero-hit trap in a successful bounds check is expected. Immutable sequence initializers and their private local stores share the initializer location. Specializations point to the template body.
+
+Group sites by file, line and column to attribute all generated work to one expression. Keep individual offsets when checking which instructions ran. A single line can contain several operations with different hit counts.
 
 In a fresh measurement instance, place up to 2 MiB at zero and call `locations(size)`. The return value is the original length. Read the record count at 4001200 and 16-byte records at 2097152. Each contains the absolute offset, pointer to a length-prefixed path, line and column. File names are display labels only. Hosts validate the original Wasm before execution.
 

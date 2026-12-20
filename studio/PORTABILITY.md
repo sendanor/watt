@@ -44,7 +44,7 @@ Keep both successful and rejected cases in CLI and Studio tests. Remove the corr
 
 ## Studio counter collection
 
-The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection and [pprof export](../bootstrap/measure.md#export-a-counter-profile). The [guest source map](../bootstrap/measure.md#guest-source-map) covers explicit Wasm opcodes in entry files and linked sources. Generated operations and CPU sampling remain open. Use the native CLI for complete profiles.
+The internal [counter adapter](site/worker/pprof.mjs) runs closed modules in the Studio interpreter. The shell supports counter collection and [pprof export](../bootstrap/measure.md#export-a-counter-profile). The [guest source map](../bootstrap/measure.md#guest-source-map) covers explicit Wasm opcodes, generated bounds checks, record accesses and immutable bindings in entry files and linked sources. CPU sampling remains open. Use the native CLI for complete profiles.
 
 The runtime input contains Wasm bytes followed by a UTF-8 export name, at most 1 MiB combined. Call `profile(binary_size, iterations, prefix_length)` for a no-argument i32 export. A zero prefix length disables counter collection. The counted copy uses the [driver's namespace](../bootstrap/measure.md#portable-instruction-counters). Read the returned byte count from `output()` as JSON with either an error or results and counters.
 

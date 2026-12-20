@@ -1278,6 +1278,32 @@ test("each benchmark command starts fresh and warms up exactly 32 calls per case
   }
 });
 
+test("typed operations preserve source locations for generated instructions", async () => {
+  const owner = "typed-profile";
+  const entries = ["records", "immutable", "points"].map(name =>
+    [name + ".watt", read("examples/types/" + name + ".watt", "utf8")]);
+  entries[0][1] = entries[0][1].replace('(func (export "age")', '(func $age (export "age")')
+    .replace("  (memory", '  (func (export "main") (result i32) (call $age (i32.const 16)))\n  (memory');
+  await post({ action: "install", entries, revision: 0 }, owner);
+  for (const [file, entry, result, line, column, expected] of [
+    ["records", "main", 42, 11, 33, 8],
+    ["immutable", "main", 42, 4, 27, 2],
+    ["points", "check", 1, 9, 10, 2],
+  ]) {
+    const raw = `profile ${file}.watt --invoke ${entry} --json`;
+    const reply = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.ok(reply.passed, reply.error);
+    const report = JSON.parse(reply.output);
+    assert.equal(report.results[0], result);
+    assert.ok(report.sites.every(s => s.file === file + ".watt" && s.line && s.column));
+    const generated = report.sites.filter(s => s.line === line && s.column === column);
+    assert.equal(generated.length, expected);
+    if (expected === 8) assert.equal(generated.filter(s => !s.hits).length, 1);
+    const bytes = compile(modules.compiler, Object.fromEntries(entries), file + ".watt");
+    assert.equal(report.wasm_sha256, createHash("sha256").update(bytes).digest("hex"));
+  }
+});
+
 test("the shared profile command counts source and binary instructions and saves only successful reports", async () => {
   const owner = "profile-counts";
   const cmd = (raw, revision = 1) => post({ action: "shell", raw, revision }, owner);
