@@ -135,6 +135,16 @@ test tests.wasm --target app.wasm
 
 The first command compiles the source once. The second runs the saved suite without compiling anything. To save only the suite, use `test --emit-wasm main.watt -o tests.wasm`.
 
+You can also keep tests in their own file. From `/home` in either shell, copy the [addition example](examples/agent) and run its two tests.
+
+```sh
+library install watt/examples/agent
+cd watt/examples/agent
+test checks.watt --impl math.watt
+```
+
+Try changing `i32.add` to `i32.sub` in `math.watt`. Run the same command to see both tests fail. The [guest test format](bootstrap/compatibility.md) supports integer inputs and one expected integer result.
+
 ## Catch a faulty implementation
 
 The [percentage tests](examples/contracts/percentage-tests.watt) generate inputs from seed 42 and compute the expected answers independently. Run the same suite twice.

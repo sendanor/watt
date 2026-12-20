@@ -158,6 +158,43 @@ fn compiler_source_lines() -> Result<()> {
     let build = ["build", "input.watt", "-o", "output.wasm"];
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     run(SOURCE, &build, 0, Host::Normal)?;
+    let external = include_str!("../examples/agent/checks.watt");
+    run(external, &tests, 0, Host::Normal)?;
+    run(external, &build, 2, Host::Normal)?;
+    run(
+        external,
+        &[
+            "test",
+            "--emit-wasm",
+            "input.watt",
+            "-o",
+            "output.wasm",
+            "--module",
+            "prod.wasm",
+        ],
+        2,
+        Host::Normal,
+    )?;
+    for malformed in [
+        external.replace("$Independent", "$"),
+        external.replace("target $Math", "target $Other"),
+        external.replace("test $add", "test $missing"),
+        external.replace("test $add", "test 0"),
+        external.replace("(args 2 3)", "(args 2)"),
+        external.replace("(expect 5)", "(trap)"),
+        external.replace("(func $add", "(func $add) (func $add"),
+        "(interface $I (func $f)) (test-suite $T (target $I))".into(),
+        format!("{external}(module)"),
+        format!(";;  @coverage lines >= 100%\n{external}"),
+        include_str!("../examples/contracts/percentage-tests.watt").to_string(),
+        external.replace("$add", &format!("${}", "a".repeat(507))),
+        external.replace(
+            "(test $add (args 2 3) (expect 5))",
+            &"(test $add (args 2 3) (expect 5))".repeat(1024),
+        ),
+    ] {
+        run(&malformed, &tests, 2, Host::Normal)?;
+    }
     for source in [
         include_str!("../examples/types/identity.watt"),
         include_str!("../examples/types/branches.watt"),
@@ -509,7 +546,12 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 0,
             )?;
             run(&["test", "a", "--target", "b"], "", 0)?;
+            run(&["test", "checks.watt", "--impl", "tests.wasm"], "", 0)?;
+            run(&["test", "out.wasm", "--target", "lib.watt"], "", 0)?;
+            run(&["test", "cases.wasm", "--target", "app.wasm"], "", 0)?;
+            run(&["test", "a", "--impl", "b", "--target", "c"], "", 2)?;
             for args in [
+                vec!["test", "a", "--unknown", "b"],
                 vec!["test", "a", "-o", "b"],
                 vec!["test", "a", "--emit-wasm"],
                 vec!["test", "a", "--emit-wasm", "--emit-wasm"],

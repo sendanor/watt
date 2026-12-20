@@ -811,3 +811,92 @@ fn guest_docs_check_signatures_and_match_native_output_without_edits() {
     put(&p, "broken.watt", "(module (func unknown.op))");
     shell(&p, &["doc", "broken.watt"], 2);
 }
+
+#[test]
+fn standalone_suites_use_the_selected_implementation_without_changing_inputs() {
+    let p = workspace("standalone", true);
+    let suite = include_str!("../examples/agent/checks.watt");
+    let source = include_str!("../examples/agent/math.watt");
+    put(&p, "cases/checks.watt", suite);
+    put(&p, "lib/math.watt", source);
+    put(&p, "wrong.watt", &source.replace("i32.add", "i32.sub"));
+    let pass = "PASS test_add (1)\nPASS test_add#2 (1)\n";
+    assert_eq!(
+        script(&p, "cd cases\ntest checks.watt --impl ../lib/math.watt\ntest --emit-wasm checks.watt -o out.wasm --report cases.json\nbuild ../lib/math.watt tests.wasm\n", 0),
+        pass
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&p.read("dev/files/cases/cases.json")).unwrap();
+    assert_eq!(
+        report["tests"][0]["span"]["start"],
+        suite.find("(test $add").unwrap()
+    );
+    assert_eq!(report["tests"][1]["args"], serde_json::json!([-1, 1]));
+    assert_eq!(report["tests"][1]["id"], "test_add#2");
+    let binaries = || {
+        [
+            p.read("dev/files/cases/out.wasm"),
+            p.read("dev/files/cases/tests.wasm"),
+        ]
+    };
+    let saved = binaries();
+    assert_eq!(
+        script(&p, "cd cases\ntest /home/cases/out.wasm --target ../lib/math.watt\ntest checks.watt --target ./tests.wasm\ntest out.wasm --target tests.wasm\n--compiler /home/compiler.wasm test checks.watt --target tests.wasm\n", 0),
+        pass.repeat(4)
+    );
+    assert!(shell(
+        &p,
+        &["test", "cases/checks.watt", "--impl", "wrong.watt"],
+        1
+    )
+    .contains("FAIL test_add"));
+    assert!(script(
+        &p,
+        "check wrong.watt\ntest cases/checks.watt --target out.wasm\n",
+        2
+    )
+    .contains("out.wasm"));
+    for args in [
+        vec![
+            "test",
+            "cases/checks.watt",
+            "--impl",
+            "wrong.watt",
+            "--target",
+            "lib/math.watt",
+        ],
+        vec!["test", "cases/checks.watt", "new.wasm", "cases/out.wasm"],
+        vec!["test", "cases/checks.watt", "--impl", "cases/checks.watt"],
+    ] {
+        shell(&p, &args, 2);
+    }
+    assert_eq!(saved, binaries());
+    assert!(!p.0.join("dev/files/new.wasm").exists());
+    assert_eq!(p.read("dev/files/cases/checks.watt"), suite.as_bytes());
+}
+
+#[test]
+fn interleaved_external_cases_keep_their_own_signature_ordinal_and_import_index() {
+    let p = workspace("interleaved", true);
+    let suite = "(interface $I (func $twice (param $v i64) (result i64)) (func $zero (result i32)) (func $unused))
+        (test-suite $T (target $I)
+          (test $twice (args 6) (expect 12))
+          (test $zero (args) (expect 0))
+          (test $twice (args -1) (expect -2)))";
+    let source = r#"(module (func (export "zero") (result i32) i32.const 0)
+      (func (export "twice") (param i64) (result i64) local.get 0 local.get 0 i64.add)
+      (func (export "unused")))"#;
+    put(&p, "checks.watt", suite);
+    put(&p, "math.watt", source);
+    let log = shell(&p, &["test", "checks.watt", "--target", "math.watt"], 0);
+    for name in ["test_twice (1)", "test_zero (1)", "test_twice#2 (1)"] {
+        assert!(log.contains(name), "{log}");
+    }
+    for bad in [
+        source.replace("unused", "absent"),
+        source.replace("i64", "i32"),
+    ] {
+        put(&p, "math.watt", &bad);
+        shell(&p, &["test", "checks.watt", "--impl", "math.watt"], 2);
+    }
+}

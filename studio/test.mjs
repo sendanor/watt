@@ -1608,3 +1608,79 @@ test("private catalog cannot substitute installed bytes or request extra files",
     /destination exists/,
   );
 });
+
+test("external tests run against source or saved binaries on the current user's disk", async () => {
+  const owner = "external";
+  const checks = read("examples/agent/checks.watt", "utf8");
+  const source = read("examples/agent/math.watt", "utf8");
+  const save = (path, source, revision) =>
+    post({ action: "write_source", path, source, revision }, owner);
+  const cmd = (raw, revision = 3) =>
+    post({ action: "shell", raw, revision }, owner);
+  assert.equal((await save("cases/checks.watt", checks, 0)).revision, 1);
+  assert.equal((await save("lib/math.watt", source, 1)).revision, 2);
+  assert.equal(
+    (await save("wrong.watt", source.replace("i32.add", "i32.sub"), 2))
+      .revision,
+    3,
+  );
+  const run = "test cases/checks.watt --impl lib/math.watt";
+  assert.deepEqual(
+    dispatch(modules, null, ["watt.wasm"], run + "\n").calls.map(
+      ([mode]) => mode,
+    ),
+    [4, 4, 6],
+  );
+  assert.match((await cmd(run)).output, /PASS test_add#2/);
+  assert.match(
+    (await cmd("test cases/checks.watt --impl wrong.watt")).output,
+    /FAIL test_add/,
+  );
+  assert(
+    (
+      await cmd(
+        "test cases/checks.watt --target lib/math.watt --impl wrong.watt",
+      )
+    ).error,
+  );
+  assert.equal((await cmd("build lib/math.watt tests.wasm")).revision, 4);
+  assert.equal(
+    (
+      await cmd(
+        "test --emit-wasm cases/checks.watt -o out.wasm --report tests.json",
+        4,
+      )
+    ).revision,
+    5,
+  );
+  const before = await post({ action: "workspace" }, owner);
+  const report = JSON.parse((await cmd("cat tests.json", 5)).output);
+  assert.equal(report.tests[0].span.start, checks.indexOf("(test $add"));
+  assert.deepEqual(report.tests[1].args, [-1, 1]);
+  for (const raw of [
+    "test out.wasm --impl lib/math.watt",
+    "test cases/checks.watt --target ./tests.wasm",
+    "test out.wasm --target tests.wasm",
+  ])
+    assert.match((await cmd(raw, 5)).output, /PASS test_add#2/);
+  assert((await cmd("test cases/checks.watt prod.wasm out.wasm", 5)).error);
+  const params = {
+    action: "generate",
+    path: "draft.watt",
+    revision: 5,
+    question: "Sum",
+    suite: "cases/checks.watt",
+  };
+  const draft = (text) =>
+    author(env.DB, owner, params, modules, async () => text);
+  assert.match((await draft(source)).output, /PASS test_add#2/);
+  await assert.rejects(
+    draft(source.replace("i32.add", "i32.sub")),
+    /rejected by tests/,
+  );
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
+  assert(
+    (await post({ action: "shell", raw: run, revision: 0 }, "another-owner"))
+      .error,
+  );
+});

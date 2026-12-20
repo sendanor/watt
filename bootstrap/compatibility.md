@@ -36,12 +36,13 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the
 | [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. |
 | [Table](../examples/compat/segments.wat) | Active, passive and declarative function-index segments. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls accept type uses or inline signatures. |
 | [Tests](../examples/compat/report.watt) | Place tests before instructions in exported functions. Use integer arguments and one expected integer result. The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
+| [Standalone tests](../examples/agent/checks.watt) | Declare an `interface` with named functions followed by one named `test-suite` targeting it. Use `(test $add (args 2 3) (expect 5))`. Every declared function must match a target export, including functions without cases. |
 
 The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
 ## Host test extensions
 
-The [MVP 6 CLI](contracts.md) adds stable IDs, standalone suites, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. It escapes literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
+The [MVP 6 CLI](contracts.md) adds stable IDs, combined inline and external suites, contracts, generated cases, trap and float expectations and coverage on C0 source. C0 reserves `@` for explicit test labels and `#` for ordinals. It escapes literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. The guest parser retains the integer subset above. Extraction rejects coverage directives and unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
 
 ## Proof checking
 

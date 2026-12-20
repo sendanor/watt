@@ -28,6 +28,7 @@ The last command prints `Hello world!` and a newline.
 
 - `build SOURCE -o MODULE.wasm` emits production code.
 - `test --emit-wasm SOURCE -o SUITE.wasm [--module OUT.wasm] [--report JSON]` emits a separate integer suite and an optional [test report](compatibility.md#guest-reports). Add `--module` to retain the production module from the same compilation. Use the host's `watt test SUITE.wasm --target MODULE.wasm` to execute it.
+- A [standalone test source](../examples/agent/checks.watt) declares an interface and a test suite. Use the same extraction command without `--module`. In either shell, `test checks.watt --impl math.watt` builds both inputs temporarily and runs only the external tests.
 
 Both commands require exactly this argument order. Use workspace-relative paths or absolute paths under `/home/`. Command arguments reject empty components, `.` and `..`. The compiler reads the source and checks test declarations before opening the output. Use distinct regular files. Native directory writes truncate the output in place. Disk mode publishes changes only on success. A normal return succeeds. Errors go to stderr with exit status 2. Source diagnostics use zero-based byte offsets.
 

@@ -220,6 +220,16 @@
     (call $require (i32.lt_u (global.get $cursor) (global.get $end)) (i32.const 0))
     call $peek call $advance)
 
+  (data (i32.const 5800) "@coverage\00")
+  ;; Do not silently drop a coverage requirement from a saved suite.
+  (func $check-directive (local $p i32)
+    (local.set $p (i32.add (global.get $cursor) (i32.const 2)))
+    (loop $space
+      (if (i32.or (i32.eq (i32.load8_u (local.get $p)) (i32.const 32))
+          (i32.eq (i32.load8_u (local.get $p)) (i32.const 9)))
+        (then (local.set $p (i32.add (local.get $p) (i32.const 1))) (br $space))))
+    (call $require (i32.eqz (call $equal (local.get $p) (i32.const 5800) (i32.const 9))) (i32.const 0)))
+
   ;; Skip whitespace, line comments and balanced nested comments.
   (func $skip (local $n i32)
     (loop $more
@@ -228,6 +238,7 @@
       ;; ;; line comments and nested (; block comments ;)
       (if (i32.eq (i32.load16_u (global.get $cursor)) (i32.const 15163))
         (then
+          (if (global.get $suite) (then (call $check-directive)))
           (loop $line
             (if (i32.lt_u (global.get $cursor) (global.get $end))
               (then (br_if $line (i32.ne (call $take) (i32.const 10))))))
@@ -2433,7 +2444,7 @@
                   (then
                     ;; Library tests are checked but only entry tests get a suite.
                     (call $require (i32.load (call $slot (i32.const 3145728) (local.get $i))) (local.get $p))
-                    (call $case (local.get $p) (call $signature (local.get $i))))))
+                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0)))))
               (else
                 (br_if $code (i32.eqz (call $form (local.get $p) (i32.const 5180))))
                 (call $require (i32.lt_u (local.get $p) (call $size (local.get $t))) (local.get $p))))))
@@ -2485,6 +2496,8 @@
         (br $more)))
     (if (i32.gt_u (local.get $ordinal) (i32.const 1))
       (then (call $byte (i32.const 35)) (call $decimal (local.get $ordinal))))
+    (call $limit (call $count (i32.const 7)) (i32.const 1024))
+    (call $limit (i32.sub (call $pos) (local.get $p)) (i32.const 517))
     (call $patch (local.get $p))
     (if (global.get $report)
       (then (call $report-case (local.get $t) (local.get $sig) (local.get $name) (i32.add (local.get $p) (i32.const 5)))))
@@ -2502,10 +2515,16 @@
     (call $byte (i32.add (i32.const 65) (local.get $wide)))
     (call $literal (local.get $t) (local.get $wide)))
 
-  ;; Encode the arguments and comparison for one inline test.
-  (func $case (param $t i32) (param $sig i32)
+  ;; External tests have an explicit target before the argument list.
+  (func $test-args (param $t i32) (result i32)
+    (local.set $t (call $first (local.get $t)))
+    (if (global.get $standalone) (then (return (call $next (local.get $t)))))
+    local.get $t)
+
+  ;; Encode the arguments and comparison for one test.
+  (func $case (param $t i32) (param $sig i32) (param $index i32)
     (local $a i32) (local $e i32) (local $i i32) (local $mark i32) (local $ty i32)
-    (local.set $a (call $first (local.get $t)))
+    (local.set $a (call $test-args (local.get $t)))
     (local.set $e (call $next (local.get $a)))
     (call $require (call $form (local.get $a) (i32.const 5280)) (local.get $t))
     (call $require (call $form (local.get $e) (i32.const 5300)) (local.get $t))
@@ -2528,13 +2547,83 @@
         (br $more)))
     (call $finish (local.get $a))
     (if (i32.eqz (global.get $owner))
-      (then (call $byte (i32.const 16)) (call $uleb (i32.sub (call $count (i32.const 2)) (i32.const 1)))))
+      (then (call $byte (i32.const 16)) (call $uleb (local.get $index))))
     (call $test-value (call $one (local.get $e)) (local.get $ty))
     (if (global.get $owner) (then (return)))
     (if (i32.eq (local.get $ty) (i32.const 127))
       (then (call $byte (i32.const 70))) (else (call $byte (i32.const 81))))
     (call $byte (i32.const 11))
     (call $patch (local.get $mark)))
+
+  ;; Test imports use type indices starting at one. Type zero is the test ABI.
+  (func $test-import (param $name i32) (param $sig i32)
+    (call $types (local.get $sig))
+    (call $item (i32.const 2))
+    (call $byte (i32.const 6)) (call $copy (i32.const 4176) (i32.const 6))
+    (call $string (local.get $name)) (call $byte (i32.const 0))
+    (call $uleb (call $count (i32.const 2))))
+
+  (data (i32.const 5820) "test-suite\00")
+  (global $standalone (mut i32) (i32.const 0))
+
+  ;; Require a nonempty identifier before advancing to its sibling.
+  (func $suite-name (param $t i32)
+    (call $require (call $id (local.get $t)) (local.get $t))
+    (call $require (i32.gt_u (call $size (local.get $t)) (i32.const 1)) (local.get $t)))
+
+  ;; A standalone suite owns the function table. Each slot contains the
+  ;; original identifier and the number of cases emitted for that target.
+  (func $suite-interface (param $root i32) (param $suite-form i32)
+    (local $id i32) (local $p i32) (local $name i32) (local $sig i32)
+    (local.set $id (call $first (local.get $root)))
+    (call $suite-name (local.get $id))
+    (call $require (call $form (local.get $suite-form) (i32.const 5820)) (local.get $suite-form))
+    (local.set $p (call $first (local.get $suite-form)))
+    (call $suite-name (local.get $p))
+    (local.set $p (call $next (local.get $p)))
+    (call $require (call $form (local.get $p) (i32.const 4176)) (local.get $p))
+    (local.set $name (call $one (local.get $p)))
+    (call $suite-name (local.get $name))
+    (call $require (call $matches (local.get $id) (local.get $name)) (local.get $name))
+    (global.set $standalone (call $next (local.get $p)))
+    (call $require (call $kind (global.get $standalone)) (local.get $suite-form))
+    (local.set $p (call $next (local.get $id)))
+    (loop $members
+      (call $require (call $form (local.get $p) (i32.const 5020)) (local.get $p))
+      (local.set $name (call $first (local.get $p)))
+      (call $suite-name (local.get $name))
+      (local.set $sig (call $signature (global.get $cases)))
+      (global.set $cases (call $bind (i32.const 3145728) (global.get $cases) (local.get $name) (i32.const 0)))
+      (call $finish (call $parse-signature (call $next (local.get $name)) (local.get $sig)))
+      ;; Reuse the consumed func keyword as a string view without the '$'.
+      (i32.store offset=16 (local.get $p) (i32.add (i32.load (local.get $name)) (i32.const 1)))
+      (i32.store offset=20 (local.get $p) (i32.sub (call $size (local.get $name)) (i32.const 1)))
+      (i32.store offset=28 (local.get $p) (i32.const 3))
+      (local.set $p (call $next (local.get $p)))
+      (br_if $members (call $kind (local.get $p)))))
+
+  ;; Link every declared member, including those with no explicit case.
+  ;; Preserve suite order even when tests alternate between functions.
+  (func $suite-tests (local $i i32) (local $p i32) (local $name i32) (local $slot i32) (local $sig i32)
+    (loop $imports
+      (local.set $slot (call $slot (i32.const 3145728) (local.get $i)))
+      (call $test-import (i32.sub (i32.load (local.get $slot)) (i32.const 16)) (call $signature (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $imports (i32.lt_u (local.get $i) (global.get $cases))))
+    (local.set $p (global.get $standalone))
+    (loop $tests
+      (call $require (call $form (local.get $p) (i32.const 5260)) (local.get $p))
+      (local.set $name (call $first (local.get $p)))
+      (call $suite-name (local.get $name))
+      (local.set $i (call $resolve (i32.const 3145728) (global.get $cases) (local.get $name)))
+      (local.set $sig (call $signature (local.get $i)))
+      (local.set $slot (call $slot (i32.const 3145728) (local.get $i)))
+      (i32.store offset=4 (local.get $slot) (i32.add (i32.load offset=4 (local.get $slot)) (i32.const 1)))
+      (local.set $name (i32.sub (i32.load (local.get $slot)) (i32.const 16)))
+      (call $test-name (local.get $name) (i32.load offset=4 (local.get $slot)) (local.get $p) (local.get $sig))
+      (call $case (local.get $p) (local.get $sig) (local.get $i))
+      (local.set $p (call $next (local.get $p)))
+      (br_if $tests (call $kind (local.get $p)))))
 
   ;; Collect the inline cases belonging to a function.
   (func $tests (param $index i32)
@@ -2549,14 +2638,10 @@
           (call $require (i32.eq (i32.load8_u (call $results (local.get $sig))) (i32.const 1)) (local.get $p))
           (if (i32.eqz (local.get $ordinal))
             (then
-              (call $types (local.get $sig))
-              (call $item (i32.const 2))
-              (call $byte (i32.const 6)) (call $copy (i32.const 4176) (i32.const 6))
-              (call $string (local.get $name)) (call $byte (i32.const 0))
-              (call $uleb (call $count (i32.const 2)))))
+              (call $test-import (local.get $name) (local.get $sig))))
           (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
           (call $test-name (local.get $name) (local.get $ordinal) (local.get $p) (local.get $sig))
-          (call $case (local.get $p) (local.get $sig))))
+          (call $case (local.get $p) (local.get $sig) (i32.sub (call $count (i32.const 2)) (i32.const 1)))))
       (local.set $p (call $next (local.get $p)))
       (br_if $more (call $kind (local.get $p)))))
 
@@ -2576,6 +2661,7 @@
     (call $item (i32.const 1))
     (call $byte (i32.const 96)) (call $byte (i32.const 0))
     (call $byte (i32.const 1)) (call $byte (i32.const 127))
+    (if (global.get $standalone) (then (call $suite-tests) (return)))
     (loop $more
       (call $tests (local.get $i))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
@@ -2879,6 +2965,14 @@
     (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (local.get $via)))
       (then (memory.copy (i32.const 12648448) (i32.const 65536) (i32.sub (global.get $end) (i32.const 65536)))))
     (local.set $root (call $scan (i32.const 0)))
+    (if (call $form (local.get $root) (i32.const 6100))
+      (then
+        (call $require (global.get $suite) (local.get $root))
+        (call $require (i32.eqz (i32.or (local.get $via) (global.get $production))) (local.get $root))
+        (call $suite-interface (local.get $root) (call $scan (i32.const 0)))
+        (call $skip)
+        (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
+        (return (local.get $m))))
     (call $skip)
     (call $require (i32.eq (global.get $cursor) (global.get $end)) (i32.const 0))
     (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
@@ -3204,7 +3298,7 @@
         (br $params)))
     (call $text (i32.const 32100)) (call $json-type (i32.load8_u offset=1 (call $results (local.get $sig))))
     (call $text (i32.const 32200))
-    (local.set $a (call $first (local.get $t)))
+    (local.set $a (call $test-args (local.get $t)))
     (local.set $e (call $next (local.get $a)))
     (local.set $a (call $first (local.get $a)))
     (local.set $i (i32.const 0))
@@ -3225,8 +3319,10 @@
   (func $compile (param $src i32) (result i32) (local $size i32)
     (call $reset)
     (drop (call $link (local.get $src) (i32.const 0)))
-    (call $assemble)
-    (local.set $size (i32.sub (call $pos) (global.get $binary)))
+    (if (i32.eqz (global.get $standalone))
+      (then
+        (call $assemble)
+        (local.set $size (i32.sub (call $pos) (global.get $binary)))))
     (if (global.get $report) (then (call $digest (local.get $size) (i32.const 30900))))
     (if (global.get $cases) (then (call $extract)))
     (if (global.get $suite)

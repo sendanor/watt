@@ -231,6 +231,14 @@ fn malformed_tool_requests_are_bounded() {
         (memory (export "memory") 1)
         (func (export "_start") i32.const 0 i32.const -1 i32.store
         i32.const 1 i32.const 1 i32.const 0 call $launch drop))"#;
+    for mode in [7, 9, 13, 16, 20, 28, 29] {
+        let launch = bad_launch.replace("i32.const -1", "i32.const 16").replace(
+            "i32.const 1 i32.const 1 i32.const 0 call",
+            &format!("i32.const {mode} i32.const 1 i32.const 0 call"),
+        );
+        let result = tool(&launch, 3, &[], &[], "", &[]);
+        assert_eq!(result.is_ok(), matches!(mode, 20 | 28), "mode {mode}");
+    }
     assert!(tool(bad_launch, 3, &[], &[], "", &[])
         .unwrap_err()
         .contains("Invalid launch"));

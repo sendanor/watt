@@ -68,9 +68,10 @@
   (data (i32.const 4340) "usage: type help to list commands. Check the command and its arguments.\0a\00")
   (data (i32.const 4480) "--module\00")
   (data (i32.const 4490) "--target\00")
+  (data (i32.const 4500) "--impl\00")
   (data (i32.const 4550) "--report\00")
   ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--format markdown|tasks] [--strict]\0a  lint [FILE] [--style | --format markdown|tasks] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC -o SUITE.wasm [--report JSON]\0a  test SUITE.wasm --target MODULE.wasm\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--format markdown|tasks] [--strict]\0a  lint [FILE] [--style | --format markdown|tasks] [--strict]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  repl EXPR | index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 6040) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -164,6 +165,33 @@
         (i32.store (i32.const 6024) (local.get $out))
         (call $invoke (i32.const 2) (i32.const 2) (i32.const 6020)))))
 
+  ;; Compare a path suffix without reading before the first byte.
+  (func $ends-with (param $path i32) (param $suffix i32) (result i32) (local $n i32) (local $m i32)
+    (local.set $n (call $len (local.get $path)))
+    (local.set $m (call $len (local.get $suffix)))
+    (if (i32.lt_u (local.get $n) (local.get $m)) (then (return (i32.const 0))))
+    (call $same (i32.add (local.get $path) (i32.sub (local.get $n) (local.get $m))) (local.get $suffix)))
+
+  ;; Keep binary inputs intact, including absolute paths to out.wasm or
+  ;; tests.wasm. Bit 4 starts a fresh snapshot for a suite-only build.
+  (func $against (param $suite i32) (param $target i32) (local $out i32)
+    (if (i32.eqz (call $ends-with (local.get $target) (i32.const 6090)))
+      (then
+        (global.set $scratch (i32.const 4))
+        (local.set $out (select (i32.const 6070) (i32.const 6060) (call $ends-with (local.get $suite) (i32.const 6060))))
+        (call $build (local.get $target) (local.get $out))
+        (local.set $target (local.get $out))))
+    (if (i32.eqz (call $ends-with (local.get $suite) (i32.const 6090)))
+      (then
+        (if (i32.eqz (global.get $scratch)) (then (global.set $scratch (i32.const 20))))
+        (local.set $out (select (i32.const 6060) (i32.const 6070) (call $ends-with (local.get $target) (i32.const 6070))))
+        (call $test (local.get $suite) (i32.const 0) (local.get $out) (i32.const 0))
+        (global.set $scratch (i32.const 4))
+        (local.set $suite (local.get $out))))
+    (i32.store (i32.const 6000) (local.get $suite))
+    (i32.store (i32.const 6004) (local.get $target))
+    (call $invoke (i32.const 2) (i32.const 2) (i32.const 6000)))
+
   ;; Normalize test options before opening a file. Preserve the shell's
   ;; positional form by compacting its paths into the consumed argv slots.
   ;; The write cursor never advances beyond the read cursor.
@@ -201,7 +229,9 @@
             (if (local.get $report) (then (call $usage)))
             (local.set $report (local.get $value))
             (br $next)))
-        (if (i32.or (local.get $target) (i32.eqz (call $same (local.get $arg) (i32.const 4490)))) (then (call $usage)))
+        (if (local.get $target) (then (call $usage)))
+        (if (i32.eqz (i32.or (call $same (local.get $arg) (i32.const 4490)) (call $same (local.get $arg) (i32.const 4500))))
+          (then (call $usage)))
         (local.set $target (local.get $value)))
       (br_if $more (local.get $count)))
     (if (i32.ne (local.get $files) (i32.const 1))
@@ -223,9 +253,7 @@
     (if (i32.or (local.get $suite) (local.get $report)) (then (call $usage)))
     (if (local.get $target)
       (then
-        (i32.store (i32.const 6000) (i32.load (local.get $args)))
-        (i32.store (i32.const 6004) (local.get $target))
-        (call $invoke (i32.const 2) (i32.const 2) (i32.const 6000))
+        (call $against (i32.load (local.get $args)) (local.get $target))
         (return)))
     (global.set $scratch (i32.const 4))
     (call $test (i32.load (local.get $args)) (i32.const 6060) (i32.const 6070) (i32.const 0)))
@@ -256,7 +284,7 @@
     "check\00 [SOURCE] | SUITE.wasm TARGET.wasm\0a\0aCheck source on a temporary disk or run a suite against a module.\0a\0aExample\0a  watt check main.watt\0a\00"
     "build\00 [SOURCE] [-o OUT.wasm]\0a\0aCompile without test cases. The default output is out.wasm.\0a\0aExample\0a  watt build main.watt -o app.wasm\0a\00"
     "run\00 [SOURCE|MODULE.wasm] [--invoke] [EXPORT] [ARGS...]\0a\0aRun a scalar export. The default is main. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
-    "test\00 [SOURCE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  watt test --emit-wasm SOURCE -o SUITE.wasm [--report JSON]\0a  watt test SUITE.wasm --target MODULE.wasm\0a\0aRun tests. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
+    "test\00 [SOURCE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  watt test --emit-wasm SOURCE -o SUITE.wasm [--report JSON]\0a  watt test SUITE --target MODULE | test SUITE --impl SOURCE\0a\0aRun tests. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
     "doc\00 [FILE] [--format markdown|tasks] [--strict]\0a\0aRead documentation or list source tasks. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
     "lint\00 [FILE] [--style | --format markdown|tasks] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
     "fmt\00 [FILE] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
@@ -411,11 +439,9 @@
   ;; A source run builds in a temporary snapshot. Replace its argument
   ;; with the temporary module without changing the export arguments.
   (func $run (param $count i32) (param $args i32)
-    (local $src i32) (local $size i32)
+    (local $src i32)
     (local.set $src (i32.load (local.get $args)))
-    (local.set $size (call $len (local.get $src)))
-    (if (i32.or (i32.lt_u (local.get $size) (i32.const 5))
-        (i32.eqz (call $same (i32.sub (i32.add (local.get $src) (local.get $size)) (i32.const 5)) (i32.const 6090))))
+    (if (i32.eqz (call $ends-with (local.get $src) (i32.const 6090)))
       (then
         (global.set $scratch (i32.const 4))
         (call $build (local.get $src) (i32.const 6060))

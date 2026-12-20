@@ -14,10 +14,12 @@ else
 fi
 (cd "$work" && sha256sum seed.wasm) > "$work/inputs.sha256"
 sha256sum bootstrap/*.watt examples/hello-wasi.wat examples/square/square.watt examples/square/bad.wat \
-    examples/link/src/main.watt examples/link/lib/math.watt examples/types/records.watt >> "$work/inputs.sha256"
+    examples/link/src/main.watt examples/link/lib/math.watt examples/types/records.watt examples/agent/checks.watt examples/agent/math.watt >> "$work/inputs.sha256"
 
 seed_disk() {
     WATT_SEED="$work/seed.wasm" WATT="$watt" scripts/workspace.sh "$@"
+    "$watt" disk put "$disk" checks.watt examples/agent/checks.watt
+    "$watt" disk put "$disk" math.watt examples/agent/math.watt
     "$watt" disk put "$disk" records.watt examples/types/records.watt
 }
 shell() {
@@ -65,6 +67,10 @@ COMMANDS
     shell doc --format markdown source.watt --strict > "$work/guest.md"
     "$watt" doc bootstrap/source.watt --strict > "$work/reference.md"
     cmp "$work/guest.md" "$work/reference.md"
+    shell test checks.watt --impl math.watt | grep -Fx 'PASS test_add#2 (1)'
+    shell test --emit-wasm checks.watt -o checks.wasm
+    "$watt" disk cat "$disk" checks.wasm > "$work/checks.wasm"
+    "$watt" test "$work/checks.wasm" --target examples/agent/math.watt | grep -Fx 'PASS test_add#2 (1)'
     shell cat square.json > "$work/report.json"
     grep -Fq '"test_square"' "$work/report.json"
     shell test --emit-wasm copy.watt -o separate.wasm --report separate.json

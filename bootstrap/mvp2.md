@@ -53,7 +53,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `test SRC`, `check SRC` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC OUT.wasm SUITE.wasm [REPORT.json]` | Build the module, suite and optional [report](compatibility.md#guest-reports) together. Run the tests and keep the artifacts on success. |
 | `test --emit-wasm SRC -o SUITE.wasm [--report FILE.json]` | Save the suite and optional report without running any tests. |
-| `test SUITE.wasm --target TARGET.wasm`, `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
+| `test SUITE --target TARGET`, `test SUITE --impl TARGET` | Run just the selected suite against another implementation. Either path may point to source or a saved `.wasm` binary. Compile source on a disposable snapshot. |
+| `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
 | `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
 | `exec COMMAND.wasm [ARGS...]` | Start a WASI command with arguments and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
@@ -121,10 +122,10 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 
 | Import | Contract |
 | --- | --- |
-| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Bad requests trap. |
+| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Modes 20 and 28 add bit 4 to modes 4 and 12 to start a fresh snapshot for suite extraction against a saved target. Bad requests trap. |
 | `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
 
-A source test needs two launches. The first runs `compiler.wasm test --emit-wasm SRC -o SUITE --module OUT` with an optional `--report FILE`. The second runs the suite against that exact output. A saved suite needs only the second launch. Update the shell and compiler together when rebuilding an older development disk.
+An inline source test needs two launches. The first runs `compiler.wasm test --emit-wasm SRC -o SUITE --module OUT` with an optional `--report FILE`. The second runs the suite against that exact output. A saved suite and saved target need only the second launch. For `test checks.watt --impl math.watt`, the shell builds the target, extracts the independent suite and runs it against that target. The two compiler launches share a temporary snapshot. Each binary operand skips one compiler launch. Update the shell and compiler together when rebuilding an older development disk.
 
 Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 63 words. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell and its authorized child each have 125 seconds to accommodate the provider wait. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
 

@@ -121,7 +121,11 @@ fn entry_name(mut c: Guest, i: u32, p: u32) -> Result<i32> {
 
 fn launch(mut c: Guest, mode: u32, count: u32, p: u32) -> Result<i32> {
     let (mem, s) = access(&mut c)?;
-    require(mode <= 12 && (1..=64).contains(&count) && s.launches.len() < 16384)?;
+    require(
+        matches!(mode, 0..=6 | 8 | 12 | 20 | 28)
+            && (1..=64).contains(&count)
+            && s.launches.len() < 16384,
+    )?;
     s.launches.extend([mode as u8, count as u8]);
     let mut left = 3584;
     for i in 0..count {

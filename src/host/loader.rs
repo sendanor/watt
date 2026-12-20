@@ -264,6 +264,14 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let mount = state.mount.as_mut().context("missing disk")?;
     ensure!(mount.launches < 32, "shell launch limit exceeded");
     mount.launches += 1;
+    // A standalone source suite may be the first temporary command.
+    // Always use the current disk, even after another command's check.
+    let mode = if matches!(mode, 20 | 28) {
+        mount.scratch = Some(mount.disk.clone());
+        mode & !16
+    } else {
+        mode
+    };
     if matches!(mode, 8 | 12) {
         return candidate(mount, args, mode == 12);
     }

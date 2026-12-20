@@ -43,6 +43,8 @@ Expect 81, two passing tests on both runs and a final program result of 144. The
 
 The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
 
+To test a separate implementation, run `library install watt/examples/agent` and `cd watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. Run `cd` to return to `/home`.
+
 Use `help` for an overview, `help disk list` for a subcommand and `watt -V` for the CLI version. Try `generate --help` to inspect the syntax without sending a request to a provider. If you mistype a command, check the suggestion before entering it yourself.
 
 Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` or save it with `fmt main.watt --write`. Studio runs a validation build before committing the formatted file.
@@ -120,7 +122,7 @@ watt optimize main.watt
 
 Use `model ID` to change the selection. `ask "Question"` sends a question without a file. `explain` reads saved text, including incomplete code. It never compiles or edits the file. The agent input limit is 8 KiB including instructions. Select a smaller range for large files.
 
-`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for additional guest inline tests. Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving. `index` lists file sizes and digests locally. Use the native CLI for CPU benchmarks, full project indexing and C0 external suites.
+`generate` requires a new output path and accepts `--use FILE` for additional context. Both draft commands accept `--suite FILE` for inline tests in a separate module or a [standalone integer test suite](../examples/agent/checks.watt). Studio runs tests before showing a preview. An optimization must pass the original tests. The preview compares Wasm byte sizes. Review the draft before saving. `index` lists file sizes and digests locally. Use the native CLI for CPU benchmarks, full project indexing, generated cases, coverage and contracts.
 
 **Remove key** disables the AI commands. Revoke a compromised key separately at OpenAI. **Erase my workspace** removes stored files, directories, credentials and connections. Rate counters and provider backups may outlive deletion.
 
