@@ -1,6 +1,6 @@
 import { sources, folders, group, search } from "./site/worker/library.mjs";
 import { pathToFileURL } from "node:url";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync as read } from "node:fs";
@@ -42,6 +42,9 @@ db.exec(
     "utf8",
   ),
 );
+// Give each case its own quota window. Calls within a case still use the
+// normal per-owner and site-wide reservations in the test database.
+beforeEach(() => db.exec("DELETE FROM limits"));
 const env = {
   WATT_SETTINGS_KEY: "01".repeat(32),
   DB: {
@@ -109,6 +112,8 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     [
       "list_files",
       "read_source",
+      "review",
+      "query",
       "write_source",
       "build",
       "test",
@@ -927,7 +932,7 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
   assert.match((await cmd("help")).output, /explain/);
-  assert.match((await cmd("watt review x")).error, /native CLI/);
+  assert.match((await cmd("watt patch x")).error, /native CLI/);
   assert.match((await cmd("unknown")).error, /usage/);
   for (const raw of ["pwd\nrm main.watt", "x".repeat(3584), "ls\0other"])
     assert((await cmd(raw)).error);
@@ -1879,6 +1884,11 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     owner,
   );
   assert.equal(JSON.parse(query.output).symbols[0].name, "square");
+  const review = await post(
+    { action: "shell", raw: "review main.watt", revision: 2 },
+    owner,
+  );
+  assert.equal(JSON.parse(review.output).tests.length, 2);
   const measured = await post(
     { action: "shell", raw: "test main.watt --coverage", revision: 2 },
     owner,
@@ -2120,6 +2130,13 @@ test("a pinned compiler survives deleting and overwriting identical artifacts", 
     JSON.parse(
       db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
     ).toolset;
+  const saved = () =>
+    JSON.parse(
+      db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
+    ).artifacts;
+  assert.deepEqual(saved()["self.wasm"], { copyOf: "next.wasm" });
+  const bytes = saved()["next.wasm"];
+  assert.equal((await local("workspace")).artifacts["self.wasm"], bytes);
   assert.equal(stored().compilerArtifact, "next.wasm");
   assert.equal(stored().compiler, undefined);
   assert.equal(
@@ -2127,6 +2144,7 @@ test("a pinned compiler survives deleting and overwriting identical artifacts", 
     5,
   );
   assert.equal(stored().compilerArtifact, "self.wasm");
+  assert.equal(saved()["self.wasm"], bytes);
   assert.equal((await cmd("build main.watt self.wasm", 5)).revision, 6);
   assert.equal(stored().compilerArtifact, undefined);
   assert(stored().compiler);
@@ -2299,4 +2317,153 @@ test("compiled tools and workspace bytes have independent limits and commit toge
     /Disk limit/,
   );
   assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
+test("Wasm copies have one bounded owner-local backing and independent writes", async () => {
+  const owner = "copy-limit";
+  const bytes = "B".repeat(64 * 1024);
+  const artifacts = {
+    "a.wasm": bytes,
+    "b.wasm": bytes,
+    "c.wasm": bytes,
+    "d.wasm": bytes,
+    "x.json": bytes,
+  };
+  await commit(env.DB, owner, {
+    revision: 0,
+    files: {},
+    directories: [],
+    artifacts,
+  });
+  const stored = () =>
+    JSON.parse(
+      db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
+    );
+  const saved = stored();
+  assert.deepEqual(saved.artifacts["b.wasm"], { copyOf: "a.wasm" });
+  assert.deepEqual(saved.artifacts["c.wasm"], { copyOf: "a.wasm" });
+  assert.equal(saved.artifacts["d.wasm"], bytes);
+  assert.equal(saved.artifacts["x.json"], bytes);
+  const copy = await snapshot(env.DB, owner);
+  assert.deepEqual(copy.artifacts, artifacts);
+  copy.artifacts["a.wasm"] = "new";
+  await commit(env.DB, owner, copy);
+  assert.equal((await snapshot(env.DB, owner)).artifacts["c.wasm"], bytes);
+  const bad = "broken-copy";
+  for (const copyOf of ["missing.wasm", "b.wasm", "a.wasm"]) {
+    const row = {
+      ...saved,
+      artifacts: { ...saved.artifacts, "d.wasm": { copyOf } },
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO disks(owner,revision,files) VALUES(?,1,?)",
+    ).run(bad, JSON.stringify(row));
+    await assert.rejects(snapshot(env.DB, bad), /Invalid stored Wasm copy/);
+  }
+  assert.equal((await snapshot(env.DB, owner)).revision, 2);
+});
+
+test("review separates implementation changes from test and benchmark edits", async () => {
+  const owner = "review";
+  const path = "src/square.watt";
+  let revision = 0;
+  const save = async (source) => {
+    const reply = await post(
+      { action: "write_source", path, source, revision },
+      owner,
+    );
+    assert.equal(reply.revision, revision + 1, reply.error);
+    revision = reply.revision;
+  };
+  const cmd = (raw) =>
+    post({ action: "shell", raw, current: path, cwd: "src", revision }, owner);
+  const original = read("examples/measure/square.watt", "utf8");
+  await save(original);
+  const report = JSON.parse((await cmd("review")).output);
+  assert.equal(report.workloads.length, 2);
+  assert.equal(report.coverage, null);
+  await save(
+    ";; @coverage lines >= 50%\n" + original.replaceAll("1764", "1763"),
+  );
+  const edited = JSON.parse(
+    (await cmd("watt review --root ignored square.watt")).output,
+  );
+  assert.equal(edited.implementation, report.implementation);
+  assert.equal(edited.coverage, 50);
+  assert.notDeepEqual(edited.tests, report.tests);
+  assert.notDeepEqual(edited.workloads, report.workloads);
+  await save(original.replace("i32.mul", "i32.add"));
+  assert.notEqual(
+    JSON.parse((await cmd("review")).output).implementation,
+    report.implementation,
+  );
+  await save(
+    '(module (import-source "no-file.watt" "dep" (func)) (func (export "main") unreachable))',
+  );
+  assert.deepEqual(JSON.parse((await cmd("review")).output).dependencies, [
+    "no-file.watt",
+  ]);
+  await save(read("examples/contracts/percentage-tests.watt", "utf8"));
+  const suite = JSON.parse((await cmd("review")).output);
+  assert.equal(suite.tests.length, 2);
+  assert.equal(suite.contracts.length, 3);
+  await save("(module) ;; @coverage lines >= 0%");
+  assert.match((await cmd("review")).error, /@coverage/);
+  for (const raw of [
+    "review --root",
+    "review --root a --root b",
+    "review --json",
+    "review missing.watt",
+    "review one two",
+  ])
+    assert((await cmd(raw)).error, raw);
+  assert.equal((await post({ action: "workspace" }, owner)).revision, revision);
+});
+
+test("MCP read grants inspect one owner file without executing imports or accepting a compiler", async () => {
+  const owner = "read-reports";
+  const path = "src/offset.watt";
+  const source =
+    '(module (import-source "missing.watt" "dep" (func)) (func $f (export "offset") (result i32) (test (args) (expect 3)) (i32.add (i32.const 1) (i32.const 2))))';
+  await post({ action: "write_source", path, source, revision: 0 }, owner);
+  const { token } = await post({ action: "connect", label: "Reader" }, owner);
+  const call = (name, args) =>
+    post(
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name, arguments: args },
+      },
+      "other",
+      "/api/mcp",
+      { Authorization: "Bearer " + token },
+    );
+  const before = await post({ action: "workspace" }, owner);
+  const reviewed = (await call("review", { path })).result.structuredContent;
+  assert.equal(reviewed.revision, 1);
+  assert.deepEqual(reviewed.report.dependencies, ["missing.watt"]);
+  assert.equal(reviewed.report.tests.length, 1);
+  const select =
+    '(select (export "offset") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))';
+  const view = (await call("query", { path, symbol: "f", select })).result
+    .structuredContent;
+  assert.equal(view.report.node.id, "f/code/const/1");
+  assert.equal(view.report.node.value, "2");
+  assert.equal(view.report.revision, await digest(source));
+  assert.equal(
+    (await call("query", { path })).result.structuredContent.report.file,
+    path,
+  );
+  assert((await call("review", { path, compiler: "source.watt" })).error);
+  for (const args of [
+    { path, symbol: "missing" },
+    { path, symbol: "a\0b" },
+    { path, select: 3 },
+    { path, select: "x".repeat(3501) },
+    { path: "../file.watt" },
+  ])
+    assert((await call("query", args)).result.isError);
+  assert((await tool("review", { path }, "other")).isError);
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
 });

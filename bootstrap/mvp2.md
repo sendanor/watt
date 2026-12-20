@@ -29,7 +29,7 @@ Look for `PASS test_main (1)`, `8` and `Hello world!`. Edit `my-disk/files/src/m
 
 Without arguments after `--`, the shell reads standard input until EOF or `exit`. Each line contains an optional `watt` prefix, a command and its arguments. Single and double quotes preserve spaces. An unclosed quote fails the command. The shell performs no variable expansion, command substitution or pipelines. To execute a single command, supply its arguments after `--`.
 
-For `fmt`, `doc`, `lint` and `query`, options may precede or follow the file. Omit the file to check `main.watt` in the working directory or the open file in Studio. For example, `lint --strict` fails if the file triggers a warning.
+For `fmt`, `doc`, `lint`, `query` and `review`, options may precede or follow the file. Omit the file to check `main.watt` in the working directory or the open file in Studio. For example, `lint --strict` fails if the file triggers a warning.
 
 ```sh
 target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "backup file.watt"
@@ -47,6 +47,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
 | `fmt [FILE] [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
+| `review [FILE] [--root DIR]` | List [acceptance rules and dependencies](source-tools.md#review-test-changes) separately from the implementation digest. As in the Rust CLI, `--root` has no effect because review never opens dependencies. |
 | `query [FILE] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
 | `doc [FILE] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
 | `lint [FILE] [--style\|--json\|--format markdown\|tasks\|json] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |

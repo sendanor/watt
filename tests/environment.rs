@@ -1528,3 +1528,65 @@ fn repl_doc_reads_only_the_supplied_line_and_recovers_after_bad_input() {
     assert!(error.contains("invalid WebAssembly"), "{error}");
     assert!(!p.0.join("dev/files/partial").exists());
 }
+
+#[test]
+fn shared_review_matches_native_without_opening_imports_or_running_code() {
+    let p = workspace("review-guest", false);
+    let sample = r#";; @coverage lines >= 75%
+(module $app
+  (; (test (args)) (; hidden ;) ;)
+  (import-source "missing\2f\u{1f355}.watt" "dep" (func $dep))
+  (func $f (export "a") (export "b") (param i32) (result i32)
+    (test (args 1) (expect 3))
+    (benchmark "work" (args 1) (expect 3))
+    (requires (local.get 0))
+    (ensures (i32.const 1))
+    (effects pure)
+    (property $constant)
+    unreachable)
+  (generic $T (func $g (test (args) (expect 1)))))
+"#;
+    let mut reports = Vec::new();
+    for code in [
+        sample.to_owned(),
+        sample
+            .replace("expect 3", "expect 8")
+            .replace("75%", "0%")
+            .replace("effects pure", "effects read")
+            .replace('\n', "\r\n"),
+        sample.replace("unreachable", "i32.const 1"),
+        include_str!("../examples/contracts/percentage-tests.watt").to_owned(),
+        include_str!("../examples/measure/square-bench.watt").to_owned(),
+    ] {
+        put(&p, "main.watt", &code);
+        p.put("main.watt", &code);
+        let before = p.read("dev");
+        let native: serde_json::Value =
+            serde_json::from_str(&p.cli(&["review", "main.watt"], 0)).unwrap();
+        let guest: serde_json::Value =
+            serde_json::from_str(&shell(&p, &["review", "--root", "ignored", "main.watt"], 0))
+                .unwrap();
+        assert_eq!(guest, native);
+        assert_eq!(p.read("dev"), before);
+        reports.push(guest);
+    }
+    assert_eq!(reports[0]["implementation"], reports[1]["implementation"]);
+    for key in ["coverage", "tests", "contracts", "workloads"] {
+        assert_ne!(reports[0][key], reports[1][key]);
+    }
+    assert_ne!(reports[0]["implementation"], reports[2]["implementation"]);
+    for bad in [
+        "(module) ;; @coverage lines >= 9%",
+        "(interface $A) (test-suite $B (target $C))",
+        "(module (import-source))",
+        r#"(module (import-source "\ff"))"#,
+        r#"(module (data "\q"))"#,
+    ] {
+        put(&p, "main.watt", bad);
+        p.put("main.watt", bad);
+        p.cli(&["review", "main.watt"], 2);
+        shell(&p, &["review"], 2);
+    }
+    shell(&p, &["review", "--root", "a", "--root", "b"], 2);
+    shell(&p, &["review", "--json"], 2);
+}

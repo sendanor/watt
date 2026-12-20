@@ -191,6 +191,16 @@ test('MCP requires explicit host and tool grants and never accepts a remote writ
     assert.match(await p.run([...offline,'--mcp-port','8787'],2),/MCP_DENIED/);
     p.put('reply.json',[{tool:'apply_edit',arguments:{}}]);
     assert.match(await p.run([...offline,...grant,'--allow-tool','apply_edit'],2),/MCP_DENIED/);
+    for (const [tool, args] of [
+        ['query',{path:'lib.watt',symbol:5}],
+        ['query',{path:'lib.watt',compiler:'other.watt'}],
+        ['review',{path:'lib.watt',symbol:'x'}],
+        ['list_files',{path:'lib.watt'}],
+        ['query',{select:'x'}],
+    ]) {
+        p.put('reply.json',[{tool,arguments:args}]);
+        assert.match(await p.run([...offline,...grant,'--allow-tool',tool],2),/Invalid tool arguments/);
+    }
     const messages=[];
     let turns=0;
     async function reply(url,request) {
@@ -213,11 +223,21 @@ test('MCP requires explicit host and tool grants and never accepts a remote writ
             {headers:{'Mcp-Session-Id':'session-id'}});
         assert.equal(request.headers['Mcp-Session-Id'],'session-id');
         if (msg.method==='notifications/initialized') return new Response(null,{status:202});
-        assert.deepEqual(msg.params,{name:'read_source',arguments:action.arguments});
+        assert.deepEqual(msg.params,{name:action.tool,arguments:action.arguments});
         return Response.json({id:2,result:{structuredContent:{text:add}}});
     }
     assert.match(await p.run([...online,...grant],0,reply),/MCP read_source/);
     assert.deepEqual(messages,['initialize','notifications/initialized','tools/call','DELETE']);
+    for (const [name,args] of [
+        ['query',{path:'lib.watt',symbol:'add'}],
+        ['review',{path:'lib.watt'}],
+        ['list_files',{}],
+    ]) {
+        turns=0;
+        action.tool=name;
+        action.arguments=args;
+        assert.match(await p.run([...online,...grant,'--allow-tool',name],0,reply),new RegExp('MCP '+name));
+    }
 });
 
 test('a concurrent editor wins even if the draft passes',async t=>{

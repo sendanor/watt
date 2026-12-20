@@ -77,8 +77,8 @@
   (data (i32.const 6850) "cov0.wasm\00")
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
-  ;; Reserve 4600..5999 for help before the child argument vector.
-  (data (i32.const 4600) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--format json|source]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  ;; Reserve 28000..29999 for help before the child argument vector.
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  index [FILE...] | library\0a  explain [FILE] [--lines N-M] [--question TEXT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -103,6 +103,8 @@
   (data (i32.const 18270) "--symbol\00")
   (data (i32.const 18280) ":doc\00")
   (data (i32.const 18290) "--select\00")
+  (data (i32.const 18300) "review\00")
+  (data (i32.const 18310) "--root\00")
   (global $compiler (mut i32) (i32.const 4200))
   (global $extra (mut i32) (i32.const 0))
   (global $compile-mode (mut i32) (i32.const 0))
@@ -386,8 +388,8 @@
     "disk create\00\00"
     "disk put\00\00"
     "disk snapshot\00\00"
-    "query\00 [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query add.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
-    "review\00\00"
+    "query\00 [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
+    "review\00 [FILE] [--root DIR]\0a\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
     "patch\00\00"
     "tool\00\00"
     "expand\00\00"
@@ -490,7 +492,7 @@
             (local.set $args (i32.add (local.get $args) (i32.const 4))))
           (else (local.set $show (call $help_flag (local.get $count) (local.get $args)))))))
     (if (i32.eqz (local.get $count))
-      (then (call $message (i32.const 1) (i32.const 4600)) (return (i32.const 1))))
+      (then (call $message (i32.const 1) (i32.const 28000)) (return (i32.const 1))))
     (local.set $name (i32.load (local.get $args)))
     (if (i32.and (call $same (local.get $name) (i32.const 11900)) (i32.gt_u (local.get $count) (i32.const 1)))
       (then
@@ -531,6 +533,7 @@
     (local $file i32) (local $arg i32) (local $n i32) (local $validate i32) (local $flags i32) (local $format i32) (local $bit i32)
     (local.set $validate (i32.eqz (i32.or (call $same (local.get $command) (i32.const 6720))
           (call $same (local.get $command) (i32.const 18260)))))
+    (if (call $same (local.get $command) (i32.const 18300)) (then (local.set $validate (i32.const 0))))
     (i32.store (i32.const 18400) (i32.const 6700))
     (i32.store (i32.const 18404) (local.get $command))
     (local.set $n (i32.const 3))
@@ -547,6 +550,7 @@
               (local.set $bit (i32.add (call $same (local.get $arg) (i32.const 6804))
                   (i32.mul (i32.const 2) (call $same (local.get $arg) (i32.const 18270)))))
               (if (call $same (local.get $arg) (i32.const 18290)) (then (local.set $bit (i32.const 4))))
+              (if (call $same (local.get $arg) (i32.const 18310)) (then (local.set $bit (i32.const 8))))
               (if (local.get $bit)
                 (then
                   (if (i32.or (i32.and (local.get $format) (local.get $bit))
@@ -731,7 +735,7 @@
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
     (if (i32.or (i32.or (call $same (local.get $command) (i32.const 6720)) (call $same (local.get $command) (i32.const 18260)))
         (i32.or (call $same (local.get $command) (i32.const 6730))
-          (call $same (local.get $command) (i32.const 6800))))
+          (i32.or (call $same (local.get $command) (i32.const 6800)) (call $same (local.get $command) (i32.const 18300)))))
       (then
         (call $source_command (local.get $command) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands))
         (return)))

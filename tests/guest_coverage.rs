@@ -761,7 +761,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["fmt", "--check"], "", 0)?;
             run(&["lint", "a", "b"], "", 2)?;
             run(&["lint", "--strict", "--style", "--strict"], "", 2)?;
-            run(&["review", "x"], "", 2)?;
+            run(&["patch", "x"], "", 2)?;
+            run(&["review", "x"], "", 0)?;
+            run(&["review", "--root", "src", "x"], "", 0)?;
+            run(&["review", "x", "--root", "one", "--root", "two"], "", 2)?;
             run(&["query", "x"], "", 0)?;
             run(
                 &[
@@ -855,6 +858,44 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 run(&["orgs"], bad, 2)?;
             }
         } else if name == "source.watt" {
+            let file = dir.0.join("example");
+            let rules = r#";; @coverageX
+  ;; @coverage lines >= 00%
+(module $m
+  (; (test) ;)
+  (import-source "a\20\u{1f355}λ" "add" (func))
+  (func (export "a") () (test) (test) (requires) (ensures) (effects) (property) (benchmark))
+  (generic $T (func $g (test))))"#;
+            fs::write(&file, rules)?;
+            let view = run(&["review", "example", "--root", "."], "", 0)?;
+            let report: serde_json::Value = serde_json::from_slice(&view)?;
+            assert_eq!(report["coverage"], 0);
+            assert_eq!(report["dependencies"][0], "a 🍕λ");
+            assert_eq!(report["tests"].as_array().unwrap().len(), 4);
+            assert_eq!(report["contracts"].as_array().unwrap().len(), 3);
+            assert_eq!(report["workloads"].as_array().unwrap().len(), 1);
+            run(&["review", "example", "--root"], "", 2)?;
+            run(&["review", "example", "--symbol", "f"], "", 2)?;
+            for input in [
+                include_str!("../examples/contracts/percentage-tests.watt"),
+                include_str!("../examples/measure/square-bench.watt"),
+            ] {
+                fs::write(&file, input)?;
+                run(&["review", "example"], "", 0)?;
+            }
+            for bad in [
+                "(module) ;; @coverage lines >= 5%",
+                ";; @coverage lines >= 101%\n(module)",
+                ";; @coverage lines >= 1%\n;; @coverage lines >= 2%\n(module)",
+                "(interface $A)(test-suite $B (target $C))",
+                r#"(module (import-source "\ff"))"#,
+                r#"(module (import-source "\e0\80\80"))"#,
+                r#"(module (import-source "\f0\81\80\80"))"#,
+                r#"(module (data "\q"))"#,
+            ] {
+                fs::write(&file, bad)?;
+                run(&["review", "example"], "", 2)?;
+            }
             let code = r#"(module
 (; Parent (; nested ;) ;)
 (generic $id (param $T scalar)
@@ -874,7 +915,6 @@ end
 i32.const 3 i32.const 0 ;; trivia
 i32.add))"#
                 .replace('\n', "\r\n");
-            let file = dir.0.join("example");
             fs::write(&file, code)?;
             let view = run(&["lint", "example", "--json"], "", 0)?;
             assert_eq!(

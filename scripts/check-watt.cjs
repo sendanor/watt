@@ -51,6 +51,8 @@ for (const file of files) {
     assert.equal(run("run", "--wasi", "--root", ".", sourceTool, "--", ...args), run(...args), file)
   }
   const review = JSON.parse(run("review", file))
+  const guestReview = run("run", "--wasi", "--root", ".", sourceTool, "--", "review", file)
+  assert.deepEqual(JSON.parse(guestReview), review, file + " review")
   if (file === "examples/compat/bindings.watt") {
     console.log("Native import supplied by scripts/compat.sh")
     continue

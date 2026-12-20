@@ -15,6 +15,8 @@ const source = name => /\.watt?$/.test(name) && !/[\\:\x00-\x1f\x7f]/.test(name)
 const definitions = [
     ['list_files', 'List WAT and WATT source paths and the current disk revision.', 'read', []],
     ['read_source', 'Read UTF-8 source at a relative project path.', 'read', ['path']],
+    ['review', 'Inspect tests, contracts, coverage, benchmarks and dependencies without running the source.', 'read', ['path']],
+    ['query', 'Inspect source symbols and fields without compiling. Optionally select a symbol or a unique constant operand.', 'read', ['path'], ['symbol', 'select']],
     ['explain', 'Send the selected source to the configured AI for a read-only explanation. Optional lines is N or N-M (1-based, inclusive). No compilation.', 'explain', ['path'], ['lines', 'question']],
     ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts, coverage and workloads before applying.', 'write', ['path', 'revision', 'text']],
     ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
@@ -108,6 +110,28 @@ async function call(session, name, args, signal) {
         if (!publish) signal.throwIfAborted();
         return {exitStatus: result.code ?? 0, stdout: result.stdout, stderr: result.stderr.replaceAll(root, '.')};
     }
+    // The operator owns the tool. A read grant never launches a disk binary.
+    // The tool sees a single scratch file, even during a multi-file edit.
+    const inspection = join(temp, 'inspection');
+    const inspector = join(temp, 'source.wasm');
+    let ready = false;
+    async function inspect(command, text, {path, symbol, select}) {
+        if (!ready) {
+            const bootstrap = join(__dirname, '..', '..', 'bootstrap');
+            const build = await cli(['build', '--root', bootstrap, join(bootstrap, 'source.watt'), '-o', inspector]);
+            if (build.exitStatus) throw new ToolError('Cannot prepare WATT source tools.');
+            await fs.mkdir(dirname(join(inspection, path)), {recursive:true});
+            ready = true;
+        }
+        const argv = [command, path];
+        for (const [option, value] of [['--symbol',symbol], ['--select',select]]) {
+            if (value === undefined) continue;
+            if (value.includes('\0') || Buffer.byteLength(value) > 3500) throw new ToolError('Invalid query argument.');
+            argv.push(option, value);
+        }
+        await fs.writeFile(join(inspection, path), text);
+        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv]);
+    }
     try {
         await fs.mkdir(root);
         const snapshot = await cli(['disk', 'snapshot', disk], {maxBuffer: 100 << 20});
@@ -136,6 +160,11 @@ async function call(session, name, args, signal) {
         }
         const original = entries.get(path) ?? '';
         if (name === 'read_source') return {revision, path, text: original};
+        if (name === 'review' || name === 'query') {
+            const result = await inspect(name, original, args);
+            if (result.exitStatus) throw new ToolError('Cannot inspect source. Check the syntax and selector.');
+            return {revision, path, report: JSON.parse(result.stdout)};
+        }
         if (name === 'explain') return {revision, path, ...await explain(session.config, original, args, signal)};
         if (name === 'preview_edit' && revision !== args.revision) throw new ToolError('Stale revision.');
 
@@ -150,12 +179,12 @@ async function call(session, name, args, signal) {
         }
         const input = './' + path;
         if (name === 'preview_edit') {
-            const before = await cli(['review', input]);
+            const before = await inspect('review', original, args);
             await fs.mkdir(dirname(join(root, path)), {recursive:true});
             await fs.writeFile(join(root, path), args.text);
             const check = await cli(['check', input]);
             if (check.exitStatus) return check;
-            const after = await cli(['review', input]);
+            const after = await inspect('review', args.text, args);
             if (after.exitStatus) return after;
             const previous = before.exitStatus ? {tests: [], contracts: [], coverage: null, workloads: []} : JSON.parse(before.stdout);
             const current = JSON.parse(after.stdout);

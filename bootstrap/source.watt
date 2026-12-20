@@ -53,7 +53,7 @@
   (data (i32.const 4270) "i32.add\00")
   (data (i32.const 4280) "module\00")
   (data (i32.const 4290) "import\00")
-  (data (i32.const 4300) "Invalid source tool arguments. Use fmt, lint, doc or query. See help for options.\0a\00")
+  (data (i32.const 4300) "Invalid source tool arguments. Use fmt, lint, doc, query or review. See help for options.\0a\00")
   (data (i32.const 4400) "Cannot read or write source.\0a\00")
   (data (i32.const 4450) "Source tool capacity exceeded.\0a\00")
   (data (i32.const 4500) "Invalid or incomplete source.\0a\00")
@@ -261,11 +261,25 @@
     (if (i32.ne (local.get $size) (call $length (local.get $key))) (then (return (i32.const 0))))
     (call $equal (local.get $start) (local.get $key) (local.get $size)))
 
+  (global $reviewing (mut i32) (i32.const 0))
+
+  ;; Review validates escapes during scanning. Only import paths need
+  ;; decoded text. Bytes 57480..57483 hold a discarded Unicode scalar.
   ;; Parentheses and semicolons inside a string do not delimit tokens.
   (func $quoted (local $c i32)
     (loop $more
       (local.set $c (call $take))
-      (if (i32.eq (local.get $c) (i32.const 92)) (then (drop (call $take))))
+      (if (global.get $reviewing)
+        (then
+          (call $reject (i32.or (i32.lt_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 127))) (i32.const 4500))))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then
+          (if (global.get $reviewing)
+            (then
+              (if (i32.eq (call $peek) (i32.const 117))
+                (then (drop (call $unicode (i32.const 57480))))
+                (else (drop (call $escape)))))
+            (else (drop (call $take))))))
       (br_if $more (i32.ne (local.get $c) (i32.const 34)))))
 
   ;; Consume nested (; ... ;) comments without using the call stack.
@@ -480,10 +494,7 @@
     (loop $more
       (if (i32.lt_u (local.get $p) (call $after (local.get $form)))
         (then
-          (if (i32.eq (call $initial (local.get $p)) (i32.const 40))
-            (then
-              (if (call $is (call $next (local.get $p)) (local.get $key))
-                (then (return (local.get $p))))))
+          (if (call $form (local.get $p) (local.get $key)) (then (return (local.get $p))))
           (local.set $p (call $after (local.get $p)))
           (br $more))))
     i32.const 0)
@@ -1375,7 +1386,10 @@
     (if (i32.eqz (global.get $format)) (then (call $record (local.get $start) (local.get $kind))))
     (if (i32.eq (local.get $kind) (i32.const 41))
       (then
-        (call $reject (global.get $head) (i32.const 4500))
+        ;; An empty nested list is syntax the reviewer may inspect even
+        ;; if the compiler would reject the declaration.
+        (if (i32.or (i32.eqz (global.get $reviewing)) (i32.eq (global.get $frame) (i32.const 8208)))
+          (then (call $reject (global.get $head) (i32.const 4500))))
         (call $reject (i32.eq (global.get $frame) (i32.const 8192)) (i32.const 4500))
         (if (i32.eq (global.get $frame) (global.get $function)) (then (call $finish)))
         (global.set $indent (i32.load (global.get $frame)))
@@ -1766,6 +1780,7 @@
   ;; Match only a nonempty form with the requested head.
   (func $form (param $p i32) (param $head i32) (result i32)
     (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return (i32.const 0))))
+    (if (i32.eq (call $next (local.get $p)) (call $after (local.get $p))) (then (return (i32.const 0))))
     (call $is (call $next (local.get $p)) (local.get $head)))
 
   ;; Walk every group in the effective signature. A type use supplies
@@ -2300,6 +2315,251 @@
     (call $put (i32.const 55682))
     (call $send (i32.const 1) (i32.const 12582912) (i32.sub (global.get $write_at) (i32.const 12582912))))
 
+  ;; Review works on the parsed source alone. Offsets into the syntax
+  ;; table stay valid until all four report sections have been emitted.
+  (data (i32.const 57100) "review\00")
+  (data (i32.const 57110) "--root\00")
+  (data (i32.const 57120) "target\00")
+  (data (i32.const 57130) "benchmark\00")
+  (data (i32.const 57140) "requires\00")
+  (data (i32.const 57150) "ensures\00")
+  (data (i32.const 57160) "effects\00")
+  (data (i32.const 57170) "@coverage\00")
+  (data (i32.const 57180) "lines\00")
+  (data (i32.const 57190) ">=\00")
+  (data (i32.const 57200) "Invalid or duplicate @coverage lines >= N% directive.\0a\00")
+  (data (i32.const 57260) "Expected a named suite targeting its interface.\0a\00")
+  (data (i32.const 57320) "{\22contracts\22:[\00")
+  (data (i32.const 57340) "],\22coverage\22:\00")
+  (data (i32.const 57360) "null\00")
+  (data (i32.const 57370) ",\22dependencies\22:[\00")
+  (data (i32.const 57400) "],\22implementation\22:\22\00")
+  (data (i32.const 57430) "\22,\22tests\22:[\00")
+  (data (i32.const 57450) "],\22workloads\22:[\00")
+
+  ;; Return the raw $identifier or zero for an anonymous declaration.
+  (func $identifier (param $p i32) (result i32) (local $id i32)
+    (local.set $id (i32.add (local.get $p) (i32.const 32)))
+    (if (i32.lt_u (local.get $id) (call $after (local.get $p)))
+      (then (if (i32.eq (call $initial (local.get $id)) (i32.const 36)) (then (return (local.get $id))))))
+    i32.const 0)
+
+  ;; A standalone suite must name its interface in the first declaration.
+  (func $review_suite (local $s i32) (local $t i32) (local $id i32)
+    (local.set $s (call $after (global.get $output)))
+    (if (i32.eq (local.get $s) (global.get $free)) (then (return)))
+    (local.set $id (call $identifier (global.get $output)))
+    (call $reject (i32.or (i32.eqz (local.get $id)) (i32.eqz (call $identifier (local.get $s)))) (i32.const 57260))
+    (local.set $t (i32.add (local.get $s) (i32.const 48)))
+    (call $reject (i32.ge_u (local.get $t) (call $after (local.get $s))) (i32.const 57260))
+    (call $reject (i32.eqz (call $form (local.get $t) (i32.const 57120))) (i32.const 57260))
+    (call $reject (i32.ne (call $after (local.get $t)) (i32.add (local.get $t) (i32.const 48))) (i32.const 57260))
+    (call $reject (i32.eqz (call $same_name (local.get $id) (i32.add (local.get $t) (i32.const 32)))) (i32.const 57260)))
+
+  ;; Preserve the distinction between an explicit zero and no minimum.
+  (global $minimum (mut i32) (i32.const -1))
+
+  ;; Match a complete word in a line comment and advance to its argument.
+  (func $rule_word (param $p i32) (param $end i32) (param $key i32) (result i32) (local $q i32)
+    (local.set $q (call $until (local.get $p) (local.get $end) (i32.const 0)))
+    (call $reject (i32.eqz (call $matches (local.get $p) (local.get $q) (local.get $key))) (i32.const 57200))
+    (call $skip_space (local.get $q) (local.get $end)))
+
+  ;; Inspect only complete line comments, including ones inside a test.
+  (func $coverage_comment (param $start i32) (param $end i32)
+    (local $p i32) (local $q i32) (local $n i32) (local $d i32)
+    (if (i32.ne (i32.load8_u (local.get $start)) (i32.const 59)) (then (return)))
+    (local.set $p (call $skip_space (i32.add (local.get $start) (i32.const 2)) (local.get $end)))
+    (local.set $q (call $until (local.get $p) (local.get $end) (i32.const 0)))
+    (if (i32.eqz (call $matches (local.get $p) (local.get $q) (i32.const 57170))) (then (return)))
+    (call $reject (i32.ne (global.get $minimum) (i32.const -1)) (i32.const 57200))
+    (local.set $p (local.get $start))
+    (block $line_start
+      (loop $back
+        (br_if $line_start (i32.eq (local.get $p) (global.get $input)))
+        (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+        (br_if $line_start (i32.eq (i32.load8_u (local.get $p)) (i32.const 10)))
+        (call $reject (i32.eqz (call $space (i32.load8_u (local.get $p)))) (i32.const 57200))
+        (br $back)))
+    (local.set $p (call $skip_space (local.get $q) (local.get $end)))
+    (local.set $p (call $rule_word (local.get $p) (local.get $end) (i32.const 57180)))
+    (local.set $p (call $rule_word (local.get $p) (local.get $end) (i32.const 57190)))
+    (loop $digits
+      (call $reject (i32.ge_u (local.get $p) (local.get $end)) (i32.const 57200))
+      (local.set $d (i32.sub (i32.load8_u (local.get $p)) (i32.const 48)))
+      (call $reject (i32.gt_u (local.get $d) (i32.const 9)) (i32.const 57200))
+      (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (local.get $d)))
+      (call $reject (i32.gt_u (local.get $n) (i32.const 100)) (i32.const 57200))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $digits (i32.ne (i32.load8_u (local.get $p)) (i32.const 37))))
+    (call $reject (i32.ne (call $skip_space (i32.add (local.get $p) (i32.const 1)) (local.get $end)) (local.get $end)) (i32.const 57200))
+    (global.set $minimum (local.get $n)))
+
+  ;; Test strings are raw syntax. An import path, by contrast, must
+  ;; decode to a UTF-8 string even when written with byte escapes.
+  (func $utf8 (param $p i32) (param $end i32) (local $c i32) (local $n i32) (local $b i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        (local.set $c (i32.load8_u (local.get $p)))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br_if $more (i32.lt_u (local.get $c) (i32.const 128)))
+        (call $reject (i32.gt_u (i32.sub (local.get $c) (i32.const 194)) (i32.const 50)) (i32.const 4500))
+        (local.set $n (i32.add (i32.const 1) (i32.add (i32.ge_u (local.get $c) (i32.const 224)) (i32.ge_u (local.get $c) (i32.const 240)))))
+        (call $reject (i32.gt_u (i32.add (local.get $p) (local.get $n)) (local.get $end)) (i32.const 4500))
+        (local.set $b (i32.load8_u (local.get $p)))
+        (call $reject (i32.or (i32.and (i32.eq (local.get $c) (i32.const 224)) (i32.lt_u (local.get $b) (i32.const 160)))
+            (i32.and (i32.eq (local.get $c) (i32.const 237)) (i32.ge_u (local.get $b) (i32.const 160)))) (i32.const 4500))
+        (call $reject (i32.or (i32.and (i32.eq (local.get $c) (i32.const 240)) (i32.lt_u (local.get $b) (i32.const 144)))
+            (i32.and (i32.eq (local.get $c) (i32.const 244)) (i32.ge_u (local.get $b) (i32.const 144)))) (i32.const 4500))
+        (loop $tail
+          (call $reject (i32.ne (i32.and (i32.load8_u (local.get $p)) (i32.const 192)) (i32.const 128)) (i32.const 4500))
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (br_if $tail (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        (br $more))))
+
+  ;; Decode just the import string. Never open or compile the dependency.
+  (func $dependency (param $p i32) (local $saved i32) (local $id i32)
+    (local.set $id (i32.add (local.get $p) (i32.const 32)))
+    (call $reject (i32.ge_u (local.get $id) (call $after (local.get $p))) (i32.const 4500))
+    (local.set $saved (global.get $names))
+    (call $export_name (local.get $id))
+    (call $reject (i32.ne (global.get $cursor) (i32.add (i32.load (local.get $id)) (call $width (local.get $id)))) (i32.const 4500))
+    (call $utf8 (local.get $saved) (global.get $names))
+    (call $string (local.get $saved) (i32.sub (global.get $names) (local.get $saved)))
+    (global.set $names (local.get $saved)))
+
+  ;; Each list belongs to at most one section. Properties are tests.
+  ;; The syntax of the parent decides whether a list is a declaration.
+  (func $section (param $p i32) (param $in_func i32) (result i32) (local $head i32)
+    (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return (i32.const 0))))
+    (local.set $head (call $next (local.get $p)))
+    (if (i32.eq (local.get $head) (call $after (local.get $p))) (then (return (i32.const 0))))
+    (if (call $is (local.get $head) (i32.const 4230)) (then (return (i32.const 57430))))
+    (if (call $is (local.get $head) (i32.const 57130)) (then (return (i32.const 57450))))
+    (if (local.get $in_func)
+      (then
+        (if (call $is (local.get $head) (i32.const 4240)) (then (return (i32.const 57430))))
+        (if (i32.or (call $is (local.get $head) (i32.const 57140))
+            (i32.or (call $is (local.get $head) (i32.const 57150)) (call $is (local.get $head) (i32.const 57160))))
+          (then (return (i32.const 57320)))))
+      (else (if (call $is (local.get $head) (i32.const 5210)) (then (return (i32.const 57370))))))
+    i32.const 0)
+
+  ;; A function owner includes its member index, name and inline exports.
+  ;; A standalone check has only the suite name.
+  (func $owner (param $decl i32) (param $index i32) (local $p i32)
+    (call $put (i32.const 55071))
+    (if (local.get $index)
+      (then
+        (call $number (local.get $index))
+        (call $put (i32.const 55069))
+        (call $put (i32.const 55071))))
+    (if (local.tee $p (call $identifier (local.get $decl)))
+      (then (call $node_text (local.get $p)))
+      (else (call $put (i32.const 55073))))
+    (if (local.get $index)
+      (then
+        (local.set $p (call $next (local.get $decl)))
+        (loop $exports
+          (if (call $form (local.get $p) (i32.const 4220))
+            (then (call $put (i32.const 55069)) (call $node_text (local.get $p))))
+          (local.set $p (call $after (local.get $p)))
+          (br_if $exports (i32.lt_u (local.get $p) (call $after (local.get $decl)))))
+        (call $put (i32.const 55076))))
+    (call $put (i32.const 55069)))
+
+  ;; Walk one level at a time. Only direct children of the module, suite
+  ;; or function can be rules. Save the raw text before blanking it in
+  ;; private memory. The syntax table retains the original sibling links.
+  (func $entries (param $decl i32) (param $index i32) (param $key i32)
+    (local $p i32) (local $f i32) (local $i i32) (local $first i32) (local $length i32)
+    (local.set $p (call $next (local.get $decl)))
+    (loop $more
+      (if (i32.eq (call $section (local.get $p) (local.get $index)) (local.get $key))
+        (then
+          (if (global.get $fields) (then (call $put (i32.const 55069))))
+          (global.set $fields (i32.const 1))
+          (if (i32.eq (local.get $key) (i32.const 57370))
+            (then (call $dependency (local.get $p)))
+            (else
+              ;; Reuse the prefix for many tests in the same function.
+              (if (local.get $first)
+                (then (call $raw (local.get $first) (local.get $length)))
+                (else
+                  (local.set $first (global.get $write_at))
+                  (call $owner (local.get $decl) (local.get $index))
+                  (local.set $length (i32.sub (global.get $write_at) (local.get $first)))))
+              (call $node_text (local.get $p))
+              (call $put (i32.const 55076))
+              (memory.fill (i32.load (local.get $p)) (i32.const 32) (call $width (local.get $p))))))
+        (else
+          (if (i32.and (i32.eqz (local.get $index)) (i32.ne (local.get $key) (i32.const 57370)))
+            (then
+              (local.set $f (select (local.get $p) (i32.const 0) (call $form (local.get $p) (i32.const 4200))))
+              (if (call $form (local.get $p) (i32.const 4210))
+                (then (local.set $f (call $child (local.get $p) (i32.const 4200)))))
+              (if (local.get $f) (then (call $entries (local.get $f) (local.get $i) (local.get $key))))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (local.set $p (call $after (local.get $p)))
+      (br_if $more (i32.lt_u (local.get $p) (call $after (local.get $decl))))))
+
+  ;; Keep each array in source order across both roots of a suite.
+  (func $group (param $key i32) (local $root_node i32)
+    (call $put (local.get $key))
+    (global.set $fields (i32.const 0))
+    (local.set $root_node (global.get $output))
+    (loop $more
+      (call $entries (local.get $root_node) (i32.const 0) (local.get $key))
+      (local.set $root_node (call $after (local.get $root_node)))
+      (br_if $more (i32.lt_u (local.get $root_node) (global.get $free)))))
+
+  ;; The tree is now disposable. Pages 66..191 fit the 4 MiB source,
+  ;; eight bytes per token (at most two tokens per record) and padding.
+  ;; Lengths are little-endian u64 values, as in the native review.
+  (func $implementation (param $dest i32) (local $p i32) (local $start i32) (local $n i32)
+    (local.set $p (global.get $output))
+    (global.set $cursor (global.get $input))
+    (block $done
+      (loop $more
+        (call $trivia)
+        (br_if $done (i32.eq (global.get $cursor) (global.get $end)))
+        (local.set $start (global.get $cursor))
+        (br_if $more (i32.eq (call $token) (i32.const 59)))
+        (local.set $n (i32.sub (global.get $cursor) (local.get $start)))
+        (i64.store (local.get $p) (i64.extend_i32_u (local.get $n)))
+        (local.set $p (i32.add (local.get $p) (i32.const 8)))
+        (memory.copy (local.get $p) (local.get $start) (local.get $n))
+        (local.set $p (i32.add (local.get $p) (local.get $n)))
+        (br $more)))
+    (call $digest (global.get $output) (i32.sub (local.get $p) (global.get $output)) (local.get $dest)))
+
+  ;; Reserve the implementation field until all acceptance rules have
+  ;; been removed. Publish the entire report only after validation.
+  (func $review (local $p i32) (local $dest i32)
+    (call $review_suite)
+    (local.set $p (i32.const 8519680))
+    (loop $comments
+      (if (i32.lt_u (local.get $p) (global.get $comments))
+        (then
+          (call $coverage_comment (i32.load (local.get $p)) (i32.load offset=4 (local.get $p)))
+          (local.set $p (call $next (local.get $p)))
+          (br $comments))))
+    (call $group (i32.const 57320))
+    (call $put (i32.const 57340))
+    (if (i32.eq (global.get $minimum) (i32.const -1))
+      (then (call $put (i32.const 57360)))
+      (else (call $number (global.get $minimum))))
+    (call $group (i32.const 57370))
+    (call $put (i32.const 57400))
+    (local.set $dest (global.get $write_at))
+    (call $raw (i32.const 50900) (i32.const 64))
+    (call $group (i32.const 57430))
+    (call $group (i32.const 57450))
+    (call $put (i32.const 55682))
+    (call $implementation (local.get $dest))
+    (call $send (i32.const 1) (i32.const 12582912) (i32.sub (global.get $write_at) (i32.const 12582912))))
+
   ;; The host normalizes the source path. Options occupy the remaining
   ;; argument slots. Duplicate and incompatible options fail before I/O.
   (func (export "_start") (local $count i32) (local $i i32) (local $arg i32)
@@ -2310,6 +2570,19 @@
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 57100))
+      (then
+        ;; As in C0, --root cannot affect a review. No imports are opened.
+        (if (i32.ne (local.get $count) (i32.const 3))
+          (then
+            (call $reject (i32.ne (local.get $count) (i32.const 5)) (i32.const 4300))
+            (call $reject (i32.eqz (call $option (i32.load (i32.const 268)) (i32.const 57110))) (i32.const 4300))))
+        (call $load)
+        (global.set $reviewing (i32.const 1))
+        (call $utf8 (global.get $input) (global.get $end))
+        (call $scan)
+        (call $review)
+        (return)))
     (global.set $format (call $option (i32.load (i32.const 260)) (i32.const 4096)))
     (global.set $repl (call $option (i32.load (i32.const 260)) (i32.const 51100)))
     (global.set $query (i32.or (global.get $repl) (call $option (i32.load (i32.const 260)) (i32.const 51000))))

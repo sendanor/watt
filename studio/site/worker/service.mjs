@@ -17,6 +17,12 @@ const revision = {
 const tools = [
   ["list_files", "List files, directories and the current revision of your WATT Studio disk.", {}],
   ["read_source", "Read one WATT source file and the disk revision.", { path }],
+  ["review", "Inspect tests, contracts, coverage, benchmarks and dependencies without running the source.", { path }],
+  [
+    "query",
+    "Inspect source symbols and fields without compiling. Optionally select a symbol or a unique constant operand.",
+    { path, symbol: { type: "string" }, select: { type: "string" } },
+  ],
   [
     "write_source",
     "Create or replace one source file at the expected revision. Read the file before replacing it.",
@@ -49,7 +55,7 @@ const tools = [
   inputSchema: {
     type: "object",
     properties,
-    required: Object.keys(properties).filter((k) => k !== "call" && k !== "compiler" && k !== "suite" && k !== "coverage"),
+    required: Object.keys(properties).filter((k) => !["call", "compiler", "suite", "coverage", "symbol", "select"].includes(k)),
     additionalProperties: false,
   },
   annotations: {
@@ -69,7 +75,7 @@ const message = (e) =>
   e instanceof DiskError ? e.message : "Operation failed. Check your settings and try again.";
 
 const capped = () => json({ error: "Request limit reached. Try again later." }, 429);
-const compute = (name) => ["build", "check", "run", "test", "repl"].includes(name);
+const compute = (name) => ["build", "check", "run", "test", "repl", "review", "query"].includes(name);
 async function mcp(body, env, owner, modules, writable) {
   const { id, method, params } = body;
   const respond = (result) => json({ jsonrpc: "2.0", id, result });

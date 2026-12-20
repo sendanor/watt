@@ -59,6 +59,8 @@ Use `fmt main.watt` to preview a change. Check it with `fmt main.watt --check` o
 
 Run `query main.watt --symbol square` for a JSON snapshot of the starter function. Try `repl :doc (module (func $draft (export "try me")))` to inspect a one-line draft without saving. The [source tool](../bootstrap/source-tools.md#preview-a-precise-change) can also locate a specific operand with `query --select`. Rebuild older local tools from updated shell and source files to use these commands.
 
+Run [`review main.watt`](../bootstrap/source-tools.md#review-test-changes) to inspect a file before running it. The JSON separates the tests, contracts, benchmarks and coverage threshold from the implementation digest. You can review a file with missing imports or inspect an independent suite.
+
 Run `doc` to read the open file’s documentation or `doc --format tasks` to list tasks with line and column numbers. Use `doc --json` or `lint --json` to include source locations and diagnostics in one report. Run `lint --strict` to check parameter and return annotations, unused named locals and redundant additions. Use `lint --style main.watt` to include functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.
 
 The local host can launch WASI children from a mounted disk. Studio runs bundled commands directly and custom tools inside a bounded interpreter. The editor, public catalog bytes and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
@@ -67,13 +69,15 @@ The local host can launch WASI children from a mounted disk. Studio runs bundled
 
 1. Select **Library → Copy WATT toolchain**. Edit and save the five sources under `watt/bootstrap`. [Try a compiler for one command](../docs/develop-toolchain.md) before changing the profile.
 2. Open **Settings → WATT toolset → Use a local toolset**. Review the folder and choose **Build and activate**. The bundled compiler builds all five tools. A failed build, failed startup check, stale revision or full disk leaves the previous selection intact.
-3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its toolset allowance. A byte-identical compiler artifact and pinned compiler share one copy within the saved disk revision. Editing or deleting the artifact leaves the selected compiler unchanged. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
+3. Look for **Local tools** in the footer. The binaries are pinned to this disk and count toward its toolset allowance. Identical Wasm artifacts can share storage within one saved disk revision. Studio restores at most 128 KiB from duplicate references. Each path still counts toward the file limit and can be changed independently. A pinned compiler can also reference an identical saved artifact. Editing or deleting the artifact leaves the selected compiler unchanged. Rebuild explicitly after edits. Use **Restore bundled tools** at any time, including after a shell failure.
 
 The profile covers the library command, shell, file tools, formatter, linter, documentation generator and compiler used for editor builds, runs, tests and MCP compilation. The bundled shell independently checks the exact launch sequence. A custom shell can change help and output. New host actions or different argument lists require a trusted host update. The REPL and AI draft checks retain the bundled compiler. The settings and provider controls remain on the host.
 
 Older profiles keep their original two compiler calls until you update both `compiler.watt` and `shell.watt` and reactivate the toolset. The startup check requires the [paired test command](../bootstrap/README.md#guest-commands) for new profiles. An incompatible update leaves the previous selection intact.
 
 Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler, library command and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. This is separate from the smaller limits on scalar programs.
+
+MCP clients with read access can call `review` with `{"path":"main.watt"}` or `query` with `{"path":"main.watt","symbol":"square"}`. The optional `select` string locates one constant operand. Results include the disk revision, path and a `report` object. These calls use the bundled WATT source tool on one file. They never run a user program, profile tool or AI request.
 
 MCP clients can call `test` with `{"path":"add.watt","suite":"watt/examples/agent/checks.watt"}` after installing the example. Add `"coverage":true` to measure the implementation. The suite is an optional read-only input on the caller's disk. Both paths are relative to `/home`. Rebuild older pinned toolsets with current sources to use this option.
 

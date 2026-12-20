@@ -67,6 +67,7 @@ Type `help` in either shell for an overview, `help run` or `run -h` for one comm
 watt fmt main.watt --check
 watt doc main.watt
 watt query main.watt --symbol square
+watt review main.watt
 watt lint main.watt --strict
 watt lint main.watt --style
 watt test main.watt
@@ -75,6 +76,8 @@ watt test main.watt
 Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Read a function’s comments with `doc main.watt` or list outstanding tasks with `doc main.watt --format tasks`. In Studio, omit the filename to use the open file.
 
 Use `query main.watt --symbol square` to inspect the function’s signature, tests and source locations as JSON. Try `repl :doc (module (func $price (result i32) i32.const 5))` to inspect a draft without saving it. See [source queries](bootstrap/source-tools.md#preview-a-precise-change) for selecting a single operand.
+
+Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to see the tests, contracts, coverage minimum and benchmarks without running the program. The local MCP server and Studio also offer `query` and `review` to agents with read access.
 
 Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests.
 

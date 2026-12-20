@@ -283,7 +283,8 @@ For numeric or doc fields prefer {"edits":[{"id":"...","old":"...","value":"..."
 An inline test inside a function looks like (test (args 2 3) (expect 5)).
 Use (import-source "relative.watt" "name" (func $name (param i32) (result i32))) for local calls.
 No host imports. For approved tools only send {"tool":"read_source","arguments":{"path":"name.watt"}}
-or {"tool":"list_files","arguments":{}}. Never ask for secrets or changes to host permissions.`;
+or {"tool":"list_files","arguments":{}}. When granted, review takes a path and query takes
+a path and optional symbol or select strings. Never ask for secrets or changes to host permissions.`;
 
 function selectProvider(o,env) {
     const provider=o.provider ?? (o.mock ? 'mock' : o.openai ? 'openai' : undefined);
@@ -328,9 +329,13 @@ async function proposal(config,host,input) {
 async function tool(o,host,action) {
     const port=o['mcp-port'], name=action.tool, args=action.arguments;
     assert(port>0 && port<=65535 && o['allow-tool'].includes(name)
-        && ['list_files','read_source'].includes(name),'MCP_DENIED');
-    assert(args && Object.keys(args).length===(name==='list_files'?0:1)
-        && (name!=='read_source'||typeof args.path==='string'),'Invalid tool arguments');
+        && ['list_files','read_source','review','query'].includes(name),'MCP_DENIED');
+    const keys = name==='query' ? ['path','symbol','select'] : ['path'];
+    assert(args && typeof args==='object' && !Array.isArray(args)
+        && (name==='list_files' ? !Object.keys(args).length :
+            Object.hasOwn(args,'path') && Object.entries(args).every(([key,value]) =>
+                keys.includes(key) && typeof value==='string' && !value.includes('\0'))),
+        'Invalid tool arguments');
     return mcp(host,port,name,args);
 }
 
@@ -356,7 +361,7 @@ async function mcp(host,port,name,args) {
 }
 
 // Only an explicit user command may request a paid explanation. Generated
-// actions still go through the two-tool allowlist in tool().
+// actions still go through the read-only allowlist in tool().
 async function explain(argv,host) {
     const {values,positionals}=parseArgs({args:argv,allowPositionals:true,options:{
         'mcp-port':{type:'string'},lines:{type:'string'},question:{type:'string'},json:{type:'boolean'}

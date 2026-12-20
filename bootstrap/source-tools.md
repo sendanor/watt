@@ -129,7 +129,7 @@ After [building C0](seed.md#build-c0), run this command from the checkout with G
 node scripts/check-watt.cjs
 ```
 
-The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It compares the parsed JSON from both implementations of `query`, `doc` and `lint` for each tracked file, checks both formatters and linters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
+The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It compares the parsed JSON from both implementations of `query`, `review`, `doc` and `lint` for each tracked file, checks both formatters and linters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
 
 The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. Typed examples run without line probes. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
 
@@ -180,4 +180,16 @@ C0 expands these forms automatically. To compile them directly with C3, pass the
 
 ## Review test changes
 
-Run `watt review FILE` to print the test and property declarations, contract clauses and coverage minimum as JSON. This parses the source without running the target. The [MCP server](mcp.md) compares these groups when previewing an edit.
+Run `watt review FILE` in the native CLI, the virtual shell or Studio. The JSON report lists tests, properties, contract clauses, benchmarks, source dependencies and the required coverage percentage. The command parses one file without opening imports, compiling the program or running tests. It also accepts standalone test and benchmark suites.
+
+Try this in the Studio terminal from `/home`.
+
+```text
+library install watt/examples/measure
+review watt/examples/measure/square.watt
+review watt/examples/measure/square-bench.watt
+```
+
+The first report has one test and two benchmarks. The second has the two benchmarks in a separate suite. Edit an expectation and run the first review again. Look for a change in `tests` or `workloads`. The `implementation` field should stay the same. Change `i32.mul` to `i32.add` and the implementation digest changes too.
+
+The digest covers the remaining source tokens after removing checks, workloads, whitespace and comments. Each token carries its UTF-8 byte length as a little-endian 64-bit prefix. An import path contributes to the digest, but edits inside an imported file require reviewing that file separately. Use the `revision` from `query` to detect any change to the original bytes. Review does not establish that the module is valid or that the tests pass.

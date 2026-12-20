@@ -66,7 +66,7 @@ async function stdio(t, disk, ...options) {
 test('stdio client repairs a linked library and reopens its saved project', async t => {
     const {disk} = project(t, true);
     const {call, child, request} = await stdio(t, disk, '--write','--execute');
-    assert.equal((await request(message(3,'tools/list'))).result.tools.length,8);
+    assert.equal((await request(message(3,'tools/list'))).result.tools.length,10);
     const {paths,revision} = await call('list_files');
     assert.deepEqual(paths,[lib,main]);
     const entry = await call('read_source',{path:main});
@@ -105,10 +105,36 @@ test('stdio client repairs a linked library and reopens its saved project', asyn
     await reopened.call('get_artifact',{artifact},true);
 });
 
+test('read-only WATT inspection ignores project tools and does not compile imports', async t => {
+    const {disk,cli,tmp} = project(t);
+    const {call} = await stdio(t,disk);
+    const path = '-draft.watt';
+    const src = '(module (import-source "missing.watt" "dep" (func)) (func $f (export "offset") (result i32) (test (args) (expect 3)) (i32.add (i32.const 1) (i32.const 2))))';
+    const draft = join(tmp,'input');
+    fs.writeFileSync(draft,src);
+    cli('put',disk,path,draft);
+    cli('put',disk,'source.wasm',draft);
+    const saved = fs.readFileSync(disk);
+    const {revision} = await call('list_files');
+    const view = await call('review',{path});
+    assert.equal(view.revision,revision);
+    assert.deepEqual(view.report.dependencies,['missing.watt']);
+    assert.equal(view.report.tests.length,1);
+    const select = '(select (export "offset") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))';
+    const selected = await call('query',{path,symbol:'f',select});
+    assert.equal(selected.report.node.id,'f/code/const/1');
+    assert.equal(selected.report.node.value,'2');
+    assert.equal((await call('query',{path:main})).report.file,main);
+    assert.match(await call('query',{path,symbol:'missing'},true),/Cannot inspect/);
+    assert.match(await call('query',{path,symbol:'f\0x'},true),/Invalid/);
+    assert.match(await call('review',{path,compiler:lib},true),/Invalid/);
+    assert.deepEqual(fs.readFileSync(disk),saved);
+});
+
 test('scopes, review, stale writes and cancellation preserve disk bytes', async t => {
     const {disk,cli,tmp} = project(t);
     const reader = await stdio(t,disk);
-    assert.equal((await reader.request(message(3,'tools/list'))).result.tools.length,2);
+    assert.equal((await reader.request(message(3,'tools/list'))).result.tools.length,4);
     for (const name of ['preview_edit','apply_edit','run','test','build','get_artifact','shell']) {
         assert.match(await reader.call(name,{},true),/permission denied/);
     }
@@ -225,7 +251,7 @@ test('startup refuses missing disk and missing HTTP secret', () => {
     assert.match(start(['--version']).toString(),/watt-sandbox/);
 });
 
-test('the embedded authoring agent can read an explicitly granted disk tool', async t => {
+test('the embedded authoring agent can inspect source with explicitly granted disk tools', async t => {
     const {disk, tmp, cli} = project(t);
     const child = server(t, disk, '--http', '0');
     const [banner] = await once(child.stderr, 'data');
@@ -235,15 +261,17 @@ test('the embedded authoring agent can read an explicitly granted disk tool', as
     fs.copyFileSync('examples/agent/checks.watt', join(tmp, 'checks.watt'));
     fs.writeFileSync(join(tmp, 'steps.json'), JSON.stringify([
         {tool:'read_source', arguments:{path:lib}},
+        {tool:'review', arguments:{path:lib}},
+        {tool:'query', arguments:{path:lib,symbol:'add'}},
         {reuse:{file:'math.watt', export:'add'}},
     ]));
     const out = execFileSync(watt, ['generate', 'Reuse add', '--root', tmp, '--use', 'math.watt',
         '--suite', 'checks.watt', '--output', 'answer.watt', '--mock', 'steps.json', '--json',
-        '--mcp-port', port, '--allow-tool', 'read_source'],
+        '--mcp-port', port, '--allow-tool', 'read_source', '--allow-tool', 'review', '--allow-tool', 'query'],
         {env:{...process.env, WATT_MCP_TOKEN:token}, encoding:'utf8'});
     assert(!out.includes(token));
     const result = JSON.parse(out);
-    assert.equal(result.attempts[0].tool, 'read_source');
+    assert.deepEqual(result.attempts.slice(0,3).map(a => a.tool), ['read_source','review','query']);
     assert.equal(result.passed, true);
     assert.equal(cli('snapshot', disk), before);
 });

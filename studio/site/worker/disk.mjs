@@ -1,4 +1,4 @@
-import { compile, invoke } from "./wasm.mjs";
+import { compile, executeWasi, invoke } from "./wasm.mjs";
 import { build, buildTools, cover } from "./toolset.mjs";
 import { parent } from "./paths.mjs";
 
@@ -54,6 +54,26 @@ export function parents(path, files, directories) {
     if (!directories.includes(p)) directories.push(p);
   }
 }
+// A fixed-point build produces two identical Wasm files. Within a single
+// saved revision, keep one base64 string and direct references to it.
+// Bound the total bytes restored by references independently of file count.
+const maxRepeatedBytes = 128 * 1024;
+function storedArtifacts(artifacts) {
+  const first = new Map();
+  const stored = { ...artifacts };
+  let left = maxRepeatedBytes;
+  for (const [path, bytes] of Object.entries(artifacts)) {
+    if (!path.endsWith(".wasm")) continue;
+    const original = first.get(bytes);
+    if (!original) first.set(bytes, path);
+    else if (bytes.length > original.length + 16 && bytes.length <= left) {
+      stored[path] = { copyOf: original };
+      left -= bytes.length;
+    }
+  }
+  return stored;
+}
+
 export async function snapshot(db, owner) {
   const row = await db.prepare("SELECT revision, files FROM disks WHERE owner=?").bind(owner).first();
   if (!row) return { revision: 0, files: { ...initial }, directories: [] };
@@ -61,6 +81,23 @@ export async function snapshot(db, owner) {
   // directories on the first update, even after deleting the last file.
   const data = JSON.parse(row.files);
   if (Array.isArray(data.directories)) {
+    // Expand against the original values before any mutation. A missing
+    // file or a reference to another reference is never followed.
+    let left = maxRepeatedBytes;
+    const stored = data.artifacts ?? {};
+    const expanded = { ...stored };
+    for (const [path, item] of Object.entries(stored)) {
+      if (typeof item === "string") continue;
+      const bytes = stored[item?.copyOf];
+      check(
+        path.endsWith(".wasm") && Object.hasOwn(stored, item?.copyOf) &&
+          typeof bytes === "string" && bytes.length <= left,
+        "Invalid stored Wasm copy.",
+      );
+      expanded[path] = bytes;
+      left -= bytes.length;
+    }
+    if (data.artifacts) data.artifacts = expanded;
     // Resolve only within this owner's row, before any edit. Replacing or
     // deleting the original artifact cannot change the active compiler.
     const path = data.toolset?.compilerArtifact;
@@ -89,7 +126,7 @@ export async function commit(db, owner, { files, revision, directories, artifact
   // Reserve a separate, bounded allowance for compiled private tools.
   // Activating a snapshot must leave the same capacity for user files.
   const encoder = new TextEncoder();
-  const workspace = { files, directories, artifacts };
+  const workspace = { files, directories, artifacts: storedArtifacts(artifacts) };
   const contents = JSON.stringify(workspace);
   if (toolset) check(encoder.encode(JSON.stringify(toolset)).length <= 128 * 1024, "Toolset exceeds 128 KiB.");
   const data = toolset ? JSON.stringify({ ...workspace, toolset }) : contents;
@@ -191,6 +228,27 @@ export async function operate(env, owner, name, args, modules) {
   }
   check(exists, "File not found.");
   if (name === "read_source") return { revision, path, source: files[path] };
+  if (name === "review" || name === "query") {
+    // A read-only agent may inspect a single source, never execute a
+    // profile tool or expose the remaining disk to a replacement module.
+    const argv = ["source.wasm", name, path];
+    for (const option of ["symbol", "select"]) {
+      const value = args[option];
+      if (value === undefined) continue;
+      check(
+        name === "query" && typeof value === "string" && value.isWellFormed() &&
+          !value.includes("\0") && new TextEncoder().encode(value).length <= 3500,
+        "Invalid query argument.",
+      );
+      argv.push("--" + option, value);
+    }
+    try {
+      const { output } = executeWasi(modules.source, argv, { [path]: files[path] }, "", null, { outputs: [] });
+      return { revision, path, report: JSON.parse(output) };
+    } catch {
+      throw new DiskError("Cannot inspect source. Check the syntax and selector.");
+    }
+  }
   check(["build", "check", "test", "run"].includes(name), "Unknown operation.");
   if (args.revision !== undefined) check(revision === args.revision, "Disk changed. Reload before running.");
   check(args.coverage === undefined || (name === "test" && typeof args.coverage === "boolean"), "Invalid coverage request.");

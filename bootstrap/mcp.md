@@ -50,6 +50,8 @@ Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.wa
 | --- | --- | --- | --- |
 | Read | `list_files` | None | Paths and current disk revision |
 | Read | `read_source` | `path` | Source text and revision |
+| Read | `review` | `path` | [Implementation digest and acceptance rules](source-tools.md#review-test-changes) |
+| Read | `query` | `path`, optional `symbol` and `select` | [Syntax snapshot or selected field](source-tools.md#preview-a-precise-change) |
 | Explain | `explain` | `path`, optional `lines` and `question` | Model explanation of raw text at the selected revision |
 | Write | `preview_edit` | `path`, `revision`, `text` | Checked replacement or new file, diff and single-use preview ID |
 | Write | `apply_edit` | `preview` | Save the latest preview for this session |
@@ -58,7 +60,9 @@ Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.wa
 | Execute | `run` | `path` | Pure zero-argument i32 `main` result on stdout |
 | Execute | `get_artifact` | `artifact` | Most recent successful build in this session, up to 4 MiB |
 
-A preview checks the edited file with `watt check`. Test the entry again after changing a dependency. The host compares the revision of the entire disk before saving and at publication. A stale preview fails. Read again and review a new diff. A preview is an opportunity for review. The client can apply it without a separate human confirmation.
+Both `review` and `query` return `revision`, `path` and `report`. The outer revision identifies the disk. In a query, `report.revision` identifies the bytes in the selected file. These calls use the server checkout’s WATT source tool with a temporary copy of just that file. They inspect syntax even with unresolved imports and never execute a client module.
+
+A preview uses the same WATT reviewer before and after the edit and checks the edited file with `watt check`. Test the entry again after changing a dependency. The host compares the revision of the entire disk before saving and at publication. A stale preview fails. Read again and review a new diff. A preview is an opportunity for review. The client can apply it without a separate human confirmation.
 
 For `build`, `run` or `test`, set the optional `compiler` argument to a relative WATT source path. The server builds a disposable disk with its own trusted shell and compiler, compiles the candidate and runs it through `--compiler`. For `test`, include `suite` to combine inline tests and a [standalone numeric suite](compatibility.md#combined-tests) on the same disk. Read `exitStatus`, `stdout` and `stderr` for their results. Set `coverage` to `true` for a line summary. A candidate must implement the [cover command](compatibility.md#line-coverage). Both runners measure automatically when the source or suite declares a coverage minimum. Omit `compiler` for native reports and contracts. A compiler can change test results, so retain independent checks.
 
@@ -76,7 +80,7 @@ Use `http://127.0.0.1:8787/mcp` locally. For remote use, provide an authenticate
 
 The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. Up to eight sessions can be active. Sessions expire after 15 idle minutes. Previews and downloads are private to each session.
 
-The [optional WATT authoring agent](agent.md#choose-a-provider) can connect to this server as a client. Its grants are limited to `list_files` and `read_source`, even if the server advertises other tools.
+The [optional WATT authoring agent](agent.md#choose-a-provider) can connect to this server as a client. Its grants are limited to `list_files`, `read_source`, `review` and `query`, even if the server advertises other tools.
 
 ## Explain code without compiling it
 
