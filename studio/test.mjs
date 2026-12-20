@@ -1,3 +1,5 @@
+import { encodeProfile } from "./site/worker/pprof.mjs";
+import { createHash } from "node:crypto";
 import { benchmark } from "./site/worker/benchmark.mjs";
 import { sources, folders, group, search } from "./site/worker/library.mjs";
 import { pathToFileURL } from "node:url";
@@ -1142,6 +1144,37 @@ test("WATT benchmark harnesses match across inline, independent and private buil
   delete stored.toolset.compilerArtifact;
   db.prepare("UPDATE disks SET files=? WHERE owner=?").run(JSON.stringify(stored), owner);
   assert.equal((await cmd(standalone, 7)).download.wasm, first.download.wasm);
+});
+
+test("the Studio driver emits canonical pprof bytes and checks profile bounds", () => {
+  // Native fixture from profile x.wat --no-sampling --pprof tiny.pb
+  // (module (func (export "main") (result i32) i32.const 1))
+  const site = { function: 0, offset: 34, line: 1, column: 44, hits: 1, name: "main", file: "x.wat" };
+  const report = {
+    sites: [site], cpu: { stacks: [] },
+    wasm_sha256: "45db197a9880c3cc36f20a164892b8eb423b2aae3a02b47144de18d285baac1f",
+    unavailable: ["allocations", "allocated_bytes", "live_bytes", "peak_live_bytes", "host_memory", "cpu_samples"],
+  };
+  const encode = () => encodeProfile(modules.measure, report);
+  const bytes = encode();
+  assert.equal(createHash("sha256").update(bytes).digest("hex"),
+    "405fa32c6f979176a212b2250929eefff321383bf8113faf6244ea9b77306732");
+  assert.deepEqual(bytes.slice(0, 2), new Uint8Array([112, 1]));
+  report.sites.unshift({ ...site, function: 3, name: "λ", hits: 2n ** 60n, growth_pages: 4 });
+  report.sites.push(site);
+  report.cpu.stacks = [[], [null, 1, 0], Array(64).fill(2)];
+  const hot = encode();
+  assert.deepEqual(hot.slice(0, 2), new Uint8Array([112, 5]));
+  assert(new TextDecoder().decode(hot).includes("λ"));
+  for (const invalid of [{ hits: -1 }, { hits: 2 ** 60 }, { offset: -1 }, { function: 0xffffffff }]) {
+    report.sites[0] = { ...site, ...invalid };
+    assert.throws(encode);
+  }
+  report.sites[0] = site;
+  for (const stack of [[3], Array(65).fill(0)]) {
+    report.cpu.stacks = [stack];
+    assert.throws(encode);
+  }
 });
 
 test("the bundled WATT driver matches a sorted reference for every sample count", () => {

@@ -161,3 +161,23 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 ## Profiling limits
 
 Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. The separate typed guest frontend and arbitrary prebuilt binaries lack these source maps. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and 500 million fuel units per run. Both tools use the host's 16 MiB linear memory limit.
+
+## Portable pprof encoder
+
+The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. The native CLI still collects these observations. The virtual shell and Studio do not yet expose a `profile` command.
+
+Instantiate a fresh module for each profile. The host owns the input buffer starting at offset 0. Call `pprof(input_bytes, site_count, function_count, stack_count)` with four unsigned 32-bit arguments. On success, read the returned number of bytes at offset 2,097,152. Discard the instance and any partial output on a trap. The encoder has no imports and does not run the program.
+
+Write the following regions in order using little-endian integers. All lengths are byte counts unless noted.
+
+| Region | Layout |
+| --- | --- |
+| Instruction sites | One 32-byte record per site. Four u32 fields for the function index, Wasm offset, source line and column, then u64 hits and pages grown. Use zero for missing growth. |
+| Functions | One u32 per distinct function index in ascending order. |
+| Stacks | Up to 4,096 stacks. Each begins with a u32 frame count up to 64, followed by zero-based u32 site indices, leaf first. Use `0xffffffff` for an unmapped frame. |
+| Comments | Two UTF-8 strings with u32 length prefixes. Supply the Wasm digest comment followed by the unavailable measurements comment. |
+| Labels | One pair of length-prefixed UTF-8 strings per function in function-table order. Supply the function name and virtual source path. |
+
+Only pass trusted observations with matching function indices and labels. The encoder checks buffer bounds and stack references. It accepts up to 2 MiB of input and 1,902,848 bytes of output. It reserves location 1 for unmapped frames. Without stacks, the default metric is instructions and the CPU column is absent. With stacks, samples become the default. Growth is always reported in bytes.
+
+[CLI tests](../tests/measure.rs) feed native runtime observations to the WATT encoder, compare every byte with the Rust encoder and independently decode the profile. [Studio tests](../studio/test.mjs) exercise the self-hosted build, including a full stack, large counters and invalid inputs.

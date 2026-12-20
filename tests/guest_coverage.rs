@@ -1615,6 +1615,35 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(verdict.call(&mut store, 0)?, code);
         assert_eq!(verdict.call(&mut store, 1)?, 1);
     }
+    let encode = driver.get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "pprof")?;
+    let arena = driver.get_memory(&mut store, "memory").unwrap();
+    // Two sites, one shared function, an empty stack and a full stack.
+    // 64 frames force the nested protobuf length to use two bytes.
+    let mut input = vec![0u8; 68];
+    input[24] = 1;
+    input.extend(0u32.to_le_bytes());
+    input.extend(64u32.to_le_bytes());
+    input.extend([255u8; 256]);
+    input.extend([0u8; 16]);
+    arena.write(&mut store, 0, &input)?;
+    let len = input.len() as u32;
+    assert!(encode.call(&mut store, (len, 2, 1, 2))? > 128);
+    assert!(encode.call(&mut store, (8, 0, 0, 0))? > 0);
+    for args in [
+        (len - 1, 2, 1, 2),
+        (len + 1, 2, 1, 2),
+        (2097153, 0, 0, 0),
+        (8, 0, 0, 4097),
+        (8, 0, 1, 0),
+    ] {
+        assert!(encode.call(&mut store, args).is_err());
+    }
+    for (offset, value) in [(76, 2u32), (72, 65)] {
+        arena.write(&mut store, offset, &value.to_le_bytes())?;
+        assert!(encode.call(&mut store, (len, 2, 1, 2)).is_err());
+    }
+    arena.write(&mut store, 0, &2000000u32.to_le_bytes())?;
+    assert!(encode.call(&mut store, (2000008, 0, 0, 0)).is_err());
     let memory = driver.get_memory(&mut store, "memory").unwrap();
     let missing = lines
         .iter()

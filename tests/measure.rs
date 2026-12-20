@@ -372,6 +372,88 @@ fn fields(bytes: &[u8]) -> Fields<'_> {
     out
 }
 
+// Feed the exact observations from a native run to a fresh WATT encoder.
+// The two encoders must agree on every byte before independent decoding.
+fn guest_profile(p: &Project, report: &Value) -> Vec<u8> {
+    use wasmtime::{Engine, Instance, Module, Store};
+    let mut input = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
+    let sites = report["sites"].as_array().unwrap();
+    let stacks = report["cpu"]["stacks"].as_array().unwrap();
+    for site in sites {
+        for field in ["function", "offset", "line", "column"] {
+            input.extend(
+                u32::try_from(site[field].as_u64().unwrap())
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+        }
+        input.extend(site["hits"].as_u64().unwrap().to_le_bytes());
+        input.extend(
+            site["growth_pages"]
+                .as_u64()
+                .unwrap_or_default()
+                .to_le_bytes(),
+        );
+        names
+            .entry(site["function"].as_u64().unwrap() as u32)
+            .or_insert(site);
+    }
+    for id in names.keys() {
+        input.extend(id.to_le_bytes());
+    }
+    for stack in stacks {
+        let frames = stack.as_array().unwrap();
+        input.extend((frames.len() as u32).to_le_bytes());
+        for frame in frames {
+            input.extend((frame.as_i64().unwrap_or(-1) as i32).to_le_bytes());
+        }
+    }
+    let mut label = |text: &str| {
+        input.extend((text.len() as u32).to_le_bytes());
+        input.extend(text.as_bytes());
+    };
+    label(&format!(
+        "Wasm SHA-256 {}",
+        report["wasm_sha256"].as_str().unwrap()
+    ));
+    let missing = report["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(", ");
+    label(&format!("Unavailable measurements: {missing}"));
+    for site in names.values() {
+        label(site["name"].as_str().unwrap());
+        label(site["file"].as_str().unwrap());
+    }
+    p.put("measure.watt", include_str!("../bootstrap/measure.watt"));
+    p.cli(&["build", "measure.watt", "-o", "meter.wasm"], 0);
+    let engine = Engine::default();
+    let module = Module::new(&engine, p.read("meter.wasm")).unwrap();
+    let mut store = Store::new(&engine, ());
+    let driver = Instance::new(&mut store, &module, &[]).unwrap();
+    let memory = driver.get_memory(&mut store, "memory").unwrap();
+    memory.write(&mut store, 0, &input).unwrap();
+    let encode = driver
+        .get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "pprof")
+        .unwrap();
+    let size = encode
+        .call(
+            &mut store,
+            (
+                input.len() as u32,
+                sites.len() as u32,
+                names.len() as u32,
+                stacks.len() as u32,
+            ),
+        )
+        .unwrap();
+    memory.data(&store)[2097152..2097152 + size as usize].to_vec()
+}
+
 fn check_pprof(bytes: &[u8], report: &Value) {
     let profile = fields(bytes);
     let string = |id: u64| std::str::from_utf8(profile.data[&6][id as usize]).unwrap();
@@ -503,7 +585,9 @@ fn cpu_stacks_growth_and_original_bytes() {
     for s in sites {
         assert!(s["inclusive"].as_u64() >= s["exclusive"].as_u64());
     }
-    check_pprof(&p.read("hot.pb"), &r);
+    let guest = guest_profile(&p, &r);
+    assert_eq!(guest, p.read("hot.pb"));
+    check_pprof(&guest, &r);
     let log = p.cli(&["profile", "profile.watt", "--iterations", "4"], 0);
     assert!(log.contains("CPU samples"));
     p.cli(&["build", "profile.watt", "-o", "again.wasm"], 0);
@@ -558,7 +642,9 @@ fn maps_linking_expansion_guards_and_failed_growth() {
             "counts.pb",
         ],
     );
-    check_pprof(&p.read("counts.pb"), &r);
+    let guest = guest_profile(&p, &r);
+    assert_eq!(guest, p.read("counts.pb"));
+    check_pprof(&guest, &r);
     assert_eq!(r["results"][0], -1);
     assert!(r["sites"]
         .as_array()
