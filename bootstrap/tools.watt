@@ -8,34 +8,33 @@
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  ;; Byte ranges in this private memory. WASI outputs and iovecs use
+  ;; 32..99, argv uses 256..4095 and command strings start at 4096.
   (memory (export "memory") 1)
   (data (i32.const 4096) "ls\00")
   (data (i32.const 4100) "cat\00")
   (data (i32.const 4104) "cp\00")
   (data (i32.const 4112) "disk command failed\0a\00")
-  (func $len (param $s i32) (result i32) (local $i i32)
+
+  (func $len (param $text i32) (result i32) (local $length i32)
     (loop $more
-      (if (i32.load8_u (i32.add (local.get $s) (local.get $i)))
+      (if (i32.load8_u (i32.add (local.get $text) (local.get $length)))
         (then
-          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (local.set $length (i32.add (local.get $length) (i32.const 1)))
           (br $more))))
-    local.get $i)
+    local.get $length)
 
-  (func $equal (param $a i32) (param $b i32) (param $n i32) (result i32)
-    (block $done
-      (loop $more
-        (br_if $done (i32.eqz (local.get $n)))
-        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
-        (if (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $n)))
-                    (i32.load8_u (i32.add (local.get $b) (local.get $n))))
-          (then (return (i32.const 0))))
-        (br $more)))
+  ;; Compare NUL-terminated strings without scanning either one twice.
+  (func $same (param $left i32) (param $right i32) (result i32)
+    (local $byte i32)
+    (loop $compare
+      (local.set $byte (i32.load8_u (local.get $left)))
+      (if (i32.ne (local.get $byte) (i32.load8_u (local.get $right)))
+        (then (return (i32.const 0))))
+      (local.set $left (i32.add (local.get $left) (i32.const 1)))
+      (local.set $right (i32.add (local.get $right) (i32.const 1)))
+      (br_if $compare (local.get $byte)))
     i32.const 1)
-
-  (func $same (param $a i32) (param $b i32) (result i32)
-    (if (i32.ne (call $len (local.get $a)) (call $len (local.get $b)))
-      (then (return (i32.const 0))))
-    (call $equal (local.get $a) (local.get $b) (call $len (local.get $a))))
 
   (func $check (param $error i32)
     (if (local.get $error)
@@ -46,62 +45,75 @@
         (call $exit (i32.const 2)))))
 
   ;; Offsets 256..511 hold argv pointers and 512..4095 hold strings.
+  ;; @returns {i32} Argument count including the program name.
   (func $arguments (result i32)
     (call $check (call $sizes (i32.const 32) (i32.const 36)))
     (call $check (i32.gt_u (i32.load (i32.const 32)) (i32.const 64)))
     (call $check (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)))
     (call $check (call $args (i32.const 256) (i32.const 512)))
     (i32.load (i32.const 32)))
-  (data (i32.const 4200) "\0a")
-  (func $send (param $fd i32) (param $p i32) (param $n i32) (local $k i32)
-    (loop $more
-      (i32.store (i32.const 64) (local.get $p))
-      (i32.store (i32.const 68) (local.get $n))
-      (call $check (call $write (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
-      (local.set $k (i32.load (i32.const 72)))
-      (call $check (i32.eqz (local.get $k)))
-      (local.set $p (i32.add (local.get $p) (local.get $k)))
-      (local.set $n (i32.sub (local.get $n) (local.get $k)))
-      (br_if $more (local.get $n))))
 
-  (func $list (local $i i32) (local $n i32)
+  ;; Listing and copying are mutually exclusive. Both reuse bytes 8192..40959.
+  (data (i32.const 4200) "\0a")
+
+  ;; Retry short writes. Zero progress would make the loop run forever.
+  (func $send (param $fd i32) (param $cursor i32) (param $remaining i32) (local $written i32)
     (loop $more
-      (local.set $n (call $name (local.get $i) (i32.const 8192)))
-      (if (local.get $n)
+      (i32.store (i32.const 64) (local.get $cursor))
+      (i32.store (i32.const 68) (local.get $remaining))
+      (call $check (call $write (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
+      (local.set $written (i32.load (i32.const 72)))
+      (call $check (i32.eqz (local.get $written)))
+      (local.set $cursor (i32.add (local.get $cursor) (local.get $written)))
+      (local.set $remaining (i32.sub (local.get $remaining) (local.get $written)))
+      (br_if $more (local.get $remaining))))
+
+  (func $list (local $index i32) (local $length i32)
+    (loop $more
+      (local.set $length (call $name (local.get $index) (i32.const 8192)))
+      (if (local.get $length)
         (then
-          (call $send (i32.const 1) (i32.const 8192) (local.get $n))
+          (call $send (i32.const 1) (i32.const 8192) (local.get $length))
           (call $send (i32.const 1) (i32.const 4200) (i32.const 1))
-          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
           (br $more)))))
 
-  (func $file (param $p i32) (param $flags i32) (param $rights i64) (result i32)
-    (call $check (call $open (i32.const 3) (i32.const 0) (local.get $p) (call $len (local.get $p))
-      (local.get $flags) (local.get $rights) (i64.const 0) (i32.const 0) (i32.const 96)))
+  ;; Open relative to preopened /home (fd 3). The returned descriptor
+  ;; belongs to the caller. Request only the rights needed for this stream.
+  (func $file (param $path i32) (param $flags i32) (param $rights i64) (result i32)
+    (call $check (call $open (i32.const 3) (i32.const 0) (local.get $path) (call $len (local.get $path))
+        (local.get $flags) (local.get $rights) (i64.const 0) (i32.const 0) (i32.const 96)))
     (i32.load (i32.const 96)))
 
-  (func (export "_start") (local $n i32) (local $cmd i32) (local $in i32) (local $out i32)
-    (local.set $n (call $arguments))
-    (local.set $cmd (i32.load (i32.const 260)))
-    (if (i32.and (i32.eq (local.get $n) (i32.const 2)) (call $same (local.get $cmd) (i32.const 4096)))
-      (then (call $list) (return)))
-    (call $check (i32.lt_u (local.get $n) (i32.const 3)))
-    (local.set $in (call $file (i32.load (i32.const 264)) (i32.const 0) (i64.const 2)))
-    (local.set $out (i32.const 1))
-    (if (call $same (local.get $cmd) (i32.const 4104))
-      (then
-        (call $check (i32.ne (local.get $n) (i32.const 4)))
-        (call $check (call $same (i32.load (i32.const 264)) (i32.load (i32.const 268))))
-        (local.set $out (call $file (i32.load (i32.const 268)) (i32.const 9) (i64.const 64))))
-      (else
-        (call $check (i32.ne (local.get $n) (i32.const 3)))
-        (call $check (i32.eqz (call $same (local.get $cmd) (i32.const 4100))))))
+  ;; A short read can precede more data. Only a zero byte count ends the stream.
+  (func $copy_stream (param $in i32) (param $out i32)
+    (local $length i32)
     (loop $copy
       (i32.store (i32.const 64) (i32.const 8192))
       (i32.store (i32.const 68) (i32.const 32768))
       (call $check (call $read (local.get $in) (i32.const 64) (i32.const 1) (i32.const 72)))
-      (local.set $n (i32.load (i32.const 72)))
-      (if (local.get $n)
-        (then (call $send (local.get $out) (i32.const 8192) (local.get $n)) (br $copy))))
+      (local.set $length (i32.load (i32.const 72)))
+      (if (local.get $length)
+        (then (call $send (local.get $out) (i32.const 8192) (local.get $length)) (br $copy)))))
+
+  (func (export "_start") (local $argc i32) (local $command i32) (local $in i32) (local $out i32)
+    (local.set $argc (call $arguments))
+    (local.set $command (i32.load (i32.const 260)))
+    (if (i32.and (i32.eq (local.get $argc) (i32.const 2)) (call $same (local.get $command) (i32.const 4096)))
+      (then (call $list) (return)))
+    (call $check (i32.lt_u (local.get $argc) (i32.const 3)))
+    ;; Read with FD_READ (2). cp adds CREAT | TRUNC (9) and FD_WRITE (64).
+    (local.set $in (call $file (i32.load (i32.const 264)) (i32.const 0) (i64.const 2)))
+    (local.set $out (i32.const 1))
+    (if (call $same (local.get $command) (i32.const 4104))
+      (then
+        (call $check (i32.ne (local.get $argc) (i32.const 4)))
+        (call $check (call $same (i32.load (i32.const 264)) (i32.load (i32.const 268))))
+        (local.set $out (call $file (i32.load (i32.const 268)) (i32.const 9) (i64.const 64))))
+      (else
+        (call $check (i32.ne (local.get $argc) (i32.const 3)))
+        (call $check (i32.eqz (call $same (local.get $command) (i32.const 4100))))))
+    (call $copy_stream (local.get $in) (local.get $out))
     (call $check (call $close (local.get $in)))
     (if (i32.ne (local.get $out) (i32.const 1))
       (then (call $check (call $close (local.get $out))))))

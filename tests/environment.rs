@@ -212,3 +212,39 @@ fn malformed_loader_requests_and_stream_quota_fail_closed() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn command_names_are_exact_and_copy_spans_multiple_buffers() {
+    let p = workspace("streams", false);
+    let bytes = "abc".repeat(22000);
+    put(&p, "input", &bytes);
+    for cmd in ["ca", "cats"] {
+        assert!(shell(&p, &[cmd, "input"], 2).contains("usage:"));
+    }
+    shell(&p, &["cp", "input", "input-copy"], 0);
+    assert_eq!(shell(&p, &["cat", "input-copy"], 0), bytes);
+    assert_eq!(shell(&p, &["cat", "input"], 0), bytes);
+}
+
+#[test]
+fn writing_guide_and_guest_utilities_stay_checked() {
+    let p = Project::new("authoring");
+    let example = include_str!("../docs/writing-watt.md")
+        .split_once("```watt\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    for (name, src) in [
+        ("count.watt", example),
+        ("shell.watt", include_str!("../bootstrap/shell.watt")),
+        ("tools.watt", include_str!("../bootstrap/tools.watt")),
+    ] {
+        p.put(name, src);
+        p.cli(&["fmt", name, "--check"], 0);
+        p.cli(&["lint", name, "--strict"], 0);
+    }
+    assert_eq!(p.cli(&["test", "count.watt"], 0).matches("PASS").count(), 3);
+    assert!(p.read("count.watt").starts_with(b"(module"));
+}
