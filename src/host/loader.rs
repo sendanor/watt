@@ -453,7 +453,17 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 }
                 _ => None,
             };
-            let grant = if transfer.is_some() {
+            let image = match child_args {
+                [op, target, ..] if path == "tools.wasm" && op == "create" => {
+                    ensure!(
+                        !disk.exists(target) && !disk.is_dir(target),
+                        "disk destination exists"
+                    );
+                    Some(target)
+                }
+                _ => None,
+            };
+            let grant = if transfer.is_some() || image.is_some() {
                 None
             } else {
                 state.ai.as_ref().and_then(|g| g.for_child(path, disk))
@@ -467,7 +477,13 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             )?;
             if status == 0 {
                 let staged = child.context("missing child disk")?.disk;
-                if let Some((op, source, target)) = transfer {
+                if let Some(target) = image {
+                    // Seal only the requested output. Discard all other child writes.
+                    use sha2::{Digest, Sha256};
+                    let mut bytes = staged.get(target)?.to_vec();
+                    bytes.extend(Sha256::digest(&bytes));
+                    disk.insert(target, bytes)?;
+                } else if let Some((op, source, target)) = transfer {
                     // A private tool can only publish the requested copy.
                     // Never propagate unrelated writes or a preview's disk.
                     let bytes = staged.get(target)?;

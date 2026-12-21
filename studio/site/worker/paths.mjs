@@ -2,7 +2,7 @@
 export const parent = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 export const absolute = (path) => (path ? "/home/" + path : "/home");
 
-export function resolvePath(disk, cwd, input) {
+export function resolvePath(disk, cwd, input, strict = false) {
   if (typeof input !== "string" || !input) throw Error("Enter a path.");
   const parts = input.split("/");
   let base = cwd;
@@ -15,8 +15,10 @@ export function resolvePath(disk, cwd, input) {
   for (const part of parts) {
     if (base && !disk.directories.includes(base)) throw Error("Directory not found.");
     if (!part || part === ".") continue;
-    if (part === "..") base = parent(base);
-    else base = base ? base + "/" + part : part;
+    if (part === "..") {
+      if (strict && !base) throw Error("Path escapes /home.");
+      base = parent(base);
+    } else base = base ? base + "/" + part : part;
   }
   return base;
 }

@@ -43,6 +43,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
 | `disk list [/home] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
+| `disk create IMAGE [SOURCE...]` | Pack saved files into a new image. The guest orders entries by basename and streams the version 1 body. The host appends its SHA-256 digest before publication. Duplicate names, missing inputs and existing destinations fail. Use the native CLI for directory creation with `--dir`. |
 | `disk put [/home] DEST SOURCE [--dry-run] [--revision SHA256]` | Create or replace a file using another saved file on this mount. Preview the change and pin it to the printed revision. |
 | `disk snapshot [/home]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
 | `disk cat FILE` | Read a file using the current directory or an absolute path under `/home`. Studio displays source text and saved JSON reports. |

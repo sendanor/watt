@@ -82,7 +82,31 @@ export async function shell(env, owner, body, modules) {
     }
   }
 
+  // Expose only selected input bytes. The guest owns the image format.
+  async function image(args) {
+    requireInput(!body.dirty, "Save edits before creating a disk.");
+    const [target, ...sources] = args.slice(2).map(name => pathOf(resolvePath(disk, cwd, name, true), true));
+    const workspace = { ...files, ...artifacts };
+    requireInput(!/\.(wat|watt|wasm|json|pb)$/.test(target), "Use a disk image name such as demo.wdisk.");
+    requireInput(!Object.hasOwn(workspace, target) && !directories.includes(target), "Disk destination exists.");
+    parents(target, workspace, directories);
+    const inputs = Object.fromEntries(sources.map(name => {
+      requireInput(Object.hasOwn(workspace, name), "Source file not found.");
+      return [name, Object.hasOwn(files, name) ? utf8.encode(files[name]) : decode(artifacts[name])];
+    }));
+    const run = tool(modules, toolset, "tools", ["tools.wasm", "create", target, ...sources], inputs, [target], []);
+    const bytes = run.writes.get(target);
+    requireInput(bytes, "Missing disk image.");
+    const sealed = new Uint8Array(bytes.length + 32);
+    sealed.set(bytes);
+    sealed.set(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), bytes.length);
+    Object.defineProperty(artifacts, target, { value: encode(sealed), enumerable: true, writable: true, configurable: true });
+    result.download = { path: target, wasm: artifacts[target] };
+    changed = true;
+  }
+
   async function tools(args) {
+    if (args[1] === "create") return image(args);
     const op = args[1];
     if (op === "put" || op === "preview") return transfer(args);
     let names = [];

@@ -2725,3 +2725,52 @@ fn profile_counts_on_the_virtual_disk() {
         .cli(&["run", "--shell", "--disk", "dev", "shortprofile.wasm"], 2)
         .contains("invalid profile request"));
 }
+
+#[test]
+fn shared_disk_create() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!("disk-create.json")).unwrap();
+    for directory in [false, true] {
+        let p = workspace("portable-image", directory);
+        for (path, data) in cases["files"].as_object().unwrap() {
+            std::fs::write(
+                p.0.join("seed"),
+                serde_json::from_value::<Vec<u8>>(data.clone()).unwrap(),
+            )
+            .unwrap();
+            p.cli(&["disk", "put", "dev", path, "seed"], 0);
+        }
+        for (i, case) in cases["images"].as_array().unwrap().iter().enumerate() {
+            let name = format!("disk-{i}.wdisk");
+            let mut args = vec!["disk", "create", &name];
+            args.extend(
+                case["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap()),
+            );
+            shell(&p, &args, 0);
+            shell(&p, &args, 2);
+            let result = Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .args(["disk", "cat", "dev", &name])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let hex: String = result.stdout.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, case["hex"]);
+        }
+        for rejected in cases["rejected"].as_array().unwrap() {
+            let mut args = vec!["disk", "create", "failed"];
+            args.extend(
+                rejected
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap()),
+            );
+            shell(&p, &args, 2);
+            p.cli(&["disk", "cat", "dev", "failed"], 2);
+        }
+    }
+}

@@ -928,6 +928,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(topic, run(&["build", "demo.watt", "-h"], "", 0)?);
             assert!(topic.starts_with(b"Usage\n  watt build "));
             run(&["help", "disk", "create"], "", 0)?;
+            assert!(String::from_utf8(run(&["help", "prove"], "", 0)?)?.contains("native CLI"));
             let pin = "a".repeat(64);
             run(
                 &[
@@ -943,6 +944,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "",
                 0,
             )?;
+            run(&["disk", "create", "out.wdisk"], "", 0)?;
+            run(&["disk", "create"], "", 2)?;
+            run(&["disk", "create", "--bad"], "", 2)?;
             run(&["disk", "put", "dst", "src"], "", 0)?;
             run(&["disk", "put", "dst", "src", "--revision", "bad"], "", 2)?;
             run(
@@ -1559,6 +1563,14 @@ i32.add))"#
             assert_eq!(run(&["snapshot"], "", 0)?, serde_json::to_vec(&expected)?);
             run(&["snapshot", "extra"], "", 2)?;
             let pin = "a".repeat(64);
+            fs::create_dir_all(dir.0.join("sub"))?;
+            fs::write(dir.0.join("sub/demo.wat"), "text")?;
+            run(
+                &["create", "out", "src", "demo.watt", "sub/demo.wat"],
+                "",
+                0,
+            )?;
+            run(&["create", "out", "src", "src"], "", 2)?;
             let dry = run(&["preview", "src", "trial", &pin], "", 0)?;
             assert_eq!(dry,format!("Unchanged /home/trial  4 -> 4 bytes\nNo changes saved. Recheck with --revision {pin}\n").as_bytes());
             run(&["put", "src", "src", ""], "", 0)?;

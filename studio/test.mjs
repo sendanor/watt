@@ -862,6 +862,39 @@ test("install the exact public CLI catalog atomically, including compiler source
   assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
 });
 
+test("WATT creates canonical disk images from saved private files", async () => {
+  const cases = JSON.parse(read("tests/disk-create.json", "utf8"));
+  const owner = "image-writer";
+  const disk = { revision: 0, directories: ["lib", "z", "bin", "other"], files: {}, artifacts: {} };
+  for (const [path, bytes] of Object.entries(cases.files)) {
+    if (path.endsWith(".wasm")) disk.artifacts[path] = Buffer.from(bytes).toString("base64");
+    else disk.files[path] = Buffer.from(bytes).toString();
+  }
+  await commit(env.DB, owner, disk);
+  let revision = 1;
+  const cmd = (raw, extra = {}) => post({ action: "shell", raw, revision, ...extra }, owner);
+  for (const { sources, hex } of cases.images) {
+    const path = "demo" + revision + ".wdisk";
+    const raw = ["disk", "create", path, ...sources].join(" ");
+    const response = await cmd(raw);
+    assert.equal(response.revision, ++revision, JSON.stringify(response));
+    assert.equal(Buffer.from(response.download.wasm, "base64").toString("hex"), hex);
+    assert.equal((await snapshot(env.DB, owner)).artifacts[path], response.download.wasm);
+    assert.ok((await cmd(raw)).error);
+  }
+  const saved = await snapshot(env.DB, owner);
+  for (const args of cases.rejected) {
+    assert.ok((await cmd("disk create failed.wdisk " + args.join(" "))).error);
+  }
+  for (const path of ["lib", "lib/a.watt", "bad.wasm", "/tmp/file", "../escape", "--dir"]) {
+    assert.ok((await cmd("disk create " + path)).error);
+  }
+  assert.ok((await cmd("disk create new.wdisk", { dirty: true })).error);
+  assert.ok((await cmd("disk create new.wdisk", { revision: 1 })).error);
+  assert.deepEqual(await snapshot(env.DB, owner), saved);
+  assert.ok((await post({ action: "shell", raw: "disk create stolen.wdisk lib/a.watt", revision: 0 }, "other-writer")).error);
+});
+
 test("WATT disk put previews, pins and publishes only the requested bytes", async () => {
   const owner = "disk-put";
   const cmd = (raw, revision = 0, extra = {}) => post({ action: "shell", raw, revision, ...extra }, owner);
