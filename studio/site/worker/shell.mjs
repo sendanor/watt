@@ -439,7 +439,7 @@ export async function shell(env, owner, body, modules) {
       }
       // A single read-only WATT query can inspect an editor snapshot.
       // Request text only after checking the trusted launch sequence.
-      const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && args[1] === "query";
+      const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect"].includes(args[1]);
       if (body.dirty && !query) return { save: true };
       if (query && body.dirty && resolve(args[2]) === current && body.stdin === undefined)
         return { buffer: true };
@@ -471,7 +471,29 @@ export async function shell(env, owner, body, modules) {
             validateText(input);
             const sources = body.dirty && path === current ? { [path]: input }
               : saved ? { [path]: files[path] } : {};
-            run = tool(modules, toolset, "source", args, sources, [], [], input);
+            if (args[1] === "inspect") {
+              const [, , , scope, stream, ...flags] = args;
+              const root = scope ? resolvePath(disk, cwd, scope, true) : "";
+              requireInput(!root || directories.includes(root), "Source directory not found.");
+              requireInput(!root || path.startsWith(root + "/"), "Source outside query root.");
+              if (stream) sources[path] = input;
+              requireInput(Object.hasOwn(sources, path), "Source not found.");
+              const imports = Object.fromEntries(Object.entries(files)
+                .filter(([key]) => !root || key.startsWith(root + "/")));
+              let detail = "";
+              try {
+                compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+                  { ...imports, ...sources }, ["out.wasm"]);
+              } catch (error) {
+                const message = String(error.message).trim();
+                detail = message && !message.includes("\0") && utf8.encode(message).length <= 1024
+                  ? message : "Compiler rejected source";
+              }
+              run = tool(modules, toolset, "source", ["source.wasm", "checked-query", path, detail, ...flags],
+                sources, []);
+            } else {
+              run = tool(modules, toolset, "source", args, sources, [], [], input);
+            }
           } else {
             run = tool(modules, toolset, "source", args, files, outputs);
           }

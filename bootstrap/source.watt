@@ -1641,6 +1641,10 @@
   ;; JSON is assembled before the first write. A malformed declaration,
   ;; ambiguous selector or full arena can never publish a partial snapshot.
   (global $json (mut i32) (i32.const 0))
+  (global $failure (mut i32) (i32.const 0))
+  (data (i32.const 60420) "checked-query\00")
+  (data (i32.const 60440) "INVALID_SOURCE\00")
+  (data (i32.const 60460) ": compiler: invalid or unsupported source near byte \00")
   (global $query (mut i32) (i32.const 0))
   (global $filter (mut i32) (i32.const 0))
   (global $selected (mut i32) (i32.const 0))
@@ -2324,6 +2328,69 @@
     (call $operand (global.get $hit) (i32.load (i32.const 57048)) (i32.sub (i32.load (i32.const 57052)) (i32.const 6)))
     (call $put (i32.const 56120)))
 
+  ;; Match the guest compiler's trailing byte location. An imported file
+  ;; or an unfamiliar compiler message has no reliable entry location.
+  (func $failure_offset (param $end_msg i32) (result i32)
+    (local $p i32) (local $scale i32) (local $value i32) (local $digit i32) (local $size i32)
+    (local.set $p (local.get $end_msg))
+    (local.set $scale (i32.const 1))
+    (block $done
+      (loop $digits
+        (br_if $done (i32.eq (local.get $p) (global.get $failure)))
+        (local.set $digit (i32.sub (i32.load8_u (i32.sub (local.get $p) (i32.const 1))) (i32.const 48)))
+        (br_if $done (i32.gt_u (local.get $digit) (i32.const 9)))
+        (if (i32.gt_u (local.get $scale) (i32.const 10000000)) (then (return (i32.const 0))))
+        (local.set $value (i32.add (local.get $value) (i32.mul (local.get $scale) (local.get $digit))))
+        (local.set $scale (i32.mul (local.get $scale) (i32.const 10)))
+        (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+        (br $digits)))
+    (local.set $size (call $length (i32.const 60460)))
+    (local.set $p (i32.sub (local.get $p) (local.get $size)))
+    (if (i32.lt_s (local.get $p) (global.get $failure)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $equal (local.get $p) (i32.const 60460) (local.get $size))) (then (return (i32.const 0))))
+    (local.set $size (call $length (global.get $path)))
+    (local.set $p (i32.sub (local.get $p) (local.get $size)))
+    (if (i32.lt_s (local.get $p) (global.get $failure)) (then (return (i32.const 0))))
+    (if (i32.ne (local.get $p) (global.get $failure))
+      (then
+        (if (i32.ne (i32.load8_u (i32.sub (local.get $p) (i32.const 1))) (i32.const 32)) (then (return (i32.const 0))))))
+    (if (i32.eqz (call $equal (local.get $p) (global.get $path) (local.get $size))) (then (return (i32.const 0))))
+    (local.get $value))
+
+  ;; Input has already passed UTF-8 validation. Never read beyond EOF.
+  (func $continuation (param $p i32) (result i32)
+    (if (i32.ge_u (local.get $p) (global.get $end)) (then (return (i32.const 0))))
+    (i32.eq (i32.and (i32.load8_u (local.get $p)) (i32.const 192)) (i32.const 128)))
+
+  ;; Preserve the syntax snapshot. Highlight one scalar or an empty EOF
+  ;; span, even when a private compiler points inside a multibyte scalar.
+  (func $invalid_source (local $n i32) (local $p i32) (local $q i32) (local $line i32)
+    (local.set $n (call $length (global.get $failure)))
+    (if (i32.eqz (local.get $n)) (then (return)))
+    (local.set $p (i32.add (global.get $input) (call $failure_offset (i32.add (global.get $failure) (local.get $n)))))
+    (if (i32.gt_u (local.get $p) (global.get $end)) (then (local.set $p (global.get $end))))
+    (loop $back
+      (if (call $continuation (local.get $p))
+        (then
+          (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+          (br $back))))
+    (local.set $q (global.get $input))
+    (local.set $line (i32.const 1))
+    (loop $rows
+      (if (i32.lt_u (local.get $q) (local.get $p))
+        (then
+          (local.set $line (i32.add (local.get $line) (i32.eq (i32.load8_u (local.get $q)) (i32.const 10))))
+          (local.set $q (i32.add (local.get $q) (i32.const 1)))
+          (br $rows))))
+    (if (i32.lt_u (local.get $q) (global.get $end))
+      (then
+        (loop $next
+          (local.set $q (i32.add (local.get $q) (i32.const 1)))
+          (br_if $next (call $continuation (local.get $q))))))
+    (call $diagnostic (i32.const 60440))
+    (call $escaped (global.get $failure) (local.get $n))
+    (call $diagnostic_end (local.get $line) (local.get $p) (i32.sub (local.get $q) (local.get $p))))
+
   ;; Build the shared doc, lint, query and REPL snapshot. Hash only the
   ;; original bytes. Padding lives in the lookahead page after the input.
   (func $snapshot (local $id i32)
@@ -2360,6 +2427,7 @@
             (call $copy_part (global.get $ext_end) (global.get $ext_tasks))
             (global.set $warnings (i32.add (global.get $warnings) (i32.const 1)))))))
     (if (i32.eqz (global.get $doc)) (then (call $lint)))
+    (if (global.get $failure) (then (call $invalid_source)))
     (if (i32.eqz (global.get $selector))
       (then
         (call $put (i32.const 55670))
@@ -3387,10 +3455,15 @@
     (global.set $format (call $option (i32.load (i32.const 260)) (i32.const 4096)))
     (global.set $repl (call $option (i32.load (i32.const 260)) (i32.const 51100)))
     (global.set $query (i32.or (global.get $repl) (call $option (i32.load (i32.const 260)) (i32.const 51000))))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 60420))
+      (then
+        (call $reject (i32.lt_u (local.get $count) (i32.const 4)) (i32.const 4300))
+        (global.set $failure (i32.load (i32.const 268)))
+        (global.set $query (i32.const 1))))
     (global.set $doc (i32.or (global.get $query) (call $option (i32.load (i32.const 260)) (i32.const 5170))))
     (call $reject (i32.eqz (i32.or (i32.or (global.get $format) (global.get $doc))
           (call $option (i32.load (i32.const 260)) (i32.const 4100)))) (i32.const 4300))
-    (local.set $i (i32.const 3))
+    (local.set $i (select (i32.const 4) (i32.const 3) (global.get $failure)))
     (loop $options
       (if (i32.lt_u (local.get $i) (local.get $count))
         (then

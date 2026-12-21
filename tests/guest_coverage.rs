@@ -1066,6 +1066,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["fmt", "--root", ".", "--root", "."], "", 2)?;
             run(&["review", "x", "--root", "one", "--root", "two"], "", 2)?;
             run(&["query", "x"], "", 0)?;
+            run(&["query", "--root", ".", "x", "--stdin"], "", 0)?;
+            run(&["query", "x", "--stdin", "--stdin"], "", 2)?;
+            run(&["query", "x", "--stdin", "--format", "source"], "", 0)?;
             run(
                 &[
                     "query", "--select", "s", "--format", "json", "x", "--symbol", "f",
@@ -1159,6 +1162,28 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
         } else if name == "source.watt" {
             let file = dir.0.join("example");
+            fs::write(&file, ";; λ\n(module)")?;
+            let marker = ": compiler: invalid or unsupported source near byte ";
+            run(&["checked-query", "example"], "", 2)?;
+            run(&["checked-query", "example", ""], "", 0)?;
+            for (file, offset, start, end) in [
+                ("example", "4", 3, 5),
+                ("TYPE: example", "6", 6, 7),
+                ("example", "999", 14, 14),
+                ("example", "123456789", 0, 1),
+                ("lib/example", "5", 0, 1),
+                ("another", "5", 0, 1),
+                ("lib", "5", 0, 1),
+            ] {
+                let message = format!("{file}{marker}{offset}");
+                let report = run(&["checked-query", "example", &message], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                let span = &view["diagnostics"][0]["span"];
+                assert_eq!(span["start"], start, "{view}");
+                assert_eq!(span["end"], end, "{view}");
+            }
+            run(&["checked-query", "example", "error"], "", 0)?;
+            run(&["checked-query", "example", &"x".repeat(90)], "", 0)?;
             let draft = ["query", "draft.watt", "--stdin", "--format", "source"];
             assert_eq!(run(&draft, "(module $draft)", 0)?, b"(module $draft)");
             run(&["query", "draft.watt", "--stdin", "--stdin"], "", 2)?;

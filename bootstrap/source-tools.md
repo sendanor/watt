@@ -88,14 +88,14 @@ In either shell, use `query FILE` to inspect symbols, signatures, exports, tests
 
 In Studio, edit a file and run `query` or `query --symbol NAME`. The report revision identifies the editor text. The disk revision and saved file stay unchanged. Querying another file reads its saved contents and leaves the editor alone. The Studio limit is 256 KiB per source, subject to the request size limit.
 
-With the native CLI or the virtual shell, pipe UTF-8 text to `query --stdin`. The file argument labels the report. Try the second command with a development disk containing `watt.wasm` and `source.wasm`.
+With the native CLI or the virtual shell, pipe UTF-8 text to `query --stdin`. The file argument labels the report. Try the second command with a development disk containing `watt.wasm`, `compiler.wasm` and `source.wasm`.
 
 ```sh
 printf '(module $draft)' | watt query draft.watt --stdin
 printf '(module $draft)' | watt run --shell --disk my-disk watt.wasm -- query draft.watt --stdin
 ```
 
-Local tools read up to 4 MiB through EOF. Empty or malformed input never falls back to a saved file. The native CLI checks imports relative to an existing file under its workspace root and checks a new file in isolation. The WATT guest reports syntax and documentation information. It does not yet include all native compiler diagnostics.
+Local tools read up to 4 MiB through EOF. Empty or malformed input never falls back to a saved file. The native CLI checks imports relative to an existing file under its workspace root and checks a new file in isolation. The virtual shell and Studio compile the selected text against saved imports. Use `--root DIR` to limit source access. A parseable module with an invalid instruction keeps its symbols and reports `INVALID_SOURCE`. The span covers one Unicode character at the guest compiler's byte offset or an empty range at EOF. If the compiler supplies no recognizable entry location, the span starts at byte zero. An incomplete syntax tree can still fail the query. Guest messages and locations can differ from C0, especially for macros and imported files. Use `--format source` to read the original text without a build.
 
 
 The program returns 3. The selector finds the right operand of the addition. It requires a unique match. It accepts flat and folded numeric `add`, `sub` and `mul` expressions with an immediate constant operand. Operand indices start at zero. Matching uses the literal spelling. An unsupported stack operation clears the operand history.

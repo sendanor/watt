@@ -441,6 +441,67 @@ fn mounted_copy(parent: &mut Disk, root: &str, source: &str, args: &[String]) ->
     Ok(status.into())
 }
 
+// Compile a disposable overlay. The renderer gets only the inspected
+// bytes and a bounded diagnostic, never compiler writes or import files.
+fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]) -> Result<u32> {
+    use std::io::Read;
+    let path = resolve(&mount.disk, &mount.cwd, file)?;
+    ensure!(
+        path.ends_with(".watt") || path.ends_with(".wat"),
+        "expected WATT or WAT source"
+    );
+    let mut prefix = String::new();
+    if !root.is_empty() {
+        let folder = resolve(&mount.disk, &mount.cwd, root)?;
+        ensure!(mount.disk.is_dir(&folder), "source directory not found");
+        if !folder.is_empty() {
+            prefix = format!("{folder}/");
+        }
+    }
+    ensure!(path.starts_with(&prefix), "source outside query root");
+    let bytes = if stream == "--stdin" {
+        let mut bytes = Vec::new();
+        std::io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
+        bytes
+    } else {
+        mount.disk.get(&path)?.to_vec()
+    };
+    let mut view = Disk::new(std::path::Path::new(""));
+    view.insert(&path, bytes.clone())?;
+    let mut copy = mount.disk.compiler_snapshot("compiler.wasm", &prefix)?;
+    copy.insert(&path, bytes)?;
+    let args = ["build".into(), path.clone(), "-o".into(), "out.wasm".into()];
+    let (status, child) = execute(
+        "compiler.wasm".as_ref(),
+        &args,
+        Workspace::Image(copy),
+        Role::Checker,
+        None,
+    )?;
+    let mut detail = String::new();
+    if status != 0 {
+        let log = child
+            .context("missing query disk")?
+            .diagnostics
+            .unwrap_or_default();
+        detail = String::from_utf8_lossy(&log).trim().to_owned();
+        if detail.is_empty() || detail.len() > 1024 || detail.contains('\0') {
+            detail = "Compiler rejected source".into();
+        }
+    }
+    let mut request = vec!["checked-query".into(), path, detail];
+    request.extend_from_slice(flags);
+    let workspace = Workspace::Scoped(view, mount.disk.get("source.wasm")?, None);
+    let (status, _) = execute(
+        "source.wasm".as_ref(),
+        &request,
+        workspace,
+        Role::Child,
+        None,
+    )?;
+    Ok(status.into())
+}
+
 fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> Result<u32> {
     let memory = memory(&mut caller)?;
     let mut args = arguments(memory.data(&caller), argc, argv)?;
@@ -530,6 +591,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             None,
         )?;
         return Ok(status.into());
+    }
+    if mode == 0 && args.len() >= 5 && args[0] == "source.wasm" && args[1] == "inspect" {
+        return inspect(mount, &args[2], &args[3], &args[4], &args[5..]);
     }
     let builtin = matches!(mode, 0 | 4)
         && args.len() == 7

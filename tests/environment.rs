@@ -3196,8 +3196,19 @@ fn shared_source_root_filters_imports_and_preserves_previous_builds() {
     assert_eq!(script(&p, "check --root src src/main.watt\nbuild src/main.watt -o app.wasm --root src\nrun app.wasm\nrun --root src src/main.watt\n", 0), "42\n42\n");
     assert_eq!(script(&p, "cd src\nrun main.watt --root .\nwatt --compiler /home/compiler.wasm run --root . main.watt\n", 0), "42\n42\n");
     assert_eq!(script(&p, "run src/escape.watt --root /home\n", 0), "42\n");
+    for (file, valid) in [("src/main.watt", true), ("src/escape.watt", false)] {
+        let json = shell(&p, &["query", "--root", "src", file], 0);
+        let view: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            view["diagnostics"].as_array().unwrap().is_empty(),
+            valid,
+            "{view}"
+        );
+    }
     let before = p.read("dev");
     for raw in [
+        "query --root src src2/lib.watt",
+        "query --root missing src/main.watt",
         "build --root src src/escape.watt -o app.wasm",
         "watt --compiler compiler.wasm check --root src src/escape.watt",
         "run --root src src2/lib.watt",
@@ -3387,6 +3398,22 @@ fn shared_query_reads_unsaved_text_without_publishing() {
             draft
         );
     }
+    let invalid = "(module $m\n ;; λ\n (func $f bad.op))";
+    let view = session(
+        &p,
+        &["query", "--root", ".", "--stdin", "main.watt"],
+        invalid,
+        0,
+    );
+    let view: serde_json::Value = serde_json::from_str(&view).unwrap();
+    assert_eq!(view["symbols"][0]["name"], "f");
+    let error = &view["diagnostics"][0];
+    assert_eq!(error["code"], "INVALID_SOURCE", "{view}");
+    assert_eq!(
+        error["span"],
+        serde_json::json!({"line":3,"column":11,"start":28,"end":29}),
+        "{view}"
+    );
     for bad in ["", "(module"] {
         session(&p, &["query", "--stdin", "main.watt"], bad, 2);
         with_input(&p, &["query", "--stdin", "main.watt"], bad, 2);
@@ -3395,4 +3422,19 @@ fn shared_query_reads_unsaved_text_without_publishing() {
     p.cli(&["query", "main.watt", "--stdin", "--stdin"], 2);
     assert_eq!(p.read("main.watt"), saved.as_bytes());
     assert_eq!(p.read("dev"), before);
+    command(
+        &p,
+        "compiler",
+        r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+        (memory (export "memory") 1) (func (export "_start") i32.const 1 call $exit))"#,
+    );
+    let json = shell(&p, &["query", "main.watt"], 0);
+    assert!(json.contains("Compiler rejected source"), "{json}");
+    let trap = r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#;
+    for tool in ["source", "compiler"] {
+        command(&p, tool, trap);
+        let before = p.read("dev");
+        shell(&p, &["query", "main.watt"], 2);
+        assert_eq!(p.read("dev"), before);
+    }
 }

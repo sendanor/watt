@@ -1062,7 +1062,12 @@ test("source roots filter imports before check, build and run", async () => {
   assert.equal((await cmd("run src/escape.watt --root /home")).output, "42");
   assert.equal((await cmd("watt --compiler local.wasm run src/main.watt --root src")).output, "42");
   const before = await snapshot(env.DB, owner);
-  for (const raw of ["watt --compiler local.wasm check --root src src/escape.watt",
+  const good = await cmd("query --root src src/main.watt");
+  assert.deepEqual(JSON.parse(good.output).diagnostics, []);
+  const outside = await cmd("query --root src src/escape.watt");
+  assert.equal(JSON.parse(outside.output).diagnostics[0].code, "INVALID_SOURCE");
+  for (const raw of ["query --root src src2/lib.watt", "query --root missing src/main.watt",
+    "watt --compiler local.wasm check --root src src/escape.watt",
     "build --root src src/escape.watt -o app.wasm", "run --root src src2/lib.watt",
     "check --root missing src/main.watt", "build --root src --root src src/main.watt",
     "check src/main.watt --root", "check --root src", "check --root src a.wasm b.wasm",
@@ -3512,6 +3517,13 @@ test("query reads one unsaved editor buffer without publishing it", async () => 
     assert.equal(view.revision, await digest(draft));
     assert.equal(view.symbols[0].name, "f");
   }
+  const invalid = "(module $m\n ;; λ\n (func $f bad.op))";
+  const checked = await cmd("query --root .", { stdin: invalid });
+  assert.equal(checked.passed, true, checked.error);
+  const view = JSON.parse(checked.output);
+  assert.equal(view.symbols[0].name, "f");
+  assert.equal(view.diagnostics[0].code, "INVALID_SOURCE");
+  assert.deepEqual(view.diagnostics[0].span, { line: 3, column: 11, start: 28, end: 29 });
   assert.equal((await cmd("query --format source", { stdin: draft })).output, draft);
   assert.equal((await cmd("query --format source /home/other.watt")).output, files["other.watt"]);
   assert.equal((await cmd("query --stdin --format source new.watt", { stdin: draft })).output, draft);

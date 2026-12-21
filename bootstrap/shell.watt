@@ -99,6 +99,9 @@
   (data (i32.const 6770) "build\00test\00run\00check\00bench\00\00")
   (data (i32.const 6800) "doc\00")
   (data (i32.const 6804) "--format\00")
+  (data (i32.const 18340) "inspect\00")
+  (data (i32.const 18350) "--stdin\00")
+  (data (i32.const 18360) "source\00")
   (data (i32.const 18260) "query\00")
   (data (i32.const 18270) "--symbol\00")
   (data (i32.const 18280) ":doc\00")
@@ -613,7 +616,7 @@
     "disk create\00 [--dir] DEST [SOURCE...]\0a\0aPack files by basename into a new disk image or a directory with --dir.\0a\0aExample\0a  watt disk create demo.wdisk main.watt\0a\00"
     "disk put\00 [DISK] DEST SOURCE [--dry-run] [--revision SHA256]\0a\0aCopy a saved workspace file into the current or named disk.\0a\00"
     "disk snapshot\00 [DISK]\0a\0aPrint the disk revision and saved WAT and WATT sources as JSON.\0a\00"
-    "query\00 [FILE] [--stdin] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes. --stdin reads a draft until EOF.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
+    "query\00 [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes. --stdin reads a draft until EOF.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
     "review\00 [FILE] [--root DIR]\0a\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
     "patch\00\00"
     "tool\00\00"
@@ -997,8 +1000,10 @@
   ;; 18400..18439 while a validation build uses its own scratch vector.
   (func $source_command (param $command i32) (param $count i32) (param $args i32)
     (local $file i32) (local $arg i32) (local $n i32) (local $validate i32) (local $flags i32) (local $format i32) (local $bit i32)
+    (local $query i32) (local $stream i32) (local $raw i32)
+    (local.set $query (call $same (local.get $command) (i32.const 18260)))
     (local.set $validate (i32.eqz (i32.or (call $same (local.get $command) (i32.const 6720))
-          (call $same (local.get $command) (i32.const 18260)))))
+          (local.get $query))))
     (if (call $same (local.get $command) (i32.const 18300)) (then (local.set $validate (i32.const 0))))
     (i32.store (i32.const 18400) (i32.const 6700))
     (i32.store (i32.const 18404) (local.get $command))
@@ -1007,10 +1012,17 @@
       (if (local.get $count)
         (then
           (local.set $arg (i32.load (local.get $args)))
+          (if (i32.and (local.get $query) (call $same (local.get $arg) (i32.const 18350)))
+            (then
+              (if (local.get $stream) (then (call $usage)))
+              (local.set $stream (local.get $arg))
+              (local.set $args (i32.add (local.get $args) (i32.const 4)))
+              (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+              (br $more)))
           ;; Keep the grant out of source.wasm's rendering options. The
           ;; compiler receives it before doc/lint or after a staged format.
           (if (i32.and (call $same (local.get $arg) (i32.const 18310))
-              (i32.or (local.get $validate) (call $same (local.get $command) (i32.const 6720))))
+              (i32.or (i32.or (local.get $query) (local.get $validate)) (call $same (local.get $command) (i32.const 6720))))
             (then
               (if (i32.lt_u (local.get $count) (i32.const 2)) (then (call $usage)))
               (call $set-source-root (i32.load offset=4 (local.get $args)))
@@ -1039,6 +1051,8 @@
                   (local.set $format (i32.or (local.get $format) (local.get $bit)))
                   (local.set $args (i32.add (local.get $args) (i32.const 4)))
                   (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+                  (if (i32.eq (local.get $bit) (i32.const 1))
+                    (then (local.set $raw (call $same (i32.load (local.get $args)) (i32.const 18360)))))
                   (i32.store offset=18400 (i32.mul (local.get $n) (i32.const 4)) (i32.load (local.get $args)))
                   (local.set $n (i32.add (local.get $n) (i32.const 1))))
                 (else
@@ -1052,6 +1066,25 @@
           (br $more))))
     (if (i32.eqz (local.get $file)) (then (local.set $file (global.get $current))))
     (i32.store (i32.const 18408) (local.get $file))
+    ;; Prefix the rendering options with the compiler scope and input
+    ;; grant. Raw source skips compilation and retains the old query ABI.
+    (if (local.get $query)
+      (then
+        (if (local.get $raw)
+          (then
+            (if (local.get $stream)
+              (then
+                (i32.store offset=18400 (i32.mul (local.get $n) (i32.const 4)) (local.get $stream))
+                (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+            (call $invoke (i32.const 0) (local.get $n) (i32.const 18400)))
+          (else
+            (i32.store (i32.const 18392) (i32.const 6700))
+            (i32.store (i32.const 18396) (i32.const 18340))
+            (i32.store (i32.const 18400) (local.get $file))
+            (i32.store (i32.const 18404) (select (global.get $source-root) (i32.const 18607) (global.get $source-root)))
+            (i32.store (i32.const 18408) (select (local.get $stream) (i32.const 18607) (local.get $stream)))
+            (call $invoke (i32.const 0) (i32.add (local.get $n) (i32.const 2)) (i32.const 18392))))
+        (return)))
     ;; Validate before doc and lint, and after formatting in place. A failed
     ;; validation aborts publication of the modified workspace.
     (if (local.get $validate)
