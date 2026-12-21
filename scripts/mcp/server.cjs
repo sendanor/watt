@@ -13,6 +13,13 @@ const hash = text => createHash('sha256').update(text).digest();
 
 function stdio(config) {
     const session = new Session(config);
+    // Let the active tool's finally block remove its private workspace.
+    // An atomic publication already in progress is allowed to finish.
+    function stop() {
+        process.stdin.destroy();
+        session.pending?.controller.abort();
+    }
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
     let chunks = [], size = 0;
     function write(result) {
         if (result && !process.stdout.write(JSON.stringify(result) + '\n')) process.stdin.pause();

@@ -52,6 +52,12 @@ The script creates branch `codex/issue-123` and a private directory disk under t
 
 Only the host operator moves reviewed changes into tracked files and runs repository checks. The disk is a copy. Save wanted edits before cleaning the Cargo target or removing the worktree. The agent has no tool for Git, direct host paths or changing the server's own executable. Run `scripts/test-ticket.sh` to exercise two tickets in a disposable repository.
 
+### Temporary builds
+
+The workspace and ticket scripts create a private directory under `TMPDIR` (default `/tmp`). Their child tools inherit that directory. The scripts remove it on success, failure, HUP, INT or TERM. The stdio MCP server cancels pending work on these signals so the request can release its own files. Your ticket worktree and development disk persist.
+
+A forced kill or power loss can leave temporary files behind. Check that the run has stopped and identify its scratch directory before deleting anything. A `.wasm` file may be a saved program or part of a dependency.
+
 ### Compare two tickets
 
 From the trusted checkout, create an unused parent directory and one worktree per ticket in a single command. The script pins the current commit, builds a clean development disk once and copies it independently into each worktree. It checks names and branch conflicts before starting. If provisioning fails partway through, inspect `git worktree list` before retrying.

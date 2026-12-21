@@ -3,8 +3,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_scratch verify
+work=$watt_tmp
 wat2wasm examples/hello.wat -o "$work/reference.wasm"
 "$watt" build examples/hello.wat -o "$work/hello.wasm"
 "$watt" build examples/bytes.watt -o "$work/bytes.wasm"

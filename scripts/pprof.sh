@@ -4,8 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_scratch pprof
+work=$watt_tmp
 # Some distributions ship the Go sources without the pprof executable.
 # Build that bundled command offline and keep the cache in the temporary tree.
 if [ -z "${PPROF:-}" ] && ! go tool | grep -qx pprof; then

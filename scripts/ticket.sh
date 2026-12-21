@@ -39,8 +39,9 @@ case "${1:-}" in
     new|batch)
         test "$#" -ge 3 || usage
         prepare_host
-        scratch=$(mktemp -d)
-        trap 'rm -rf "$scratch"' EXIT
+        . "$root/scripts/scratch.sh"
+        watt_scratch ticket
+        scratch=$watt_tmp
         seed=$scratch/template
         if test "$1" = new; then
             test "$#" -eq 3 || usage

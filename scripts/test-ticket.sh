@@ -4,9 +4,27 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 export WATT=${WATT:-"$root/target/debug/watt"}
 case "$WATT" in /*) ;; *) WATT=$PWD/$WATT ;; esac
-scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+. "$root/scripts/scratch.sh"
+watt_scratch test-ticket
+scratch=$watt_tmp
 cd "$scratch"
+# Interrupt an actual workspace setup after its child writes Wasm.
+# The setup must clean its own seed without touching another caller's file.
+mkdir "temp files"
+printf 'keep' > "temp files/keep.wasm"
+cat > interrupt <<'HOST'
+#!/bin/sh
+set -eu
+printf 'partial' > "$TMPDIR/partial.wasm"
+kill -TERM "$PPID"
+HOST
+chmod +x interrupt
+status=0
+TMPDIR="$PWD/temp files" WATT="$PWD/interrupt" "$root/scripts/workspace.sh" --dir aborted || status=$?
+test "$status" = 143
+test "$(ls -A 'temp files')" = keep.wasm
+test "$(cat 'temp files/keep.wasm')" = keep
+echo 'PASS interrupted workspace cleanup'
 git init -q base
 cp -R "$root/bootstrap" "$root/examples" "$root/scripts" base/
 git -C base add bootstrap examples scripts

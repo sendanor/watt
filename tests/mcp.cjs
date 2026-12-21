@@ -63,6 +63,38 @@ async function stdio(t, disk, ...options) {
     return {child, send, next, request, call};
 }
 
+test('terminating stdio mid-build removes only that request workspace', async t => {
+    const {disk, tmp} = project(t);
+    const scratch = join(tmp, 'scratch');
+    fs.mkdirSync(scratch);
+    const keep = join(scratch, 'keep.wasm');
+    fs.writeFileSync(keep, 'unrelated');
+    const marker = join(tmp, 'started');
+    const host = join(tmp, 'host');
+    // Simulate a long-running compiler without consuming CPU. Notify only
+    // after a partial artifact exists in the server's private directory.
+    fs.writeFileSync(host, '#!' + process.execPath + '\n' +
+        "const fs = require('node:fs');\n" +
+        "fs.writeFileSync('partial.wasm', 'partial');\n" +
+        "fs.writeFileSync(" + JSON.stringify(marker) + ", process.cwd());\n" +
+        "setInterval(() => {}, 1000);\n", {mode:0o700});
+    const child = spawn(process.execPath, ['scripts/mcp/server.cjs','--disk',disk,'--execute'], {
+        env:{...process.env,WATT:host,TMPDIR:scratch},
+    });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    const done = once(child, 'exit');
+    const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+    for (const msg of [init,ready,tool(1,'build',{path:main})]) child.stdin.write(JSON.stringify(msg)+'\n');
+    assert.equal(JSON.parse((await lines.next()).value).result.protocolVersion, version);
+    for (let i=0; i<500 && !fs.existsSync(marker); i++) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok(fs.existsSync(join(fs.readFileSync(marker,'utf8'),'partial.wasm')));
+    child.kill('SIGTERM');
+    assert.equal(JSON.parse((await lines.next()).value).error.code,-32800);
+    assert.deepEqual(await done,[0,null]);
+    assert.deepEqual(fs.readdirSync(scratch),['keep.wasm']);
+    assert.equal(fs.readFileSync(keep,'utf8'),'unrelated');
+});
+
 test('stdio client repairs a linked library and reopens its saved project', async t => {
     const {disk} = project(t, true);
     const {call, child, request} = await stdio(t, disk, '--write','--execute');

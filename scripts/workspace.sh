@@ -13,8 +13,9 @@ esac
 test "$disk" != --dir || usage
 root=$(cd "$(dirname "$0")/.." && pwd)
 watt=${WATT:-"$root/target/debug/watt"}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+. "$root/scripts/scratch.sh"
+watt_scratch workspace
+work=$watt_tmp
 if [ -n "${WATT_SEED:-}" ]; then
     cp "$WATT_SEED" "$work/seed.wasm"
 else
