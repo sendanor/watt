@@ -37,6 +37,7 @@ const ORGANIZATIONS: &[Organization] = &[Organization {
         project!(
             "bootstrap",
             "compiler.watt",
+            "editor.watt",
             "library.watt",
             "measure.watt",
             "shell.watt",

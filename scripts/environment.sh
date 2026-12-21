@@ -41,7 +41,7 @@ shell() {
     PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
 }
 exercise() {
-    for tool in c2 compiler shell tools source library; do
+    for tool in c2 compiler editor shell tools source library; do
         "$watt" disk cat "$disk" "$tool.wasm" > "$work/$tool.wasm"
         wasm-validate "$work/$tool.wasm"
     done
@@ -53,6 +53,7 @@ exercise() {
     test "$(PATH=/nonexistent "$watt" run --shell --disk "$disk" watt.wasm -- run square.watt --invoke square 9)" = 81
     shell <<'COMMANDS' > "$work/session"
 build compiler.watt rebuilt.wasm
+build editor.watt rebuilt-editor.wasm
 build shell.watt rebuilt-shell.wasm
 build tools.watt rebuilt-tools.wasm
 build source.watt rebuilt-source.wasm
@@ -71,7 +72,7 @@ build bad.wat bad.wasm
 ls
 exit
 COMMANDS
-    for name in compiler shell tools source library; do
+    for name in compiler editor shell tools source library; do
         rebuilt=rebuilt-$name
         if [ "$name" = compiler ]; then rebuilt=rebuilt; fi
         "$watt" disk cat "$disk" "$rebuilt.wasm" > "$work/$rebuilt.wasm"
@@ -105,8 +106,8 @@ COMMANDS
         fi
     done
     # Check every tool with the disk's own compiler, without a Node host.
-    shell index compiler.watt shell.watt tools.watt source.watt library.watt --json > "$work/index.json"
-    for name in compiler shell tools source library; do
+    shell index compiler.watt editor.watt shell.watt tools.watt source.watt library.watt --json > "$work/index.json"
+    for name in compiler editor shell tools source library; do
         digest=$(sha256sum "bootstrap/$name.watt" | cut -d' ' -f1)
         grep -Fq "\"$name.watt\":\"$digest\"" "$work/index.json"
     done

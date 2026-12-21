@@ -44,6 +44,7 @@ cpSync(join(root, "studio/LICENSE.md"), join(site, "public/STUDIO-LICENSE.txt"))
 const { compile } = await import("./site/worker/wasm.mjs");
 const compiler = new WebAssembly.Module(readFileSync(join(site, "worker/compiler.wasm")));
 for (const [source, name] of [
+  ["editor.watt", "editor"],
   ["shell.watt", "watt"],
   ["measure.watt", "measure"],
   ["tools.watt", "tools"],

@@ -16,7 +16,7 @@ import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
 const modules = Object.fromEntries(
-  ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure"].map(
+  ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"].map(
     (name) => [
       name,
       new WebAssembly.Module(read(dir + "/worker/" + name + ".wasm")),
@@ -4043,4 +4043,63 @@ test("patch previews, compiles and publishes only the requested revision", async
     assert.ok((await cmd(write, ++revision)).error);
     assert.deepEqual(await snapshot(env.DB, owner), disk);
   }
+});
+
+test("the WATT field session bridges the trusted editor fixture to patch-plan", () => {
+  // This direct instantiation is confined to the checked-in test fixture.
+  // Never run an uploaded editor this way in the Worker.
+  const source = read("examples/source/main.wat", "utf8");
+  const files = { "main.wat": source };
+  const query = executeWasi(modules.source, ["source.wasm", "query", "main.wat"], files, "");
+  const snapshot = JSON.parse(query.output);
+  const fields = snapshot.symbols.flatMap(symbol => symbol.fields);
+  const session = new WebAssembly.Instance(modules.editor).exports;
+  const bytes = new Uint8Array(session.memory.buffer);
+  const utf8 = new TextEncoder();
+  const text = (start, size) => new TextDecoder("utf8", { fatal: true }).decode(bytes.slice(start, start + size));
+  for (const field of fields) {
+    const id = utf8.encode(field.id);
+    const value = utf8.encode(field.value);
+    bytes.set(id, 65536);
+    bytes.set(value, 131072);
+    session.define(id.length, value.length);
+  }
+  const code = compile(modules.compiler, { "edit.watt": read("examples/source/edit.watt", "utf8") }, "edit.watt");
+  const tool = new WebAssembly.Instance(new WebAssembly.Module(code), {
+    watt_source_v1: {
+      find(ptr, size) {
+        bytes.set(new Uint8Array(tool.exports.memory.buffer, ptr, size), 65536);
+        return session.find(size);
+      },
+      read(handle, ptr, capacity) {
+        const size = session.read(handle, capacity);
+        new Uint8Array(tool.exports.memory.buffer, ptr, size).set(bytes.subarray(131072, 131072 + size));
+        return size;
+      },
+      replace(handle, ptr, size) {
+        bytes.set(new Uint8Array(tool.exports.memory.buffer, ptr, size), 131072);
+        session.replace(handle, size);
+      },
+      release: session.release,
+    },
+  });
+  tool.exports.edit();
+  assert.throws(() => session.read(1, 1), WebAssembly.RuntimeError);
+  assert.equal(session.finish(), 1);
+  const word = p => new DataView(bytes.buffer).getUint32(p, true);
+  const slot = word(2048);
+  const edit = {
+    id: text(slot + 12, word(slot + 4)),
+    old: text(word(slot) - word(slot + 8), word(slot + 8)),
+    value: text(word(2052), word(2056)),
+  };
+  assert.deepEqual(edit, { id: "main/code/const/1", old: "2", value: "3" });
+  const request = JSON.stringify({ revision: snapshot.revision, edits: [edit] });
+  const plan = executeWasi(modules.source, ["source.wasm", "patch-plan", "main.wat", "edit.patch.json"],
+    { ...files, "edit.patch.json": request }, "");
+  assert.equal(JSON.parse(plan.output.split("\n")[0]), source.replace("const 2", "const 3"));
+  assert.throws(() => session.replace(1, 1), WebAssembly.RuntimeError);
+  const other = new WebAssembly.Instance(modules.editor).exports;
+  assert.throws(() => other.read(1, 1), WebAssembly.RuntimeError);
+  assert.throws(() => other.finish(), WebAssembly.RuntimeError);
 });

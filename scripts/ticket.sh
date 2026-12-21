@@ -28,7 +28,7 @@ case "${1:-}" in
         test "$#" -eq 2 || usage
         cd "$2"
         test -f target/ticket/.watt-disk || { echo 'Missing ticket disk.' >&2; exit 1; }
-        for file in compiler.watt shell.watt source.watt tools.watt library.watt; do
+        for file in compiler.watt editor.watt shell.watt source.watt tools.watt library.watt; do
             git diff --no-index --no-ext-diff --no-textconv -- "bootstrap/$file" "target/ticket/files/$file" || test "$?" -eq 1
         done
         ;;

@@ -160,6 +160,23 @@ For host files use `"$watt" tool "$work/edit.wasm" examples/source/main.wat` to 
 
 A failed lookup, a short buffer, an invalid handle or a trap aborts the transaction. The tool gets one million fuel units, 16 MiB of linear memory, 256 lookups and 256 proposals. Input strings are limited to 64 KiB. Only the host can grant `--write`. A disk edit must pass the [guest compiler's limits](README.md#limits-and-host-boundary).
 
+### Portable field sessions
+
+[editor.watt](editor.watt) implements the handle table for a single editing session. The virtual workspace builds it as `editor.wasm`. The Studio test runs the checked-in `edit.watt` fixture against it and sends the proposal to the WATT patch engine. The public `tool` command still needs the native CLI while the execution adapters are under development.
+
+A trusted adapter starts a fresh instance with no imports and stages UTF-8 bytes in two 64 KiB windows at 65536 and 131072. The editing program has its own memory and never receives either window. All lengths and pointers below are unsigned 32-bit integers in bytes.
+
+| Session export | Adapter contract |
+| --- | --- |
+| `define(idSize, valueSize)` | Load the original ID and value from the two windows. Finish registering fields before lookup. |
+| `find(idSize)` | Match one ID from the first window. Handles start at one and are never recycled. Resolve selectors through the source guest before lookup. |
+| `read(handle, capacity)` | Copy the original value into the second window and return its size. Each call consumes the size plus one byte from a 4 MiB read budget. |
+| `replace(handle, size)` | Copy the replacement from the second window. The original remains readable. |
+| `release(handle)` | Revoke the handle. Earlier proposals survive. |
+| `finish()` | Seal the session and return the nonzero proposal count. |
+
+Discard the entire session on any trap. Field and replacement storage each have a separate 4 MiB limit. The proposal table starts at 2048. Each 12-byte record contains the original field pointer, replacement pointer and size in little-endian order. A field starts with the exclusive end pointer, ID size and value size, followed by both strings. The adapter must check every returned range and UTF-8 string before forwarding proposals. Only the checked patch workflow can publish a change.
+
 ## Format and connect an editor
 
 `watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. Flat `block`, `loop` and `if` bodies indent one level. The matching `else` and `end` align with the opener. See the [mixed flat and folded example](../examples/compat/multivalue.wat). `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.

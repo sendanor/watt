@@ -679,7 +679,7 @@ fn guest_library_matches_reference_and_rolls_back_a_late_conflict() {
             "mkdir sub\ncd sub\nlibrary install watt/bootstrap\npwd\n",
             0
         ),
-        "Installed 6 file(s) under watt/bootstrap\n/home/sub\n"
+        "Installed 7 file(s) under watt/bootstrap\n/home/sub\n"
     );
     assert_eq!(
         shell(&p, &["cat", "/home/watt/bootstrap/source.watt"], 0),

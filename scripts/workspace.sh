@@ -21,7 +21,7 @@ else
     "$watt" build --root "$root" "$root/bootstrap/compiler.watt" -o "$work/seed.wasm"
 fi
 "$watt" disk create "$@" "$work/seed.wasm" "$root/bootstrap/compiler.watt" \
-    "$root/bootstrap/library.watt" "$root/bootstrap/shell.watt" "$root/bootstrap/tools.watt" "$root/bootstrap/source.watt" "$root/examples/hello-wasi.wat" \
+    "$root/bootstrap/editor.watt" "$root/bootstrap/library.watt" "$root/bootstrap/shell.watt" "$root/bootstrap/tools.watt" "$root/bootstrap/source.watt" "$root/examples/hello-wasi.wat" \
     "$root/examples/square/square.watt" "$root/examples/square/bad.wat"
 "$watt" disk put "$disk" src/main.watt "$root/examples/link/src/main.watt"
 "$watt" disk put "$disk" lib/math.watt "$root/examples/link/lib/math.watt"
@@ -34,6 +34,7 @@ for name in c2 compiler; do
     "$watt" disk cat "$disk" "$name.wasm" > "$work/$name.wasm"
 done
 cmp "$work/c2.wasm" "$work/compiler.wasm"
+build compiler.wasm editor.watt editor.wasm
 build compiler.wasm shell.watt shell.wasm
 build compiler.wasm tools.watt tools.wasm
 build compiler.wasm source.watt source.wasm

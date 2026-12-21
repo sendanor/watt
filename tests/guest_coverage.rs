@@ -1951,6 +1951,98 @@ fn check_data_ranges(name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 #[test]
+fn editor_source_lines() -> Result<()> {
+    let source = include_str!("../bootstrap/editor.watt");
+    let (bytes, base, lines) = instrument(source)?;
+    let engine = Engine::default();
+    let module = Module::new(&engine, bytes)?;
+    let mut missing = lines.clone();
+    for case in [
+        "success",
+        "unknown",
+        "duplicate",
+        "reads",
+        "lookups",
+        "proposals",
+        "space",
+        "fields",
+    ] {
+        let mut store = Store::new(&engine, ());
+        let driver = wasmtime::Instance::new(&mut store, &module, &[])?;
+        let mem = driver.get_memory(&mut store, "memory").unwrap();
+        let define = driver.get_typed_func::<(u32, u32), ()>(&mut store, "define")?;
+        let find = driver.get_typed_func::<u32, u32>(&mut store, "find")?;
+        let read = driver.get_typed_func::<(u32, u32), u32>(&mut store, "read")?;
+        let replace = driver.get_typed_func::<(u32, u32), ()>(&mut store, "replace")?;
+        let release = driver.get_typed_func::<u32, ()>(&mut store, "release")?;
+        let finish = driver.get_typed_func::<(), u32>(&mut store, "finish")?;
+        let id = 65536;
+        let value = 131072;
+        mem.write(&mut store, id, b"a\0b")?;
+        mem.write(&mut store, value, b"old")?;
+        define.call(&mut store, (3, 65536))?;
+        match case {
+            "unknown" => {
+                mem.write(&mut store, id, b"a\0c")?;
+                assert!(find.call(&mut store, 3).is_err());
+            }
+            "duplicate" => {
+                define.call(&mut store, (3, 1))?;
+                assert!(find.call(&mut store, 3).is_err());
+            }
+            "reads" => {
+                let h = find.call(&mut store, 3)?;
+                for _ in 0..63 {
+                    assert_eq!(read.call(&mut store, (h, 65536))?, 65536);
+                }
+                assert!(read.call(&mut store, (h, 65536)).is_err());
+            }
+            "lookups" => {
+                for n in 1..=256 {
+                    assert_eq!(find.call(&mut store, 3)?, n);
+                    release.call(&mut store, n)?;
+                }
+                assert!(find.call(&mut store, 3).is_err());
+            }
+            "proposals" | "space" => {
+                let h = find.call(&mut store, 3)?;
+                let (count, n) = if case == "space" {
+                    (64, 65536)
+                } else {
+                    (256, 1)
+                };
+                for _ in 0..count {
+                    replace.call(&mut store, (h, n))?;
+                }
+                assert!(replace.call(&mut store, (h, n)).is_err());
+            }
+            "fields" => {
+                for _ in 0..62 {
+                    define.call(&mut store, (3, 65536))?;
+                }
+                assert!(define.call(&mut store, (3, 65536)).is_err());
+            }
+            _ => {
+                mem.write(&mut store, id, b"d")?;
+                define.call(&mut store, (1, 3))?;
+                let h = find.call(&mut store, 1)?;
+                mem.write(&mut store, value, b"new")?;
+                replace.call(&mut store, (h, 3))?;
+                assert_eq!(read.call(&mut store, (h, 3))?, 3);
+                assert_eq!(&mem.data(&store)[value..value + 3], b"old");
+                release.call(&mut store, h)?;
+                assert_eq!(finish.call(&mut store, ())?, 1);
+                assert_eq!(&mem.data(&store)[4390912..4390915], b"new");
+                assert!(find.call(&mut store, 1).is_err());
+            }
+        }
+        missing.retain(|line| mem.data(&store)[base + line] == 0);
+    }
+    report("editor.watt", source, &missing, lines.len());
+    Ok(())
+}
+
+#[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
     let (bytes, base, lines) = instrument(source)?;

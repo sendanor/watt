@@ -80,6 +80,8 @@ Use `query main.watt --symbol square` to inspect the function’s signature, tes
 
 Use `patch main.watt edit.patch.json` to preview a [field edit](bootstrap/source-tools.md#preview-a-precise-change) in the CLI, virtual shell or Studio. Get the revision and field IDs from `query`. Add `--write` to save a checked edit, then run `test main.watt` to check its behavior.
 
+To write a custom editor, start with [edit.watt](examples/source/edit.watt) and the [tool interface](bootstrap/source-tools.md#write-a-tool-in-watt). Use the native CLI to run it today.
+
 Try `expand main.watt` in the virtual shell or Studio to inspect private macro calls and pipelines. The command checks nested source imports and prints only the selected module. Add `--json` for the [source map](bootstrap/source-tools.md#inspect-expansion). Use `expand main.watt --unfused` to keep filtering, mapping and reduction separate when a stage has side effects or can trap.
 
 Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to see the tests, contracts, coverage minimum and benchmarks without running the program. The local MCP server and Studio also offer `query` and `review` to agents with read access.
