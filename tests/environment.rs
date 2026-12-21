@@ -2964,3 +2964,82 @@ fn shared_wasi_run_isolated_stdio_and_status() {
     }
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shared_wasi_disk_grants_only_the_selected_files() {
+    let source = include_str!("wasi-disk.wat");
+    let p = workspace("wasi-disk", true);
+    command(&p, "copy", source);
+    command(
+        &p,
+        "fail",
+        &source.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))"),
+    );
+    command(
+        &p,
+        "trap",
+        &source.replace("(call $exit (i32.const 0))", "unreachable"),
+    );
+    put(&p, "input.watt", "selected\n");
+    shell(
+        &p,
+        &[
+            "disk",
+            "create",
+            "image",
+            "copy.wasm",
+            "fail.wasm",
+            "trap.wasm",
+            "input.watt",
+        ],
+        0,
+    );
+    shell(
+        &p,
+        &[
+            "disk",
+            "create",
+            "--dir",
+            "tree",
+            "copy.wasm",
+            "fail.wasm",
+            "trap.wasm",
+            "input.watt",
+        ],
+        0,
+    );
+    put(&p, "input.watt", "outer\n");
+    assert_eq!(
+        shell(&p, &["run", "--disk", "/home", "--wasi", "copy.wasm"], 0),
+        "outer\n"
+    );
+    put(&p, "private.watt", "outside");
+    for root in ["image", "tree"] {
+        let run = |file: &str, status| shell(&p, &["run", "--wasi", "--disk", root, file], status);
+        let before = shell(&p, &["disk", "snapshot", root], 0);
+        assert_eq!(run("fail.wasm", 7), "selected\n");
+        run("trap.wasm", 2);
+        run("tools.wasm", 2);
+        run("../copy.wasm", 2);
+        assert_eq!(shell(&p, &["disk", "snapshot", root], 0), before);
+        assert_eq!(run("copy.wasm", 0), "selected\n");
+        assert_eq!(
+            shell(&p, &["disk", "cat", root, "result.watt"], 0),
+            "selected\n"
+        );
+        assert_eq!(
+            script(&p, &format!("run copy.wasm --disk {root} --wasi\n"), 0),
+            "selected\n"
+        );
+    }
+    assert_eq!(shell(&p, &["cat", "result.watt"], 0), "outer\n");
+    for raw in [
+        "run --wasi --disk image --disk tree copy.wasm",
+        "run --wasi --disk /tmp copy.wasm",
+        "run --wasi --disk image",
+        "run --disk image copy.wasm",
+        "run --wasi --disk tree shell.wasm",
+    ] {
+        script(&p, &format!("{raw}\n"), 2);
+    }
+}

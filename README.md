@@ -110,6 +110,8 @@ build watt/examples/hello-wasi.wat hello.wasm
 run --wasi hello.wasm
 ```
 
+To grant a WASI command access to one disk, put the program and its inputs on that disk. Try `disk create sandbox.wdisk hello.wasm` followed by `run --wasi --disk sandbox.wdisk hello.wasm`. The program can read and replace files on the selected disk. Changes are saved only if it exits successfully. Use `--disk /home` only for programs you trust with your whole workspace.
+
 Run `disk create demo.wdisk main.watt` in either shell to pack saved files into a new portable disk image. Studio also offers the image for download. Use different filenames for files from different folders. The image stores each file at its root.
 
 Inspect the saved image with `disk list demo.wdisk --json`, read a file with `disk cat demo.wdisk main.watt`, or print its source snapshot with `disk snapshot demo.wdisk`. The same commands accept a directory disk. Each read leaves your working directory unchanged.

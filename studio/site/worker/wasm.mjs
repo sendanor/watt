@@ -220,9 +220,12 @@ export function candidate(runtime, code, args, files, outputs, role = 0, stdin =
   }
   for (const path of outputs) writes.set(path, next());
   const output = decode(next());
-  if (role === 5) {
+  if (role === 5 || role === 6) {
     const stderr = decode(next());
-    return { stdout: output, stderr, status: result.getUint8(p) };
+    const status = result.getUint8(p++);
+    const paths = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    while (p < length) writes.set(paths.decode(next()), next());
+    return { stdout: output, stderr, status, writes };
   }
   const data = next();
   const calls = [];

@@ -406,6 +406,35 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     } else {
         mode
     };
+    if mode == 10 {
+        ensure!(args.len() >= 2, "missing WASI command");
+        let root = resolve(&mount.disk, &mount.cwd, &args[0])?;
+        let current = args[0] == "/home";
+        let disk = if current {
+            mount.disk.clone()
+        } else {
+            mount.disk.scoped(&root)?
+        };
+        let path = crate::module_name(args[1].as_ref())?;
+        // A disk grant supplies the program itself. No outer executable,
+        // AI grant, directory listing extension or nested loader is inherited.
+        let (status, child) = execute(
+            path.as_ref(),
+            &args[2..],
+            Workspace::Image(disk),
+            Role::Plain,
+            None,
+        )?;
+        if status == 0 {
+            let child = child.context("missing WASI disk")?.disk;
+            if current {
+                mount.disk = child;
+            } else {
+                mount.disk.commit_scoped(&root, child)?;
+            }
+        }
+        return Ok(status.into());
+    }
     if mode == 9 {
         let path = resolve(&mount.disk, &mount.cwd, &args[0])?;
         let name = crate::module_name(path.as_ref())?;

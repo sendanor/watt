@@ -108,6 +108,27 @@ impl Disk {
         Ok(disk)
     }
 
+    // WASI can create and rewrite files, but cannot unlink or rename.
+    // Publish only the final byte changes after all quota checks succeed.
+    pub(crate) fn commit_scoped(&mut self, root: &str, child: Self) -> Result<()> {
+        if self.exists(root) {
+            let bytes = child.encode();
+            if self.get(root)? != bytes {
+                self.insert(root, bytes)?;
+            }
+        } else {
+            let mut next = self.clone();
+            for (name, data) in child.files {
+                let target = format!("{root}/files/{name}");
+                if self.get(&target).ok() != Some(data.as_slice()) {
+                    next.insert(&target, data)?;
+                }
+            }
+            *self = next;
+        }
+        Ok(())
+    }
+
     fn from_image(path: &Path, bytes: &[u8]) -> Result<Self> {
         let mut disk = Self::new(path);
         let end = bytes

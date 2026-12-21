@@ -896,6 +896,57 @@ test("WASI commands get only argv and stdin and report both streams and status",
   assert.ok((await post({ action: "shell", raw: "run --wasi bin/hello.wasm", revision: 0 }, "other-wasi")).error);
 });
 
+test("WASI disk grants isolate module lookup and commit only successful changes", async () => {
+  const code = read("tests/wasi-disk.wat", "utf8");
+  const compileCommand = text => encode(compile(modules.compiler, { "main.watt": text }, "main.watt"));
+  const artifacts = {
+    "copy.wasm": compileCommand(code),
+    "fail.wasm": compileCommand(code.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))")),
+    "trap.wasm": compileCommand(code.replace("(call $exit (i32.const 0))", "unreachable")),
+    "data.wasm": compileCommand(code.replace("result.watt", "result.data")),
+  };
+  for (const selector of ["image", "tree", "/home"]) {
+    const owner = "wasi-" + selector;
+    await commit(env.DB, owner, { revision: 0, directories: [], files: { "input.watt": "selected\n" }, artifacts });
+    let revision = 1;
+    const cmd = raw => post({ action: "shell", raw, revision }, owner);
+    if (selector !== "/home") {
+      const flags = selector === "tree" ? "--dir " : "";
+      const result = await cmd("disk create " + flags + selector + " input.watt copy.wasm fail.wasm trap.wasm data.wasm");
+      assert.equal(result.revision, ++revision, result.error);
+      const workspace = await snapshot(env.DB, owner);
+      workspace.files["private.watt"] = "outside";
+      workspace.files["input.watt"] = "outer";
+      workspace.artifacts["copy.wasm"] = artifacts["trap.wasm"];
+      await commit(env.DB, owner, workspace);
+      revision++;
+    }
+    const before = await snapshot(env.DB, owner);
+    const run = name => cmd("run --wasi --disk " + selector + " " + name);
+    const failed = await run("fail.wasm");
+    assert.equal(failed.status, 7, failed.error);
+    assert.ok((await run("trap.wasm")).error);
+    assert.ok((await run("../copy.wasm")).error);
+    assert.ok((await run("missing.wasm")).error);
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+    const result = await run("copy.wasm");
+    assert.equal(result.stdout, "selected\n", result.error);
+    assert.equal(result.revision, ++revision);
+    assert.equal((await cmd("disk cat " + selector + " result.watt")).output, "selected\n");
+    assert.equal((await cmd("run copy.wasm --disk " + selector + " --wasi")).revision, revision);
+    const data = await run("data.wasm");
+    assert.equal(data.revision, ++revision, data.error);
+    assert.equal((await cmd("disk cat " + selector + " result.data")).output, "selected\n");
+    if (selector !== "/home") {
+      const saved = await snapshot(env.DB, owner);
+      assert.equal(saved.files["input.watt"], "outer");
+      assert.equal(saved.files["result.watt"], undefined);
+    }
+    assert.ok((await cmd("run --wasi --disk /tmp copy.wasm")).error);
+    assert.ok((await cmd("run --disk " + selector + " copy.wasm")).error);
+  }
+});
+
 test("WATT creates canonical disk images from saved private files", async () => {
   const cases = JSON.parse(read("tests/disk-create.json", "utf8"));
   const owner = "image-writer";

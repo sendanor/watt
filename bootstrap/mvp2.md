@@ -76,7 +76,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
 | `repl [EXPR]` | [Evaluate numeric instructions](source-tools.md#evaluate-a-line) once or enter a session. Use `:check` to validate without calling the function, `:doc MODULE` to inspect a draft and `:quit` to leave. |
 | `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
-| `run --wasi COMMAND.wasm [-- ARGS...]` | Run an isolated WASI command with standard streams in either shell. |
+| `run --wasi [--disk DISK] COMMAND.wasm [-- ARGS...]` | Run a WASI command with standard streams. Optionally grant read and write access to one virtual disk. |
 | `exec COMMAND.wasm [ARGS...]` | Start a local WASI child with access to the mounted disk and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
 
@@ -87,6 +87,22 @@ Use relative paths or absolute paths under `/home`. Omitting the file in a sourc
 Use `run --wasi hello.wasm` or `run hello.wasm --wasi` for a compiled command with an exported `_start`. Pass arguments after `--`. For example, `run --wasi probe.wasm -- 'two arg' --help` sends two arguments after the program basename. The shell preserves quotes as argument boundaries. The [shared test command](../tests/wasi-command.wat) checks that fd 3 has no directory, echoes the first argument and stdin to stdout, writes the second argument to stderr and exits with status 7.
 
 Mode 9 resolves the module on the current virtual disk and starts a fresh instance without a preopened disk, loader, network or AI grant. The local host inherits standard streams and propagates the command's exit code. A nonzero status aborts the local shell batch. The Studio shell action accepts an optional UTF-8 `stdin` string up to 64 KiB and returns `stdout`, `stderr`, `status` and a combined text display. The terminal supplies EOF by default. Studio uses interpreter role 5 with 10 million fuel units, a 16 MiB memory limit, a 128 KiB module limit and a 1 MiB result frame. The response frame contains two length-prefixed byte streams followed by one unsigned status byte. No output file or launch requests are permitted. Current Studio WASI stream calls accept one iovec per operation.
+
+### Grant one disk
+
+Store a command and its inputs together. The following example assumes you have already built `hello.wasm`.
+
+```sh
+disk create --dir sandbox hello.wasm
+run --wasi --disk sandbox hello.wasm
+disk list sandbox
+```
+
+The disk selector resolves from the working directory. The command path resolves inside that disk, even when a file with the same name exists in the outer workspace. Use a directory disk or a disk image. The special selector `/home` grants the entire current workspace. A program with this grant may overwrite sources and tools. Use a separate disk for an unfamiliar program.
+
+Mode 10 takes the disk selector, command and arguments. Only the selected files are preopened as `/home` on fd 3. No loader, directory listing extension or AI grant is inherited. A trap, nonzero exit or failed publication discards the command's writes. Local shell edits also remain subject to batch rollback. Studio checks the owner revision and storage limits before committing the changed files. A successful image update returns the new image for download.
+
+Studio interpreter role 6 adds the selected files and directory names to the role 5 request. It allows up to 64 open file descriptors. File paths are relative to fd 3. The interpreter appends length-prefixed UTF-8 path and raw data pairs to a successful response. The host checks these paths again on publication. The 1 MiB request and response bounds include the input snapshot and returned changes respectively. Studio source files must remain valid UTF-8 text. See the [shared disk fixture](../tests/wasi-disk.wat) for a copy and read-back example.
 
 ## Create a nested directory disk
 
@@ -197,7 +213,7 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 
 | Import | Contract |
 | --- | --- |
-| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Mode 6 accepts an optional third path to an instrumented copy. Mode 9 runs an isolated WASI command with standard streams only. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Modes 20 and 28 add bit 4 to modes 4 and 12 to start a fresh snapshot for suite extraction against a saved target or measurement after a persistent build. Bad requests trap. |
+| `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Mode 6 accepts an optional third path to an instrumented copy. Mode 9 runs an isolated WASI command with standard streams only. Mode 10 grants one virtual disk to a WASI command. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Modes 20 and 28 add bit 4 to modes 4 and 12 to start a fresh snapshot for suite extraction against a saved target or measurement after a persistent build. Bad requests trap. |
 | `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. For `tools.wasm list`, supply all file paths relative to the mount in UTF-8 byte order, without directory entries. The guest adds `/home/` and handles JSON quoting. For `tools.wasm snapshot`, index zero contains the 64-byte revision token. Subsequent indices contain sorted paths to valid UTF-8 sources. Read each with a read-only descriptor on fd 3. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
 
 Mode 3 accepts `bench COMPILER FILE TARGET SUITE ITERATIONS SAMPLES SEED LIMIT FORMAT REPORT BASELINE PREVIOUS RECHECK ROOT`. A local host accepts the earlier eleven fields with the last four omitted. An empty string omits an optional path or limit. The shell supplies decimal counts and seed, plus `text` or `json`. Only a successful command with an explicit report path can persist JSON. For `--root DIR --emit-wasm`, format `emit` selects a harness output at the report slot. The root filters compiler inputs without changing the working directory.

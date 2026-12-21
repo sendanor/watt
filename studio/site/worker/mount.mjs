@@ -81,7 +81,7 @@ async function unpack(bytes) {
 
 export async function openMount(disk, root) {
   const artifacts = disk.artifacts ?? {};
-  let files, revision;
+  let files, revision, directories;
   if (Object.hasOwn(artifacts, root)) {
     return unpack(decode(artifacts[root]));
   } else {
@@ -92,6 +92,7 @@ export async function openMount(disk, root) {
       check(disk.directories.includes(base));
     }
     const prefix = root ? base + "/" : "";
+    directories = new Set(disk.directories.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)));
     files = Object.create(null);
     for (const [path, value] of Object.entries({ ...disk.files, ...artifacts })) {
       if (path.startsWith(prefix))
@@ -100,17 +101,21 @@ export async function openMount(disk, root) {
     // A directory shares the owner's optimistic commit boundary.
     revision = await digest(JSON.stringify([disk.revision, root]));
   }
-  return { files, revision };
+  return { files, revision, directories };
 }
 
 // Rewrite only the ordered file table. Preserve empty folders and the
 // validated DIRS trailer exactly, including their original byte order.
-export async function replaceEntry(view, path, data) {
+export async function replaceEntries(view, changes) {
   const { files, directories, parents, tail } = view;
-  check(valid(path) && utf8.encode(path).length <= 512 && !directories.has(path) && !parents.has(path));
-  for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1))
-    check(!Object.hasOwn(files, path.slice(0, i)));
-  files[path] = data;
+  for (const [path, data] of changes) {
+    check(valid(path) && utf8.encode(path).length <= 512 && !directories.has(path) && !parents.has(path));
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+      check(!Object.hasOwn(files, path.slice(0, i)));
+      parents.add(path.slice(0, i));
+    }
+    files[path] = data;
+  }
   const rows = Object.entries(files).map(([name, value]) => [utf8.encode(name), value]);
   check(rows.length <= 1024);
   rows.sort(([a], [b]) => compare(a, b));

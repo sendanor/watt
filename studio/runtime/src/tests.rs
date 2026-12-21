@@ -233,13 +233,17 @@ fn malformed_tool_requests_are_bounded() {
         (memory (export "memory") 1)
         (func (export "_start") i32.const 0 i32.const -1 i32.store
         i32.const 1 i32.const 1 i32.const 0 call $launch drop))"#;
-    for mode in [7, 9, 13, 16, 20, 28, 29] {
+    for mode in [7, 9, 10, 13, 16, 20, 28, 29] {
         let launch = bad_launch.replace("i32.const -1", "i32.const 16").replace(
             "i32.const 1 i32.const 1 i32.const 0 call",
             &format!("i32.const {mode} i32.const 1 i32.const 0 call"),
         );
         let result = tool(&launch, 3, &[], &[], "", &[]);
-        assert_eq!(result.is_ok(), matches!(mode, 9 | 20 | 28), "mode {mode}");
+        assert_eq!(
+            result.is_ok(),
+            matches!(mode, 9 | 10 | 20 | 28),
+            "mode {mode}"
+        );
     }
     assert!(tool(bad_launch, 3, &[], &[], "", &[])
         .unwrap_err()
@@ -462,4 +466,69 @@ fn isolated_wasi_commands_keep_streams_separate() {
       (func (export "_start")
         (if (i32.ne (call $dir (i32.const 3) (i32.const 0) (i32.const 5)) (i32.const 8)) (then unreachable))))"#;
     assert_eq!(tool(name, 5, &[], &[], "", &[]).unwrap(), vec![0; 9]);
+}
+
+#[test]
+fn mounted_command_releases_changes_only_on_success() {
+    let code = include_str!("../../../tests/wasi-disk.wat");
+    let run = |src: &str| tool(src, 6, &["copy.wasm"], &[], "", &[("input.watt", "data")]);
+    let changed = run(code).unwrap();
+    assert_eq!(
+        changed,
+        b"\x04\0\0\0data\0\0\0\0\0\x0b\0\0\0result.watt\x04\0\0\0data"
+    );
+    let failed =
+        run(&code.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))")).unwrap();
+    assert_eq!(failed, b"\x04\0\0\0data\0\0\0\0\x07");
+    assert!(run(&code.replace("(call $exit (i32.const 0))", "unreachable")).is_err());
+    let prefix = code.split("  (func (export \"_start\")").next().unwrap();
+    let probe = |body: &str| {
+        let module = format!("{prefix} (func (export \"_start\") {body}))");
+        tool(
+            &module,
+            6,
+            &[],
+            &[],
+            "",
+            &[("input.watt", "data"), ("result.watt/sub", "a")],
+        )
+    };
+    for (call, errno) in [
+        (
+            "(call $file (i32.const 64) (i32.const 10) (i32.const 9) (i64.const 2))",
+            76,
+        ),
+        (
+            "(call $file (i32.const 80) (i32.const 11) (i32.const 9) (i64.const 64))",
+            54,
+        ),
+        (
+            "(call $read (i32.const 6) (i32.const 8) (i32.const 1) (i32.const 24))",
+            8,
+        ),
+        ("(call $close (i32.const 9))", 8),
+    ] {
+        probe(&format!(
+            "(if (i32.ne {call} (i32.const {errno})) (then unreachable))"
+        ))
+        .unwrap();
+    }
+    probe(r#"(drop (call $file (i32.const 64) (i32.const 10) (i32.const 0) (i64.const 2)))
+      (if (i32.ne (call $write (i32.const 4) (i32.const 8) (i32.const 1) (i32.const 24)) (i32.const 76)) (then unreachable))
+      (loop $more (br_if $more (i32.eqz (call $file (i32.const 64) (i32.const 10) (i32.const 0) (i64.const 2)))))
+      (if (i32.ne (call $file (i32.const 64) (i32.const 10) (i32.const 0) (i64.const 2)) (i32.const 33)) (then unreachable))"#).unwrap();
+    // A regular file cannot also be a parent directory.
+    probe(r#"(i32.store16 (i32.const 74) (i32.const 30767))
+      (if (i32.ne (call $file (i32.const 64) (i32.const 12) (i32.const 9) (i64.const 64)) (i32.const 54)) (then unreachable))"#).unwrap();
+    let dir = code.replace("input.watt", "main.watt");
+    assert!(run(&dir.replace(
+        "(call $load (i32.const 64) (i32.const 10))",
+        "(call $load (i32.const 64) (i32.const 9))"
+    ))
+    .is_err());
+    assert!(run(&code.replace("input.watt", r"\ffnput.watt")).is_err());
+    assert!(probe(
+        "(drop (call $file (i32.const 64) (i32.const 513) (i32.const 0) (i64.const 2)))"
+    )
+    .is_err());
 }

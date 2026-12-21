@@ -7,7 +7,17 @@ const WASI: &str = "wasi_snapshot_preview1";
 const LIMIT: usize = 1 << 20;
 type Result<T> = std::result::Result<T, Error>;
 
+struct Descriptor {
+    index: usize,
+    offset: usize,
+    rights: u64,
+}
+
 struct Workspace {
+    // Only role 6 receives a private copy of a virtual disk.
+    mounted: bool,
+    descriptors: Vec<Option<Descriptor>>,
+    changed: std::collections::BTreeSet<usize>,
     limits: StoreLimits,
     args: Vec<Vec<u8>>,
     files: Vec<(Vec<u8>, Vec<u8>)>,
@@ -82,6 +92,33 @@ fn transfer(
     let start = u32::from_le_bytes(v[..4].try_into().unwrap());
     let length = u32::from_le_bytes(v[4..].try_into().unwrap()) as usize;
     let buf = slice(mem, start, length)?;
+    if state.mounted && fd >= 4 {
+        state.charge(length)?;
+        let Some(Some(handle)) = state.descriptors.get_mut((fd - 4) as usize) else {
+            return Ok(8);
+        };
+        let rights = if write { 64 } else { 2 };
+        if handle.rights & rights == 0 {
+            return Ok(76);
+        }
+        let bytes = &mut state.files[handle.index].1;
+        let pos = handle.offset;
+        let n = if write {
+            require(pos + length <= LIMIT)?;
+            bytes.resize(bytes.len().max(pos + length), 0);
+            bytes[pos..pos + length].copy_from_slice(buf);
+            state.changed.insert(handle.index);
+            length
+        } else {
+            let start = pos.min(bytes.len());
+            let n = length.min(bytes.len() - start);
+            buf[..n].copy_from_slice(&bytes[start..start + n]);
+            n
+        };
+        handle.offset += n;
+        put(mem, done, n)?;
+        return Ok(0);
+    }
     let n = if write {
         state.charge(length)?;
         let dest = match (fd, state.output) {
@@ -125,7 +162,7 @@ fn entry_name(mut c: Guest, i: u32, p: u32) -> Result<i32> {
 fn launch(mut c: Guest, mode: u32, count: u32, p: u32) -> Result<i32> {
     let (mem, s) = access(&mut c)?;
     require(
-        matches!(mode, 0..=6 | 8 | 9 | 12 | 20 | 28)
+        matches!(mode, 0..=6 | 8..=10 | 12 | 20 | 28)
             && (1..=64).contains(&count)
             && s.launches.len() < 16384,
     )?;
@@ -165,7 +202,7 @@ fn args_get(mut c: Guest, table: u32, mut dest: u32) -> Result<i32> {
 }
 
 fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
-    if c.data().stderr.is_some() {
+    if c.data().stderr.is_some() && !c.data().mounted {
         return Ok(8);
     }
     require(fd == 3)?;
@@ -176,7 +213,7 @@ fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
 }
 
 fn fd_prestat_dir_name(mut c: Guest, fd: u32, p: u32, n: u32) -> Result<i32> {
-    if c.data().stderr.is_some() {
+    if c.data().stderr.is_some() && !c.data().mounted {
         return Ok(8);
     }
     require(fd == 3 && n == 5)?;
@@ -188,18 +225,81 @@ fn fd_prestat_dir_name(mut c: Guest, fd: u32, p: u32, n: u32) -> Result<i32> {
 fn path_open(
     mut c: Guest,
     fd: u32,
-    _: u32,
+    lookup: u32,
     p: u32,
     n: u32,
     flags: u32,
     rights: u64,
-    _: u64,
-    _: u32,
+    inherit: u64,
+    options: u32,
     out: u32,
 ) -> Result<i32> {
     let (mem, s) = access(&mut c)?;
     require(fd == 3)?;
     let path = slice(mem, p, n as usize)?;
+    if s.mounted {
+        // No path reaches a host filesystem. Charge even failing scans.
+        require(lookup == 0 && inherit == 0 && options == 0 && n <= 512)?;
+        s.charge(32 * (s.files.len() + s.names.len()))?;
+        let name = std::str::from_utf8(path).map_err(|_| Error::new("Invalid disk path"))?;
+        if name.contains(['\\', ':'])
+            || name.chars().any(char::is_control)
+            || name.split('/').any(|p| matches!(p, "" | "." | ".."))
+        {
+            return Ok(76);
+        }
+        let create = flags & 1 != 0;
+        let exclusive = flags & 4 != 0;
+        let truncate = flags & 8 != 0;
+        if flags & !13 != 0
+            || rights & !66 != 0
+            || (exclusive && !create)
+            || ((create || truncate) && rights & 64 == 0)
+        {
+            return Ok(76);
+        }
+        let Some(slot) = s.descriptors.iter().position(Option::is_none) else {
+            return Ok(33);
+        };
+        let mut existing = None;
+        for (i, (other, _)) in s.files.iter().enumerate() {
+            if other == path {
+                existing = Some(i);
+            } else if other
+                .strip_prefix(&*path)
+                .is_some_and(|p| p.starts_with(b"/"))
+                || path
+                    .strip_prefix(other.as_slice())
+                    .is_some_and(|p| p.starts_with(b"/"))
+            {
+                return Ok(54);
+            }
+        }
+        if s.names.iter().any(|dir| dir == path) {
+            return Ok(54);
+        }
+        let index = match existing {
+            Some(_) if exclusive => return Ok(20),
+            Some(i) => i,
+            None if !create => return Ok(44),
+            None => {
+                require(s.files.len() < 1024)?;
+                s.files.push((path.to_vec(), Vec::new()));
+                s.files.len() - 1
+            }
+        };
+        if existing.is_none() || truncate {
+            s.files[index].1.clear();
+            s.changed.insert(index);
+        }
+        s.descriptors[slot] = Some(Descriptor {
+            index,
+            offset: 0,
+            rights,
+        });
+        put(mem, out, 4 + slot)?;
+        return Ok(0);
+    }
     match (flags, rights) {
         (0, 2) if s.input.is_none() => {
             let Some(i) = s.files.iter().position(|(name, _)| name == path) else {
@@ -226,6 +326,13 @@ fn path_open(
 
 fn fd_close(mut c: Guest, fd: u32) -> Result<i32> {
     let (_, s) = access(&mut c)?;
+    if s.mounted {
+        let handle = s
+            .descriptors
+            .get_mut(fd.wrapping_sub(4) as usize)
+            .and_then(Option::take);
+        return Ok(if handle.is_some() { 0 } else { 8 });
+    }
     require(fd == 4 || fd == 5)?;
     if fd == 4 {
         s.input = None;
@@ -295,6 +402,7 @@ fn execute(
     // A compiler may produce two Wasm modules and a JSON report. A
     // library install may create one file per virtual disk slot.
     let isolated = role == 5;
+    let mounted = role == 6;
     let exclusive = role == 4;
     let max_outputs = match role {
         4 => 128,
@@ -304,7 +412,7 @@ fn execute(
         0 => 3,
         _ => 2,
     };
-    require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 5)?;
+    require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 6)?;
     let module = Module::new(&engine, &code[..])?;
     let mut state = Workspace {
         limits: StoreLimitsBuilder::new()
@@ -324,7 +432,10 @@ fn execute(
         opened: vec![false; count],
         exclusive,
         log: vec![],
-        stderr: isolated.then(Vec::new),
+        stderr: (isolated || mounted).then(Vec::new),
+        mounted,
+        descriptors: (0..64).map(|_| None).collect(),
+        changed: Default::default(),
         input: None,
         output: None,
         budget: 8 << 20,
@@ -343,6 +454,7 @@ fn execute(
     while !frame.is_empty() {
         state.files.push((take(&mut frame)?, take(&mut frame)?));
     }
+    require(!mounted || (count == 0 && names <= 1024 && state.files.len() <= 1024))?;
     require(!isolated || (count == 0 && names == 0 && state.files.is_empty()))?;
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
@@ -360,7 +472,7 @@ fn execute(
     let start = instance.get_typed_func::<(), ()>(&store, "_start")?;
     let mut status = 0;
     if let Err(error) = start.call(&mut store, ()) {
-        if isolated {
+        if isolated || mounted {
             let code = error.i32_exit_status().ok_or(error)?;
             status = u8::try_from(code).map_err(|_| Error::new("Invalid WASI exit status"))?;
         } else if error.i32_exit_status() != Some(0) {
@@ -379,6 +491,17 @@ fn execute(
             result.extend(stream);
         }
         result.push(status);
+        // Role 6 appends length-prefixed path/data pairs only on success.
+        if mounted && status == 0 {
+            for i in state.changed {
+                let (name, data) = &state.files[i];
+                require(result.len() + name.len() + data.len() + 8 <= LIMIT)?;
+                for field in [name, data] {
+                    result.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                    result.extend(field);
+                }
+            }
+        }
         return Ok(result);
     }
     require(state.opened[..count].iter().all(|opened| *opened))?;

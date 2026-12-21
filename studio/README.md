@@ -65,7 +65,7 @@ Run [`review main.watt`](../bootstrap/source-tools.md#review-test-changes) to in
 
 Run `doc` to read the open file’s documentation or `doc --format tasks` to list tasks with line and column numbers. Use `doc --json` or `lint --json` to include source locations and diagnostics in one report. Run `lint --strict` to check parameter and return annotations, unused named locals and redundant additions. Use `lint --style main.watt` to include functions without descriptions or inline tests. The starter file's `main` function relies on the run example above. Try adding `(test (args) (expect 144))` before its call and run `test main.watt`.
 
-Run `run --wasi COMMAND.wasm -- ARG` to execute a [WASI command](../bootstrap/mvp2.md#run-a-wasi-command) with standard streams only. The local host also supports `exec` for children that need the current disk. Studio runs bundled commands directly and custom tools inside a bounded interpreter. The editor, public catalog bytes and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
+Run `run --wasi COMMAND.wasm -- ARG` to execute a [WASI command](../bootstrap/mvp2.md#run-a-wasi-command) with standard streams only. Use `run --wasi --disk DISK COMMAND.wasm` to [grant one virtual disk](../bootstrap/mvp2.md#grant-one-disk). The command must be on that disk and may replace any of its files. The local host also supports `exec` for children that need the current disk. Studio runs bundled commands directly and custom tools inside a bounded interpreter. The editor, public catalog bytes and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
 
 ## Use your own toolset
 
