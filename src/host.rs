@@ -433,6 +433,22 @@ fn execute(
                 mount.listing = if name == "tools.wasm" && args.first().is_some_and(|s| s == "list")
                 {
                     mount.disk.file_names()
+                } else if name == "tools.wasm"
+                    && matches!(args,[op,_,_,_] if matches!(op.as_str(),"put"|"preview"))
+                {
+                    let source = mount.disk.get(&args[1])?;
+                    let old = mount.disk.get(&args[2]).ok();
+                    let same = match old {
+                        None => "",
+                        Some(bytes) if bytes == source => "1",
+                        Some(_) => "0",
+                    };
+                    vec![
+                        mount.disk.revision()?,
+                        old.map_or(0, <[u8]>::len).to_string(),
+                        source.len().to_string(),
+                        same.into(),
+                    ]
                 } else if name == "tools.wasm" && args.first().is_some_and(|s| s == "snapshot") {
                     let mut listing = vec![mount.disk.revision()?];
                     for (path, _) in mount.disk.snapshot_sources()? {

@@ -379,6 +379,10 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 } else {
                     args[2] = dir;
                 }
+            } else if matches!(args[1].as_str(), "put" | "preview") {
+                ensure!(args.len() == 5, "expected source, destination and revision");
+                args[2] = local(&args[2])?;
+                args[3] = local(&args[3])?;
             } else if args[1] != "list" {
                 // A whole-mount listing has no path operands to resolve.
                 for input in &mut args[2..] {
@@ -437,7 +441,23 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let path = crate::module_name(module)?;
     match (kind, &args[1..]) {
         (0, child_args) => {
-            let grant = state.ai.as_ref().and_then(|g| g.for_child(path, disk));
+            let transfer = match child_args {
+                [op, source, target, pin]
+                    if path == "tools.wasm" && matches!(op.as_str(), "put" | "preview") =>
+                {
+                    ensure!(
+                        pin.is_empty() || pin == &disk.revision()?,
+                        "stale or invalid disk revision"
+                    );
+                    Some((op, source, target))
+                }
+                _ => None,
+            };
+            let grant = if transfer.is_some() {
+                None
+            } else {
+                state.ai.as_ref().and_then(|g| g.for_child(path, disk))
+            };
             let (status, child) = execute(
                 module,
                 child_args,
@@ -446,7 +466,21 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 grant,
             )?;
             if status == 0 {
-                *disk = child.context("missing child disk")?.disk;
+                let staged = child.context("missing child disk")?.disk;
+                if let Some((op, source, target)) = transfer {
+                    // A private tool can only publish the requested copy.
+                    // Never propagate unrelated writes or a preview's disk.
+                    let bytes = staged.get(target)?;
+                    ensure!(
+                        bytes == disk.get(source)?,
+                        "disk copy changed the source bytes"
+                    );
+                    if op == "put" && disk.get(target).ok() != Some(bytes) {
+                        disk.insert(target, bytes.to_vec())?;
+                    }
+                } else {
+                    *disk = staged;
+                }
             }
             Ok(status.into())
         }

@@ -43,6 +43,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
 | `disk list [/home] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
+| `disk put [/home] DEST SOURCE [--dry-run] [--revision SHA256]` | Create or replace a file using another saved file on this mount. Preview the change and pin it to the printed revision. |
 | `disk snapshot [/home]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
 | `disk cat FILE` | Read a file using the current directory or an absolute path under `/home`. Studio displays source text and saved JSON reports. |
 | `ls [DIR]` | List immediate children with a trailing slash for directories. |
@@ -77,6 +78,12 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `exit` | Finish successfully and publish pending writes. |
 
 Use relative paths or absolute paths under `/home`. Omitting the file in a source command selects `main.watt` locally or the current editor file in Studio. Each shell invocation is one transaction except for explicit [AI session reservations](ai.md#retry-a-rejected-draft). A successful child updates the shell's working copy. A failing command stops the supplied shell, discarding pending changes. An explicit AI checkpoint survives command failure. Exit 1 indicates a failed expectation, exit 2 a usage, validation or runtime error. A child can return another status. Stream output is immediate. The shell can overwrite programs, including itself. Keep a clean copy of trusted tools.
+
+## Copy a saved file safely
+
+Run `disk put draft.watt main.watt --dry-run` in the shell. Read the action, destination and old and new byte counts. To apply the copy, replace `--dry-run` with `--revision` followed by the printed 64-character token. If the disk changed, inspect the new preview first. Omitting both options writes immediately. The destination comes first, as in the native disk command.
+
+Both paths resolve from the working directory. Use absolute `/home/...` paths to work from the root and create parent directories first. The optional mount argument selects only `/home`. Studio requires saved edits and keeps artifacts separate from source files. A copied artifact must keep its extension. On a local persistent disk, use the native command below to import external files.
 
 ## Git and ordinary files
 
@@ -138,6 +145,8 @@ The loader requires `run --shell --disk DISK`. It accepts validated disk binarie
 For numeric expressions, mode 3 accepts `eval value SOURCE` or `eval type SOURCE`. The WATT shell supplies one complete module with a zero-argument `main` export. It checks nesting outside comments and quoted tokens and rejects embedded newlines. A newline before the closing delimiters terminates any trailing line comment. Only the disk's `compiler.wasm` and that source enter a new scratch disk. Studio uses its bundled compiler. The runner receives the resulting bytes without filesystem, AI or loader imports. The host prints a JSON record. A bad expression yields a diagnostic and the session continues. Each evaluation and each `repl enter` or `repl leave` notification counts toward the local shell's launch limit. When started with `-- repl`, the guest stops reading at `:quit`. In a shell script, `:quit` returns to the shell.
 
 Mode 3 accepts `eval doc SOURCE` for a one-line module. The local host starts `source.wasm repl repl` on a temporary disk containing the source tool and the supplied text. The child has no shell input or loader permission. Studio supplies the text to its bundled source tool. Neither host saves changes from this command.
+
+For a disk transfer, mode 0 launches `tools.wasm put SOURCE DEST PIN` or `tools.wasm preview SOURCE DEST PIN`. An empty pin allows the current revision. The host resolves both paths and validates the pin before execution. The `name` slots 0 through 3 supply the revision, old and new decimal byte counts, and a comparison result. An empty result means absent, `0` means different and `1` means identical. The guest checks the pin again and copies through WASI. A preview exercises the same quota checks on a disposable copy. The host verifies the output against the input and publishes only the requested destination for a successful write.
 
 Mode 3 accepts `index MODE ROOT SELECTION`. The shell packs the relative names and optional pins into one LF-separated argument. An empty selection uses `list` mode. For `text` and `json` the compiler can read only the named files under the selected root. The host validates each scratch build and discards it. Each `source.wasm index-entry FILE MODE PIN` invocation reads one file, with an empty final argument for an unpinned revision. The host buffers up to 4 MiB of records. In JSON mode, `source.wasm index-join parts` reads alternating pin and entry lines from a temporary file. No child receives terminal input, an AI grant or a persistent output path. Update the shell, compiler and source tool together.
 

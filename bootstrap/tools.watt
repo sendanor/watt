@@ -223,10 +223,65 @@
       (if (local.get $length)
         (then (call $send (local.get $out) (i32.const 8192) (local.get $length)) (br $copy)))))
 
+  (data (i32.const 4700) "put\00preview\00")
+  (data (i32.const 4720) "Create\00Replace\00Unchanged\00")
+  (data (i32.const 4750) " /home/\00  \00 -> \00")
+  (data (i32.const 4770) " bytes\0aNo changes saved. Recheck with --revision \00")
+
+  ;; Print a nonempty argument or literal without its NUL terminator.
+  (func $print (param $text i32)
+    (call $send (i32.const 1) (local.get $text) (call $len (local.get $text))))
+
+  ;; A preview runs the same copy on a disposable disk. Metadata slots
+  ;; 1 and 2 hold decimal sizes. Slot 3 is empty for a new file, 1 for
+  ;; equal bytes and 0 for different bytes. The revision is at 4608.
+  (func $preview (param $target i32) (local $action i32) (local $length i32)
+    (local.set $action (i32.const 4720))
+    (if (call $name (i32.const 3) (i32.const 4900))
+      (then
+        (local.set $action (select (i32.const 4735) (i32.const 4727)
+            (i32.eq (i32.load8_u (i32.const 4900)) (i32.const 49))))))
+    (call $print (local.get $action))
+    (call $print (i32.const 4750))
+    (call $print (local.get $target))
+    (call $print (i32.const 4758))
+    (local.set $length (call $name (i32.const 1) (i32.const 4900)))
+    (call $send (i32.const 1) (i32.const 4900) (local.get $length))
+    (call $print (i32.const 4761))
+    (local.set $length (call $name (i32.const 2) (i32.const 4900)))
+    (call $send (i32.const 1) (i32.const 4900) (local.get $length))
+    (call $print (i32.const 4770))
+    (call $send (i32.const 1) (i32.const 4608) (i32.const 64))
+    (call $send (i32.const 1) (i32.const 4200) (i32.const 1)))
+
+  ;; Compare the opaque pin before opening either file. Never truncate
+  ;; an alias of the input, even when called outside the shell.
+  (func $put (param $source i32) (param $target i32) (param $pin i32) (param $dry i32)
+    (local $in i32) (local $out i32)
+    (call $check (i32.ne (call $name (i32.const 0) (i32.const 4608)) (i32.const 64)))
+    (i32.store8 (i32.const 4672) (i32.const 0))
+    (if (i32.load8_u (local.get $pin))
+      (then (call $check (i32.eqz (call $same (local.get $pin) (i32.const 4608))))))
+    (if (i32.eqz (call $same (local.get $source) (local.get $target)))
+      (then
+        (local.set $in (call $file (local.get $source) (i32.const 0) (i64.const 2)))
+        (local.set $out (call $file (local.get $target) (i32.const 9) (i64.const 64)))
+        (call $copy_stream (local.get $in) (local.get $out))
+        (call $check (call $close (local.get $in)))
+        (call $check (call $close (local.get $out)))))
+    (if (local.get $dry) (then (call $preview (local.get $target)))))
+
   ;; Use one descriptor for reading and a separate destination for copies.
   (func (export "_start") (local $argc i32) (local $command i32) (local $in i32) (local $out i32)
     (local.set $argc (call $arguments))
     (local.set $command (i32.load (i32.const 260)))
+    (if (i32.or (call $same (local.get $command) (i32.const 4700))
+        (call $same (local.get $command) (i32.const 4704)))
+      (then
+        (call $check (i32.ne (local.get $argc) (i32.const 5)))
+        (call $put (i32.load (i32.const 264)) (i32.load (i32.const 268)) (i32.load (i32.const 272))
+          (call $same (local.get $command) (i32.const 4704)))
+        (return)))
     (if (call $same (local.get $command) (i32.const 4250))
       (then
         (call $check (i32.ne (local.get $argc) (i32.const 2)))

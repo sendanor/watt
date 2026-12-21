@@ -1,6 +1,7 @@
 // The compiler can read a snapshot and write only the requested artifacts. It has
 // no handles for D1, the network, settings, or the user's live disk.
 const utf8 = new TextEncoder();
+const fileBytes = input => input instanceof Uint8Array ? input : utf8.encode(input);
 const decode = (bytes) => new TextDecoder().decode(bytes);
 
 export function executeWasi(module, args, files, prompt, generate, host = {}) {
@@ -53,7 +54,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
       handles.set(++descriptor, {
         write: write ? name : null,
         offset: 0,
-        bytes: write ? null : utf8.encode(files[name]),
+        bytes: write ? null : fileBytes(files[name]),
       });
       put(out, descriptor);
       return 0;
@@ -193,7 +194,7 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main",
 export function candidate(runtime, code, args, files, outputs, role = 0, stdin = "", names = []) {
   const fields = [
     code,
-    ...[stdin, ...args, ...outputs, ...names, ...Object.entries(files).flat()].map((s) => utf8.encode(s)),
+    ...[stdin, ...args, ...outputs, ...names, ...Object.entries(files).flat()].map(fileBytes),
   ];
   const size = fields.reduce((n, field) => n + 4 + field.length, 0);
   if (size > 1048576) throw Error("compiler: snapshot exceeds 1 MiB");

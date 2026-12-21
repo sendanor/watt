@@ -2313,6 +2313,94 @@ fn profiles_attribute_generated_instructions_to_their_source() {
 }
 
 #[test]
+fn shared_disk_put_rechecks_the_revision_and_discards_previews() {
+    for directory in [false, true] {
+        let p = workspace("disk-put", directory);
+        put(&p, "nested/from.watt", "λ\n");
+        let snapshot = || p.cli(&["disk", "snapshot", "dev"], 0);
+        let before = snapshot();
+        let json: serde_json::Value = serde_json::from_str(&before).unwrap();
+        let pin = json["revision"].as_str().unwrap();
+        let preview = shell(
+            &p,
+            &[
+                "disk",
+                "put",
+                "/home",
+                "to.watt",
+                "nested/from.watt",
+                "--revision",
+                pin,
+                "--dry-run",
+            ],
+            0,
+        );
+        assert_eq!(
+            preview,
+            p.cli(&["disk", "put", "dev", "to.watt", "seed", "--dry-run"], 0)
+        );
+        assert_eq!(snapshot(), before);
+        shell(
+            &p,
+            &[
+                "disk",
+                "put",
+                "to.watt",
+                "nested/from.watt",
+                "--revision",
+                pin,
+            ],
+            0,
+        );
+        let after = snapshot();
+        assert_ne!(before, after);
+        assert_eq!(p.cli(&["disk", "cat", "dev", "to.watt"], 0), "λ\n");
+        assert!(shell(
+            &p,
+            &["disk", "put", "to.watt", "nested/from.watt", "--dry-run"],
+            0
+        )
+        .starts_with("Unchanged "));
+        assert!(shell(
+            &p,
+            &["disk", "put", "missing.watt", "to.watt", "--revision", pin],
+            2
+        )
+        .contains("stale"));
+        for bad in [
+            "disk put x",
+            "disk put x --dry-run",
+            "disk put x to.watt --dry-run --dry-run",
+            "disk put x to.watt --revision",
+            "disk put x /tmp/file",
+            "disk put x absent.watt",
+            "exec tools.wasm put a",
+        ] {
+            script(&p, &format!("{bad}\n"), 2);
+        }
+        script(&p, "disk put later.watt to.watt\ncat absent.watt\n", 2);
+        assert_eq!(snapshot(), after);
+        put(&p, "nested/from.watt", "changed");
+        assert!(script(
+            &p,
+            "cd nested\ndisk put ../to.watt from.watt --dry-run\n",
+            0
+        )
+        .starts_with("Replace /home/to.watt  3 -> 7 bytes"));
+        shell(&p, &["disk", "put", "to.watt", "nested/from.watt"], 0);
+        assert_eq!(p.cli(&["disk", "cat", "dev", "to.watt"], 0), "changed");
+        command(
+            &p,
+            "tools",
+            r#"(module (memory (export "memory") 1) (func (export "_start")))"#,
+        );
+        assert!(shell(&p, &["disk", "put", "to.watt", "shell.wasm"], 2)
+            .contains("changed the source bytes"));
+        assert_eq!(p.cli(&["disk", "cat", "dev", "to.watt"], 0), "changed");
+    }
+}
+
+#[test]
 fn shared_disk_reads_match_the_mounted_files() {
     for directory in [false, true] {
         let p = workspace("disk-reads", directory);

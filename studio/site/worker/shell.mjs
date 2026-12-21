@@ -1,7 +1,7 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
 import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
-import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
+import { snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { benchmark } from "./benchmark.mjs";
@@ -37,15 +37,57 @@ export async function shell(env, owner, body, modules) {
     return pending.get(path) ?? decode(artifacts[path]);
   };
 
+  // The persisted revision changes on every commit. Bind the initial
+  // source set too, including the default files at revision zero.
+  function token() {
+    return diskDigest(JSON.stringify([revision, Object.keys(files).sort().map(path => [path, files[path]])]));
+  }
+
+  async function transfer(args) {
+    requireInput(args.length === 5 && !body.dirty, "Save edits before copying files.");
+    const [, op, from, dest, pin] = args;
+    const current = await token();
+    requireInput(!pin || pin === current, "Stale or invalid disk revision.");
+    const source = resolve(from), to = resolve(dest);
+    const artifact = Object.hasOwn(artifacts, source);
+    const entries = artifact ? artifacts : files;
+    pathOf(source, artifact);
+    pathOf(to, artifact);
+    requireInput(Object.hasOwn(entries, source), "Source file not found.");
+    requireInput(!artifact || to.endsWith(source.slice(source.lastIndexOf("."))), "Keep the artifact extension.");
+    requireInput(!directories.includes(to) && !Object.hasOwn(artifact ? files : artifacts, to), "Destination conflict.");
+    const bytes = artifact ? decode(entries[source]) : utf8.encode(entries[source]);
+    const old = Object.hasOwn(entries, to);
+    const size = old ? (artifact ? decode(entries[to]) : utf8.encode(entries[to])).length : 0;
+    const same = old && entries[to] === entries[source];
+    const names = [current, String(size), String(bytes.length), old ? String(Number(same)) : ""];
+    const run = tool(modules, toolset, "tools", ["tools.wasm", op, source, to, pin],
+      { [source]: bytes }, source === to ? [] : [to], names);
+    result.output = run.output;
+    if (source === to) return;
+    const copy = run.writes.get(to);
+    requireInput(copy?.length === bytes.length && copy.every((v, i) => v === bytes[i]), "Disk copy changed the source bytes.");
+    const dirs = [...directories];
+    parents(to, { ...files, ...artifacts }, dirs);
+    const next = { ...disk, directories: dirs, [artifact ? "artifacts" : "files"]: { ...entries, [to]: entries[source] } };
+    if (op === "preview") {
+      encodeDisk(next);
+      return;
+    }
+    if (!same) {
+      entries[to] = entries[source];
+      directories.splice(0, directories.length, ...dirs);
+      changed = true;
+      if (!artifact) result.open = to;
+    }
+  }
+
   async function tools(args) {
     const op = args[1];
+    if (op === "put" || op === "preview") return transfer(args);
     let names = [];
     if (op === "snapshot") {
-      // The persisted revision changes on every disk commit. Bind the
-      // source set too, including the initial files at revision zero.
-      names = Object.keys(files).sort();
-      const token = await diskDigest(JSON.stringify([revision, names.map(path => [path, files[path]])]));
-      names.unshift(token);
+      names = [await token(), ...Object.keys(files).sort()];
     } else if (op === "list") {
       names = [...Object.keys(files), ...Object.keys(artifacts)].sort();
     } else if (op === "ls") {

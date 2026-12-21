@@ -100,7 +100,9 @@ mkdir demo && cd demo
 cd ..
 ```
 
-Install an entire project with `watt library install watt/bootstrap` to read the compiler, shell, file tools, formatter, linter and [library command](bootstrap/library.watt). In Studio and the virtual shell, use the same commands to install under `/home` from any working directory. If any file already exists, the entire import is cancelled. Run `disk list --json` to see files across the mount or `disk cat /home/watt/bootstrap/shell.watt` to read the installed shell. Use `disk snapshot` for JSON containing every saved WAT and WATT source and a revision token. The output may include private code. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.
+Install an entire project with `watt library install watt/bootstrap` to read the compiler, shell, file tools, formatter, linter and [library command](bootstrap/library.watt). In Studio and the virtual shell, use the same commands to install under `/home` from any working directory. If any file already exists, the entire import is cancelled. Run `disk list --json` to see files across the mount or `disk cat /home/watt/bootstrap/shell.watt` to read the installed shell. Use `disk snapshot` for JSON containing every saved WAT and WATT source and a revision token. The output may include private code.
+
+To copy a saved file in either shell, preview the destination first with `disk put draft.watt main.watt --dry-run`. Check the byte counts. Then use `disk put draft.watt main.watt --revision TOKEN` with the printed token. The command refuses the copy if the disk has changed. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.
 
 ## Catch mixed-up IDs
 

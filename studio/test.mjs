@@ -862,6 +862,38 @@ test("install the exact public CLI catalog atomically, including compiler source
   assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
 });
 
+test("WATT disk put previews, pins and publishes only the requested bytes", async () => {
+  const owner = "disk-put";
+  const cmd = (raw, revision = 0, extra = {}) => post({ action: "shell", raw, revision, ...extra }, owner);
+  const initial = await snapshot(env.DB, owner);
+  const pin = JSON.parse((await cmd("disk snapshot")).output).revision;
+  const bytes = Buffer.byteLength(initial.files["main.watt"]);
+  const copy = "disk put /home new.watt main.watt";
+  const preview = await cmd(copy + " --dry-run --revision " + pin);
+  assert.equal(preview.output, "Create /home/new.watt  0 -> " + bytes + " bytes\nNo changes saved. Recheck with --revision " + pin + "\n");
+  assert.deepEqual(await snapshot(env.DB, owner), initial);
+  for (const raw of [copy+" --dry-run --dry-run", copy+" --revision "+pin+" --revision "+pin,
+    "disk put x.watt missing.watt", "disk put x.watt /tmp/file", "disk put x.wasm main.watt"]) {
+    assert.ok((await cmd(raw)).error, raw);
+  }
+  assert.ok((await cmd(copy, 0, {dirty:true})).error);
+  assert.equal((await cmd(copy+" --revision "+pin)).revision, 1);
+  assert.equal((await cmd("disk cat new.watt", 1)).output, initial.files["main.watt"]);
+  assert.match((await cmd(copy+" --revision "+pin, 1)).error, /Stale/);
+  assert.match((await cmd(copy+" --dry-run", 1)).output, /^Unchanged /);
+  assert.equal((await cmd("disk put new.watt new.watt", 1)).revision, 1);
+  assert.match((await cmd("disk put new.watt add.watt --dry-run", 1)).output, /^Replace /);
+  assert.equal((await cmd("disk put new.watt add.watt", 1)).revision, 2);
+  assert.equal((await cmd("disk cat new.watt", 2)).output, initial.files["add.watt"]);
+  assert.equal((await cmd("build main.watt first.wasm", 2)).revision, 3);
+  assert.ok((await cmd("disk put second.watt first.wasm", 3)).error);
+  assert.equal((await cmd("disk put second.wasm first.wasm", 3)).revision, 4);
+  const disk = await snapshot(env.DB, owner);
+  assert.equal(disk.artifacts["first.wasm"], disk.artifacts["second.wasm"]);
+  assert.equal((await cmd("disk put second.wasm first.wasm --dry-run", 4)).revision, 4);
+  assert.deepEqual(await snapshot(env.DB, owner), disk);
+});
+
 test("WATT disk reads use the entire current mount and respect owner boundaries", async () => {
   const owner = "disk-reader";
   const source = "(module)\n";

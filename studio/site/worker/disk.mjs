@@ -113,7 +113,7 @@ export async function snapshot(db, owner) {
   return { revision: row.revision, files: data, directories };
 }
 
-export async function commit(db, owner, { files, revision, directories, artifacts = {}, toolset }) {
+export function encodeDisk({ files, directories, artifacts = {}, toolset }) {
   check(directories.length <= 128, "Disk limit is 128 directories.");
   for (const name of Object.keys(artifacts))
     check(!directories.includes(name), "An artifact blocks this directory.");
@@ -141,6 +141,12 @@ export async function commit(db, owner, { files, revision, directories, artifact
       fits,
     "Disk limit is 128 files and 768 KiB plus 64 KiB for artifacts.",
   );
+  return data;
+}
+
+export async function commit(db, owner, disk) {
+  const { revision } = disk;
+  const data = encodeDisk(disk);
   const stmt =
     revision === 0
       ? db.prepare("INSERT OR IGNORE INTO disks(owner,revision,files) VALUES(?,1,?)").bind(owner, data)
