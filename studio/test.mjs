@@ -4251,6 +4251,8 @@ test("lsp replays framed messages without persisting documents", async () => {
     return replies;
   }
   const replies = parse(result);
+  for (const i of [2, 21]) assert.equal(replies[i].params.diagnostics[0].message, "unclosed parenthesis");
+  for (const i of [3, 22]) assert.equal(replies[i].error.message, "unclosed parenthesis");
   assert.equal(replies[7].result[0].range.start.character, 15);
   assert.equal(replies[9].result.file, "untitled:λ");
   assert.match(replies[15].result.contents.value, /^a .*Target[.]/s);

@@ -239,6 +239,16 @@ impl Scope {
         Ok((verb, message(&detail).to_owned()))
     }
 
+    // The dependency pass reports syntax errors without requiring a valid
+    // tree. Only relay recognized diagnostics from a private source tool.
+    fn source_error(&mut self, text: &str, fallback: &'static str) -> &'static str {
+        self.text = text.as_bytes().to_vec();
+        match self.source("dependency-input", None).as_deref() {
+            Ok(b"Eunclosed parenthesis near byte 0") => "unclosed parenthesis",
+            _ => fallback,
+        }
+    }
+
     // Both hosts discard the private planner's stderr. Confirm a stale
     // revision with the WATT source tool before asking the client to refresh.
     fn patch_error(&mut self, text: &str, patch: &Value) -> &'static str {
@@ -314,7 +324,7 @@ fn snapshot(
 fn diagnostics(scope: &mut Scope, uri: &str, text: &str, docs: Option<&Documents>) -> Vec<Value> {
     let Ok(view) = snapshot(scope, text, None, docs) else {
         return vec![
-            json!({"code":"INVALID_SOURCE","severity":1,"message":"Invalid source","range":range(text,&Value::Null)}),
+            json!({"code":"INVALID_SOURCE","severity":1,"message":scope.source_error(text, "Invalid source"),"range":range(text,&Value::Null)}),
         ];
     };
     let mut out = Vec::new();
@@ -483,7 +493,7 @@ pub(super) fn serve(
                         let offset = cursor.call(&mut store, coords)?;
                         match hover(&mut scope, text, offset) {
                             Ok(value) => result(value),
-                            Err(_) => error(-32602, "invalid source"),
+                            Err(_) => error(-32602, scope.source_error(text, "invalid source")),
                         }
                     }
                     (None, _) => error(-32602, "missing line"),
@@ -498,7 +508,7 @@ pub(super) fn serve(
                         Ok(bytes) => result(
                             json!([{"range":{"start":position(text,0),"end":position(text,text.len())},"newText":String::from_utf8_lossy(&bytes)}]),
                         ),
-                        Err(_) => error(-32602, "invalid source"),
+                        Err(_) => error(-32602, scope.source_error(text, "invalid source")),
                     }
                 } else {
                     let selector = if op == 8 {
@@ -507,7 +517,7 @@ pub(super) fn serve(
                         None
                     };
                     match snapshot(&mut scope, text, selector, path.map(|_| &docs)) {
-                        Err(_) => error(-32602, "invalid selector"),
+                        Err(_) => error(-32602, scope.source_error(text, "invalid selector")),
                         Ok(mut view) if op == 8 => {
                             if selector.is_none() {
                                 view["file"] = json!(uri);

@@ -3966,8 +3966,8 @@ fn shared_lsp_session_is_ephemeral() {
     for (i, (actual, expected)) in out.iter().zip(&native).enumerate() {
         let mut expected = expected.clone();
         let pointer = match i {
-            2 | 21 | 27 | 29 => "/params/diagnostics/0/message",
-            3 | 22 | 28 => "/error/message",
+            27 | 29 => "/params/diagnostics/0/message",
+            28 => "/error/message",
             // Duplicate macros currently have different source ranges.
             31 | 35 => "/params/diagnostics",
             // The native process has no virtual /home workspace.

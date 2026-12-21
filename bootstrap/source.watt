@@ -57,6 +57,7 @@
   (data (i32.const 4400) "Cannot read or write source.\0a\00")
   (data (i32.const 4450) "Source tool capacity exceeded.\0a\00")
   (data (i32.const 4500) "Invalid or incomplete source.\0a\00")
+  (data (i32.const 4532) "unclosed parenthesis\0a\00")
   (data (i32.const 4560) "Formatting would change \00")
   (data (i32.const 4600) ": MISSING_DOC Document the function above its declaration.\0a\00")
   (data (i32.const 4700) ": NO_INLINE_TEST Add a test or verify coverage in an external suite.\0a\00")
@@ -1451,7 +1452,9 @@
               (call $reject (i32.eq (global.get $root) (i32.const 2)) (i32.const 4500))))
           (call $visit (local.get $start) (local.get $kind))
           (br $more))))
-    (call $reject (i32.or (i32.ne (global.get $root) (i32.const 2)) (i32.ne (global.get $frame) (i32.const 8192))) (i32.const 4500)))
+    ;; Only list tokens push frames. Quotes and comments cannot close them.
+    (call $reject (i32.ne (global.get $frame) (i32.const 8192)) (i32.const 4532))
+    (call $reject (i32.ne (global.get $root) (i32.const 2)) (i32.const 4500)))
 
   ;; Preview is the default. Checking never opens a writable descriptor.
   (func $formatted (param $mode i32) (local $fd i32)

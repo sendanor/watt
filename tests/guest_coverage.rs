@@ -1332,6 +1332,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
             fs::write(&file, "(module ;; (macro\n)")?;
             assert!(run(&["query-input", "example"], "", 0)?.is_empty());
+            fs::write(&file, r#"(module (func (export ")")) (; ) ;)"#)?;
+            assert_eq!(
+                run(&["dependency-input", "example"], "", 0)?,
+                b"Eunclosed parenthesis near byte 0"
+            );
             fs::write(&file, r#"(module (import-source "a.watt" "f" (func $f)))"#)?;
             assert!(run(&["isolated-input", "example"], "", 0)?.is_empty());
             fs::write(&file, macros)?;
