@@ -3212,3 +3212,48 @@ fn shared_source_root_filters_imports_and_preserves_previous_builds() {
         assert_eq!(p.read("dev"), before);
     }
 }
+
+#[test]
+fn shared_rooted_source_tools_validate_before_publication() {
+    let p = workspace("source-tool-root", false);
+    let lib = r#"(module (func (export "value") (result i32) i32.const 42))"#;
+    let app = "(module\n(import-source \"lib.watt\" \"value\" (func $v (result i32)))\n(func (export \"main\") (result i32) call $v))\n";
+    put(&p, "src/lib.watt", lib);
+    put(&p, "src/main.watt", app);
+    put(&p, "src2/lib.watt", lib);
+    put(
+        &p,
+        "src/escape.watt",
+        &app.replace("lib.watt", "../src2/lib.watt"),
+    );
+    for op in ["doc --json", "lint --format json", "lint --style", "fmt"] {
+        let expected = script(&p, &format!("{op} src/main.watt\n"), 0);
+        assert_eq!(
+            script(&p, &format!("{op} --root src src/main.watt\n"), 0),
+            expected
+        );
+    }
+    let before = p.read("dev");
+    for raw in [
+        "doc src/escape.watt --root src",
+        "lint --root src src/escape.watt",
+        "fmt src/escape.watt --write --root src",
+        "fmt --root src --root src src/main.watt",
+        "doc src/main.watt --root",
+        "lint --root --style src/main.watt",
+    ] {
+        script(&p, &format!("{raw}\n"), 2);
+        assert_eq!(p.read("dev"), before);
+    }
+    script(&p, "fmt --root src src/main.watt --check\n", 1);
+    assert_eq!(p.read("dev"), before);
+    let preview = script(&p, "fmt --root src src/main.watt\n", 0);
+    assert_ne!(preview, app);
+    script(
+        &p,
+        "cd src\nfmt --write main.watt --root .\nfmt --root . main.watt --check\n",
+        0,
+    );
+    assert_eq!(shell(&p, &["cat", "src/main.watt"], 0), preview);
+    script(&p, "fmt --root /home src/escape.watt --write\n", 0);
+}

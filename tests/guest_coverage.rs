@@ -1058,6 +1058,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["patch", "x"], "", 2)?;
             run(&["review", "x"], "", 0)?;
             run(&["review", "--root", "src", "x"], "", 0)?;
+            run(&["fmt", "--root", ".", "x", "--write"], "", 0)?;
+            run(&["doc", "--root", "."], "", 0)?;
+            run(&["lint", "--root"], "", 2)?;
+            run(&["fmt", "--root", ".", "--root", "."], "", 2)?;
             run(&["review", "x", "--root", "one", "--root", "two"], "", 2)?;
             run(&["query", "x"], "", 0)?;
             run(

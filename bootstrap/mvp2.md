@@ -52,7 +52,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `library orgs`, `library projects [ORG]`, `library list [FILTER]`, `library search TEXT`, `library show PATH`, `library export`, `library install PATH [--disk /home]` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
 | `cat PATH` | Write raw file contents to stdout. |
 | `cp SRC DST` | Copy in 32 KiB chunks. Reject identical paths. |
-| `fmt [FILE] [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
+| `fmt [FILE] [--root DIR] [--check\|--write]` | Preview formatting, check for changes or save the reformatted file. The shell checks a saved change before committing the transaction. |
 | `generate TASK --output NEW.watt [--use FILE] [--suite FILE]` | [Preview a program](ai.md#preview-a-tested-program) and check it against an independent suite or inline tests. |
 | `optimize [FILE] [--use FILE] [--suite FILE]` | Test a candidate against the original suite and compare Wasm sizes. |
 | `explain [FILE] [--lines N or N-M] [--question TEXT] [--json] [--mcp-port PORT]` | [Explain raw saved text](ai.md#explain-selected-lines) with a host grant. The port option confirms a local MCP endpoint. Studio uses its own profile settings. |
@@ -60,8 +60,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `index [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]` | List saved sources or [check the selected sources](agent.md#index-saved-sources) and print symbols, digests and optional JSON. |
 | `review [FILE] [--root DIR]` | List [acceptance rules and dependencies](source-tools.md#review-test-changes) separately from the implementation digest. As in the Rust CLI, `--root` has no effect because review never opens dependencies. |
 | `query [FILE] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
-| `doc [FILE] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
-| `lint [FILE] [--style\|--json\|--format markdown\|tasks\|json] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
+| `doc [FILE] [--root DIR] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
+| `lint [FILE] [--root DIR] [--style\|--json\|--format markdown\|tasks\|json] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
 | `build SRC [--root DIR] [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
 | `test SRC`, `check SRC [--root DIR]` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC --coverage` | Measure [executable lines](compatibility.md#line-coverage) in a temporary copy. Works with `--suite` and source targets. |
@@ -87,6 +87,8 @@ Use relative paths or absolute paths under `/home`. Omitting the file in a sourc
 ## Limit source imports
 
 Use `check --root src src/main.watt`, `run src/main.watt --root src` or `build src/main.watt --root src -o app.wasm` to compile only from the `src` tree. Paths remain relative to the shell working directory. The entry and all imported sources must be under the selected folder. The output and a compiler selected with `--compiler` may live elsewhere. A failed build leaves the previous output intact. A scalar run on an existing binary has no source imports.
+
+The same grant applies to `doc` and `lint` validation. Try `doc --root src src/main.watt --json` or `lint src/main.watt --root src --style`. The formatter can preview or check text without resolving imports. With `fmt --write --root src src/main.watt`, the shell validates the staged edit under the selected root before publishing it. A missing or out-of-scope import leaves the original bytes intact.
 
 For source builds the shell appends `--root DIR` to the five launch arguments in modes 0, 4, 8 and 12. The host consumes the grant before invoking the compiler. It preserves workspace-relative paths in the filtered source snapshot and publishes only the requested output. Modes 4 and 12 keep it temporary. The grant expires at the end of the command.
 

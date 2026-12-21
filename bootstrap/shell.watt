@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--root DIR] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -580,9 +580,9 @@
     "build\00 [SOURCE] [--root DIR] [-o OUT.wasm]\0a\0aCompile without test cases. The default output is out.wasm.\0a\0aExample\0a  watt build main.watt -o app.wasm\0a\00"
     "run\00 [SOURCE|MODULE.wasm] [--root DIR] [--invoke] [EXPORT] [ARGS...]\0a  watt run --disk DISK MODULE.wasm [--invoke EXPORT] [ARGS...]\0a  watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...]\0a\0aRun a scalar export (default main) or a WASI command. Use --root for a folder or --disk for a disk with the command on it. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
     "test\00 [SOURCE] [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  watt test --emit-wasm SOURCE [--suite FILE] -o SUITE.wasm [--report JSON]\0a  watt test SUITE --target MODULE | test SUITE --impl SOURCE\0a  watt test --disk DISK SUITE.wasm --target MODULE.wasm\0a\0aUse --coverage to measure the source implementation. Add --suite to combine inline and external cases. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
-    "doc\00 [FILE] [--json | --format markdown|tasks|json] [--strict]\0a\0aRead documentation or list source tasks. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
-    "lint\00 [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
-    "fmt\00 [FILE] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
+    "doc\00 [FILE] [--root DIR] [--json | --format markdown|tasks|json] [--strict]\0a\0aRead documentation or list source tasks. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
+    "lint\00 [FILE] [--root DIR] [--style | --json | --format markdown|tasks|json] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
+    "fmt\00 [FILE] [--root DIR] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
     "repl\00 [[:check] [i32|i64|f32|f64] EXPR]\0a\0aEvaluate one expression or enter a session. Default i32. Use :check to skip execution, :doc MODULE to inspect source and :quit to leave.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
     "disk\00 create [--dir] DEST [SOURCE...] | list | cat FILE | snapshot | put\0a\0aRead or write the mounted disk.\0a\0aExample\0a  watt disk list\0a\00"
     "disk list\00 [DISK] [--json]\0a\0aList files in /home or a saved image or directory disk.\0a\0aExample\0a  watt disk list\0a\00"
@@ -955,6 +955,14 @@
         (call $invoke (local.get $mode) (i32.add (local.get $count) (i32.const 2)) (local.get $args)))
       (else (call $invoke (i32.const 9) (i32.add (local.get $count) (i32.const 1)) (local.get $args)))))
 
+  ;; A source grant belongs to one command. Preview and check modes of
+  ;; fmt parse text only, so the grant is used only if a build follows.
+  (func $set-source-root (param $path i32)
+    (if (global.get $source-root) (then (call $usage)))
+    (if (i32.or (i32.eqz (i32.load8_u (local.get $path)))
+        (i32.eq (i32.load8_u (local.get $path)) (i32.const 45))) (then (call $usage)))
+    (global.set $source-root (local.get $path)))
+
   ;; @returns {i32} Operand count after removing the source grant.
   ;; Compact pointers in place, keeping the string storage alive until launch.
   (func $source-options (param $count i32) (param $args i32) (result i32)
@@ -966,10 +974,8 @@
       (local.set $count (i32.sub (local.get $count) (i32.const 1)))
       (if (call $same (local.get $arg) (i32.const 18310))
         (then
-          (if (i32.or (global.get $source-root) (i32.eqz (local.get $count))) (then (call $usage)))
-          (global.set $source-root (i32.load (local.get $read)))
-          (if (i32.or (i32.eqz (i32.load8_u (global.get $source-root)))
-              (i32.eq (i32.load8_u (global.get $source-root)) (i32.const 45))) (then (call $usage)))
+          (if (i32.eqz (local.get $count)) (then (call $usage)))
+          (call $set-source-root (i32.load (local.get $read)))
           (local.set $read (i32.add (local.get $read) (i32.const 4)))
           (local.set $count (i32.sub (local.get $count) (i32.const 1))))
         (else
@@ -1000,6 +1006,16 @@
       (if (local.get $count)
         (then
           (local.set $arg (i32.load (local.get $args)))
+          ;; Keep the grant out of source.wasm's rendering options. The
+          ;; compiler receives it before doc/lint or after a staged format.
+          (if (i32.and (call $same (local.get $arg) (i32.const 18310))
+              (i32.or (local.get $validate) (call $same (local.get $command) (i32.const 6720))))
+            (then
+              (if (i32.lt_u (local.get $count) (i32.const 2)) (then (call $usage)))
+              (call $set-source-root (i32.load offset=4 (local.get $args)))
+              (local.set $args (i32.add (local.get $args) (i32.const 8)))
+              (local.set $count (i32.sub (local.get $count) (i32.const 2)))
+              (br $more)))
           (if (i32.eq (i32.load8_u (local.get $arg)) (i32.const 45))
             (then
               (if (i32.ge_u (local.get $n) (i32.const 9)) (then (call $usage)))

@@ -944,6 +944,36 @@ for (const root of ["image", "tree", "/home"]) {
   });
 }
 
+test("document, lint and format with an explicit source root", async () => {
+  const owner = "source-tool-root";
+  const lib = '(module (func (export "value") (result i32) i32.const 42))';
+  const app = '(module\n(import-source "lib.watt" "value" (func $v (result i32)))\n(func (export "main") (result i32) call $v))\n';
+  const files = { "src/lib.watt": lib, "src/main.watt": app, "src2/lib.watt": lib,
+    "src/escape.watt": app.replace("lib.watt", "../src2/lib.watt") };
+  await commit(env.DB, owner, { revision: 0, directories: ["src", "src2"], files, artifacts: {} });
+  let revision = 1;
+  const cmd = raw => post({ action: "shell", raw, revision, cwd: "src", current: "src/main.watt" }, owner);
+  const before = await snapshot(env.DB, owner);
+  for (const op of ["doc --json", "lint --format json", "lint --style"]) {
+    const expected = await cmd(op + " main.watt");
+    assert.equal(expected.passed, true, expected.error);
+    assert.equal((await cmd(op + " --root . main.watt")).output, expected.output);
+  }
+  for (const raw of ["doc escape.watt --root .", "lint --root . escape.watt",
+    "fmt escape.watt --write --root .", "fmt --root . --root . main.watt",
+    "fmt --root . main.watt --check", "doc main.watt --root", "lint --root --style main.watt"]) {
+    const result = await cmd(raw);
+    assert.ok(result.error || result.passed === false, raw);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  const preview = await cmd("fmt --root . main.watt");
+  assert.notEqual(preview.output, app);
+  const saved = await cmd("fmt --write main.watt --root .");
+  assert.equal(saved.revision, ++revision, saved.error);
+  assert.equal((await snapshot(env.DB, owner)).files["src/main.watt"], preview.output);
+  assert.equal((await cmd("fmt --root . main.watt --check")).passed, true);
+});
+
 test("source roots filter imports before check, build and run", async () => {
   const owner = "source-grant";
   const lib = '(module (func (export "value") (result i32) i32.const 42))';
