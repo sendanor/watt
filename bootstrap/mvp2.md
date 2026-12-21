@@ -43,7 +43,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
 | `disk list [/home] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
-| `disk create IMAGE [SOURCE...]` | Pack saved files into a new image. The guest orders entries by basename and streams the version 1 body. The host appends its SHA-256 digest before publication. Duplicate names, missing inputs and existing destinations fail. Use the native CLI for directory creation with `--dir`. |
+| `disk create IMAGE [SOURCE...]` | Pack saved files into a new image. The guest orders entries by basename and streams the version 1 body. The host appends its SHA-256 digest before publication. Duplicate names, missing inputs and existing destinations fail. |
+| `disk create --dir DEST [SOURCE...]` | Create a directory disk under a new path. Edit the copies under `DEST/files/`. |
 | `disk put [/home] DEST SOURCE [--dry-run] [--revision SHA256]` | Create or replace a file using another saved file on this mount. Preview the change and pin it to the printed revision. |
 | `disk snapshot [/home]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
 | `disk cat FILE` | Read a file using the current directory or an absolute path under `/home`. Studio displays source text and saved JSON reports. |
@@ -79,6 +80,12 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `exit` | Finish successfully and publish pending writes. |
 
 Use relative paths or absolute paths under `/home`. Omitting the file in a source command selects `main.watt` locally or the current editor file in Studio. Each shell invocation is one transaction except for explicit [AI session reservations](ai.md#retry-a-rejected-draft). A successful child updates the shell's working copy. A failing command stops the supplied shell, discarding pending changes. An explicit AI checkpoint survives command failure. Exit 1 indicates a failed expectation, exit 2 a usage, validation or runtime error. A child can return another status. Stream output is immediate. The shell can overwrite programs, including itself. Keep a clean copy of trusted tools.
+
+## Create a nested directory disk
+
+Run `disk create --dir demo main.watt lib/add.watt` in the virtual shell or Studio. The shell launches `tools.wasm tree DEST [SOURCE...]` with resolved paths. WATT sorts the basenames, rejects duplicates, writes the version 1 marker `demo/.watt-disk` and copies the files into `demo/files/`. An empty disk still has a `files/` directory. The host checks each output against its input and commits the entire tree together. Save Studio edits first. The private tools interpreter can return up to 64 named outputs within its existing byte limit.
+
+Use `cd demo/files` to work on the copies. This leaves the current mount and its permissions unchanged. If the outer disk is a local directory named `dev`, exit the shell before opening the nested disk with `watt disk list dev/files/demo`. The outer checkout supplies Git policy. Guest commands cannot create Git control files, so only native top-level creation installs `.gitignore` and `.gitattributes`.
 
 ## Copy a saved file safely
 

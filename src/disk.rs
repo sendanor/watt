@@ -239,6 +239,42 @@ impl Disk {
                 .is_some_and(|key| key.starts_with(&prefix))
     }
 
+    // A guest may propose a tree but may only publish the directory marker
+    // and exact copies of the requested files. Never grant Git control files.
+    pub(crate) fn import_tree(
+        &mut self,
+        root: &str,
+        sources: &[String],
+        staged: &Self,
+    ) -> Result<()> {
+        let marker = format!("{root}/.watt-disk");
+        ensure!(
+            staged.get(&marker)? == directory::MARKER,
+            "invalid directory disk marker"
+        );
+        let base = format!("{root}/files");
+        let mut next = self.clone();
+        next.directory_change(root, true)?;
+        next.directory_change(&base, true)?;
+        next.insert(&marker, directory::MARKER.to_vec())?;
+        for source in sources {
+            let leaf = source.rsplit('/').next().unwrap_or_default();
+            let target = format!("{base}/{leaf}");
+            ensure!(
+                directory::allowed(leaf) && !next.exists(&target),
+                "invalid directory disk entry"
+            );
+            let data = staged.get(&target)?;
+            ensure!(
+                data == self.get(source)?,
+                "directory copy changed the source bytes"
+            );
+            next.insert(&target, data.to_vec())?;
+        }
+        *self = next;
+        Ok(())
+    }
+
     pub fn directory_change(&mut self, path: &str, create: bool) -> Result<()> {
         ensure!(
             self.accepts(path) && !self.exists(path),

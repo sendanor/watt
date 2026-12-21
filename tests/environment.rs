@@ -2759,6 +2759,34 @@ fn shared_disk_create() {
             assert!(result.status.success());
             let hex: String = result.stdout.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(hex, case["hex"]);
+            let tree = format!("tree-{i}");
+            args.splice(2..3, ["--dir", &tree]);
+            shell(&p, &args, 0);
+            shell(&p, &args, 2);
+            assert_eq!(
+                shell(&p, &["cat", &format!("{tree}/.watt-disk")], 0),
+                "WATT files 1\n"
+            );
+            let list = shell(&p, &["ls", &format!("{tree}/files")], 0);
+            if directory {
+                let mount = format!("dev/files/{tree}");
+                let native = p.cli(&["disk", "list", &mount], 0);
+                assert_eq!(native.replace("/home/", ""), list);
+            }
+            if i == 0 {
+                assert!(list.is_empty());
+            } else {
+                assert_eq!(
+                    shell(&p, &["cat", &format!("{tree}/files/a.watt")], 0),
+                    "(module)\n"
+                );
+                let binary = Command::new(env!("CARGO_BIN_EXE_watt"))
+                    .current_dir(&p.0)
+                    .args(["disk", "cat", "dev", &format!("{tree}/files/a.wasm")])
+                    .output()
+                    .unwrap();
+                assert_eq!(binary.stdout, b"\0asm\x01\0\0\0");
+            }
         }
         for rejected in cases["rejected"].as_array().unwrap() {
             let mut args = vec!["disk", "create", "failed"];
@@ -2771,6 +2799,9 @@ fn shared_disk_create() {
             );
             shell(&p, &args, 2);
             p.cli(&["disk", "cat", "dev", "failed"], 2);
+            args.insert(2, "--dir");
+            shell(&p, &args, 2);
+            shell(&p, &["ls", "failed"], 2);
         }
     }
 }

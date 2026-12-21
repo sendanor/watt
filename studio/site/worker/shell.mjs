@@ -83,17 +83,43 @@ export async function shell(env, owner, body, modules) {
   }
 
   // Expose only selected input bytes. The guest owns the image format.
-  async function image(args) {
+  async function createDisk(args) {
     requireInput(!body.dirty, "Save edits before creating a disk.");
     const [target, ...sources] = args.slice(2).map(name => pathOf(resolvePath(disk, cwd, name, true), true));
     const workspace = { ...files, ...artifacts };
-    requireInput(!/\.(wat|watt|wasm|json|pb)$/.test(target), "Use a disk image name such as demo.wdisk.");
+    const tree = args[1] === "tree";
+    requireInput(tree || !/\.(wat|watt|wasm|json|pb)$/.test(target), "Use a disk image name such as demo.wdisk.");
     requireInput(!Object.hasOwn(workspace, target) && !directories.includes(target), "Disk destination exists.");
     parents(target, workspace, directories);
     const inputs = Object.fromEntries(sources.map(name => {
       requireInput(Object.hasOwn(workspace, name), "Source file not found.");
       return [name, Object.hasOwn(files, name) ? utf8.encode(files[name]) : decode(artifacts[name])];
     }));
+    if (tree) {
+      const base = pathOf(target + "/files", true);
+      const marker = target + "/.watt-disk";
+      requireInput(marker.length <= 128, "Directory path too long.");
+      const paths = sources.map(name => pathOf(base + "/" + name.split("/").pop(), true));
+      const run = tool(modules, toolset, "tools", ["tools.wasm", "tree", target, ...sources],
+        inputs, [marker, ...paths]);
+      // A private tool can only publish exact copies and the format marker.
+      const same = (path, expected) => {
+        const data = run.writes.get(path);
+        return data?.length === expected.length && data.every((v, i) => v === expected[i]);
+      };
+      requireInput(same(marker, utf8.encode("WATT files 1\n")), "Invalid directory disk marker.");
+      requireInput(new Set(paths).size === paths.length, "Duplicate disk file.");
+      directories.push(target, base);
+      artifacts[marker] = encode(run.writes.get(marker));
+      for (const [i, path] of paths.entries()) {
+        const source = sources[i];
+        requireInput(same(path, inputs[source]), "Directory copy changed the source bytes.");
+        const entries = Object.hasOwn(files, source) ? files : artifacts;
+        entries[path] = entries[source];
+      }
+      changed = true;
+      return;
+    }
     const run = tool(modules, toolset, "tools", ["tools.wasm", "create", target, ...sources], inputs, [target], []);
     const bytes = run.writes.get(target);
     requireInput(bytes, "Missing disk image.");
@@ -106,7 +132,7 @@ export async function shell(env, owner, body, modules) {
   }
 
   async function tools(args) {
-    if (args[1] === "create") return image(args);
+    if (args[1] === "create" || args[1] === "tree") return createDisk(args);
     const op = args[1];
     if (op === "put" || op === "preview") return transfer(args);
     let names = [];
@@ -131,7 +157,7 @@ export async function shell(env, owner, body, modules) {
       requireInput(!directories.includes(to) && !Object.hasOwn(files, to), "Destination exists.");
     }
     const input =
-      op === "cat" && source?.endsWith(".json") && Object.hasOwn(artifacts, source)
+      op === "cat" && (source?.endsWith(".json") || source?.endsWith("/.watt-disk")) && Object.hasOwn(artifacts, source)
         ? { [source]: new TextDecoder().decode(decode(artifacts[source])) }
         : files;
     const run = tool(modules, toolset, "tools", args, input, op === "cp" ? [to] : [], names);

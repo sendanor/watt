@@ -895,6 +895,51 @@ test("WATT creates canonical disk images from saved private files", async () => 
   assert.ok((await post({ action: "shell", raw: "disk create stolen.wdisk lib/a.watt", revision: 0 }, "other-writer")).error);
 });
 
+test("directory disks publish the exact marker and contents in one owner revision", async () => {
+  const cases = JSON.parse(read("tests/disk-create.json", "utf8"));
+  for (const local of [false, true]) {
+    const owner = "disk-tree-" + local;
+    const disk = { revision: 0, directories: ["lib", "z", "bin", "other"], files: {}, artifacts: {} };
+    for (const [path, bytes] of Object.entries(cases.files)) {
+      if (path.endsWith(".wasm")) disk.artifacts[path] = Buffer.from(bytes).toString("base64");
+      else disk.files[path] = Buffer.from(bytes).toString();
+    }
+    await commit(env.DB, owner, disk);
+    let revision = 1;
+    if (local) {
+      const entries = ["compiler", "shell", "source", "tools", "library"].map(name => {
+        const path = "bootstrap/" + name + ".watt";
+        return [path, read(path, "utf8")];
+      });
+      assert.equal((await post({ action: "install", entries, revision }, owner)).revision, ++revision);
+      const active = await post({ action: "set_toolset", folder: "bootstrap", revision }, owner);
+      assert.equal(active.revision, ++revision, active.error);
+    }
+    const cmd = raw => post({ action: "shell", raw, revision }, owner);
+    for (const { sources } of cases.images) {
+      const root = "tree" + revision;
+      const raw = ["disk", "create", "--dir", root, ...sources].join(" ");
+      const result = await cmd(raw);
+      assert.equal(result.revision, ++revision, result.error);
+      const saved = await snapshot(env.DB, owner);
+      assert(saved.directories.includes(root + "/files"));
+      assert.equal((await cmd("cat " + root + "/.watt-disk")).output, "WATT files 1\n");
+      for (const path of sources) {
+        const dest = root + "/files/" + path.split("/").pop();
+        const bytes = path.endsWith(".wasm") ? Buffer.from(saved.artifacts[dest], "base64") : Buffer.from(saved.files[dest]);
+        assert.deepEqual([...bytes], cases.files[path]);
+      }
+      assert.ok((await cmd(raw)).error);
+    }
+    const saved = await snapshot(env.DB, owner);
+    for (const sources of cases.rejected) {
+      assert.ok((await cmd("disk create --dir failed " + sources.join(" "))).error);
+    }
+    assert.ok((await cmd("disk create --dir --dir x")).error);
+    assert.deepEqual(await snapshot(env.DB, owner), saved);
+  }
+});
+
 test("WATT disk put previews, pins and publishes only the requested bytes", async () => {
   const owner = "disk-put";
   const cmd = (raw, revision = 0, extra = {}) => post({ action: "shell", raw, revision, ...extra }, owner);

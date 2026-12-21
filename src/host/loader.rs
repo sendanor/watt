@@ -454,12 +454,14 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 _ => None,
             };
             let image = match child_args {
-                [op, target, ..] if path == "tools.wasm" && op == "create" => {
+                [op, target, ..]
+                    if path == "tools.wasm" && matches!(op.as_str(), "create" | "tree") =>
+                {
                     ensure!(
                         !disk.exists(target) && !disk.is_dir(target),
                         "disk destination exists"
                     );
-                    Some(target)
+                    Some((op.as_str(), target))
                 }
                 _ => None,
             };
@@ -477,7 +479,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             )?;
             if status == 0 {
                 let staged = child.context("missing child disk")?.disk;
-                if let Some(target) = image {
+                if let Some(("tree", root)) = image {
+                    disk.import_tree(root, &child_args[2..], &staged)?;
+                } else if let Some((_, target)) = image {
                     // Seal only the requested output. Discard all other child writes.
                     use sha2::{Digest, Sha256};
                     let mut bytes = staged.get(target)?.to_vec();

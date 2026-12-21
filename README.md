@@ -104,6 +104,8 @@ Install an entire project with `watt library install watt/bootstrap` to read the
 
 Run `disk create demo.wdisk main.watt` in either shell to pack saved files into a new portable disk image. Studio also offers the image for download. Use different filenames for files from different folders. The image stores each file at its root.
 
+For an editable directory disk, run `disk create --dir demo main.watt`, then `cd demo/files`. Run `test main.watt` there. The shell keeps the original file in place.
+
 To copy a saved file in either shell, preview the destination first with `disk put draft.watt main.watt --dry-run`. Check the byte counts. Then use `disk put draft.watt main.watt --revision TOKEN` with the printed token. The command refuses the copy if the disk has changed. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.
 
 ## Catch mixed-up IDs

@@ -288,6 +288,9 @@ fn execute(
     let exclusive = role == 4;
     let max_outputs = match role {
         4 => 128,
+        // A directory disk grants a marker plus one output per source.
+        // The frame and aggregate byte limits still apply.
+        1 => 64,
         0 => 3,
         _ => 2,
     };

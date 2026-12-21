@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-const MARKER: &[u8] = b"WATT files 1\n";
+pub(super) const MARKER: &[u8] = b"WATT files 1\n";
 const STAGE: &str = ".watt-stage";
 
 pub(super) fn allowed(name: &str) -> bool {

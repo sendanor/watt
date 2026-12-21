@@ -944,6 +944,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "",
                 0,
             )?;
+            run(&["disk", "create", "--dir", "tree", "src"], "", 0)?;
+            run(&["disk", "create", "--dir"], "", 2)?;
             run(&["disk", "create", "out.wdisk"], "", 0)?;
             run(&["disk", "create"], "", 2)?;
             run(&["disk", "create", "--bad"], "", 2)?;
@@ -1563,6 +1565,8 @@ i32.add))"#
             assert_eq!(run(&["snapshot"], "", 0)?, serde_json::to_vec(&expected)?);
             run(&["snapshot", "extra"], "", 2)?;
             let pin = "a".repeat(64);
+            fs::create_dir_all(dir.0.join("tree/files"))?;
+            run(&["tree", "tree", "src"], "", 0)?;
             fs::create_dir_all(dir.0.join("sub"))?;
             fs::write(dir.0.join("sub/demo.wat"), "text")?;
             run(
