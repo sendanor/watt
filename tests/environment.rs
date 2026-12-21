@@ -3959,7 +3959,34 @@ fn shared_lsp_session_is_ephemeral() {
         &input,
         0,
     ));
-    let native = parse(with_input(&p, &["lsp"], &input, 0));
+    // Give the native linker real workspace paths rather than unrelated
+    // file:///home URIs. Reframe after rewriting to preserve byte lengths.
+    let prefix = format!("file://{}/", p.0.canonicalize().unwrap().display());
+    let mut native_input = String::new();
+    for mut request in requests.clone() {
+        if let Some(doc) = request.pointer_mut("/params/textDocument") {
+            if let Some(name) = doc["uri"]
+                .as_str()
+                .and_then(|u| u.strip_prefix("file:///home/"))
+            {
+                assert!(std::path::Path::new(name)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))));
+                if let Some(text) = doc["text"].as_str() {
+                    p.put(name, text);
+                }
+                doc["uri"] = serde_json::json!(format!("{prefix}{name}"));
+            }
+        }
+        native_input.push_str(&frame(&request));
+    }
+    let native = parse(with_input(&p, &["lsp"], &native_input, 0))
+        .into_iter()
+        .map(|reply| {
+            serde_json::from_str::<Value>(&reply.to_string().replace(&prefix, "file:///home/"))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     assert_eq!(out.len(), native.len(), "{out:?}");
     // Compare new responses by default. Keep the known differences narrow
     // so a wording difference cannot hide a changed range or error code.
@@ -3970,9 +3997,11 @@ fn shared_lsp_session_is_ephemeral() {
             28 => "/error/message",
             // Duplicate macros currently have different source ranges.
             31 | 35 => "/params/diagnostics",
-            // The native process has no virtual /home workspace.
-            33 | 40..=43 => "/params/diagnostics",
-            34 | 36 | 38 => "/result/diagnostics",
+            // Linkers still describe import failures differently.
+            42 | 43 => "/params/diagnostics",
+            // After close the native session falls back to the saved
+            // library. Compare that reply with the saved disk run below.
+            36 | 38 => "/result/diagnostics",
             _ => {
                 assert_eq!(actual, &expected, "reply {i}");
                 continue;
@@ -4000,6 +4029,10 @@ fn shared_lsp_session_is_ephemeral() {
         .as_str()
         .unwrap()
         .contains("lib/math.watt"));
+    assert_eq!(
+        native[36]["result"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
     assert_eq!(out[33]["params"]["diagnostics"], serde_json::json!([]));
     assert_eq!(out[34]["result"]["diagnostics"], serde_json::json!([]));
     for i in [36, 38] {
@@ -4065,6 +4098,7 @@ fn shared_lsp_session_is_ephemeral() {
         linked[36]["result"]["diagnostics"][0]["code"],
         "INVALID_SOURCE"
     );
+    assert_eq!(linked[38], native[38]);
     assert_eq!(linked[38]["result"]["diagnostics"], serde_json::json!([]));
     assert_eq!(p.read("dev"), saved);
 

@@ -604,6 +604,40 @@ fn standalone_suite_is_a_valid_editor_document() {
 }
 
 #[test]
+fn lsp_uses_open_typed_dependencies_until_close() {
+    let p = Project::new("typed-overlay");
+    let entry = include_str!("../examples/types/link.watt");
+    let library = include_str!("../examples/types/interfaces.watt");
+    p.put("src/link.watt", entry);
+    p.put("src/interfaces.watt", "(module)");
+    let root = format!("file://{}/src", p.0.canonicalize().unwrap().display());
+    let main = format!("{root}/link.watt");
+    let dependency = format!("{root}/interf%61ces.watt");
+    let open = |uri: &str, text: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}});
+    let replies = lsp(
+        &p,
+        vec![
+            open(&dependency, library),
+            open(&main, entry),
+            json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":dependency}}}),
+            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":main}}}),
+            json!({"method":"shutdown","id":2}),
+            json!({"method":"exit"}),
+        ],
+    );
+    assert_eq!(
+        replies[1]["params"]["diagnostics"],
+        json!([]),
+        "{replies:?}"
+    );
+    assert_eq!(
+        replies[3]["result"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    assert_eq!(p.read("src/interfaces.watt"), b"(module)");
+}
+
+#[test]
 fn editor_resolves_calls_and_local_uris_and_obeys_shutdown() {
     let p = Project::new("editor-transitions");
     p.put("a b/src/main.watt", MAIN);

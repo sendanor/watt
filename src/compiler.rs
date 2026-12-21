@@ -50,7 +50,8 @@ impl Reencode for Indices {
 }
 
 #[derive(Default)]
-struct Linker {
+struct Linker<'a> {
+    buffers: Option<&'a BTreeMap<PathBuf, &'a str>>,
     root: PathBuf,
     stack: Vec<PathBuf>,
     libraries: BTreeMap<PathBuf, Exports>,
@@ -88,7 +89,7 @@ pub fn instrument(
                 expansion.origins.is_empty(),
                 "typed coverage requires unexpanded source"
             );
-            let copy = typed(&entry, &root, Some(raw), true)?;
+            let copy = typed(&entry, &root, Some(raw), true, None)?;
             source::coverage::Instrumented::guest(target, &copy.wasm)
         }
         result => result,
@@ -145,6 +146,17 @@ pub fn build(entry: &Path, root: &Path) -> Result<Build> {
 // Compile an immutable editor buffer with the same import root and
 // dependency checks as a regular build. Never write a speculative source.
 pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build> {
+    editor_snapshot(entry, root, buffer, None)
+}
+
+// Consult editor text only after resolving an existing dependency under
+// the workspace root. The buffer map never grants a filesystem capability.
+pub(crate) fn editor_snapshot(
+    entry: &Path,
+    root: &Path,
+    buffer: Option<&str>,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+) -> Result<Build> {
     let root = root
         .canonicalize()
         .with_context(|| format!("workspace {}", root.display()))?;
@@ -163,12 +175,13 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
     let expansion = source::expand::lower(&raw, true)?;
     let mut linker = Linker {
         root,
+        buffers,
         ..Default::default()
     };
     linker.stack.push(entry.clone());
     let text = Some(expansion.text.as_str());
     let mut build = match linker.compile(&entry, true, text) {
-        Err(err) if err.is::<source::Typed>() => typed(&entry, &linker.root, text, false)
+        Err(err) if err.is::<source::Typed>() => typed(&entry, &linker.root, text, false, buffers)
             .map_err(|e| expansion.annotate(e))
             .context(source::Typed)?,
         result => {
@@ -224,7 +237,13 @@ pub fn isolated(text: &str) -> Result<()> {
 // Only copy reachable regular files into a private, unpublished RAM disk.
 // Preserve paths across the handoff so the guest resolves each edge exactly
 // as it would on disk. Reject symlink aliases that would change that graph.
-fn typed(entry: &Path, root: &Path, buffer: Option<&str>, coverage: bool) -> Result<Build> {
+fn typed(
+    entry: &Path,
+    root: &Path,
+    buffer: Option<&str>,
+    coverage: bool,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+) -> Result<Build> {
     let mut disk = crate::disk::Disk::new(Path::new(""));
     let mut pending = vec![entry.to_path_buf()];
     let mut tests = false;
@@ -240,7 +259,7 @@ fn typed(entry: &Path, root: &Path, buffer: Option<&str>, coverage: bool) -> Res
             file.is_file() && file.canonicalize()? == file,
             "expected a regular source inside the workspace"
         );
-        let text = input(&file, buffer.filter(|_| file == entry))?;
+        let text = input(&file, buffer.filter(|_| file == entry), buffers)?;
         let (paths, cases) = source::dependencies(&text)?;
         tests |= file == entry && cases;
         disk.insert(name, text.into_bytes())?;
@@ -273,14 +292,28 @@ fn typed(entry: &Path, root: &Path, buffer: Option<&str>, coverage: bool) -> Res
     crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())
 }
 
-fn input(path: &Path, buffer: Option<&str>) -> Result<String> {
+fn input(
+    path: &Path,
+    buffer: Option<&str>,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+) -> Result<String> {
     match buffer {
         Some(text) => Ok(text.to_owned()),
-        None => Ok(source::expand::lower(&fs::read_to_string(path)?, true)?.text),
+        None => {
+            let saved;
+            let source = match buffers.and_then(|open| open.get(path)) {
+                Some(text) => *text,
+                None => {
+                    saved = fs::read_to_string(path)?;
+                    &saved
+                }
+            };
+            Ok(source::expand::lower(source, true)?.text)
+        }
     }
 }
 
-impl Linker {
+impl Linker<'_> {
     fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
         ensure!(
             Path::new(module).is_relative() && !module.contains([':', '\\']),
@@ -338,6 +371,7 @@ impl Linker {
         let source = source::parse(&input(
             path,
             expansion.as_ref().map(|x| x.text.as_str()).or(buffer),
+            self.buffers,
         )?)?;
         if let Err(e) = validate(&source.wasm) {
             let at = source.location(&e).unwrap_or_default();
@@ -356,6 +390,7 @@ impl Linker {
                     root: self.root.clone(),
                     stack: self.stack.clone(),
                     checking_types: true,
+                    buffers: self.buffers,
                     ..Default::default()
                 };
                 &mut isolated
