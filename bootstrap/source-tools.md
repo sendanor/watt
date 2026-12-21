@@ -208,9 +208,9 @@ Use `:doc MODULE` for the full symbol snapshot of a one-line draft. The shell pr
 
 ## Inspect expansion
 
-In the virtual shell and Studio, run `expand main.watt` to print a checked module or `expand --json main.watt` to inspect its text and source map. Use `--root DIR` to limit compiler imports. The input file stays unchanged. Nested calls and forward references work in private macros. Numeric exports cannot select generated helpers. The guest checks the expanded module before showing either result. Its compiler errors still refer to the expanded text. The JSON report, including escaped text and mappings, must fit in 4 MiB.
+In the virtual shell and Studio, run `expand main.watt` to print a checked module or `expand --json main.watt` to inspect its text and source map. Use `--root DIR` to limit compiler imports. The input file stays unchanged. Nested calls and forward references work in private macros. Numeric exports cannot select generated helpers. The guest checks the expanded module before showing either result. For an error in a generated helper, the guest reports the original call and definition alongside the compiler message when the message identifies an entry-file byte offset. Pipeline validation errors identify the pipeline in the input. The JSON report, including escaped text and mappings, must fit in 4 MiB.
 
-Use the native CLI for the complete example including pipelines.
+Run `expand pipeline.watt` to see the fused loop or `expand pipeline.watt --unfused` to inspect the separate stages. Both forms support `--root` and `--json`. Use the native CLI for the following commands with host file redirection.
 
 ```sh
 "$watt" test examples/source/macro.watt

@@ -13,6 +13,12 @@ function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
 }
 
+function compilerMessage(error) {
+  const message = String(error.message).trim();
+  return message && !message.includes("\0") && utf8.encode(message).length <= 1024
+    ? message : "Compiler rejected source";
+}
+
 export async function shell(env, owner, body, modules) {
   const { raw, cwd = "", current = "" } = body;
   requireInput(
@@ -463,7 +469,7 @@ export async function shell(env, owner, body, modules) {
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
         let run;
         try {
-          if (args[1] === "expand") {
+          if (args[1] === "expand" || args[1] === "staged") {
             const [, , , scope, format] = args;
             const root = scope ? resolvePath(disk, cwd, scope, true) : "";
             requireInput(!root || directories.includes(root), "Source directory not found.");
@@ -474,8 +480,14 @@ export async function shell(env, owner, body, modules) {
             validateText(text);
             const imports = Object.fromEntries(Object.entries(files)
               .filter(([key]) => !root || key.startsWith(root + "/")));
-            compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
-              { ...imports, [path]: text }, ["out.wasm"]);
+            try {
+              compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+                { ...imports, [path]: text }, ["out.wasm"]);
+            } catch (error) {
+              const argsWithError = [...args.slice(0, 3), compilerMessage(error)];
+              const detail = tool(modules, toolset, "source", argsWithError, { [path]: files[path] }, []);
+              throw new DiskError(detail.output);
+            }
             result.output = format ? record.output : text;
             continue;
           }
@@ -502,9 +514,7 @@ export async function shell(env, owner, body, modules) {
                 compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
                   { ...imports, ...sources }, ["out.wasm"]);
               } catch (error) {
-                const message = String(error.message).trim();
-                detail = message && !message.includes("\0") && utf8.encode(message).length <= 1024
-                  ? message : "Compiler rejected source";
+                detail = compilerMessage(error);
               }
               const verb = saved ? "checked-query" : "isolated-query";
               run = tool(modules, toolset, "source", ["source.wasm", verb, path, detail, ...flags],

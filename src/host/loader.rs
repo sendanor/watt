@@ -457,7 +457,7 @@ fn source_prefix(mount: &Mount, path: &str, root: &str) -> Result<String> {
 
 // Only the selected file reaches the expander. Validate the returned text
 // in a disposable compiler snapshot before releasing either output format.
-fn expand(mount: &Mount, file: &str, root: &str, format: &str) -> Result<u32> {
+fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Result<u32> {
     use std::io::Write;
     let path = resolve(&mount.disk, &mount.cwd, file)?;
     ensure!(
@@ -468,7 +468,7 @@ fn expand(mount: &Mount, file: &str, root: &str, format: &str) -> Result<u32> {
     let mut view = Disk::new(std::path::Path::new(""));
     view.insert(&path, mount.disk.get(&path)?.to_vec())?;
     view.insert("source.wasm", mount.disk.get("source.wasm")?.to_vec())?;
-    let (status, report) = record(view, &["expand".into(), path.clone()])?;
+    let (status, report) = record(view.clone(), &[verb.into(), path.clone()])?;
     if status != 0 {
         return Ok(status.into());
     }
@@ -479,7 +479,7 @@ fn expand(mount: &Mount, file: &str, root: &str, format: &str) -> Result<u32> {
         .as_bytes();
     let mut input = mount.disk.compiler_snapshot("compiler.wasm", &prefix)?;
     input.insert(&path, text.to_vec())?;
-    let args = ["build".into(), path, "-o".into(), "out.wasm".into()];
+    let args = ["build".into(), path.clone(), "-o".into(), "out.wasm".into()];
     let compiler = "compiler.wasm".as_ref();
     let (status, child) = execute(
         compiler,
@@ -493,13 +493,25 @@ fn expand(mount: &Mount, file: &str, root: &str, format: &str) -> Result<u32> {
             .context("missing expansion disk")?
             .diagnostics
             .unwrap_or_default();
+        let message = compiler_message(&log);
+        let (_, diagnostic) = record(view, &[verb.into(), path, message])?;
         bail!(
             "invalid expansion: {}",
-            String::from_utf8_lossy(&log).escape_default()
+            String::from_utf8_lossy(&diagnostic).escape_default()
         );
     }
     std::io::stdout().write_all(if format.is_empty() { text } else { &report })?;
     Ok(0)
+}
+
+// Reserve argument space for the path and options even with a custom compiler.
+fn compiler_message(log: &[u8]) -> String {
+    let detail = String::from_utf8_lossy(log).trim().to_owned();
+    if detail.is_empty() || detail.len() > 1024 || detail.contains('\0') {
+        "Compiler rejected source".into()
+    } else {
+        detail
+    }
 }
 
 // Compile a disposable overlay. The renderer gets only the inspected
@@ -544,10 +556,7 @@ fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]
             .context("missing query disk")?
             .diagnostics
             .unwrap_or_default();
-        detail = String::from_utf8_lossy(&log).trim().to_owned();
-        if detail.is_empty() || detail.len() > 1024 || detail.contains('\0') {
-            detail = "Compiler rejected source".into();
-        }
+        detail = compiler_message(&log);
     }
     let verb = if isolated {
         "isolated-query"
@@ -657,8 +666,12 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         )?;
         return Ok(status.into());
     }
-    if mode == 0 && args.len() == 5 && args[0] == "source.wasm" && args[1] == "expand" {
-        return expand(mount, &args[2], &args[3], &args[4]);
+    if mode == 0
+        && args.len() == 5
+        && args[0] == "source.wasm"
+        && matches!(args[1].as_str(), "expand" | "staged")
+    {
+        return expand(mount, &args[1], &args[2], &args[3], &args[4]);
     }
     if mode == 0 && args.len() >= 5 && args[0] == "source.wasm" && args[1] == "inspect" {
         return inspect(mount, &args[2], &args[3], &args[4], &args[5..]);

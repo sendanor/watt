@@ -3482,7 +3482,13 @@ fn shared_expand_preserves_macro_maps_and_private_helpers() {
     ] {
         put(&p, "bad.watt", &bad);
         let before = p.read("dev");
-        shell(&p, &["expand", "bad.watt"], 2);
+        let error = shell(&p, &["expand", "bad.watt"], 2);
+        if bad.contains("bad.op") {
+            assert!(
+                error.contains("bad.watt:7:37 (defined at bad.watt:5:3)"),
+                "{error}"
+            );
+        }
         assert_eq!(p.read("dev"), before);
     }
     shell(&p, &["expand", "--json", "--json", "src/main.watt"], 2);
@@ -3504,4 +3510,66 @@ fn shared_expand_preserves_macro_maps_and_private_helpers() {
     let before = p.read("dev");
     shell(&p, &["expand", "src/main.watt"], 2);
     assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn shared_expand_pipeline_matches_native_order_results_and_traps() {
+    let p = workspace("pipeline-map", false);
+    let source = include_str!("../examples/source/pipeline.watt");
+    let expression = "(pipeline (values -2 1 3) (filter $positive) (map $square) (reduce $add))";
+    let pair = source
+        .replace(expression, &format!("(i32.add {expression} {expression})"))
+        .replace("expect 10", "expect 20");
+    for (program, expected) in [(source, "10\n"), (pair.as_str(), "20\n")] {
+        p.put("pipe.watt", program);
+        put(&p, "pipe.watt", program);
+        for staged in [false, true] {
+            let mut args = vec!["expand", "pipe.watt", "--json"];
+            if staged {
+                args.push("--unfused");
+            }
+            let before = p.read("dev");
+            let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+            let report = parse(&shell(&p, &args, 0));
+            assert_eq!(report, parse(&p.cli(&args, 0)));
+            assert_eq!(p.read("dev"), before);
+            put(&p, "out.watt", report["text"].as_str().unwrap());
+            assert_eq!(shell(&p, &["run", "out.watt"], 0), expected);
+        }
+    }
+    let order = include_str!("pipeline-order.wat.txt");
+    put(&p, "order.watt", order);
+    p.put("order.watt", order);
+    assert!(shell(&p, &["expand", "order.watt"], 2).contains("UNSAFE_FUSION"));
+    let args = ["expand", "order.watt", "--unfused"];
+    let result = shell(&p, &args, 0);
+    assert_eq!(result, p.cli(&args, 0));
+    put(&p, "order-out.watt", &result);
+    assert_eq!(shell(&p, &["run", "order-out.watt"], 0), "112233\n");
+    let trap = source.replace(
+        "local.get 0 local.get 0 i32.mul",
+        "local.get 0 i32.const 0 i32.div_s",
+    );
+    put(&p, "trap.watt", &trap);
+    let failure = shell(&p, &["expand", "trap.watt"], 2);
+    assert!(
+        failure.contains("trap.watt:10:5 UNSAFE_FUSION"),
+        "{failure}"
+    );
+    let out = shell(&p, &["expand", "--unfused", "trap.watt"], 0);
+    put(&p, "trap-out.watt", &out);
+    assert!(shell(&p, &["run", "trap-out.watt"], 2).contains("divide by zero"));
+    for bad in [
+        source.replace("(map $square)", ""),
+        source.replace("values -2 1 3", "values 2147483648"),
+        source.replace("(map $square)", "(map $add)"),
+        source.replace(
+            "(func (export \"main\")",
+            "(export \"leak\" (func 0x4)) (func (export \"main\")",
+        ),
+    ] {
+        put(&p, "bad.watt", &bad);
+        shell(&p, &["expand", "bad.watt"], 2);
+    }
+    shell(&p, &["expand", "pipe.watt", "--unfused", "--unfused"], 2);
 }

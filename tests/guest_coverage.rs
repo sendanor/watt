@@ -1066,6 +1066,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["fmt", "--root", ".", "--root", "."], "", 2)?;
             run(&["review", "x", "--root", "one", "--root", "two"], "", 2)?;
             run(&["expand"], "", 0)?;
+            run(&["expand", "--unfused", "x"], "", 0)?;
+            run(&["expand", "--unfused", "--unfused"], "", 2)?;
             run(&["expand", "--json", "--root", ".", "x"], "", 0)?;
             run(&["expand", "--json", "--json"], "", 2)?;
             run(&["expand", "--bad"], "", 2)?;
@@ -1212,6 +1214,43 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "(module (macro $f) (macro $f))",
                 "(module (func (pipeline)))",
                 "(module (macro $m) (export \"x\" (func 0)))",
+            ] {
+                fs::write(&file, bad)?;
+                run(&["expand", "example"], "", 2)?;
+            }
+            let source = include_str!("../examples/source/pipeline.watt");
+            let edge = source
+                .replace("values -2 1 3", "values -2147483648 +0001 -0 2147483647")
+                .replace(
+                    "local.get 0 local.get 0 i32.mul",
+                    "(i32.mul (local.get 0) (local.get 0))",
+                );
+            fs::write(&file, edge)?;
+            for verb in ["staged", "expand"] {
+                let report = run(&[verb, "example"], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                let text = view["text"].as_str().unwrap();
+                assert!(text.contains("i32.const -2147483648"));
+                assert_eq!(text.contains("loop $again"), verb == "expand");
+                let offset = view["origins"][1]["generated"]["start"].as_u64().unwrap();
+                let error =
+                    format!("example: compiler: invalid or unsupported source near byte {offset}");
+                let detail = run(&[verb, "example", &error], "", 0)?;
+                assert!(String::from_utf8_lossy(&detail).contains("defined at example:10:5"));
+                assert_eq!(run(&[verb, "example", "unknown"], "", 0)?, b"unknown");
+            }
+            for bad in [
+                source.replace("values -2 1 3", "values +"),
+                source.replace("values -2 1 3", "values -2147483649"),
+                source.replace("values -2 1 3", "values 0x1"),
+                source.replace("values -2 1 3", "values"),
+                source.replace("values -2 1 3", &format!("values {}", "1 ".repeat(65))),
+                source.replace("i32.mul", "i32.div_s"),
+                source.replace("i32.mul", "($macro)"),
+                source.replace("$positive (param i32)", "$positive (param i64)"),
+                source.replace("(map $square)", "(map $unknown)"),
+                source.replace("(filter $positive)", "(filter $positive $add)"),
+                source.replace("(map $square)", "(map $add)"),
             ] {
                 fs::write(&file, bad)?;
                 run(&["expand", "example"], "", 2)?;

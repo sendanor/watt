@@ -128,6 +128,6 @@ The guest writes `generator` as `watt-guest/1`. Its `id` holds the Wasm export. 
 
 ## Source tools
 
-The [MVP 5 tools](source-tools.md) include a WATT macro expander in the virtual shell and Studio. Both hosts check the expanded module with the guest compiler. Pipeline expansion and compiler error remapping remain native. C0 expands macro calls and pipelines before compilation. Give C3 the output of `watt expand` for these forms. Both compilers accept ordinary documentation comments and can build [a WATT source editor](../examples/source/edit.watt).
+The [MVP 5 tools](source-tools.md) include a WATT macro and pipeline expander in the virtual shell and Studio. Both hosts check the expanded module with the guest compiler. The guest emits source maps for fused and staged pipelines and annotates generated helper errors when a compiler byte location is available. C0 expands macro calls and pipelines before compilation. Give C3 the output of `watt expand` for these forms. Both compilers accept ordinary documentation comments and can build [a WATT source editor](../examples/source/edit.watt).
 
 The compatibility script builds the expanded macro and both pipeline variants with C0 and C3. It also removes the inline test lines from the fixtures and assembles those programs with WABT. All three builds must return the same values. A C3-built editor then changes one operand in a copy of [main.wat](../examples/source/main.wat). WABT assembles the result and the host checks that it returns 4.

@@ -3836,7 +3836,8 @@ test("expand preserves nested macro origins and checks private helpers before re
   const { site, definition } = report.origins[4];
   assert.equal(bytes.subarray(site.start, site.end).toString(), "$twice");
   assert.ok(bytes.subarray(definition.start, definition.end).toString().startsWith("(macro $twice"));
-  for (const raw of ["expand leak.watt", "expand bad.watt", "expand --root src leak.watt", "expand --json --json"])
+  assert.match((await cmd("expand bad.watt")).error, /bad\.watt:7:37 \(defined at bad\.watt:5:3\)/);
+  for (const raw of ["expand leak.watt", "expand --root src leak.watt", "expand --json --json"])
     assert.ok((await cmd(raw)).error, raw);
   assert.deepEqual(await snapshot(env.DB, owner), before);
   const output = { "nested.watt": plain.output, "effect.watt": (await cmd("expand effect.watt")).output,
@@ -3848,4 +3849,38 @@ test("expand preserves nested macro origins and checks private helpers before re
   const trapped = await run("trap.watt");
   assert.equal(trapped.passed, false);
   assert.match(trapped.output, /unreachable/);
+});
+
+test("pipeline expansion checks fusion and keeps staged evaluation order", async () => {
+  const owner = "pipeline-map";
+  const source = read("examples/source/pipeline.watt", "utf8");
+  const trap = source.replace("local.get 0 local.get 0 i32.mul", "local.get 0 i32.const 0 i32.div_s");
+  const files = { "order.watt": read("tests/pipeline-order.wat.txt", "utf8"),
+    "pipe.watt": source, "trap.watt": trap, "bad.watt": source.replace("(map $square)", "(map $add)"),
+    "leak.watt": source.replace('(func (export "main")', '(export "leak" (func 0x4)) (func (export "main")') };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const cmd = (raw, revision = 1) => post({ action: "shell", raw, current: "pipe.watt", revision }, owner);
+  const fused = JSON.parse((await cmd("expand --json")).output);
+  const staged = JSON.parse((await cmd("expand --unfused pipe.watt --json")).output);
+  assert.match(fused.text, /loop \$again/);
+  assert.ok(staged.text.includes("(local $k0 i32)"));
+  assert.deepEqual(fused.origins[0], staged.origins[0]);
+  assert.equal(fused.origins[1].site.line, 10);
+  assert.match((await cmd("expand trap.watt")).error, /trap\.watt:10:5 UNSAFE_FUSION/);
+  for (const raw of ["expand --unfused --unfused", "expand bad.watt", "expand leak.watt"])
+    assert.ok((await cmd(raw)).error, raw);
+  assert.match((await cmd("expand order.watt")).error, /UNSAFE_FUSION/);
+  const order = await cmd("expand order.watt --unfused");
+  assert.equal(order.passed, true, order.error);
+  const delayed = await cmd("expand trap.watt --unfused");
+  assert.equal(delayed.passed, true, delayed.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  await commit(env.DB, owner, { revision: 1, directories: [], files: {
+    "order.watt": order.output, "fused.watt": fused.text, "staged.watt": staged.text, "trap.watt": delayed.output }, artifacts: {} });
+  for (const name of ["fused", "staged"]) assert.equal((await cmd("run " + name + ".watt", 2)).output, "10");
+  assert.equal((await cmd("run order.watt", 2)).output, "112233");
+  const failure = await cmd("run trap.watt", 2);
+  assert.equal(failure.passed, false);
+  assert.match(failure.output, /divide by zero/);
 });
