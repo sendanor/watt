@@ -41,6 +41,8 @@ pub struct Command {
 pub enum Workspace<'a> {
     Host(Option<&'a std::path::Path>),
     Image(Disk),
+    // A shell may supply an executable without preopening any filesystem.
+    Isolated(&'a [u8]),
     // Resolve the executable outside the disposable child disk.
     Scoped(Disk, &'a [u8], Option<&'a str>),
 }
@@ -420,6 +422,7 @@ fn execute(
         _ => (None, None),
     };
     let (module, mount) = match workspace {
+        Workspace::Isolated(bytes) => (load(&engine, bytes)?, None),
         Workspace::Host(root) => {
             if let Some(dir) = root {
                 builder.preopened_dir(dir, "/home", DirPerms::all(), FilePerms::all())?;

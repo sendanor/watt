@@ -1,5 +1,5 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
-import { evaluate, invoke } from "./wasm.mjs";
+import { candidate, evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
@@ -365,6 +365,17 @@ export async function shell(env, owner, body, modules) {
       if (!compute) {
         requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
         compute = true;
+      }
+      if (mode === 9) {
+        const path = resolve(args[0]);
+        const stdin = body.stdin ?? "";
+        requireInput(typeof stdin === "string" && utf8.encode(stdin).length <= 65536, "Use up to 64 KiB of WASI input.");
+        // Never instantiate an owner module in the Worker. Only argv and
+        // stdin cross the interpreter boundary, with no files or grants.
+        const argv = [path.split("/").pop(), ...args.slice(1)];
+        const run = candidate(modules.runtime, binary(path), argv, {}, [], 5, stdin);
+        const output = run.stdout + run.stderr + (run.status ? "\nExit status " + run.status : "");
+        return { revision, ...run, output, passed: run.status === 0 };
       }
       if (mode === 0 && args[0] === "source.wasm") {
         const path = pathOf(resolve(args[2]));

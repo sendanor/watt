@@ -996,6 +996,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             )?;
             run(&["--compiler", "dev.wasm"], "", 2)?;
             run(&["--compiler", "dev.wasm", "exec"], "", 2)?;
+            run(&["run", "--wasi", "a.wasm", "--", "--help"], "", 0)?;
+            run(&["run", "a.wasm", "--wasi"], "", 0)?;
+            run(&["run", "--wasi"], "", 2)?;
+            run(&["run", "--wasi", "a.wat"], "", 2)?;
+            run(&["run", "--wasi", "a.wasm", "--invoke"], "", 2)?;
             run(&["run", "a.wasm"], "", 1)?;
             run(&[], "watt check 'a b'\nbuild x -o y\nwatt run x --invoke f 1\ntest x\ncd dir\nrun\nbuild\n",0)?;
             run(&["--editor", "a.watt"], "test\n", 0)?;

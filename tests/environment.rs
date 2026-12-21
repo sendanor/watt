@@ -2932,3 +2932,35 @@ fn named_put_discards_failed_private_tools() {
     shell(&p, &["disk", "put", "demo", "dst.watt", "src.watt"], 7);
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shared_wasi_run_isolated_stdio_and_status() {
+    let p = workspace("wasi-command", false);
+    command(&p, "hello", include_str!("../examples/hello-wasi.wat"));
+    command(&p, "probe", include_str!("wasi-command.wat"));
+    let before = p.read("dev");
+    let args = ["run", "--wasi", "probe.wasm", "--", "two arg", "--help"];
+    let native = with_input(&p, &args, "stream", 7);
+    assert_eq!(native, "two argstream--help");
+    assert_eq!(session(&p, &args, "stream", 7), native);
+    assert_eq!(
+        script(&p, "run probe.wasm --wasi -- 'two arg' --help\nstream", 7),
+        native
+    );
+    assert_eq!(
+        shell(&p, &["run", "--wasi", "hello.wasm"], 0),
+        "Hello world!\n"
+    );
+    for raw in [
+        "run --wasi",
+        "run --wasi hello.wat",
+        "run --wasi hello.wasm --invoke main",
+        "run --wasi --wasi hello.wasm",
+        "run --wasi ../hello.wasm",
+        "run --wasi shell.wasm",
+        "run --wasi probe.wasm",
+    ] {
+        script(&p, &format!("{raw}\n"), 2);
+    }
+    assert_eq!(p.read("dev"), before);
+}

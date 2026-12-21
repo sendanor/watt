@@ -85,13 +85,15 @@ fn tool(
     for name in args.iter().chain(outputs) {
         push(name.as_bytes());
     }
-    push(b"main.watt");
+    if role != 5 {
+        push(b"main.watt");
+    }
     for (name, src) in files {
         push(name.as_bytes());
         push(src.as_bytes());
     }
     INPUT.with_borrow_mut(|mem| *mem = frame);
-    let len = candidate::candidate(args.len(), outputs.len(), 1, role);
+    let len = candidate::candidate(args.len(), outputs.len(), usize::from(role != 5), role);
     if len < 0 {
         return Err(OUTPUT.with_borrow(Clone::clone));
     }
@@ -237,7 +239,7 @@ fn malformed_tool_requests_are_bounded() {
             &format!("i32.const {mode} i32.const 1 i32.const 0 call"),
         );
         let result = tool(&launch, 3, &[], &[], "", &[]);
-        assert_eq!(result.is_ok(), matches!(mode, 20 | 28), "mode {mode}");
+        assert_eq!(result.is_ok(), matches!(mode, 9 | 20 | 28), "mode {mode}");
     }
     assert!(tool(bad_launch, 3, &[], &[], "", &[])
         .unwrap_err()
@@ -434,4 +436,30 @@ fn isolated_numeric_expressions() {
     ] {
         assert_eq!(line(body, check)["kind"], kind);
     }
+}
+
+#[test]
+fn isolated_wasi_commands_keep_streams_separate() {
+    let code = include_str!("../../../tests/wasi-command.wat");
+    let args = ["probe.wasm", "two arg", "--help"];
+    let result = tool(code, 5, &args, &[], "stream", &[]).unwrap();
+    assert_eq!(result, b"\x0d\0\0\0two argstream\x06\0\0\0--help\x07");
+    assert!(tool(code, 5, &args, &["bad"], "", &[]).is_err());
+    assert!(tool(code, 5, &args, &[], "", &[("a", "secret")]).is_err());
+    assert!(tool(code, 5, &[], &[], "", &[]).is_err());
+    assert!(tool(
+        &code.replace("(call $exit (i32.const 7))", "(call $exit (i32.const 256))"),
+        5,
+        &args,
+        &[],
+        "",
+        &[]
+    )
+    .is_err());
+    let name = r#"(module
+      (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $dir (param i32 i32 i32)(result i32)))
+      (memory (export "memory") 1)
+      (func (export "_start")
+        (if (i32.ne (call $dir (i32.const 3) (i32.const 0) (i32.const 5)) (i32.const 8)) (then unreachable))))"#;
+    assert_eq!(tool(name, 5, &[], &[], "", &[]).unwrap(), vec![0; 9]);
 }

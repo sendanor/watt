@@ -15,6 +15,8 @@ struct Workspace {
     opened: Vec<bool>,
     exclusive: bool,
     log: Vec<u8>,
+    // Standalone WASI commands keep stderr separate from stdout.
+    stderr: Option<Vec<u8>>,
     names: Vec<Vec<u8>>,
     stdin: Vec<u8>,
     cursor: usize,
@@ -83,7 +85,8 @@ fn transfer(
     let n = if write {
         state.charge(length)?;
         let dest = match (fd, state.output) {
-            (1 | 2, _) => &mut state.log,
+            (1, _) => &mut state.log,
+            (2, _) => state.stderr.as_mut().unwrap_or(&mut state.log),
             (5, Some(index)) => &mut state.outputs[index].1,
             _ => return Ok(8),
         };
@@ -122,7 +125,7 @@ fn entry_name(mut c: Guest, i: u32, p: u32) -> Result<i32> {
 fn launch(mut c: Guest, mode: u32, count: u32, p: u32) -> Result<i32> {
     let (mem, s) = access(&mut c)?;
     require(
-        matches!(mode, 0..=6 | 8 | 12 | 20 | 28)
+        matches!(mode, 0..=6 | 8 | 9 | 12 | 20 | 28)
             && (1..=64).contains(&count)
             && s.launches.len() < 16384,
     )?;
@@ -162,6 +165,9 @@ fn args_get(mut c: Guest, table: u32, mut dest: u32) -> Result<i32> {
 }
 
 fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
+    if c.data().stderr.is_some() {
+        return Ok(8);
+    }
     require(fd == 3)?;
     let (mem, _) = access(&mut c)?;
     put(mem, p, 0)?;
@@ -170,6 +176,9 @@ fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
 }
 
 fn fd_prestat_dir_name(mut c: Guest, fd: u32, p: u32, n: u32) -> Result<i32> {
+    if c.data().stderr.is_some() {
+        return Ok(8);
+    }
     require(fd == 3 && n == 5)?;
     slice(access(&mut c)?.0, p, 5)?.copy_from_slice(b"/home");
     Ok(0)
@@ -285,6 +294,7 @@ fn execute(
     let code = take(&mut frame)?;
     // A compiler may produce two Wasm modules and a JSON report. A
     // library install may create one file per virtual disk slot.
+    let isolated = role == 5;
     let exclusive = role == 4;
     let max_outputs = match role {
         4 => 128,
@@ -294,7 +304,7 @@ fn execute(
         0 => 3,
         _ => 2,
     };
-    require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 4)?;
+    require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 5)?;
     let module = Module::new(&engine, &code[..])?;
     let mut state = Workspace {
         limits: StoreLimitsBuilder::new()
@@ -314,6 +324,7 @@ fn execute(
         opened: vec![false; count],
         exclusive,
         log: vec![],
+        stderr: isolated.then(Vec::new),
         input: None,
         output: None,
         budget: 8 << 20,
@@ -332,6 +343,7 @@ fn execute(
     while !frame.is_empty() {
         state.files.push((take(&mut frame)?, take(&mut frame)?));
     }
+    require(!isolated || (count == 0 && names == 0 && state.files.is_empty()))?;
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
     let fuel = if role == 0 || role == 2 || exclusive {
@@ -346,14 +358,29 @@ fn execute(
         .instantiate(&mut store, &module)?
         .ensure_no_start(&mut store)?;
     let start = instance.get_typed_func::<(), ()>(&store, "_start")?;
+    let mut status = 0;
     if let Err(error) = start.call(&mut store, ()) {
-        if error.i32_exit_status() != Some(0) {
+        if isolated {
+            let code = error.i32_exit_status().ok_or(error)?;
+            status = u8::try_from(code).map_err(|_| Error::new("Invalid WASI exit status"))?;
+        } else if error.i32_exit_status() != Some(0) {
             let text = String::from_utf8_lossy(&store.data().log);
             return Err(Error::new(format!("{error} {text}")));
         }
     }
     let mut result = Vec::new();
     let state = store.into_data();
+    if let Some(stderr) = state.stderr {
+        // Role 5 has no output files or launches. Its response is two
+        // length-prefixed streams followed by a single exit status byte.
+        require(state.log.len() + stderr.len() + 9 <= LIMIT)?;
+        for stream in [state.log, stderr] {
+            result.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+            result.extend(stream);
+        }
+        result.push(status);
+        return Ok(result);
+    }
     require(state.opened[..count].iter().all(|opened| *opened))?;
     if role == 0 {
         for (index, (name, data)) in state.outputs.iter().enumerate() {

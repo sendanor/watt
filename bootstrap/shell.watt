@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -554,7 +554,7 @@
     "library\00 orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export | install PATH [--disk /home]\0a\0aInstall a file or tree under /home. Existing files are never replaced.\0a\0aExample\0a  watt library install watt/examples/link\0a\00"
     "check\00 [SOURCE] | SUITE.wasm TARGET.wasm\0a\0aCheck source on a temporary disk or run a suite against a module.\0a\0aExample\0a  watt check main.watt\0a\00"
     "build\00 [SOURCE] [-o OUT.wasm]\0a\0aCompile without test cases. The default output is out.wasm.\0a\0aExample\0a  watt build main.watt -o app.wasm\0a\00"
-    "run\00 [SOURCE|MODULE.wasm] [--invoke] [EXPORT] [ARGS...]\0a\0aRun a scalar export. The default is main. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
+    "run\00 [SOURCE|MODULE.wasm] [--invoke] [EXPORT] [ARGS...]\0a  watt run --wasi COMMAND.wasm [-- ARGS...]\0a\0aRun a scalar export (default main) or a WASI command without a disk grant. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
     "test\00 [SOURCE] [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  watt test --emit-wasm SOURCE [--suite FILE] -o SUITE.wasm [--report JSON]\0a  watt test SUITE --target MODULE | test SUITE --impl SOURCE\0a\0aUse --coverage to measure the source implementation. Add --suite to combine inline and external cases. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
     "doc\00 [FILE] [--json | --format markdown|tasks|json] [--strict]\0a\0aRead documentation or list source tasks. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
     "lint\00 [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
@@ -821,11 +821,35 @@
     (i32.store (local.get $args) (i32.const 4220))
     (call $invoke (i32.const 0) (local.get $count) (local.get $args)))
 
+  (data (i32.const 19430) "--wasi\00")
+
+  ;; Normalize the two option positions in place. Only bytes after the
+  ;; separator become guest arguments, including any shell option names.
+  (func $wasi (param $count i32) (param $args i32) (param $module i32)
+    (if (i32.eqz (call $ends-with (local.get $module) (i32.const 6090))) (then (call $usage)))
+    (if (i32.gt_u (local.get $count) (i32.const 2))
+      (then
+        (if (i32.eqz (call $same (i32.load offset=8 (local.get $args)) (i32.const 11888))) (then (call $usage)))
+        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+        (local.set $args (i32.add (local.get $args) (i32.const 4)))))
+    (local.set $args (i32.add (local.get $args) (i32.const 4)))
+    (i32.store (local.get $args) (local.get $module))
+    (call $invoke (i32.const 9) (i32.sub (local.get $count) (i32.const 1)) (local.get $args)))
+
   ;; A source run builds in a temporary snapshot. Replace its argument
   ;; with the temporary module without changing the export arguments.
   (func $run (param $count i32) (param $args i32)
     (local $src i32)
     (local.set $src (i32.load (local.get $args)))
+    (if (call $same (local.get $src) (i32.const 19430))
+      (then
+        (if (i32.lt_u (local.get $count) (i32.const 2)) (then (call $usage)))
+        (call $wasi (local.get $count) (local.get $args) (i32.load offset=4 (local.get $args)))
+        (return)))
+    (if (i32.gt_u (local.get $count) (i32.const 1))
+      (then
+        (if (call $same (i32.load offset=4 (local.get $args)) (i32.const 19430))
+          (then (call $wasi (local.get $count) (local.get $args) (local.get $src)) (return)))))
     (if (i32.eqz (call $ends-with (local.get $src) (i32.const 6090)))
       (then
         (global.set $scratch (i32.const 4))

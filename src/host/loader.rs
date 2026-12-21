@@ -406,6 +406,20 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     } else {
         mode
     };
+    if mode == 9 {
+        let path = resolve(&mount.disk, &mount.cwd, &args[0])?;
+        let name = crate::module_name(path.as_ref())?;
+        let bytes = mount.disk.get(name)?;
+        // Unlike exec, this grant carries only stdio and the argument vector.
+        let (status, _) = execute(
+            name.as_ref(),
+            &args[1..],
+            Workspace::Isolated(bytes),
+            Role::Plain,
+            None,
+        )?;
+        return Ok(status.into());
+    }
     if matches!(mode, 8 | 12) {
         return candidate(mount, args, mode == 12);
     }

@@ -862,6 +862,40 @@ test("install the exact public CLI catalog atomically, including compiler source
   assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
 });
 
+test("WASI commands get only argv and stdin and report both streams and status", async () => {
+  const owner = "isolated-wasi";
+  const cmd = (raw, extra = {}) => post({ action: "shell", raw, revision: 1, ...extra }, owner);
+  const sources = {
+    probe: read("tests/wasi-command.wat", "utf8"),
+    hello: read("examples/hello-wasi.wat", "utf8"),
+    loop: "(module (memory (export \"memory\") 1) (func (export \"_start\") (loop $again (br $again))))",
+    loader: '(module (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32))) (memory (export "memory") 1) (func (export "_start") (drop (call $launch (i32.const 0) (i32.const 0) (i32.const 0)))))',
+  };
+  const artifacts = {};
+  for (const [name, source] of Object.entries(sources)) {
+    artifacts["bin/" + name + ".wasm"] = encode(compile(modules.compiler, { "main.watt": source }, "main.watt"));
+  }
+  await commit(env.DB, owner, { revision: 0, directories: ["bin"], files: { "private.watt": "data" }, artifacts });
+  const saved = await snapshot(env.DB, owner);
+  const probe = await cmd("run --wasi probe.wasm -- 'two arg' --help", { cwd: "bin", stdin: "stream" });
+  assert.equal(probe.stdout, "two argstream", probe.error);
+  assert.equal(probe.stderr, "--help");
+  assert.equal(probe.status, 7);
+  assert.equal(probe.passed, false);
+  assert.match(probe.output, /Exit status 7/);
+  const hello = await cmd("run bin/hello.wasm --wasi");
+  assert.equal(hello.status, 0);
+  assert.equal(hello.passed, true);
+  assert.equal(hello.output, "Hello world!\n");
+  for (const raw of ["run --wasi bin/loader.wasm", "run --wasi bin/loop.wasm", "run --wasi bin/probe.wasm",
+    "run --wasi private.watt", "run --wasi /tmp/bad.wasm", "run --wasi bin/hello.wasm --invoke main"]) {
+    assert.ok((await cmd(raw)).error, raw);
+  }
+  assert.ok((await cmd("run --wasi bin/hello.wasm", { stdin: "x".repeat(65537) })).error);
+  assert.deepEqual(await snapshot(env.DB, owner), saved);
+  assert.ok((await post({ action: "shell", raw: "run --wasi bin/hello.wasm", revision: 0 }, "other-wasi")).error);
+});
+
 test("WATT creates canonical disk images from saved private files", async () => {
   const cases = JSON.parse(read("tests/disk-create.json", "utf8"));
   const owner = "image-writer";

@@ -102,6 +102,14 @@ cd ..
 
 Install an entire project with `watt library install watt/bootstrap` to read the compiler, shell, file tools, formatter, linter and [library command](bootstrap/library.watt). In Studio and the virtual shell, use the same commands to install under `/home` from any working directory. If any file already exists, the entire import is cancelled. Run `disk list --json` to see files across the mount or `disk cat /home/watt/bootstrap/shell.watt` to read the installed shell. Use `disk snapshot` for JSON containing every saved WAT and WATT source and a revision token. The output may include private code.
 
+Try a [WASI command](bootstrap/mvp2.md#run-a-wasi-command) in either shell from `/home`. This example prints `Hello world!`. The command receives standard streams and no disk access.
+
+```sh
+library install watt/examples/hello-wasi.wat
+build watt/examples/hello-wasi.wat hello.wasm
+run --wasi hello.wasm
+```
+
 Run `disk create demo.wdisk main.watt` in either shell to pack saved files into a new portable disk image. Studio also offers the image for download. Use different filenames for files from different folders. The image stores each file at its root.
 
 Inspect the saved image with `disk list demo.wdisk --json`, read a file with `disk cat demo.wdisk main.watt`, or print its source snapshot with `disk snapshot demo.wdisk`. The same commands accept a directory disk. Each read leaves your working directory unchanged.
