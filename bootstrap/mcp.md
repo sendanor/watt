@@ -1,6 +1,6 @@
-# Give an MCP client a WATT workspace
+# Connect an MCP client to WATTLE
 
-The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project on a private [WATT disk](mvp2.md). The owner chooses the disk and permissions when starting the server. The default tools need no model API key. The server uses Node.js built-ins and the local Rust CLI. The server pins the host executable. An agent with execution permission can [try a guest compiler](../docs/develop-toolchain.md) from the selected disk.
+The [MVP 6.1 server](https://wattlang.site/docs/mvp#mvp-61--sandbox-mcp-server) lets an external coding agent edit, build and test a project in [WATTLE](mvp2.md), the WATT Light Environment, using a private virtual disk. The owner chooses the disk and permissions when starting the server. The default tools need no model API key. The server uses Node.js built-ins and the local Rust CLI. The server pins the host executable. An agent with execution permission can [try a guest compiler](../docs/develop-toolchain.md) from the selected disk.
 
 ## Try a local project
 

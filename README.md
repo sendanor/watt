@@ -38,9 +38,9 @@ Run `target/debug/watt --help` to find a command. Try `target/debug/watt help te
 
 ## Use the CLI written in WATT
 
-The [WATT CLI](bootstrap/shell.watt) runs as `watt.wasm` in both [Studio](https://studio.wattlang.site/) and the [virtual workspace](bootstrap/mvp2.md). It handles single commands and shell input. The local Rust executable supplies the runtime and disk. Studio supplies a browser terminal and a hosted runtime.
+[**WATTLE**](bootstrap/mvp2.md) stands for **WATT Light Environment**. It’s the WebAssembly development environment where you can edit, build and test WATT programs, including the compiler itself. Run it locally or open [WATT Studio](https://studio.wattlang.site/) for a browser terminal and editor.
 
-[Develop the compiler inside WATT](docs/develop-toolchain.md). Try a build with `watt --compiler next.wasm test main.watt`, activate your own tools in Studio Settings, or give one ticket a private worktree and MCP disk.
+Both use the same [CLI written in WATT](bootstrap/shell.watt). It runs as `watt.wasm` and handles single commands and interactive shell input. The local Rust executable or Studio provides the runtime and virtual disk.
 
 After building locally, create a fresh workspace and run the WATT CLI inside it.
 
@@ -58,6 +58,8 @@ COMMANDS
 ```
 
 Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. The virtual shell and Studio also accept `watt run --invoke square main.watt 9`.
+
+To [develop the compiler in WATTLE](docs/develop-toolchain.md), try `watt --compiler next.wasm test main.watt` or activate a private toolset in Studio Settings. For parallel development, [create a separate Git worktree, WATTLE disk and MCP connection per ticket](docs/develop-toolchain.md#compare-two-tickets).
 
 Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `verify`. See [command support](studio/PORTABILITY.md).
 
@@ -80,7 +82,7 @@ Use `query main.watt --symbol square` to inspect the function’s signature, tes
 
 Use `patch main.watt edit.patch.json` to preview a [field edit](bootstrap/source-tools.md#preview-a-precise-change) in the CLI, virtual shell or Studio. Get the revision and field IDs from `query`. Add `--write` to save a checked edit, then run `test main.watt` to check its behavior.
 
-Run `lsp` in the virtual shell to inspect unsaved documents over standard input. Studio accepts a [framed session](bootstrap/source-tools.md#portable-language-server) in one shell request. Both support hover, document symbols, formatting and `watt/query`. Hover over a call target to see its signature and documentation. Use `watt/patch` to compile a proposed edit and preview the diff without changing the open document. For a saved project, open the entry under `file:///home/`. Imports use open edits first and fall back to the virtual disk. Compiler errors and lint warnings appear as you edit.
+Run `lsp` in the virtual shell to inspect unsaved documents over standard input. Studio accepts a [framed session](bootstrap/source-tools.md#portable-language-server) in one shell request. Both support hover, document symbols, formatting and `watt/query`. Hover over a call target to see its signature and documentation. Use `watt/patch` to compile a proposed edit and preview the diff without changing the open document. For a saved project, open the entry under `file:///home/`. Imports use open edits first and fall back to the virtual disk. Compiler errors and lint warnings appear as you edit. The [native language server](bootstrap/source-tools.md#native-language-server) also uses unsaved edits to existing imported files in your workspace.
 
 To write a custom editor, start with [edit.watt](examples/source/edit.watt) and the [tool interface](bootstrap/source-tools.md#write-a-tool-in-watt). Editors can find a field by ID or by a unique `query --select` expression. In Studio or the virtual shell, preview changes with `tool edit.wasm main.wat`. Add `--write` to save a validated edit. Use `--disk demo.wdisk` to read both files and save changes inside a named disk.
 

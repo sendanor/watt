@@ -1,4 +1,6 @@
-# MVP 2 development environment
+# WATTLE — WATT Light Environment
+
+WATTLE is the WebAssembly development environment for WATT. Its name plays on the sound of “rattle” and the connection between watts and light. “Light” also describes the design goal of a fast, lightweight environment. The same WATT shell runs locally and in [WATT Studio](https://studio.wattlang.site/).
 
 The [MVP 2 roadmap](https://wattlang.site/docs/mvp) describes an offline workspace. The trusted host supplies Wasm execution, standard streams, file operations and an explicit module loader. The [compiler](compiler.watt) resolves and links source imports. The [shell](shell.watt) parses commands, builds programs and orchestrates tests. The [file utilities](tools.watt) list, display and copy files. The [source utilities](source.watt) format files and check style. The [library command](library.watt) searches the public source catalog and installs files or folders. Each runs as a WATT program.
 

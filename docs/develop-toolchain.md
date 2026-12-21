@@ -1,4 +1,6 @@
-# Develop WATT inside WATT
+# Develop WATT inside WATTLE
+
+[WATTLE](../bootstrap/mvp2.md) is the WATT Light Environment. You can run it locally or use it through WATT Studio.
 
 Use a private compiler for one command, keep a reviewed toolset in your Studio profile, or give an agent its own development disk. Start with a small observable change. In `compiler.watt`, change the diagnostic string `compiler: invalid or unsupported source near byte` to a shorter string such as `my compiler: error at byte`. Keep the terminator and the surrounding memory layout. Save a separate `bad.watt` containing `(broken)` to check which compiler ran.
 
