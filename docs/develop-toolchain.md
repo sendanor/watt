@@ -46,9 +46,38 @@ The script creates branch `codex/issue-123` and a private directory disk under t
 1. Read `compiler.watt` and the disk revision. Use `preview_edit` and `apply_edit` to update the disk copy.
 2. Call `build` with `{"path":"compiler.watt","compiler":"compiler.watt"}`. Compare its artifact with the first generation, then call `test` with `{"path":"square.watt","compiler":"compiler.watt"}`.
 3. Call `run` with `{"path":"src/main.watt","compiler":"compiler.watt"}` and expect 8. Repeat the test without the compiler argument to use the native reference.
-4. Stop the agent. Run `scripts/ticket.sh review ../watt-123` to see changes to the five bootstrap files. Inspect new tests and other files separately under `../watt-123/target/ticket/files`.
+4. Stop the agent. Run `scripts/ticket.sh review ../watt-123` to see changes to all `bootstrap/*.watt` sources, including the measurement driver. Inspect new tests and other files separately under `../watt-123/target/ticket/files`.
 
 Only the host operator moves reviewed changes into tracked files and runs repository checks. The disk is a copy. Save wanted edits before cleaning the Cargo target or removing the worktree. The agent has no tool for Git, direct host paths or changing the server's own executable. Run `scripts/test-ticket.sh` to exercise two tickets in a disposable repository.
+
+### Compare two tickets
+
+From the trusted checkout, create an unused parent directory and one worktree per ticket in a single command. The script pins the current commit, builds a clean development disk once and copies it independently into each worktree. It checks names and branch conflicts before starting. If provisioning fails partway through, inspect `git worktree list` before retrying.
+
+```sh
+scripts/ticket.sh batch ../tickets issue-123 issue-124
+```
+
+Configure one stdio connection per agent. Run each command separately from the trusted checkout. Each connection grants write and execution access to its ticket disk. The client starts the process, so there is no need to allocate HTTP ports or share tokens.
+
+```sh
+scripts/ticket.sh serve ../tickets/issue-123
+scripts/ticket.sh serve ../tickets/issue-124
+```
+
+Keep both MCP sessions open. Try editing `compiler.watt` in the first session and `source.watt` in the second. Use each session's own revision and preview. Check that the other session still reads the original text. On shared machines, stagger builds and test runs.
+
+After stopping the clients, verify the compiler in the first worktree from the trusted host:
+
+```sh
+disk=../tickets/issue-123/target/ticket
+target/debug/watt run --shell --disk "$disk" watt.wasm -- build compiler.watt candidate.wasm
+target/debug/watt run --shell --disk "$disk" watt.wasm -- --compiler candidate.wasm build compiler.watt rebuilt.wasm
+cmp "$disk/files/candidate.wasm" "$disk/files/rebuilt.wasm"
+sha256sum "$disk/files/candidate.wasm"
+```
+
+Compare the hash with the MCP build's `artifact` value for the same source and compiler. In the other worktree, build `source.watt` to its own `candidate.wasm` and check its hash against that session's build. Run `scripts/ticket.sh review` for each worktree. A missing file warning can indicate an older disk. New disks include both `measure.watt` and its build, `measure.wasm`.
 
 ## Know the boundary
 
