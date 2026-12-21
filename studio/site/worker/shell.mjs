@@ -40,7 +40,9 @@ export async function shell(env, owner, body, modules) {
   function tools(args) {
     const op = args[1];
     let names = [];
-    if (op === "ls") {
+    if (op === "list") {
+      names = [...Object.keys(files), ...Object.keys(artifacts)].sort();
+    } else if (op === "ls") {
       const dir = args.length > 2 ? directory(disk, cwd, args[2]) : cwd;
       names = entries(disk, dir);
       for (const path of Object.keys(artifacts)) if (parent(path) === dir) names.push(path.split("/").pop());

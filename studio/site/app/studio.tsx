@@ -277,24 +277,6 @@ export default function Studio({
     const [verb, ...args] = reply.intent;
     if (verb === "clear") return setLines([]);
     const resolve = (arg: string) => resolvePath(disk, cwd, arg);
-    if (verb === "disk") {
-      const op = args.shift();
-      if (op === "list")
-        return print(
-          raw,
-          [...Object.keys(disk.files), ...Object.keys(disk.artifacts)]
-            .sort()
-            .map(absolute)
-            .join("\n"),
-        );
-      if (op !== "cat")
-        throw Error(
-          "Use disk list or disk cat FILE. Disk administration requires the native CLI.",
-        );
-      const file = resolve(args[0]);
-      if (!Object.hasOwn(disk.files, file)) throw Error("File not found.");
-      return print(raw, disk.files[file]);
-    }
     if (verb === "library") {
       const organizations = library.length ? library : await catalog();
       setLibrary(organizations);

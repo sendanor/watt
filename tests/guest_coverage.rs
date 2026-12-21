@@ -716,16 +716,19 @@ fn shell_and_tools_source_lines() -> Result<()> {
             linker.func_wrap("watt_host_v1", "launch", |mode: i32, _: i32, _: i32| {
                 i32::from(mode == 1)
             })?;
+            let paths = args.first() == Some(&"list");
             linker.func_wrap(
                 "watt_host_v1",
                 "name",
-                |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>, i: u32, p: u32| {
-                    if i != 0 {
-                        return 0;
-                    }
+                move |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>, i: u32, p: u32| {
+                    let bytes: &[u8] = match (i, paths) {
+                        (0, _) => b"src",
+                        (1, true) => b"sub/a\"b",
+                        _ => return 0,
+                    };
                     let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
-                    memory.write(&mut caller, p as usize, b"src").unwrap();
-                    3
+                    memory.write(&mut caller, p as usize, bytes).unwrap();
+                    bytes.len() as i32
                 },
             )?;
             let instance = linker.instantiate(&mut store, &module)?;
@@ -918,6 +921,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert!(topic.starts_with(b"Usage\n  watt build "));
             run(&["help", "disk", "create"], "", 0)?;
             run(&["disk", "list"], "", 0)?;
+            run(&["disk", "list", "/home", "--json"], "", 0)?;
+            run(&["disk", "cat", "src"], "", 0)?;
+            run(&["disk"], "", 2)?;
+            run(&["disk", "list", "bad"], "", 2)?;
+            run(&["disk", "cat"], "", 2)?;
             run(&["disk", "--help"], "", 0)?;
             run(&["disk", &"x".repeat(59)], "", 2)?;
             run(&["help", "disk", "lsit"], "", 2)?;
@@ -1514,6 +1522,12 @@ i32.add))"#
             run(&["fmt", "example"], "", 0)?;
         } else {
             assert_eq!(run(&["ls"], "", 0)?, b"src\n");
+            assert_eq!(run(&["list"], "", 0)?, b"/home/src\n/home/sub/a\"b\n");
+            assert_eq!(
+                run(&["list", "--json"], "", 0)?,
+                b"[\"/home/src\",\"/home/sub/a\\\"b\"]\n"
+            );
+            run(&["list", "--bad"], "", 2)?;
             assert_eq!(run(&["cat", "src"], "", 0)?, b"data");
             run(&["cp", "src", "dst"], "", 0)?;
             assert_eq!(fs::read(dir.0.join("dst"))?, b"data");

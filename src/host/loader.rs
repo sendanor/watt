@@ -379,7 +379,8 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 } else {
                     args[2] = dir;
                 }
-            } else {
+            } else if args[1] != "list" {
+                // A whole-mount listing has no path operands to resolve.
                 for input in &mut args[2..] {
                     *input = local(input)?;
                 }

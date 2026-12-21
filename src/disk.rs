@@ -180,6 +180,11 @@ impl Disk {
             .collect()
     }
 
+    // A flat listing covers only files in this mount, in UTF-8 byte order.
+    pub(crate) fn file_names(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
     pub fn entries(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.is_empty() {
             String::new()

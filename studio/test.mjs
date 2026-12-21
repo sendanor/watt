@@ -862,6 +862,27 @@ test("install the exact public CLI catalog atomically, including compiler source
   assert((await post({ action: "repl", expr: "x".repeat(4097) }, user)).error);
 });
 
+test("WATT disk reads use the entire current mount and respect owner boundaries", async () => {
+  const owner = "disk-reader";
+  const source = "(module)\n";
+  await post({ action: "install", entries: [["sub/demo.watt", source]], revision: 0 }, owner);
+  const cmd = raw => post({ action: "shell", raw, revision: 1, cwd: "sub" }, owner);
+  const list = await cmd("disk list /home --json");
+  assert.equal(list.intent, undefined);
+  const paths = JSON.parse(list.output);
+  assert.ok(paths.includes("/home/sub/demo.watt") && paths.includes("/home/main.watt"));
+  assert.equal((await cmd("disk list")).output, paths.join("\n") + "\n");
+  assert.equal((await cmd("ls")).output, "demo.watt\n");
+  assert.equal((await cmd("watt disk cat demo.watt")).output, source);
+  assert.equal((await cmd("disk cat /home/sub/demo.watt")).output, source);
+  for (const raw of ["disk cat", "disk cat /tmp/file", "disk list --json --json", "disk list /tmp"]) {
+    assert.ok((await cmd(raw)).error, raw);
+  }
+  const other = await post({ action: "shell", raw: "disk list --json", revision: 0 }, "other-reader");
+  assert.ok(!JSON.parse(other.output).includes("/home/sub/demo.watt"));
+  assert.equal((await snapshot(env.DB, owner)).revision, 1);
+});
+
 test("shell help never requests a provider, saves edits or launches a tool", async () => {
   const owner = "help";
   const cmd = (raw) =>

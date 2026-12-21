@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list | disk cat FILE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--check|--write]\0a  doc [FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  exec COMMAND.wasm ...   Run a WASI command if permitted\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -90,7 +90,7 @@
   (data (i32.const 6190) "requires the native CLI\0a\00")
   ;; Double NUL terminates each command table. Host extensions never fall
   ;; through to exec. A host may refuse any capability it does not offer.
-  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00disk\00library\00generate\00optimize\00ask\00model\00models\00\00")
+  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00library\00generate\00optimize\00ask\00model\00models\00\00")
   (data (i32.const 6700) "source.wasm\00")
   (data (i32.const 6720) "fmt\00")
   (data (i32.const 6730) "lint\00")
@@ -560,9 +560,9 @@
     "lint\00 [FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a\0aCheck annotations and instructions. Use --style for missing comments and tests.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
     "fmt\00 [FILE] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
     "repl\00 [[:check] [i32|i64|f32|f64] EXPR]\0a\0aEvaluate one expression or enter a session. Default i32. Use :check to skip execution, :doc MODULE to inspect source and :quit to leave.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
-    "disk\00 list | cat FILE\0a\0aInspect the mounted disk in Studio. Creating and mounting disks requires the native CLI.\0a\0aExample\0a  watt disk list\0a\00"
-    "disk list\00\0a\0aList workspace files in Studio.\0a\0aExample\0a  watt disk list\0a\00"
-    "disk cat\00 FILE\0a\0aRead one source file in Studio.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
+    "disk\00 list | cat FILE\0a\0aInspect the mounted disk. Create new mounts with the native CLI.\0a\0aExample\0a  watt disk list\0a\00"
+    "disk list\00 [/home] [--json]\0a\0aList all mounted files by absolute path.\0a\0aExample\0a  watt disk list\0a\00"
+    "disk cat\00 FILE\0a\0aRead a file relative to the working directory or under /home.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
     "explain\00 [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a\0aExplain saved text without compiling or editing it. The host must authorize the provider. A local MCP port must match the host grant.\0a\0aExample\0a  watt explain main.watt --lines 2-5\0a\00"
     "index\00 [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]\0a\0aList saved sources or check up to 64 selected files. Include all imports. JSON includes full source and acceptance rules.\0a\0aExample\0a  watt index main.watt --json\0a\00"
     "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aPreview a tested program at an unused path. Repeat --use FILE[@SHA256] to select libraries.\0a  --iterations N (1..32, default 1)  --session FILE.json [--resume]\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
@@ -706,6 +706,32 @@
     (if (i32.or (local.get $show) (i32.eq (local.get $name) (i32.const 11776)))
       (then (call $topic (local.get $name) (local.get $show))))
     local.get $show)
+
+  (data (i32.const 19300) "list\00/home\00")
+
+  ;; The workspace grants a single mount. Dispatch disk reads through
+  ;; tools.wasm without passing a host path or a mount selector to WASI.
+  (func $disk-read (param $count i32) (param $args i32) (local $op i32)
+    (if (i32.lt_u (local.get $count) (i32.const 2)) (then (call $usage)))
+    (local.set $op (i32.load offset=4 (local.get $args)))
+    (if (call $same (local.get $op) (i32.const 19300))
+      (then
+        (if (i32.gt_u (local.get $count) (i32.const 2))
+          (then
+            (if (call $same (i32.load offset=8 (local.get $args)) (i32.const 19305))
+              (then
+                (local.set $args (i32.add (local.get $args) (i32.const 4)))
+                (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+                (i32.store offset=4 (local.get $args) (local.get $op))))))
+        (if (i32.gt_u (local.get $count) (i32.const 2))
+          (then
+            (if (i32.ne (local.get $count) (i32.const 3)) (then (call $usage)))
+            (if (i32.eqz (call $same (i32.load offset=8 (local.get $args)) (i32.const 18506))) (then (call $usage))))))
+      (else
+        (if (i32.eqz (call $same (local.get $op) (i32.const 4100))) (then (call $usage)))
+        (if (i32.ne (local.get $count) (i32.const 3)) (then (call $usage)))))
+    (i32.store (local.get $args) (i32.const 4220))
+    (call $invoke (i32.const 0) (local.get $count) (local.get $args)))
 
   ;; A source run builds in a temporary snapshot. Replace its argument
   ;; with the temporary module without changing the export arguments.
@@ -1278,6 +1304,8 @@
       (then (call $explain_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18500))
       (then (call $index_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (call $same (local.get $command) (i32.const 11900))
+      (then (call $disk-read (local.get $argc) (local.get $argv)) (return)))
     (if (call $listed (local.get $command) (i32.const 6300))
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
     (if (i32.or (i32.or (call $same (local.get $command) (i32.const 6720)) (call $same (local.get $command) (i32.const 18260)))

@@ -2313,6 +2313,37 @@ fn profiles_attribute_generated_instructions_to_their_source() {
 }
 
 #[test]
+fn shared_disk_reads_match_the_mounted_files() {
+    for directory in [false, true] {
+        let p = workspace("disk-reads", directory);
+        put(&p, "nested/demo.watt", "(module)\n");
+        shell(&p, &["mkdir", "empty"], 0);
+        let list = p.cli(&["disk", "list", "dev"], 0);
+        assert_eq!(shell(&p, &["disk", "list"], 0), list);
+        let json = p.cli(&["disk", "list", "dev", "--json"], 0);
+        assert_eq!(shell(&p, &["disk", "list", "/home", "--json"], 0), json);
+        assert_eq!(
+            script(&p, "cd nested\ndisk list --json\ndisk cat demo.watt\n", 0),
+            format!("{json}(module)\n")
+        );
+        assert_eq!(
+            shell(&p, &["disk", "cat", "/home/nested/demo.watt"], 0),
+            "(module)\n"
+        );
+        for bad in [
+            "disk cat",
+            "disk cat /etc/passwd",
+            "disk list /tmp",
+            "disk list --json --json",
+            "disk cat nested/demo.watt extra",
+        ] {
+            script(&p, &format!("{bad}\n"), 2);
+        }
+        assert_eq!(p.cli(&["disk", "list", "dev"], 0), list);
+    }
+}
+
+#[test]
 fn profile_counts_on_the_virtual_disk() {
     let p = workspace("counter-shell", false);
     put(

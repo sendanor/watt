@@ -81,6 +81,46 @@
           (local.set $index (i32.add (local.get $index) (i32.const 1)))
           (br $more)))))
 
+  (data (i32.const 4210) "list\00--json\00")
+  (data (i32.const 4230) "[,]\0a")
+  (data (i32.const 16384) "\22/home/")
+
+  ;; Hosts supply sorted, validated UTF-8 paths without control bytes or
+  ;; backslashes. Escape quotes into a separate buffer before one write.
+  (func $path (param $size i32) (param $json i32)
+    (local $i i32) (local $out i32) (local $ch i32)
+    (call $check (i32.gt_u (local.get $size) (i32.const 512)))
+    (local.set $out (i32.const 16391))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eq (local.get $i) (local.get $size)))
+        (local.set $ch (i32.load8_u offset=8192 (local.get $i)))
+        (if (i32.and (local.get $json) (i32.eq (local.get $ch) (i32.const 34)))
+          (then
+            (i32.store8 (local.get $out) (i32.const 92))
+            (local.set $out (i32.add (local.get $out) (i32.const 1)))))
+        (i32.store8 (local.get $out) (local.get $ch))
+        (local.set $out (i32.add (local.get $out) (i32.const 1)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more)))
+    (i32.store8 (local.get $out) (select (i32.const 34) (i32.const 10) (local.get $json)))
+    (call $send (i32.const 1) (i32.sub (i32.const 16385) (local.get $json))
+      (i32.add (i32.sub (local.get $out) (i32.const 16384)) (local.get $json))))
+
+  ;; Enumerate the whole mount, omitting directory entries even after cd.
+  (func $paths (param $json i32) (local $index i32) (local $size i32)
+    (if (local.get $json) (then (call $send (i32.const 1) (i32.const 4230) (i32.const 1))))
+    (block $done
+      (loop $more
+        (local.set $size (call $name (local.get $index) (i32.const 8192)))
+        (br_if $done (i32.eqz (local.get $size)))
+        (if (i32.and (local.get $json) (i32.ne (local.get $index) (i32.const 0)))
+          (then (call $send (i32.const 1) (i32.const 4231) (i32.const 1))))
+        (call $path (local.get $size) (local.get $json))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $more)))
+    (if (local.get $json) (then (call $send (i32.const 1) (i32.const 4232) (i32.const 2)))))
+
   ;; Open relative to preopened /home (fd 3). The returned descriptor
   ;; belongs to the caller. Request only the rights needed for this stream.
   (func $file (param $path i32) (param $flags i32) (param $rights i64) (result i32)
@@ -103,6 +143,13 @@
   (func (export "_start") (local $argc i32) (local $command i32) (local $in i32) (local $out i32)
     (local.set $argc (call $arguments))
     (local.set $command (i32.load (i32.const 260)))
+    (if (call $same (local.get $command) (i32.const 4210))
+      (then
+        (if (i32.eq (local.get $argc) (i32.const 2)) (then (call $paths (i32.const 0)) (return)))
+        (call $check (i32.ne (local.get $argc) (i32.const 3)))
+        (call $check (i32.eqz (call $same (i32.load (i32.const 264)) (i32.const 4215))))
+        (call $paths (i32.const 1))
+        (return)))
     (if (i32.and (i32.le_u (local.get $argc) (i32.const 3)) (call $same (local.get $command) (i32.const 4096)))
       (then (call $list) (return)))
     (call $check (i32.lt_u (local.get $argc) (i32.const 3)))

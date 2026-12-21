@@ -430,7 +430,12 @@ fn execute(
                 } else {
                     ""
                 };
-                mount.listing = mount.disk.entries(dir);
+                mount.listing = if name == "tools.wasm" && args.first().is_some_and(|s| s == "list")
+                {
+                    mount.disk.file_names()
+                } else {
+                    mount.disk.entries(dir)
+                };
             }
             if role == Role::Library {
                 mount.catalog = Some(std::io::Cursor::new(crate::library::catalog()?));
