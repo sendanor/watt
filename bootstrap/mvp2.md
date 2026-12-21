@@ -75,7 +75,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `test SUITE --target TARGET`, `test SUITE --impl TARGET` | Run just the selected suite against another implementation. Either path may point to source or a saved `.wasm` binary. Compile source on a disposable snapshot. |
 | `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
 | `repl [EXPR]` | [Evaluate numeric instructions](source-tools.md#evaluate-a-line) once or enter a session. Use `:check` to validate without calling the function, `:doc MODULE` to inspect a draft and `:quit` to leave. |
-| `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
+| `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. Use `--invoke EXPORT` once, before or after the file. The same ordering works with `--disk`. |
 | `run --disk DISK MODULE.wasm [--invoke EXPORT] [ARGS...]` | Call a scalar export (default `main`) without filesystem access. |
 | `test --disk DISK SUITE.wasm --target MODULE.wasm` | Read both binaries from the same disk. Accepts `--impl` as an alias for `--target`. |
 | `run --wasi [--disk DISK] COMMAND.wasm [-- ARGS...]` | Run a WASI command with standard streams. Optionally grant read and write access to one virtual disk. |

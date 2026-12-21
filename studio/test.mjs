@@ -912,6 +912,12 @@ for (const root of ["image", "tree", "/home"]) {
       const saved = await cmd(raw);
       assert.equal(saved.revision, ++revision, saved.error || raw);
     }
+    if (root === "/home") {
+      for (const input of ["math.watt", "math.wasm"]) {
+        assert.equal((await cmd("run --invoke twice " + input + " -4")).output, "-8");
+        assert.ok((await cmd("run " + input + " --invoke twice --invoke main")).error);
+      }
+    }
     const before = await snapshot(env.DB, owner);
     assert.equal((await cmd("run --disk " + root + " math.wasm")).output.trim(), "12");
     assert.equal((await cmd("run --invoke twice --disk " + root + " /home/math.wasm -3")).output.trim(), "-6");

@@ -57,7 +57,7 @@ exit
 COMMANDS
 ```
 
-Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file.
+Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. The virtual shell and Studio also accept `watt run --invoke square main.watt 9`.
 
 Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `verify`. See [command support](studio/PORTABILITY.md).
 

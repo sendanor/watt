@@ -844,23 +844,21 @@
   (data (i32.const 19450) "disk-run\00")
   (data (i32.const 19460) "disk-test\00")
 
-  ;; @returns {i32} True for disk lookup without a WASI preopen. Stop
-  ;; before the separator so child options cannot select a mount.
-  (func $disk-scalar (param $count i32) (param $args i32) (result i32)
-    (local $disk i32) (local $arg i32)
+  ;; @returns {i32} Stop at -- so a child argument cannot select WASI.
+  (func $uses-wasi (param $count i32) (param $args i32) (result i32)
+    (local $arg i32)
     (loop $scan
       (local.set $arg (i32.load (local.get $args)))
-      (if (call $same (local.get $arg) (i32.const 19430)) (then (return (i32.const 0))))
-      (if (call $same (local.get $arg) (i32.const 11888)) (then (return (local.get $disk))))
-      (if (call $same (local.get $arg) (i32.const 19437)) (then (local.set $disk (i32.const 1))))
+      (if (call $same (local.get $arg) (i32.const 19430)) (then (return (i32.const 1))))
+      (if (call $same (local.get $arg) (i32.const 11888)) (then (return (i32.const 0))))
       (local.set $args (i32.add (local.get $args) (i32.const 4)))
       (local.set $count (i32.sub (local.get $count) (i32.const 1)))
       (br_if $scan (local.get $count)))
-    local.get $disk)
+    i32.const 0)
 
   ;; Keep the launch pointers above the help table. The original operands
   ;; remain live while options are gathered in either order.
-  (func $disk-run (param $count i32) (param $args i32)
+  (func $scalar-run (param $count i32) (param $args i32)
     (local $disk i32) (local $module i32) (local $arg i32) (local $n i32)
     (local.set $n (i32.const 3))
     (loop $more
@@ -887,22 +885,26 @@
         (if (i32.eq (i32.load16_u (local.get $arg)) (i32.const 11565)) (then (call $usage)))
         (if (i32.eqz (local.get $module))
           (then
-            (if (i32.eqz (call $ends-with (local.get $arg) (i32.const 6090))) (then (call $usage)))
             (local.set $module (local.get $arg))
             (br $next)))
         (i32.store offset=57344 (i32.mul (local.get $n) (i32.const 4)) (local.get $arg))
         (local.set $n (i32.add (local.get $n) (i32.const 1))))
       (br_if $more (local.get $count)))
     (if (i32.eqz (local.get $module)) (then (call $usage)))
-    (i32.store (i32.const 57344) (i32.const 19450))
-    (i32.store (i32.const 57348) (local.get $disk))
+    ;; Only workspace runs can build a source into a temporary snapshot.
+    (if (i32.eqz (call $ends-with (local.get $module) (i32.const 6090)))
+      (then
+        (if (local.get $disk) (then (call $usage)))
+        (global.set $scratch (i32.const 4))
+        (call $build (local.get $module) (i32.const 6060))
+        (local.set $module (i32.const 6060))))
     (i32.store (i32.const 57352) (local.get $module))
-    (call $invoke (i32.const 3) (local.get $n) (i32.const 57344)))
-
-  ;; @returns {i32} True for an option that selects the WASI parser.
-  (func $wasi-option (param $arg i32) (result i32)
-    (i32.or (call $same (local.get $arg) (i32.const 19430))
-      (call $same (local.get $arg) (i32.const 19437))))
+    (if (local.get $disk)
+      (then
+        (i32.store (i32.const 57344) (i32.const 19450))
+        (i32.store (i32.const 57348) (local.get $disk))
+        (call $invoke (i32.const 3) (local.get $n) (i32.const 57344)))
+      (else (call $invoke (i32.const 1) (i32.sub (local.get $n) (i32.const 2)) (i32.const 57352)))))
 
   ;; Parse only the prefix. Reuse its last slots for the authorized disk
   ;; and command so the child's arguments after -- remain untouched.
@@ -942,33 +944,11 @@
         (call $invoke (i32.const 10) (i32.add (local.get $count) (i32.const 2)) (local.get $args)))
       (else (call $invoke (i32.const 9) (i32.add (local.get $count) (i32.const 1)) (local.get $args)))))
 
-  ;; A source run builds in a temporary snapshot. Replace its argument
-  ;; with the temporary module without changing the export arguments.
+  ;; Select the parser before compiling or opening any module.
   (func $run (param $count i32) (param $args i32)
-    (local $src i32)
-    (local.set $src (i32.load (local.get $args)))
-    (if (call $disk-scalar (local.get $count) (local.get $args))
-      (then (call $disk-run (local.get $count) (local.get $args)) (return)))
-    (if (call $wasi-option (local.get $src))
-      (then (call $wasi (local.get $count) (local.get $args)) (return)))
-    (if (i32.gt_u (local.get $count) (i32.const 1))
-      (then
-        (if (call $wasi-option (i32.load offset=4 (local.get $args)))
-          (then (call $wasi (local.get $count) (local.get $args)) (return)))))
-    (if (i32.eqz (call $ends-with (local.get $src) (i32.const 6090)))
-      (then
-        (global.set $scratch (i32.const 4))
-        (call $build (local.get $src) (i32.const 6060))
-        (local.set $src (i32.const 6060))))
-    (if (i32.gt_u (local.get $count) (i32.const 1))
-      (then
-        (if (call $same (i32.load offset=4 (local.get $args)) (i32.const 6100))
-          (then
-            (if (i32.eq (local.get $count) (i32.const 2)) (then (call $usage)))
-            (local.set $args (i32.add (local.get $args) (i32.const 4)))
-            (local.set $count (i32.sub (local.get $count) (i32.const 1)))))))
-    (i32.store (local.get $args) (local.get $src))
-    (call $invoke (i32.const 1) (local.get $count) (local.get $args)))
+    (if (call $uses-wasi (local.get $count) (local.get $args))
+      (then (call $wasi (local.get $count) (local.get $args)))
+      (else (call $scalar-run (local.get $count) (local.get $args)))))
 
   ;; Normalize options around a single path. Keep the child vector at
   ;; 18400..18435 while a validation build uses its own scratch vector.

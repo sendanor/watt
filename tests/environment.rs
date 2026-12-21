@@ -3052,6 +3052,19 @@ fn shared_disk_binary_run_and_replay() {
         (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))"#;
     put(&p, "math.watt", source);
     shell(&p, &["test", "math.watt", "math.wasm", "suite.wasm"], 0);
+    for input in ["math.watt", "math.wasm"] {
+        assert_eq!(
+            script(&p, &format!("run --invoke twice {input} -4\n"), 0),
+            "-8\n"
+        );
+        assert_eq!(
+            script(&p, &format!("run {input} --invoke twice -4\n"), 0),
+            "-8\n"
+        );
+        for options in ["--invoke twice --invoke main", "--invoke", "--bogus"] {
+            script(&p, &format!("run {input} {options}\n"), 2);
+        }
+    }
     command(
         &p,
         "bad",
