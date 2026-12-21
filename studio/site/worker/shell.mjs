@@ -1,4 +1,4 @@
-import { collectCounters, encodeProfile, readLocations } from "./pprof.mjs";
+import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
 import { evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
@@ -183,11 +183,9 @@ export async function shell(env, owner, body, modules) {
             }
             const wasm_sha256 = await digest(bytes);
             const instrumented_sha256 = await digest(instrumented);
+            const { unavailable, rows } = profileDetails(modules.measure, sites, cpu, timing, format !== "json");
             const data = { wasm_sha256, instrumented_sha256, export: entry, results, timing, instructions,
-              growth_bytes, sites, cpu, unavailable: [] };
-            if (!cpu.samples) data.unavailable.push("cpu_samples");
-            if (sites.some(s => !s.line)) data.unavailable.push("source_locations");
-            if (timing.instrumented_ratio === null) data.unavailable.push("timing");
+              growth_bytes, sites, cpu, unavailable };
             if (pb) {
               const mapped = sites.map(site => ({ ...site,
                 file: site.file || "module.wasm" }));
@@ -197,7 +195,7 @@ export async function shell(env, owner, body, modules) {
             }
             const json = JSON.stringify(data);
             const output = format === "json" ? json :
-              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}`;
+              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}\n${rows.join("\n")}`;
             // Stage both artifacts in one revision, even if only pprof was requested.
             report = { path, json, output, passed: true };
             if (pb && !path) Object.assign(result, await commit(env.DB, owner, disk));

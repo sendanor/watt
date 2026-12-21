@@ -1381,7 +1381,10 @@ test("the shared profile command counts source and binary instructions and saves
   assert.equal(report.timing.plain_ns, null);
   assert.equal(report.timing.instrumented_ratio, null);
   assert.ok(report.unavailable.includes("timing"));
-  assert.match((await cmd("profile count.watt --no-sampling")).output, /sampling disabled/);
+  const summary = (await cmd("profile count.watt --no-sampling")).output;
+  assert.match(summary, /sampling disabled/);
+  assert.ok(summary.includes("count.watt:1:58 wasm-function[0] @66 hits=1 exclusive=0 inclusive=0 growth_pages=Some(1)"));
+  assert.ok(summary.endsWith("unavailable: " + report.unavailable.join(", ")));
   const automatic = JSON.parse((await cmd("profile count.watt --json")).output);
   assert.equal(automatic.cpu.requested, true);
   assert.equal(automatic.cpu.enabled, true);
@@ -1400,7 +1403,7 @@ test("the shared profile command counts source and binary instructions and saves
   const pb = Buffer.from(saved.download.wasm, "base64");
   assert.ok(pb.includes("pkg/count.watt"));
   assert.equal(createHash("sha256").update(pb).digest("hex"),
-    "2e666d6c23404263e2a922046106b55e9aa940058b1d5ce605f8e1e0217d2b2b");
+    "003a41e04a7cc8098bb540cf23bc81e6db8b0a631da4288c6c6f5f91e342186d");
   assert.deepEqual(report.sites.map(s => s.column), [71, 58]);
   const linked = JSON.parse((await cmd("profile src/main.watt --json", 3)).output);
   assert.deepEqual(linked.sites.map(s => [s.file, s.line]),
@@ -1425,14 +1428,14 @@ test("the shared profile command counts source and binary instructions and saves
   const only = await cmd("profile count.wasm --iterations 2 --pprof binary.pprof", 3);
   assert.equal(only.revision, 4, only.error);
   assert.equal(createHash("sha256").update(Buffer.from(only.download.wasm,"base64")).digest("hex"),
-    "610d23ef1ca2d97cebe40266cef3c3c2c82191ae7a1f72f9c0b137d1f23f08b4");
+    "88c11e23a9e383ef2884958927101c0e43e7b02308832b128958e7edb5f45d84");
   tick = 1;
   const timed = await cmd("profile pkg/count.watt --no-sampling --root pkg --iterations 2 --json --pprof timed.pb", 4);
   const timedReport = JSON.parse(timed.output);
   assert.ok(!timedReport.unavailable.includes("timing"));
   assert.equal(timedReport.timing.instrumented_ratio, 1);
   assert.equal(createHash("sha256").update(Buffer.from(timed.download.wasm, "base64")).digest("hex"),
-    "e24ad6f1474661c17d10c22c63c6fe2c710c11c49927bead432a5ee89e45368e");
+    "2afda9c562accb811d28bd43937c7717db85fceb7cb60cd1d3671d48b0597dc8");
 });
 
 test("WATT measurements preserve names, checksums and the last passing report", async t => {

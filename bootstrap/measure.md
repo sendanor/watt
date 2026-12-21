@@ -177,6 +177,8 @@ Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls retur
 
 Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. The root limits source lookup, so an already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
 
+The terminal prints a row for each instruction. For example, `growth_pages=Some(0)` means a growth instruction added no pages. `growth_pages=None` identifies an instruction that cannot grow memory. Read `unavailable` in the terminal, JSON report or pprof comments before interpreting a zero. The interpreter cannot infer allocation counts, allocated bytes, live or peak live bytes, or host memory usage from page growth.
+
 Use `wasm_sha256` to identify the original program and `instrumented_sha256` to identify the private copy executed with counters. The two shells use the same WATT instrumenter. Different instrumenters can produce different copies of the same original program.
 
 Each site has a function index and a name such as `wasm-function[0]`. At a memory growth instruction, `growth_pages` counts added pages across all calls. Zero means no pages were added. At other instructions the field is null. When no CPU stacks were captured, `exclusive` and `inclusive` are zero. Check `cpu.samples` before interpreting them.
@@ -227,6 +229,12 @@ The WATT driver's `attribute(size, sites, stacks)` consumes a buffer at offset z
 4. Start the prefix with `__watt` and append `x` to the reported length to avoid existing exports. Read the exported i64 global `<prefix>_hits_<offset>` for each site. A flagged site also exports `<prefix>_pages_<offset>` at the next global index. It counts pages actually added, including zero on failed growth.
 
 Offsets are decimal positions in the original binary. Counters include generated instructions without source locations and exclude `else` and `end`. Match locations against the original source map before comparing mapped counts with a native report. Counter totals alone cannot reconstruct sampled stacks.
+
+### Profile report ABI
+
+After reading attribution counts, call `limitations(samples, mapped, timed)`. Set `mapped` when every site has a source line and `timed` when both plain and instrumented times are available. Split the returned UTF-8 text on a comma followed by a space for the JSON list. Use the same labels in the pprof comment.
+
+To print a row, write the UTF-8 source label at zero and call `site(file_bytes, line, column, function, offset, hits, exclusive, inclusive, pages)`. Hits and pages are unsigned i64 values. Pass all ones for pages on instructions other than `memory.grow`. Both calls return a byte length at 2097152. Copy the text before reusing that arena.
 
 ### Trace ABI
 

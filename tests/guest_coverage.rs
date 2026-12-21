@@ -697,26 +697,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
         ("source.watt", include_str!("../bootstrap/source.watt")),
     ] {
         let (bytes, base, lines) = instrument(source)?;
-        // An overlapping initializer can silently change an unrelated command.
-        // Check the actual assembled byte ranges, including escaped terminators.
-        let mut occupied = BTreeSet::new();
-        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
-            if let wasmparser::Payload::DataSection(section) = payload? {
-                for segment in section {
-                    let segment = segment?;
-                    if let wasmparser::DataKind::Active { offset_expr, .. } = segment.kind {
-                        let wasmparser::Operator::I32Const { value } =
-                            offset_expr.get_operators_reader().read()?
-                        else {
-                            anyhow::bail!("expected a constant bootstrap data offset")
-                        };
-                        for index in value as usize..value as usize + segment.data.len() {
-                            assert!(occupied.insert(index), "{name} overlapping data at {index}");
-                        }
-                    }
-                }
-            }
-        }
+        check_data_ranges(name, &bytes)?;
         let mut missing = lines.clone();
         let module = Module::from_binary(&engine, &bytes)?;
         let mut run = |args: &[&str], input: &str, status: i32| -> Result<Vec<u8>> {
@@ -1544,10 +1525,35 @@ i32.add))"#
     Ok(())
 }
 
+fn check_data_ranges(name: &str, bytes: &[u8]) -> Result<()> {
+    // An overlapping initializer can silently change an unrelated command.
+    // Check the actual assembled byte ranges, including escaped terminators.
+    let mut occupied = BTreeSet::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::DataSection(section) = payload? {
+            for segment in section {
+                let segment = segment?;
+                if let wasmparser::DataKind::Active { offset_expr, .. } = segment.kind {
+                    let wasmparser::Operator::I32Const { value } =
+                        offset_expr.get_operators_reader().read()?
+                    else {
+                        anyhow::bail!("expected a constant bootstrap data offset")
+                    };
+                    for index in value as usize..value as usize + segment.data.len() {
+                        assert!(occupied.insert(index), "{name} overlapping data at {index}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
     let (bytes, base, lines) = instrument(source)?;
+    check_data_ranges("measure.watt", &bytes)?;
     let engine = Engine::default();
     let mut store = Store::new(&engine, ());
     let module = Module::new(&engine, bytes)?;
@@ -1633,6 +1639,17 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     let encode = driver.get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "pprof")?;
     let arena = driver.get_memory(&mut store, "memory").unwrap();
+    let limitations = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "limitations")?;
+    let n = limitations.call(&mut store, (0, 0, 0))? as usize;
+    assert_eq!(&arena.data(&store)[2097152..2097152+n],b"allocations, allocated_bytes, live_bytes, peak_live_bytes, host_memory, cpu_samples, source_locations, timing");
+    assert_eq!(limitations.call(&mut store, (1, 1, 1))?, 70);
+    let row = driver
+        .get_typed_func::<(u32, u32, u32, u32, u32, u64, u32, u32, u64), u32>(&mut store, "site")?;
+    arena.write(&mut store, 0, "λ".as_bytes())?;
+    for (pages, label) in [(0, "Some(0)"), (u64::MAX, "None")] {
+        let n = row.call(&mut store, (2, 1, 3, 7, 128, u64::MAX, 4, 8, pages))? as usize;
+        assert_eq!(&arena.data(&store)[2097152..2097152+n],format!("λ:1:3 wasm-function[7] @128 hits=18446744073709551615 exclusive=4 inclusive=8 growth_pages={label}").as_bytes());
+    }
     // Two sites, one shared function, an empty stack and a full stack.
     // 64 frames force the nested protobuf length to use two bytes.
     let mut input = vec![0u8; 68];

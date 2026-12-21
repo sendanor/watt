@@ -7,6 +7,8 @@
   ;; One stateful ABI, exercised as a sequence with a bound target by
   ;; tests/guest_coverage.rs. A fresh instance per expression cannot
   ;; warm up a workload, collect samples and inspect their distribution.
+  (export "limitations" (func $limitations))
+  (export "site" (func $site))
   (export "locations" (func $locations))
   (export "capture" (func $capture))
   (export "trace" (func $trace))
@@ -459,6 +461,80 @@
     (if (i32.ge_u (local.get $n) (i32.const 10))
       (then (call $decimal (i32.div_u (local.get $n) (i32.const 10)))))
     (call $byte (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10)))))
+
+  ;; The same labels appear in terminal output, JSON and pprof comments.
+  (data (i32.const 4001300) "allocations, allocated_bytes, live_bytes, peak_live_bytes, host_memory")
+  (data (i32.const 4001380) ", cpu_samples")
+  (data (i32.const 4001400) ", source_locations")
+  (data (i32.const 4001420) ", timing")
+  (data (i32.const 4001440) " wasm-function[")
+  (data (i32.const 4001460) "] @")
+  (data (i32.const 4001470) " hits=")
+  (data (i32.const 4001480) " exclusive=")
+  (data (i32.const 4001560) " inclusive=")
+  (data (i32.const 4001520) " growth_pages=")
+  (data (i32.const 4001540) "Some(")
+  (data (i32.const 4001550) "None")
+
+  ;; Distinguish missing observations from a measured zero.
+  ;; @param samples Number of captured stacks.
+  ;; @param mapped Nonzero if every instruction has a source location.
+  ;; @param timed Nonzero if both execution durations are available.
+  ;; @returns {i32} Byte length of comma-separated labels at 2097152.
+  (func $limitations (param $samples i32) (param $mapped i32) (param $timed i32) (result i32)
+    (global.set $out (i32.const 2097152))
+    (call $copy (i32.const 4001300) (i32.const 70))
+    (if (i32.eqz (local.get $samples))
+      (then (call $copy (i32.const 4001380) (i32.const 13))))
+    (if (i32.eqz (local.get $mapped))
+      (then (call $copy (i32.const 4001400) (i32.const 18))))
+    (if (i32.eqz (local.get $timed))
+      (then (call $copy (i32.const 4001420) (i32.const 8))))
+    (i32.sub (global.get $out) (i32.const 2097152)))
+
+  ;; Preserve all counter bits, including values above the u32 range.
+  (func $count-text (param $n i64)
+    (if (i64.ge_u (local.get $n) (i64.const 10))
+      (then (call $count-text (i64.div_u (local.get $n) (i64.const 10)))))
+    (call $byte (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $n) (i64.const 10))))))
+
+  ;; Format one site at a time so output space is independent of site count.
+  ;; @param file UTF-8 byte length of the source label at zero.
+  ;; @param line One-based line or zero for a binary.
+  ;; @param column One-based byte column or zero for a binary.
+  ;; @param function Original function index.
+  ;; @param offset Opcode position in the production binary.
+  ;; @param hits Execution count.
+  ;; @param exclusive Samples with this site at the leaf.
+  ;; @param inclusive Samples containing this site.
+  ;; @param pages Added pages or -1 for an operation other than memory.grow.
+  ;; @returns {i32} Byte length of the row at 2097152, without a newline.
+  (func $site (param $file i32) (param $line i32) (param $column i32) (param $function i32)
+    (param $offset i32) (param $hits i64) (param $exclusive i32) (param $inclusive i32) (param $pages i64) (result i32)
+    (global.set $out (i32.const 2097152))
+    (call $copy (i32.const 0) (local.get $file))
+    (call $byte (i32.const 58))
+    (call $decimal (local.get $line))
+    (call $byte (i32.const 58))
+    (call $decimal (local.get $column))
+    (call $copy (i32.const 4001440) (i32.const 15))
+    (call $decimal (local.get $function))
+    (call $copy (i32.const 4001460) (i32.const 3))
+    (call $decimal (local.get $offset))
+    (call $copy (i32.const 4001470) (i32.const 6))
+    (call $count-text (local.get $hits))
+    (call $copy (i32.const 4001480) (i32.const 11))
+    (call $decimal (local.get $exclusive))
+    (call $copy (i32.const 4001560) (i32.const 11))
+    (call $decimal (local.get $inclusive))
+    (call $copy (i32.const 4001520) (i32.const 14))
+    (if (i64.eq (local.get $pages) (i64.const -1))
+      (then (call $copy (i32.const 4001550) (i32.const 4)))
+      (else
+        (call $copy (i32.const 4001540) (i32.const 5))
+        (call $count-text (local.get $pages))
+        (call $byte (i32.const 41))))
+    (i32.sub (global.get $out) (i32.const 2097152)))
 
   ;; Counter exports use the same original byte offsets as native profiles.
   (func $counter (param $slot i32) (param $pages i32) (local $mark i32)

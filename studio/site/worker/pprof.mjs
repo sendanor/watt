@@ -111,6 +111,28 @@ export function collectCounters(modules, binary, name, iterations, requested = f
   return report;
 }
 
+// Copy each row before the next WATT call overwrites the output arena.
+export function profileDetails(measure, sites, cpu, timing, text) {
+  const meter = new WebAssembly.Instance(measure).exports;
+  const bytes = new Uint8Array(meter.memory.buffer);
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  const read = size => utf8.decode(bytes.subarray(2097152, 2097152 + size));
+  const labels = read(meter.limitations(cpu.samples, Number(sites.every(s => s.line)),
+    Number(timing.instrumented_ratio !== null)));
+  const rows = [];
+  if (text) {
+    const encoder = new TextEncoder();
+    for (const site of sites) {
+      const file = encoder.encode(site.file);
+      bytes.set(file);
+      rows.push(read(meter.site(file.length, site.line, site.column, site.function, site.offset,
+        BigInt(site.hits), site.exclusive, site.inclusive, BigInt(site.growth_pages ?? -1))));
+    }
+    rows.push("unavailable: " + labels);
+  }
+  return { unavailable: labels.split(", "), rows };
+}
+
 // Adapt trusted runtime observations to the WATT measurement ABI. Use a
 // separate instance so serialization cannot affect a running measurement.
 export function encodeProfile(measure, report) {

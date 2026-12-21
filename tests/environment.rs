@@ -2347,6 +2347,11 @@ fn profile_counts_on_the_virtual_disk() {
         report
     };
     let mut r = stable(&data);
+    let text = shell(&p, &["profile", "count.watt", "--no-sampling"], 0);
+    assert!(text.contains(
+        "count.watt:1:58 wasm-function[0] @66 hits=1 exclusive=0 inclusive=0 growth_pages=Some(1)"
+    ));
+    assert!(text.contains("unavailable: allocations, allocated_bytes, live_bytes, peak_live_bytes, host_memory, cpu_samples"));
     assert_eq!(
         stable(&shell(
             &p,
@@ -2506,7 +2511,7 @@ fn profile_counts_on_the_virtual_disk() {
     use sha2::Digest;
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(&original)),
-        "e24ad6f1474661c17d10c22c63c6fe2c710c11c49927bead432a5ee89e45368e"
+        "2afda9c562accb811d28bd43937c7717db85fceb7cb60cd1d3671d48b0597dc8"
     );
     assert!(original.windows(14).any(|s| s == b"pkg/count.watt"));
     assert!(original.starts_with(&[112, 1]));

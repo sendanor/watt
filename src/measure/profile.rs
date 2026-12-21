@@ -300,13 +300,12 @@ pub(crate) fn profile_guest(
     }
     let cpu = json!({"requested":sample,"enabled":sample,"samples":stacks.len(),"unattributed":missing,
         "period_us":PERIOD_US,"sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
-    let mut unavailable = Vec::new();
-    if stacks.is_empty() {
-        unavailable.push("cpu_samples");
-    }
-    if sites.iter().any(|s| s.line == 0) {
-        unavailable.push("source_locations");
-    }
+    // The WATT writer reuses the attribution arena after the last read.
+    let limitations = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "limitations")?;
+    let mapped = sites.iter().all(|site| site.line != 0);
+    let len = limitations.call(&mut store, (stacks.len() as u32, u32::from(mapped), 1))? as usize;
+    let labels = std::str::from_utf8(&memory.data(&store)[2097152..2097152 + len])?.to_owned();
+    let unavailable: Vec<_> = labels.split(", ").collect();
     let encoded = if pprof {
         encode_counters(
             &engine,
@@ -333,8 +332,56 @@ pub(crate) fn profile_guest(
             "{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}"
         );
         println!("CPU samples={} unattributed={missing}", stacks.len());
+        let row = site_writer(&meter, &mut store)?;
+        for site in &sites {
+            memory.write(&mut store, 0, site.file.as_bytes())?;
+            let fields = (
+                site.file.len() as u32,
+                site.line as u32,
+                site.column as u32,
+                site.function,
+                site.offset as u32,
+                site.hits,
+                site.exclusive as u32,
+                site.inclusive as u32,
+                site.growth_pages.unwrap_or(u64::MAX),
+            );
+            let len = row.call(&mut store, fields)? as usize;
+            println!(
+                "{}",
+                std::str::from_utf8(&memory.data(&store)[2097152..2097152 + len])?
+            );
+        }
+        println!("unavailable: {labels}");
     }
     Ok((report, encoded))
+}
+
+// Keep the two 64-bit counters intact across the WATT site ABI.
+type SiteFields = (u32, u32, u32, u32, u32, u64, u32, u32, u64);
+
+fn site_writer<T: 'static>(
+    meter: &Instance,
+    store: &mut wasmtime::Store<T>,
+) -> Result<wasmtime::TypedFunc<SiteFields, u32>> {
+    meter
+        .get_typed_func(store, "site")
+        .context("incompatible WATT profile site writer")
+}
+
+#[test]
+fn reject_truncated_site_counter_abi() -> Result<()> {
+    let engine = host::engine()?;
+    let mut store = host::store(&engine)?;
+    let invalid = r#"(module (func (export "site")
+        (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) i32.const 0))"#;
+    let bytes = wat::parse_str(invalid)?;
+    let meter = Instance::new(&mut store, &Module::from_binary(&engine, &bytes)?, &[])?;
+    let error = site_writer(&meter, &mut store)
+        .err()
+        .expect("accepted truncated site counters");
+    assert_eq!(error.to_string(), "incompatible WATT profile site writer");
+    Ok(())
 }
 
 // Marshal original byte offsets into the WATT encoder's little-endian ABI.
