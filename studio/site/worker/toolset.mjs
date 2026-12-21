@@ -7,7 +7,7 @@ export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCo
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function buildTools(modules, files, folder, revision) {
-  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true, quoted: true, index: true, explain: true, turns: true, bench: true, measure: true, comparison: true, sampling: true };
+  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true, quoted: true, index: true, explain: true, turns: true, bench: true, measure: true, comparison: true, sampling: true, lowering: true };
   for (const name of ["compiler", "tools", "source", "shell"]) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
@@ -74,6 +74,11 @@ export function dispatch(modules, snapshot, args, stdin) {
     if ((mode === 4 || mode === 12) && argv[1] === "target") return [mode, [argv[0], "build", ...argv.slice(2)]];
     return [mode, argv];
   });
+  // Pinned pre-expansion shells used the same read-only grant with
+  // a different verb. Keep the exact path, root, stream and option list.
+  if (!snapshot.lowering && mode === 0 && calls.length === 1 &&
+      request[0] === "source.wasm" && request[1] === "inspect2" && plan.calls[0]?.[1][1] === "inspect")
+    request[1] = "inspect";
   const expected = snapshot.paired ? grants : legacyCalls(grants);
   if (JSON.stringify(plan.calls) !== JSON.stringify(expected))
     throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");

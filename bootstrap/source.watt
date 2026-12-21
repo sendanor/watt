@@ -150,6 +150,8 @@
     (if (local.get $bad) (then
         (if (global.get $repl)
           (then (call $print (i32.const 1) (i32.const 51110)) (call $exit (i32.const 0))))
+        (if (global.get $preparing)
+          (then (call $lowering_failure (local.get $message)) (call $exit (i32.const 0))))
         (if (global.get $pipeline_site)
           (then
             (call $location (i32.const 2) (global.get $pipeline_site))
@@ -2082,6 +2084,13 @@
     (call $span (local.get $line) (local.get $start) (local.get $n))
     (call $put (i32.const 55349))
     (call $filename)
+    (if (global.get $related_definition)
+      (then
+        (call $put (i32.const 60200))
+        (call $filename)
+        (call $put (i32.const 55069))
+        (call $source_span (global.get $related_definition))
+        (call $put (i32.const 55076))))
     (call $put (i32.const 55047)))
 
   ;; An unused local points to a name. An addition spans three tokens.
@@ -2366,6 +2375,7 @@
         (local.set $scale (i32.mul (local.get $scale) (i32.const 10)))
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
         (br $digits)))
+    (if (global.get $rejected_input) (then (return (local.get $value))))
     (local.set $size (call $length (i32.const 60460)))
     (local.set $p (i32.sub (local.get $p) (local.get $size)))
     (if (i32.lt_s (local.get $p) (global.get $failure)) (then (return (i32.const 0))))
@@ -2389,7 +2399,7 @@
   (func $invalid_source (local $n i32) (local $p i32) (local $q i32) (local $line i32)
     (local.set $n (call $length (global.get $failure)))
     (if (i32.eqz (local.get $n)) (then (return)))
-    (local.set $p (i32.add (global.get $input) (call $failure_offset (i32.add (global.get $failure) (local.get $n)))))
+    (local.set $p (i32.add (global.get $input) (global.get $failure_position)))
     (if (i32.gt_u (local.get $p) (global.get $end)) (then (local.set $p (global.get $end))))
     (loop $back
       (if (call $continuation (local.get $p))
@@ -2409,6 +2419,7 @@
         (loop $next
           (local.set $q (i32.add (local.get $q) (i32.const 1)))
           (br_if $next (call $continuation (local.get $q))))))
+    (global.set $related_definition (global.get $mapped_definition))
     (call $diagnostic (i32.const 60440))
     (call $escaped (global.get $failure) (local.get $n))
     (call $diagnostic_end (local.get $line) (local.get $p) (i32.sub (local.get $q) (local.get $p))))
@@ -3471,6 +3482,7 @@
 
   ;; Check the macro before reserving its private function name.
   (func $declare_macro (param $def i32) (local $id i32)
+    (global.set $lowering_site (local.get $def))
     (local.set $id (i32.add (local.get $def) (i32.const 32)))
     (call $reject (i32.ge_u (local.get $id) (call $after (local.get $def))) (i32.const 60670))
     (call $reject (i32.ne (call $initial (local.get $id)) (i32.const 36)) (i32.const 60670))
@@ -3898,6 +3910,7 @@
               (if (local.get $target)
                 (then
                   (local.set $id (i32.add (local.get $target) (i32.const 32)))
+                  (global.set $lowering_site (local.get $target))
                   (call $reject (i32.ge_u (local.get $id) (call $after (local.get $target))) (i32.const 60710))
                   (if (i32.ne (call $initial (local.get $id)) (i32.const 36))
                     (then (call $reject (i32.ge_u (call $index (local.get $id)) (local.get $count)) (i32.const 60710))))))))
@@ -3963,11 +3976,80 @@
     (call $put (i32.const 55682))
     (call $send (i32.const 1) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start))))
 
-  ;; First collect private declarations, then lower each function using
-  ;; the complete name table. The original source remains read-only.
-  (func $expand (local $p i32) (local $count i32) (local $close_at i32)
+  ;; Query preparation returns no bytes for ordinary sources, T followed
+  ;; by expanded text, or E followed by a diagnostic in original coordinates.
+  ;; Neither the expansion scratch area nor its helpers enter the snapshot.
+  (data (i32.const 62130) "isolated-input\00")
+  (data (i32.const 62040) "query-input\00")
+  (data (i32.const 62060) "mapped-query\00")
+  (data (i32.const 62080) "rejected-query\00")
+  (data (i32.const 62100) "T\00E\00 near byte \00")
+  (global $preparing (mut i32) (i32.const 0))
+  (global $rejected_input (mut i32) (i32.const 0))
+  (global $failure_position (mut i32) (i32.const 0))
+  (global $mapped_definition (mut i32) (i32.const 0))
+  (global $related_definition (mut i32) (i32.const 0))
+  (global $lowering_site (mut i32) (i32.const 0))
+
+  ;; Capture a lowering error without losing the parseable source tree.
+  (func $lowering_failure (param $message i32) (local $site i32)
+    (local.set $site (select (global.get $pipeline_site) (global.get $lowering_site) (global.get $pipeline_site)))
+    (call $literal (i32.const 62102))
+    (call $send (i32.const 1) (local.get $message) (i32.sub (call $length (local.get $message)) (i32.const 1)))
+    (call $literal (i32.const 62104))
+    (call $decimal (i32.sub (i32.load (local.get $site)) (global.get $input))))
+
+  ;; Compile only the expansion. Sending the source map here would limit
+  ;; a normal query to the size of its JSON-escaped compiler input.
+  (func $query_input (local $p i32)
     (call $load)
     (call $scan)
+    (if (i32.eqz (call $form (global.get $output) (i32.const 4280))) (then (return)))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 62130))
+      (then (if (call $child (global.get $output) (i32.const 5210)) (then (return)))))
+    ;; Skip rewriting plain modules and ignore keywords inside comments
+    ;; and strings. Only a form head can request expansion.
+    (local.set $p (call $next (global.get $output)))
+    (block $needed
+      (loop $more
+        (if (i32.ge_u (local.get $p) (global.get $free)) (then (return)))
+        (br_if $needed (call $form (local.get $p) (i32.const 60610)))
+        (br_if $needed (call $form (local.get $p) (i32.const 60620)))
+        (local.set $p (call $next (local.get $p)))
+        (br $more)))
+    (global.set $preparing (i32.const 1))
+    (global.set $lowering_site (global.get $output))
+    (call $lower)
+    (if (i32.ne (global.get $origins) (i32.const 11681792))
+      (then
+        (call $literal (i32.const 62100))
+        (call $send (i32.const 1) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start))))))
+
+  ;; Resolve generated bytes to a call and definition. For untouched
+  ;; bytes, accumulate the length changes of all preceding replacements.
+  ;; Consume the map before symbol collection reuses the scratch arena.
+  (func $map_failure (local $o i32) (local $delta i32) (local $pos i32)
+    (local.set $pos (global.get $failure_position))
+    (call $lower)
+    (global.set $write_at (global.get $report_start))
+    (local.set $o (i32.const 11681792))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $o) (global.get $origins)))
+        (br_if $done (i32.lt_u (local.get $pos) (i32.load (local.get $o))))
+        (if (i32.lt_u (local.get $pos) (i32.load offset=4 (local.get $o)))
+          (then
+            (global.set $failure_position (i32.sub (i32.load (i32.load offset=8 (local.get $o))) (global.get $input)))
+            (global.set $mapped_definition (i32.load offset=12 (local.get $o)))
+            (return)))
+        (local.set $delta (i32.sub (i32.load offset=20 (local.get $o)) (i32.load offset=4 (local.get $o))))
+        (local.set $o (i32.add (local.get $o) (i32.const 24)))
+        (br $more)))
+    (global.set $failure_position (i32.add (local.get $pos) (local.get $delta))))
+
+  ;; First collect private declarations, then lower each function using
+  ;; the complete name table. The original source remains read-only.
+  (func $lower (local $p i32) (local $count i32) (local $close_at i32)
     (call $reject (i32.ne (call $after (global.get $output)) (global.get $free)) (i32.const 4500))
     (call $reject (i32.eqz (call $form (global.get $output) (i32.const 4280))) (i32.const 4500))
     (local.set $p (call $next (global.get $output)))
@@ -3996,7 +4078,13 @@
     (local.set $close_at (i32.sub (i32.load (call $extent (global.get $output))) (i32.const 1)))
     (call $through (local.get $close_at))
     (call $append_helpers (local.get $close_at))
-    (call $through (global.get $end))
+    (call $through (global.get $end)))
+
+  ;; Standalone expansion returns the complete map or a located error.
+  (func $expand
+    (call $load)
+    (call $scan)
+    (call $lower)
     (if (global.get $failure)
       (then (call $expansion_error))
       (else (call $expansion_report))))
@@ -4011,6 +4099,12 @@
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
+    (if (i32.or (call $option (i32.load (i32.const 260)) (i32.const 62040))
+        (call $option (i32.load (i32.const 260)) (i32.const 62130)))
+      (then
+        (call $reject (i32.ne (local.get $count) (i32.const 3)) (i32.const 4300))
+        (call $query_input)
+        (return)))
     (global.set $staged (call $option (i32.load (i32.const 260)) (i32.const 61000)))
     (if (i32.or (global.get $staged) (call $option (i32.load (i32.const 260)) (i32.const 60600)))
       (then
@@ -4073,8 +4167,10 @@
     (global.set $format (call $option (i32.load (i32.const 260)) (i32.const 4096)))
     (global.set $repl (call $option (i32.load (i32.const 260)) (i32.const 51100)))
     (global.set $query (i32.or (global.get $repl) (call $option (i32.load (i32.const 260)) (i32.const 51000))))
-    (if (i32.or (call $option (i32.load (i32.const 260)) (i32.const 60420))
-        (call $option (i32.load (i32.const 260)) (i32.const 56400)))
+    (global.set $rejected_input (call $option (i32.load (i32.const 260)) (i32.const 62080)))
+    (if (i32.or (i32.or (global.get $rejected_input) (call $option (i32.load (i32.const 260)) (i32.const 62060)))
+        (i32.or (call $option (i32.load (i32.const 260)) (i32.const 60420))
+          (call $option (i32.load (i32.const 260)) (i32.const 56400))))
       (then
         (call $reject (i32.lt_u (local.get $count) (i32.const 4)) (i32.const 4300))
         (global.set $failure (i32.load (i32.const 268)))
@@ -4185,6 +4281,11 @@
       (then
         (if (call $child (global.get $output) (i32.const 5210))
           (then (global.set $failure (i32.const 60520))))))
+    (if (global.get $failure)
+      (then
+        (global.set $failure_position (call $failure_offset (i32.add (global.get $failure) (call $length (global.get $failure)))))
+        (if (call $option (i32.load (i32.const 260)) (i32.const 62060))
+          (then (call $map_failure)))))
     (if (global.get $raw_source) (then (call $text (global.get $input) (global.get $end)) (return)))
     (if (global.get $json)
       (then (call $snapshot))

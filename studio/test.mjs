@@ -1598,6 +1598,12 @@ test("previously pinned tools retain only the original two compiler grants", () 
   const plan = (raw) => dispatch(modules, profile, ["watt.wasm"], raw + "\n");
   assert.equal(plan("test a.watt a.wasm b.wasm r.json").calls.length, 3);
   assert.equal(plan("test a.watt").calls.length, 3);
+  profile.shell = asTool(older.replace("inspect2", "inspect"));
+  assert.deepEqual(plan("query a.watt --root .").calls,
+    [[0, ["source.wasm", "inspect", "a.watt", ".", ""]]]);
+  profile.shell = asTool(older.replace("inspect2", "inspect").replace("main.watt", "else.watt"));
+  assert.throws(() => plan("query"), /Shell requests differ/);
+  profile.shell = asTool(older);
   assert.equal(plan("run a.watt").calls.length, 2);
   assert.equal(plan("test a.wasm --target b.watt").calls[0][1][1], "build");
   assert.equal(plan("help").calls.length, 0);
@@ -3161,6 +3167,20 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     owner,
   );
   assert.equal(JSON.parse(query.output).symbols[0].name, "square");
+  // Reload a profile saved before query preparation. Its source tool
+  // deliberately rejects the new verb, so a call to it would fail.
+  const stored = JSON.parse(db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files);
+  const legacy = structuredClone(stored);
+  delete legacy.toolset.lowering;
+  for (const [name, verb, old] of [["shell", "inspect2", "inspect"], ["source", "query-input", "old-input"]]) {
+    const code = read("bootstrap/" + name + ".watt", "utf8").replace(verb, old);
+    legacy.toolset[name] = encode(compile(modules.compiler, { "tool.watt": code }, "tool.watt"));
+  }
+  const update = db.prepare("UPDATE disks SET files=? WHERE owner=?");
+  update.run(JSON.stringify(legacy), owner);
+  const previous = await post({ action: "shell", raw: "query main.watt --symbol square", revision: 2 }, owner);
+  assert.equal(previous.output, query.output, previous.error);
+  update.run(JSON.stringify(stored), owner);
   const review = await post(
     { action: "shell", raw: "review main.watt", revision: 2 },
     owner,
@@ -3883,4 +3903,43 @@ test("pipeline expansion checks fusion and keeps staged evaluation order", async
   const failure = await cmd("run trap.watt", 2);
   assert.equal(failure.passed, false);
   assert.match(failure.output, /divide by zero/);
+});
+
+test("query checks expanded programs but maps diagnostics onto saved and draft source", async () => {
+  const owner = "query-lowering";
+  const macros = read("tests/expand-macro.wat.txt", "utf8");
+  const pipeline = read("examples/source/pipeline.watt", "utf8");
+  await commit(env.DB, owner, { revision: 0, directories: [], files: { "main.watt": macros }, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  async function query(stdin, raw = "query") {
+    const reply = await post({ action: "shell", raw, current: "main.watt", revision: 1,
+      dirty: stdin !== undefined, stdin }, owner);
+    assert.equal(reply.passed, true, reply.error);
+    return JSON.parse(reply.output);
+  }
+  const saved = await query();
+  assert.deepEqual(saved.diagnostics, []);
+  assert.equal(saved.revision, await digest(macros));
+  assert.deepEqual(saved.symbols.map(s => s.name), ["main"]);
+  for (const raw of ["query", "query new.watt --stdin"]) {
+    const draft = await query(pipeline, raw);
+    assert.equal(draft.revision, await digest(pipeline));
+    assert.deepEqual(draft.diagnostics, []);
+    const broken = macros.replace("i32.add", "bad.op");
+    const error = (await query(broken, raw)).diagnostics[0];
+    assert.equal(error.code, "INVALID_SOURCE");
+    assert.equal(error.span.line, 7);
+    assert.equal(error.span.column, 37);
+    assert.equal(error.related[0], raw === "query" ? "main.watt" : "new.watt");
+    assert.equal(error.related[1].line, 5);
+  }
+  const original = macros.replace("i32.const 39", "bad.op");
+  const error = (await query(original)).diagnostics[0];
+  assert.equal(error.span.start, Buffer.from(original).indexOf("bad.op"));
+  assert.equal(error.related, undefined);
+  const unsafe = pipeline.replace("i32.mul", "i32.div_s");
+  const failure = (await query(unsafe)).diagnostics[0];
+  assert.match(failure.message, /UNSAFE_FUSION/);
+  assert.equal(failure.span.start, Buffer.from(unsafe).indexOf("(pipeline"));
+  assert.deepEqual(await snapshot(env.DB, owner), before);
 });

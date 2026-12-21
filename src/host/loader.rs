@@ -95,13 +95,12 @@ fn resolve(disk: &Disk, cwd: &str, path: &str) -> Result<String> {
 // A record is uncommitted output from a disposable source tool.
 // Callers choose the tool and inputs. No AI grant follows the call.
 fn record(input: Disk, args: &[String]) -> Result<(u8, Vec<u8>)> {
-    let (status, child) = execute(
-        "source.wasm".as_ref(),
-        args,
-        Workspace::Image(input),
-        Role::Record,
-        None,
-    )?;
+    source_record(Workspace::Image(input), args)
+}
+
+fn source_record(workspace: Workspace<'_>, args: &[String]) -> Result<(u8, Vec<u8>)> {
+    let program = "source.wasm".as_ref();
+    let (status, child) = execute(program, args, workspace, Role::Record, None)?;
     let bytes = child
         .and_then(|m| m.capture)
         .context("missing source record")?;
@@ -516,7 +515,14 @@ fn compiler_message(log: &[u8]) -> String {
 
 // Compile a disposable overlay. The renderer gets only the inspected
 // bytes and a bounded diagnostic, never compiler writes or import files.
-fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]) -> Result<u32> {
+fn inspect(
+    mount: &Mount,
+    lower: bool,
+    file: &str,
+    root: &str,
+    stream: &str,
+    flags: &[String],
+) -> Result<u32> {
     use std::io::Read;
     let path = resolve(&mount.disk, &mount.cwd, file)?;
     ensure!(
@@ -536,13 +542,74 @@ fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]
     // A new draft has no established workspace. Do not copy any saved
     // dependency into its compilation, even if the draft names a root.
     let isolated = !mount.disk.exists(&path);
+    let source = mount.disk.get("source.wasm")?;
+    // Existing developer disks may still pin the original inspect ABI.
+    let prepared = if lower {
+        let prepare = if isolated {
+            "isolated-input"
+        } else {
+            "query-input"
+        };
+        let workspace = Workspace::Scoped(view.clone(), source, None);
+        let request = [prepare.into(), path.clone()];
+        let (status, prepared) = source_record(workspace, &request)?;
+        if status != 0 {
+            return Ok(status.into());
+        }
+        prepared
+    } else {
+        Vec::new()
+    };
+    let (verb, detail) = match prepared.as_slice() {
+        [b'E', diagnostic @ ..] => ("rejected-query", compiler_message(diagnostic)),
+        [] | [b'T', ..] => {
+            let code = prepared.strip_prefix(b"T").map_or(bytes, <[u8]>::to_vec);
+            let detail = check_query(mount, &path, &prefix, isolated, code)?;
+            let verb = if !prepared.is_empty() && !detail.is_empty() {
+                "mapped-query"
+            } else if isolated {
+                "isolated-query"
+            } else {
+                "checked-query"
+            };
+            (verb, detail)
+        }
+        _ => bail!("invalid query preparation record"),
+    };
+    let mut request = vec![verb.into(), path, detail];
+    request.extend_from_slice(flags);
+    let workspace = Workspace::Scoped(view, source, None);
+    let (status, _) = execute(
+        "source.wasm".as_ref(),
+        &request,
+        workspace,
+        Role::Child,
+        None,
+    )?;
+    Ok(status.into())
+}
+
+// A compiler sees precisely the granted sources and a disposable entry
+// overlay. No compiler output becomes a workspace file.
+fn check_query(
+    mount: &Mount,
+    path: &str,
+    prefix: &str,
+    isolated: bool,
+    bytes: Vec<u8>,
+) -> Result<String> {
     let mut copy = if isolated {
         Disk::new(std::path::Path::new(""))
     } else {
-        mount.disk.compiler_snapshot("compiler.wasm", &prefix)?
+        mount.disk.compiler_snapshot("compiler.wasm", prefix)?
     };
-    copy.insert(&path, bytes)?;
-    let args = ["build".into(), path.clone(), "-o".into(), "out.wasm".into()];
+    copy.insert(path, bytes)?;
+    let args = [
+        "build".into(),
+        path.to_owned(),
+        "-o".into(),
+        "out.wasm".into(),
+    ];
     let (status, child) = execute(
         "compiler.wasm".as_ref(),
         &args,
@@ -558,22 +625,7 @@ fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]
             .unwrap_or_default();
         detail = compiler_message(&log);
     }
-    let verb = if isolated {
-        "isolated-query"
-    } else {
-        "checked-query"
-    };
-    let mut request = vec![verb.into(), path, detail];
-    request.extend_from_slice(flags);
-    let workspace = Workspace::Scoped(view, mount.disk.get("source.wasm")?, None);
-    let (status, _) = execute(
-        "source.wasm".as_ref(),
-        &request,
-        workspace,
-        Role::Child,
-        None,
-    )?;
-    Ok(status.into())
+    Ok(detail)
 }
 
 fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> Result<u32> {
@@ -673,8 +725,19 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     {
         return expand(mount, &args[1], &args[2], &args[3], &args[4]);
     }
-    if mode == 0 && args.len() >= 5 && args[0] == "source.wasm" && args[1] == "inspect" {
-        return inspect(mount, &args[2], &args[3], &args[4], &args[5..]);
+    if mode == 0
+        && args.len() >= 5
+        && args[0] == "source.wasm"
+        && matches!(args[1].as_str(), "inspect" | "inspect2")
+    {
+        return inspect(
+            mount,
+            args[1] == "inspect2",
+            &args[2],
+            &args[3],
+            &args[4],
+            &args[5..],
+        );
     }
     let builtin = matches!(mode, 0 | 4)
         && args.len() == 7

@@ -1255,6 +1255,37 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 fs::write(&file, bad)?;
                 run(&["expand", "example"], "", 2)?;
             }
+            fs::write(&file, "(module ;; (macro\n)")?;
+            assert!(run(&["query-input", "example"], "", 0)?.is_empty());
+            fs::write(&file, r#"(module (import-source "a.watt" "f" (func $f)))"#)?;
+            assert!(run(&["isolated-input", "example"], "", 0)?.is_empty());
+            fs::write(&file, macros)?;
+            let prepared = run(&["isolated-input", "example"], "", 0)?;
+            assert_eq!(prepared[0], b'T');
+            let expanded = std::str::from_utf8(&prepared[1..])?;
+            for token in ["39", "i32.add"] {
+                let offset = expanded.find(token).unwrap();
+                let error =
+                    format!("example: compiler: invalid or unsupported source near byte {offset}");
+                let report = run(&["mapped-query", "example", &error], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                assert_eq!(
+                    view["diagnostics"][0].get("related").is_some(),
+                    token == "i32.add"
+                );
+            }
+            fs::write(&file, source.replace("i32.mul", "i32.div_s"))?;
+            let failure = run(&["query-input", "example"], "", 0)?;
+            assert_eq!(failure[0], b'E');
+            run(
+                &[
+                    "rejected-query",
+                    "example",
+                    std::str::from_utf8(&failure[1..])?,
+                ],
+                "",
+                0,
+            )?;
             let draft = ["query", "draft.watt", "--stdin", "--format", "source"];
             assert_eq!(run(&draft, "(module $draft)", 0)?, b"(module $draft)");
             run(&["query", "draft.watt", "--stdin", "--stdin"], "", 2)?;

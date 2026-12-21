@@ -99,7 +99,7 @@
   (data (i32.const 6770) "build\00test\00run\00check\00bench\00\00")
   (data (i32.const 6800) "doc\00")
   (data (i32.const 6804) "--format\00")
-  (data (i32.const 18340) "inspect\00")
+  (data (i32.const 18340) "inspect2\00")
   (data (i32.const 18350) "--stdin\00")
   (data (i32.const 18360) "source\00")
   (data (i32.const 18260) "query\00")

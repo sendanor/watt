@@ -445,7 +445,7 @@ export async function shell(env, owner, body, modules) {
       }
       // A single read-only WATT query can inspect an editor snapshot.
       // Request text only after checking the trusted launch sequence.
-      const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect"].includes(args[1]);
+      const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect", "inspect2"].includes(args[1]);
       if (body.dirty && !query) return { save: true };
       if (query && body.dirty && resolve(args[2]) === current && body.stdin === undefined)
         return { buffer: true };
@@ -499,7 +499,7 @@ export async function shell(env, owner, body, modules) {
             validateText(input);
             const sources = body.dirty && path === current ? { [path]: input }
               : saved ? { [path]: files[path] } : {};
-            if (args[1] === "inspect") {
+            if (args[1] === "inspect" || args[1] === "inspect2") {
               const [, , , scope, stream, ...flags] = args;
               const root = scope ? resolvePath(disk, cwd, scope, true) : "";
               requireInput(!root || directories.includes(root), "Source directory not found.");
@@ -509,14 +509,27 @@ export async function shell(env, owner, body, modules) {
               // A new buffer has no workspace, even under an existing root.
               const imports = !saved ? {} : Object.fromEntries(Object.entries(files)
                 .filter(([key]) => !root || key.startsWith(root + "/")));
+              // Only the compiler sees expanded code. The second source
+              // invocation always uses the original revision and symbols.
+              const prepare = saved ? "query-input" : "isolated-input";
+              const prepared = args[1] === "inspect2"
+                ? tool(modules, toolset, "source", ["source.wasm", prepare, path], sources, []).output : "";
               let detail = "";
-              try {
-                compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
-                  { ...imports, ...sources }, ["out.wasm"]);
-              } catch (error) {
-                detail = compilerMessage(error);
+              let verb = saved ? "checked-query" : "isolated-query";
+              if (prepared.startsWith("E")) {
+                detail = compilerMessage(new Error(prepared.slice(1)));
+                verb = "rejected-query";
+              } else {
+                requireInput(!prepared || prepared.startsWith("T"), "Invalid query preparation record.");
+                const code = prepared ? prepared.slice(1) : sources[path];
+                try {
+                  compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+                    { ...imports, [path]: code }, ["out.wasm"]);
+                } catch (error) {
+                  detail = compilerMessage(error);
+                  if (prepared) verb = "mapped-query";
+                }
               }
-              const verb = saved ? "checked-query" : "isolated-query";
               run = tool(modules, toolset, "source", ["source.wasm", verb, path, detail, ...flags],
                 sources, []);
             } else {

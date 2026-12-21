@@ -3445,8 +3445,30 @@ fn shared_query_reads_unsaved_text_without_publishing() {
     );
     let json = shell(&p, &["query", "main.watt"], 0);
     assert!(json.contains("Compiler rejected source"), "{json}");
+    let old_shell = include_str!("../bootstrap/shell.watt").replace("inspect2", "inspect");
+    let old_source = include_str!("../bootstrap/source.watt").replace("query-input", "old-input");
+    command(&p, "shell", &old_shell);
+    command(&p, "source", &old_source);
+    assert!(shell(&p, &["query", "main.watt"], 0).contains("$saved"));
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    let source = include_str!("../bootstrap/source.watt");
+    for (old, replacement) in [
+        (
+            "(then (call $snapshot))",
+            "(then unreachable (call $snapshot))",
+        ),
+        ("(call $query_input)", "(call $literal (i32.const 60600))"),
+    ] {
+        let custom = source.replace(old, replacement);
+        assert_ne!(custom, source);
+        command(&p, "source", &custom);
+        let before = p.read("dev");
+        shell(&p, &["query", "main.watt"], 2);
+        assert_eq!(p.read("dev"), before);
+    }
+    command(&p, "source", source);
     let trap = r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#;
-    for tool in ["source", "compiler"] {
+    for tool in ["compiler", "source"] {
         command(&p, tool, trap);
         let before = p.read("dev");
         shell(&p, &["query", "main.watt"], 2);
@@ -3572,4 +3594,56 @@ fn shared_expand_pipeline_matches_native_order_results_and_traps() {
         shell(&p, &["expand", "bad.watt"], 2);
     }
     shell(&p, &["expand", "pipe.watt", "--unfused", "--unfused"], 2);
+}
+
+#[test]
+fn shared_query_expands_without_replacing_editor_coordinates() {
+    let p = workspace("lower-query", false);
+    let macros = include_str!("expand-macro.wat.txt");
+    let pipeline = include_str!("../examples/source/pipeline.watt");
+    put(&p, "main.watt", macros);
+    p.put("main.watt", macros);
+    let before = p.read("dev");
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    let saved = ["query", "main.watt"];
+    assert_eq!(parse(&shell(&p, &saved, 0)), parse(&p.cli(&saved, 0)));
+    for name in ["main.watt", "new.watt"] {
+        let args = ["query", name, "--stdin"];
+        assert_eq!(
+            parse(&session(&p, &args, pipeline, 0)),
+            parse(&with_input(&p, &args, pipeline, 0))
+        );
+        let broken = macros.replace("i32.add", "bad.op");
+        let view = parse(&session(&p, &args, &broken, 0));
+        let diagnostic = &view["diagnostics"][0];
+        assert_eq!(
+            diagnostic["span"]["start"],
+            broken.find("$inc (i32.const 39)").unwrap(),
+            "{view}"
+        );
+        assert_eq!(diagnostic["related"][0], name);
+        assert_eq!(diagnostic["related"][1]["line"], 5);
+        assert_eq!(view["symbols"].as_array().unwrap().len(), 1);
+    }
+    let args = ["query", "main.watt", "--stdin"];
+    let broken = macros.replace("i32.const 39", "bad.op");
+    let view = parse(&session(&p, &args, &broken, 0));
+    assert_eq!(
+        view["diagnostics"][0]["span"]["start"],
+        broken.find("bad.op").unwrap(),
+        "{view}"
+    );
+    assert!(view["diagnostics"][0].get("related").is_none());
+    let unsafe_stage = pipeline.replace("i32.mul", "i32.div_s");
+    let view = parse(&session(&p, &args, &unsafe_stage, 0));
+    let diagnostic = &view["diagnostics"][0];
+    assert_eq!(
+        diagnostic["span"]["start"],
+        unsafe_stage.find("(pipeline").unwrap()
+    );
+    assert!(diagnostic["message"]
+        .as_str()
+        .unwrap()
+        .contains("UNSAFE_FUSION"));
+    assert_eq!(p.read("dev"), before);
 }
