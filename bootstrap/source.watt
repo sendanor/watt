@@ -223,8 +223,12 @@
     (i32.load (i32.const 96)))
 
   ;; Read one extra byte to distinguish a full buffer from oversized input.
-  (func $load (local $fd i32) (local $n i32)
-    (local.set $fd (call $file (i32.const 0) (i64.const 2)))
+  (func $load
+    (call $read_source (call $file (i32.const 0) (i64.const 2))))
+
+  ;; A query may read an editor buffer from stdin. The caller owns fd 0
+  ;; and the supplied path is a display name, never a fallback input.
+  (func $read_source (param $fd i32) (local $n i32)
     (loop $read_more
       (i32.store (i32.const 64) (global.get $end))
       (i32.store (i32.const 68) (i32.sub (i32.const 4259841) (global.get $end)))
@@ -232,7 +236,7 @@
       (global.set $end (i32.add (global.get $end) (local.tee $n (i32.load (i32.const 72)))))
       (call $reject (i32.gt_u (global.get $end) (i32.const 4259840)) (i32.const 4450))
       (br_if $read_more (local.get $n)))
-    (call $reject (call $close (local.get $fd)) (i32.const 4400)))
+    (if (local.get $fd) (then (call $reject (call $close (local.get $fd)) (i32.const 4400)))))
 
   ;; Return the first byte of a checked output reservation.
   (func $reserve (param $n i32) (result i32) (local $p i32)
@@ -3317,13 +3321,15 @@
     (call $put (i32.const 55076))
     (call $send (i32.const 1) (local.get $limit) (i32.sub (global.get $write_at) (local.get $limit))))
 
+  (data (i32.const 60400) "--stdin\00")
+
   ;; The host normalizes the source path. Options occupy the remaining
   ;; argument slots. Duplicate and incompatible options fail before I/O.
   (func (export "_start") (local $count i32) (local $i i32) (local $arg i32)
-    (local $mode i32) (local $strict i32) (local $specified i32)
+    (local $mode i32) (local $strict i32) (local $specified i32) (local $stdin i32)
     (call $reject (call $sizes (i32.const 32) (i32.const 36)) (i32.const 4400))
     (local.set $count (i32.load (i32.const 32)))
-    (call $reject (i32.gt_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 6)) (i32.const 4300))
+    (call $reject (i32.gt_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 7)) (i32.const 4300))
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
@@ -3397,6 +3403,11 @@
                   (i32.mul (i32.const 2) (call $option (local.get $arg) (i32.const 4120)))))
               (call $reject (i32.eqz (local.get $mode)) (i32.const 4300)))
             (else
+              (if (call $option (local.get $arg) (i32.const 60400))
+                (then
+                  (call $reject (i32.or (local.get $stdin) (i32.eqz (global.get $query))) (i32.const 4300))
+                  (local.set $stdin (i32.const 1))
+                  (br $options)))
               (if (call $option (local.get $arg) (i32.const 60140))
                 (then
                   (call $reject (i32.or (global.get $external) (global.get $query)) (i32.const 4300))
@@ -3467,7 +3478,11 @@
           (else (call $snapshot)))
         (if (i32.and (local.get $strict) (i32.ne (global.get $warnings) (i32.const 0))) (then (call $exit (i32.const 1))))
         (return)))
-    (call $load)
+    (if (local.get $stdin)
+      (then
+        (call $read_source (i32.const 0))
+        (call $utf8 (global.get $input) (global.get $end)))
+      (else (call $load)))
     (call $scan)
     (if (global.get $format) (then (call $formatted (local.get $mode)) (return)))
     (global.set $aliases (i32.or (call $child (global.get $output) (i32.const 5120))

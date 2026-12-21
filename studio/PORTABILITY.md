@@ -68,7 +68,7 @@ Give `doc`, `lint` and `fmt` the same inputs and behavior as the native source t
 
 ### 2. Source queries and expansion
 
-Make `query` and `expand` reliable for editors and agents, including unsaved text.
+Make `query` and `expand` reliable for editors and agents, including unsaved text. [Draft queries](../bootstrap/source-tools.md#inspect-an-unsaved-buffer) now use the current Studio buffer or a local stdin stream. Native compiler diagnostics remain open.
 
 - [ ] Compare all selectors, symbol filters, source and JSON output, diagnostics, field IDs, types, revisions and source spans with the reference. Exercise ambiguous matches, escaped names, numeric exports and invalid buffers.
 - [ ] Compare nested macro expansion and both fused and `--unfused` pipelines. Check source maps against original expressions, compile both outputs and compare results and traps. Failures must point to the source that needs correction.

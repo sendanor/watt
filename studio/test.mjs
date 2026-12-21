@@ -3494,6 +3494,35 @@ test("the WATT REPL runs one numeric expression in isolation without saving the 
   assert.deepEqual(await post({ action: "workspace" }, owner), original);
 });
 
+test("query reads one unsaved editor buffer without publishing it", async () => {
+  const owner = "draft-query";
+  const files = { "src/main.watt": "(module $saved)", "other.watt": "(module $other)" };
+  await commit(env.DB, owner, { revision: 0, directories: ["src"], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const draft = ';; λ\r\n(module $draft (func $f (export "a") (result i32) i32.const 5))\r\n';
+  const cmd = (raw, options = {}) => post({ action: "shell", raw, current: "src/main.watt",
+    cwd: "src", dirty: true, revision: 1, ...options }, owner);
+  assert.deepEqual(await cmd("query"), { buffer: true });
+  for (const raw of ["query --symbol a", "query main.watt --stdin --symbol a"]) {
+    const reply = await cmd(raw, { stdin: draft });
+    assert.equal(reply.passed, true, reply.error);
+    const view = JSON.parse(reply.output);
+    assert.equal(view.file, "src/main.watt");
+    assert.equal(view.module, "$draft");
+    assert.equal(view.revision, await digest(draft));
+    assert.equal(view.symbols[0].name, "f");
+  }
+  assert.equal((await cmd("query --format source", { stdin: draft })).output, draft);
+  assert.equal((await cmd("query --format source /home/other.watt")).output, files["other.watt"]);
+  assert.equal((await cmd("query --stdin --format source new.watt", { stdin: draft })).output, draft);
+  for (const stdin of ["", "(module", "a\0b", "x".repeat(262145)]) {
+    assert.ok((await cmd("query", { stdin })).error);
+  }
+  assert.ok((await cmd("query", { revision: 0, stdin: draft })).error);
+  assert.deepEqual(await cmd("fmt --write", { stdin: draft }), { save: true });
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("source snapshots preserve fields, revision, types and locations across terminal and REPL", async () => {
   const owner = "snapshots";
   const path = "src/code.watt";

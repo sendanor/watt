@@ -437,7 +437,12 @@ export async function shell(env, owner, body, modules) {
         await tools(args);
         continue;
       }
-      if (body.dirty) return { save: true };
+      // A single read-only WATT query can inspect an editor snapshot.
+      // Request text only after checking the trusted launch sequence.
+      const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && args[1] === "query";
+      if (body.dirty && !query) return { save: true };
+      if (query && body.dirty && resolve(args[2]) === current && body.stdin === undefined)
+        return { buffer: true };
       if (!compute) {
         requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
         compute = true;
@@ -458,7 +463,18 @@ export async function shell(env, owner, body, modules) {
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
         let run;
         try {
-          run = tool(modules, toolset, "source", args, files, outputs);
+          if (query) {
+            // No other source, artifact or write grant reaches a private
+            // query tool. A missing file stays missing unless stdin is used.
+            const saved = Object.hasOwn(files, path);
+            const input = body.stdin ?? (saved ? files[path] : "");
+            validateText(input);
+            const sources = body.dirty && path === current ? { [path]: input }
+              : saved ? { [path]: files[path] } : {};
+            run = tool(modules, toolset, "source", args, sources, [], [], input);
+          } else {
+            run = tool(modules, toolset, "source", args, files, outputs);
+          }
         } catch (error) {
           // A strict report is complete even when warnings fail the command.
           // Wasmi prefixes the guest log with its exit message. Keep the

@@ -423,6 +423,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let mut select = None;
     let mut disk = None;
     let mut fuse = true;
+    let stdin = command == "query" && flag(&mut args, "--stdin");
     let style = command == "lint" && flag(&mut args, "--style");
     match command {
         "doc" | "lint" => {
@@ -462,16 +463,30 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let file = &args[usize::from(command == "tool")];
     let path = Path::new(file);
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
-    let text = match &disk {
-        Some(d) => std::str::from_utf8(d.get(file)?)?.to_owned(),
-        None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+    let text = if stdin {
+        use io::Read;
+        // Match the source guest's inclusive 4 MiB limit without reading
+        // an unbounded editor stream or falling back to an older disk copy.
+        let mut bytes = Vec::new();
+        io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 4_194_304, "query input exceeds 4 MiB");
+        String::from_utf8(bytes)?
+    } else {
+        match &disk {
+            Some(d) => std::str::from_utf8(d.get(file)?)?.to_owned(),
+            None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+        }
     };
     let tree = Tree::parse(&text)?;
     let check = |src: &str| -> Result<()> {
         if super::spec::is_suite(src)? {
             super::spec::check(src, file)?;
         } else {
-            compiler::snapshot(path, root, Some(src))?;
+            if stdin && !path.is_file() {
+                compiler::isolated(&expand::lower(src, true)?.text)?;
+            } else {
+                compiler::snapshot(path, root, Some(src))?;
+            }
         }
         Ok(())
     };

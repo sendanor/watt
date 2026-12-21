@@ -3360,3 +3360,39 @@ fn shared_external_reports_match_native_merges() {
         script(&p, &format!("{raw}\n"), 2);
     }
 }
+
+#[test]
+fn shared_query_reads_unsaved_text_without_publishing() {
+    let p = workspace("draft-query", false);
+    let saved = "(module $saved)";
+    let draft = ";; λ\r\n(module $draft (func $f (export \"a\") (result i32) i32.const 5))\r\n";
+    put(&p, "main.watt", saved);
+    p.put("main.watt", saved);
+    let before = p.read("dev");
+    for name in ["main.watt", "new.watt"] {
+        let args = ["query", "--stdin", name, "--symbol", "a"];
+        let expected = with_input(&p, &args, draft, 0);
+        let actual = session(&p, &args, draft, 0);
+        assert_eq!(actual, expected);
+        let report: serde_json::Value = serde_json::from_str(&actual).unwrap();
+        assert_eq!(report["module"], "$draft");
+        assert_eq!(report["file"], name);
+        assert_eq!(
+            session(
+                &p,
+                &["query", name, "--format", "source", "--stdin"],
+                draft,
+                0
+            ),
+            draft
+        );
+    }
+    for bad in ["", "(module"] {
+        session(&p, &["query", "--stdin", "main.watt"], bad, 2);
+        with_input(&p, &["query", "--stdin", "main.watt"], bad, 2);
+    }
+    shell(&p, &["query", "main.watt", "--stdin", "--stdin"], 2);
+    p.cli(&["query", "main.watt", "--stdin", "--stdin"], 2);
+    assert_eq!(p.read("main.watt"), saved.as_bytes());
+    assert_eq!(p.read("dev"), before);
+}

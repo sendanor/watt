@@ -84,6 +84,20 @@ cp examples/source/main.wat target/main.wat
 
 In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
 
+### Inspect an unsaved buffer
+
+In Studio, edit a file and run `query` or `query --symbol NAME`. The report revision identifies the editor text. The disk revision and saved file stay unchanged. Querying another file reads its saved contents and leaves the editor alone. The Studio limit is 256 KiB per source, subject to the request size limit.
+
+With the native CLI or the virtual shell, pipe UTF-8 text to `query --stdin`. The file argument labels the report. Try the second command with a development disk containing `watt.wasm` and `source.wasm`.
+
+```sh
+printf '(module $draft)' | watt query draft.watt --stdin
+printf '(module $draft)' | watt run --shell --disk my-disk watt.wasm -- query draft.watt --stdin
+```
+
+Local tools read up to 4 MiB through EOF. Empty or malformed input never falls back to a saved file. The native CLI checks imports relative to an existing file under its workspace root and checks a new file in isolation. The WATT guest reports syntax and documentation information. It does not yet include all native compiler diagnostics.
+
+
 The program returns 3. The selector finds the right operand of the addition. It requires a unique match. It accepts flat and folded numeric `add`, `sub` and `mul` expressions with an immediate constant operand. Operand indices start at zero. Matching uses the literal spelling. An unsupported stack operation clears the operand history.
 
 The JSON response supplies the revision, field ID, value, type and span. The revision is the SHA-256 digest of the original UTF-8 bytes. Spans use zero-based byte offsets with an exclusive end and one-based lines and Unicode character columns. Resolve the ID again on each new revision.

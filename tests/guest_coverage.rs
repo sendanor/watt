@@ -1159,6 +1159,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
         } else if name == "source.watt" {
             let file = dir.0.join("example");
+            let draft = ["query", "draft.watt", "--stdin", "--format", "source"];
+            assert_eq!(run(&draft, "(module $draft)", 0)?, b"(module $draft)");
+            run(&["query", "draft.watt", "--stdin", "--stdin"], "", 2)?;
+            run(&["lint", "draft.watt", "--stdin"], "", 2)?;
             let stub = dir.0.join("external");
             let bind = ["doc-bind", "example", "external"];
             let fixture: serde_json::Value =

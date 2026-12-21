@@ -253,14 +253,16 @@ export default function Studio({
       revision: number;
       open?: string;
       save?: boolean;
+      buffer?: boolean;
       intent?: string[];
       cwd?: string;
       download?: { path: string; wasm: string };
     };
-    const runGuest = (revision: number, dirty: boolean) =>
-      request<Reply>("shell", { raw, cwd, current: path, dirty, revision });
+    const runGuest = (revision: number, dirty: boolean, stdin?: string) =>
+      request<Reply>("shell", { raw, cwd, current: path, dirty, revision, stdin });
     let reply = await runGuest(disk.revision, dirty);
-    if (reply.save) reply = await runGuest(await save(), false);
+    if (reply.buffer) reply = await runGuest(disk.revision, dirty, text);
+    else if (reply.save) reply = await runGuest(await save(), false);
     if (!reply.intent) {
       if (reply.cwd !== undefined) setCwd(reply.cwd);
       if (reply.revision !== disk.revision) {

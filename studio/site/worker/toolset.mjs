@@ -80,7 +80,7 @@ export function dispatch(modules, snapshot, args, stdin) {
   return plan;
 }
 
-export function tool(modules, snapshot, name, args, files, outputs, names = []) {
+export function tool(modules, snapshot, name, args, files, outputs, names = [], stdin = "") {
   if (snapshot)
     return candidate(
       modules.runtime,
@@ -89,10 +89,10 @@ export function tool(modules, snapshot, name, args, files, outputs, names = []) 
       files,
       outputs,
       name === "tools" ? 1 : 2,
-      "",
+      stdin,
       names,
     );
-  return executeWasi(modules[name], args, files, "", null, { names, outputs });
+  return executeWasi(modules[name], args, files, stdin, null, { names, outputs });
 }
 
 export function compiler(modules, snapshot, args, files, outputs, override) {

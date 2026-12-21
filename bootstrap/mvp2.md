@@ -31,6 +31,8 @@ Without arguments after `--`, the shell reads standard input until EOF or `exit`
 
 For `fmt`, `doc`, `lint`, `query` and `review`, options may precede or follow the file. Omit the file to check `main.watt` in the working directory or the open file in Studio. For example, `lint --strict` fails if the file triggers a warning.
 
+For a [draft query](source-tools.md#inspect-an-unsaved-buffer), `source.wasm query FILE --stdin` reads UTF-8 bytes from fd 0 until EOF. It leaves the descriptor open. Use a single-command shell invocation when piping source. No launch modes change. In Studio, the Worker checks the requested revision and the single read-only launch before asking the editor for its current text. It supplies only the selected source to the query tool and grants no output files.
+
 ```sh
 target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "backup file.watt"
 ```
@@ -59,7 +61,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]` | [Count instructions and memory growth](measure.md#portable-instruction-counters) and optionally save JSON and pprof together after success. Mode 3 sends ten strings for command, optional compiler, input, export, decimal repetitions, format (`json` or empty), source root, JSON path, pprof path and sampling override (empty or `--no-sampling`). The local host keeps older six-, eight- and nine-field requests in counter-only mode. |
 | `index [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]` | List saved sources or [check the selected sources](agent.md#index-saved-sources) and print symbols, digests and optional JSON. |
 | `review [FILE] [--root DIR]` | List [acceptance rules and dependencies](source-tools.md#review-test-changes) separately from the implementation digest. As in the Rust CLI, `--root` has no effect because review never opens dependencies. |
-| `query [FILE] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
+| `query [FILE] [--stdin] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
 | `doc [FILE] [--root DIR] [--external FILE] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
 | `lint [FILE] [--root DIR] [--external FILE] [--style\|--json\|--format markdown\|tasks\|json] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
 | `build SRC [--root DIR] [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
