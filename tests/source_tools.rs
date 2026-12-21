@@ -808,3 +808,49 @@ fn generic_functions_keep_source_fields_outside_numeric_indices() {
     let numeric = parse(&p.cli(&["query", "numeric", "--symbol", "actual"], 0));
     assert_eq!(numeric["symbols"][0]["name"], "real");
 }
+
+#[test]
+fn external_alias_conflicts_keep_both_original_locations() {
+    let p = Project::new("external-alias");
+    let case = parse(include_str!("external-docs.json"));
+    for name in ["main.watt", "docs.watt"] {
+        p.put(name, case[name].as_str().unwrap());
+    }
+    for command in ["doc", "lint"] {
+        let args = [command, "main.watt", "--external", "docs.watt", "--json"];
+        let report = parse(&p.cli(&args, 0));
+        let fields = report["symbols"][0]["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0]["id"], "f/doc/since");
+        assert_eq!(fields[0]["value"], "First");
+        assert_eq!(fields[0]["file"], "docs.watt");
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let conflict = &diagnostics[0];
+        assert_eq!(conflict["code"], "DOC_CONFLICT");
+        assert_eq!(conflict["file"], "docs.watt");
+        assert_eq!(conflict["span"], case["conflict"]);
+        assert_eq!(conflict["related"], case["related"]);
+        let text = p.cli(
+            &[command, "main.watt", "--external", "docs.watt", "--strict"],
+            1,
+        );
+        assert!(text.contains("docs.watt:4:11 DOC_CONFLICT Conflicting f/doc/since"));
+        assert!(text.contains("also at docs.watt:2:11"));
+    }
+    let docs = case["docs.watt"].as_str().unwrap();
+    p.put("docs.watt", &docs.replace("Second", "First"));
+    let clean = parse(&p.cli(
+        &[
+            "doc",
+            "main.watt",
+            "--external",
+            "docs.watt",
+            "--json",
+            "--strict",
+        ],
+        0,
+    ));
+    assert_eq!(clean["diagnostics"], json!([]));
+    assert_eq!(clean["symbols"][0]["fields"].as_array().unwrap().len(), 1);
+}

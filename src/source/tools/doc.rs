@@ -169,7 +169,12 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                         message: format!("Conflicting {}", field.id),
                         file: path.into(),
                         span: field.span,
-                        related: Some((view.file.clone(), old.span.clone())),
+                        // An earlier declaration may already have supplied
+                        // this field through a different export of the same symbol.
+                        related: Some((
+                            old.file.as_ref().unwrap_or(&view.file).clone(),
+                            old.span.clone(),
+                        )),
                     });
                 }
             } else {

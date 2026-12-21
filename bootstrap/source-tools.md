@@ -29,7 +29,7 @@ src=examples/source/docs.watt
 "$watt" lint "$src" --strict
 ```
 
-In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks use text output. Use the native CLI for external comments and `--root`.
+In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks use text output. Use [`--root DIR`](mvp2.md#limit-source-imports) to limit imports during validation. External comments still require the native CLI.
 
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
@@ -47,7 +47,7 @@ To add external documentation, save this signature stub as `target/prices-docs.w
   (func $double (param $cents i32) (result i32)))
 ```
 
-Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
+Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. If two declarations in the external file refer to one function by its name and export alias, both locations can point into that file. [The alias fixture](../tests/external-docs.json) shows the exact spans. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
 
 The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both native commands accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 

@@ -3257,3 +3257,31 @@ fn shared_rooted_source_tools_validate_before_publication() {
     assert_eq!(shell(&p, &["cat", "src/main.watt"], 0), preview);
     script(&p, "fmt --root /home src/escape.watt --write\n", 0);
 }
+
+#[test]
+fn guest_snapshots_preserve_external_alias_inputs() {
+    let p = workspace("alias-inputs", false);
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let fixture = json(include_str!("external-docs.json"));
+    for file in ["main.watt", "docs.watt"] {
+        put(&p, file, fixture[file].as_str().unwrap());
+    }
+    let before = p.read("dev");
+    let entry = json(&shell(&p, &["query", "main.watt", "--symbol", "alias"], 0));
+    let docs = json(&shell(&p, &["query", "docs.watt"], 0));
+    assert_eq!(entry["module"], docs["module"]);
+    assert_eq!(entry["symbols"][0]["name"], "f");
+    for (index, name) in ["f", "alias"].iter().enumerate() {
+        let symbol = &docs["symbols"][index];
+        assert_eq!(symbol["name"], *name);
+        let field = &symbol["fields"][0];
+        assert_eq!(field["id"], format!("{name}/doc/since"));
+        let span = if index == 0 {
+            &fixture["related"][1]
+        } else {
+            &fixture["conflict"]
+        };
+        assert_eq!(&field["span"], span);
+    }
+    assert_eq!(p.read("dev"), before);
+}

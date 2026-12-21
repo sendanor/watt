@@ -1,0 +1,6 @@
+{
+  "main.watt": "(module $m (func $f (export \"alias\")))\n",
+  "docs.watt": "(module $m\n;; @since First\n(func $f)\n;; @since Second\n(func $alias))\n",
+  "related": ["docs.watt", {"line": 2, "column": 11, "start": 21, "end": 26}],
+  "conflict": {"line": 4, "column": 11, "start": 47, "end": 53}
+}
