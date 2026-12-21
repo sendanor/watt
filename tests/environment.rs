@@ -3661,10 +3661,29 @@ fn shared_query_prepares_reachable_source_imports_only() {
     }
     let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
     let args = ["query", "src/main.watt", "--root", "src"];
+    put(&p, "main.watt", "(module)");
+    assert_eq!(shell(&p, &["expand", "--root", "."], 0), "(module)");
+    shell(&p, &["run", "--root", "."], 2);
     let before = p.read("dev");
     let view = parse(&shell(&p, &args, 0));
     assert_eq!(view, parse(&p.cli(&args, 0)));
     assert_eq!(view["diagnostics"], serde_json::json!([]));
+    let expand = ["expand", "src/main.watt", "--root", "src"];
+    assert_eq!(shell(&p, &expand, 0), p.cli(&expand, 0));
+    let staged = [
+        "expand",
+        "src/lib/bridge.watt",
+        "--root",
+        "src",
+        "--json",
+        "--unfused",
+    ];
+    assert_eq!(parse(&shell(&p, &staged, 0)), parse(&p.cli(&staged, 0)));
+    shell(
+        &p,
+        &["expand", "src/lib/bridge.watt", "--root", "src/lib"],
+        2,
+    );
     let draft = files["src/main.watt"]
         .replace("call $get", "($id (call $get))")
         .replace(
@@ -3695,6 +3714,7 @@ fn shared_query_prepares_reachable_source_imports_only() {
         put(&p, "src/pipeline.watt", &broken);
         let before = p.read("dev");
         let view = parse(&shell(&p, &args, 0));
+        shell(&p, &expand, 2);
         let diagnostic = &view["diagnostics"][0];
         assert_eq!(diagnostic["code"], "INVALID_SOURCE");
         assert!(

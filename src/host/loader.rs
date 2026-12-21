@@ -471,35 +471,21 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
     if status != 0 {
         return Ok(status.into());
     }
-    let data: serde_json::Value = serde_json::from_slice(&report)?;
+    let (edges, report) = query_record(&report)?;
+    let data: serde_json::Value = serde_json::from_slice(report)?;
     let text = data["text"]
         .as_str()
         .context("missing expanded text")?
         .as_bytes();
-    let mut input = mount.disk.compiler_snapshot("compiler.wasm", &prefix)?;
-    input.insert(&path, text.to_vec())?;
-    let args = ["build".into(), path.clone(), "-o".into(), "out.wasm".into()];
-    let compiler = "compiler.wasm".as_ref();
-    let (status, child) = execute(
-        compiler,
-        &args,
-        Workspace::Image(input),
-        Role::Checker,
-        None,
-    )?;
-    if status != 0 {
-        let log = child
-            .context("missing expansion disk")?
-            .diagnostics
-            .unwrap_or_default();
-        let message = compiler_message(&log);
+    let message = check_prepared(mount, &path, &prefix, false, text.to_vec(), edges)?;
+    if !message.is_empty() {
         let (_, diagnostic) = record(view, &[verb.into(), path, message])?;
         bail!(
             "invalid expansion: {}",
             String::from_utf8_lossy(&diagnostic).escape_default()
         );
     }
-    std::io::stdout().write_all(if format.is_empty() { text } else { &report })?;
+    std::io::stdout().write_all(if format.is_empty() { text } else { report })?;
     Ok(0)
 }
 
@@ -565,7 +551,7 @@ fn inspect(
         [b'E', diagnostic @ ..] => ("rejected-query", compiler_message(diagnostic)),
         [] | [b'T', ..] => {
             let code = prepared.strip_prefix(b"T").map_or(bytes, <[u8]>::to_vec);
-            let detail = check_query(mount, &path, &prefix, isolated, code, edges)?;
+            let detail = check_prepared(mount, &path, &prefix, isolated, code, edges)?;
             let verb = if !prepared.is_empty() && !detail.is_empty() {
                 "mapped-query"
             } else if isolated {
@@ -651,7 +637,7 @@ fn prepare_imports(
 
 // A compiler sees precisely the granted sources and a disposable entry
 // overlay. No compiler output becomes a workspace file.
-fn check_query(
+fn check_prepared(
     mount: &Mount,
     path: &str,
     prefix: &str,
@@ -685,7 +671,7 @@ fn check_query(
     let mut detail = String::new();
     if status != 0 {
         let log = child
-            .context("missing query disk")?
+            .context("missing validation disk")?
             .diagnostics
             .unwrap_or_default();
         detail = compiler_message(&log);

@@ -1196,6 +1196,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             )?;
             let report = run(&["isolated-query", "example", ""], "", 0)?;
             assert!(String::from_utf8_lossy(&report).contains("source imports require a workspace"));
+            let linked = run(&["expand", "example"], "", 0)?;
+            assert!(linked.starts_with(b"D[\"lib.watt\"]\n{"));
             let macros = include_str!("expand-macro.wat.txt");
             fs::write(&file, macros)?;
             let report = run(&["expand", "example"], "", 0)?;

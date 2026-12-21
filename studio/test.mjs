@@ -3957,8 +3957,18 @@ test("query prepares only transitive imports inside the source grant", async () 
     assert.equal(reply.passed, true, reply.error);
     return JSON.parse(reply.output);
   }
+  const expand = (raw, revision = 1) => post({ action: "shell", raw, current: path, revision }, owner);
   const before = await snapshot(env.DB, owner);
   assert.deepEqual((await inspect()).diagnostics, []);
+  const plain = await expand("expand --root src");
+  assert.equal(plain.passed, true, plain.error);
+  assert.equal(plain.output, files[path]);
+  const staged = await expand("expand src/lib/bridge.watt --root src --unfused --json");
+  assert.equal(staged.passed, true, staged.error);
+  const report = JSON.parse(staged.output);
+  assert.match(report.text, /__watt_/);
+  assert.ok(report.origins.length);
+  assert.ok((await expand("expand src/lib/bridge.watt --root src/lib")).error);
   const draft = files[path].replace("call $get", "($id (call $get))")
     .replace("(func (export", "(macro $id (param i32) (result i32) local.get 0) (func (export");
   const view = await inspect(draft);
@@ -3979,6 +3989,8 @@ test("query prepares only transitive imports inside the source grant", async () 
     const error = (await inspect(undefined, ++revision)).diagnostics[0];
     assert.equal(error.code, "INVALID_SOURCE");
     assert.match(error.message, /src\/pipeline\.watt/);
+    const rejected = await expand("expand src/main.watt --root src", revision);
+    assert.match(rejected.error, /src\/pipeline\.watt/);
     assert.equal((await snapshot(env.DB, owner)).revision, revision);
   }
 });

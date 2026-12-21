@@ -516,11 +516,13 @@ export async function shell(env, owner, body, modules) {
             requireInput(!root || path.startsWith(root + "/"), "Source outside requested root.");
             requireInput(Object.hasOwn(files, path), "Source not found.");
             const record = tool(modules, toolset, "source", args.slice(0, 3), { [path]: files[path] }, []);
-            const { text } = JSON.parse(record.output);
+            const { edges, body: report } = queryRecord(record.output);
+            const { text } = JSON.parse(report);
             validateText(text);
             const imports = Object.fromEntries(Object.entries(files)
               .filter(([key]) => !root || key.startsWith(root + "/")));
             try {
+              prepareImports(imports, path, edges);
               compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
                 { ...imports, [path]: text }, ["out.wasm"]);
             } catch (error) {
@@ -528,7 +530,7 @@ export async function shell(env, owner, body, modules) {
               const detail = tool(modules, toolset, "source", argsWithError, { [path]: files[path] }, []);
               throw new DiskError(detail.output);
             }
-            result.output = format ? record.output : text;
+            result.output = format ? report : text;
             continue;
           }
           if (query) {

@@ -4105,6 +4105,10 @@
   (func $expand
     (call $load)
     (call $scan)
+    ;; Only the first pass returns a report. A diagnostic replay must
+    ;; start with the error text even when the entry imports sources.
+    (if (i32.eqz (global.get $failure))
+      (then (if (call $child (global.get $output) (i32.const 5210)) (then (call $query_imports)))))
     (call $lower)
     (if (global.get $failure)
       (then (call $expansion_error))

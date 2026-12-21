@@ -969,7 +969,7 @@
 
   ;; @returns {i32} Operand count after removing the source grant.
   ;; Compact pointers in place, keeping the string storage alive until launch.
-  (func $source-options (param $count i32) (param $args i32) (result i32)
+  (func $source-options (param $count i32) (param $args i32) (param $required i32) (result i32)
     (local $read i32) (local $kept i32) (local $arg i32)
     (local.set $read (local.get $args))
     (loop $more
@@ -987,14 +987,14 @@
           (local.set $args (i32.add (local.get $args) (i32.const 4)))
           (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))
       (br_if $more (local.get $count)))
-    (if (i32.eqz (local.get $kept)) (then (call $usage)))
+    (if (i32.and (local.get $required) (i32.eqz (local.get $kept))) (then (call $usage)))
     local.get $kept)
 
   ;; Select the parser before compiling or opening any module.
   (func $run (param $count i32) (param $args i32)
     (if (call $uses-wasi (local.get $count) (local.get $args))
       (then (call $wasi (local.get $count) (local.get $args)))
-      (else (call $scalar-run (call $source-options (local.get $count) (local.get $args)) (local.get $args)))))
+      (else (call $scalar-run (call $source-options (local.get $count) (local.get $args) (i32.const 1)) (local.get $args)))))
 
   (data (i32.const 18370) "expand\00")
   (data (i32.const 18380) "staged\00")
@@ -1005,7 +1005,7 @@
   (func $expand_command (param $count i32) (param $args i32)
     (local $file i32) (local $json i32) (local $arg i32) (local $staged i32)
     (if (local.get $count)
-      (then (local.set $count (call $source-options (local.get $count) (local.get $args)))))
+      (then (local.set $count (call $source-options (local.get $count) (local.get $args) (i32.const 0)))))
     (loop $more
       (if (local.get $count)
         (then
@@ -1648,7 +1648,7 @@
         (call $same (local.get $command) (i32.const 4240)))
       (then
         (local.set $argc (i32.add (i32.const 1)
-            (call $source-options (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands))))))
+            (call $source-options (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands) (i32.const 1))))))
     (local.set $src (i32.load (local.get $operands)))
     (if (call $same (local.get $command) (i32.const 4290))
       (then (call $run (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
