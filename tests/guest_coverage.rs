@@ -1184,6 +1184,12 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
             run(&["checked-query", "example", "error"], "", 0)?;
             run(&["checked-query", "example", &"x".repeat(90)], "", 0)?;
+            fs::write(
+                &file,
+                r#"(module (import-source "lib.watt" "foo" (func $f)))"#,
+            )?;
+            let report = run(&["isolated-query", "example", ""], "", 0)?;
+            assert!(String::from_utf8_lossy(&report).contains("source imports require a workspace"));
             let draft = ["query", "draft.watt", "--stdin", "--format", "source"];
             assert_eq!(run(&draft, "(module $draft)", 0)?, b"(module $draft)");
             run(&["query", "draft.watt", "--stdin", "--stdin"], "", 2)?;
@@ -1478,7 +1484,15 @@ i32.add))"#
                 serde_json::from_slice::<serde_json::Value>(&single)?["node"]["id"],
                 "f/code/const/0"
             );
+            let padded = select.replace("operand 1", "operand +001");
+            assert_eq!(
+                run(&["query", "example", "--select", &padded], "", 0)?,
+                single
+            );
             for invalid in [
+                select.replace("operand 1", "operand +"),
+                select.replace("operand 1", "operand 02"),
+                select.replace("operand 1", "operand 0x1"),
                 select.replace("sum", "no"),
                 select.replace("value 2", "value 3"),
                 select.replace("operand 1", "operand 0"),

@@ -3501,7 +3501,7 @@ test("the WATT REPL runs one numeric expression in isolation without saving the 
 
 test("query reads one unsaved editor buffer without publishing it", async () => {
   const owner = "draft-query";
-  const files = { "src/main.watt": "(module $saved)", "other.watt": "(module $other)" };
+  const files = { "src/lib.watt": '(module (func (export "foo")))', "src/main.watt": "(module $saved)", "other.watt": "(module $other)" };
   await commit(env.DB, owner, { revision: 0, directories: ["src"], files, artifacts: {} });
   const before = await snapshot(env.DB, owner);
   const draft = ';; λ\r\n(module $draft (func $f (export "a") (result i32) i32.const 5))\r\n';
@@ -3517,6 +3517,13 @@ test("query reads one unsaved editor buffer without publishing it", async () => 
     assert.equal(view.revision, await digest(draft));
     assert.equal(view.symbols[0].name, "f");
   }
+  const linked = '(module (import-source "lib.watt" "foo" (func $f)))';
+  const existing = await cmd("query --root .", { stdin: linked });
+  assert.deepEqual(JSON.parse(existing.output).diagnostics, []);
+  const isolated = await cmd("query --stdin new.watt --root .", { stdin: linked });
+  const problem = JSON.parse(isolated.output).diagnostics[0];
+  assert.equal(problem.code, "INVALID_SOURCE");
+  assert.equal(problem.message, "source imports require a workspace");
   const invalid = "(module $m\n ;; λ\n (func $f bad.op))";
   const checked = await cmd("query --root .", { stdin: invalid });
   assert.equal(checked.passed, true, checked.error);
@@ -3621,8 +3628,10 @@ test("query selects a unique folded operand by export, sign and position", async
   });
   assert.equal(selected.node.value, "-2");
   assert.equal(selected.node.span.line, 2);
+  assert.deepEqual(JSON.parse((await cmd(raw.replace("operand 0", "operand +000"))).output), selected);
   for (const bad of [
     raw.replace("operand 0", "operand 1"),
+    raw.replace("operand 0", "operand 0x0"),
     raw.replace("i64.const", "i32.const"),
     raw.replace("value -2", "value 2"),
     "query --select",

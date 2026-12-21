@@ -1479,6 +1479,8 @@ fn shared_source_snapshots_match_native_fields_revisions_and_diagnostics() {
         put(&p, name, code);
         p.put(name, code);
     }
+    let padded = rhs.replace("operand 1", "operand +001");
+    let invalid = rhs.replace("operand 1", "operand 0x1");
     let before = p.read("dev");
     for (args, status) in [
         (vec!["doc", "--json", "comments.watt", "--strict"], 1),
@@ -1488,6 +1490,7 @@ fn shared_source_snapshots_match_native_fields_revisions_and_diagnostics() {
         ),
         (vec!["query", "sample.watt"], 0),
         (vec!["query", "sample.watt", "--select", lhs], 0),
+        (vec!["query", "sample.watt", "--select", &padded], 0),
         (
             vec![
                 "query",
@@ -1528,6 +1531,7 @@ fn shared_source_snapshots_match_native_fields_revisions_and_diagnostics() {
     for args in [
         vec!["query", "sample.watt", "--symbol", "none"],
         vec!["query", "sample.watt", "--select", "bad"],
+        vec!["query", "sample.watt", "--select", &invalid],
         vec!["query", "sample.watt", "--select", lhs, "--select", rhs],
         vec!["query", "comments.watt", "--select", rhs],
         vec!["query", "sample.watt", "--symbol", "a", "--symbol", "f"],
@@ -3379,8 +3383,19 @@ fn shared_query_reads_unsaved_text_without_publishing() {
     let draft = ";; λ\r\n(module $draft (func $f (export \"a\") (result i32) i32.const 5))\r\n";
     put(&p, "main.watt", saved);
     p.put("main.watt", saved);
+    let library = r#"(module (func (export "foo")))"#;
+    put(&p, "lib.watt", library);
+    p.put("lib.watt", library);
+    let linked = r#"(module (import-source "lib.watt" "foo" (func $f)))"#;
     let before = p.read("dev");
     for name in ["main.watt", "new.watt"] {
+        let inspect = ["query", "--stdin", name, "--root", "."];
+        let report = session(&p, &inspect, linked, 0);
+        assert_eq!(report, with_input(&p, &inspect, linked, 0));
+        assert_eq!(
+            report.contains("source imports require a workspace"),
+            name == "new.watt"
+        );
         let args = ["query", "--stdin", name, "--symbol", "a"];
         let expected = with_input(&p, &args, draft, 0);
         let actual = session(&p, &args, draft, 0);

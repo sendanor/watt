@@ -478,7 +478,8 @@ export async function shell(env, owner, body, modules) {
               requireInput(!root || path.startsWith(root + "/"), "Source outside query root.");
               if (stream) sources[path] = input;
               requireInput(Object.hasOwn(sources, path), "Source not found.");
-              const imports = Object.fromEntries(Object.entries(files)
+              // A new buffer has no workspace, even under an existing root.
+              const imports = !saved ? {} : Object.fromEntries(Object.entries(files)
                 .filter(([key]) => !root || key.startsWith(root + "/")));
               let detail = "";
               try {
@@ -489,7 +490,8 @@ export async function shell(env, owner, body, modules) {
                 detail = message && !message.includes("\0") && utf8.encode(message).length <= 1024
                   ? message : "Compiler rejected source";
               }
-              run = tool(modules, toolset, "source", ["source.wasm", "checked-query", path, detail, ...flags],
+              const verb = saved ? "checked-query" : "isolated-query";
+              run = tool(modules, toolset, "source", ["source.wasm", verb, path, detail, ...flags],
                 sources, []);
             } else {
               run = tool(modules, toolset, "source", args, sources, [], [], input);

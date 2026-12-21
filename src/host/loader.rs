@@ -468,13 +468,20 @@ fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]
     };
     let mut view = Disk::new(std::path::Path::new(""));
     view.insert(&path, bytes.clone())?;
-    let mut copy = mount.disk.compiler_snapshot("compiler.wasm", &prefix)?;
+    // A new draft has no established workspace. Do not copy any saved
+    // dependency into its compilation, even if the draft names a root.
+    let isolated = !mount.disk.exists(&path);
+    let mut copy = if isolated {
+        Disk::new(std::path::Path::new(""))
+    } else {
+        mount.disk.compiler_snapshot("compiler.wasm", &prefix)?
+    };
     copy.insert(&path, bytes)?;
     let args = ["build".into(), path.clone(), "-o".into(), "out.wasm".into()];
     let (status, child) = execute(
         "compiler.wasm".as_ref(),
         &args,
-        Workspace::Image(copy),
+        Workspace::Scoped(copy, mount.disk.get("compiler.wasm")?, None),
         Role::Checker,
         None,
     )?;
@@ -489,7 +496,12 @@ fn inspect(mount: &Mount, file: &str, root: &str, stream: &str, flags: &[String]
             detail = "Compiler rejected source".into();
         }
     }
-    let mut request = vec!["checked-query".into(), path, detail];
+    let verb = if isolated {
+        "isolated-query"
+    } else {
+        "checked-query"
+    };
+    let mut request = vec![verb.into(), path, detail];
     request.extend_from_slice(flags);
     let workspace = Workspace::Scoped(view, mount.disk.get("source.wasm")?, None);
     let (status, _) = execute(
