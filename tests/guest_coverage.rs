@@ -1064,6 +1064,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["patch", "x"], "", 2)?;
             run(&["tool", "x"], "", 2)?;
             run(&["tool", "editor.wasm", "x"], "", 0)?;
+            run(&["tool", "--disk", "tree", "editor.wasm", "x"], "", 0)?;
+            run(&["tool", "a", "b", "--disk"], "", 2)?;
+            run(&["tool", "--disk", "--write", "a", "b"], "", 2)?;
+            run(&["tool", "--disk", "a", "--disk", "b", "c", "d"], "", 2)?;
+            run(&["patch", "--disk", "tree", "a", "b"], "", 2)?;
             run(&["lsp"], "", 2)?;
             run(&["patch", "--json", "x", "y", "--write"], "", 0)?;
             run(&["patch", "--write", "--write"], "", 2)?;

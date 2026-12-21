@@ -459,8 +459,22 @@ fn source_prefix(mount: &Mount, path: &str, root: &str) -> Result<String> {
 // the requested file after a successful build on an isolated overlay.
 fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
     use std::io::Write;
-    let path = resolve(&mount.disk, &mount.cwd, &args[2])?;
-    let request = resolve(&mount.disk, &mount.cwd, &args[3])?;
+    // Keep compiler and field engine on the trusted parent. Resolve both
+    // operands and all source imports exclusively inside the selected disk.
+    let selected = if let Some(selector) = args.get(6) {
+        let root = resolve(&mount.disk, &mount.cwd, selector)?;
+        ensure!(!root.is_empty(), "expected a named disk");
+        let child = mount.disk.scoped(&root)?;
+        Some((root, child))
+    } else {
+        None
+    };
+    let (disk, cwd) = match &selected {
+        Some((_, child)) => (child, ""),
+        None => (&mount.disk, mount.cwd.as_str()),
+    };
+    let path = resolve(disk, cwd, &args[2])?;
+    let request = resolve(disk, cwd, &args[3])?;
     ensure!(
         path.ends_with(".watt") || path.ends_with(".wat"),
         "expected WATT or WAT source"
@@ -473,8 +487,8 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
     );
     let source = mount.disk.get("source.wasm")?;
     let mut input = Disk::new(std::path::Path::new(""));
-    input.insert(&path, mount.disk.get(&path)?.to_vec())?;
-    let data = mount.disk.get(&request)?;
+    input.insert(&path, disk.get(&path)?.to_vec())?;
+    let data = disk.get(&request)?;
     let (request, bytes) = if args[1] == "tool" {
         ensure!(request.ends_with(".wasm"), "expected a Wasm editor");
         (
@@ -511,10 +525,15 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         "invalid patch expansion"
     );
     let code = body.strip_prefix(b"T").unwrap_or(candidate.as_bytes());
-    let message = check_prepared(mount, &path, "", false, code.to_vec(), edges)?;
+    let message = check_prepared(mount, &path, "", Some(disk), code.to_vec(), edges)?;
     ensure!(message.is_empty(), "invalid patch: {message}");
     if args[4] == "--write" {
-        mount.disk.insert(&path, candidate.into_bytes())?;
+        if let Some((root, mut child)) = selected {
+            child.insert(&path, candidate.into_bytes())?;
+            mount.disk.commit_scoped(&root, child)?;
+        } else {
+            mount.disk.insert(&path, candidate.into_bytes())?;
+        }
     }
     std::io::stdout().write_all(&record[end + 1..])?;
     Ok(0)
@@ -543,7 +562,14 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
         .as_str()
         .context("missing expanded text")?
         .as_bytes();
-    let message = check_prepared(mount, &path, &prefix, false, text.to_vec(), edges)?;
+    let message = check_prepared(
+        mount,
+        &path,
+        &prefix,
+        Some(&mount.disk),
+        text.to_vec(),
+        edges,
+    )?;
     if !message.is_empty() {
         let (_, diagnostic) = record(view, &[verb.into(), path, message])?;
         bail!(
@@ -617,7 +643,14 @@ fn inspect(
         [b'E', diagnostic @ ..] => ("rejected-query", compiler_message(diagnostic)),
         [] | [b'T', ..] => {
             let code = prepared.strip_prefix(b"T").map_or(bytes, <[u8]>::to_vec);
-            let detail = check_prepared(mount, &path, &prefix, isolated, code, edges)?;
+            let detail = check_prepared(
+                mount,
+                &path,
+                &prefix,
+                (!isolated).then_some(&mount.disk),
+                code,
+                edges,
+            )?;
             let verb = if !prepared.is_empty() && !detail.is_empty() {
                 "mapped-query"
             } else if isolated {
@@ -712,15 +745,17 @@ fn check_prepared(
     mount: &Mount,
     path: &str,
     prefix: &str,
-    isolated: bool,
+    sources: Option<&Disk>,
     bytes: Vec<u8>,
     edges: Vec<String>,
 ) -> Result<String> {
-    let mut copy = if isolated {
-        Disk::new(std::path::Path::new(""))
-    } else {
-        mount.disk.compiler_snapshot("compiler.wasm", prefix)?
-    };
+    let mut copy = Disk::new(std::path::Path::new(""));
+    if let Some(disk) = sources {
+        for name in disk.sources(prefix) {
+            let path = format!("{prefix}{name}");
+            copy.insert(&path, disk.get(&path)?.to_vec())?;
+        }
+    }
     copy.insert(path, bytes)?;
     let source = mount.disk.get("source.wasm")?;
     if let Some(detail) = prepare_imports(&mut copy, source, path, edges)? {
@@ -841,7 +876,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         return Ok(status.into());
     }
     if mode == 0
-        && args.len() == 6
+        && (args.len() == 6 || (args.len() == 7 && args[1] == "tool"))
         && args[0] == "source.wasm"
         && matches!(args[1].as_str(), "patch" | "tool")
     {

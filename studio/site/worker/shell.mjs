@@ -321,6 +321,10 @@ export async function shell(env, owner, body, modules) {
       if (old?.length === data.length && old.every((v, i) => data[i] === v)) writes.delete(name);
     }
     if (!writes.size) return;
+    await publishMounted(root, view, writes, folder);
+  }
+
+  async function publishMounted(root, view, writes, folder = false) {
     if (view.tail !== undefined) {
       artifacts[root] = encode(await replaceEntries(view, writes));
       result.download = { path: root, wasm: artifacts[root] };
@@ -499,7 +503,14 @@ export async function shell(env, owner, body, modules) {
         continue;
       }
       if (mode === 0 && args[0] === "source.wasm") {
-        const path = pathOf(resolve(args[2]));
+        const named = args[1] === "tool" && args.length === 7;
+        const root = named ? resolvePath(disk, cwd, args[6], true) : "";
+        requireInput(!named || root, "Select a named disk.");
+        const view = named ? await openMount(disk, root) : null;
+        const localPath = view
+          ? name => resolvePath({ directories: [...view.directories] }, "", name, true)
+          : resolve;
+        const path = pathOf(localPath(args[2]));
         args[2] = path;
         if (args[1] === "doc" || args[1] === "lint") {
           const external = args.indexOf("--external", 3);
@@ -512,18 +523,26 @@ export async function shell(env, owner, body, modules) {
         try {
           if (args[1] === "patch" || args[1] === "tool") {
             const editing = args[1] === "tool";
-            const input = resolve(args[3]);
+            const input = localPath(args[3]);
+            // Nested disks supply only source data and the requested editor.
+            // Keep the compiler and patch engine pinned to the owner toolset.
+            const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+            const sources = view ? Object.fromEntries(Object.entries(view.files)
+              .filter(([name]) => /\.watt?$/.test(name))
+              .map(([name, data]) => [name, decoder.decode(data)])) : files;
             const request = editing ? "proposal.patch.json" : editablePath(input);
-            requireInput(request !== path && Object.hasOwn(files, path) && (editing || Object.hasOwn(files, request)),
+            requireInput(request !== path && Object.hasOwn(sources, path) && (editing || Object.hasOwn(files, request)),
               "Choose a saved source and a separate patch file.");
             let changes = files[request];
             if (editing) {
-              const snapshot = tool(modules, toolset, "source", ["source.wasm", "query", path], { [path]: files[path] }, []);
-              changes = candidate(modules.runtime, binary(input), [snapshot.output], {}, [], 7, modules.editorBytes).output;
+              const snapshot = tool(modules, toolset, "source", ["source.wasm", "query", path], { [path]: sources[path] }, []);
+              const program = view ? view.files[input] : binary(input);
+              requireInput(input.endsWith(".wasm") && program, "Editor not found.");
+              changes = candidate(modules.runtime, program, [snapshot.output], {}, [], 7, modules.editorBytes).output;
             }
             const plan = ["source.wasm", "patch-plan", path, request];
             if (args[5]) plan.push(args[5]);
-            const pair = { [path]: files[path], [request]: changes };
+            const pair = { [path]: sources[path], [request]: changes };
             const record = tool(modules, toolset, "source", plan, pair, []).output;
             const split = record.indexOf("\n");
             requireInput(split > 0, "Missing patch candidate.");
@@ -532,15 +551,19 @@ export async function shell(env, owner, body, modules) {
             const { edges, body: prepared } = queryRecord(tool(modules, toolset, "source",
               ["source.wasm", "query-input", path], { [path]: text }, []).output);
             requireInput(!prepared || prepared.startsWith("T"), "Invalid patch expansion.");
-            const imports = Object.fromEntries(Object.entries(files).filter(([key]) => /\.watt?$/.test(key)));
+            const imports = Object.fromEntries(Object.entries(sources).filter(([key]) => /\.watt?$/.test(key)));
             prepareImports(imports, path, edges);
             compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
               { ...imports, [path]: prepared ? prepared.slice(1) : text }, ["out.wasm"]);
             result.output = record.slice(split + 1);
             if (args[4] === "--write") {
-              files[path] = text;
-              result.open = path;
-              changed = true;
+              if (view) {
+                await publishMounted(root, view, new Map([[path, utf8.encode(text)]]));
+              } else {
+                files[path] = text;
+                result.open = path;
+                changed = true;
+              }
             }
             continue;
           }

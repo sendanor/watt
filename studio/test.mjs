@@ -4129,3 +4129,31 @@ test("tool isolates editors and publishes checked edits only on request", async 
   assert.equal(JSON.parse(saved.output).revision, await digest(source));
   assert.equal((await snapshot(env.DB, owner)).files["main.wat"], source.replace("const 2", "const 3"));
 });
+
+test("tool selects both operands on a named image or directory and preserves the parent", async () => {
+  const owner = "named-editor";
+  const source = read("examples/source/main.wat", "utf8");
+  const editor = read("examples/source/edit.watt", "utf8");
+  const program = encode(compile(modules.compiler, { "edit.watt": editor }, "edit.watt"));
+  await commit(env.DB, owner, { revision: 0, directories: [], files: { "main.wat": source },
+    artifacts: { "edit.wasm": program } });
+  let revision = 1;
+  const cmd = raw => post({ action: "shell", raw, revision }, owner);
+  for (const root of ["image", "tree"]) {
+    const create = await cmd("disk create " + (root === "tree" ? "--dir " : "") + root + " main.wat edit.wasm");
+    assert.equal(create.revision, ++revision, create.error);
+    const before = await snapshot(env.DB, owner);
+    const preview = await cmd("tool --disk " + root + " edit.wasm main.wat");
+    assert.equal(preview.passed, true, preview.error);
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+    const write = "tool edit.wasm /home/main.wat --write --disk " + root;
+    const saved = await cmd(write);
+    assert.equal(saved.revision, ++revision, saved.error);
+    assert.equal((await cmd("disk cat " + root + " main.wat")).output, source.replace("const 2", "const 3"));
+    const after = await snapshot(env.DB, owner);
+    assert.equal(after.files["main.wat"], source);
+    assert.ok((await cmd(write)).error);
+    assert.ok((await cmd("tool --disk " + root + " edit.wasm ../main.wat --write")).error);
+    assert.deepEqual(await snapshot(env.DB, owner), after);
+  }
+});

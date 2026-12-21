@@ -33,7 +33,7 @@ For `fmt`, `doc`, `lint`, `query` and `review`, options may precede or follow th
 
 Development disks include the [editor session module](source-tools.md#portable-field-sessions) as `editor.wasm`. It has no imports or filesystem grant. Each session belongs to one source snapshot.
 
-Mode 0 accepts `source.wasm tool SOURCE PROGRAM WRITE FORMAT`. The host queries the saved source and runs PROGRAM against its fields. Only the resulting proposal enters the patch workflow. The program has no disk or WASI imports.
+Mode 0 accepts `source.wasm tool SOURCE PROGRAM WRITE FORMAT [DISK]`. The host queries the saved source and runs PROGRAM against its fields. Only the resulting proposal enters the patch workflow. The program has no disk or WASI imports.
 
 Mode 0 accepts `source.wasm patch SOURCE REQUEST WRITE FORMAT`. WRITE is empty or `--write`. FORMAT is empty or `--json`. The host runs `source.wasm patch-plan SOURCE REQUEST [--json]` with just the two saved inputs and no write grant. The first output line is a JSON string containing the candidate. The remaining bytes are the preview. The host prepares the candidate and reachable imports as for a saved query, validates on a disposable disk and releases the preview only after successful compilation. Only WRITE authorizes replacing SOURCE in the current transaction. The patch file, temporary artifacts and imports are never published as part of the edit.
 
@@ -73,7 +73,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]` | [Count instructions and memory growth](measure.md#portable-instruction-counters) and optionally save JSON and pprof together after success. Mode 3 sends ten strings for command, optional compiler, input, export, decimal repetitions, format (`json` or empty), source root, JSON path, pprof path and sampling override (empty or `--no-sampling`). The local host keeps older six-, eight- and nine-field requests in counter-only mode. |
 | `index [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]` | List saved sources or [check the selected sources](agent.md#index-saved-sources) and print symbols, digests and optional JSON. |
 | `review [FILE] [--root DIR]` | List [acceptance rules and dependencies](source-tools.md#review-test-changes) separately from the implementation digest. As in the Rust CLI, `--root` has no effect because review never opens dependencies. |
-| `tool PROGRAM.wasm SOURCE [--write] [--json]` | Run an [isolated field editor](source-tools.md#portable-field-sessions) on the current disk. |
+| `tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]` | Run an [isolated field editor](source-tools.md#portable-field-sessions) on the current disk or a named image or directory disk. |
 | `patch SOURCE REQUEST [--write] [--json]` | Preview a [field patch](source-tools.md#preview-a-precise-change) against a saved revision. Use `--write` to save it. |
 | `expand [FILE] [--root DIR] [--unfused] [--json]` | Inspect [macros and pipelines](source-tools.md#inspect-expansion) and source locations. |
 | `query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |

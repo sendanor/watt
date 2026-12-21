@@ -3833,3 +3833,51 @@ fn shared_editor_isolated_proposals() {
         p.read("a.watt")
     );
 }
+
+#[test]
+fn shared_named_editor_keeps_program_and_source_on_one_disk() {
+    let p = workspace("named-editor", false);
+    command(&p, "edit", include_str!("../examples/source/edit.watt"));
+    let source = include_str!("../examples/source/main.wat");
+    put(&p, "main.wat", source);
+    shell(
+        &p,
+        &["disk", "create", "demo.wdisk", "main.wat", "edit.wasm"],
+        0,
+    );
+    shell(
+        &p,
+        &["disk", "create", "--dir", "tree", "main.wat", "edit.wasm"],
+        0,
+    );
+    put(&p, "main.wat", "parent");
+    put(&p, "edit.wasm", "invalid");
+    for root in ["demo.wdisk", "tree"] {
+        let before = p.read("dev");
+        let preview = shell(&p, &["tool", "--disk", root, "edit.wasm", "main.wat"], 0);
+        assert!(preview.contains("main/code/const/1"));
+        assert_eq!(before, p.read("dev"));
+        let write = ["tool", "edit.wasm", "main.wat", "--write", "--disk", root];
+        shell(&p, &write, 0);
+        assert_eq!(
+            shell(&p, &["disk", "cat", root, "main.wat"], 0),
+            source.replace("const 2", "const 3")
+        );
+        let saved = p.read("dev");
+        shell(&p, &write, 2);
+        shell(
+            &p,
+            &[
+                "tool",
+                "--disk",
+                root,
+                "edit.wasm",
+                "../main.wat",
+                "--write",
+            ],
+            2,
+        );
+        assert_eq!(saved, p.read("dev"));
+    }
+    assert_eq!(shell(&p, &["cat", "main.wat"], 0), "parent");
+}

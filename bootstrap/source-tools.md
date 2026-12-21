@@ -170,7 +170,7 @@ tool edit.wasm main.wat
 tool edit.wasm main.wat --write --json
 ```
 
-The example checks that the second constant is 2 before proposing 3. Repeating it on the changed file traps and leaves the file intact. Use exact field IDs from `query` and the current disk. Named disks via `tool --disk` still require the native CLI. Each editor receives one million fuel units and only the four field imports. A start function, invalid handle, trap or failed validation cancels publication.
+The example checks that the second constant is 2 before proposing 3. Repeating it on the changed file traps and leaves the file intact. Use exact field IDs from `query`. To edit a separate copy, start with the original files and run `disk create --dir demo main.wat edit.wasm`, then `tool edit.wasm main.wat --disk demo --write`. Inspect the result with `disk cat demo main.wat`. Omit `--dir` to use an image. Both operands and source imports resolve inside the selected disk. The compiler and field engine stay on the parent. Each editor receives one million fuel units and only the four field imports. A start function, invalid handle, trap or failed validation cancels publication.
 
 A trusted adapter starts a fresh instance with no imports and stages UTF-8 bytes in two 64 KiB windows at 65536 and 131072. The editing program has its own memory and never receives either window. All lengths and pointers below are unsigned 32-bit integers in bytes.
 
