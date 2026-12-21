@@ -1069,7 +1069,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["tool", "--disk", "--write", "a", "b"], "", 2)?;
             run(&["tool", "--disk", "a", "--disk", "b", "c", "d"], "", 2)?;
             run(&["patch", "--disk", "tree", "a", "b"], "", 2)?;
-            run(&["lsp"], "", 2)?;
+            run(&["lsp"], "", 0)?;
+            run(&["lsp", "extra"], "", 2)?;
+            run(&["prove"], "", 2)?;
             run(&["patch", "--json", "x", "y", "--write"], "", 0)?;
             run(&["patch", "--write", "--write"], "", 2)?;
             run(&["patch", "--json", "--json"], "", 2)?;
@@ -1983,6 +1985,27 @@ fn editor_source_lines() -> Result<()> {
         let replace = driver.get_typed_func::<(u32, u32), ()>(&mut store, "replace")?;
         let release = driver.get_typed_func::<u32, ()>(&mut store, "release")?;
         let finish = driver.get_typed_func::<(), u32>(&mut store, "finish")?;
+        let route = driver.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
+        for (method, flags, expected) in [
+            ("initialize", 1, 1),
+            ("initialized", 0, 0),
+            ("unknown", 1, -5),
+            ("exit", 0, -1),
+            ("textDocument/didOpen", 4, 4),
+            ("textDocument/didChange", 7, -3),
+            ("textDocument/didClose", 0, 6),
+            ("watt/query", 3, 8),
+            ("unknown", 3, -6),
+            ("shutdown", 1, 2),
+            ("initialize", 1, -2),
+            ("exit", 0, 3),
+        ] {
+            mem.write(&mut store, 65536, method.as_bytes())?;
+            assert_eq!(
+                route.call(&mut store, (method.len() as u32, flags, 2, 1))?,
+                expected
+            );
+        }
         let id = 65536;
         let value = 131072;
         mem.write(&mut store, id, b"a\0b")?;

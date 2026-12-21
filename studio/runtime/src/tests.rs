@@ -585,3 +585,37 @@ fn editor_only_proposes_changes_for_the_current_snapshot() {
         serde_json::json!({"revision":"bd17f143f3e5a8a547e6f7b86006af873d599cf67b9aa9fa85be3990b86faf86","edits":[{"id":"main/code/const/1","old":"2","value":"3"}]})
     );
 }
+
+#[test]
+fn language_server_replays_an_isolated_transcript() {
+    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
+    let source = wat::parse_str(include_str!("../../../bootstrap/source.watt")).unwrap();
+    let requests: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../tests/lsp.json")).unwrap();
+    let frame = |v: &serde_json::Value| {
+        let s = v.to_string();
+        format!("Content-Length: {}\r\n\r\n{s}", s.len())
+    };
+    let run = |input: &str| {
+        let mut data = vec![];
+        for bytes in [driver.as_slice(), source.as_slice(), input.as_bytes()] {
+            data.extend((bytes.len() as u32).to_le_bytes());
+            data.extend(bytes);
+        }
+        INPUT.with_borrow_mut(|mem| *mem = data);
+        candidate::candidate(1, 0, 0, 8)
+    };
+    assert!(run(&frame(requests.last().unwrap())) < 0);
+    assert!(run("Content-Length: 9\r\n\r\n{}") < 0);
+    assert_eq!(run(""), 8);
+    let input = format!(
+        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n{}",
+        requests.iter().map(frame).collect::<String>()
+    );
+    assert!(run(&input) > 8, "{:?}", OUTPUT.with_borrow(Clone::clone));
+    let bytes = INPUT.with_borrow(Clone::clone);
+    let text = std::str::from_utf8(&bytes[4..bytes.len() - 4]).unwrap();
+    assert!(text.contains("Server shut down"));
+    assert!(text.contains("stale document version"));
+    assert!(text.contains("UNKNOWN_DOC_PARAM"), "{text}");
+}

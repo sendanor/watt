@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 27800..29999 for help before the child argument vector.
-  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--root DIR] [--external FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--unfused] [--json]\0a  patch SOURCE PATCH.json [--write] [--json]\0a  tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--root DIR] [--external FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--unfused] [--json]\0a  patch SOURCE PATCH.json [--write] [--json]\0a  tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]\0a  lsp\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -621,7 +621,7 @@
     "patch\00 SOURCE PATCH.json [--write] [--json]\0a\0aPreview a checked field edit. Only --write saves the source. Use query to get the revision and field IDs.\0a\00"
     "tool\00 PROGRAM.wasm SOURCE [--write] [--json]\0a\0aPreview changes from a sandboxed editor. Only --write updates the source.\0a\00"
     "expand\00 [FILE] [--root DIR] [--unfused] [--json]\0a\0aExpand macros and pipelines. Use --unfused for separate stages and --json for source locations.\0a\0aExample\0a  watt expand main.watt --json\0a\00"
-    "lsp\00\00"
+    "lsp\00\0a\0aRead a Content-Length framed language server session from stdin.\0a\00"
     "prove\00\00"
     "verify\00\00"
     "bench\00 SOURCE [--root DIR] [--suite FILE] [--iterations N] [--samples N] [--seed N]\0a  watt bench SOURCE --baseline REPORT.json [--baseline-target FILE]\0a  watt bench --recheck REPORT.json --max-ns N\0a  watt bench SUITE --target MODULE [--max-ns N] [--report FILE.json] [--json]\0a  watt bench SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm\0a\0aRun warmed batches or save a harness. Timings require an advancing host clock. Recheck reads saved samples only.\0a\0aExample\0a  watt bench square.watt --emit-wasm -o cases.wasm\0a\00"
@@ -1000,7 +1000,7 @@
   (data (i32.const 18380) "staged\00")
   (data (i32.const 18450) "--unfused\00")
 
-  (data (i32.const 18910) "patch\00tool\00")
+  (data (i32.const 18910) "patch\00tool\00lsp\00")
 
   ;; Separate the publication grant from the guest arguments. A patch
   ;; always runs in a read-only view, including when --write is present.
@@ -1680,6 +1680,11 @@
       (then (call $patch_command (call $same (local.get $command) (i32.const 18916)) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18370))
       (then (call $expand_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (call $same (local.get $command) (i32.const 18921))
+      (then
+        (if (i32.ne (local.get $argc) (i32.const 1)) (then (call $usage)))
+        (call $invoke (i32.const 3) (local.get $argc) (local.get $argv))
+        (return)))
     (if (call $listed (local.get $command) (i32.const 6300))
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
     (if (i32.or (i32.or (call $same (local.get $command) (i32.const 6720)) (call $same (local.get $command) (i32.const 18260)))

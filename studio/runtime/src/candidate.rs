@@ -400,6 +400,17 @@ pub(super) fn execute(
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let code = take(&mut frame)?;
+    if role == 8 {
+        require(argc == 1 && count == 0 && names == 0 && code.len() <= 128 * 1024)?;
+        let program = take(&mut frame)?;
+        let input = take(&mut frame)?;
+        require(frame.is_empty())?;
+        let response = super::editor::lsp(&engine, &code, program, &input)?;
+        let mut result = (response.len() as u32).to_le_bytes().to_vec();
+        result.extend(response);
+        result.extend(0u32.to_le_bytes());
+        return Ok(result);
+    }
     if role == 7 {
         require(code.len() <= 128 * 1024 && argc == 3 && count == 0 && names == 0)?;
         let driver = take(&mut frame)?;

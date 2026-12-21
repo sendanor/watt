@@ -1,0 +1,20 @@
+[
+  {"id":0,"method":"initialize"},
+  {"method":"initialized"},
+  {"id":1,"method":"watt/query","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:λ","text":"(","version":1}}},
+  {"id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"id":3,"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:λ","version":2},"contentChanges":[{"range":{},"text":"no"}]}},
+  {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:λ","version":3},"contentChanges":[{"text":"("},{"text":"(module (;🎵;) (func $f))"}]}},
+  {"id":4,"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:λ","version":2},"contentChanges":[{"text":"("}]}},
+  {"id":5,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"id":6,"method":"textDocument/formatting","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"id":7,"method":"watt/query","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"id":8,"method":"watt/query","params":{"textDocument":{"uri":"untitled:λ"},"select":"(select)"}},
+  {"id":9,"method":"unknown","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:b","text":"(module (; @param missing Invalid. ;) (func $g (param $x i32)))","version":1}}},
+  {"method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:λ"}}},
+  {"id":10,"method":"shutdown"},
+  {"id":11,"method":"initialize"},
+  {"method":"exit"}
+]

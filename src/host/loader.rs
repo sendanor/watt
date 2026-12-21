@@ -158,6 +158,7 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
             );
             disk.directory_change(&path, args[0] == "mkdir")?;
         }
+        ("lsp", []) => return editor::lsp(disk),
         ("repl", [_]) => {} // UI mode notification. The guest owns stdin.
         ("eval", [operation, source]) if operation == "doc" => {
             let program = std::path::Path::new("source.wasm");

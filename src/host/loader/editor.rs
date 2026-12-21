@@ -3,6 +3,7 @@ use super::{source_record, Disk, Workspace};
 use anyhow::{ensure, Result};
 use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Store, StoreLimits};
 mod bridge;
+mod protocol;
 
 fn fault(message: &'static str) -> anyhow::Error {
     anyhow::Error::msg(message)
@@ -34,9 +35,12 @@ struct Scope {
 
 impl Scope {
     fn query(&self, selector: Option<&str>) -> Result<Vec<u8>> {
+        self.source("query", selector)
+    }
+    fn source(&self, verb: &str, selector: Option<&str>) -> Result<Vec<u8>> {
         let mut input = Disk::new(std::path::Path::new(""));
         input.insert(&self.path, self.text.clone())?;
-        let mut args = vec!["query".to_string(), self.path.clone()];
+        let mut args = vec![verb.to_string(), self.path.clone()];
         if let Some(key) = selector {
             args.extend(["--select".to_owned(), key.to_owned()]);
         }
@@ -93,4 +97,20 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
         Some(&wasmtime::Trap::UnreachableCodeReached)
     );
     Ok(())
+}
+
+pub(super) fn lsp(disk: &Disk) -> Result<u32> {
+    let scope = Scope {
+        program: disk.get("source.wasm")?.to_vec(),
+        path: "buffer.watt".into(),
+        text: vec![],
+    };
+    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt"))?;
+    protocol::serve(
+        &crate::host::engine()?,
+        &driver,
+        scope,
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    )
 }

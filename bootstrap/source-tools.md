@@ -191,6 +191,14 @@ Discard the entire session on any trap. Field and replacement storage each have 
 
 `watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. Flat `block`, `loop` and `if` bodies indent one level. The matching `else` and `end` align with the opener. See the [mixed flat and folded example](../examples/compat/multivalue.wat). `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.
 
+### Portable language server
+
+Run `lsp` directly as a virtual shell command. Send JSON-RPC messages on standard input. In Studio, send a complete transcript as the shell request's `stdin` and read the framed replies from `output`. Each message starts with `Content-Length: N` followed by two CRLF pairs and exactly N bytes of UTF-8 JSON. The [shared transcript](../tests/lsp.json) contains the unframed requests in order.
+
+Both hosts support initialize, full document open/change/close, document symbols, formatting, `watt/query` with optional `select`, shutdown and exit. The WATT router ignores stale notifications and rejects stale requests. Send `shutdown` before `exit`. Each invocation starts empty and discards all open text on return. URIs identify buffers only. No path is read from disk. Diagnostics cover parsing and documentation. Use the native server for linked compilation, full lint diagnostics, hover and `watt/patch`.
+
+### Native language server
+
 `watt lsp` speaks JSON-RPC over standard input and output with `Content-Length` framing. Start it in the workspace root. Send full text on open and change, increasing the document version on each change. Diagnostics use zero-based lines and UTF-16 columns. The server supports hover, document symbols and whole-document formatting. Existing local file paths use workspace resolution. Untitled buffers cannot import local source files. Hover on a call resolves its target. The last full replacement in a change notification supplies the current text. Send `shutdown` before `exit` for a successful exit.
 
 - `watt/query` takes `textDocument.uri` and an optional `select` string.

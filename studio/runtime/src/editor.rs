@@ -4,6 +4,8 @@ use wasmi::{
 };
 #[path = "../../../src/host/loader/editor/bridge.rs"]
 mod bridge;
+#[path = "../../../src/host/loader/editor/protocol.rs"]
+mod protocol;
 type Result<T> = std::result::Result<T, Error>;
 fn fault(message: &'static str) -> Error {
     Error::new(message)
@@ -39,6 +41,9 @@ struct Scope {
 
 impl Scope {
     fn query(&mut self, selector: Option<&str>) -> Result<Vec<u8>> {
+        self.source("query", selector)
+    }
+    fn source(&mut self, verb: &str, selector: Option<&str>) -> Result<Vec<u8>> {
         // Role 2 is the existing read-only source tool. It cannot invoke
         // another editor. Each query receives one file and no output grants.
         let mut frame = Vec::new();
@@ -49,7 +54,7 @@ impl Scope {
         push(&self.program);
         push(b"");
         push(b"source.wasm");
-        push(b"query");
+        push(verb.as_bytes());
         push(self.path.as_bytes());
         if let Some(key) = selector {
             push(b"--select");
@@ -87,4 +92,27 @@ pub(super) fn run(
     };
     let snapshot = scope.query(None)?;
     bridge::run(engine, driver, code, scope, &snapshot, limits())
+}
+
+pub(super) fn lsp(
+    engine: &Engine,
+    driver: &[u8],
+    program: Vec<u8>,
+    input: &[u8],
+) -> Result<Vec<u8>> {
+    let scope = Scope {
+        program,
+        path: "buffer.watt".into(),
+        text: vec![],
+        fuel: 200_000_000,
+    };
+    let mut buffer = vec![0; (1 << 20) - 8];
+    let mut output = &mut buffer[..];
+    let status = protocol::serve(engine, driver, scope, input, &mut output)?;
+    let left = output.len();
+    buffer.truncate(buffer.len() - left);
+    if status != 0 {
+        return Err(fault("exit before shutdown"));
+    }
+    Ok(buffer)
 }

@@ -4181,3 +4181,31 @@ test("field editors resolve selectors once against the original source and rejec
   assert.equal(saved.passed, true, saved.error);
   assert.equal((await snapshot(env.DB, owner)).files["main.wat"], source.replace("const 2", "const 3"));
 });
+
+test("lsp replays framed messages without persisting documents", async () => {
+  const owner = "lsp-client";
+  const requests = JSON.parse(read("tests/lsp.json", "utf8"));
+  const frame = value => {
+    const body = JSON.stringify(value);
+    return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
+  };
+  const cmd = stdin => post({ action: "shell", raw: "lsp", revision: 0, stdin }, owner);
+  const before = await snapshot(env.DB, owner);
+  const result = await cmd(requests.map(frame).join(""));
+  assert.equal(result.passed, true, result.error);
+  let wire = Buffer.from(result.output);
+  const replies = [];
+  while (wire.length) {
+    const split = wire.indexOf("\r\n\r\n");
+    assert.ok(split > 0);
+    const n = Number(wire.subarray(0, split).toString().split(": ")[1]);
+    replies.push(JSON.parse(wire.subarray(split + 4, split + 4 + n)));
+    wire = wire.subarray(split + 4 + n);
+  }
+  assert.equal(replies[7].result[0].range.start.character, 15);
+  assert.equal(replies[9].result.file, "untitled:λ");
+  assert.equal(replies.at(-1).error.code, -32600);
+  assert.match((await cmd(frame(requests[2]))).output, /document not open/);
+  assert.ok((await cmd(frame(requests.at(-1)))).error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});

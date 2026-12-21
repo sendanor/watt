@@ -1,0 +1,219 @@
+//! Bounded JSON-RPC transport for the WATT editor. Both runtimes marshal
+//! the same wire format. Document URIs are opaque keys, never host paths.
+use super::{fault, instantiate, new_store, Engine, Linker, Result, Scope};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Read, Write};
+
+const LIMIT: usize = 8 << 20;
+fn read_frame(input: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut length = None;
+    let mut header = String::new();
+    loop {
+        let start = header.len();
+        let n = input
+            .by_ref()
+            .take(8192)
+            .read_line(&mut header)
+            .ok()
+            .ok_or(fault("invalid LSP header"))?;
+        if n == 0 && start == 0 {
+            return Ok(None);
+        }
+        (n > 0 && header.len() <= 8192)
+            .then_some(())
+            .ok_or(fault("truncated or oversized LSP header"))?;
+        let line = header[start..].trim();
+        if line.is_empty() {
+            break;
+        }
+        let (key, value) = line.split_once(':').ok_or(fault("invalid LSP header"))?;
+        if key.eq_ignore_ascii_case("Content-Length") {
+            length
+                .is_none()
+                .then_some(())
+                .ok_or(fault("duplicate Content-Length"))?;
+            length = value.trim().parse::<usize>().ok();
+            length.ok_or(fault("invalid Content-Length"))?;
+        }
+    }
+    let size = length
+        .filter(|n| *n <= LIMIT)
+        .ok_or(fault("missing or oversized Content-Length"))?;
+    let mut bytes = vec![0; size];
+    input
+        .read_exact(&mut bytes)
+        .ok()
+        .ok_or(fault("incomplete LSP message"))?;
+    serde_json::from_slice(&bytes)
+        .ok()
+        .ok_or(fault("invalid JSON-RPC message"))
+}
+
+fn position(text: &str, at: usize) -> Value {
+    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
+    let col = before.rsplit('\n').next().unwrap().encode_utf16().count();
+    json!({"line":before.matches('\n').count(),"character":col})
+}
+
+fn range(text: &str, span: &Value) -> Value {
+    let point = |key: &str| position(text, span[key].as_u64().unwrap_or_default() as usize);
+    json!({"start":point("start"),"end":point("end")})
+}
+
+fn snapshot(scope: &mut Scope, text: &str, selector: Option<&str>) -> Result<Value> {
+    scope.text = text.as_bytes().to_vec();
+    let view: Value = serde_json::from_slice(&scope.query(selector)?)
+        .ok()
+        .ok_or(fault("invalid source snapshot"))?;
+    (view["diagnostics"].is_array() && (selector.is_some() || view["symbols"].is_array()))
+        .then_some(view)
+        .ok_or(fault("incomplete source snapshot"))
+}
+
+fn diagnostics(scope: &mut Scope, text: &str) -> Vec<Value> {
+    let Ok(view) = snapshot(scope, text, None) else {
+        return vec![
+            json!({"code":"INVALID_SOURCE","severity":1,"message":"Invalid source","range":range(text,&Value::Null)}),
+        ];
+    };
+    let mut out = Vec::new();
+    for d in view["diagnostics"].as_array().unwrap() {
+        let severity = if d["code"] == "INVALID_SOURCE" { 1 } else { 2 };
+        out.push(json!({"code":d["code"],"severity":severity,"source":"watt","message":d["message"],"range":range(text,&d["span"])}));
+    }
+    out
+}
+
+pub(super) fn serve(
+    engine: &Engine,
+    driver: &[u8],
+    mut scope: Scope,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<u32> {
+    let mut store = new_store(engine)?;
+    let instance = instantiate(&Linker::new(engine), &mut store, driver)?;
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .ok_or(fault("missing LSP memory"))?;
+    let route = instance.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
+    let mut docs = BTreeMap::<String, (i64, String)>::new();
+    while let Some(req) = read_frame(&mut input)? {
+        let method = req["method"].as_str().unwrap_or_default();
+        let params = &req["params"];
+        let doc = &params["textDocument"];
+        let uri = doc["uri"].as_str().unwrap_or_default();
+        let id = &req["id"];
+        let old = docs.get(uri);
+        let version = doc["version"].as_i64();
+        let changes = params["contentChanges"].as_array();
+        let replacement = changes
+            .filter(|list| {
+                list.iter()
+                    .all(|c| c["range"].is_null() && c["text"].is_string())
+            })
+            .and_then(|list| list.last())
+            .and_then(|item| item["text"].as_str());
+        let full = if method == "textDocument/didOpen" {
+            doc["text"].as_str()
+        } else {
+            replacement
+        };
+        let flags = u32::from(!id.is_null())
+            | (u32::from(old.is_some()) << 1)
+            | (u32::from(version.is_some() && full.is_some()) << 2);
+        (method.len() <= 65536)
+            .then_some(())
+            .ok_or(fault("oversized method"))?;
+        memory.write(&mut store, 65536, method.as_bytes())?;
+        let fields = (
+            method.len() as u32,
+            flags,
+            old.map_or(0, |v| v.0),
+            version.unwrap_or_default(),
+        );
+        let op = route.call(&mut store, fields)?;
+        let result = |value: Value| json!({"jsonrpc":"2.0","id":id,"result":value});
+        let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+        let msg = match op {
+            0 => continue,
+            -1 | 3 => return Ok(u32::from(op < 0)),
+            -2 => error(-32600, "Server shut down"),
+            -3 => error(-32602, "stale document version"),
+            -4 => error(-32602, "expected a full document"),
+            -5 => error(-32602, "document not open"),
+            1 => result(
+                json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true}}),
+            ),
+            2 => result(Value::Null),
+            4..=6 => {
+                let items = if op == 6 {
+                    docs.remove(uri);
+                    vec![]
+                } else {
+                    let text = full.ok_or(fault("missing text"))?;
+                    let used: usize = docs
+                        .iter()
+                        .map(|(key, (_, value))| key.len() + value.len())
+                        .sum();
+                    (docs.len() < 256 || old.is_some())
+                        .then_some(())
+                        .ok_or(fault("too many open documents"))?;
+                    (used - old.map_or(0, |v| uri.len() + v.1.len()) + uri.len() + text.len()
+                        <= LIMIT)
+                        .then_some(())
+                        .ok_or(fault("LSP document limit"))?;
+                    docs.insert(
+                        uri.to_owned(),
+                        (version.unwrap_or_default(), text.to_owned()),
+                    );
+                    diagnostics(&mut scope, text)
+                };
+                json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
+            }
+            7..=9 => {
+                let text = &old.ok_or(fault("missing document"))?.1;
+                if op == 9 {
+                    scope.text = text.as_bytes().to_vec();
+                    match scope.source("fmt", None) {
+                        Ok(bytes) => result(
+                            json!([{"range":{"start":position(text,0),"end":position(text,text.len())},"newText":String::from_utf8_lossy(&bytes)}]),
+                        ),
+                        Err(_) => error(-32602, "invalid source"),
+                    }
+                } else {
+                    let selector = if op == 8 {
+                        params["select"].as_str()
+                    } else {
+                        None
+                    };
+                    match snapshot(&mut scope, text, selector) {
+                        Err(_) => error(-32602, "invalid selector"),
+                        Ok(mut view) if op == 8 => {
+                            if selector.is_none() {
+                                view["file"] = json!(uri);
+                            }
+                            result(view)
+                        }
+                        Ok(view) => {
+                            let mut symbols = Vec::new();
+                            for symbol in view["symbols"].as_array().unwrap() {
+                                let span = range(text, &symbol["span"]);
+                                symbols.push(json!({"name":symbol["name"],"range":span,"selectionRange":span,"kind":12}));
+                            }
+                            result(Value::Array(symbols))
+                        }
+                    }
+                }
+            }
+            _ => error(-32602, "unsupported method"),
+        };
+        let body = msg.to_string();
+        write!(output, "Content-Length: {}\r\n\r\n{}", body.len(), body)
+            .and_then(|()| output.flush())
+            .ok()
+            .ok_or(fault("LSP output failed"))?;
+    }
+    Ok(0)
+}

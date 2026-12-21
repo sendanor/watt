@@ -70,6 +70,10 @@ fn with_input(p: &Project, args: &[&str], input: &str, code: i32) -> String {
         .write_all(input.as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
+    if args.last() == Some(&"lsp") && code == 0 {
+        assert!(output.status.success(), "{:?}", output);
+        return String::from_utf8(output.stdout).unwrap();
+    }
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -3918,4 +3922,65 @@ fn shared_editor_selects_only_unique_operands() {
             p.read("main.wat")
         );
     }
+}
+
+#[test]
+fn shared_lsp_session_is_ephemeral() {
+    use serde_json::Value;
+    let p = workspace("lsp", false);
+    let before = p.read("dev");
+    let requests: Vec<Value> = serde_json::from_str(include_str!("lsp.json")).unwrap();
+    let frame = |v: &Value| {
+        let body = v.to_string();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let input = format!(
+        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n{}",
+        requests.iter().map(frame).collect::<String>()
+    );
+    let parse = |wire: String| {
+        let mut rest = wire.as_str();
+        let mut replies = vec![];
+        while !rest.is_empty() {
+            let (header, tail) = rest.split_once("\r\n\r\n").unwrap();
+            let n = header
+                .strip_prefix("Content-Length: ")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            replies.push(serde_json::from_str::<Value>(&tail[..n]).unwrap());
+            rest = &tail[n..];
+        }
+        replies
+    };
+    let out = parse(with_input(
+        &p,
+        &["run", "--shell", "--disk", "dev", "shell.wasm", "--", "lsp"],
+        &input,
+        0,
+    ));
+    let native = parse(with_input(&p, &["lsp"], &input, 0));
+    assert_eq!(out.len(), native.len(), "{out:?}");
+    for i in [1, 5, 6, 7, 8, 10, 11, 13, 14, 15] {
+        assert_eq!(out[i], native[i], "{i}");
+    }
+    assert_eq!(out[2]["params"]["diagnostics"][0]["code"], "INVALID_SOURCE");
+    assert_eq!(out[9]["result"]["file"], "untitled:λ");
+    assert_eq!(
+        out[12]["params"]["diagnostics"][0]["code"],
+        "UNKNOWN_DOC_PARAM"
+    );
+    assert_eq!(
+        session(&p, &["lsp"], &frame(&requests[2]), 0),
+        frame(&out[1])
+    );
+    session(&p, &["lsp"], &frame(requests.last().unwrap()), 1);
+    for bad in [
+        "Content-Length: 2\r\n\r\n{",
+        "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        "Content-Length: 99999999\r\n\r\n",
+    ] {
+        session(&p, &["lsp"], bad, 2);
+    }
+    assert_eq!(before, p.read("dev"));
 }

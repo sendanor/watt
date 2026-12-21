@@ -362,6 +362,14 @@ export async function shell(env, owner, body, modules) {
       const kind = mode & 3;
       if (mode === 3) {
         const [op, name] = args;
+        if (op === "lsp") {
+          if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          const source = toolset ? decode(toolset.source) : modules.sourceBytes;
+          const input = body.stdin ?? "";
+          requireInput(typeof input === "string", "Use a framed LSP transcript.");
+          result.output = candidate(modules.runtime, modules.editorBytes, [input], {}, [], 8, source).output;
+          continue;
+        }
         if (op === "disk-run" || op === "disk-test") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           const root = resolvePath(disk, cwd, name, true);
