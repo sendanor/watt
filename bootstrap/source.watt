@@ -2359,6 +2359,27 @@
     (call $operand (global.get $hit) (i32.load (i32.const 57048)) (i32.sub (i32.load (i32.const 57052)) (i32.const 6)))
     (call $put (i32.const 56120)))
 
+  (data (i32.const 62200) "\0avia import-source #\00")
+  (global $failed_import (mut i32) (i32.const 0))
+
+  ;; The host follows the dependency list in source order. Resolve its
+  ;; one-based entry edge against original tokens before any remapping.
+  (func $import_position (param $index i32) (result i32) (local $p i32)
+    (local.set $p (call $next (global.get $output)))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (call $after (global.get $output)))
+        (then
+          (if (call $form (local.get $p) (i32.const 5210))
+            (then
+              (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+              (if (i32.eqz (local.get $index))
+                (then
+                  (global.set $failed_import (local.get $p))
+                  (return (i32.sub (i32.load (local.get $p)) (global.get $input)))))))
+          (local.set $p (call $after (local.get $p)))
+          (br $more))))
+    i32.const 0)
+
   ;; Match the guest compiler's trailing byte location. An imported file
   ;; or an unfamiliar compiler message has no reliable entry location.
   (func $failure_offset (param $end_msg i32) (result i32)
@@ -2376,6 +2397,11 @@
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
         (br $digits)))
     (if (global.get $rejected_input) (then (return (local.get $value))))
+    (local.set $size (call $length (i32.const 62200)))
+    (if (i32.ge_u (i32.sub (local.get $p) (global.get $failure)) (local.get $size))
+      (then
+        (if (call $equal (i32.sub (local.get $p) (local.get $size)) (i32.const 62200) (local.get $size))
+          (then (return (call $import_position (local.get $value)))))))
     (local.set $size (call $length (i32.const 60460)))
     (local.set $p (i32.sub (local.get $p) (local.get $size)))
     (if (i32.lt_s (local.get $p) (global.get $failure)) (then (return (i32.const 0))))
@@ -3562,6 +3588,12 @@
   ;; The host supplies the compiler message, never executable map data.
   (func $expansion_error (local $offset i32) (local $o i32)
     (local.set $offset (call $failure_offset (i32.add (global.get $failure) (call $length (global.get $failure)))))
+    (if (global.get $failed_import)
+      (then
+        (call $location (i32.const 1) (global.get $failed_import))
+        (call $literal (i32.const 4902))
+        (call $literal (global.get $failure))
+        (return)))
     (local.set $o (i32.const 11681792))
     (block $done
       (loop $more
@@ -4053,6 +4085,7 @@
   ;; bytes, accumulate the length changes of all preceding replacements.
   ;; Consume the map before symbol collection reuses the scratch arena.
   (func $map_failure (local $o i32) (local $delta i32) (local $pos i32)
+    (if (global.get $failed_import) (then (return)))
     (local.set $pos (global.get $failure_position))
     (call $lower)
     (global.set $write_at (global.get $report_start))

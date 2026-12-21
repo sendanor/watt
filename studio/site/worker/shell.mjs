@@ -221,8 +221,9 @@ export async function shell(env, owner, body, modules) {
   function prepareImports(imports, entry, edges) {
     const seen = new Set([entry]);
     const queue = [[entry, edges]];
-    for (const [file, names] of queue) {
-      for (const name of names) {
+    for (const [file, names, origin] of queue) {
+      for (const [index, name] of names.entries()) {
+        const via = origin ?? index + 1;
         if (name.startsWith("/") || !/\.watt?$/.test(name)) continue;
         let path;
         try {
@@ -237,10 +238,10 @@ export async function shell(env, owner, body, modules) {
         const input = { [path]: imports[path] };
         const args = ["source.wasm", "dependency-input", path];
         const record = queryRecord(tool(modules, toolset, "source", args, input, []).output);
-        if (record.body.startsWith("E")) throw new DiskError(path + ": " + record.body.slice(1));
+        if (record.body.startsWith("E")) throw new DiskError(path + ": " + record.body.slice(1) + "\nvia import-source #" + via);
         requireInput(!record.body || record.body.startsWith("T"), "Invalid query preparation record.");
         if (record.body) imports[path] = record.body.slice(1);
-        queue.push([path, record.edges]);
+        queue.push([path, record.edges, via]);
       }
     }
   }

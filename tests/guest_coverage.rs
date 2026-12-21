@@ -1203,6 +1203,14 @@ fn shell_and_tools_source_lines() -> Result<()> {
             )?;
             let report = run(&["isolated-query", "example", ""], "", 0)?;
             assert!(String::from_utf8_lossy(&report).contains("source imports require a workspace"));
+            let failed = "lib.watt: bad macro\nvia import-source #1";
+            let located = run(&["expand", "example", failed], "", 0)?;
+            assert!(located.starts_with(b"example:1:9\n"));
+            for (message, offset) in [(failed, 8), ("bad\nvia import-source #2", 0)] {
+                let report = run(&["mapped-query", "example", message], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                assert_eq!(view["diagnostics"][0]["span"]["start"], offset);
+            }
             let linked = run(&["expand", "example"], "", 0)?;
             assert!(linked.starts_with(b"D[\"lib.watt\"]\n{"));
             let macros = include_str!("expand-macro.wat.txt");

@@ -3724,12 +3724,22 @@ fn shared_query_prepares_reachable_source_imports_only() {
             "{result}"
         );
     }
+    let multiple = draft.replace(
+        "(module\n",
+        "(module\n  (macro $unused)\n  (import-source \"ok.watt\" \"ok\" (func $ok))\n",
+    );
+    put(&p, "src/ok.watt", "(module (func (export \"ok\")))");
+    put(&p, "src/main.watt", &multiple);
+    let at = multiple.rfind("(import-source").unwrap();
     for broken in [pipeline.replace("i32.mul", "i32.div_s"), "(module".into()] {
         put(&p, "src/pipeline.watt", &broken);
         let before = p.read("dev");
         let view = parse(&shell(&p, &args, 0));
         shell(&p, &expand, 2);
         let diagnostic = &view["diagnostics"][0];
+        assert_eq!(diagnostic["span"]["start"], at, "{view}");
+        assert_eq!(diagnostic["span"]["line"], 4);
+        assert!(diagnostic.get("related").is_none());
         assert_eq!(diagnostic["code"], "INVALID_SOURCE");
         assert!(
             diagnostic["message"]

@@ -601,10 +601,12 @@ fn prepare_imports(
     edges: Vec<String>,
 ) -> Result<Option<String>> {
     let mut seen = std::collections::BTreeSet::from([entry.to_owned()]);
-    let mut queue = std::collections::VecDeque::from([(entry.to_owned(), edges)]);
-    while let Some((file, edges)) = queue.pop_front() {
+    let mut queue = std::collections::VecDeque::from([(entry.to_owned(), edges, None)]);
+    while let Some((file, edges, origin)) = queue.pop_front() {
         let parent = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        for edge in edges {
+        for (index, edge) in edges.into_iter().enumerate() {
+            // Preserve the entry edge across every level of this traversal.
+            let via = origin.unwrap_or(index + 1);
             if edge.starts_with('/') || !edge.ends_with(".wat") && !edge.ends_with(".watt") {
                 continue;
             }
@@ -624,12 +626,15 @@ fn prepare_imports(
             let (children, body) = query_record(&record)?;
             match body {
                 [b'E', detail @ ..] => {
-                    return Ok(Some(format!("{path}: {}", compiler_message(detail))))
+                    return Ok(Some(format!(
+                        "{path}: {}\nvia import-source #{via}",
+                        compiler_message(detail)
+                    )))
                 }
                 [b'T', text @ ..] => disk.insert(&path, text.to_vec())?,
                 _ => ensure!(body.is_empty(), "invalid query preparation record"),
             }
-            queue.push_back((path, children));
+            queue.push_back((path, children, Some(via)));
         }
     }
     Ok(None)

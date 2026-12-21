@@ -3989,13 +3989,20 @@ test("query prepares only transitive imports inside the source grant", async () 
   assert.equal(linked.file, path);
   assert.match(linked.message, /src\/pipeline\.watt/);
   assert.deepEqual(linked.span, { line: 2, column: 3, start: 10, end: 11 });
+  files["src/ok.watt"] = '(module (func (export "ok")))';
+  files[path] = draft.replace("(module\n",
+    '(module\n  (macro $unused)\n  (import-source "ok.watt" "ok" (func $ok))\n');
+  const at = files[path].lastIndexOf("(import-source");
   for (const broken of [pipeline.replace("i32.mul", "i32.div_s"), "(module"]) {
     files["src/pipeline.watt"] = broken;
     await commit(env.DB, owner, { revision, directories, files, artifacts: {} });
     const error = (await inspect(undefined, ++revision)).diagnostics[0];
+    assert.deepEqual(error.span, { line: 4, column: 3, start: at, end: at + 1 });
+    assert.equal(error.related, undefined);
     assert.equal(error.code, "INVALID_SOURCE");
     assert.match(error.message, /src\/pipeline\.watt/);
     const rejected = await expand("expand src/main.watt --root src", revision);
+    assert.match(rejected.error, /src\/main\.watt:4:3/);
     assert.match(rejected.error, /src\/pipeline\.watt/);
     assert.equal((await snapshot(env.DB, owner)).revision, revision);
   }
