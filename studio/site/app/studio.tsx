@@ -384,8 +384,9 @@ export default function Studio({
         throw Error("File already exists.");
       await request("write_source", {
         path: args[0],
-        source:
-          '(module\n  (func $main (export "main") (result i32)\n    (i32.const 0)))\n',
+        source: args[0].endsWith(".patch.json")
+          ? '{"revision":"","edits":[]}\n'
+          : '(module\n  (func $main (export "main") (result i32)\n    (i32.const 0)))\n',
         revision: disk.revision,
       });
       await reload(args[0]);
@@ -1002,7 +1003,7 @@ export default function Studio({
                 required
                 pattern={
                   dialog === "file"
-                    ? String.raw`[a-zA-Z0-9_][a-zA-Z0-9_.\-]*\.watt?`
+                    ? String.raw`[a-zA-Z0-9_][a-zA-Z0-9_.\-]*\.(watt?|patch\.json)`
                     : String.raw`[a-zA-Z0-9_][a-zA-Z0-9_.\-]*`
                 }
                 placeholder={dialog === "file" ? "example.watt" : "src"}

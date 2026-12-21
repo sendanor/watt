@@ -3751,3 +3751,49 @@ fn shared_query_prepares_reachable_source_imports_only() {
         assert_eq!(p.read("dev"), before);
     }
 }
+
+#[test]
+fn shared_patch_previews_and_publishes_only_checked_revisions() {
+    let p = workspace("field-patch", false);
+    let source = include_str!("../examples/source/docs.watt");
+    let patch = include_str!("fields.patch.json");
+    for (name, text) in [("a.watt", source), ("edit.patch.json", patch)] {
+        put(&p, name, text);
+        p.put(name, text);
+    }
+    let before = p.read("dev");
+    let args = ["patch", "a.watt", "edit.patch.json"];
+    assert_eq!(shell(&p, &args, 0), p.cli(&args, 0));
+    assert_eq!(before, p.read("dev"));
+    let write = ["patch", "--json", "a.watt", "edit.patch.json", "--write"];
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert_eq!(parse(&shell(&p, &write, 0)), parse(&p.cli(&write, 0)));
+    assert_eq!(
+        p.cli(&["disk", "cat", "dev", "a.watt"], 0).as_bytes(),
+        p.read("a.watt")
+    );
+    let saved = p.read("dev");
+    shell(&p, &write, 2);
+    assert_eq!(saved, p.read("dev"));
+    put(&p, "a.watt", source);
+    for bad in [
+        patch.replace("\"3\"", "\"1.5\""),
+        patch.replace("\"3\"", "\"0 drop\""),
+        patch.replace("\"2\"", "\"6\""),
+    ] {
+        put(&p, "edit.patch.json", &bad);
+        let before = p.read("dev");
+        shell(&p, &write, 2);
+        assert_eq!(before, p.read("dev"));
+    }
+    // A replacement guest can fail between proposing and checking a patch.
+    // The failed second invocation must roll back even an explicit write.
+    put(&p, "edit.patch.json", patch);
+    let broken = include_str!("../bootstrap/source.watt")
+        .replace("        (call $query_input)", "        unreachable");
+    command(&p, "source", &broken);
+    let before = p.read("dev");
+    let failure = shell(&p, &write, 2);
+    assert!(failure.contains("unreachable"), "{failure}");
+    assert_eq!(before, p.read("dev"));
+}

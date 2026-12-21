@@ -454,6 +454,61 @@ fn source_prefix(mount: &Mount, path: &str, root: &str) -> Result<String> {
     Ok(prefix)
 }
 
+// WATT owns the field grammar, revision checks and diff. Stage only
+// the requested file after a successful build on an isolated overlay.
+fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
+    use std::io::Write;
+    let path = resolve(&mount.disk, &mount.cwd, &args[2])?;
+    let request = resolve(&mount.disk, &mount.cwd, &args[3])?;
+    ensure!(
+        path.ends_with(".watt") || path.ends_with(".wat"),
+        "expected WATT or WAT source"
+    );
+    ensure!(
+        path != request
+            && matches!(args[4].as_str(), "" | "--write")
+            && matches!(args[5].as_str(), "" | "--json"),
+        "invalid patch request"
+    );
+    let source = mount.disk.get("source.wasm")?;
+    let mut input = Disk::new(std::path::Path::new(""));
+    input.insert(&path, mount.disk.get(&path)?.to_vec())?;
+    input.insert(&request, mount.disk.get(&request)?.to_vec())?;
+    let mut plan = vec!["patch-plan".to_owned(), path.clone(), request];
+    if !args[5].is_empty() {
+        plan.push(args[5].clone());
+    }
+    let (status, record) = source_record(Workspace::Scoped(input, source, None), &plan)?;
+    if status != 0 {
+        return Ok(status.into());
+    }
+    let end = record
+        .iter()
+        .position(|&b| b == b'\n')
+        .context("missing patch candidate")?;
+    let candidate: String = serde_json::from_slice(&record[..end])?;
+    let mut view = Disk::new(std::path::Path::new(""));
+    view.insert(&path, candidate.as_bytes().to_vec())?;
+    let (status, prepared) = source_record(
+        Workspace::Scoped(view, source, None),
+        &["query-input".into(), path.clone()],
+    )?;
+    ensure!(status == 0, "cannot prepare patch");
+    let (edges, body) = query_record(&prepared)?;
+    ensure!(
+        body.is_empty() || body.starts_with(b"T"),
+        "invalid patch expansion"
+    );
+    let code = body.strip_prefix(b"T").unwrap_or(candidate.as_bytes());
+    let message = check_prepared(mount, &path, "", false, code.to_vec(), edges)?;
+    ensure!(message.is_empty(), "invalid patch: {message}");
+    if args[4] == "--write" {
+        mount.disk.insert(&path, candidate.into_bytes())?;
+    }
+    std::io::stdout().write_all(&record[end + 1..])?;
+    Ok(0)
+}
+
 // Only the selected file reaches the expander. Validate the returned text
 // in a disposable compiler snapshot before releasing either output format.
 fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Result<u32> {
@@ -773,6 +828,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             None,
         )?;
         return Ok(status.into());
+    }
+    if mode == 0 && args.len() == 6 && args[0] == "source.wasm" && args[1] == "patch" {
+        return patch(mount, &args);
     }
     if mode == 0
         && args.len() == 5

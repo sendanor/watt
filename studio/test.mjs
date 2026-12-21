@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
-import { commit, snapshot } from "./site/worker/disk.mjs";
+import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, compile, executeWasi } from "./site/worker/wasm.mjs";
 import { build, dispatch, encode } from "./site/worker/toolset.mjs";
@@ -1481,7 +1481,7 @@ test("the WATT CLI parses host requests and quoted strings without invoking prov
   assert.throws(() => agentArgs("explain", ["a.watt", "b.watt"], resolve, ""));
   assert.throws(() => agentArgs("explain", [], resolve, ""));
   assert.match((await cmd("help")).output, /explain/);
-  assert.match((await cmd("watt patch x")).error, /native CLI/);
+  assert.match((await cmd("watt patch x")).error, /usage/i);
   assert.match((await cmd("unknown")).error, /usage/);
   for (const raw of ["pwd\nrm main.watt", "x".repeat(3584), "ls\0other"])
     assert((await cmd(raw)).error);
@@ -3665,7 +3665,7 @@ test("compiled tools and workspace bytes have independent limits and commit toge
   const owner = "profile-limits";
   const chunk = "ä".repeat(127 * 1024);
   const files = { "first.watt": chunk, "second.watt": chunk, "third.watt": chunk };
-  const toolset = { compiler: "a".repeat(127 * 1024) };
+  const toolset = { compiler: "a".repeat(159 * 1024) };
   const save = (disk) => commit(env.DB, owner, disk);
   assert.equal(
     (await save({ revision: 0, files, toolset, directories: [] })).revision,
@@ -3673,7 +3673,7 @@ test("compiled tools and workspace bytes have independent limits and commit toge
   );
   const before = await snapshot(env.DB, owner);
   await assert.rejects(
-    save({ ...before, toolset: { compiler: "a".repeat(128 * 1024) } }),
+    save({ ...before, toolset: { compiler: "a".repeat(160 * 1024) } }),
     /Toolset exceeds/,
   );
   await assert.rejects(
@@ -4005,5 +4005,42 @@ test("query prepares only transitive imports inside the source grant", async () 
     assert.match(rejected.error, /src\/main\.watt:4:3/);
     assert.match(rejected.error, /src\/pipeline\.watt/);
     assert.equal((await snapshot(env.DB, owner)).revision, revision);
+  }
+});
+
+test("patch previews, compiles and publishes only the requested revision", async () => {
+  const owner = "patch-owner";
+  const path = "a.watt";
+  const source = read("examples/source/docs.watt", "utf8");
+  const patch = read("tests/fields.patch.json", "utf8");
+  await commit(env.DB, owner, { revision: 0, directories: [], files: { [path]: source }, artifacts: {} });
+  await operate(env, owner, "write_source", { path: "edit.patch.json", source: patch, revision: 1 }, modules);
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, current: "edit.patch.json", revision }, owner);
+  const before = await snapshot(env.DB, owner);
+  const preview = await cmd("patch a.watt edit.patch.json");
+  assert.equal(preview.passed, true, preview.error);
+  assert.match(preview.output, /code "double\/code\/const\/0"/);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  const write = "patch --json a.watt edit.patch.json --write";
+  const saved = await cmd(write);
+  assert.equal(saved.passed, true, saved.error);
+  const diff = JSON.parse(saved.output);
+  const next = await snapshot(env.DB, owner);
+  assert.equal(next.revision, 3);
+  assert.equal(next.files[path], source.replace("Twice the price in cents.", "Triple λ 🍕.")
+    .replace("expect 1500", "expect 2250").replace("const 2", "const 3"));
+  assert.equal(diff.next, await digest(next.files[path]));
+  assert.equal(diff.revision, await digest(source));
+  assert.equal(saved.open, path);
+  assert.ok((await cmd(write, 3)).error);
+  assert.deepEqual(await snapshot(env.DB, owner), next);
+  let revision = 3;
+  for (const bad of ["1.5", "2 drop", ""]) {
+    const request = JSON.parse(patch);
+    request.edits[2].value = bad;
+    await commit(env.DB, owner, { ...before, revision, files: { [path]: source, "edit.patch.json": JSON.stringify(request) } });
+    const disk = await snapshot(env.DB, owner);
+    assert.ok((await cmd(write, ++revision)).error);
+    assert.deepEqual(await snapshot(env.DB, owner), disk);
   }
 });

@@ -48,6 +48,10 @@ export function pathOf(path, dir = false) {
   );
   return path;
 }
+// Patch requests are editable text, separate from generated reports.
+export function editablePath(path) {
+  return pathOf(path, typeof path === "string" && path.endsWith(".patch.json"));
+}
 export function parents(path, files, directories) {
   for (let p = parent(path); p; p = parent(p)) {
     check(!Object.hasOwn(files, p), "A file blocks this path.");
@@ -116,7 +120,7 @@ export async function snapshot(db, owner) {
 export function encodeDisk({ files, directories, artifacts = {}, toolset }) {
   check(directories.length <= 128, "Disk limit is 128 directories.");
   for (const name of Object.keys(artifacts))
-    check(!directories.includes(name), "An artifact blocks this directory.");
+    check(!directories.includes(name) && !Object.hasOwn(files, name), "An artifact blocks this directory or file.");
   // Self-hosting often produces byte-identical compiler artifacts. Store
   // a single local reference for the pinned copy, never a cross-disk link.
   if (toolset) {
@@ -134,7 +138,7 @@ export function encodeDisk({ files, directories, artifacts = {}, toolset }) {
   const fits = bytes <= maxDiskBytes ||
     (bytes <= maxDiskBytes + 64 * 1024 &&
      encoder.encode(JSON.stringify({ files, directories, artifacts: {} })).length <= maxDiskBytes);
-  if (toolset) check(encoder.encode(JSON.stringify(toolset)).length <= 128 * 1024, "Toolset exceeds 128 KiB.");
+  if (toolset) check(encoder.encode(JSON.stringify(toolset)).length <= 160 * 1024, "Toolset exceeds 160 KiB.");
   const data = toolset ? JSON.stringify({ ...workspace, toolset }) : contents;
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
@@ -217,20 +221,20 @@ export async function operate(env, owner, name, args, modules) {
     delete artifacts[args.path];
     return commit(env.DB, owner, disk);
   }
-  const path = pathOf(args.path);
+  const path = editablePath(args.path);
   const exists = Object.hasOwn(files, path);
   if (["write_source", "delete_source", "move_source", "copy_source"].includes(name)) {
     check(revision === args.revision, "Disk changed. Reload before saving.");
     if (name === "write_source") {
-      check(!directories.includes(path), "This path is a directory.");
+      check(!directories.includes(path) && !Object.hasOwn(artifacts, path), "This path is a directory or artifact.");
       parents(path, files, directories);
       validateText(args.source);
       files[path] = args.source;
     } else {
       check(exists, "File not found.");
       if (name !== "delete_source") {
-        const to = pathOf(args.to);
-        check(!Object.hasOwn(files, to) && !directories.includes(to), "Destination exists.");
+        const to = editablePath(args.to);
+        check(!Object.hasOwn(files, to) && !Object.hasOwn(artifacts, to) && !directories.includes(to), "Destination exists.");
         parents(to, files, directories);
         files[to] = files[path];
       }
@@ -240,6 +244,7 @@ export async function operate(env, owner, name, args, modules) {
   }
   check(exists, "File not found.");
   if (name === "read_source") return { revision, path, source: files[path] };
+  pathOf(path);
   if (name === "review" || name === "query") {
     // A read-only agent may inspect a single source, never execute a
     // profile tool or expose the remaining disk to a replacement module.

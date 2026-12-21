@@ -1,0 +1,20 @@
+{
+  "edits": [
+    {
+      "id": "double/test/0/expect",
+      "old": "1500",
+      "value": "2250"
+    },
+    {
+      "id": "double/doc/returns",
+      "old": "Twice the price in cents.",
+      "value": "Triple \u03bb \ud83c\udf55."
+    },
+    {
+      "id": "double/code/const/0",
+      "old": "2",
+      "value": "3"
+    }
+  ],
+  "revision": "33182e53e125d90afccb290e025ae8c1d8150e5a1138a774c1781d1e1dad1d78"
+}

@@ -1062,6 +1062,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["lint", "a", "b"], "", 2)?;
             run(&["lint", "--strict", "--style", "--strict"], "", 2)?;
             run(&["patch", "x"], "", 2)?;
+            run(&["tool", "x"], "", 2)?;
+            run(&["patch", "--json", "x", "y", "--write"], "", 0)?;
+            run(&["patch", "--write", "--write"], "", 2)?;
+            run(&["patch", "--json", "--json"], "", 2)?;
+            run(&["patch", "x", "y", "z"], "", 2)?;
             run(&["review", "x"], "", 0)?;
             run(&["review", "--root", "src", "x"], "", 0)?;
             run(&["fmt", "--root", ".", "x", "--write"], "", 0)?;
@@ -1174,6 +1179,50 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
         } else if name == "source.watt" {
             let file = dir.0.join("example");
+            let patch = include_str!("fields.patch.json");
+            let request = dir.0.join("edit");
+            fs::write(&file, include_str!("../examples/source/docs.watt"))?;
+            fs::write(&request, patch)?;
+            let plan = ["patch-plan", "example", "edit", "--json"];
+            let output = run(&plan, "", 0)?;
+            assert!(String::from_utf8_lossy(&output).contains("Triple λ 🍕."));
+            run(&plan[..3], "", 0)?;
+            for bad in [
+                patch.replace("2250", "0 drop"),
+                patch.replace("2250", ""),
+                patch.replace("Triple", r"\q"),
+                patch.replace("Triple", "(;"),
+                patch.replace("Triple", r"line\nbreak"),
+                patch.replace("Triple", r"\uD800\u0000"),
+                patch.replace("Triple", r"\uDC00"),
+                patch.replace("Triple", "  Triple"),
+                patch.replace("1500", "1501"),
+                patch.replace("1500", "15"),
+                patch.replace("double/doc", "other/doc"),
+                patch.replace("old", "id"),
+                patch.replace("old", "unknown"),
+                patch.replace("revision", "other"),
+                format!("{patch}."),
+            ] {
+                fs::write(&request, bad)?;
+                run(&plan, "", 2)?;
+            }
+            let mut duplicate: serde_json::Value = serde_json::from_str(patch)?;
+            duplicate["edits"][1] = duplicate["edits"][0].clone();
+            fs::write(&request, duplicate.to_string())?;
+            run(&plan, "", 2)?;
+            fs::write(
+                &file,
+                include_str!("../examples/source/docs.watt")
+                    .replace(" Twice the price in cents.", ""),
+            )?;
+            let mut empty: serde_json::Value = serde_json::from_str(patch)?;
+            empty["edits"][1]["old"] = "".into();
+            empty["revision"] =
+                "0ba3a31bed80f0c7416897147693901adc0bb6c04433af825025afae51459d1b".into();
+            fs::write(&request, empty.to_string())?;
+            let filled = run(&plan, "", 0)?;
+            assert!(String::from_utf8_lossy(&filled).contains("@returns {i32} Triple"));
             fs::write(&file, ";; λ\n(module)")?;
             let marker = ": compiler: invalid or unsupported source near byte ";
             run(&["checked-query", "example"], "", 2)?;

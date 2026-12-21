@@ -1,7 +1,7 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
 import { candidate, evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
-import { snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
+import { editablePath, snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { openMount, readMount, replaceEntries } from "./mount.mjs";
@@ -40,7 +40,7 @@ export async function shell(env, owner, body, modules) {
   const { revision, files, directories, toolset } = disk;
   requireInput(revision === body.revision, "Disk changed. Reload before running.");
   requireInput(cwd === "" || directories.includes(cwd), "Directory not found.");
-  if (current) pathOf(current);
+  if (current) editablePath(current);
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
@@ -510,6 +510,33 @@ export async function shell(env, owner, body, modules) {
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
         let run;
         try {
+          if (args[1] === "patch") {
+            const request = editablePath(resolve(args[3]));
+            requireInput(request !== path && Object.hasOwn(files, path) && Object.hasOwn(files, request),
+              "Choose a saved source and a separate patch file.");
+            const plan = ["source.wasm", "patch-plan", path, request];
+            if (args[5]) plan.push(args[5]);
+            const pair = { [path]: files[path], [request]: files[request] };
+            const record = tool(modules, toolset, "source", plan, pair, []).output;
+            const split = record.indexOf("\n");
+            requireInput(split > 0, "Missing patch candidate.");
+            const text = JSON.parse(record.slice(0, split));
+            validateText(text);
+            const { edges, body: prepared } = queryRecord(tool(modules, toolset, "source",
+              ["source.wasm", "query-input", path], { [path]: text }, []).output);
+            requireInput(!prepared || prepared.startsWith("T"), "Invalid patch expansion.");
+            const imports = Object.fromEntries(Object.entries(files).filter(([key]) => /\.watt?$/.test(key)));
+            prepareImports(imports, path, edges);
+            compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+              { ...imports, [path]: prepared ? prepared.slice(1) : text }, ["out.wasm"]);
+            result.output = record.slice(split + 1);
+            if (args[4] === "--write") {
+              files[path] = text;
+              result.open = path;
+              changed = true;
+            }
+            continue;
+          }
           if (args[1] === "expand" || args[1] === "staged") {
             const [, , , scope, format] = args;
             const root = scope ? resolvePath(disk, cwd, scope, true) : "";

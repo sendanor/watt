@@ -806,7 +806,7 @@
 
   ;; A Unicode escape always occupies more source bytes than its encoding.
   (func $unicode (param $p i32) (result i32)
-    (local $cp i32) (local $c i32) (local $digit i32) (local $n i32) (local $i i32)
+    (local $cp i32) (local $c i32) (local $digit i32)
     (drop (call $take))
     (call $reject (i32.ne (call $take) (i32.const 123)) (i32.const 4500))
     (block $done
@@ -819,6 +819,10 @@
         (call $reject (i32.gt_u (local.get $cp) (i32.const 0x10ffff)) (i32.const 4500))
         (local.set $digit (i32.const 1)) (br $hexes)))
     (call $reject (i32.eqz (local.get $digit)) (i32.const 4500))
+    (call $encode_scalar (local.get $p) (local.get $cp)))
+
+  ;; Both WAT and JSON escape readers supply a checked code point.
+  (func $encode_scalar (param $p i32) (param $cp i32) (result i32) (local $n i32) (local $i i32)
     (call $reject (i32.lt_u (i32.sub (local.get $cp) (i32.const 0xd800)) (i32.const 2048)) (i32.const 4500))
     (if (i32.lt_u (local.get $cp) (i32.const 128))
       (then (i32.store8 (local.get $p) (local.get $cp)) (return (i32.const 1))))
@@ -1865,6 +1869,8 @@
   (func $field (param $part i32)
     (if (global.get $fields) (then (call $put (i32.const 55069))))
     (global.set $fields (i32.const 1))
+    (global.set $edit_kind (local.get $part))
+    (global.set $field_start (global.get $write_at))
     (call $put (i32.const 55078))
     (call $display)
     (call $put (local.get $part)))
@@ -1876,7 +1882,8 @@
     (call $span (i32.load offset=8 (local.get $node)) (i32.load (local.get $node)) (call $width (local.get $node)))
     (call $put (i32.const 55095))
     (call $string (local.get $ty_start) (local.get $ty_size))
-    (call $put (i32.const 55047)))
+    (call $put (i32.const 55047))
+    (if (global.get $edit_end) (then (call $bind_edit (i32.load offset=8 (local.get $node)) (i32.load (local.get $node)) (call $width (local.get $node))))))
 
   ;; Arguments use parameter order. A draft can have more arguments
   ;; than its signature, in which case there is no declared type.
@@ -2067,7 +2074,8 @@
     (call $span (global.get $row) (local.get $value) (i32.sub (local.get $end) (local.get $value)))
     (call $put (i32.const 55095))
     (call $string (global.get $ty) (i32.sub (global.get $ty_end) (global.get $ty)))
-    (call $put (i32.const 55047)))
+    (call $put (i32.const 55047))
+    (if (global.get $edit_end) (then (call $bind_edit (global.get $row) (local.get $value) (i32.sub (local.get $end) (local.get $value))))))
 
   ;; Collect warnings after rendering all symbols. The lint pass may now
   ;; reuse the symbol arena for locals, as in the text renderer.
@@ -4150,6 +4158,375 @@
       (then (call $expansion_error))
       (else (call $expansion_report))))
 
+  ;; Patch records occupy the first 16 KiB of the report arena. Each
+  ;; 64-byte slot owns slices for id, old, value, then field metadata.
+  ;; The decoded request survives loading the source into pages 1..64.
+  (data (i32.const 62300) "patch-plan\00")
+  (data (i32.const 62320) "Invalid patch JSON.\0a\00")
+  (data (i32.const 62350) "revision\00")
+  (data (i32.const 62360) "edits\00")
+  (data (i32.const 62370) "id\00")
+  (data (i32.const 62380) "old\00")
+  (data (i32.const 62390) "value\00")
+  (data (i32.const 62400) "STALE_REVISION\0a\00")
+  (data (i32.const 62420) "STALE_VALUE\0a\00")
+  (data (i32.const 62440) "unknown field\0a\00")
+  (data (i32.const 62460) "ambiguous field\0a\00")
+  (data (i32.const 62480) "expected 1..256 edits\0a\00")
+  (data (i32.const 62510) "overlapping edits\0a\00")
+  (data (i32.const 62540) "\22\5c/bfnrt\22\5c/\08\0c\0a\0d\09")
+  (global $edit_base i32 (i32.const 12582912))
+  (global $edit_end (mut i32) (i32.const 0))
+  (global $edit_revision (mut i32) (i32.const 0))
+  (global $field_start (mut i32) (i32.const 0))
+
+  ;; Consume only JSON whitespace. The caller checks the next delimiter.
+  (func $json_space
+    (loop $more
+      (if (call $space (call $peek))
+        (then (drop (call $take)) (br $more)))))
+
+  ;; Reject unexpected punctuation and premature EOF.
+  (func $punct (param $byte i32)
+    (call $json_space)
+    (call $reject (i32.ne (call $take) (local.get $byte)) (i32.const 62320)))
+
+  ;; JSON uses exactly four hexadecimal digits per UTF-16 code unit.
+  (func $code_unit (result i32) (local $i i32) (local $n i32)
+    (loop $more
+      (local.set $n (i32.or (i32.shl (local.get $n) (i32.const 4)) (call $hex (call $take))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $more (i32.lt_u (local.get $i) (i32.const 4))))
+    local.get $n)
+
+  ;; Combine a surrogate pair before emitting a single Unicode scalar.
+  (func $json_escape (param $out i32) (result i32) (local $c i32) (local $low i32) (local $i i32)
+    (local.set $c (call $take))
+    (if (i32.eq (local.get $c) (i32.const 117))
+      (then
+        (local.set $c (call $code_unit))
+        (if (i32.lt_u (i32.sub (local.get $c) (i32.const 55296)) (i32.const 1024))
+          (then
+            (call $reject (i32.ne (call $take) (i32.const 92)) (i32.const 62320))
+            (call $reject (i32.ne (call $take) (i32.const 117)) (i32.const 62320))
+            (local.set $low (i32.sub (call $code_unit) (i32.const 56320)))
+            (call $reject (i32.ge_u (local.get $low) (i32.const 1024)) (i32.const 62320))
+            (local.set $c (i32.add (i32.shl (i32.sub (local.get $c) (i32.const 55232)) (i32.const 10)) (local.get $low)))))
+        (return (call $encode_scalar (local.get $out) (local.get $c)))))
+    (loop $more
+      (call $reject (i32.ge_u (local.get $i) (i32.const 8)) (i32.const 62320))
+      (if (i32.ne (local.get $c) (i32.load8_u offset=62540 (local.get $i)))
+        (then
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $more))))
+    (i32.store8 (local.get $out) (i32.load8_u offset=62548 (local.get $i)))
+    i32.const 1)
+
+  ;; Decode in place. Escapes always shrink, so writes cannot clobber
+  ;; unread input. String lengths include embedded zero bytes.
+  (func $json_slice (result i32) (local $start i32) (local $out i32) (local $c i32)
+    (call $punct (i32.const 34))
+    (local.set $start (global.get $cursor))
+    (local.set $out (local.get $start))
+    (block $done
+      (loop $more
+        (local.set $c (call $take))
+        (br_if $done (i32.eq (local.get $c) (i32.const 34)))
+        (call $reject (i32.lt_u (local.get $c) (i32.const 32)) (i32.const 62320))
+        (if (i32.eq (local.get $c) (i32.const 92))
+          (then (local.set $out (i32.add (local.get $out) (call $json_escape (local.get $out)))))
+          (else
+            (i32.store8 (local.get $out) (local.get $c))
+            (local.set $out (i32.add (local.get $out) (i32.const 1)))))
+        (br $more)))
+    (global.set $slice_end (local.get $out))
+    local.get $start)
+  (global $slice_end (mut i32) (i32.const 0))
+
+  ;; Keys may be escaped or reordered. Reject duplicate and unknown keys.
+  (func $edit_member (param $record i32) (local $key i32) (local $slot i32) (local $p i32)
+    (local.set $key (call $json_slice))
+    (if (call $matches (local.get $key) (global.get $slice_end) (i32.const 62370))
+      (then (local.set $slot (local.get $record))))
+    (if (call $matches (local.get $key) (global.get $slice_end) (i32.const 62380))
+      (then (local.set $slot (i32.add (local.get $record) (i32.const 8)))))
+    (if (call $matches (local.get $key) (global.get $slice_end) (i32.const 62390))
+      (then (local.set $slot (i32.add (local.get $record) (i32.const 16)))))
+    (call $reject (i32.eqz (local.get $slot)) (i32.const 62320))
+    (call $reject (i32.load (local.get $slot)) (i32.const 62320))
+    (call $punct (i32.const 58))
+    (local.set $p (call $json_slice))
+    (i32.store (local.get $slot) (global.get $write_at))
+    (if (i32.eq (local.get $slot) (local.get $record))
+      (then (call $string (local.get $p) (i32.sub (global.get $slice_end) (local.get $p))))
+      (else (call $raw (local.get $p) (i32.sub (global.get $slice_end) (local.get $p)))))
+    (i32.store offset=4 (local.get $slot) (i32.sub (global.get $write_at) (i32.load (local.get $slot)))))
+
+  ;; Require exactly three members per edit and a nonempty bounded list.
+  (func $edit_list
+    (call $punct (i32.const 91))
+    (call $json_space)
+    (call $reject (i32.eq (call $peek) (i32.const 93)) (i32.const 62480))
+    (loop $more
+      (call $reject (i32.ge_u (global.get $edit_end) (i32.const 12599296)) (i32.const 62480))
+      (call $punct (i32.const 123))
+      (call $edit_member (global.get $edit_end))
+      (call $punct (i32.const 44))
+      (call $edit_member (global.get $edit_end))
+      (call $punct (i32.const 44))
+      (call $edit_member (global.get $edit_end))
+      (call $punct (i32.const 125))
+      (global.set $edit_end (i32.add (global.get $edit_end) (i32.const 64)))
+      (call $json_space)
+      (if (i32.eq (call $peek) (i32.const 44)) (then (drop (call $take)) (br $more))))
+    (call $punct (i32.const 93)))
+
+  ;; Preserve the revision independently of member order.
+  (func $patch_member (local $key i32) (local $p i32)
+    (local.set $key (call $json_slice))
+    (call $punct (i32.const 58))
+    (if (call $matches (local.get $key) (global.get $slice_end) (i32.const 62350))
+      (then
+        (call $reject (global.get $edit_revision) (i32.const 62320))
+        (local.set $p (call $json_slice))
+        (call $reject (i32.ne (i32.sub (global.get $slice_end) (local.get $p)) (i32.const 64)) (i32.const 62400))
+        (global.set $edit_revision (global.get $write_at))
+        (call $raw (local.get $p) (i32.const 64)))
+      (else
+        (call $reject (i32.eqz (call $matches (local.get $key) (global.get $slice_end) (i32.const 62360))) (i32.const 62320))
+        (call $reject (i32.ne (global.get $edit_end) (global.get $edit_base)) (i32.const 62320))
+        (call $edit_list))))
+
+  ;; Match the complete quoted ID from the query encoder, including the
+  ;; closing quote. Store original spans, never caller-provided offsets.
+  (func $bind_edit (param $row i32) (param $start i32) (param $size i32) (local $r i32) (local $n i32) (local $id i32)
+    (local.set $id (i32.add (global.get $field_start) (i32.const 6)))
+    (local.set $r (global.get $edit_base))
+    (loop $more
+      (local.set $n (i32.load offset=4 (local.get $r)))
+      (if (i32.le_u (local.get $n) (i32.sub (global.get $write_at) (local.get $id)))
+        (then
+          (if (call $equal (local.get $id) (i32.load (local.get $r)) (local.get $n))
+            (then
+              (call $reject (i32.load offset=24 (local.get $r)) (i32.const 62460))
+              (i32.store offset=24 (local.get $r) (local.get $start))
+              (i32.store offset=28 (local.get $r) (local.get $size))
+              (if (global.get $edit_verify)
+                (then
+                  (call $reject (i32.ne (global.get $edit_kind) (i32.load offset=32 (local.get $r))) (i32.const 62700))
+                  (call $reject (i32.ne (local.get $size) (i32.load offset=20 (local.get $r))) (i32.const 62700))
+                  (call $reject (i32.eqz (call $equal (local.get $start) (i32.load offset=16 (local.get $r)) (local.get $size))) (i32.const 62700))))
+              (i32.store offset=32 (local.get $r) (global.get $edit_kind))
+              (i32.store offset=36 (local.get $r) (local.get $row))))))
+      (local.set $r (i32.add (local.get $r) (i32.const 64)))
+      (br_if $more (i32.lt_u (local.get $r) (global.get $edit_end)))))
+
+  ;; Check every precondition before releasing even the first field.
+  (func $check_edit (param $r i32) (local $p i32) (local $start i32) (local $size i32)
+    (local.set $start (i32.load offset=24 (local.get $r)))
+    (local.set $size (i32.load offset=28 (local.get $r)))
+    (call $reject (i32.eqz (local.get $start)) (i32.const 62440))
+    (call $reject (i32.ne (local.get $size) (i32.load offset=12 (local.get $r))) (i32.const 62420))
+    (call $reject (i32.eqz (call $equal (local.get $start) (i32.load offset=8 (local.get $r)) (local.get $size))) (i32.const 62420))
+    (local.set $p (global.get $edit_base))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (local.get $r))
+        (then
+          (call $reject (i32.eq (local.get $start) (i32.load offset=24 (local.get $p))) (i32.const 62510))
+          (local.set $p (i32.add (local.get $p) (i32.const 64)))
+          (br $more)))))
+
+  (data (i32.const 62600) "invalid field value\0a\00")
+  (data (i32.const 62630) "comment boundary in edit\0a\00")
+  (data (i32.const 62660) "expected a single numeric literal\0a\00")
+  (data (i32.const 62700) "field changed structure\0a\00")
+  (data (i32.const 62730) "invalid documentation after edit\0a\00")
+  (data (i32.const 62780) "code \00doc \00test \00")
+  (data (i32.const 62800) "\0a- \00\0a+ \00")
+  (data (i32.const 62810) "{\22code\22:[\00")
+  (data (i32.const 62830) "],\22doc\22:[\00")
+  (data (i32.const 62850) "],\22test\22:[\00")
+  (data (i32.const 62870) "{\22id\22:\00")
+  (data (i32.const 62880) ",\22old\22:\00")
+  (data (i32.const 62890) ",\22value\22:\00")
+  (data (i32.const 62910) "],\22revision\22:\00")
+  (data (i32.const 62930) ",\22next\22:\00")
+  (data (i32.const 62950) "}\0a\00")
+  (data (i32.const 62960) "--json\00")
+  (global $edit_kind (mut i32) (i32.const 0))
+  (global $edit_json (mut i32) (i32.const 0))
+  (global $edit_head (mut i32) (i32.const 0))
+  (global $edit_verify (mut i32) (i32.const 0))
+
+  ;; Keep each operand a single token. The compiler checks numeric
+  ;; grammar and range in context before either preview or publication.
+  (func $check_value (param $r i32) (local $p i32) (local $end i32) (local $doc i32) (local $c i32)
+    (local.set $p (i32.load offset=16 (local.get $r)))
+    (local.set $end (i32.add (local.get $p) (i32.load offset=20 (local.get $r))))
+    (local.set $doc (i32.eq (i32.load offset=32 (local.get $r)) (i32.const 55231)))
+    (call $reject (i32.gt_u (i32.load offset=20 (local.get $r)) (i32.const 65536)) (i32.const 62600))
+    (call $reject (i32.and (i32.eqz (local.get $doc)) (i32.eq (local.get $p) (local.get $end))) (i32.const 62660))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (local.get $end))
+        (then
+          (local.set $c (i32.load8_u (local.get $p)))
+          (call $reject (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))) (i32.const 62600))
+          (if (local.get $doc)
+            (then
+              (if (i32.lt_u (i32.add (local.get $p) (i32.const 1)) (local.get $end))
+                (then
+                  (local.set $c (i32.load16_u (local.get $p)))
+                  (call $reject (i32.or (i32.eq (local.get $c) (i32.const 0x3b28))
+                      (i32.eq (local.get $c) (i32.const 0x293b))) (i32.const 62630)))))
+            (else
+              (call $reject (i32.eqz (i32.or
+                    (i32.or (i32.le_u (i32.sub (local.get $c) (i32.const 48)) (i32.const 10))
+                      (i32.lt_u (i32.sub (i32.or (local.get $c) (i32.const 32)) (i32.const 97)) (i32.const 26)))
+                    (i32.or (i32.eq (local.get $c) (i32.const 95))
+                      (i32.or (i32.eq (local.get $c) (i32.const 43))
+                        (i32.le_u (i32.sub (local.get $c) (i32.const 45)) (i32.const 1)))))) (i32.const 62660))))
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (br $more)))))
+
+  ;; Preserve request order in the record table for diff output. Use
+  ;; the next pointer at +40 only for reconstructing the file in order.
+  (func $order_edit (param $r i32) (local $next i32) (local $previous i32)
+    (local.set $next (global.get $edit_head))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $next)))
+        (br_if $done (i32.gt_u (i32.load offset=24 (local.get $next)) (i32.load offset=24 (local.get $r))))
+        (local.set $previous (local.get $next))
+        (local.set $next (i32.load offset=40 (local.get $next)))
+        (br $more)))
+    (i32.store offset=40 (local.get $r) (local.get $next))
+    (if (local.get $previous)
+      (then (i32.store offset=40 (local.get $previous) (local.get $r)))
+      (else (global.set $edit_head (local.get $r)))))
+
+  ;; Reconstruct from the original once. Never modify the open file.
+  (func $candidate (local $r i32) (local $pos i32) (local $start i32)
+    (local.set $pos (global.get $input))
+    (local.set $r (global.get $edit_head))
+    (loop $more
+      (local.set $start (i32.load offset=24 (local.get $r)))
+      (call $reject (i32.lt_u (local.get $start) (local.get $pos)) (i32.const 62510))
+      (call $raw (local.get $pos) (i32.sub (local.get $start) (local.get $pos)))
+      (if (i32.and (i32.eqz (i32.load offset=28 (local.get $r))) (i32.ne (i32.load offset=20 (local.get $r)) (i32.const 0)))
+        (then
+          (if (i32.eqz (call $space (i32.load8_u (i32.sub (local.get $start) (i32.const 1)))))
+            (then (call $put (i32.const 5280))))))
+      (call $raw (i32.load offset=16 (local.get $r)) (i32.load offset=20 (local.get $r)))
+      (local.set $pos (i32.add (local.get $start) (i32.load offset=28 (local.get $r))))
+      (i32.store offset=24 (local.get $r) (i32.const 0))
+      (local.set $r (i32.load offset=40 (local.get $r)))
+      (br_if $more (local.get $r)))
+    (call $raw (local.get $pos) (i32.sub (global.get $end) (local.get $pos))))
+
+  ;; Render spans before replacing the original source arena.
+  (func $changes (param $kind i32) (param $label i32) (param $key i32) (local $r i32) (local $comma i32)
+    (if (global.get $edit_json) (then (call $put (local.get $key))))
+    (local.set $r (global.get $edit_base))
+    (loop $more
+      (if (i32.eq (i32.load offset=32 (local.get $r)) (local.get $kind))
+        (then
+          (if (global.get $edit_json)
+            (then
+              (if (local.get $comma) (then (call $put (i32.const 55069))))
+              (local.set $comma (i32.const 1))
+              (call $put (i32.const 62870)))
+            (else (call $put (local.get $label))))
+          (call $raw (i32.load (local.get $r)) (i32.load offset=4 (local.get $r)))
+          (call $put (select (i32.const 62880) (i32.const 62800) (global.get $edit_json)))
+          (call $string (i32.load offset=8 (local.get $r)) (i32.load offset=12 (local.get $r)))
+          (call $put (select (i32.const 62890) (i32.const 62804) (global.get $edit_json)))
+          (call $string (i32.load offset=16 (local.get $r)) (i32.load offset=20 (local.get $r)))
+          (if (global.get $edit_json)
+            (then
+              (call $put (i32.const 55086))
+              (call $span (i32.load offset=36 (local.get $r)) (i32.load offset=24 (local.get $r)) (i32.load offset=28 (local.get $r)))
+              (call $put (i32.const 55047)))
+            (else (call $put (i32.const 4902))))))
+      (local.set $r (i32.add (local.get $r) (i32.const 64)))
+      (br_if $more (i32.lt_u (local.get $r) (global.get $edit_end)))))
+
+  ;; Parse and index the same way before and after the edit.
+  (func $patch_index
+    (global.set $json (i32.const 1))
+    (global.set $query (i32.const 1))
+    (call $scan)
+    (global.set $aliases (i32.or (call $child (global.get $output) (i32.const 5120))
+        (call $child (global.get $output) (i32.const 5130))))
+    (call $collect)
+    (call $json_symbols (i32.const 0)))
+
+  ;; Check every updated field again, then return a JSON-quoted candidate
+  ;; line and a diff. The host must compile before releasing either.
+  (func $patch_result (param $scratch i32) (local $diff i32) (local $start i32) (local $n i32) (local $r i32)
+    (global.set $write_at (local.get $scratch))
+    (call $changes (i32.const 55184) (i32.const 62780) (i32.const 62810))
+    (call $changes (i32.const 55231) (i32.const 62786) (i32.const 62830))
+    (call $changes (i32.const 55109) (i32.const 62791) (i32.const 62850))
+    (local.set $diff (global.get $write_at))
+    (local.set $start (global.get $write_at))
+    (call $candidate)
+    (local.set $n (i32.sub (global.get $write_at) (local.get $start)))
+    (call $reset_doc_index)
+    (memory.copy (global.get $input) (local.get $start) (local.get $n))
+    (global.set $end (i32.add (global.get $input) (local.get $n)))
+    (global.set $edit_verify (i32.const 1))
+    (global.set $write_at (local.get $diff))
+    (call $patch_index)
+    (call $document_symbols (i32.const 1))
+    (call $reject (global.get $warnings) (i32.const 62730))
+    (local.set $r (global.get $edit_base))
+    (loop $check
+      (call $reject (i32.eqz (i32.load offset=24 (local.get $r))) (i32.const 62700))
+      (local.set $r (i32.add (local.get $r) (i32.const 64)))
+      (br_if $check (i32.lt_u (local.get $r) (global.get $edit_end))))
+    (global.set $write_at (local.get $diff))
+    (if (global.get $edit_json)
+      (then
+        (call $put (i32.const 62910))
+        (call $string (global.get $edit_revision) (i32.const 64))
+        (call $put (i32.const 62930))
+        (call $digest (global.get $input) (local.get $n) (i32.const 50900))
+        (call $string (i32.const 50900) (i32.const 64))
+        (call $put (i32.const 62950))))
+    (local.set $start (global.get $write_at))
+    (call $string (global.get $input) (local.get $n))
+    (call $put (i32.const 4902))
+    (call $text (local.get $start) (global.get $write_at))
+    (call $text (local.get $scratch) (local.get $start)))
+
+  ;; Resolve every request against one immutable revision before editing.
+  (func $patch_plan (param $file i32) (param $request i32) (local $r i32)
+    (call $read_text (local.get $request))
+    (global.set $edit_end (global.get $edit_base))
+    (global.set $write_at (i32.const 12599296))
+    (call $punct (i32.const 123))
+    (call $patch_member)
+    (call $punct (i32.const 44))
+    (call $patch_member)
+    (call $punct (i32.const 125))
+    (call $json_space)
+    (call $reject (i32.ne (global.get $cursor) (global.get $end)) (i32.const 62320))
+    (call $reset_doc_index)
+    (call $read_text (local.get $file))
+    (call $digest (global.get $input) (i32.sub (global.get $end) (global.get $input)) (i32.const 50900))
+    (memory.fill (global.get $end) (i32.const 0) (i32.const 72))
+    (call $reject (i32.eqz (call $equal (global.get $edit_revision) (i32.const 50900) (i32.const 64))) (i32.const 62400))
+    (global.set $report_start (global.get $write_at))
+    (call $patch_index)
+    (local.set $r (global.get $edit_base))
+    (loop $check
+      (call $check_edit (local.get $r))
+      (call $check_value (local.get $r))
+      (call $order_edit (local.get $r))
+      (local.set $r (i32.add (local.get $r) (i32.const 64)))
+      (br_if $check (i32.lt_u (local.get $r) (global.get $edit_end))))
+    (call $patch_result (global.get $report_start)))
+
   ;; The host normalizes the source path. Options occupy the remaining
   ;; argument slots. Duplicate and incompatible options fail before I/O.
   (func (export "_start") (local $count i32) (local $i i32) (local $arg i32)
@@ -4159,6 +4536,15 @@
     (call $reject (i32.gt_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 7)) (i32.const 4300))
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 62300))
+      (then
+        (call $reject (i32.gt_u (i32.sub (local.get $count) (i32.const 4)) (i32.const 1)) (i32.const 4300))
+        (if (i32.eq (local.get $count) (i32.const 5))
+          (then
+            (global.set $edit_json (call $option (i32.load (i32.const 272)) (i32.const 62960)))
+            (call $reject (i32.eqz (global.get $edit_json)) (i32.const 4300))))
+        (call $patch_plan (i32.load (i32.const 264)) (i32.load (i32.const 268)))
+        (return)))
     (global.set $path (i32.load (i32.const 264)))
     (if (i32.or (call $option (i32.load (i32.const 260)) (i32.const 62040))
         (i32.or (call $option (i32.load (i32.const 260)) (i32.const 62130))

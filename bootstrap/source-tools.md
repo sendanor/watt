@@ -104,6 +104,16 @@ The program returns 3. The selector finds the right operand of the addition. It 
 
 The JSON response supplies the revision, field ID, value, type and span. The revision is the SHA-256 digest of the original UTF-8 bytes. Spans use zero-based byte offsets with an exclusive end and one-based lines and Unicode character columns. Resolve the ID again on each new revision.
 
+In the virtual shell or Studio, save the JSON below as `edit.patch.json` beside a copy of [main.wat](../examples/source/main.wat). In Studio use **New file** and replace the empty patch template. Check the revision with `query main.wat` if you copied the source manually. A trailing newline changes the digest.
+
+```sh
+patch main.wat edit.patch.json
+patch main.wat edit.patch.json --json
+patch main.wat edit.patch.json --write
+```
+
+The WATT tool reads saved inputs, resolves fields in the original revision, rebuilds the source in byte order and checks the updated fields. It compiles the result on a temporary disk. Only the last command updates the source. The virtual shell uses the current mount as its import boundary. Studio accepts editable request files ending in `.patch.json`. The WATT report arena holds up to 4 MiB including the request records, temporary field index and output. Smaller host limits still apply.
+
 To apply an edit with the native CLI, use the unchanged example and save this patch as `target/edit.json`.
 
 ```json
