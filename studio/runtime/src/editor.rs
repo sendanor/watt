@@ -41,9 +41,9 @@ struct Scope {
 
 impl Scope {
     fn query(&mut self, selector: Option<&str>) -> Result<Vec<u8>> {
-        self.source("query", selector)
+        self.source("query", selector.map(|key| ("--select", key)))
     }
-    fn source(&mut self, verb: &str, selector: Option<&str>) -> Result<Vec<u8>> {
+    fn source(&mut self, verb: &str, selector: Option<(&str, &str)>) -> Result<Vec<u8>> {
         // Role 2 is the existing read-only source tool. It cannot invoke
         // another editor. Each query receives one file and no output grants.
         let mut frame = Vec::new();
@@ -56,8 +56,8 @@ impl Scope {
         push(b"source.wasm");
         push(verb.as_bytes());
         push(self.path.as_bytes());
-        if let Some(key) = selector {
-            push(b"--select");
+        if let Some((option, key)) = selector {
+            push(option.as_bytes());
             push(key.as_bytes());
         }
         push(self.path.as_bytes());

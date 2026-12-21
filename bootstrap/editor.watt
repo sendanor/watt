@@ -9,6 +9,7 @@
   (export "replace" (func $replace))
   (export "release" (func $release))
   (export "finish" (func $finish))
+  (export "cursor" (func $cursor))
   (export "route" (func $route))
 
   ;; LSP and field editing use separate instances. The transport copies the
@@ -18,7 +19,7 @@
   (global $shutdown (mut i32) (i32.const 0))
   (data (i32.const 8192)
     "initialize\00shutdown\00exit\00textDocument/didOpen\00textDocument/didChange\00"
-    "textDocument/didClose\00textDocument/documentSymbol\00watt/query\00textDocument/formatting\00\00")
+    "textDocument/didClose\00textDocument/documentSymbol\00watt/query\00textDocument/formatting\00textDocument/hover\00\00")
 
   ;; Compare length and bytes so an embedded NUL cannot terminate a method.
   (func $method (param $size i32) (result i32)
@@ -66,6 +67,31 @@
     (if (i32.le_u (i32.sub (local.get $op) (i32.const 1)) (i32.const 1)) (then (return (local.get $op))))
     (if (i32.eqz (i32.and (local.get $flags) (i32.const 2))) (then (return (i32.const -5))))
     (select (local.get $op) (i32.const -6) (local.get $op)))
+
+  ;; Convert a zero-based LSP UTF-16 position to the one-based query
+  ;; byte position. The adapter stages valid UTF-8 at 196608. A cursor
+  ;; inside a surrogate pair belongs to the same scalar as its first unit.
+  (func $cursor (param $size i32) (param $line i32) (param $column i32) (result i32)
+    (local $i i32) (local $c i32) (local $units i32)
+    (call $require (i32.le_u (local.get $size) (i32.const 8388608)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $i) (local.get $size)))
+        (local.set $c (i32.load8_u offset=196608 (local.get $i)))
+        (if (local.get $line)
+          (then
+            (if (i32.eq (local.get $c) (i32.const 10))
+              (then (local.set $line (i32.sub (local.get $line) (i32.const 1))))))
+          (else
+            (br_if $done (i32.eq (local.get $c) (i32.const 10)))
+            (if (i32.ne (i32.and (local.get $c) (i32.const 192)) (i32.const 128))
+              (then
+                (local.set $units (i32.add (i32.const 1) (i32.ge_u (local.get $c) (i32.const 240))))
+                (br_if $done (i32.lt_u (local.get $column) (local.get $units)))
+                (local.set $column (i32.sub (local.get $column) (local.get $units)))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more)))
+    (i32.add (local.get $i) (i32.const 1)))
 
   ;; Page zero holds handles and proposal pointers. The adapter stages an
   ;; ID at 65536 and a value at 131072. The remaining two 4 MiB arenas

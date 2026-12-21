@@ -85,6 +85,48 @@ fn diagnostics(scope: &mut Scope, text: &str) -> Vec<Value> {
     out
 }
 
+// WATT selects at most one function. Marshal its effective signature
+// and documentation in the same plaintext layout as the native server.
+#[derive(serde::Deserialize)]
+struct Hover {
+    symbols: Vec<Function>,
+}
+#[derive(serde::Deserialize)]
+struct Function {
+    name: String,
+    params: Vec<(String, String)>,
+    results: Vec<String>,
+    fields: Vec<Field>,
+}
+#[derive(serde::Deserialize)]
+struct Field {
+    kind: String,
+    value: String,
+}
+
+fn hover(scope: &mut Scope, text: &str, offset: u32) -> Result<Value> {
+    scope.text = text.as_bytes().to_vec();
+    let data = scope.source("query", Some(("--hover", &offset.to_string())))?;
+    let view: Hover = serde_json::from_slice(&data)
+        .ok()
+        .ok_or(fault("invalid hover result"))?;
+    let [symbol] = view.symbols.as_slice() else {
+        return Ok(Value::Null);
+    };
+    let docs = symbol
+        .fields
+        .iter()
+        .filter(|f| f.kind == "doc")
+        .map(|f| f.value.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let value = format!(
+        "{} {:?} -> {:?}\n{docs}",
+        symbol.name, symbol.params, symbol.results
+    );
+    Ok(json!({"contents":{"kind":"plaintext","value":value}}))
+}
+
 pub(super) fn serve(
     engine: &Engine,
     driver: &[u8],
@@ -98,6 +140,7 @@ pub(super) fn serve(
         .get_memory(&mut store, "memory")
         .ok_or(fault("missing LSP memory"))?;
     let route = instance.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
+    let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
     let mut docs = BTreeMap::<String, (i64, String)>::new();
     while let Some(req) = read_frame(&mut input)? {
         let method = req["method"].as_str().unwrap_or_default();
@@ -144,7 +187,7 @@ pub(super) fn serve(
             -4 => error(-32602, "expected a full document"),
             -5 => error(-32602, "document not open"),
             1 => result(
-                json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true}}),
+                json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true,"hoverProvider":true}}),
             ),
             2 => result(Value::Null),
             4..=6 => {
@@ -171,6 +214,27 @@ pub(super) fn serve(
                     diagnostics(&mut scope, text)
                 };
                 json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
+            }
+            10 => {
+                let text = &old.ok_or(fault("missing document"))?.1;
+                let pos = &params["position"];
+                match (pos["line"].as_u64(), pos["character"].as_u64()) {
+                    (Some(line), Some(col)) => {
+                        memory.write(&mut store, 196608, text.as_bytes())?;
+                        let coords = (
+                            text.len() as u32,
+                            u32::try_from(line).unwrap_or(u32::MAX),
+                            u32::try_from(col).unwrap_or(u32::MAX),
+                        );
+                        let offset = cursor.call(&mut store, coords)?;
+                        match hover(&mut scope, text, offset) {
+                            Ok(value) => result(value),
+                            Err(_) => error(-32602, "invalid source"),
+                        }
+                    }
+                    (None, _) => error(-32602, "missing line"),
+                    _ => error(-32602, "missing character"),
+                }
             }
             7..=9 => {
                 let text = &old.ok_or(fault("missing document"))?.1;

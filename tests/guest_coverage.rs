@@ -1648,6 +1648,22 @@ i32.add))"#
             for code in ["REDUNDANT_ADD_ZERO", "MISSING_DOC", "NO_INLINE_TEST"] {
                 assert_eq!(text.matches(code).count(), 1, "{text}");
             }
+            let calls = "(module (import \"m\" \"f\" (func $a)) (func $b call $a return_call 0x0 ref.func 0_0 call $missing call 99999))";
+            fs::write(&file, calls)?;
+            for (token, name) in [
+                ("module", None),
+                ("$a", Some("a")),
+                ("0x0", Some("a")),
+                ("0_0", Some("a")),
+                ("$b", Some("b")),
+                ("$missing", None),
+                ("99999", None),
+            ] {
+                let at = (calls.rfind(token).unwrap() + 1).to_string();
+                let bytes = run(&["query", "example", "--hover", &at], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(view["symbols"][0]["name"].as_str(), name, "{token}: {view}");
+            }
             let sum = r#"(module (func $f (export "sum") (param i32) (result i32) nop (i32.add (local.get 0) (i32.const 2))))"#;
             let select = r#"(select (; target ;) (export "sum") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"#;
             fs::write(&file, sum)?;
@@ -1985,6 +2001,11 @@ fn editor_source_lines() -> Result<()> {
         let replace = driver.get_typed_func::<(u32, u32), ()>(&mut store, "replace")?;
         let release = driver.get_typed_func::<u32, ()>(&mut store, "release")?;
         let finish = driver.get_typed_func::<(), u32>(&mut store, "finish")?;
+        let cursor = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
+        mem.write(&mut store, 196608, "x\n🎵λ\n".as_bytes())?;
+        for (line, col, expected) in [(0, 0, 1), (1, 1, 3), (1, 2, 7), (1, 9, 9), (3, 0, 10)] {
+            assert_eq!(cursor.call(&mut store, (9, line, col))?, expected);
+        }
         let route = driver.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
         for (method, flags, expected) in [
             ("initialize", 1, 1),

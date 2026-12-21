@@ -2150,6 +2150,61 @@
     (call $filename)
     (call $put (i32.const 55076)))
 
+  ;; Internal query mode. The transport supplies a one-based UTF-8 byte
+  ;; position. Resolve call operands before the enclosing declaration.
+  (data (i32.const 63000) "--hover\00call\00return_call\00ref.func\00")
+  (global $hover (mut i32) (i32.const 0))
+
+  ;; Syntax records skip comments and preserve quoted strings as atoms.
+  (func $hover_reference (param $at i32) (result i32) (local $p i32) (local $prev i32)
+    (local.set $p (call $next (global.get $output)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (global.get $free)))
+        (br_if $done (i32.gt_u (i32.load (local.get $p)) (local.get $at)))
+        (local.set $prev (i32.sub (local.get $p) (i32.const 16)))
+        (if (i32.and (i32.ne (call $initial (local.get $p)) (i32.const 40))
+            (i32.lt_u (i32.sub (local.get $at) (i32.load (local.get $p))) (i32.load offset=4 (local.get $p))))
+          (then
+            (if (i32.or (call $is (local.get $prev) (i32.const 63008))
+                (i32.or (call $is (local.get $prev) (i32.const 63013)) (call $is (local.get $prev) (i32.const 63025))))
+              (then (return (local.get $p))))
+            (br $done)))
+        (local.set $p (call $next (local.get $p)))
+        (br $more)))
+    i32.const 0)
+
+  ;; Numeric references use the import-aware function table. Templates
+  ;; have source spans but no function index until specialization.
+  (func $hover_symbol (result i32) (local $at i32) (local $ref i32)
+    (local $s i32) (local $f i32) (local $n i32)
+    (global.set $cursor (global.get $filter))
+    (local.set $at (i32.add (i32.const 65535) (call $line_number)))
+    (local.set $ref (call $hover_reference (local.get $at)))
+    (if (local.get $ref)
+      (then
+        (if (i32.ne (call $initial (local.get $ref)) (i32.const 36))
+          (then
+            (local.set $n (call $index (local.get $ref)))
+            (if (i32.ge_u (local.get $n) (i32.const 32768)) (then (return (i32.const 0))))
+            (return (i32.load offset=10616832 (i32.mul (local.get $n) (i32.const 4))))))))
+    (local.set $s (global.get $slots))
+    (loop $more
+      (if (i32.lt_u (local.get $s) (global.get $symbols))
+        (then
+          (local.set $f (i32.load offset=12 (local.get $s)))
+          (if (local.get $ref)
+            (then
+              (local.set $n (i32.add (local.get $f) (i32.const 32)))
+              (if (i32.and (i32.lt_u (local.get $n) (call $after (local.get $f))) (call $same_name (local.get $n) (local.get $ref)))
+                (then (return (local.get $s)))))
+            (else
+              (if (i32.lt_u (i32.sub (local.get $at) (i32.load (local.get $f))) (call $width (local.get $f)))
+                (then (return (local.get $s))))))
+          (local.set $s (i32.add (local.get $s) (i32.const 32)))
+          (br $more))))
+    i32.const 0)
+
   ;; Resolve a symbol exactly once. A dollar prefix applies only to
   ;; identifiers, while public names may themselves begin with a dollar.
   (func $choose (param $s i32) (local $saved i32)
@@ -2465,7 +2520,9 @@
   ;; original bytes. Padding lives in the lookahead page after the input.
   (func $snapshot (local $id i32)
     (if (i32.eqz (global.get $external)) (then (call $collect)))
-    (if (global.get $filter)
+    (if (global.get $hover)
+      (then (global.set $selected (call $hover_symbol))))
+    (if (i32.and (i32.ne (global.get $filter) (i32.const 0)) (i32.eqz (global.get $hover)))
       (then
         (call $json_symbols (i32.const 1))
         (call $reject (i32.eqz (global.get $selected)) (i32.const 55586))))
@@ -4651,7 +4708,8 @@
                   (global.set $external (i32.load offset=256 (i32.mul (local.get $i) (i32.const 4))))
                   (local.set $i (i32.add (local.get $i) (i32.const 1)))
                   (br $options)))
-              (if (call $option (local.get $arg) (i32.const 51010))
+              (if (call $option (local.get $arg) (i32.const 63000)) (then (global.set $hover (i32.const 1))))
+              (if (i32.or (global.get $hover) (call $option (local.get $arg) (i32.const 51010)))
                 (then
                   (call $reject (i32.or (i32.eqz (global.get $query)) (global.get $filter)) (i32.const 4300))
                   (call $reject (i32.ge_u (local.get $i) (local.get $count)) (i32.const 4300))

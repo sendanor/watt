@@ -80,7 +80,7 @@ Use `query main.watt --symbol square` to inspect the function’s signature, tes
 
 Use `patch main.watt edit.patch.json` to preview a [field edit](bootstrap/source-tools.md#preview-a-precise-change) in the CLI, virtual shell or Studio. Get the revision and field IDs from `query`. Add `--write` to save a checked edit, then run `test main.watt` to check its behavior.
 
-Run `lsp` in the virtual shell to inspect unsaved documents over standard input. Studio accepts a [framed session](bootstrap/source-tools.md#portable-language-server) in one shell request. Both support document symbols, formatting and `watt/query`. Use the native server for hover and checked patch previews.
+Run `lsp` in the virtual shell to inspect unsaved documents over standard input. Studio accepts a [framed session](bootstrap/source-tools.md#portable-language-server) in one shell request. Both support hover, document symbols, formatting and `watt/query`. Hover over a call target to see its signature and documentation. Use the native server for checked patch previews.
 
 To write a custom editor, start with [edit.watt](examples/source/edit.watt) and the [tool interface](bootstrap/source-tools.md#write-a-tool-in-watt). Editors can find a field by ID or by a unique `query --select` expression. In Studio or the virtual shell, preview changes with `tool edit.wasm main.wat`. Add `--write` to save a validated edit. Use `--disk demo.wdisk` to read both files and save changes inside a named disk.
 

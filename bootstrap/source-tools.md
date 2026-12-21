@@ -195,7 +195,9 @@ Discard the entire session on any trap. Field and replacement storage each have 
 
 Run `lsp` directly as a virtual shell command. Send JSON-RPC messages on standard input. In Studio, send a complete transcript as the shell request's `stdin` and read the framed replies from `output`. Each message starts with `Content-Length: N` followed by two CRLF pairs and exactly N bytes of UTF-8 JSON. The [shared transcript](../tests/lsp.json) contains the unframed requests in order.
 
-Both hosts support initialize, full document open/change/close, document symbols, formatting, `watt/query` with optional `select`, shutdown and exit. The WATT router ignores stale notifications and rejects stale requests. Send `shutdown` before `exit`. Each invocation starts empty and discards all open text on return. URIs identify buffers only. No path is read from disk. Diagnostics cover parsing and documentation. Use the native server for linked compilation, full lint diagnostics, hover and `watt/patch`.
+Both hosts support initialize, full document open/change/close, hover, document symbols, formatting, `watt/query` with optional `select`, shutdown and exit. The WATT router ignores stale notifications and rejects stale requests. Send `shutdown` before `exit`. Each invocation starts empty and discards all open text on return. URIs identify buffers only. No path is read from disk. Diagnostics cover parsing and documentation. Use the native server for linked compilation, full lint diagnostics and `watt/patch`.
+
+Send `textDocument/hover` with a zero-based line and UTF-16 character position. The WATT source tool resolves the operand of `call`, `return_call` or `ref.func` by identifier or function index. Other positions inside a function show the enclosing declaration. A missing target or a position outside any declaration returns `null`.
 
 ### Native language server
 

@@ -3961,7 +3961,9 @@ fn shared_lsp_session_is_ephemeral() {
     ));
     let native = parse(with_input(&p, &["lsp"], &input, 0));
     assert_eq!(out.len(), native.len(), "{out:?}");
-    for i in [1, 5, 6, 7, 8, 10, 11, 13, 14, 15] {
+    for i in [
+        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24,
+    ] {
         assert_eq!(out[i], native[i], "{i}");
     }
     assert_eq!(out[2]["params"]["diagnostics"][0]["code"], "INVALID_SOURCE");

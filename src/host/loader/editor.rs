@@ -35,14 +35,14 @@ struct Scope {
 
 impl Scope {
     fn query(&self, selector: Option<&str>) -> Result<Vec<u8>> {
-        self.source("query", selector)
+        self.source("query", selector.map(|key| ("--select", key)))
     }
-    fn source(&self, verb: &str, selector: Option<&str>) -> Result<Vec<u8>> {
+    fn source(&self, verb: &str, selector: Option<(&str, &str)>) -> Result<Vec<u8>> {
         let mut input = Disk::new(std::path::Path::new(""));
         input.insert(&self.path, self.text.clone())?;
         let mut args = vec![verb.to_string(), self.path.clone()];
-        if let Some(key) = selector {
-            args.extend(["--select".to_owned(), key.to_owned()]);
+        if let Some((option, key)) = selector {
+            args.extend([option.to_owned(), key.to_owned()]);
         }
         let (status, record) = source_record(Workspace::Scoped(input, &self.program, None), &args)?;
         ensure!(status == 0, "cannot inspect editor source");

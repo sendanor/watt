@@ -4204,6 +4204,11 @@ test("lsp replays framed messages without persisting documents", async () => {
   }
   assert.equal(replies[7].result[0].range.start.character, 15);
   assert.equal(replies[9].result.file, "untitled:λ");
+  assert.match(replies[15].result.contents.value, /^a .*Target[.]/s);
+  assert.deepEqual(replies[15].result, replies[16].result);
+  assert.match(replies[17].result.contents.value, /^b /);
+  assert.equal(replies[18].result, null);
+  assert.equal(replies[22].error.code, -32602);
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);
