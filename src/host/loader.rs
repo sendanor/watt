@@ -371,6 +371,32 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     // arguments belong to the child, except for the known tool ABIs.
     match (kind, args[0].as_str()) {
         (0, "tools.wasm") if args.len() >= 2 => {
+            if args[1] == "mount" {
+                ensure!(
+                    args.len() >= 4 && matches!(args[3].as_str(), "list" | "cat" | "snapshot"),
+                    "invalid disk read"
+                );
+                let root = local(&args[2])?;
+                let disk = if root.is_empty() && args[2] == "/home" {
+                    mount.disk.clone()
+                } else {
+                    mount.disk.scoped(&root)?
+                };
+                if args[3] == "cat" {
+                    let file = args.get_mut(4).context("missing disk file")?;
+                    *file = file.strip_prefix("/home/").unwrap_or(file).to_owned();
+                    ensure!(crate::disk::valid(file), "invalid disk file");
+                }
+                let workspace = Workspace::Scoped(disk, mount.disk.get("tools.wasm")?);
+                let (status, _) = execute(
+                    "tools.wasm".as_ref(),
+                    &args[3..],
+                    workspace,
+                    Role::Child,
+                    None,
+                )?;
+                return Ok(status.into());
+            }
             if args.get(1).is_some_and(|s| s == "ls") {
                 let dir = local(args.get(2).map_or(".", String::as_str))?;
                 ensure!(mount.disk.is_dir(&dir), "directory not found");

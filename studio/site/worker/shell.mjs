@@ -4,6 +4,7 @@ import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode
 import { snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
+import { readMount } from "./mount.mjs";
 import { benchmark } from "./benchmark.mjs";
 import { allowed, digest as diskDigest } from "./access.mjs";
 
@@ -134,6 +135,13 @@ export async function shell(env, owner, body, modules) {
   async function tools(args) {
     if (args[1] === "create" || args[1] === "tree") return createDisk(args);
     const op = args[1];
+    if (op === "mount") {
+      const root = resolvePath(disk, cwd, args[2], true);
+      requireInput(root || args[2] === "/home", "Select a disk under /home.");
+      const view = await readMount(disk, root, args[3], args[4]);
+      result.output = tool(modules, toolset, "tools", ["tools.wasm", ...view.args], view.files, [], view.names).output;
+      return;
+    }
     if (op === "put" || op === "preview") return transfer(args);
     let names = [];
     if (op === "snapshot") {

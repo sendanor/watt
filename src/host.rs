@@ -41,6 +41,8 @@ pub struct Command {
 pub enum Workspace<'a> {
     Host(Option<&'a std::path::Path>),
     Image(Disk),
+    // Resolve the executable outside the disposable child disk.
+    Scoped(Disk, &'a [u8]),
 }
 
 pub(crate) fn engine() -> Result<Engine> {
@@ -413,6 +415,10 @@ fn execute(
         .to_string_lossy();
     let mut builder = WasiCtxBuilder::new();
     builder.inherit_stdio().arg(&name).args(args);
+    let executable = match &workspace {
+        Workspace::Scoped(_, bytes) => Some(*bytes),
+        _ => None,
+    };
     let (module, mount) = match workspace {
         Workspace::Host(root) => {
             if let Some(dir) = root {
@@ -420,8 +426,11 @@ fn execute(
             }
             (load(&engine, &crate::read(path)?)?, None)
         }
-        Workspace::Image(disk) => {
-            let bytes = disk.get(path.to_str().context("invalid command path")?)?;
+        Workspace::Image(disk) | Workspace::Scoped(disk, _) => {
+            let bytes = match executable {
+                Some(bytes) => bytes,
+                None => disk.get(path.to_str().context("invalid command path")?)?,
+            };
             let module = load(&engine, bytes)?;
             let mut mount = Mount::new(disk);
             if role == Role::Child {
@@ -468,7 +477,7 @@ fn execute(
             if role == Role::Record {
                 mount.capture = Some(Vec::new());
             }
-            if matches!(role, Role::Inspector | Role::Record) {
+            if executable.is_some() || matches!(role, Role::Inspector | Role::Record) {
                 // An inspector may print a snapshot but must never consume the
                 // following commands in the parent shell.
                 mount.disconnect_input();

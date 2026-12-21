@@ -42,12 +42,12 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `--version`, `-V` | Print the WATT CLI version. |
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
-| `disk list [/home] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
+| `disk list [DISK] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
 | `disk create IMAGE [SOURCE...]` | Pack saved files into a new image. The guest orders entries by basename and streams the version 1 body. The host appends its SHA-256 digest before publication. Duplicate names, missing inputs and existing destinations fail. |
 | `disk create --dir DEST [SOURCE...]` | Create a directory disk under a new path. Edit the copies under `DEST/files/`. |
 | `disk put [/home] DEST SOURCE [--dry-run] [--revision SHA256]` | Create or replace a file using another saved file on this mount. Preview the change and pin it to the printed revision. |
-| `disk snapshot [/home]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
-| `disk cat FILE` | Read a file using the current directory or an absolute path under `/home`. Studio displays source text and saved JSON reports. |
+| `disk snapshot [DISK]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
+| `disk cat [DISK] FILE` | Read a path relative to the selected disk root, or the working directory when DISK is omitted. Studio displays source text and saved JSON reports. |
 | `ls [DIR]` | List immediate children with a trailing slash for directories. |
 | `library orgs`, `library projects [ORG]`, `library list [FILTER]`, `library search TEXT`, `library show PATH`, `library export`, `library install PATH [--disk /home]` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
 | `cat PATH` | Write raw file contents to stdout. |
@@ -86,6 +86,20 @@ Use relative paths or absolute paths under `/home`. Omitting the file in a sourc
 Run `disk create --dir demo main.watt lib/add.watt` in the virtual shell or Studio. The shell launches `tools.wasm tree DEST [SOURCE...]` with resolved paths. WATT sorts the basenames, rejects duplicates, writes the version 1 marker `demo/.watt-disk` and copies the files into `demo/files/`. An empty disk still has a `files/` directory. The host checks each output against its input and commits the entire tree together. Save Studio edits first. The private tools interpreter can return up to 64 named outputs within its existing byte limit.
 
 Use `cd demo/files` to work on the copies. This leaves the current mount and its permissions unchanged. If the outer disk is a local directory named `dev`, exit the shell before opening the nested disk with `watt disk list dev/files/demo`. The outer checkout supplies Git policy. Guest commands cannot create Git control files, so only native top-level creation installs `.gitignore` and `.gitattributes`.
+
+## Inspect a saved disk
+
+Select a disk for one read. For example, after creating `demo` above, try the following commands.
+
+```sh
+disk list demo --json
+disk cat demo /home/main.watt
+disk snapshot demo
+```
+
+The selector resolves from the working directory on the current mount. A path inside the selected disk starts at its root. Use `/home` as the selector to read the original mount from its root after `cd`. An inner path cannot traverse `..`. The shell never changes its working directory or switches toolsets during a read.
+
+The WATT shell requests `tools.wasm mount DISK OP [ARG]`. The host checks the image checksum and entry table or the directory marker and `files/` subtree. It supplies the existing WATT file tool with a disposable view and discards writes. A nested `tools.wasm` is data. The local host disconnects standard input and withholds AI grants. Studio supplies only the selected names or requested file bytes to the tool and renders output as text. Image snapshots use the same revision as the native CLI. Studio directory revisions bind the saved workspace revision and directory path. Named mounts support reads only. `disk put` still targets the current workspace.
 
 ## Copy a saved file safely
 

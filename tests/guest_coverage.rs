@@ -962,7 +962,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["disk", "list", "/home", "--json"], "", 0)?;
             run(&["disk", "cat", "src"], "", 0)?;
             run(&["disk"], "", 2)?;
-            run(&["disk", "list", "bad"], "", 2)?;
+            run(&["disk", "list", "demo"], "", 0)?;
+            run(&["disk", "list", "--json"], "", 0)?;
+            run(&["disk", "list", "--bad"], "", 2)?;
+            run(&["disk", "cat", "demo", "src"], "", 0)?;
+            run(&["disk", "list", "demo", "bad"], "", 2)?;
+            run(&["disk", "snapshot", "demo", "--json"], "", 2)?;
+            run(&["disk", "cat", "a", "b", "c"], "", 2)?;
             run(&["disk", "cat"], "", 2)?;
             run(&["disk", "--help"], "", 0)?;
             run(&["disk", &"x".repeat(59)], "", 2)?;

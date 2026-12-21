@@ -561,8 +561,8 @@
     "fmt\00 [FILE] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
     "repl\00 [[:check] [i32|i64|f32|f64] EXPR]\0a\0aEvaluate one expression or enter a session. Default i32. Use :check to skip execution, :doc MODULE to inspect source and :quit to leave.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
     "disk\00 create [--dir] DEST [SOURCE...] | list | cat FILE | snapshot | put\0a\0aRead or write the mounted disk.\0a\0aExample\0a  watt disk list\0a\00"
-    "disk list\00 [/home] [--json]\0a\0aList all mounted files by absolute path.\0a\0aExample\0a  watt disk list\0a\00"
-    "disk cat\00 FILE\0a\0aRead a file relative to the working directory or under /home.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
+    "disk list\00 [DISK] [--json]\0a\0aList files in /home or a saved image or directory disk.\0a\0aExample\0a  watt disk list\0a\00"
+    "disk cat\00 [DISK] FILE\0a\0aRead from the current directory or the root of a named disk.\0a\0aExample\0a  watt disk cat main.watt\0a\00"
     "explain\00 [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a\0aExplain saved text without compiling or editing it. The host must authorize the provider. A local MCP port must match the host grant.\0a\0aExample\0a  watt explain main.watt --lines 2-5\0a\00"
     "index\00 [FILE[@SHA256]...] [--root DIR] [--claims FILE] [--benchmark FILE] [--json]\0a\0aList saved sources or check up to 64 selected files. Include all imports. JSON includes full source and acceptance rules.\0a\0aExample\0a  watt index main.watt --json\0a\00"
     "generate\00 TASK --output NEW.watt [--use FILE] [--suite FILE]\0a\0aPreview a tested program at an unused path. Repeat --use FILE[@SHA256] to select libraries.\0a  --iterations N (1..32, default 1)  --session FILE.json [--resume]\0a\0aExample\0a  watt generate 'Double an i32' --output double.watt\0a\00"
@@ -587,7 +587,7 @@
     "exit\00\0a\0aEnd the shell session.\0a\00"
     "disk create\00 [--dir] DEST [SOURCE...]\0a\0aPack files by basename into a new disk image or a directory with --dir.\0a\0aExample\0a  watt disk create demo.wdisk main.watt\0a\00"
     "disk put\00 [/home] DEST SOURCE [--dry-run] [--revision SHA256]\0a\0aCopy within the mount. Preview before replacing a file.\0a\00"
-    "disk snapshot\00 [/home]\0a\0aPrint the disk revision and saved WAT and WATT sources as JSON.\0a\00"
+    "disk snapshot\00 [DISK]\0a\0aPrint the disk revision and saved WAT and WATT sources as JSON.\0a\00"
     "query\00 [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
     "review\00 [FILE] [--root DIR]\0a\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
     "patch\00\00"
@@ -709,7 +709,7 @@
 
   (data (i32.const 19300) "list\00/home\00snapshot\00")
 
-  (data (i32.const 19400) "create\00--dir\00tree\00")
+  (data (i32.const 19400) "create\00--dir\00tree\00mount\00")
   (data (i32.const 19330) "put\00preview\00")
   (data (i32.const 19350) "--dry-run\00--revision\00")
 
@@ -750,8 +750,19 @@
     (i32.store (i32.const 6016) (select (local.get $pin) (i32.const 18607) (local.get $pin)))
     (call $invoke (i32.const 0) (i32.const 5) (i32.const 6000)))
 
-  ;; The workspace grants a single mount. Dispatch disk reads through
-  ;; tools.wasm without passing a host path or a mount selector to WASI.
+  ;; Insert a mount selector before the ordinary tools operation.
+  ;; The inner path stays relative to the selected root, independent of cd.
+  (func $mounted (param $args i32) (param $count i32) (local $op i32)
+    (local.set $op (i32.load offset=4 (local.get $args)))
+    (i32.store (i32.const 6000) (i32.const 4220))
+    (i32.store (i32.const 6004) (i32.const 19418))
+    (i32.store (i32.const 6008) (i32.load offset=8 (local.get $args)))
+    (i32.store (i32.const 6012) (local.get $op))
+    (if (i32.eq (local.get $count) (i32.const 4))
+      (then (i32.store (i32.const 6016) (i32.load offset=12 (local.get $args)))))
+    (call $invoke (i32.const 0) (i32.add (local.get $count) (i32.const 1)) (i32.const 6000)))
+
+  ;; A missing selector keeps the current mount and working directory.
   (func $disk-read (param $count i32) (param $args i32) (local $op i32)
     (if (i32.lt_u (local.get $count) (i32.const 2)) (then (call $usage)))
     (local.set $op (i32.load offset=4 (local.get $args)))
@@ -770,24 +781,32 @@
         (return)))
     (if (call $same (local.get $op) (i32.const 19330))
       (then (call $disk-put (local.get $count) (local.get $args)) (return)))
-    (if (i32.or (call $same (local.get $op) (i32.const 19300))
-        (call $same (local.get $op) (i32.const 19311)))
+    (if (i32.gt_u (local.get $count) (i32.const 4)) (then (call $usage)))
+    (if (call $same (local.get $op) (i32.const 4100))
       (then
-        (if (i32.gt_u (local.get $count) (i32.const 2))
+        (if (i32.lt_u (local.get $count) (i32.const 3)) (then (call $usage)))
+        (if (i32.eq (local.get $count) (i32.const 4))
+          (then (call $mounted (local.get $args) (local.get $count)) (return))))
+      (else
+        (if (i32.eqz (i32.or (call $same (local.get $op) (i32.const 19300))
+              (call $same (local.get $op) (i32.const 19311)))) (then (call $usage)))
+        (if (i32.ge_u (local.get $count) (i32.const 3))
           (then
-            (if (call $same (i32.load offset=8 (local.get $args)) (i32.const 19305))
+            (if (i32.eq (local.get $count) (i32.const 4))
               (then
+                (if (call $same (local.get $op) (i32.const 19311)) (then (call $usage)))
+                (if (i32.eqz (call $same (i32.load offset=12 (local.get $args)) (i32.const 18506))) (then (call $usage)))))
+            (if (i32.eq (i32.load16_u (i32.load offset=8 (local.get $args))) (i32.const 11565))
+              (then
+                (if (i32.or (i32.ne (local.get $count) (i32.const 3))
+                    (call $same (local.get $op) (i32.const 19311))) (then (call $usage)))
+                (if (i32.eqz (call $same (i32.load offset=8 (local.get $args)) (i32.const 18506))) (then (call $usage))))
+              (else
+                (if (i32.eqz (call $same (i32.load offset=8 (local.get $args)) (i32.const 19305)))
+                  (then (call $mounted (local.get $args) (local.get $count)) (return)))
                 (local.set $args (i32.add (local.get $args) (i32.const 4)))
                 (local.set $count (i32.sub (local.get $count) (i32.const 1)))
-                (i32.store offset=4 (local.get $args) (local.get $op))))))
-        (if (i32.gt_u (local.get $count) (i32.const 2))
-          (then
-            (if (call $same (local.get $op) (i32.const 19311)) (then (call $usage)))
-            (if (i32.ne (local.get $count) (i32.const 3)) (then (call $usage)))
-            (if (i32.eqz (call $same (i32.load offset=8 (local.get $args)) (i32.const 18506))) (then (call $usage))))))
-      (else
-        (if (i32.eqz (call $same (local.get $op) (i32.const 4100))) (then (call $usage)))
-        (if (i32.ne (local.get $count) (i32.const 3)) (then (call $usage)))))
+                (i32.store offset=4 (local.get $args) (local.get $op))))))))
     (i32.store (local.get $args) (i32.const 4220))
     (call $invoke (i32.const 0) (local.get $count) (local.get $args)))
 

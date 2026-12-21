@@ -74,7 +74,41 @@ impl Disk {
         if path.is_dir() {
             return directory::open(path);
         }
-        let bytes = read_limited(path, MAX_IMAGE)?;
+        Self::from_image(path, &read_limited(path, MAX_IMAGE)?)
+    }
+
+    // Only the parent disk can supply a mount. Never interpret a guest
+    // selector as a host path, even if it happens to name a local file.
+    pub(crate) fn scoped(&self, root: &str) -> Result<Self> {
+        if self.exists(root) {
+            return Self::from_image(Path::new(""), self.get(root)?);
+        }
+        ensure!(
+            self.get(&format!("{root}/.watt-disk"))? == directory::MARKER,
+            "invalid directory disk marker"
+        );
+        let base = format!("{root}/files");
+        ensure!(self.is_dir(&base), "missing directory disk files");
+        let prefix = format!("{base}/");
+        let mut disk = Self::new(Path::new(""));
+        disk.directory = true;
+        for (path, data) in &self.files {
+            if let Some(name) = path.strip_prefix(&prefix) {
+                disk.insert(name, data.clone())?;
+                for (i, _) in name.match_indices('/') {
+                    disk.dirs.insert(name[..i].into());
+                }
+            }
+        }
+        for path in &self.dirs {
+            if let Some(name) = path.strip_prefix(&prefix) {
+                disk.dirs.insert(name.into());
+            }
+        }
+        Ok(disk)
+    }
+
+    fn from_image(path: &Path, bytes: &[u8]) -> Result<Self> {
         let mut disk = Self::new(path);
         let end = bytes
             .len()

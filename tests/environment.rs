@@ -802,7 +802,7 @@ fn guest_help_resolves_before_running_a_command() {
     );
     assert_eq!(shell(&p, &["-h", "build"], 0), build);
     let disk = shell(&p, &["help", "disk", "cat"], 0);
-    assert!(disk.contains("watt disk cat FILE"));
+    assert!(disk.contains("watt disk cat [DISK] FILE"));
     assert_eq!(script(&p, "disk cat --help\n", 0), disk);
     assert!(shell(&p, &["disk", "snapshot", "--help"], 0).contains("saved WAT"));
     assert!(shell(&p, &["disk", "lsit"], 2).contains("Did you mean 'watt disk list'?"));
@@ -2773,6 +2773,24 @@ fn shared_disk_create() {
                 let native = p.cli(&["disk", "list", &mount], 0);
                 assert_eq!(native.replace("/home/", ""), list);
             }
+            for root in [&name, &tree] {
+                assert_eq!(
+                    shell(&p, &["disk", "list", root], 0).replace("/home/", ""),
+                    list
+                );
+                let report = shell(&p, &["disk", "snapshot", root], 0);
+                let saved: serde_json::Value = serde_json::from_str(&report).unwrap();
+                assert_eq!(
+                    saved["files"].as_array().unwrap().len(),
+                    if i == 0 { 0 } else { 2 }
+                );
+                if i != 0 {
+                    assert_eq!(
+                        shell(&p, &["disk", "cat", root, "/home/a.watt"], 0),
+                        "(module)\n"
+                    );
+                }
+            }
             if i == 0 {
                 assert!(list.is_empty());
             } else {
@@ -2788,6 +2806,39 @@ fn shared_disk_create() {
                 assert_eq!(binary.stdout, b"\0asm\x01\0\0\0");
             }
         }
+        put(&p, "tree-0/files/src/child.watt", "child");
+        shell(&p, &["mkdir", "tree-0/files/empty"], 0);
+        assert_eq!(
+            script(&p, "cd tree-0\ndisk list ../tree-0 --json\n", 0),
+            "[\"/home/src/child.watt\"]\n"
+        );
+        assert_eq!(
+            shell(
+                &p,
+                &["disk", "cat", "/home", "tree-0/files/src/child.watt"],
+                0
+            ),
+            "child"
+        );
+        shell(&p, &["disk", "cat", "tree-0", "../tools.wasm"], 2);
+        std::fs::write(p.0.join("invalid-source"), [255]).unwrap();
+        p.cli(
+            &[
+                "disk",
+                "put",
+                "dev",
+                "tree-0/files/bad.watt",
+                "invalid-source",
+            ],
+            0,
+        );
+        let failed = shell(&p, &["disk", "snapshot", "tree-0"], 2);
+        assert!(
+            failed.contains("utf-8") && !failed.contains("{\"files\""),
+            "{failed}"
+        );
+        shell(&p, &["disk", "cat", "tree-0", "tools.wasm"], 2);
+        shell(&p, &["disk", "list", "lib/a.watt"], 2);
         for rejected in cases["rejected"].as_array().unwrap() {
             let mut args = vec!["disk", "create", "failed"];
             args.extend(

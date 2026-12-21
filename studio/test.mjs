@@ -880,6 +880,13 @@ test("WATT creates canonical disk images from saved private files", async () => 
     assert.equal(response.revision, ++revision, JSON.stringify(response));
     assert.equal(Buffer.from(response.download.wasm, "base64").toString("hex"), hex);
     assert.equal((await snapshot(env.DB, owner)).artifacts[path], response.download.wasm);
+    const paths = sources.map(name => "/home/" + name.split("/").pop()).sort();
+    assert.deepEqual(JSON.parse((await cmd("disk list " + path + " --json")).output), paths);
+    const report = JSON.parse((await cmd("disk snapshot " + path)).output);
+    assert.equal(report.revision, createHash("sha256").update(Buffer.from(hex, "hex").subarray(-32)).digest("hex"));
+    assert.deepEqual(report.files, sources.length ? [["a.watt", "(module)\n"], ["empty.watt", ""]] : []);
+    if (paths.length) assert.equal((await cmd("disk cat " + path + " /home/a.watt")).output, "(module)\n");
+    assert.ok((await cmd("disk cat " + path + " ../lib/a.watt")).error);
     assert.ok((await cmd(raw)).error);
   }
   const saved = await snapshot(env.DB, owner);
@@ -893,6 +900,35 @@ test("WATT creates canonical disk images from saved private files", async () => 
   assert.ok((await cmd("disk create new.wdisk", { revision: 1 })).error);
   assert.deepEqual(await snapshot(env.DB, owner), saved);
   assert.ok((await post({ action: "shell", raw: "disk create stolen.wdisk lib/a.watt", revision: 0 }, "other-writer")).error);
+});
+
+test("named reads reject invalid images and confine the inner path", async () => {
+  const owner = "image-reader";
+  const image = (path, dir = "lib") => {
+    const body = Buffer.concat([
+      Buffer.from("WATTDISK\x01"), Buffer.from([1,0,0,0,path.length,0,1,0,0,0]),
+      Buffer.from(path), Buffer.from("xDIRS"), Buffer.from([1,0,0,0,dir.length,0]), Buffer.from(dir),
+    ]);
+    return Buffer.concat([body, createHash("sha256").update(body).digest()]);
+  };
+  const broken = image("lib/a.watt");
+  broken[19] ^= 1;
+  await commit(env.DB, owner, {
+    revision: 0, directories: ["nested"], files: { "outside.watt": "private" },
+    artifacts: {
+      "nested/valid": encode(image("lib/a.watt")), "broken": encode(broken),
+      "invalid": encode(image("../file")), "conflict": encode(image("lib")),
+    },
+  });
+  const cmd = raw => post({ action: "shell", raw, revision: 1, cwd: "nested" }, owner);
+  assert.equal((await cmd("disk cat valid lib/a.watt")).output, "x");
+  assert.equal((await cmd("disk cat /home outside.watt")).output, "private");
+  for (const raw of ["disk list ../broken", "disk snapshot ../invalid", "disk list ../conflict",
+    "disk cat valid /home/../outside.watt", "disk cat valid outside.watt", "disk list ../nested",
+    "disk list valid --json --json", "disk snapshot valid --json", "disk list valid --bad"]) {
+    assert.ok((await cmd(raw)).error, raw);
+  }
+  assert.equal((await snapshot(env.DB, owner)).revision, 1);
 });
 
 test("directory disks publish the exact marker and contents in one owner revision", async () => {
@@ -923,6 +959,12 @@ test("directory disks publish the exact marker and contents in one owner revisio
       assert.equal(result.revision, ++revision, result.error);
       const saved = await snapshot(env.DB, owner);
       assert(saved.directories.includes(root + "/files"));
+      const list = sources.map(name => "/home/" + name.split("/").pop() + "\n").sort().join("");
+      assert.equal((await cmd("disk list " + root)).output, list);
+      const report = JSON.parse((await cmd("disk snapshot " + root)).output);
+      assert.deepEqual(report.files, sources.length ? [["a.watt", "(module)\n"], ["empty.watt", ""]] : []);
+      if (sources.length) assert.equal((await cmd("disk cat " + root + " a.watt")).output, "(module)\n");
+      assert.ok((await cmd("disk cat " + root + " lib/a.watt")).error);
       assert.equal((await cmd("cat " + root + "/.watt-disk")).output, "WATT files 1\n");
       for (const path of sources) {
         const dest = root + "/files/" + path.split("/").pop();
