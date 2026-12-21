@@ -3323,7 +3323,7 @@ fn guest_external_signatures_reject_incompatible_declarations() {
 }
 
 #[test]
-fn shared_external_json_matches_native_merges() {
+fn shared_external_reports_match_native_merges() {
     let p = workspace("external-json", false);
     let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
     let fixture = json(include_str!("external-docs.json"));
@@ -3342,6 +3342,10 @@ fn shared_external_json_matches_native_merges() {
             let args = [op, "src/main.watt", "--external", "src/docs.watt", "--json", "--strict"];
             let expected = json(&p.cli(&args, strict));
             assert_eq!(json(&shell(&p, &args, strict)), expected);
+            for format in ["markdown", "tasks"] {
+                let args = [op, "src/main.watt", "--external", "src/docs.watt", "--format", format, "--strict"];
+                assert_eq!(shell(&p, &args, strict), p.cli(&args, strict), "{op} {format}");
+            }
             let line = format!("cd src\n{op} --external docs.watt --format json main.watt\n");
             assert_eq!(json(&script(&p, &line, 0)), expected);
         }

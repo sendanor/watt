@@ -121,6 +121,10 @@
 
   ;; Retry short writes. A broken stream cannot carry a diagnostic.
   (func $send (param $fd i32) (param $p i32) (param $n i32) (local $sent i32)
+    ;; Buffer only normal output while scanning the external file.
+    ;; Errors must still reach stderr immediately.
+    (if (i32.and (global.get $buffer_text) (i32.eq (local.get $fd) (i32.const 1)))
+      (then (call $raw (local.get $p) (local.get $n)) (return)))
     (loop $more
       (if (local.get $n)
         (then
@@ -1352,6 +1356,8 @@
             (call $bind (i32.load offset=12 (global.get $symbol)))
             (global.set $template (i32.const 0)))
           (else (call $bind (local.get $top))))
+        (if (i32.and (global.get $text_merge) (i32.eqz (local.get $check)))
+          (then (call $merge_docs (i32.const 0))))
         (global.set $symbol (i32.add (global.get $symbol) (i32.const 32)))
         (br $more))))
 
@@ -1368,11 +1374,18 @@
 
   ;; Text mode emits Markdown or tasks before the warnings.
   (func $documentation
-    (call $collect)
+    (if (i32.eqz (global.get $external)) (then (call $collect)))
     (if (global.get $tasks)
-      (then (call $all_tasks))
+      (then
+        (call $all_tasks)
+        (if (global.get $text_merge) (then (call $text (global.get $ext_tasks) (global.get $ext_tail)))))
       (else (if (global.get $doc) (then (call $document_symbols (i32.const 0))))))
-    (call $document_symbols (i32.const 1)))
+    (call $document_symbols (i32.const 1))
+    (if (global.get $text_merge)
+      (then
+        (call $merge_docs (i32.const 1))
+        (call $text (global.get $ext_end) (global.get $ext_tasks))
+        (global.set $warnings (i32.add (global.get $warnings) (global.get $ext_warnings))))))
 
   ;; Push or pop one form and keep comments out of the instruction stream.
   (func $visit (param $start i32) (param $kind i32) (local $shift i32)
@@ -1983,7 +1996,7 @@
     (if (global.get $capture)
       (then
         (local.set $record (global.get $write_at))
-        (call $raw (i32.const 60280) (i32.const 24))
+        (call $raw (i32.const 60280) (i32.const 36))
         (i32.store offset=20 (local.get $record) (global.get $capture)))
       (else (call $field (i32.const 55231))))
     (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end)) (local.get $end)))
@@ -2021,6 +2034,17 @@
         (call $span (global.get $row) (local.get $value) (i32.sub (local.get $end) (local.get $value)))
         (i32.store offset=12 (local.get $record) (global.get $write_at))
         (call $string (global.get $ty) (i32.sub (global.get $ty_end) (global.get $ty)))
+        (i32.store offset=32 (local.get $record) (global.get $write_at))
+        (if (global.get $text_merge)
+          (then
+            (i32.store offset=24 (local.get $record) (global.get $row))
+            (i32.store offset=28 (local.get $record) (call $column_number (local.get $value)))
+            ;; The text pass never enters the JSON field encoder.
+            (global.set $json (i32.const 0))
+            (global.set $buffer_text (i32.const 1))
+            (call $doc_line (local.get $start) (local.get $end))
+            (global.set $buffer_text (i32.const 0))
+            (global.set $json (i32.const 1))))
         (i32.store (local.get $record) (global.get $write_at))
         (return)))
     (call $put (i32.const 55291))
@@ -2966,9 +2990,13 @@
     (call $flush))
 
   ;; The JSON arena holds both inputs' field records before the final
-  ;; report. Each 24-byte header stores the ends of type, key, value and
+  ;; report. Each 36-byte header stores the ends of record, key, value and
   ;; span, the original field on collision, and the canonical symbol slot.
-  ;; The following bytes are already escaped by the snapshot encoder.
+  ;; The final words hold the value line, column and end of encoded type.
+  ;; Staged Markdown follows the type for text reports only.
+  (global $text_merge (mut i32) (i32.const 0))
+  (global $buffer_text (mut i32) (i32.const 0))
+  (global $ext_warnings (mut i32) (i32.const 0))
   (global $external (mut i32) (i32.const 0))
   (global $capture (mut i32) (i32.const 0))
   (global $ext_begin (mut i32) (i32.const 0))
@@ -2982,7 +3010,9 @@
   (data (i32.const 60200) ",\22related\22:[\00")
   (data (i32.const 60220) "\22,\22file\22:\00")
   (data (i32.const 60240) ",\22kind\22:\22doc\22,\22value\22:\00")
-  (data (i32.const 60280) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
+  (data (i32.const 60280) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
+  (data (i32.const 60320) " DOC_CONFLICT Conflicting \00")
+  (data (i32.const 60360) "\0a  also at \00")
 
   ;; Collect only documentation. Executable fields always come from ENTRY.
   (func $capture_comments (param $s i32) (local $top i32)
@@ -3004,16 +3034,16 @@
           (if (i32.and (i32.eq (i32.load offset=20 (local.get $p)) (i32.load offset=20 (local.get $item)))
               (i32.eq (i32.sub (i32.load offset=4 (local.get $p)) (local.get $p)) (local.get $n)))
             (then
-              (if (call $equal (i32.add (local.get $p) (i32.const 24)) (i32.add (local.get $item) (i32.const 24))
-                  (i32.sub (local.get $n) (i32.const 24))) (then (return (local.get $p))))))
+              (if (call $equal (i32.add (local.get $p) (i32.const 36)) (i32.add (local.get $item) (i32.const 36))
+                  (i32.sub (local.get $n) (i32.const 36))) (then (return (local.get $p))))))
           (local.set $p (i32.load (local.get $p)))
           (br $more))))
     i32.const 0)
 
   ;; @returns {i32} Encoded value length at offset 4 or type length at
-  ;; offset 12. The end of the type is the end of the whole record.
+  ;; offset 12. Exclude any Markdown after the type.
   (func $part_size (param $p i32) (param $offset i32) (result i32)
-    (i32.sub (select (i32.load (local.get $p)) (i32.load offset=8 (local.get $p))
+    (i32.sub (select (i32.load offset=32 (local.get $p)) (i32.load offset=8 (local.get $p))
         (i32.eq (local.get $offset) (i32.const 12)))
       (i32.load (i32.add (local.get $p) (local.get $offset)))))
 
@@ -3033,8 +3063,10 @@
 
   ;; Append an external field under the implementation's canonical name.
   (func $append_doc (param $p i32)
+    (if (global.get $text_merge)
+      (then (call $text (i32.load offset=32 (local.get $p)) (i32.load (local.get $p))) (return)))
     (call $field (i32.const 55231))
-    (call $copy_part (i32.add (local.get $p) (i32.const 24)) (i32.load offset=4 (local.get $p)))
+    (call $copy_part (i32.add (local.get $p) (i32.const 36)) (i32.load offset=4 (local.get $p)))
     (call $put (i32.const 60220))
     (call $string (global.get $external) (call $length (global.get $external)))
     (call $put (i32.const 60240))
@@ -3042,18 +3074,38 @@
     (call $put (i32.const 55086))
     (call $copy_part (i32.load offset=8 (local.get $p)) (i32.load offset=12 (local.get $p)))
     (call $put (i32.const 55095))
-    (call $copy_part (i32.load offset=12 (local.get $p)) (i32.load (local.get $p)))
+    (call $copy_part (i32.load offset=12 (local.get $p)) (i32.load offset=32 (local.get $p)))
     (call $put (i32.const 55047)))
+
+  ;; A conflict can refer to an earlier alias in the same file.
+  (func $field_location (param $p i32)
+    (call $literal (select (global.get $external) (global.get $path) (i32.lt_u (local.get $p) (global.get $ext_end))))
+    (call $literal (i32.const 4900))
+    (call $decimal (i32.load offset=24 (local.get $p)))
+    (call $literal (i32.const 4900))
+    (call $decimal (i32.load offset=28 (local.get $p))))
 
   ;; Preserve both original locations, even for two different aliases of
   ;; the same function in the external file.
   (func $conflict (param $p i32) (param $old i32)
     (global.set $symbol (i32.load offset=20 (local.get $p)))
+    (if (global.get $text_merge)
+      (then
+        (global.set $warnings (i32.add (global.get $warnings) (i32.const 1)))
+        (call $field_location (local.get $p))
+        (call $literal (i32.const 60320))
+        (call $title)
+        (call $literal (i32.const 55231))
+        (call $text (i32.add (local.get $p) (i32.const 36)) (i32.load offset=4 (local.get $p)))
+        (call $literal (i32.const 60360))
+        (call $field_location (local.get $old))
+        (call $literal (i32.const 4902))
+        (return)))
     (call $diagnostic (i32.const 60160))
     (call $put (i32.const 60180))
     (call $display)
     (call $put (i32.const 55231))
-    (call $copy_part (i32.add (local.get $p) (i32.const 24)) (i32.load offset=4 (local.get $p)))
+    (call $copy_part (i32.add (local.get $p) (i32.const 36)) (i32.load offset=4 (local.get $p)))
     (call $put (i32.const 55339))
     (call $copy_part (i32.load offset=8 (local.get $p)) (i32.load offset=12 (local.get $p)))
     (call $put (i32.const 55349))
@@ -3101,11 +3153,16 @@
           (br $more))))
     (global.set $capture (i32.const 0))
     (global.set $ext_end (global.get $write_at))
+    (global.set $buffer_text (global.get $text_merge))
+    (global.set $json (i32.eqz (global.get $text_merge)))
     (call $document_symbols (i32.const 1))
     (global.set $ext_tasks (global.get $write_at))
     (global.set $fields (i32.const 0))
     (call $all_tasks)
     (global.set $ext_tail (global.get $write_at))
+    (global.set $ext_warnings (global.get $warnings))
+    (global.set $buffer_text (i32.const 0))
+    (global.set $json (i32.const 1))
     (global.set $warnings (i32.const 0))
     (global.set $pass (i32.const 0))
     (global.set $last_position (i32.const 0)))
@@ -3398,9 +3455,16 @@
           (i32.or (global.get $doc) (global.get $tasks)))) (i32.const 4300))
     (if (global.get $external)
       (then
-        (call $reject (i32.eqz (global.get $json)) (i32.const 4300))
+        (call $reject (global.get $style) (i32.const 4300))
+        (global.set $text_merge (i32.eqz (global.get $json)))
+        (global.set $json (i32.const 1))
         (call $doc_bind (global.get $path) (global.get $external))
-        (call $snapshot)
+        (if (global.get $text_merge)
+          (then
+            (global.set $json (i32.const 0))
+            (call $documentation)
+            (if (i32.eqz (global.get $doc)) (then (call $lint))))
+          (else (call $snapshot)))
         (if (i32.and (local.get $strict) (i32.ne (global.get $warnings) (i32.const 0))) (then (call $exit (i32.const 1))))
         (return)))
     (call $load)

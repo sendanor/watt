@@ -1168,10 +1168,32 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(run(&bind, "", 0)?, br#"["f","f"]"#);
             let merge = ["doc", "example", "--external", "external", "--json"];
             run(&merge, "", 0)?;
-            run(&merge[..4], "", 2)?;
+            run(&merge[..4], "", 0)?;
+            run(
+                &["lint", "example", "--external", "external", "--style"],
+                "",
+                2,
+            )?;
             run(&merge[..3], "", 2)?;
             fs::write(&file, "(module $m\n;; @todo Local\n;; @param bad Local\n;; @returns {i32} First\n(func $f (result i32) i32.const 1))")?;
             fs::write(&stub, "(module $m\n;; @todo Other\n;; @param bad Different\n;; @returns {i64} First\n;; @since 1\n(func $f (result i32)))")?;
+            run(
+                &["lint", "example", "--external", "external", "--strict"],
+                "",
+                1,
+            )?;
+            run(
+                &[
+                    "doc",
+                    "example",
+                    "--external",
+                    "external",
+                    "--format",
+                    "tasks",
+                ],
+                "",
+                0,
+            )?;
             run(
                 &[
                     "lint",

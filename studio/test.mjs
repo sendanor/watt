@@ -944,6 +944,29 @@ for (const root of ["image", "tree", "/home"]) {
   });
 }
 
+test("external Markdown and tasks retain order, escaping and source locations", async () => {
+  const owner = "external-text";
+  const files = {
+    "main.watt": "(module $m\n;; @todo Local\n;; @since 1\n(func $f))",
+    "docs.watt": "(module $m\n;; @todo Other\n;; @since 1\n;; @example A < B & C\n(func $f))",
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const cmd = raw => post({ action: "shell", raw, revision: 1 }, owner);
+  const warning = "docs.watt:2:10 DOC_CONFLICT Conflicting f/doc/todo/0\n  also at main.watt:2:10\n";
+  const markdown = "## `f`\n\n**todo** Local\n\n**since** 1\n\n**example** A &lt; B &amp; C\n\n";
+  const tasks = "main.watt:2:4 TODO Local\ndocs.watt:2:4 TODO Other\n";
+  assert.equal((await cmd("doc main.watt --external docs.watt")).output, markdown + warning);
+  assert.equal((await cmd("doc --external docs.watt main.watt --format markdown")).output, markdown + warning);
+  assert.equal((await cmd("lint main.watt --external docs.watt")).output, warning);
+  for (const op of ["doc", "lint"]) {
+    const raw = op + " --format tasks --external docs.watt main.watt";
+    assert.equal((await cmd(raw)).output, tasks + warning);
+    assert.match((await cmd(raw + " --strict")).error, /DOC_CONFLICT/);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("external JSON preserves conflicting alias locations and never writes", async () => {
   const owner = "external-json";
   const fixture = JSON.parse(read("tests/external-docs.json", "utf8"));
