@@ -1,5 +1,5 @@
 //! Bounded JSON-RPC transport for the WATT editor. Both runtimes marshal
-//! the same wire format. Only open file:///home/ buffers can supply imports.
+//! the same wire format. Only canonical file:///home/ paths can supply imports.
 use super::{fault, instantiate, new_store, Engine, Linker, Result, Scope};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -177,6 +177,9 @@ impl Scope {
                 message(&String::from_utf8_lossy(error)).to_owned(),
             ));
         }
+        // An unsaved entry may link open buffers, but cannot acquire a disk
+        // grant by choosing a URI. Resolve all edges against the same snapshot.
+        let backed = docs.is_some() && self.saved.contains_key(self.path.as_bytes());
         let mut files = BTreeMap::new();
         let mut budget = LIMIT;
         let mut queue = std::collections::VecDeque::from([(self.path.clone(), edges, None)]);
@@ -188,8 +191,13 @@ impl Scope {
                 if path == self.path || files.contains_key(&path) {
                     continue;
                 }
-                let Some((_, text)) = docs.and_then(|open| open.get(&format!("{HOME}{path}")))
-                else {
+                let open = docs.and_then(|documents| documents.get(&format!("{HOME}{path}")));
+                let Some(text) = open.map(|(_, text)| text.as_bytes()).or_else(|| {
+                    self.saved
+                        .get(path.as_bytes())
+                        .filter(|_| backed)
+                        .map(Vec::as_slice)
+                }) else {
                     continue;
                 };
                 (files.len() < 63)
@@ -198,10 +206,10 @@ impl Scope {
                 let via = origin.unwrap_or(i + 1);
                 // Only expose this dependency to its preparation pass.
                 let entry = std::mem::replace(&mut self.path, path.clone());
-                let original = std::mem::replace(&mut self.text, text.as_bytes().to_vec());
+                let original = std::mem::replace(&mut self.text, text.to_vec());
                 let result = self.invoke("dependency-input", &[], None);
                 self.path = entry;
-                self.text = original;
+                let text = std::mem::replace(&mut self.text, original);
                 let data = result?;
                 let (children, body) = record(&data)?;
                 if let [b'E', error @ ..] = body {
@@ -211,7 +219,7 @@ impl Scope {
                     );
                     return Ok(("rejected-query", message(&detail).to_owned()));
                 }
-                let code = body.strip_prefix(b"T").unwrap_or(text.as_bytes());
+                let code = body.strip_prefix(b"T").unwrap_or(&text);
                 budget = budget
                     .checked_sub(code.len())
                     .ok_or(fault("expanded import limit"))?;
@@ -271,7 +279,14 @@ fn snapshot(
     if let Some(key) = selector {
         args.extend(["--select", key]);
     }
-    let view: Value = serde_json::from_slice(&scope.invoke(verb, &args, None)?)
+    // Match the native editor. Only lint compilable documents. A field
+    // selector still needs the query tool's narrower response shape.
+    let bytes = if selector.is_none() && detail.is_empty() && verb != "rejected-query" {
+        scope.invoke("lint", &["--json"], None)?
+    } else {
+        scope.invoke(verb, &args, None)?
+    };
+    let view: Value = serde_json::from_slice(&bytes)
         .ok()
         .ok_or(fault("invalid source snapshot"))?;
     (view["diagnostics"].is_array() && (selector.is_some() || view["symbols"].is_array()))

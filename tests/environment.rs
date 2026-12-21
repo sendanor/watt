@@ -3962,7 +3962,7 @@ fn shared_lsp_session_is_ephemeral() {
     let native = parse(with_input(&p, &["lsp"], &input, 0));
     assert_eq!(out.len(), native.len(), "{out:?}");
     for i in [
-        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 30, 44, 45,
+        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 30, 44, 45, 46, 47,
     ] {
         assert_eq!(out[i], native[i], "{i}");
     }
@@ -4019,6 +4019,28 @@ fn shared_lsp_session_is_ephemeral() {
         session(&p, &["lsp"], bad, 2);
     }
     assert_eq!(before, p.read("dev"));
+
+    // A saved entry may fall back to its saved dependency after didClose.
+    // The open entry still overrides its deliberately invalid disk copy.
+    put(
+        &p,
+        "lib/math.watt",
+        include_str!("../examples/link/lib/math.watt"),
+    );
+    let draft = parse(session(&p, &["lsp"], &input, 0));
+    assert_eq!(
+        draft[38]["result"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    put(&p, "src/main.watt", "invalid");
+    let saved = p.read("dev");
+    let linked = parse(session(&p, &["lsp"], &input, 0));
+    assert_eq!(
+        linked[36]["result"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    assert_eq!(linked[38]["result"]["diagnostics"], serde_json::json!([]));
+    assert_eq!(p.read("dev"), saved);
 
     // A compiler trap must never approve a valid-looking edit.
     command(

@@ -368,7 +368,8 @@ export async function shell(env, owner, body, modules) {
           const input = body.stdin ?? "";
           requireInput(typeof input === "string", "Use a framed LSP transcript.");
           const compiler = toolset ? decode(toolset.compiler) : modules.compilerBytes;
-          result.output = candidate(modules.runtime, modules.editorBytes, [compiler, input], {}, [], 8, source).output;
+          const saved = Object.fromEntries(Object.entries(files).filter(([path]) => /\.watt?$/.test(path)));
+          result.output = candidate(modules.runtime, modules.editorBytes, [compiler, input], saved, [], 8, source).output;
           continue;
         }
         if (op === "disk-run" || op === "disk-test") {

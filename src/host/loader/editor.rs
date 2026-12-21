@@ -28,6 +28,7 @@ fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Res
 
 /// Only the host can supply this immutable single-file query scope.
 struct Scope {
+    saved: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     compiler: Vec<u8>,
     program: Vec<u8>,
     path: String,
@@ -87,6 +88,7 @@ impl Scope {
 
 pub(super) fn propose(text: &[u8], source: &[u8], path: &str, code: &[u8]) -> Result<Vec<u8>> {
     let mut scope = Scope {
+        saved: Default::default(),
         compiler: vec![],
         program: source.to_vec(),
         path: path.to_owned(),
@@ -120,6 +122,7 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
         &driver,
         b"never instantiated",
         Scope {
+            saved: Default::default(),
             compiler: vec![],
             program: vec![],
             path: String::new(),
@@ -137,7 +140,13 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
 }
 
 pub(super) fn lsp(disk: &Disk) -> Result<u32> {
+    let mut saved = std::collections::BTreeMap::new();
+    for path in disk.sources("") {
+        let bytes = disk.get(&path)?.to_vec();
+        saved.insert(path.into_bytes(), bytes);
+    }
     let scope = Scope {
+        saved,
         compiler: disk.get("compiler.wasm")?.to_vec(),
         program: disk.get("source.wasm")?.to_vec(),
         path: "buffer.watt".into(),

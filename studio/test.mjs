@@ -4234,19 +4234,23 @@ test("lsp replays framed messages without persisting documents", async () => {
     const body = JSON.stringify(value);
     return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
   };
-  const cmd = stdin => post({ action: "shell", raw: "lsp", revision: 0, stdin }, owner);
+  const cmd = (stdin, revision = 0) => post({ action: "shell", raw: "lsp", revision, stdin }, owner);
   const before = await snapshot(env.DB, owner);
   const result = await cmd(requests.map(frame).join(""));
   assert.equal(result.passed, true, result.error);
-  let wire = Buffer.from(result.output);
-  const replies = [];
-  while (wire.length) {
-    const split = wire.indexOf("\r\n\r\n");
-    assert.ok(split > 0);
-    const n = Number(wire.subarray(0, split).toString().split(": ")[1]);
-    replies.push(JSON.parse(wire.subarray(split + 4, split + 4 + n)));
-    wire = wire.subarray(split + 4 + n);
+  function parse(result) {
+    let wire = Buffer.from(result.output);
+    const replies = [];
+    while (wire.length) {
+      const split = wire.indexOf("\r\n\r\n");
+      assert.ok(split > 0);
+      const n = Number(wire.subarray(0, split).toString().split(": ")[1]);
+      replies.push(JSON.parse(wire.subarray(split + 4, split + 4 + n)));
+      wire = wire.subarray(split + 4 + n);
+    }
+    return replies;
   }
+  const replies = parse(result);
   assert.equal(replies[7].result[0].range.start.character, 15);
   assert.equal(replies[9].result.file, "untitled:λ");
   assert.match(replies[15].result.contents.value, /^a .*Target[.]/s);
@@ -4268,8 +4272,20 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.deepEqual(replies[33].params.diagnostics, []);
   assert.deepEqual(replies[34].result.diagnostics, []);
   for (const i of [36, 38]) assert.equal(replies[i].result.diagnostics[0].code, "INVALID_SOURCE");
+  assert.deepEqual(replies[44].params.diagnostics.map(item => item.code).sort(),
+    ["REDUNDANT_ADD_ZERO", "UNUSED_LOCAL"]);
+  assert.deepEqual(replies[45].params.diagnostics, []);
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);
   assert.deepEqual(await snapshot(env.DB, owner), before);
+  await post({ action: "install", entries: [["lib/math.watt", read("examples/link/lib/math.watt", "utf8")]], revision: 0 }, owner);
+  const draft = parse(await cmd(requests.map(frame).join(""), 1));
+  assert.equal(draft[38].result.diagnostics[0].code, "INVALID_SOURCE");
+  await post({ action: "install", entries: [["src/main.watt", "invalid"]], revision: 1 }, owner);
+  const saved = await snapshot(env.DB, owner);
+  const linked = parse(await cmd(requests.map(frame).join(""), 2));
+  assert.equal(linked[36].result.diagnostics[0].code, "INVALID_SOURCE");
+  assert.deepEqual(linked[38].result.diagnostics, []);
+  assert.deepEqual(await snapshot(env.DB, owner), saved);
 });

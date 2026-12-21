@@ -44,6 +44,8 @@
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/client.watt","text":"(module (import-source \"reexport.watt\" \"next\" (func $f (param i32) (result i32))) (export \"next\" (func $f)))","version":1}}},
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/blocked.watt","text":"(module (import-source \"../reexport.watt\" \"next\" (func $f (param i32) (result i32))) (export \"next\" (func $f)))","version":1}}},
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/cycle.watt","text":"(module (import-source \"cycle.watt\" \"next\" (func $f (param i32) (result i32))) (export \"next\" (func $f)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:lint","text":"(module (func (result i32) (local $unused i32) (block (result i32) i32.const 5 i32.const 0 i32.add)))","version":1}}},
+  {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:lint","version":2},"contentChanges":[{"text":"(module (func (result i32) i32.const 5))"}]}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

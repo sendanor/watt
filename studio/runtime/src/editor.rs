@@ -31,8 +31,9 @@ fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Res
         .instantiate(&mut *store, &m)?
         .ensure_no_start(store)?)
 }
-/// Only the host can supply this immutable single-file query scope.
+/// The host supplies the saved snapshot. Only reachable sources enter a compiler call.
 struct Scope {
+    saved: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     compiler: Vec<u8>,
     program: Vec<u8>,
     path: String,
@@ -118,6 +119,7 @@ pub(super) fn run(
     text: Vec<u8>,
 ) -> Result<Vec<u8>> {
     let mut scope = Scope {
+        saved: Default::default(),
         compiler: vec![],
         fuel: 200_000_000,
         program,
@@ -134,8 +136,10 @@ pub(super) fn lsp(
     program: Vec<u8>,
     compiler: Vec<u8>,
     input: &[u8],
+    saved: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let scope = Scope {
+        saved,
         compiler,
         program,
         path: "buffer.watt".into(),

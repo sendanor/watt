@@ -604,6 +604,10 @@ fn language_server_replays_an_isolated_transcript() {
             source.as_slice(),
             compiler.as_slice(),
             input.as_bytes(),
+            b"src/main.watt",
+            b"invalid",
+            b"lib/math.watt",
+            include_bytes!("../../../examples/link/lib/math.watt"),
         ] {
             data.extend((bytes.len() as u32).to_le_bytes());
             data.extend(bytes);
@@ -614,6 +618,11 @@ fn language_server_replays_an_isolated_transcript() {
     assert!(run(&frame(requests.last().unwrap())) < 0);
     assert!(run("Content-Length: 9\r\n\r\n{}") < 0);
     assert_eq!(run(""), 8);
+    let missing = serde_json::json!({"method":"textDocument/didOpen","params":{"textDocument":{
+        "uri":"file:///home/src/main.watt","version":1,
+        "text":r#"(module (import-source "missing.watt" "f" (func $f)))"#
+    }}});
+    assert!(run(&(frame(&requests[0]) + &frame(&missing))) > 8);
     let input = format!(
         "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n{}",
         requests.iter().map(frame).collect::<String>()
@@ -624,4 +633,6 @@ fn language_server_replays_an_isolated_transcript() {
     assert!(text.contains("Server shut down"));
     assert!(text.contains("stale document version"));
     assert!(text.contains("UNKNOWN_DOC_PARAM"), "{text}");
+    assert!(text.contains("REDUNDANT_ADD_ZERO"));
+    assert!(text.contains("UNUSED_LOCAL"));
 }

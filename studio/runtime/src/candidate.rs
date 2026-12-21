@@ -405,8 +405,12 @@ pub(super) fn execute(
         let program = take(&mut frame)?;
         let compiler = take(&mut frame)?;
         let input = take(&mut frame)?;
-        require(frame.is_empty())?;
-        let response = super::editor::lsp(&engine, &code, program, compiler, &input)?;
+        let mut saved = std::collections::BTreeMap::new();
+        while !frame.is_empty() {
+            let path = take(&mut frame)?;
+            require(saved.len() < 128 && saved.insert(path, take(&mut frame)?).is_none())?;
+        }
+        let response = super::editor::lsp(&engine, &code, program, compiler, &input, saved)?;
         let mut result = (response.len() as u32).to_le_bytes().to_vec();
         result.extend(response);
         result.extend(0u32.to_le_bytes());
