@@ -2936,6 +2936,116 @@
       (then (call $next_prompt (local.get $size) (local.get $retry) (local.get $count))))
     (call $flush))
 
+  ;; The documentation linker resolves all declarations before a renderer
+  ;; can expose a partial report. Its only inputs are two source files.
+  (data (i32.const 60000) "doc-bind\00")
+  (data (i32.const 60020) "External docs require the same named module.\0a\00")
+  (data (i32.const 60080) "External signature mismatch.\0a\00")
+  (data (i32.const 60120) "\00\00\00\00")
+
+  ;; @returns {i32} Module identifier node, including the leading dollar.
+  (func $doc_module (param $file i32) (result i32) (local $id i32)
+    (global.set $path (local.get $file))
+    (call $load)
+    (call $scan)
+    (local.set $id (i32.add (global.get $output) (i32.const 32)))
+    (call $reject (i32.ge_u (local.get $id) (call $after (global.get $output))) (i32.const 60020))
+    (call $reject (i32.ne (call $initial (local.get $id)) (i32.const 36)) (i32.const 60020))
+    (global.set $aliases (i32.or (call $child (global.get $output) (i32.const 5120))
+        (call $child (global.get $output) (i32.const 5130))))
+    (call $collect)
+    local.get $id)
+
+  ;; Reuse the snapshot encoder so parameter names and inherited types
+  ;; have the same meaning for signature comparison and source queries.
+  (func $doc_signature (param $slot i32) (local $f i32)
+    (local.set $f (i32.load offset=12 (local.get $slot)))
+    (call $types (local.get $f) (i32.const 5100))
+    (call $put (i32.const 55556))
+    (call $types (local.get $f) (i32.const 4910)))
+
+  ;; Drop the first syntax tree. Clear occupied symbol records and name
+  ;; buckets, including anonymous export references, before reusing them.
+  (func $reset_doc_index
+    (memory.fill (i32.const 16384) (i32.const 0) (i32.const 32772))
+    (memory.fill (global.get $slots) (i32.const 0) (i32.sub (global.get $symbols) (global.get $slots)))
+    (memory.fill (global.get $input) (i32.const 0) (i32.sub (global.get $end) (global.get $input)))
+    (global.set $cursor (global.get $input))
+    (global.set $end (global.get $input))
+    (global.set $free (global.get $output))
+    (global.set $line (i32.const 1))
+    (global.set $root (i32.const 0))
+    (global.set $pending (i32.const 0))
+    (global.set $comments (i32.const 8519680))
+    (global.set $names (i32.const 9568256))
+    (global.set $symbols (global.get $slots))
+    (global.set $aliases_head (i32.const 0))
+    (global.set $aliases_tail (i32.const 0)))
+
+  ;; @returns {i32} First declaration record in the bounded JSON arena.
+  ;; Each record contains its end address, selector with NUL terminator
+  ;; and encoded signature. Never truncate a name at an embedded NUL.
+  (func $save_declarations (result i32) (local $first i32) (local $s i32) (local $record i32)
+    (local.set $first (global.get $write_at))
+    (local.set $s (global.get $slots))
+    (loop $more
+      (if (i32.lt_u (local.get $s) (global.get $symbols))
+        (then
+          (local.set $record (global.get $write_at))
+          (call $raw (i32.const 60120) (i32.const 4))
+          (call $raw (i32.load (local.get $s)) (i32.load offset=4 (local.get $s)))
+          (call $raw (i32.const 60120) (i32.const 1))
+          (call $reject (i32.ne (call $length (i32.add (local.get $record) (i32.const 4)))
+              (i32.load offset=4 (local.get $s))) (i32.const 4500))
+          (call $doc_signature (local.get $s))
+          (i32.store (local.get $record) (global.get $write_at))
+          (local.set $s (i32.add (local.get $s) (i32.const 32)))
+          (br $more))))
+    local.get $first)
+
+  ;; @returns {i32} Unique implementation slot for one external declaration.
+  ;; Roll back temporary signature bytes before emitting a resolved name.
+  (func $resolve_declaration (param $record i32) (result i32)
+    (local $saved i32) (local $start i32) (local $size i32)
+    (global.set $selected (i32.const 0))
+    (global.set $filter (i32.add (local.get $record) (i32.const 4)))
+    (call $json_symbols (i32.const 1))
+    (call $reject (i32.eqz (global.get $selected)) (i32.const 55586))
+    (local.set $start (i32.add (i32.add (global.get $filter) (call $length (global.get $filter))) (i32.const 1)))
+    (local.set $size (i32.sub (i32.load (local.get $record)) (local.get $start)))
+    (local.set $saved (global.get $write_at))
+    (call $doc_signature (global.get $selected))
+    (call $reject (i32.ne (i32.sub (global.get $write_at) (local.get $saved)) (local.get $size)) (i32.const 60080))
+    (call $reject (i32.eqz (call $equal (local.get $saved) (local.get $start) (local.get $size))) (i32.const 60080))
+    (global.set $write_at (local.get $saved))
+    global.get $selected)
+
+  ;; Emit canonical names in declaration order. Multiple declarations may
+  ;; resolve to one slot, including aliases in the external conflict fixture.
+  (func $doc_bind (param $entry i32) (param $stub i32)
+    (local $id i32) (local $size i32) (local $first i32) (local $p i32) (local $limit i32)
+    (local.set $id (call $doc_module (local.get $stub)))
+    (local.set $size (i32.load offset=4 (local.get $id)))
+    (call $raw (i32.load (local.get $id)) (local.get $size))
+    (local.set $first (call $save_declarations))
+    (local.set $limit (global.get $write_at))
+    (call $reset_doc_index)
+    (local.set $id (call $doc_module (local.get $entry)))
+    (call $reject (i32.ne (i32.load offset=4 (local.get $id)) (local.get $size)) (i32.const 60020))
+    (call $reject (i32.eqz (call $equal (i32.load (local.get $id)) (i32.const 12582912) (local.get $size))) (i32.const 60020))
+    (call $put (i32.const 55071))
+    (local.set $p (local.get $first))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (local.get $limit))
+        (then
+          (if (i32.ne (local.get $p) (local.get $first)) (then (call $put (i32.const 55069))))
+          (global.set $symbol (call $resolve_declaration (local.get $p)))
+          (call $string (i32.load (global.get $symbol)) (i32.load offset=4 (global.get $symbol)))
+          (local.set $p (i32.load (local.get $p)))
+          (br $more))))
+    (call $put (i32.const 55076))
+    (call $send (i32.const 1) (local.get $limit) (i32.sub (global.get $write_at) (local.get $limit))))
+
   ;; The host normalizes the source path. Options occupy the remaining
   ;; argument slots. Duplicate and incompatible options fail before I/O.
   (func (export "_start") (local $count i32) (local $i i32) (local $arg i32)
@@ -2946,6 +3056,11 @@
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 60000))
+      (then
+        (call $reject (i32.ne (local.get $count) (i32.const 4)) (i32.const 4300))
+        (call $doc_bind (global.get $path) (i32.load (i32.const 268)))
+        (return)))
     (if (call $option (i32.load (i32.const 260)) (i32.const 59200))
       (then
         (call $reject (i32.ne (local.get $count) (i32.const 6)) (i32.const 4300))

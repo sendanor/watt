@@ -944,6 +944,23 @@ for (const root of ["image", "tree", "/home"]) {
   });
 }
 
+test("WATT resolves external declarations by symbol and export before rendering", () => {
+  const fixture = JSON.parse(read("tests/external-docs.json", "utf8"));
+  const bind = (entry, stub) => JSON.parse(executeWasi(modules.source,
+    ["source.wasm", "doc-bind", "main.watt", "docs.watt"],
+    { "main.watt": entry, "docs.watt": stub }, "", null, { outputs: [] }).output);
+  assert.deepEqual(bind(fixture["main.watt"], fixture["docs.watt"]), ["f", "f"]);
+  const entry = '(module $m (func $f (param $x i32) (result i32) local.get 0) (export "alias" (func 0x0)))';
+  const stub = "(module $m (func $alias (param $x i32) (result i32)))";
+  assert.deepEqual(bind(entry, stub), ["f"]);
+  assert.deepEqual(bind(entry, "(module $m)"), []);
+  for (const bad of [stub.replace("$m", "$z"), stub.replace("$x", "$y"),
+    stub.replace("result i32", "result f32"), stub.replace("$alias", "$unknown")]) {
+    assert.throws(() => bind(entry, bad));
+  }
+  assert.throws(() => bind(entry.replace("(export", "(func $alias) (export"), stub));
+});
+
 test("document, lint and format with an explicit source root", async () => {
   const owner = "source-tool-root";
   const lib = '(module (func (export "value") (result i32) i32.const 42))';

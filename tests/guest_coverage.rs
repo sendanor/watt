@@ -1157,6 +1157,27 @@ fn shell_and_tools_source_lines() -> Result<()> {
             }
         } else if name == "source.watt" {
             let file = dir.0.join("example");
+            let stub = dir.0.join("external");
+            let bind = ["doc-bind", "example", "external"];
+            let fixture: serde_json::Value =
+                serde_json::from_str(include_str!("external-docs.json"))?;
+            fs::write(&file, fixture["main.watt"].as_str().unwrap())?;
+            fs::write(&stub, fixture["docs.watt"].as_str().unwrap())?;
+            assert_eq!(run(&bind, "", 0)?, br#"["f","f"]"#);
+            run(&bind[..2], "", 2)?;
+            for input in [
+                "(module)",
+                "(module $x)",
+                "(module $long)",
+                "(module $m (func $missing))",
+                "(module $m (func $alias (result i32)))",
+            ] {
+                fs::write(&stub, input)?;
+                run(&bind, "", 2)?;
+            }
+            fs::write(&file, "(module $m (func $f (param $x i32)))")?;
+            fs::write(&stub, "(module $m (func $f (param $x i64)))")?;
+            run(&bind, "", 2)?;
             let question = dir.0.join("question");
             fs::write(&question, "Why \"x\"?\n")?;
             fs::write(&file, "private\n(func $x\nλ\r\n \t\n")?;

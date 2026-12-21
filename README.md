@@ -112,6 +112,8 @@ run --wasi hello.wasm
 
 To run a saved program without granting file access, use `run --disk sandbox math.wasm`. Replay its tests with `test --disk sandbox suite.wasm --target math.wasm`. Both files come from the selected disk.
 
+For documentation in a separate file, use the native CLI's `doc --external` or `lint --external`. The WATT [source tool](bootstrap/source-tools.md#resolve-external-declarations-in-watt) can already match declarations to functions, but the shared shell does not yet render merged reports.
+
 To limit source imports in Studio or the virtual shell, use `build src/main.watt --root src -o app.wasm`. The entry and its dependencies must be inside `src`. [The same option](bootstrap/mvp2.md#limit-source-imports) works with `check`, `run`, `doc`, `lint` and `fmt --write` on source files. Formatting previews and `fmt --check` inspect only the text.
 
 To share one folder, use `mkdir project` and then `run --wasi --root project hello.wasm`. The program runs from your workspace and sees only the contents of `project` at `/home`. It can create or replace files there. Changes are saved only on success.

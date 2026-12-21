@@ -49,6 +49,15 @@ To add external documentation, save this signature stub as `target/prices-docs.w
 
 Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. If two declarations in the external file refer to one function by its name and export alias, both locations can point into that file. [The alias fixture](../tests/external-docs.json) shows the exact spans. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
 
+### Resolve external declarations in WATT
+
+The internal `source.wasm doc-bind ENTRY STUB` operation reads two files on the same virtual disk. It returns a JSON array of canonical implementation names in stub declaration order. The [alias fixture](../tests/external-docs.json) returns `["f","f"]`. In the local virtual shell, use `exec source.wasm doc-bind main.watt docs.watt` after saving both sources. Studio runs the same module in its interpreter tests.
+
+Both modules must have the same explicit name. The operation matches each declaration against function names and decoded exports, including numeric export references. It compares parameter names, effective types and results. Missing, ambiguous or incompatible matches fail before any array is written. The operation does not compile either file or write to disk.
+
+The guest reuses its syntax index between files. Declaration names, signatures, temporary comparisons and the result share a 4 MiB buffer. Selectors containing a NUL byte are rejected. Rendering merged comments, tasks and conflict diagnostics with `--external` still requires the native CLI.
+
+
 The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both native commands accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 
 ## Preview a precise change

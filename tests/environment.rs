@@ -3267,6 +3267,8 @@ fn guest_snapshots_preserve_external_alias_inputs() {
         put(&p, file, fixture[file].as_str().unwrap());
     }
     let before = p.read("dev");
+    let bind = ["exec", "source.wasm", "doc-bind", "main.watt", "docs.watt"];
+    assert_eq!(shell(&p, &bind, 0), r#"["f","f"]"#);
     let entry = json(&shell(&p, &["query", "main.watt", "--symbol", "alias"], 0));
     let docs = json(&shell(&p, &["query", "docs.watt"], 0));
     assert_eq!(entry["module"], docs["module"]);
@@ -3284,4 +3286,38 @@ fn guest_snapshots_preserve_external_alias_inputs() {
         assert_eq!(&field["span"], span);
     }
     assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn guest_external_signatures_reject_incompatible_declarations() {
+    let p = workspace("external-signatures", false);
+    let bind = ["exec", "source.wasm", "doc-bind", "main.watt", "docs.watt"];
+    put(
+        &p,
+        "main.watt",
+        r#"(module $m
+      (type $T (func (param i32) (result i32)))
+      (func $f (type $T) local.get 0)
+      (func $g (param $x i32) (result i32) local.get 0)
+      (export "local" (func 0x1)))"#,
+    );
+    put(
+        &p,
+        "docs.watt",
+        "(module $m (func $local (param $x i32) (result i32)) (func $f (param i32) (result i32)))",
+    );
+    assert_eq!(shell(&p, &bind, 0), r#"["g","f"]"#);
+    for stub in [
+        "(module $m (func $local (param $y i32) (result i32)))",
+        "(module $m (func $g (param $x i32) (result f32)))",
+        "(module $m (func $f (param $x i32) (result i32)))",
+        "(module $m (func $f (param i32) (result i32)) (func $missing))",
+        "(module $other)",
+        "(module)",
+    ] {
+        put(&p, "docs.watt", stub);
+        let before = p.read("dev");
+        shell(&p, &bind, 2);
+        assert_eq!(p.read("dev"), before);
+    }
 }
