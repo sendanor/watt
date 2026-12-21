@@ -156,7 +156,7 @@ go tool pprof -top -lines -unit=bytes -sample_index=growth target/profile.pb
 
 In the four-call example, the loop body runs four million times. The growth view attributes 262,144 bytes to `grow` on line 5. Pprof may warn that the main binary filename is unavailable. The embedded source locations still work.
 
-Run `scripts/pprof.sh` for an independent read of sampled and counter-only profiles. It uses `go tool pprof` or builds the reader offline from the Go distribution’s bundled sources. You can also set `PPROF` to a standalone pprof executable. The Rust integration tests decode the exported records and compare them with JSON without requiring Go.
+Run `scripts/pprof.sh` for an independent read of sampled and counter-only profiles. It uses `go tool pprof` or builds the reader offline from the Go distribution’s bundled sources. You can also set `PPROF` to a standalone pprof executable. After staging Studio, run `PPROF=/path/to/pprof studio/check.sh` to decode Studio downloads from recursive sampling and memory growth tests with the same reader. The Rust integration tests decode the exported records and compare them with JSON without requiring Go.
 
 ## Profiling limits
 

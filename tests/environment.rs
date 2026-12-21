@@ -3962,10 +3962,31 @@ fn shared_lsp_session_is_ephemeral() {
     let native = parse(with_input(&p, &["lsp"], &input, 0));
     assert_eq!(out.len(), native.len(), "{out:?}");
     for i in [
-        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24,
+        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 30, 32, 33,
     ] {
         assert_eq!(out[i], native[i], "{i}");
     }
+    assert_eq!(out[25]["error"]["code"], -32602);
+    assert_eq!(
+        out[26]["result"]["revision"],
+        out[24]["result"]["diff"]["revision"]
+    );
+    assert_eq!(
+        out[27]["params"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    assert_eq!(out[28]["error"]["code"], -32602);
+    assert_eq!(
+        out[29]["params"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    assert_eq!(
+        out[31]["params"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    let related = &out[29]["params"]["diagnostics"][0]["relatedInformation"][0]["location"];
+    assert_eq!(related["uri"], "untitled:preview", "{:?}", out[29]);
+    assert_eq!(related["range"]["start"]["character"], 8);
     assert_eq!(out[2]["params"]["diagnostics"][0]["code"], "INVALID_SOURCE");
     assert_eq!(out[9]["result"]["file"], "untitled:λ");
     assert_eq!(
@@ -3984,5 +4005,25 @@ fn shared_lsp_session_is_ephemeral() {
     ] {
         session(&p, &["lsp"], bad, 2);
     }
+    assert_eq!(before, p.read("dev"));
+
+    // A compiler trap must never approve a valid-looking edit.
+    command(
+        &p,
+        "compiler",
+        r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#,
+    );
+    let before = p.read("dev");
+    let open = requests.iter().position(|v| v["id"] == 20).unwrap() - 1;
+    let input = [&requests[0], &requests[open], &requests[open + 1]]
+        .into_iter()
+        .map(frame)
+        .collect::<String>();
+    let replies = parse(session(&p, &["lsp"], &input, 0));
+    assert_eq!(
+        replies[1]["params"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    assert_eq!(replies[2]["error"]["code"], -32602);
     assert_eq!(before, p.read("dev"));
 }

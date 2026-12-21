@@ -19,7 +19,7 @@
   (global $shutdown (mut i32) (i32.const 0))
   (data (i32.const 8192)
     "initialize\00shutdown\00exit\00textDocument/didOpen\00textDocument/didChange\00"
-    "textDocument/didClose\00textDocument/documentSymbol\00watt/query\00textDocument/formatting\00textDocument/hover\00\00")
+    "textDocument/didClose\00textDocument/documentSymbol\00watt/query\00textDocument/formatting\00textDocument/hover\00watt/patch\00\00")
 
   ;; Compare length and bytes so an embedded NUL cannot terminate a method.
   (func $method (param $size i32) (result i32)

@@ -33,43 +33,68 @@ fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Res
 }
 /// Only the host can supply this immutable single-file query scope.
 struct Scope {
+    compiler: Vec<u8>,
     program: Vec<u8>,
     path: String,
     text: Vec<u8>,
     fuel: u64,
 }
 
+fn push(frame: &mut Vec<u8>, bytes: &[u8]) {
+    frame.extend((bytes.len() as u32).to_le_bytes());
+    frame.extend(bytes);
+}
+
 impl Scope {
     fn query(&mut self, selector: Option<&str>) -> Result<Vec<u8>> {
         self.source("query", selector.map(|key| ("--select", key)))
     }
-    fn source(&mut self, verb: &str, selector: Option<(&str, &str)>) -> Result<Vec<u8>> {
-        // Role 2 is the existing read-only source tool. It cannot invoke
-        // another editor. Each query receives one file and no output grants.
+    // Frame the active WATT tools with a disposable input and only the
+    // requested output. The interpreter validates role 0 Wasm before return.
+    fn compile(&mut self, code: &[u8]) -> Result<String> {
         let mut frame = Vec::new();
-        let mut push = |bytes: &[u8]| {
-            frame.extend((bytes.len() as u32).to_le_bytes());
-            frame.extend(bytes);
-        };
-        push(&self.program);
-        push(b"");
-        push(b"source.wasm");
-        push(verb.as_bytes());
-        push(self.path.as_bytes());
-        if let Some((option, key)) = selector {
-            push(option.as_bytes());
-            push(key.as_bytes());
+        for field in [
+            self.compiler.as_slice(),
+            b"",
+            b"compiler.wasm",
+            b"build",
+            self.path.as_bytes(),
+            b"-o",
+            b"out.wasm",
+            b"out.wasm",
+            self.path.as_bytes(),
+            code,
+        ] {
+            push(&mut frame, field);
         }
-        push(self.path.as_bytes());
-        push(&self.text);
-        let result = super::candidate::execute(
-            &frame,
-            if selector.is_some() { 5 } else { 3 },
-            0,
-            0,
-            2,
-            &mut self.fuel,
-        )?;
+        match super::candidate::execute(&frame, 5, 1, 0, 0, &mut self.fuel) {
+            Ok(_) => Ok(String::new()),
+            Err(error) => Ok(error.to_string()),
+        }
+    }
+
+    fn invoke(&mut self, verb: &str, extra: &[&str], patch: Option<&[u8]>) -> Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        for field in [
+            self.program.as_slice(),
+            b"",
+            b"source.wasm",
+            verb.as_bytes(),
+            self.path.as_bytes(),
+        ] {
+            push(&mut frame, field);
+        }
+        for arg in extra {
+            push(&mut frame, arg.as_bytes());
+        }
+        push(&mut frame, self.path.as_bytes());
+        push(&mut frame, &self.text);
+        if let Some(data) = patch {
+            push(&mut frame, b"change.patch.json");
+            push(&mut frame, data);
+        }
+        let count = 3 + extra.len();
+        let result = super::candidate::execute(&frame, count, 0, 0, 2, &mut self.fuel)?;
         // With no outputs the first framed value is stdout.
         let size = u32::from_le_bytes(result[..4].try_into().unwrap()) as usize;
         Ok(result[4..4 + size].to_vec())
@@ -85,6 +110,7 @@ pub(super) fn run(
     text: Vec<u8>,
 ) -> Result<Vec<u8>> {
     let mut scope = Scope {
+        compiler: vec![],
         fuel: 200_000_000,
         program,
         path,
@@ -98,9 +124,11 @@ pub(super) fn lsp(
     engine: &Engine,
     driver: &[u8],
     program: Vec<u8>,
+    compiler: Vec<u8>,
     input: &[u8],
 ) -> Result<Vec<u8>> {
     let scope = Scope {
+        compiler,
         program,
         path: "buffer.watt".into(),
         text: vec![],

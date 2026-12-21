@@ -401,11 +401,12 @@ pub(super) fn execute(
     let engine = Engine::new(&config);
     let code = take(&mut frame)?;
     if role == 8 {
-        require(argc == 1 && count == 0 && names == 0 && code.len() <= 128 * 1024)?;
+        require(argc == 2 && count == 0 && names == 0 && code.len() <= 128 * 1024)?;
         let program = take(&mut frame)?;
+        let compiler = take(&mut frame)?;
         let input = take(&mut frame)?;
         require(frame.is_empty())?;
-        let response = super::editor::lsp(&engine, &code, program, &input)?;
+        let response = super::editor::lsp(&engine, &code, program, compiler, &input)?;
         let mut result = (response.len() as u32).to_le_bytes().to_vec();
         result.extend(response);
         result.extend(0u32.to_le_bytes());
@@ -500,7 +501,10 @@ pub(super) fn execute(
         .ensure_no_start(&mut store)?;
     let start = instance.get_typed_func::<(), ()>(&store, "_start")?;
     let mut status = 0;
-    if let Err(error) = start.call(&mut store, ()) {
+    // A failed nested compiler still consumes the session allowance.
+    let outcome = start.call(&mut store, ());
+    *remaining = store.get_fuel()?;
+    if let Err(error) = outcome {
         if isolated || mounted {
             let code = error.i32_exit_status().ok_or(error)?;
             status = u8::try_from(code).map_err(|_| Error::new("Invalid WASI exit status"))?;
@@ -509,7 +513,6 @@ pub(super) fn execute(
             return Err(Error::new(format!("{error} {text}")));
         }
     }
-    *remaining = store.get_fuel()?;
     let mut result = Vec::new();
     let state = store.into_data();
     if let Some(stderr) = state.stderr {

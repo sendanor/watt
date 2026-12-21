@@ -6,7 +6,9 @@ import { pathToFileURL } from "node:url";
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync as read } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
@@ -23,6 +25,7 @@ const modules = Object.fromEntries(
     ],
   ),
 );
+modules.compilerBytes = read(dir + "/worker/compiler.wasm");
 modules.sourceBytes = read(dir + "/worker/source.wasm");
 modules.editorBytes = read(dir + "/worker/editor.wasm");
 modules.catalog = (
@@ -1859,6 +1862,42 @@ test("typed operations preserve source locations for generated instructions", as
   }
 });
 
+// Optionally cross-check actual downloads with Go's independent profile reader.
+function checkProfile(bytes, verify) {
+  if (!process.env.PPROF) return;
+  const dir = mkdtempSync(tmpdir() + "/studio-profile-");
+  try {
+    const file = dir + "/report.pb";
+    writeFileSync(file, bytes);
+    verify((...args) => execFileSync(process.env.PPROF, [...args, file], { encoding: "utf8" }));
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+}
+
+test("profiling a selected export preserves the saved binary and repeat builds", async () => {
+  const owner = "profile-export";
+  const source = '(module (memory 1 2) (func (export "main") unreachable) (func (export "grow") (result i32) i32.const 1 memory.grow))';
+  await post({ action: "install", entries: [["grow.watt", source]], revision: 0 }, owner);
+  const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+  const built = await cmd("build grow.watt grow.wasm", 1);
+  assert.ok(built.download, built.error);
+  const run = await cmd("profile grow.wasm --invoke grow --no-sampling --iterations 2 --json --pprof grow.pb", 2);
+  assert.ok(run.output, run.error);
+  const report = JSON.parse(run.output);
+  assert.deepEqual(report.results, [1, -1]);
+  assert.equal(report.cpu.enabled, false);
+  assert.equal(report.instructions, 4);
+  assert.equal(report.growth_bytes, 65536);
+  checkProfile(Buffer.from(run.download.wasm, "base64"), readProfile => {
+    assert.match(readProfile("-top", "-lines"), /of 4 total/);
+    assert.match(readProfile("-top", "-sample_index=growth", "-unit=bytes"), /of 65536B total/);
+  });
+  assert.equal((await snapshot(env.DB, owner)).artifacts["grow.wasm"], built.download.wasm);
+  const rebuilt = await cmd("build grow.watt again.wasm", 3);
+  assert.equal(rebuilt.download.wasm, built.download.wasm);
+});
+
 test("Studio samples recursive WATT calls only at timed interpreter pauses", async t => {
   let clock = 0;
   let moving = true;
@@ -1888,6 +1927,12 @@ test("Studio samples recursive WATT calls only at timed interpreter pauses", asy
   assert.equal(json.timing.sampled_ratio > 0, true);
   assert.ok(!json.unavailable.includes("cpu_samples"));
   assert.ok(Buffer.from(saved.download.wasm, "base64").includes("samples"));
+  checkProfile(Buffer.from(saved.download.wasm, "base64"), readProfile => {
+    const top = readProfile("-top", "-lines");
+    assert.ok(top.includes("of " + json.cpu.samples + " total"));
+    assert.match(top, /recur[.]watt:/);
+    assert.match(readProfile("-raw"), /:\s+\d+ \d+ \d+/);
+  });
   moving = false;
   assert.equal(sample().cpu.samples, 0);
   moving = true;
@@ -4209,6 +4254,15 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.match(replies[17].result.contents.value, /^b /);
   assert.equal(replies[18].result, null);
   assert.equal(replies[22].error.code, -32602);
+  assert.match(replies[24].result.text, /i32.const 3/);
+  assert.equal(replies[25].error.code, -32602);
+  assert.equal(replies[26].result.revision, replies[24].result.diff.revision);
+  assert.equal(replies[27].params.diagnostics[0].code, "INVALID_SOURCE");
+  assert.equal(replies[28].error.code, -32602);
+  assert.equal(replies[29].params.diagnostics[0].code, "INVALID_SOURCE");
+  assert.equal(replies[29].params.diagnostics[0].relatedInformation[0].location.uri, "untitled:preview");
+  assert.deepEqual(replies[30].params.diagnostics, []);
+  assert.equal(replies[31].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);

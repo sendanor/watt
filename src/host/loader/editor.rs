@@ -28,22 +28,50 @@ fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Res
 
 /// Only the host can supply this immutable single-file query scope.
 struct Scope {
+    compiler: Vec<u8>,
     program: Vec<u8>,
     path: String,
     text: Vec<u8>,
 }
 
 impl Scope {
-    fn query(&self, selector: Option<&str>) -> Result<Vec<u8>> {
+    fn query(&mut self, selector: Option<&str>) -> Result<Vec<u8>> {
         self.source("query", selector.map(|key| ("--select", key)))
     }
-    fn source(&self, verb: &str, selector: Option<(&str, &str)>) -> Result<Vec<u8>> {
+    fn compile(&self, code: &[u8]) -> Result<String> {
+        let mut disk = Disk::new(std::path::Path::new(""));
+        disk.insert(&self.path, code.to_vec())?;
+        let args = [
+            "build".into(),
+            self.path.clone(),
+            "-o".into(),
+            "out.wasm".into(),
+        ];
+        let (status, child) = super::execute(
+            "compiler.wasm".as_ref(),
+            &args,
+            Workspace::Scoped(disk, &self.compiler, None),
+            super::Role::Checker,
+            None,
+        )?;
+        let child = child.ok_or(fault("missing compiler workspace"))?;
+        if status != 0 {
+            return Ok(super::compiler_message(
+                &child.diagnostics.unwrap_or_default(),
+            ));
+        }
+        crate::compiler::validate(child.disk.get("out.wasm")?)?;
+        Ok(String::new())
+    }
+
+    fn invoke(&mut self, verb: &str, extra: &[&str], patch: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut input = Disk::new(std::path::Path::new(""));
         input.insert(&self.path, self.text.clone())?;
-        let mut args = vec![verb.to_string(), self.path.clone()];
-        if let Some((option, key)) = selector {
-            args.extend([option.to_owned(), key.to_owned()]);
+        if let Some(data) = patch {
+            input.insert("change.patch.json", data.to_vec())?;
         }
+        let mut args = vec![verb.to_string(), self.path.clone()];
+        args.extend(extra.iter().map(|arg| arg.to_string()));
         let (status, record) = source_record(Workspace::Scoped(input, &self.program, None), &args)?;
         ensure!(status == 0, "cannot inspect editor source");
         Ok(record)
@@ -51,7 +79,8 @@ impl Scope {
 }
 
 pub(super) fn propose(text: &[u8], source: &[u8], path: &str, code: &[u8]) -> Result<Vec<u8>> {
-    let scope = Scope {
+    let mut scope = Scope {
+        compiler: vec![],
         program: source.to_vec(),
         path: path.to_owned(),
         text: text.to_vec(),
@@ -84,6 +113,7 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
         &driver,
         b"never instantiated",
         Scope {
+            compiler: vec![],
             program: vec![],
             path: String::new(),
             text: vec![],
@@ -101,6 +131,7 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
 
 pub(super) fn lsp(disk: &Disk) -> Result<u32> {
     let scope = Scope {
+        compiler: disk.get("compiler.wasm")?.to_vec(),
         program: disk.get("source.wasm")?.to_vec(),
         path: "buffer.watt".into(),
         text: vec![],

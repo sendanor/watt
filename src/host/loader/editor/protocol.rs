@@ -61,9 +61,96 @@ fn range(text: &str, span: &Value) -> Value {
     json!({"start":point("start"),"end":point("end")})
 }
 
+// A private source tool can return arbitrary bytes. Only recognized
+// records may proceed to the compiler or the diagnostic renderer.
+fn prepared_body(record: &[u8]) -> Result<&[u8]> {
+    match record {
+        [] | [b'E' | b'T', ..] => Ok(record),
+        _ => Err(fault("invalid isolated source preparation")),
+    }
+}
+
+fn message(detail: &str) -> &str {
+    let detail = detail.trim();
+    if detail.len() > 1024 || detail.contains('\0') {
+        "Compiler rejected source"
+    } else {
+        detail
+    }
+}
+
+#[test]
+fn reject_invalid_preparation_and_bound_diagnostic_arguments() {
+    assert!(prepared_body(b"D[]").is_err());
+    assert_eq!(message("bad\0diagnostic"), "Compiler rejected source");
+    assert_eq!(message(&"x".repeat(1025)), "Compiler rejected source");
+    assert_eq!(message(" ok\n"), "ok");
+}
+
+impl Scope {
+    pub(super) fn source(&mut self, verb: &str, option: Option<(&str, &str)>) -> Result<Vec<u8>> {
+        match option {
+            Some((name, value)) => self.invoke(verb, &[name, value], None),
+            None => self.invoke(verb, &[], None),
+        }
+    }
+
+    // Only the compiler sees expanded bytes. Ask WATT to map any error
+    // back to the original document before producing the query snapshot.
+    fn validate(&mut self) -> Result<(&'static str, String)> {
+        let prepared = self.invoke("isolated-input", &[], None)?;
+        let (verb, detail) = match prepared_body(&prepared)? {
+            [b'E', error @ ..] => (
+                "rejected-query",
+                String::from_utf8_lossy(error).into_owned(),
+            ),
+            [b'T', code @ ..] => ("mapped-query", self.compile(code)?),
+            _ => {
+                let text = std::mem::take(&mut self.text);
+                let result = self.compile(&text);
+                self.text = text;
+                ("isolated-query", result?)
+            }
+        };
+        Ok((verb, message(&detail).to_owned()))
+    }
+
+    fn preview(&mut self, text: &str, patch: &Value) -> Result<Value> {
+        self.text = text.as_bytes().to_vec();
+        let bytes = patch.to_string();
+        let plan = self.invoke(
+            "patch-plan",
+            &["change.patch.json", "--json"],
+            Some(bytes.as_bytes()),
+        )?;
+        let split = plan
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or(fault("missing patch proposal"))?;
+        let (line, report) = plan.split_at(split);
+        let next: String = serde_json::from_slice(line)
+            .ok()
+            .ok_or(fault("invalid proposal"))?;
+        let diff: Value = serde_json::from_slice(report)
+            .ok()
+            .ok_or(fault("invalid patch report"))?;
+        self.text = next.as_bytes().to_vec();
+        let (verb, message) = self.validate()?;
+        (verb != "rejected-query" && message.is_empty())
+            .then_some(())
+            .ok_or(fault("invalid patch"))?;
+        Ok(json!({"text":next,"diff":diff}))
+    }
+}
+
 fn snapshot(scope: &mut Scope, text: &str, selector: Option<&str>) -> Result<Value> {
     scope.text = text.as_bytes().to_vec();
-    let view: Value = serde_json::from_slice(&scope.query(selector)?)
+    let (verb, detail) = scope.validate()?;
+    let mut args = vec![detail.as_str()];
+    if let Some(key) = selector {
+        args.extend(["--select", key]);
+    }
+    let view: Value = serde_json::from_slice(&scope.invoke(verb, &args, None)?)
         .ok()
         .ok_or(fault("invalid source snapshot"))?;
     (view["diagnostics"].is_array() && (selector.is_some() || view["symbols"].is_array()))
@@ -71,7 +158,7 @@ fn snapshot(scope: &mut Scope, text: &str, selector: Option<&str>) -> Result<Val
         .ok_or(fault("incomplete source snapshot"))
 }
 
-fn diagnostics(scope: &mut Scope, text: &str) -> Vec<Value> {
+fn diagnostics(scope: &mut Scope, uri: &str, text: &str) -> Vec<Value> {
     let Ok(view) = snapshot(scope, text, None) else {
         return vec![
             json!({"code":"INVALID_SOURCE","severity":1,"message":"Invalid source","range":range(text,&Value::Null)}),
@@ -80,7 +167,12 @@ fn diagnostics(scope: &mut Scope, text: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for d in view["diagnostics"].as_array().unwrap() {
         let severity = if d["code"] == "INVALID_SOURCE" { 1 } else { 2 };
-        out.push(json!({"code":d["code"],"severity":severity,"source":"watt","message":d["message"],"range":range(text,&d["span"])}));
+        let mut item = json!({"code":d["code"],"severity":severity,"source":"watt","message":d["message"],"range":range(text,&d["span"])});
+        if let Some(span) = d["related"].get(1) {
+            item["relatedInformation"] =
+                json!([{"location":{"uri":uri,"range":range(text,span)},"message":"Defined here"}]);
+        }
+        out.push(item);
     }
     out
 }
@@ -211,9 +303,16 @@ pub(super) fn serve(
                         uri.to_owned(),
                         (version.unwrap_or_default(), text.to_owned()),
                     );
-                    diagnostics(&mut scope, text)
+                    diagnostics(&mut scope, uri, text)
                 };
                 json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
+            }
+            11 => {
+                let text = &old.ok_or(fault("missing document"))?.1;
+                match scope.preview(text, &params["patch"]) {
+                    Ok(preview) => result(preview),
+                    Err(_) => error(-32602, "patch rejected"),
+                }
             }
             10 => {
                 let text = &old.ok_or(fault("missing document"))?.1;

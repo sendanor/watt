@@ -65,9 +65,9 @@ for name in shell compiler; do
     "$watt" build "bootstrap/$name.watt" -o "$work/$name.wasm"
     "$watt" disk put "$work/dev" "$name.wasm" "$work/$name.wasm"
 done
-echo '(module (memory 1 2) (func (export "main") (result i32) (memory.grow (i32.const 1))))' > "$work/count.watt"
+echo '(module (memory 1 2) (func (export "grow") (result i32) (memory.grow (i32.const 1))))' > "$work/count.watt"
 "$watt" disk put "$work/dev" count.watt "$work/count.watt"
-"$watt" run --shell --disk "$work/dev" shell.wasm -- profile count.watt --no-sampling --iterations 2 --pprof count.pb
+"$watt" run --shell --disk "$work/dev" shell.wasm -- profile count.watt --invoke grow --no-sampling --iterations 2 --pprof count.pb
 "$watt" disk cat "$work/dev" count.pb > "$work/count.pb"
 pprof -top -lines "$work/count.pb" > "$work/instructions.txt"
 pprof -top -sample_index=growth -unit=bytes "$work/count.pb" > "$work/growth.txt"

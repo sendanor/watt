@@ -590,6 +590,7 @@ fn editor_only_proposes_changes_for_the_current_snapshot() {
 fn language_server_replays_an_isolated_transcript() {
     let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
     let source = wat::parse_str(include_str!("../../../bootstrap/source.watt")).unwrap();
+    let compiler = wat::parse_str(include_str!("../../../bootstrap/compiler.watt")).unwrap();
     let requests: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../../../tests/lsp.json")).unwrap();
     let frame = |v: &serde_json::Value| {
@@ -598,12 +599,17 @@ fn language_server_replays_an_isolated_transcript() {
     };
     let run = |input: &str| {
         let mut data = vec![];
-        for bytes in [driver.as_slice(), source.as_slice(), input.as_bytes()] {
+        for bytes in [
+            driver.as_slice(),
+            source.as_slice(),
+            compiler.as_slice(),
+            input.as_bytes(),
+        ] {
             data.extend((bytes.len() as u32).to_le_bytes());
             data.extend(bytes);
         }
         INPUT.with_borrow_mut(|mem| *mem = data);
-        candidate::candidate(1, 0, 0, 8)
+        candidate::candidate(2, 0, 0, 8)
     };
     assert!(run(&frame(requests.last().unwrap())) < 0);
     assert!(run("Content-Length: 9\r\n\r\n{}") < 0);
