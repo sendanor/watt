@@ -15,8 +15,12 @@ cat "$work/log"
 unit=$(sed -n 's/^ *Running unittests src\/lib.rs (\(.*\))$/\1/p' "$work/log")
 PATH="$(rustc --print target-libdir)/../bin:$PATH"
 llvm-profdata merge -sparse "$work"/*.profraw -o "$work/merged"
-llvm-cov report "$unit" -instr-profile="$work/merged" studio/runtime/src/lib.rs studio/runtime/src/candidate.rs studio/runtime/src/benchmark.rs studio/runtime/src/editor.rs src/host/loader/editor/bridge.rs >"$work/report"
+# LLVM may retain the relative #[path] of the shared editor bridge.
+# Report every production file in this unit and require the bridge explicitly.
+llvm-cov report "$unit" -instr-profile="$work/merged" --ignore-filename-regex="tests[.]rs$|^/rustc/" >"$work/report"
 cat "$work/report"
+llvm-cov show "$unit" -instr-profile="$work/merged" --ignore-filename-regex="tests[.]rs$|^/rustc/" | grep -E " +0[|]" || true
+grep -q "editor/bridge[.]rs" "$work/report"
 awk '$1=="TOTAL" && $5>0 && $6==0 && $8>0 && $9==0 {ok=1} END{exit !ok}' "$work/report"
 node --test --test-isolation=none --experimental-test-coverage \
     --test-coverage-include='studio/site/worker/*.mjs' --test-coverage-lines=100 \

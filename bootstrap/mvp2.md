@@ -33,7 +33,7 @@ For `fmt`, `doc`, `lint`, `query` and `review`, options may precede or follow th
 
 Development disks include the [editor session module](source-tools.md#portable-field-sessions) as `editor.wasm`. It has no imports or filesystem grant. Each session belongs to one source snapshot.
 
-Mode 0 accepts `source.wasm tool SOURCE PROGRAM WRITE FORMAT [DISK]`. The host queries the saved source and runs PROGRAM against its fields. Only the resulting proposal enters the patch workflow. The program has no disk or WASI imports.
+Mode 0 accepts `source.wasm tool SOURCE PROGRAM WRITE FORMAT [DISK]`. The host queries the saved source and runs PROGRAM against its fields. A selector lookup runs the WATT source tool against the same single-file snapshot and checks the revision before handing the field ID to the session. Only the resulting proposal enters the patch workflow. The program has no disk or WASI imports.
 
 Mode 0 accepts `source.wasm patch SOURCE REQUEST WRITE FORMAT`. WRITE is empty or `--write`. FORMAT is empty or `--json`. The host runs `source.wasm patch-plan SOURCE REQUEST [--json]` with just the two saved inputs and no write grant. The first output line is a JSON string containing the candidate. The remaining bytes are the preview. The host prepares the candidate and reachable imports as for a saved query, validates on a disposable disk and releases the preview only after successful compilation. Only WRITE authorizes replacing SOURCE in the current transaction. The patch file, temporary artifacts and imports are never published as part of the edit.
 

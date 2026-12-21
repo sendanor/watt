@@ -493,7 +493,7 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         ensure!(request.ends_with(".wasm"), "expected a Wasm editor");
         (
             "proposal.patch.json".to_string(),
-            editor::propose(input.clone(), source, &path, data)?,
+            editor::propose(input.get(&path)?, source, &path, data)?,
         )
     } else {
         (request, data.to_vec())

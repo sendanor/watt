@@ -537,17 +537,23 @@ fn mounted_command_releases_changes_only_on_success() {
 fn editor_only_proposes_changes_for_the_current_snapshot() {
     let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
     let source = include_str!("../../../examples/source/edit.watt");
-    let snapshot =
-        br#"{"revision":"abc","symbols":[{"fields":[{"id":"main/code/const/1","value":"2"}]}]}"#;
+    let query = wat::parse_str(include_str!("../../../bootstrap/source.watt")).unwrap();
+    let text = include_bytes!("../../../examples/source/main.wat");
     let run = |program: &str| {
         let code = wat::parse_str(program).unwrap();
         let mut frame = Vec::new();
-        for field in [code.as_slice(), driver.as_slice(), snapshot] {
+        for field in [
+            code.as_slice(),
+            driver.as_slice(),
+            query.as_slice(),
+            b"main.wat",
+            text,
+        ] {
             frame.extend((field.len() as u32).to_le_bytes());
             frame.extend(field);
         }
         INPUT.with_borrow_mut(|mem| *mem = frame);
-        candidate::candidate(1, 0, 0, 7)
+        candidate::candidate(3, 0, 0, 7)
     };
     for bad in [
         source.replace("watt_source_v1", "denied"),
@@ -560,12 +566,22 @@ fn editor_only_proposes_changes_for_the_current_snapshot() {
     ] {
         assert!(run(&bad) < 0);
     }
-    let n = run(source);
+    let key = r#"(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"#;
+    let editor = source
+        // A second lookup must issue a fresh handle after release.
+        .replace("(local.set $field (call $find (i32.const 0) (i32.const 17)))",
+            "(call $release (call $find (i32.const 0) (i32.const 17))) (local.set $field (call $find (i32.const 0) (i32.const 17)))")
+        .replace("main/code/const/1", &key.replace('"', "\\\""))
+        .replace("const 17", &format!("const {}", key.len()))
+        .replace("const 32", "const 128");
+    assert!(run(source) > 8);
+    assert!(run(&editor.replace("i32.add", "i32.sub")) < 0);
+    let n = run(&editor);
     assert!(n > 8, "{:?}", OUTPUT.with_borrow(Clone::clone));
     let frame = INPUT.with_borrow(Clone::clone);
     let parsed: serde_json::Value = serde_json::from_slice(&frame[4..frame.len() - 4]).unwrap();
     assert_eq!(
         parsed,
-        serde_json::json!({"revision":"abc","edits":[{"id":"main/code/const/1","old":"2","value":"3"}]})
+        serde_json::json!({"revision":"bd17f143f3e5a8a547e6f7b86006af873d599cf67b9aa9fa85be3990b86faf86","edits":[{"id":"main/code/const/1","old":"2","value":"3"}]})
     );
 }

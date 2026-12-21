@@ -3881,3 +3881,41 @@ fn shared_named_editor_keeps_program_and_source_on_one_disk() {
     }
     assert_eq!(shell(&p, &["cat", "main.wat"], 0), "parent");
 }
+
+#[test]
+fn shared_editor_selects_only_unique_operands() {
+    let p = workspace("selector-editor", false);
+    let source = include_str!("../examples/source/main.wat");
+    let key = r#"(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"#;
+    let editor = include_str!("../examples/source/edit.watt")
+        // A second lookup must issue a fresh handle after release.
+        .replace("(local.set $field (call $find (i32.const 0) (i32.const 17)))",
+            "(call $release (call $find (i32.const 0) (i32.const 17))) (local.set $field (call $find (i32.const 0) (i32.const 17)))")
+        .replace("main/code/const/1", &key.replace('"', "\\\""))
+        .replace("const 17", &format!("const {}", key.len()))
+        .replace("const 32", "const 128");
+    command(&p, "select", &editor);
+    let expr = "(i32.add (i32.const 1) (i32.const 2))";
+    let args = ["tool", "select.wasm", "main.wat", "--write"];
+    for invalid in [
+        source.replace("i32.add", "i32.sub"),
+        source.replace(expr, &format!("(i32.mul {expr} {expr})")),
+    ] {
+        put(&p, "main.wat", &invalid);
+        let before = p.read("dev");
+        shell(&p, &args, 2);
+        assert_eq!(before, p.read("dev"));
+    }
+    for text in [
+        source.to_owned(),
+        source.replace(expr, "i32.const 1 i32.const 2 i32.add"),
+    ] {
+        put(&p, "main.wat", &text);
+        p.put("main.wat", &text);
+        assert_eq!(shell(&p, &args, 0), p.cli(&args, 0));
+        assert_eq!(
+            shell(&p, &["cat", "main.wat"], 0).as_bytes(),
+            p.read("main.wat")
+        );
+    }
+}

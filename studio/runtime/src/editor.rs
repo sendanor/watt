@@ -29,6 +29,62 @@ fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Res
         .instantiate(&mut *store, &m)?
         .ensure_no_start(store)?)
 }
-pub(super) fn run(engine: &Engine, driver: &[u8], code: &[u8], snapshot: &[u8]) -> Result<Vec<u8>> {
-    bridge::run(engine, driver, code, snapshot, limits())
+/// Only the host can supply this immutable single-file query scope.
+struct Scope {
+    program: Vec<u8>,
+    path: String,
+    text: Vec<u8>,
+    fuel: u64,
+}
+
+impl Scope {
+    fn query(&mut self, selector: Option<&str>) -> Result<Vec<u8>> {
+        // Role 2 is the existing read-only source tool. It cannot invoke
+        // another editor. Each query receives one file and no output grants.
+        let mut frame = Vec::new();
+        let mut push = |bytes: &[u8]| {
+            frame.extend((bytes.len() as u32).to_le_bytes());
+            frame.extend(bytes);
+        };
+        push(&self.program);
+        push(b"");
+        push(b"source.wasm");
+        push(b"query");
+        push(self.path.as_bytes());
+        if let Some(key) = selector {
+            push(b"--select");
+            push(key.as_bytes());
+        }
+        push(self.path.as_bytes());
+        push(&self.text);
+        let result = super::candidate::execute(
+            &frame,
+            if selector.is_some() { 5 } else { 3 },
+            0,
+            0,
+            2,
+            &mut self.fuel,
+        )?;
+        // With no outputs the first framed value is stdout.
+        let size = u32::from_le_bytes(result[..4].try_into().unwrap()) as usize;
+        Ok(result[4..4 + size].to_vec())
+    }
+}
+
+pub(super) fn run(
+    engine: &Engine,
+    driver: &[u8],
+    code: &[u8],
+    program: Vec<u8>,
+    path: String,
+    text: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let mut scope = Scope {
+        fuel: 200_000_000,
+        program,
+        path,
+        text,
+    };
+    let snapshot = scope.query(None)?;
+    bridge::run(engine, driver, code, scope, &snapshot, limits())
 }

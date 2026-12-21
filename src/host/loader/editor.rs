@@ -25,15 +25,40 @@ fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Res
     linker.instantiate(store, &module)
 }
 
-pub(super) fn propose(input: Disk, source: &[u8], path: &str, code: &[u8]) -> Result<Vec<u8>> {
-    let args = ["query".to_string(), path.to_owned()];
-    let (status, snapshot) = source_record(Workspace::Scoped(input, source, None), &args)?;
-    ensure!(status == 0, "cannot inspect editor source");
+/// Only the host can supply this immutable single-file query scope.
+struct Scope {
+    program: Vec<u8>,
+    path: String,
+    text: Vec<u8>,
+}
+
+impl Scope {
+    fn query(&self, selector: Option<&str>) -> Result<Vec<u8>> {
+        let mut input = Disk::new(std::path::Path::new(""));
+        input.insert(&self.path, self.text.clone())?;
+        let mut args = vec!["query".to_string(), self.path.clone()];
+        if let Some(key) = selector {
+            args.extend(["--select".to_owned(), key.to_owned()]);
+        }
+        let (status, record) = source_record(Workspace::Scoped(input, &self.program, None), &args)?;
+        ensure!(status == 0, "cannot inspect editor source");
+        Ok(record)
+    }
+}
+
+pub(super) fn propose(text: &[u8], source: &[u8], path: &str, code: &[u8]) -> Result<Vec<u8>> {
+    let scope = Scope {
+        program: source.to_vec(),
+        path: path.to_owned(),
+        text: text.to_vec(),
+    };
+    let snapshot = scope.query(None)?;
     let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt"))?;
     bridge::run(
         &crate::host::engine()?,
         &driver,
         code,
+        scope,
         &snapshot,
         crate::host::limits(),
     )
@@ -54,6 +79,11 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
         &crate::host::engine()?,
         &driver,
         b"never instantiated",
+        Scope {
+            program: vec![],
+            path: String::new(),
+            text: vec![],
+        },
         &snapshot,
         crate::host::limits(),
     )

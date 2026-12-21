@@ -27,7 +27,18 @@ struct Field {
     value: String,
 }
 
+use super::Scope;
+
+#[derive(Deserialize)]
+struct Selection {
+    revision: String,
+    node: Field,
+}
+
 struct Session {
+    scope: Scope,
+    revision: String,
+    selections: std::collections::BTreeMap<String, String>,
     store: Store<StoreLimits>,
     instance: Instance,
     memory: Memory,
@@ -69,6 +80,30 @@ fn check_size(n: usize) -> Result<()> {
 fn find(mut caller: Caller<'_, Session>, ptr: u32, n: u32) -> Result<u32> {
     copy_from(&mut caller, ptr, n, ID)?;
     let s = caller.data_mut();
+    // Resolve computed expressions at lookup time. Never interpret a selector
+    // as a path or let a NUL truncate it at the WASI argv boundary.
+    let key = utf8(&s.memory.data(&s.store)[ID..ID + n as usize])?;
+    let n = if key.starts_with("(select ") {
+        (!key.contains('\0'))
+            .then_some(())
+            .ok_or(fault("invalid selector"))?;
+        if !s.selections.contains_key(key) {
+            let bytes = s.scope.query(Some(key))?;
+            let result: Selection = serde_json::from_slice(&bytes)
+                .ok()
+                .ok_or(fault("invalid selection"))?;
+            (result.revision == s.revision)
+                .then_some(())
+                .ok_or(fault("stale selection"))?;
+            check_size(result.node.id.len())?;
+            s.selections.insert(key.to_owned(), result.node.id);
+        }
+        let id = &s.selections[key];
+        s.memory.write(&mut s.store, ID, id.as_bytes())?;
+        id.len() as u32
+    } else {
+        n
+    };
     let find = s
         .instance
         .get_typed_func::<u32, u32>(&mut s.store, "find")?;
@@ -165,6 +200,7 @@ pub(super) fn run(
     engine: &Engine,
     driver: &[u8],
     code: &[u8],
+    scope: Scope,
     snapshot: &[u8],
     limits: StoreLimits,
 ) -> Result<Vec<u8>> {
@@ -192,6 +228,9 @@ pub(super) fn run(
     let mut tool = Store::new(
         engine,
         Session {
+            scope,
+            revision: snapshot.revision.clone(),
+            selections: Default::default(),
             store,
             instance,
             memory,

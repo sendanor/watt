@@ -80,7 +80,7 @@ Use `query main.watt --symbol square` to inspect the function’s signature, tes
 
 Use `patch main.watt edit.patch.json` to preview a [field edit](bootstrap/source-tools.md#preview-a-precise-change) in the CLI, virtual shell or Studio. Get the revision and field IDs from `query`. Add `--write` to save a checked edit, then run `test main.watt` to check its behavior.
 
-To write a custom editor, start with [edit.watt](examples/source/edit.watt) and the [tool interface](bootstrap/source-tools.md#write-a-tool-in-watt). In Studio or the virtual shell, preview changes with `tool edit.wasm main.wat`. Add `--write` to save a validated edit. Use `--disk demo.wdisk` to read both files and save changes inside a named disk.
+To write a custom editor, start with [edit.watt](examples/source/edit.watt) and the [tool interface](bootstrap/source-tools.md#write-a-tool-in-watt). Editors can find a field by ID or by a unique `query --select` expression. In Studio or the virtual shell, preview changes with `tool edit.wasm main.wat`. Add `--write` to save a validated edit. Use `--disk demo.wdisk` to read both files and save changes inside a named disk.
 
 Try `expand main.watt` in the virtual shell or Studio to inspect private macro calls and pipelines. The command checks nested source imports and prints only the selected module. Add `--json` for the [source map](bootstrap/source-tools.md#inspect-expansion). Use `expand main.watt --unfused` to keep filtering, mapping and reduction separate when a stage has side effects or can trap.
 

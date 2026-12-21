@@ -23,6 +23,7 @@ const modules = Object.fromEntries(
     ],
   ),
 );
+modules.sourceBytes = read(dir + "/worker/source.wasm");
 modules.editorBytes = read(dir + "/worker/editor.wasm");
 modules.catalog = (
   await import(pathToFileURL(dir + "/worker/catalog.mjs").href)
@@ -4156,4 +4157,27 @@ test("tool selects both operands on a named image or directory and preserves the
     assert.ok((await cmd("tool --disk " + root + " edit.wasm ../main.wat --write")).error);
     assert.deepEqual(await snapshot(env.DB, owner), after);
   }
+});
+
+test("field editors resolve selectors once against the original source and reject ambiguous matches", async () => {
+  const owner = "selector-editor";
+  const source = read("examples/source/main.wat", "utf8");
+  const expr = "(i32.add (i32.const 1) (i32.const 2))";
+  const key = '(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))';
+  const editor = read("examples/source/edit.watt", "utf8")
+    .replace("main/code/const/1", JSON.stringify(key).slice(1, -1))
+    .replace("const 17", "const " + key.length).replaceAll("const 32", "const 128");
+  const program = encode(compile(modules.compiler, { "select.watt": editor }, "select.watt"));
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {
+    "main.wat": source,
+    "missing.wat": source.replace("i32.add", "i32.sub"),
+    "ambiguous.wat": source.replace(expr, "(i32.mul " + expr + " " + expr + ")"),
+  }, artifacts: { "select.wasm": program } });
+  const cmd = path => post({ action: "shell", raw: "tool select.wasm " + path + " --write", revision: 1 }, owner);
+  const before = await snapshot(env.DB, owner);
+  for (const path of ["missing.wat", "ambiguous.wat"]) assert.ok((await cmd(path)).error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  const saved = await cmd("main.wat");
+  assert.equal(saved.passed, true, saved.error);
+  assert.equal((await snapshot(env.DB, owner)).files["main.wat"], source.replace("const 2", "const 3"));
 });

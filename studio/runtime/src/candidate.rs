@@ -376,12 +376,13 @@ fn install(linker: &mut Linker<Workspace>, role: u32) -> Result<()> {
 
 // The trusted adapter sends length-prefixed byte strings. Only the first
 // string is executable. Remaining strings are stdin, argv, outputs, names and file pairs.
-fn execute(
+pub(super) fn execute(
     mut frame: &[u8],
     argc: usize,
     count: usize,
     names: usize,
     role: u32,
+    remaining: &mut u64,
 ) -> Result<Vec<u8>> {
     let take = |data: &mut &[u8]| -> Result<Vec<u8>> {
         let n = u32::from_le_bytes(
@@ -400,11 +401,15 @@ fn execute(
     let engine = Engine::new(&config);
     let code = take(&mut frame)?;
     if role == 7 {
-        require(code.len() <= 128 * 1024 && argc == 1 && count == 0 && names == 0)?;
+        require(code.len() <= 128 * 1024 && argc == 3 && count == 0 && names == 0)?;
         let driver = take(&mut frame)?;
-        let snapshot = take(&mut frame)?;
+        let program = take(&mut frame)?;
+        let path = String::from_utf8(take(&mut frame)?)
+            .ok()
+            .ok_or(Error::new("Invalid source path"))?;
+        let text = take(&mut frame)?;
         require(frame.is_empty())?;
-        let proposal = super::editor::run(&engine, &driver, &code, &snapshot)?;
+        let proposal = super::editor::run(&engine, &driver, &code, program, path, text)?;
         require(proposal.len() + 8 <= LIMIT)?;
         let mut result = (proposal.len() as u32).to_le_bytes().to_vec();
         result.extend(proposal);
@@ -475,7 +480,8 @@ fn execute(
     } else {
         10_000_000
     };
-    store.set_fuel(fuel)?;
+    // All selector queries within one editor share this allowance.
+    store.set_fuel(fuel.min(*remaining))?;
     let mut linker = Linker::new(&engine);
     install(&mut linker, role)?;
     let instance = linker
@@ -492,6 +498,7 @@ fn execute(
             return Err(Error::new(format!("{error} {text}")));
         }
     }
+    *remaining = store.get_fuel()?;
     let mut result = Vec::new();
     let state = store.into_data();
     if let Some(stderr) = state.stderr {
@@ -539,15 +546,17 @@ fn execute(
 
 #[no_mangle]
 pub extern "C" fn candidate(argc: usize, outputs: usize, names: usize, role: u32) -> i32 {
-    INPUT.with_borrow_mut(|frame| match execute(frame, argc, outputs, names, role) {
-        Ok(result) => {
-            *frame = result;
-            frame.len() as i32
+    INPUT.with_borrow_mut(|frame| {
+        match execute(frame, argc, outputs, names, role, &mut 200_000_000) {
+            Ok(result) => {
+                *frame = result;
+                frame.len() as i32
+            }
+            Err(e) => OUTPUT.with_borrow_mut(|out| {
+                *out = e.to_string();
+                -(out.len() as i32)
+            }),
         }
-        Err(e) => OUTPUT.with_borrow_mut(|out| {
-            *out = e.to_string();
-            -(out.len() as i32)
-        }),
     })
 }
 

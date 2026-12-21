@@ -55,5 +55,7 @@ for (const [source, name] of [
   writeFileSync(join(site, "worker", name + ".wasm"), compile(compiler, files, source));
 }
 // The interpreter consumes trusted session bytes alongside the untrusted editor.
-const editor = readFileSync(join(site, "worker/editor.wasm"));
-writeFileSync(join(site, "worker/editor.mjs"), "export default new Uint8Array([" + editor.join(",") + "]);\n");
+for (const name of ["editor", "source"]) {
+  const bytes = readFileSync(join(site, "worker", name + ".wasm"));
+  writeFileSync(join(site, "worker", name === "editor" ? "editor.mjs" : "source-bytes.mjs"), "export default new Uint8Array([" + bytes.join(",") + "]);\n");
+}

@@ -535,10 +535,10 @@ export async function shell(env, owner, body, modules) {
               "Choose a saved source and a separate patch file.");
             let changes = files[request];
             if (editing) {
-              const snapshot = tool(modules, toolset, "source", ["source.wasm", "query", path], { [path]: sources[path] }, []);
+              const queryBytes = toolset ? decode(toolset.source) : modules.sourceBytes;
               const program = view ? view.files[input] : binary(input);
               requireInput(input.endsWith(".wasm") && program, "Editor not found.");
-              changes = candidate(modules.runtime, program, [snapshot.output], {}, [], 7, modules.editorBytes).output;
+              changes = candidate(modules.runtime, program, [queryBytes, path, sources[path]], {}, [], 7, modules.editorBytes).output;
             }
             const plan = ["source.wasm", "patch-plan", path, request];
             if (args[5]) plan.push(args[5]);
