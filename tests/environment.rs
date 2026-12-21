@@ -3962,9 +3962,22 @@ fn shared_lsp_session_is_ephemeral() {
     let native = parse(with_input(&p, &["lsp"], &input, 0));
     assert_eq!(out.len(), native.len(), "{out:?}");
     for i in [
-        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 30, 32, 33,
+        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 30, 44, 45,
     ] {
         assert_eq!(out[i], native[i], "{i}");
+    }
+    assert_eq!(out[41]["params"]["diagnostics"], serde_json::json!([]));
+    for i in [42, 43] {
+        assert_eq!(out[i]["params"]["diagnostics"][0]["code"], "INVALID_SOURCE");
+    }
+    assert!(out[36]["result"]["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("lib/math.watt"));
+    assert_eq!(out[33]["params"]["diagnostics"], serde_json::json!([]));
+    assert_eq!(out[34]["result"]["diagnostics"], serde_json::json!([]));
+    for i in [36, 38] {
+        assert_eq!(out[i]["result"]["diagnostics"][0]["code"], "INVALID_SOURCE");
     }
     assert_eq!(out[25]["error"]["code"], -32602);
     assert_eq!(

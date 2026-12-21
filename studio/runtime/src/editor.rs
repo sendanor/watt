@@ -51,7 +51,11 @@ impl Scope {
     }
     // Frame the active WATT tools with a disposable input and only the
     // requested output. The interpreter validates role 0 Wasm before return.
-    fn compile(&mut self, code: &[u8]) -> Result<String> {
+    fn compile(
+        &mut self,
+        code: &[u8],
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<String> {
         let mut frame = Vec::new();
         for field in [
             self.compiler.as_slice(),
@@ -66,6 +70,10 @@ impl Scope {
             code,
         ] {
             push(&mut frame, field);
+        }
+        for (path, data) in files {
+            push(&mut frame, path.as_bytes());
+            push(&mut frame, &data);
         }
         match super::candidate::execute(&frame, 5, 1, 0, 0, &mut self.fuel) {
             Ok(_) => Ok(String::new()),

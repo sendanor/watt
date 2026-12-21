@@ -1,5 +1,5 @@
 //! Bounded JSON-RPC transport for the WATT editor. Both runtimes marshal
-//! the same wire format. Document URIs are opaque keys, never host paths.
+//! the same wire format. Only open file:///home/ buffers can supply imports.
 use super::{fault, instantiate, new_store, Engine, Linker, Result, Scope};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -82,9 +82,75 @@ fn message(detail: &str) -> &str {
 #[test]
 fn reject_invalid_preparation_and_bound_diagnostic_arguments() {
     assert!(prepared_body(b"D[]").is_err());
+    assert!(record(b"D[]").is_err());
+    assert!(record(b"D[42]\n").is_err());
+    assert_eq!(
+        relative("lib/a.watt", "./b.watt").as_deref(),
+        Some("lib/b.watt")
+    );
+    for path in [
+        "/root.watt",
+        "../../x.watt",
+        "%2e%2e/x.watt",
+        "a//b.watt",
+        "secret.json",
+    ] {
+        assert!(relative("lib/a.watt", path).is_none());
+    }
     assert_eq!(message("bad\0diagnostic"), "Compiler rejected source");
     assert_eq!(message(&"x".repeat(1025)), "Compiler rejected source");
     assert_eq!(message(" ok\n"), "ok");
+}
+
+type Documents = BTreeMap<String, (i64, String)>;
+const HOME: &str = "file:///home/";
+
+// Use one spelling per open source. Never decode a URI into a host path.
+fn source_path(uri: &str) -> Option<&str> {
+    let path = uri.strip_prefix(HOME)?;
+    (path.len() <= 512
+        && (path.ends_with(".watt") || path.ends_with(".wat"))
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        }))
+    .then_some(path)
+}
+
+fn relative(file: &str, name: &str) -> Option<String> {
+    let mut parts: Vec<_> = file.split('/').collect();
+    parts.pop();
+    for part in name.split('/') {
+        match part {
+            "" => return None,
+            "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    let uri = format!("{HOME}{}", parts.join("/"));
+    source_path(&uri).map(str::to_owned)
+}
+
+fn record(bytes: &[u8]) -> Result<(Vec<String>, &[u8])> {
+    let Some(header) = bytes.strip_prefix(b"D") else {
+        return Ok((vec![], prepared_body(bytes)?));
+    };
+    let end = header
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or(fault("missing import list terminator"))?;
+    (end <= 65536)
+        .then_some(())
+        .ok_or(fault("oversized import list"))?;
+    let edges = serde_json::from_slice(&header[..end])
+        .ok()
+        .ok_or(fault("invalid imports"))?;
+    Ok((edges, prepared_body(&header[end + 1..])?))
 }
 
 impl Scope {
@@ -97,25 +163,75 @@ impl Scope {
 
     // Only the compiler sees expanded bytes. Ask WATT to map any error
     // back to the original document before producing the query snapshot.
-    fn validate(&mut self) -> Result<(&'static str, String)> {
-        let prepared = self.invoke("isolated-input", &[], None)?;
-        let (verb, detail) = match prepared_body(&prepared)? {
-            [b'E', error @ ..] => (
+    fn validate(&mut self, docs: Option<&Documents>) -> Result<(&'static str, String)> {
+        let verb = if docs.is_some() {
+            "query-input"
+        } else {
+            "isolated-input"
+        };
+        let prepared = self.invoke(verb, &[], None)?;
+        let (edges, body) = record(&prepared)?;
+        if let [b'E', error @ ..] = body {
+            return Ok((
                 "rejected-query",
-                String::from_utf8_lossy(error).into_owned(),
-            ),
-            [b'T', code @ ..] => ("mapped-query", self.compile(code)?),
-            _ => {
-                let text = std::mem::take(&mut self.text);
-                let result = self.compile(&text);
-                self.text = text;
-                ("isolated-query", result?)
+                message(&String::from_utf8_lossy(error)).to_owned(),
+            ));
+        }
+        let mut files = BTreeMap::new();
+        let mut budget = LIMIT;
+        let mut queue = std::collections::VecDeque::from([(self.path.clone(), edges, None)]);
+        while let Some((parent, names, origin)) = queue.pop_front() {
+            for (i, name) in names.iter().enumerate() {
+                let Some(path) = relative(&parent, name) else {
+                    continue;
+                };
+                if path == self.path || files.contains_key(&path) {
+                    continue;
+                }
+                let Some((_, text)) = docs.and_then(|open| open.get(&format!("{HOME}{path}")))
+                else {
+                    continue;
+                };
+                (files.len() < 63)
+                    .then_some(())
+                    .ok_or(fault("query source limit exceeded"))?;
+                let via = origin.unwrap_or(i + 1);
+                // Only expose this dependency to its preparation pass.
+                let entry = std::mem::replace(&mut self.path, path.clone());
+                let original = std::mem::replace(&mut self.text, text.as_bytes().to_vec());
+                let result = self.invoke("dependency-input", &[], None);
+                self.path = entry;
+                self.text = original;
+                let data = result?;
+                let (children, body) = record(&data)?;
+                if let [b'E', error @ ..] = body {
+                    let detail = format!(
+                        "{path}: {}\nvia import-source #{via}",
+                        String::from_utf8_lossy(error)
+                    );
+                    return Ok(("rejected-query", message(&detail).to_owned()));
+                }
+                let code = body.strip_prefix(b"T").unwrap_or(text.as_bytes());
+                budget = budget
+                    .checked_sub(code.len())
+                    .ok_or(fault("expanded import limit"))?;
+                files.insert(path.clone(), code.to_vec());
+                queue.push_back((path, children, Some(via)));
             }
+        }
+        let code = body.strip_prefix(b"T").unwrap_or(&self.text).to_vec();
+        let detail = self.compile(&code, files)?;
+        let verb = if !body.is_empty() && !detail.is_empty() {
+            "mapped-query"
+        } else if docs.is_some() {
+            "checked-query"
+        } else {
+            "isolated-query"
         };
         Ok((verb, message(&detail).to_owned()))
     }
 
-    fn preview(&mut self, text: &str, patch: &Value) -> Result<Value> {
+    fn preview(&mut self, text: &str, patch: &Value, docs: Option<&Documents>) -> Result<Value> {
         self.text = text.as_bytes().to_vec();
         let bytes = patch.to_string();
         let plan = self.invoke(
@@ -135,7 +251,7 @@ impl Scope {
             .ok()
             .ok_or(fault("invalid patch report"))?;
         self.text = next.as_bytes().to_vec();
-        let (verb, message) = self.validate()?;
+        let (verb, message) = self.validate(docs)?;
         (verb != "rejected-query" && message.is_empty())
             .then_some(())
             .ok_or(fault("invalid patch"))?;
@@ -143,9 +259,14 @@ impl Scope {
     }
 }
 
-fn snapshot(scope: &mut Scope, text: &str, selector: Option<&str>) -> Result<Value> {
+fn snapshot(
+    scope: &mut Scope,
+    text: &str,
+    selector: Option<&str>,
+    docs: Option<&Documents>,
+) -> Result<Value> {
     scope.text = text.as_bytes().to_vec();
-    let (verb, detail) = scope.validate()?;
+    let (verb, detail) = scope.validate(docs)?;
     let mut args = vec![detail.as_str()];
     if let Some(key) = selector {
         args.extend(["--select", key]);
@@ -158,8 +279,8 @@ fn snapshot(scope: &mut Scope, text: &str, selector: Option<&str>) -> Result<Val
         .ok_or(fault("incomplete source snapshot"))
 }
 
-fn diagnostics(scope: &mut Scope, uri: &str, text: &str) -> Vec<Value> {
-    let Ok(view) = snapshot(scope, text, None) else {
+fn diagnostics(scope: &mut Scope, uri: &str, text: &str, docs: Option<&Documents>) -> Vec<Value> {
+    let Ok(view) = snapshot(scope, text, None, docs) else {
         return vec![
             json!({"code":"INVALID_SOURCE","severity":1,"message":"Invalid source","range":range(text,&Value::Null)}),
         ];
@@ -268,6 +389,8 @@ pub(super) fn serve(
             old.map_or(0, |v| v.0),
             version.unwrap_or_default(),
         );
+        let path = source_path(uri);
+        scope.path = path.unwrap_or("buffer.watt").to_owned();
         let op = route.call(&mut store, fields)?;
         let result = |value: Value| json!({"jsonrpc":"2.0","id":id,"result":value});
         let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
@@ -303,13 +426,13 @@ pub(super) fn serve(
                         uri.to_owned(),
                         (version.unwrap_or_default(), text.to_owned()),
                     );
-                    diagnostics(&mut scope, uri, text)
+                    diagnostics(&mut scope, uri, text, path.map(|_| &docs))
                 };
                 json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
             }
             11 => {
                 let text = &old.ok_or(fault("missing document"))?.1;
-                match scope.preview(text, &params["patch"]) {
+                match scope.preview(text, &params["patch"], path.map(|_| &docs)) {
                     Ok(preview) => result(preview),
                     Err(_) => error(-32602, "patch rejected"),
                 }
@@ -351,7 +474,7 @@ pub(super) fn serve(
                     } else {
                         None
                     };
-                    match snapshot(&mut scope, text, selector) {
+                    match snapshot(&mut scope, text, selector, path.map(|_| &docs)) {
                         Err(_) => error(-32602, "invalid selector"),
                         Ok(mut view) if op == 8 => {
                             if selector.is_none() {

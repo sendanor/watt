@@ -38,9 +38,16 @@ impl Scope {
     fn query(&mut self, selector: Option<&str>) -> Result<Vec<u8>> {
         self.source("query", selector.map(|key| ("--select", key)))
     }
-    fn compile(&self, code: &[u8]) -> Result<String> {
+    fn compile(
+        &self,
+        code: &[u8],
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<String> {
         let mut disk = Disk::new(std::path::Path::new(""));
         disk.insert(&self.path, code.to_vec())?;
+        for (path, data) in files {
+            disk.insert(&path, data)?;
+        }
         let args = [
             "build".into(),
             self.path.clone(),
