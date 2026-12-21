@@ -1035,6 +1035,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&[], "watt check 'a b'\nbuild x -o y\nwatt run x --invoke f 1\ntest x\ncd dir\nrun\nbuild\n",0)?;
             run(&["--editor", "a.watt"], "test\n", 0)?;
             run(&["run", "x", "--invoke"], "", 2)?;
+            run(&["check", "--root", "src", "src/main.watt"], "", 0)?;
+            run(&["run", "--root", "src", "--disk", "dev", "x.wasm"], "", 2)?;
+            run(&["check", "--root", "src"], "", 2)?;
+            run(&["build", "--root", "--bad"], "", 2)?;
             run(&["run", "x", "--", "--wasi"], "", 2)?;
             run(&["run", "--invoke", "f", "x", "-4"], "", 0)?;
             run(&["build", "--help"], "", 0)?;

@@ -3178,3 +3178,37 @@ fn shared_wasi_root_only_publishes_successful_folder_writes() {
         assert_eq!(shell(&p, &["cat", "result.watt"], 0), "outer\n");
     }
 }
+
+#[test]
+fn shared_source_root_filters_imports_and_preserves_previous_builds() {
+    let p = workspace("source-grant", false);
+    let lib = r#"(module (func (export "value") (result i32) i32.const 42))"#;
+    let app = r#"(module (import-source "lib.watt" "value" (func $v (result i32)))
+        (func (export "main") (result i32) call $v))"#;
+    put(&p, "src/lib.watt", lib);
+    put(&p, "src/main.watt", app);
+    put(&p, "src2/lib.watt", lib);
+    put(
+        &p,
+        "src/escape.watt",
+        &app.replace("lib.watt", "../src2/lib.watt"),
+    );
+    assert_eq!(script(&p, "check --root src src/main.watt\nbuild src/main.watt -o app.wasm --root src\nrun app.wasm\nrun --root src src/main.watt\n", 0), "42\n42\n");
+    assert_eq!(script(&p, "cd src\nrun main.watt --root .\nwatt --compiler /home/compiler.wasm run --root . main.watt\n", 0), "42\n42\n");
+    assert_eq!(script(&p, "run src/escape.watt --root /home\n", 0), "42\n");
+    let before = p.read("dev");
+    for raw in [
+        "build --root src src/escape.watt -o app.wasm",
+        "watt --compiler compiler.wasm check --root src src/escape.watt",
+        "run --root src src2/lib.watt",
+        "check --root missing src/main.watt",
+        "build --root src --root src src/main.watt",
+        "check src/main.watt --root",
+        "check --root src",
+        "check --root src a.wasm b.wasm",
+        "run --root src --disk /home app.wasm",
+    ] {
+        script(&p, &format!("{raw}\n"), 2);
+        assert_eq!(p.read("dev"), before);
+    }
+}

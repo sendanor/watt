@@ -225,10 +225,10 @@ impl Disk {
 
     // A user-built compiler receives source text and its own executable.
     // Keep stale artifacts, unrelated files and publication metadata out.
-    pub(crate) fn compiler_snapshot(&self, program: &str) -> Result<Self> {
+    pub(crate) fn compiler_snapshot(&self, program: &str, prefix: &str) -> Result<Self> {
         let mut copy = Self::new(Path::new(""));
         for (name, bytes) in &self.files {
-            if name.ends_with(".watt") || name.ends_with(".wat") {
+            if name.starts_with(prefix) && (name.ends_with(".watt") || name.ends_with(".wat")) {
                 copy.insert(name, bytes.clone())?;
             }
         }

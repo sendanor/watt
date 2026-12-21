@@ -944,6 +944,36 @@ for (const root of ["image", "tree", "/home"]) {
   });
 }
 
+test("source roots filter imports before check, build and run", async () => {
+  const owner = "source-grant";
+  const lib = '(module (func (export "value") (result i32) i32.const 42))';
+  const app = '(module (import-source "lib.watt" "value" (func $v (result i32))) (func (export "main") (result i32) call $v))';
+  const files = { "src/lib.watt": lib, "src/main.watt": app, "src2/lib.watt": lib,
+    "src/escape.watt": app.replace("lib.watt", "../src2/lib.watt") };
+  const artifacts = { "local.wasm": encode(read(dir + "/worker/compiler.wasm")) };
+  await commit(env.DB, owner, { revision: 0, directories: ["src", "src2"], files, artifacts });
+  let revision = 1;
+  const cmd = (raw, cwd = "") => post({ action: "shell", raw, revision, cwd }, owner);
+  const check = await cmd("check --root src src/main.watt");
+  assert.equal(check.passed, true, check.error);
+  const built = await cmd("build src/main.watt -o app.wasm --root src");
+  assert.equal(built.revision, ++revision, built.error);
+  assert.equal((await cmd("run app.wasm")).output, "42");
+  assert.equal((await cmd("run --root . main.watt", "src")).output, "42");
+  assert.equal((await cmd("run src/escape.watt --root /home")).output, "42");
+  assert.equal((await cmd("watt --compiler local.wasm run src/main.watt --root src")).output, "42");
+  const before = await snapshot(env.DB, owner);
+  for (const raw of ["watt --compiler local.wasm check --root src src/escape.watt",
+    "build --root src src/escape.watt -o app.wasm", "run --root src src2/lib.watt",
+    "check --root missing src/main.watt", "build --root src --root src src/main.watt",
+    "check src/main.watt --root", "check --root src", "check --root src a.wasm b.wasm",
+    "run --root src --disk /home app.wasm"]) {
+    const result = await cmd(raw);
+    assert.ok(result.error || result.passed === false, raw);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("WASI root loads an outer command and grants only the chosen folder", async () => {
   const owner = "wasi-root";
   const code = read("tests/wasi-disk.wat", "utf8");

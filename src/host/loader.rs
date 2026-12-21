@@ -257,18 +257,42 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
 // Mode bit 3 selects an untrusted compiler for this launch only. Use
 // checker permissions, discard the child disk and copy out only the named
 // artifacts. Never carry a provider grant or a loader into the candidate.
-fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Result<u32> {
+fn candidate(
+    mount: &mut Mount,
+    mut args: Vec<String>,
+    temporary: bool,
+    builtin: bool,
+) -> Result<u32> {
+    let mut prefix = String::new();
+    if let [_, verb, _, _, _, flag, root] = args.as_slice() {
+        ensure!(
+            verb == "build" && flag == "--root" && !root.is_empty(),
+            "invalid build grant"
+        );
+        let folder = resolve(&mount.disk, &mount.cwd, root)?;
+        ensure!(mount.disk.is_dir(&folder), "source directory not found");
+        if !folder.is_empty() {
+            prefix = format!("{folder}/");
+        }
+        args.truncate(5);
+    }
     let source = match args.get(1).map(String::as_str) {
         Some("build" | "cover" | "target") if args.len() == 5 => 2,
         Some("bench") if matches!(args.len(), 6 | 8) => 3,
         Some("test") if matches!(args.len(), 6 | 8 | 10 | 12) => 3,
         _ => bail!("invalid compiler request"),
     };
-    args[0] = resolve(&mount.disk, &mount.cwd, &args[0])?;
+    if !builtin {
+        args[0] = resolve(&mount.disk, &mount.cwd, &args[0])?;
+    }
     crate::module_name(args[0].as_ref())?;
     for index in (source..args.len()).step_by(2) {
         args[index] = resolve(&mount.disk, &mount.cwd, &args[index])?;
     }
+    ensure!(
+        args[source].starts_with(&prefix),
+        "source outside build root"
+    );
     let out = &args[source + 2];
     let mut extra = &args[source + 3..];
     // A suite is a read-only source in the candidate snapshot. It never
@@ -324,7 +348,7 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
     } else {
         &mut mount.disk
     };
-    let outputs = compile_private(disk, &args)?;
+    let outputs = compile_under(disk, &args, &prefix)?;
     for path in binaries {
         let bytes = outputs.get(path)?;
         super::validate(bytes)?;
@@ -338,7 +362,11 @@ fn candidate(mount: &mut Mount, mut args: Vec<String>, temporary: bool) -> Resul
 
 // Only named outputs may leave this compiler's source-only snapshot.
 fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
-    let copy = disk.compiler_snapshot(&args[0])?;
+    compile_under(disk, args, "")
+}
+
+fn compile_under(disk: &Disk, args: &[String], prefix: &str) -> Result<Disk> {
+    let copy = disk.compiler_snapshot(&args[0], prefix)?;
     let program = args[0].as_ref();
     let workspace = Workspace::Image(copy);
     let (status, child) = execute(program, &args[1..], workspace, Role::Checker, None)?;
@@ -503,8 +531,12 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         )?;
         return Ok(status.into());
     }
-    if matches!(mode, 8 | 12) {
-        return candidate(mount, args, mode == 12);
+    let builtin = matches!(mode, 0 | 4)
+        && args.len() == 7
+        && args[0] == "compiler.wasm"
+        && args[1] == "build";
+    if builtin || matches!(mode, 8 | 12) {
+        return candidate(mount, args, mode & 4 != 0, builtin);
     }
     if mode == 3 {
         if args[0] == "profile" {

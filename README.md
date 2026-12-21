@@ -112,6 +112,8 @@ run --wasi hello.wasm
 
 To run a saved program without granting file access, use `run --disk sandbox math.wasm`. Replay its tests with `test --disk sandbox suite.wasm --target math.wasm`. Both files come from the selected disk.
 
+To limit source imports in Studio or the virtual shell, use `build src/main.watt --root src -o app.wasm`. The entry and its dependencies must be inside `src`. [The same option](bootstrap/mvp2.md#limit-source-imports) works with `check` and `run` on source files.
+
 To share one folder, use `mkdir project` and then `run --wasi --root project hello.wasm`. The program runs from your workspace and sees only the contents of `project` at `/home`. It can create or replace files there. Changes are saved only on success.
 
 To grant a WASI command access to one disk, put the program and its inputs on that disk. Try `disk create sandbox.wdisk hello.wasm` followed by `run --wasi --disk sandbox.wdisk hello.wasm`. The program can read and replace files on the selected disk. Changes are saved only if it exits successfully. Use `--disk /home` only for programs you trust with your whole workspace.

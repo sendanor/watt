@@ -205,6 +205,19 @@ export async function shell(env, owner, body, modules) {
     const out = pathOf(resolve(args[i + 2]), true);
     requireInput(out.endsWith(".wasm"), "Choose a .wasm output.");
     requireInput(src !== out, "Choose a separate output for the source.");
+    // Keep workspace-relative names for imports and diagnostics. Filter
+    // before either the bundled or a user-selected compiler gets the files.
+    let sources = files;
+    if (args[1] === "build" && args[5] === "--root") {
+      const root = resolvePath(disk, cwd, args[6], true);
+      requireInput(!root || directories.includes(root), "Source directory not found.");
+      if (root) {
+        const prefix = root + "/";
+        requireInput(src.startsWith(prefix), "Source outside build root.");
+        sources = Object.fromEntries(Object.entries(files).filter(([key]) => key.startsWith(prefix)));
+      }
+      args.length = 5;
+    }
     const outputs = [out];
     args[i] = src;
     args[i + 2] = out;
@@ -222,7 +235,7 @@ export async function shell(env, owner, body, modules) {
     }
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
-    const { writes } = compileWith(modules, toolset, args, files, outputs, override);
+    const { writes } = compileWith(modules, toolset, args, sources, outputs, override);
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
       pending.set(path, bytes);
