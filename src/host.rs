@@ -433,6 +433,12 @@ fn execute(
                 mount.listing = if name == "tools.wasm" && args.first().is_some_and(|s| s == "list")
                 {
                     mount.disk.file_names()
+                } else if name == "tools.wasm" && args.first().is_some_and(|s| s == "snapshot") {
+                    let mut listing = vec![mount.disk.revision()?];
+                    for (path, _) in mount.disk.snapshot_sources()? {
+                        listing.push(path.to_owned());
+                    }
+                    listing
                 } else {
                     mount.disk.entries(dir)
                 };

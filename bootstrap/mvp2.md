@@ -43,6 +43,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `pwd`, `cd [DIR]` | Show or change the working directory. Start at `/home`. Use `cd` to return there. |
 | `mkdir DIR`, `rmdir DIR` | Create a directory or remove an empty directory outside the current path. |
 | `disk list [/home] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
+| `disk snapshot [/home]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
 | `disk cat FILE` | Read a file using the current directory or an absolute path under `/home`. Studio displays source text and saved JSON reports. |
 | `ls [DIR]` | List immediate children with a trailing slash for directories. |
 | `library orgs`, `library projects [ORG]`, `library list [FILTER]`, `library search TEXT`, `library show PATH`, `library export`, `library install PATH [--disk /home]` | Access the host's bundled sources. Installation is always rooted at `/home` on the mounted disk. |
@@ -109,6 +110,8 @@ WATT takes an exclusive marker lock during snapshot reads and publication. It re
 
 ## Share source with an MCP client
 
+In the shared shell, `disk snapshot` selects the current mount. Its `files` array includes only `.wat` and `.watt` files. Treat the output as private. On a local disk the revision matches the native snapshot, including earlier changes in the same shell transaction. Studio snapshots use saved files and a SHA-256 token over the saved revision number and ordered source pairs. Tokens are local to the backing store. Save editor changes before requesting a snapshot. A snapshot omits binary artifacts and cannot restore a whole disk.
+
 The [sandbox MCP server](mcp.md) uses either disk format. `watt disk snapshot DISK` returns JSON containing a revision and a sorted array of UTF-8 WAT and WATT path and text pairs. All files contribute to the revision. Use `watt disk put DISK GUEST_PATH HOST_FILE --revision SHA256` to reject changes since a snapshot. The existing publication check still runs. This adds no files to either disk format.
 
 ## Binary images
@@ -151,7 +154,7 @@ An optional [host text request](ai.md#use-the-virtual-shell) requires both `--al
 | Import | Contract |
 | --- | --- |
 | `watt_host_v1.launch(mode, argc, argv) -> status` | Shell only. All fields are i32. Pass a memory32 array of little-endian pointers to NUL-terminated UTF-8 strings. Modes 0, 1 and 2 start with a module name. Mode 0 runs a WASI command. Mode 1 invokes a scalar export. Mode 2 takes suite and target paths. Mode 3 requests a host operation by name and arguments. Modes 4, 5 and 6 repeat the first three operations on a disposable snapshot. Mode 6 accepts an optional third path to an instrumented copy. Modes 8 and 12 request a candidate compiler on the working or temporary disk. A temporary compiler build starts a new snapshot. Modes 20 and 28 add bit 4 to modes 4 and 12 to start a fresh snapshot for suite extraction against a saved target or measurement after a persistent build. Bad requests trap. |
-| `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. For `tools.wasm list`, supply all file paths relative to the mount in UTF-8 byte order, without directory entries. The guest adds `/home/` and handles JSON quoting. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
+| `watt_host_v1.name(index, out) -> length` | WASI children only. Copy the zero-based directory entry into the guest buffer without a terminator. For `tools.wasm list`, supply all file paths relative to the mount in UTF-8 byte order, without directory entries. The guest adds `/home/` and handles JSON quoting. For `tools.wasm snapshot`, index zero contains the 64-byte revision token. Subsequent indices contain sorted paths to valid UTF-8 sources. Read each with a read-only descriptor on fd 3. Reserve 513 bytes for a full path component plus a possible directory slash. Return zero at the end. |
 
 Mode 3 accepts `bench COMPILER FILE TARGET SUITE ITERATIONS SAMPLES SEED LIMIT FORMAT REPORT BASELINE PREVIOUS RECHECK ROOT`. A local host accepts the earlier eleven fields with the last four omitted. An empty string omits an optional path or limit. The shell supplies decimal counts and seed, plus `text` or `json`. Only a successful command with an explicit report path can persist JSON. For `--root DIR --emit-wasm`, format `emit` selects a harness output at the report slot. The root filters compiler inputs without changing the working directory.
 

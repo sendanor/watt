@@ -5,7 +5,7 @@ import { snapshot, commit, parents, pathOf, DiskError, operate, maxSourceBytes, 
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { benchmark } from "./benchmark.mjs";
-import { allowed } from "./access.mjs";
+import { allowed, digest as diskDigest } from "./access.mjs";
 
 const utf8 = new TextEncoder();
 function requireInput(ok, message) {
@@ -37,10 +37,16 @@ export async function shell(env, owner, body, modules) {
     return pending.get(path) ?? decode(artifacts[path]);
   };
 
-  function tools(args) {
+  async function tools(args) {
     const op = args[1];
     let names = [];
-    if (op === "list") {
+    if (op === "snapshot") {
+      // The persisted revision changes on every disk commit. Bind the
+      // source set too, including the initial files at revision zero.
+      names = Object.keys(files).sort();
+      const token = await diskDigest(JSON.stringify([revision, names.map(path => [path, files[path]])]));
+      names.unshift(token);
+    } else if (op === "list") {
       names = [...Object.keys(files), ...Object.keys(artifacts)].sort();
     } else if (op === "ls") {
       const dir = args.length > 2 ? directory(disk, cwd, args[2]) : cwd;
@@ -232,7 +238,7 @@ export async function shell(env, owner, body, modules) {
         continue;
       }
       if (mode === 0 && args[0] === "tools.wasm") {
-        tools(args);
+        await tools(args);
         continue;
       }
       if (body.dirty) return { save: true };

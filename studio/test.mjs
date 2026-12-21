@@ -867,6 +867,14 @@ test("WATT disk reads use the entire current mount and respect owner boundaries"
   const source = "(module)\n";
   await post({ action: "install", entries: [["sub/demo.watt", source]], revision: 0 }, owner);
   const cmd = raw => post({ action: "shell", raw, revision: 1, cwd: "sub" }, owner);
+  const saved = JSON.parse((await cmd("disk snapshot")).output);
+  assert.match(saved.revision, /^[a-f0-9]{64}$/);
+  assert.deepEqual(saved.files, Object.entries((await snapshot(env.DB, owner)).files).sort());
+  assert.deepEqual(JSON.parse((await cmd("disk snapshot /home")).output), saved);
+  assert.ok((await cmd("disk snapshot /tmp")).error);
+  const isolated = await post({ action: "shell", raw: "disk snapshot", revision: 0 }, "other-reader");
+  assert.ok(!isolated.output.includes("sub/demo.watt"));
+  assert.notEqual(JSON.parse(isolated.output).revision, saved.revision);
   const list = await cmd("disk list /home --json");
   assert.equal(list.intent, undefined);
   const paths = JSON.parse(list.output);

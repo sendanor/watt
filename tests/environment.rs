@@ -804,7 +804,7 @@ fn guest_help_resolves_before_running_a_command() {
     let disk = shell(&p, &["help", "disk", "cat"], 0);
     assert!(disk.contains("watt disk cat FILE"));
     assert_eq!(script(&p, "disk cat --help\n", 0), disk);
-    assert!(shell(&p, &["disk", "snapshot", "--help"], 0).contains("native CLI"));
+    assert!(shell(&p, &["disk", "snapshot", "--help"], 0).contains("saved WAT"));
     assert!(shell(&p, &["disk", "lsit"], 2).contains("Did you mean 'watt disk list'?"));
     assert!(shell(&p, &["help", "buidl"], 2).contains("Did you mean 'watt build'?"));
     assert!(shell(&p, &["buiLd"], 2).contains("Did you mean 'watt build'?"));
@@ -2318,6 +2318,15 @@ fn shared_disk_reads_match_the_mounted_files() {
         let p = workspace("disk-reads", directory);
         put(&p, "nested/demo.watt", "(module)\n");
         shell(&p, &["mkdir", "empty"], 0);
+        let source = format!("{}λ\t\n\r\"\\\u{8}\u{c}\u{1f}", "a".repeat(8191));
+        put(&p, "split.wat", &source);
+        put(&p, "blank.watt", "");
+        let before = p.cli(&["disk", "snapshot", "dev"], 0);
+        assert_eq!(shell(&p, &["disk", "snapshot"], 0), before);
+        assert_eq!(script(&p, "cd nested\ndisk snapshot /home\n", 0), before);
+        let pending = script(&p, "cp split.wat copy.wat\ndisk snapshot\n", 0);
+        assert_ne!(before, pending);
+        assert_eq!(p.cli(&["disk", "snapshot", "dev"], 0), pending);
         let list = p.cli(&["disk", "list", "dev"], 0);
         assert_eq!(shell(&p, &["disk", "list"], 0), list);
         let json = p.cli(&["disk", "list", "dev", "--json"], 0);
@@ -2333,6 +2342,8 @@ fn shared_disk_reads_match_the_mounted_files() {
         for bad in [
             "disk cat",
             "disk cat /etc/passwd",
+            "disk snapshot /tmp",
+            "disk snapshot --json",
             "disk list /tmp",
             "disk list --json --json",
             "disk cat nested/demo.watt extra",
@@ -2340,6 +2351,9 @@ fn shared_disk_reads_match_the_mounted_files() {
             script(&p, &format!("{bad}\n"), 2);
         }
         assert_eq!(p.cli(&["disk", "list", "dev"], 0), list);
+        std::fs::write(p.0.join("bad-source"), [255]).unwrap();
+        p.cli(&["disk", "put", "dev", "bad.wat", "bad-source"], 0);
+        assert!(!shell(&p, &["disk", "snapshot"], 2).contains("{\"files\""));
     }
 }
 

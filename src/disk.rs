@@ -185,6 +185,17 @@ impl Disk {
         self.files.keys().cloned().collect()
     }
 
+    // Reject malformed source before either frontend can emit partial JSON.
+    pub(crate) fn snapshot_sources(&self) -> Result<Vec<(&str, &str)>> {
+        let mut files = vec![];
+        for (name, data) in &self.files {
+            if name.ends_with(".watt") || name.ends_with(".wat") {
+                files.push((name.as_str(), std::str::from_utf8(data)?));
+            }
+        }
+        Ok(files)
+    }
+
     pub fn entries(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.is_empty() {
             String::new()
@@ -421,12 +432,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
         [op, path] if op == "snapshot" => {
             let disk = Disk::open(Path::new(path))?;
-            let mut files = vec![];
-            for (name, data) in &disk.files {
-                if name.ends_with(".watt") || name.ends_with(".wat") {
-                    files.push((name, std::str::from_utf8(data)?));
-                }
-            }
+            let files = disk.snapshot_sources()?;
             let snapshot = serde_json::json!({"revision": disk.revision()?, "files":files});
             serde_json::to_writer(io::stdout().lock(), &snapshot).context("write disk snapshot")
         }

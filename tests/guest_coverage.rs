@@ -716,12 +716,16 @@ fn shell_and_tools_source_lines() -> Result<()> {
             linker.func_wrap("watt_host_v1", "launch", |mode: i32, _: i32, _: i32| {
                 i32::from(mode == 1)
             })?;
+            let snapshot = args.first() == Some(&"snapshot");
             let paths = args.first() == Some(&"list");
             linker.func_wrap(
                 "watt_host_v1",
                 "name",
                 move |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>, i: u32, p: u32| {
                     let bytes: &[u8] = match (i, paths) {
+                        (0, _) if snapshot => &[b'a'; 64],
+                        (1, _) if snapshot => b"demo.watt",
+                        (2, _) if snapshot => b"src",
                         (0, _) => b"src",
                         (1, true) => b"sub/a\"b",
                         _ => return 0,
@@ -920,6 +924,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(topic, run(&["build", "demo.watt", "-h"], "", 0)?);
             assert!(topic.starts_with(b"Usage\n  watt build "));
             run(&["help", "disk", "create"], "", 0)?;
+            run(&["disk", "snapshot", "/home"], "", 0)?;
+            run(&["disk", "snapshot", "--json"], "", 2)?;
             run(&["disk", "list"], "", 0)?;
             run(&["disk", "list", "/home", "--json"], "", 0)?;
             run(&["disk", "cat", "src"], "", 0)?;
@@ -1521,6 +1527,11 @@ i32.add))"#
             )?;
             run(&["fmt", "example"], "", 0)?;
         } else {
+            let special = "λ\"\\\t\n\r\u{8}\u{c}\u{0}\u{b}\u{1f}";
+            fs::write(dir.0.join("demo.watt"), special)?;
+            let expected = serde_json::json!({"revision":"a".repeat(64),"files":[["demo.watt",special],["src","data"]]});
+            assert_eq!(run(&["snapshot"], "", 0)?, serde_json::to_vec(&expected)?);
+            run(&["snapshot", "extra"], "", 2)?;
             assert_eq!(run(&["ls"], "", 0)?, b"src\n");
             assert_eq!(run(&["list"], "", 0)?, b"/home/src\n/home/sub/a\"b\n");
             assert_eq!(
