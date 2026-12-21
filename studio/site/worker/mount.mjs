@@ -70,19 +70,20 @@ async function unpack(bytes) {
     }
   }
   entries(false);
+  const tail = bytes.subarray(cursor, end);
   if (cursor < end) {
     check(text.decode(take(4)) === "DIRS");
     entries(true);
   }
   check(cursor === end);
-  return { files, revision: hex(await sha(sum)) };
+  return { files, directories, parents, tail, revision: hex(await sha(sum)) };
 }
 
-export async function readMount(disk, root, op, operand) {
+export async function openMount(disk, root) {
   const artifacts = disk.artifacts ?? {};
   let files, revision;
   if (Object.hasOwn(artifacts, root)) {
-    ({ files, revision } = await unpack(decode(artifacts[root])));
+    return unpack(decode(artifacts[root]));
   } else {
     const base = root + "/files";
     if (root) {
@@ -99,6 +100,40 @@ export async function readMount(disk, root, op, operand) {
     // A directory shares the owner's optimistic commit boundary.
     revision = await digest(JSON.stringify([disk.revision, root]));
   }
+  return { files, revision };
+}
+
+// Rewrite only the ordered file table. Preserve empty folders and the
+// validated DIRS trailer exactly, including their original byte order.
+export async function replaceEntry(view, path, data) {
+  const { files, directories, parents, tail } = view;
+  check(valid(path) && utf8.encode(path).length <= 512 && !directories.has(path) && !parents.has(path));
+  for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1))
+    check(!Object.hasOwn(files, path.slice(0, i)));
+  files[path] = data;
+  const rows = Object.entries(files).map(([name, value]) => [utf8.encode(name), value]);
+  check(rows.length <= 1024);
+  rows.sort(([a], [b]) => compare(a, b));
+  const size = rows.reduce((n, [name, value]) => n + 6 + name.length + value.length, 13 + tail.length);
+  const bytes = new Uint8Array(size + 32);
+  const table = new DataView(bytes.buffer);
+  bytes.set(utf8.encode("WATTDISK\x01"));
+  table.setUint32(9, rows.length, true);
+  let cursor = 13;
+  for (const [name, value] of rows) {
+    table.setUint16(cursor, name.length, true);
+    table.setUint32(cursor + 2, value.length, true);
+    bytes.set(name, cursor + 6);
+    bytes.set(value, cursor + 6 + name.length);
+    cursor += 6 + name.length + value.length;
+  }
+  bytes.set(tail, cursor);
+  bytes.set(await sha(bytes.subarray(0, size)), size);
+  return bytes;
+}
+
+export async function readMount(disk, root, op, operand) {
+  const { files, revision } = await openMount(disk, root);
   if (op === "cat") {
     const path = operand.replace(/^\/home\//, "");
     check(valid(path) && Object.hasOwn(files, path));

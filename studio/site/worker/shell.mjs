@@ -4,7 +4,7 @@ import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode
 import { snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
-import { readMount } from "./mount.mjs";
+import { openMount, readMount, replaceEntry } from "./mount.mjs";
 import { benchmark } from "./benchmark.mjs";
 import { allowed, digest as diskDigest } from "./access.mjs";
 
@@ -45,29 +45,49 @@ export async function shell(env, owner, body, modules) {
   }
 
   async function transfer(args) {
-    requireInput(args.length === 5 && !body.dirty, "Save edits before copying files.");
-    const [, op, from, dest, pin] = args;
-    const current = await token();
+    requireInput((args.length === 5 || args.length === 6) && !body.dirty, "Save edits before copying files.");
+    const [, op, from, dest, pin, selector] = args;
+    const root = selector === undefined ? "" : resolvePath(disk, cwd, selector, true);
+    requireInput(selector === undefined || root, "Select a disk under /home.");
+    const view = root ? await openMount(disk, root) : null;
+    const current = view?.revision ?? await token();
     requireInput(!pin || pin === current, "Stale or invalid disk revision.");
-    const source = resolve(from), to = resolve(dest);
+    const source = resolve(from);
     const artifact = Object.hasOwn(artifacts, source);
     const entries = artifact ? artifacts : files;
     pathOf(source, artifact);
-    pathOf(to, artifact);
     requireInput(Object.hasOwn(entries, source), "Source file not found.");
-    requireInput(!artifact || to.endsWith(source.slice(source.lastIndexOf("."))), "Keep the artifact extension.");
-    requireInput(!directories.includes(to) && !Object.hasOwn(artifact ? files : artifacts, to), "Destination conflict.");
+    const target = view ? dest.replace(/^\/home\//, "") : resolve(dest);
+    const image = view?.tail !== undefined;
+    const to = view && !image ? root + "/files/" + target : target;
+    if (!image) {
+      pathOf(to, artifact);
+      requireInput(!artifact || to.endsWith(source.slice(source.lastIndexOf("."))), "Keep the artifact extension.");
+      requireInput(!directories.includes(to) && !Object.hasOwn(artifact ? files : artifacts, to), "Destination conflict.");
+    }
     const bytes = artifact ? decode(entries[source]) : utf8.encode(entries[source]);
-    const old = Object.hasOwn(entries, to);
-    const size = old ? (artifact ? decode(entries[to]) : utf8.encode(entries[to])).length : 0;
-    const same = old && entries[to] === entries[source];
-    const names = [current, String(size), String(bytes.length), old ? String(Number(same)) : ""];
-    const run = tool(modules, toolset, "tools", ["tools.wasm", op, source, to, pin],
-      { [source]: bytes }, source === to ? [] : [to], names);
+    const old = view ? view.files[target] : Object.hasOwn(entries, to)
+      ? (artifact ? decode(entries[to]) : utf8.encode(entries[to])) : undefined;
+    const same = old?.length === bytes.length && old.every((v, i) => v === bytes[i]);
+    const names = [current, String(old?.length ?? 0), String(bytes.length), old ? String(Number(same)) : ""];
+    // Two identically named paths on different disks must still be copied.
+    const input = view ? (target.startsWith("input") ? "source" : "input") : source;
+    const run = tool(modules, toolset, "tools", ["tools.wasm", op, input, target, pin],
+      { [input]: bytes }, input === target ? [] : [target], names);
     result.output = run.output;
-    if (source === to) return;
-    const copy = run.writes.get(to);
+    if (input === target) return;
+    const copy = run.writes.get(target);
     requireInput(copy?.length === bytes.length && copy.every((v, i) => v === bytes[i]), "Disk copy changed the source bytes.");
+    if (image) {
+      const sealed = encode(await replaceEntry(view, target, copy));
+      encodeDisk({ ...disk, artifacts: { ...artifacts, [root]: sealed } });
+      if (op === "put" && !same) {
+        artifacts[root] = sealed;
+        result.download = { path: root, wasm: sealed };
+        changed = true;
+      }
+      return;
+    }
     const dirs = [...directories];
     parents(to, { ...files, ...artifacts }, dirs);
     const next = { ...disk, directories: dirs, [artifact ? "artifacts" : "files"]: { ...entries, [to]: entries[source] } };

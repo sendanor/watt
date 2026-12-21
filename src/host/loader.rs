@@ -329,6 +329,68 @@ fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
     Ok(child.disk)
 }
 
+// A scoped copy exposes only the input and previous destination to the
+// guest. Check the real mount revision before staging either storage format.
+fn mounted_copy(parent: &mut Disk, root: &str, source: &str, args: &[String]) -> Result<u32> {
+    let mut disk = parent.scoped(root)?;
+    let revision = disk.revision()?;
+    ensure!(
+        args[4].is_empty() || args[4] == revision,
+        "stale or invalid disk revision"
+    );
+    let target = args[3].strip_prefix("/home/").unwrap_or(&args[3]);
+    ensure!(
+        disk.accepts(target) && !disk.conflicts(target),
+        "invalid disk destination"
+    );
+    let bytes = parent.get(source)?;
+    let old = disk.get(target).ok();
+    let same = old == Some(bytes);
+    let mut stage = Disk::new(std::path::Path::new(""));
+    // A flat temporary input must never shadow the requested path.
+    let input = if target.starts_with("input") {
+        "source"
+    } else {
+        "input"
+    };
+    stage.insert(input, bytes.to_vec())?;
+    if let Some(data) = old {
+        stage.insert(target, data.to_vec())?;
+    }
+    let mut next = parent.clone();
+    if parent.exists(root) {
+        disk.insert(target, bytes.to_vec())?;
+        next.insert(root, disk.encode())?;
+    } else {
+        next.insert(&format!("{root}/files/{target}"), bytes.to_vec())?;
+    }
+    let workspace = Workspace::Scoped(stage, parent.get("tools.wasm")?, Some(&revision));
+    let command = [
+        args[1].clone(),
+        input.into(),
+        target.into(),
+        args[4].clone(),
+    ];
+    let (status, child) = execute(
+        "tools.wasm".as_ref(),
+        &command,
+        workspace,
+        Role::Child,
+        None,
+    )?;
+    if status == 0 {
+        let staged = child.context("missing staged copy")?;
+        ensure!(
+            staged.disk.get(target)? == bytes,
+            "disk copy changed the source bytes"
+        );
+        if args[1] == "put" && !same {
+            *parent = next;
+        }
+    }
+    Ok(status.into())
+}
+
 fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> Result<u32> {
     let memory = memory(&mut caller)?;
     let mut args = arguments(memory.data(&caller), argc, argv)?;
@@ -387,7 +449,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                     *file = file.strip_prefix("/home/").unwrap_or(file).to_owned();
                     ensure!(crate::disk::valid(file), "invalid disk file");
                 }
-                let workspace = Workspace::Scoped(disk, mount.disk.get("tools.wasm")?);
+                let workspace = Workspace::Scoped(disk, mount.disk.get("tools.wasm")?, None);
                 let (status, _) = execute(
                     "tools.wasm".as_ref(),
                     &args[3..],
@@ -406,6 +468,11 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                     args[2] = dir;
                 }
             } else if matches!(args[1].as_str(), "put" | "preview") {
+                if args.len() == 6 {
+                    let source = local(&args[2])?;
+                    let root = local(&args[5])?;
+                    return mounted_copy(&mut mount.disk, &root, &source, &args);
+                }
                 ensure!(args.len() == 5, "expected source, destination and revision");
                 args[2] = local(&args[2])?;
                 args[3] = local(&args[3])?;

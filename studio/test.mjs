@@ -928,7 +928,13 @@ test("named reads reject invalid images and confine the inner path", async () =>
     "disk list valid --json --json", "disk snapshot valid --json", "disk list valid --bad"]) {
     assert.ok((await cmd(raw)).error, raw);
   }
-  assert.equal((await snapshot(env.DB, owner)).revision, 1);
+  assert.ok((await cmd("disk put valid lib ../outside.watt")).error);
+  assert.ok((await cmd("disk put valid lib/a.watt/child ../outside.watt")).error);
+  const updated = await cmd("disk put valid lib/new.watt ../outside.watt");
+  assert.equal(updated.revision, 2, updated.error);
+  const bytes = Buffer.from(updated.download.wasm, "base64");
+  assert.deepEqual(bytes.subarray(-45, -32), image("lib/a.watt").subarray(-45, -32));
+  assert.deepEqual(bytes.subarray(-32), createHash("sha256").update(bytes.subarray(0, -32)).digest());
 });
 
 test("directory disks publish the exact marker and contents in one owner revision", async () => {
@@ -979,6 +985,40 @@ test("directory disks publish the exact marker and contents in one owner revisio
     }
     assert.ok((await cmd("disk create --dir --dir x")).error);
     assert.deepEqual(await snapshot(env.DB, owner), saved);
+  }
+});
+
+test("named disk writes recheck revisions and preserve the original source", async () => {
+  for (const tree of [false, true]) {
+    const owner = "named-put-" + tree;
+    const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+    const raw = "disk put saved /home/input/demo.watt main.watt";
+    const original = await snapshot(env.DB, owner);
+    assert.equal((await cmd("disk create " + (tree ? "--dir " : "") + "saved", 0)).revision, 1);
+    const initial = await snapshot(env.DB, owner);
+    const pin = JSON.parse((await cmd("disk snapshot saved", 1)).output).revision;
+    const preview = await cmd(raw + " --dry-run --revision " + pin, 1);
+    assert.match(preview.output, /^Create \/home\/input\/demo.watt/);
+    assert.ok(preview.output.includes(pin));
+    assert.deepEqual(await snapshot(env.DB, owner), initial);
+    const created = await cmd(raw + " --revision " + pin, 1);
+    assert.equal(created.revision, 2, created.error);
+    assert.equal((await cmd("disk cat saved input/demo.watt", 2)).output, original.files["main.watt"]);
+    const after = await snapshot(env.DB, owner);
+    assert.match((await cmd(raw + " --revision " + pin, 2)).error, /Stale/);
+    assert.match((await cmd(raw + " --dry-run", 2)).output, /^Unchanged /);
+    assert.equal((await cmd(raw, 2)).revision, 2);
+    for (const target of ["../escape", "input", "input/demo.watt/child.watt", "/tmp/bad.watt"]) {
+      assert.ok((await cmd("disk put saved " + target + " main.watt", 2)).error, target);
+    }
+    const replace = "disk put saved input/demo.watt add.watt";
+    assert.match((await cmd(replace + " --dry-run", 2)).output, /^Replace /);
+    assert.deepEqual(await snapshot(env.DB, owner), after);
+    assert.equal((await cmd(replace, 2)).revision, 3);
+    assert.equal((await cmd("disk cat saved input/demo.watt", 3)).output, original.files["add.watt"]);
+    assert.equal((await cmd("disk put saved main.watt main.watt", 3)).revision, 4);
+    assert.equal((await cmd("disk cat saved main.watt", 4)).output, original.files["main.watt"]);
+    assert.equal((await snapshot(env.DB, owner)).files["main.watt"], original.files["main.watt"]);
   }
 });
 

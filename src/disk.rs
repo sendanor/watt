@@ -381,7 +381,7 @@ impl Disk {
         Ok(())
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.used + self.files.len() * 24 + 45);
         bytes.extend(MAGIC);
         bytes.extend((self.files.len() as u32).to_le_bytes());

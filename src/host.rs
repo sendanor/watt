@@ -42,7 +42,7 @@ pub enum Workspace<'a> {
     Host(Option<&'a std::path::Path>),
     Image(Disk),
     // Resolve the executable outside the disposable child disk.
-    Scoped(Disk, &'a [u8]),
+    Scoped(Disk, &'a [u8], Option<&'a str>),
 }
 
 pub(crate) fn engine() -> Result<Engine> {
@@ -415,9 +415,9 @@ fn execute(
         .to_string_lossy();
     let mut builder = WasiCtxBuilder::new();
     builder.inherit_stdio().arg(&name).args(args);
-    let executable = match &workspace {
-        Workspace::Scoped(_, bytes) => Some(*bytes),
-        _ => None,
+    let (executable, scoped_revision) = match &workspace {
+        Workspace::Scoped(_, bytes, revision) => (Some(*bytes), *revision),
+        _ => (None, None),
     };
     let (module, mount) = match workspace {
         Workspace::Host(root) => {
@@ -426,7 +426,7 @@ fn execute(
             }
             (load(&engine, &crate::read(path)?)?, None)
         }
-        Workspace::Image(disk) | Workspace::Scoped(disk, _) => {
+        Workspace::Image(disk) | Workspace::Scoped(disk, _, _) => {
             let bytes = match executable {
                 Some(bytes) => bytes,
                 None => disk.get(path.to_str().context("invalid command path")?)?,
@@ -453,7 +453,10 @@ fn execute(
                         Some(_) => "0",
                     };
                     vec![
-                        mount.disk.revision()?,
+                        match scoped_revision {
+                            Some(pin) => pin.to_owned(),
+                            None => mount.disk.revision()?,
+                        },
                         old.map_or(0, <[u8]>::len).to_string(),
                         source.len().to_string(),
                         same.into(),

@@ -2856,3 +2856,79 @@ fn shared_disk_create() {
         }
     }
 }
+
+#[test]
+fn shared_named_put_is_atomic_and_pinned() {
+    for directory in [false, true] {
+        let p = workspace("named-put", directory);
+        put(&p, "src/demo.watt", "λ\n");
+        put(&p, "replacement.watt", "new");
+        shell(&p, &["disk", "create", "demo.wdisk"], 0);
+        shell(&p, &["disk", "create", "--dir", "tree"], 0);
+        for root in ["demo.wdisk", "tree"] {
+            let read = || shell(&p, &["disk", "snapshot", root], 0);
+            let before = read();
+            let saved: serde_json::Value = serde_json::from_str(&before).unwrap();
+            let pin = saved["revision"].as_str().unwrap();
+            let action = format!("disk put {root} /home/input/demo.watt src/demo.watt");
+            let preview = script(&p, &format!("{action} --dry-run --revision {pin}\n"), 0);
+            assert!(
+                preview.starts_with("Create /home/input/demo.watt  0 -> 3 bytes"),
+                "{preview}"
+            );
+            assert!(preview.contains(pin));
+            assert_eq!(read(), before);
+            script(&p, &format!("{action} --revision {pin}\n"), 0);
+            let after = read();
+            assert_ne!(before, after);
+            assert!(script(&p, &format!("{action} --revision {pin}\n"), 2).contains("stale"));
+            assert!(script(&p, &format!("{action} --dry-run\n"), 0).starts_with("Unchanged "));
+            script(&p, &format!("{action}\n"), 0);
+            let replace = format!("disk put {root} input/demo.watt replacement.watt");
+            assert!(script(&p, &format!("{replace} --dry-run\n"), 0).starts_with("Replace "));
+            script(&p, &format!("{replace}\ncat absent\n"), 2);
+            for dest in ["../escape", "input", "input/demo.watt/child"] {
+                script(&p, &format!("disk put {root} {dest} replacement.watt\n"), 2);
+            }
+            assert_eq!(read(), after);
+            script(&p, &format!("{replace}\n"), 0);
+            assert_eq!(
+                shell(&p, &["disk", "cat", root, "input/demo.watt"], 0),
+                "new"
+            );
+            script(
+                &p,
+                &format!("cd src\ndisk put ../{root} demo.watt demo.watt\n"),
+                0,
+            );
+            assert_eq!(shell(&p, &["disk", "cat", root, "demo.watt"], 0), "λ\n");
+        }
+        assert_eq!(shell(&p, &["cat", "src/demo.watt"], 0), "λ\n");
+    }
+}
+
+#[test]
+fn named_put_discards_failed_private_tools() {
+    let p = workspace("put-trap", false);
+    put(&p, "src.watt", "sample");
+    shell(&p, &["disk", "create", "demo"], 0);
+    command(
+        &p,
+        "tools",
+        r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#,
+    );
+    let before = p.read("dev");
+    assert!(shell(&p, &["disk", "put", "demo", "dst.watt", "src.watt"], 2).contains("trapped"));
+    assert_eq!(p.read("dev"), before);
+    command(
+        &p,
+        "tools",
+        r#"(module
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (func (export "_start") (call $exit (i32.const 7))))"#,
+    );
+    let before = p.read("dev");
+    shell(&p, &["disk", "put", "demo", "dst.watt", "src.watt"], 7);
+    assert_eq!(p.read("dev"), before);
+}

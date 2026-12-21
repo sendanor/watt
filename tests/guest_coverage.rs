@@ -950,6 +950,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["disk", "create"], "", 2)?;
             run(&["disk", "create", "--bad"], "", 2)?;
             run(&["disk", "put", "dst", "src"], "", 0)?;
+            run(&["disk", "put", "demo", "dst", "src", "--dry-run"], "", 0)?;
+            run(&["disk", "put", "/home", "dst"], "", 2)?;
             run(&["disk", "put", "dst", "src", "--revision", "bad"], "", 2)?;
             run(
                 &["disk", "put", "dst", "src", "--dry-run", "--dry-run"],

@@ -106,6 +106,8 @@ Run `disk create demo.wdisk main.watt` in either shell to pack saved files into 
 
 Inspect the saved image with `disk list demo.wdisk --json`, read a file with `disk cat demo.wdisk main.watt`, or print its source snapshot with `disk snapshot demo.wdisk`. The same commands accept a directory disk. Each read leaves your working directory unchanged.
 
+To add a copy under a different name, preview `disk put demo.wdisk src/main.watt main.watt --dry-run`. Check the destination and byte counts. Apply it with `disk put demo.wdisk src/main.watt main.watt --revision TOKEN`, replacing `TOKEN` with the printed revision. Read the result with `disk cat demo.wdisk src/main.watt`.
+
 For an editable directory disk, run `disk create --dir demo main.watt`, then `cd demo/files`. Run `test main.watt` there. The shell keeps the original file in place.
 
 To copy a saved file in either shell, preview the destination first with `disk put draft.watt main.watt --dry-run`. Check the byte counts. Then use `disk put draft.watt main.watt --revision TOKEN` with the printed token. The command refuses the copy if the disk has changed. See the [Studio guide](studio/README.md#source-library) for project names and virtual disks.

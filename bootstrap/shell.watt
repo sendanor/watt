@@ -586,7 +586,7 @@
     "model\00 [ID]\0a\0aShow or change the selected model.\0a\00"
     "exit\00\0a\0aEnd the shell session.\0a\00"
     "disk create\00 [--dir] DEST [SOURCE...]\0a\0aPack files by basename into a new disk image or a directory with --dir.\0a\0aExample\0a  watt disk create demo.wdisk main.watt\0a\00"
-    "disk put\00 [/home] DEST SOURCE [--dry-run] [--revision SHA256]\0a\0aCopy within the mount. Preview before replacing a file.\0a\00"
+    "disk put\00 [DISK] DEST SOURCE [--dry-run] [--revision SHA256]\0a\0aCopy a saved workspace file into the current or named disk.\0a\00"
     "disk snapshot\00 [DISK]\0a\0aPrint the disk revision and saved WAT and WATT sources as JSON.\0a\00"
     "query\00 [FILE] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
     "review\00 [FILE] [--root DIR]\0a\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
@@ -714,15 +714,21 @@
   (data (i32.const 19350) "--dry-run\00--revision\00")
 
   ;; Normalize destination-first CLI syntax to tools' source-first ABI.
-  ;; The optional /home denotes the existing mount, never a host path.
+  ;; A third positional operand selects a disk. Keep /home as the
+  ;; original explicit spelling for copies within the current mount.
   (func $disk-put (param $count i32) (param $args i32)
-    (local $pin i32) (local $preview i32) (local $flag i32)
+    (local $pin i32) (local $preview i32) (local $flag i32) (local $disk i32)
     (if (i32.lt_u (local.get $count) (i32.const 4)) (then (call $usage)))
     (if (call $same (i32.load offset=8 (local.get $args)) (i32.const 19305))
+      (then (if (i32.lt_u (local.get $count) (i32.const 5)) (then (call $usage)))))
+    (if (i32.ge_u (local.get $count) (i32.const 5))
       (then
-        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
-        (local.set $args (i32.add (local.get $args) (i32.const 4)))
-        (if (i32.lt_u (local.get $count) (i32.const 4)) (then (call $usage)))))
+        (if (i32.ne (i32.load16_u (i32.load offset=16 (local.get $args))) (i32.const 11565))
+          (then
+            (local.set $disk (i32.load offset=8 (local.get $args)))
+            (if (call $same (local.get $disk) (i32.const 19305)) (then (local.set $disk (i32.const 0))))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+            (local.set $args (i32.add (local.get $args) (i32.const 4)))))))
     (i32.store (i32.const 6008) (i32.load offset=12 (local.get $args)))
     (i32.store (i32.const 6012) (i32.load offset=8 (local.get $args)))
     (if (i32.eq (i32.load16_u (i32.load (i32.const 6008))) (i32.const 11565)) (then (call $usage)))
@@ -748,6 +754,11 @@
     (i32.store (i32.const 6000) (i32.const 4220))
     (i32.store (i32.const 6004) (select (i32.const 19334) (i32.const 19330) (local.get $preview)))
     (i32.store (i32.const 6016) (select (local.get $pin) (i32.const 18607) (local.get $pin)))
+    (if (local.get $disk)
+      (then
+        (i32.store (i32.const 6020) (local.get $disk))
+        (call $invoke (i32.const 0) (i32.const 6) (i32.const 6000))
+        (return)))
     (call $invoke (i32.const 0) (i32.const 5) (i32.const 6000)))
 
   ;; Insert a mount selector before the ordinary tools operation.

@@ -45,7 +45,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `disk list [DISK] [--json]` | List every file on the mounted disk in path order, including nested files and artifacts. The optional JSON array contains absolute virtual paths. |
 | `disk create IMAGE [SOURCE...]` | Pack saved files into a new image. The guest orders entries by basename and streams the version 1 body. The host appends its SHA-256 digest before publication. Duplicate names, missing inputs and existing destinations fail. |
 | `disk create --dir DEST [SOURCE...]` | Create a directory disk under a new path. Edit the copies under `DEST/files/`. |
-| `disk put [/home] DEST SOURCE [--dry-run] [--revision SHA256]` | Create or replace a file using another saved file on this mount. Preview the change and pin it to the printed revision. |
+| `disk put [DISK] DEST SOURCE [--dry-run] [--revision SHA256]` | Create or replace a file in the selected disk from a saved workspace file. Preview the change and pin it to the printed revision. |
 | `disk snapshot [DISK]` | Print a JSON object with a revision token and sorted pairs of relative source paths and UTF-8 contents. Includes all mounted sources regardless of the working directory. |
 | `disk cat [DISK] FILE` | Read a path relative to the selected disk root, or the working directory when DISK is omitted. Studio displays source text and saved JSON reports. |
 | `ls [DIR]` | List immediate children with a trailing slash for directories. |
@@ -99,13 +99,19 @@ disk snapshot demo
 
 The selector resolves from the working directory on the current mount. A path inside the selected disk starts at its root. Use `/home` as the selector to read the original mount from its root after `cd`. An inner path cannot traverse `..`. The shell never changes its working directory or switches toolsets during a read.
 
-The WATT shell requests `tools.wasm mount DISK OP [ARG]`. The host checks the image checksum and entry table or the directory marker and `files/` subtree. It supplies the existing WATT file tool with a disposable view and discards writes. A nested `tools.wasm` is data. The local host disconnects standard input and withholds AI grants. Studio supplies only the selected names or requested file bytes to the tool and renders output as text. Image snapshots use the same revision as the native CLI. Studio directory revisions bind the saved workspace revision and directory path. Named mounts support reads only. `disk put` still targets the current workspace.
+The WATT shell requests `tools.wasm mount DISK OP [ARG]`. The host checks the image checksum and entry table or the directory marker and `files/` subtree. It supplies the existing WATT file tool with a disposable view and discards writes. A nested `tools.wasm` is data. The local host disconnects standard input and withholds AI grants. Studio supplies only the selected names or requested file bytes to the tool and renders output as text. Image snapshots use the same revision as the native CLI. Studio directory revisions bind the saved workspace revision and directory path.
 
 ## Copy a saved file safely
 
 Run `disk put draft.watt main.watt --dry-run` in the shell. Read the action, destination and old and new byte counts. To apply the copy, replace `--dry-run` with `--revision` followed by the printed 64-character token. If the disk changed, inspect the new preview first. Omitting both options writes immediately. The destination comes first, as in the native disk command.
 
-Both paths resolve from the working directory. Use absolute `/home/...` paths to work from the root and create parent directories first. The optional mount argument selects only `/home`. Studio requires saved edits and keeps artifacts separate from source files. A copied artifact must keep its extension. On a local persistent disk, use the native command below to import external files.
+With two paths, both resolve from the working directory. Use absolute `/home/...` paths to work from the root and create parent directories first. The explicit `/home` selector keeps this behavior.
+
+With three paths, the first selects an image or directory disk, the second is relative to that disk's root and the third selects a saved file in the current workspace. For example, `disk put demo src/main.watt main.watt --dry-run` previews a copy into the directory disk created above. A named destination may include new parent directories. The revision pins the destination disk. Check the source again if it may have changed since preview.
+
+The shell appends the disk selector to the existing `tools.wasm put SOURCE DEST PIN` or `preview` request. The host checks the selector and pin and gives the guest a temporary input distinct from the target. It verifies the returned bytes and checks the updated disk against storage limits before publication. Previews and unchanged copies leave the revision alone. The Studio terminal offers a new download when an image changes.
+
+Studio requires saved edits and keeps artifacts separate from source files. A copied artifact must keep its extension. On a local persistent disk, use the native command below to import external files.
 
 ## Git and ordinary files
 
