@@ -3321,3 +3321,38 @@ fn guest_external_signatures_reject_incompatible_declarations() {
         assert_eq!(p.read("dev"), before);
     }
 }
+
+#[test]
+fn shared_external_json_matches_native_merges() {
+    let p = workspace("external-json", false);
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let fixture = json(include_str!("external-docs.json"));
+    for (main, docs, strict) in [
+        (fixture["main.watt"].as_str().unwrap(), fixture["docs.watt"].as_str().unwrap(), 1),
+        (include_str!("../examples/source/docs.watt"), "(module $prices\n;; @param {i64} cents Wrong\n;; @return {f32} Also wrong\n;; @since 1.0\n;; @todo Check price\n(func $double (param $cents i32) (result i32)))", 1),
+        ("(module $m\n;; @todo Local\n;; @since 1\n(func $f))", "(module $m\n;; @todo Other\n;; @since 1\n;; @example A < B\n(func $f))", 1),
+        ("(module $m\n;; @since 1\n(func $f))", "(module $m\n;; @since 1\n(func $f))", 0),
+    ] {
+        for (file, source) in [("src/main.watt", main), ("src/docs.watt", docs)] {
+            p.put(file, source);
+            put(&p, file, source);
+        }
+        let before = p.read("dev");
+        for op in ["doc", "lint"] {
+            let args = [op, "src/main.watt", "--external", "src/docs.watt", "--json", "--strict"];
+            let expected = json(&p.cli(&args, strict));
+            assert_eq!(json(&shell(&p, &args, strict)), expected);
+            let line = format!("cd src\n{op} --external docs.watt --format json main.watt\n");
+            assert_eq!(json(&script(&p, &line, 0)), expected);
+        }
+        assert_eq!(p.read("dev"), before);
+    }
+    for raw in [
+        "doc src/main.watt --external missing.watt --json",
+        "doc src/main.watt --external src/docs.watt --external src/docs.watt --json",
+        "lint --external src/docs.watt src/main.watt --style",
+        "doc src/main.watt --external",
+    ] {
+        script(&p, &format!("{raw}\n"), 2);
+    }
+}

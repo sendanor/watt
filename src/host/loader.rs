@@ -614,6 +614,12 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         }
         (0, "source.wasm") if args.len() >= 3 => {
             args[2] = local(&args[2])?;
+            if matches!(args[1].as_str(), "doc" | "lint") {
+                if let Some(i) = args[3..].iter().position(|a| a == "--external") {
+                    let path = args.get_mut(i + 4).context("missing documentation path")?;
+                    *path = local(path)?;
+                }
+            }
         }
         (0, "compiler.wasm") => {
             let source = if matches!(args.get(1).map(String::as_str), Some("test" | "bench")) {

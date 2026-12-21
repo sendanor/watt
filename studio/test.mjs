@@ -944,6 +944,35 @@ for (const root of ["image", "tree", "/home"]) {
   });
 }
 
+test("external JSON preserves conflicting alias locations and never writes", async () => {
+  const owner = "external-json";
+  const fixture = JSON.parse(read("tests/external-docs.json", "utf8"));
+  const files = { "src/main.watt": fixture["main.watt"], "src/docs.watt": fixture["docs.watt"] };
+  await commit(env.DB, owner, { revision: 0, directories: ["src"], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const cmd = raw => post({ action: "shell", raw, revision: 1, cwd: "src" }, owner);
+  for (const op of ["doc", "lint"]) {
+    const result = await cmd(op + " --external docs.watt main.watt --format json");
+    assert.equal(result.passed, true, result.error);
+    const report = JSON.parse(result.output);
+    const [field] = report.symbols[0].fields;
+    assert.equal(field.id, "f/doc/since");
+    assert.equal(field.file, "src/docs.watt");
+    assert.equal(field.value, "First");
+    assert.deepEqual(report.diagnostics, [{ code: "DOC_CONFLICT", message: "Conflicting f/doc/since",
+      span: fixture.conflict, file: "src/docs.watt", related: ["src/docs.watt", fixture.related[1]] }]);
+    const strict = await cmd(op + " main.watt --json --external docs.watt --strict");
+    assert.equal(strict.passed, false, strict.error);
+    assert.deepEqual(JSON.parse(strict.output), report);
+  }
+  for (const raw of ["doc main.watt --external missing.watt --json",
+    "doc main.watt --json --external docs.watt --external docs.watt",
+    "lint main.watt --style --external docs.watt", "doc main.watt --external"]) {
+    assert.ok((await cmd(raw)).error, raw);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("WATT resolves external declarations by symbol and export before rendering", () => {
   const fixture = JSON.parse(read("tests/external-docs.json", "utf8"));
   const bind = (entry, stub) => JSON.parse(executeWasi(modules.source,

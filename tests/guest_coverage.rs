@@ -1060,6 +1060,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["review", "--root", "src", "x"], "", 0)?;
             run(&["fmt", "--root", ".", "x", "--write"], "", 0)?;
             run(&["doc", "--root", "."], "", 0)?;
+            run(&["lint", "--external", "docs", "--json", "x"], "", 0)?;
+            run(&["fmt", "--external", "docs"], "", 2)?;
             run(&["lint", "--root"], "", 2)?;
             run(&["fmt", "--root", ".", "--root", "."], "", 2)?;
             run(&["review", "x", "--root", "one", "--root", "two"], "", 2)?;
@@ -1164,6 +1166,25 @@ fn shell_and_tools_source_lines() -> Result<()> {
             fs::write(&file, fixture["main.watt"].as_str().unwrap())?;
             fs::write(&stub, fixture["docs.watt"].as_str().unwrap())?;
             assert_eq!(run(&bind, "", 0)?, br#"["f","f"]"#);
+            let merge = ["doc", "example", "--external", "external", "--json"];
+            run(&merge, "", 0)?;
+            run(&merge[..4], "", 2)?;
+            run(&merge[..3], "", 2)?;
+            fs::write(&file, "(module $m\n;; @todo Local\n;; @param bad Local\n;; @returns {i32} First\n(func $f (result i32) i32.const 1))")?;
+            fs::write(&stub, "(module $m\n;; @todo Other\n;; @param bad Different\n;; @returns {i64} First\n;; @since 1\n(func $f (result i32)))")?;
+            run(
+                &[
+                    "lint",
+                    "example",
+                    "--external",
+                    "external",
+                    "--json",
+                    "--strict",
+                ],
+                "",
+                1,
+            )?;
+            fs::write(&file, fixture["main.watt"].as_str().unwrap())?;
             run(&bind[..2], "", 2)?;
             for input in [
                 "(module)",

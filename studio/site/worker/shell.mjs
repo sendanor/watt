@@ -449,6 +449,10 @@ export async function shell(env, owner, body, modules) {
       if (mode === 0 && args[0] === "source.wasm") {
         const path = pathOf(resolve(args[2]));
         args[2] = path;
+        if (args[1] === "doc" || args[1] === "lint") {
+          const external = args.indexOf("--external", 3);
+          if (external !== -1) args[external + 1] = pathOf(resolve(args[external + 1]));
+        }
         // Only a formatter followed by a validation build can write.
         // Direct exec gets a read-only snapshot.
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];

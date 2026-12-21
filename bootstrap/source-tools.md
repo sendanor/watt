@@ -13,7 +13,7 @@ Run `watt lint FILE --style` for text diagnostics. Add `--strict` to fail on a f
 
 In either shell, `lint --strict FILE` runs the last two checks and validates [parameter and return tags](#read-a-function). Options also work after the file. Omitting `FILE` selects the editor buffer after saving, or `main.watt` in a local shell. Diagnostics use one-based line and column numbers. A UTF-8 character counts as one column.
 
-The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. Use native `lint` for `--external`. Neither pass runs your tests or measures coverage.
+The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. For external comments use `lint FILE --external STUB --json`. Neither pass runs your tests or measures coverage.
 
 For a second opinion in a configured Studio session, use `explain main.watt --question "Review the public contracts, memory ownership and missing boundary cases. Cite lines and suggest tests."` This sends the selected source to the configured provider. Review the advice locally. The offline checks never trigger a model call.
 
@@ -51,11 +51,15 @@ Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must nam
 
 ### Resolve external declarations in WATT
 
+In the virtual shell and Studio, use `doc main.watt --external docs.watt --json` or `lint main.watt --external docs.watt --format json`. Both files resolve from the shell's working directory. The compiler validates the implementation. The documentation file only needs declarations. Use `--strict` to fail on warnings while keeping the report. Style checks use local comments only.
+
+The report keeps the implementation revision, executable fields and inline documentation. A new documentation field carries the external filename and span. Matching values and types appear once. Conflicts preserve the first value and report both locations. The tasks array retains tasks from both files, including conflicting tags.
+
 The internal `source.wasm doc-bind ENTRY STUB` operation reads two files on the same virtual disk. It returns a JSON array of canonical implementation names in stub declaration order. The [alias fixture](../tests/external-docs.json) returns `["f","f"]`. In the local virtual shell, use `exec source.wasm doc-bind main.watt docs.watt` after saving both sources. Studio runs the same module in its interpreter tests.
 
 Both modules must have the same explicit name. The operation matches each declaration against function names and decoded exports, including numeric export references. It compares parameter names, effective types and results. Missing, ambiguous or incompatible matches fail before any array is written. The operation does not compile either file or write to disk.
 
-The guest reuses its syntax index between files. Declaration names, signatures, temporary comparisons and the result share a 4 MiB buffer. Selectors containing a NUL byte are rejected. Rendering merged comments, tasks and conflict diagnostics with `--external` still requires the native CLI.
+The guest reuses its syntax index between files. Declaration names, signatures, staged fields, temporary comparisons and the result share a 4 MiB buffer. Selectors containing a NUL byte are rejected. External Markdown and plain task lists still require the native CLI.
 
 
 The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both native commands accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
