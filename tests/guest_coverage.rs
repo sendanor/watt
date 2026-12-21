@@ -1065,6 +1065,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["lint", "--root"], "", 2)?;
             run(&["fmt", "--root", ".", "--root", "."], "", 2)?;
             run(&["review", "x", "--root", "one", "--root", "two"], "", 2)?;
+            run(&["expand"], "", 0)?;
+            run(&["expand", "--json", "--root", ".", "x"], "", 0)?;
+            run(&["expand", "--json", "--json"], "", 2)?;
+            run(&["expand", "--bad"], "", 2)?;
             run(&["query", "x"], "", 0)?;
             run(&["query", "--root", ".", "x", "--stdin"], "", 0)?;
             run(&["query", "x", "--stdin", "--stdin"], "", 2)?;
@@ -1190,6 +1194,28 @@ fn shell_and_tools_source_lines() -> Result<()> {
             )?;
             let report = run(&["isolated-query", "example", ""], "", 0)?;
             assert!(String::from_utf8_lossy(&report).contains("source imports require a workspace"));
+            let macros = include_str!("expand-macro.wat.txt");
+            fs::write(&file, macros)?;
+            let report = run(&["expand", "example"], "", 0)?;
+            let data: serde_json::Value = serde_json::from_slice(&report)?;
+            assert_eq!(data["origins"].as_array().unwrap().len(), 6);
+            assert!(data["text"].as_str().unwrap().contains("$__watt_0__"));
+            fs::write(
+                &file,
+                r#"(module (import "env" "f" (func $f)) (macro $m) (export "f" (func $f)))"#,
+            )?;
+            run(&["expand", "example"], "", 0)?;
+            for bad in [
+                "(module (macro))",
+                "(module (macro f))",
+                "(module (macro $f (export \"x\")))",
+                "(module (macro $f) (macro $f))",
+                "(module (func (pipeline)))",
+                "(module (macro $m) (export \"x\" (func 0)))",
+            ] {
+                fs::write(&file, bad)?;
+                run(&["expand", "example"], "", 2)?;
+            }
             let draft = ["query", "draft.watt", "--stdin", "--format", "source"];
             assert_eq!(run(&draft, "(module $draft)", 0)?, b"(module $draft)");
             run(&["query", "draft.watt", "--stdin", "--stdin"], "", 2)?;

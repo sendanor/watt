@@ -3453,3 +3453,55 @@ fn shared_query_reads_unsaved_text_without_publishing() {
         assert_eq!(p.read("dev"), before);
     }
 }
+
+#[test]
+fn shared_expand_preserves_macro_maps_and_private_helpers() {
+    let p = workspace("macro-map", false);
+    let source = include_str!("expand-macro.wat.txt");
+    put(&p, "src/main.watt", source);
+    p.put("main.watt", source);
+    let plain = p.cli(&["expand", "main.watt"], 0);
+    let before = p.read("dev");
+    assert_eq!(
+        shell(&p, &["expand", "src/main.watt", "--root", "src"], 0),
+        plain
+    );
+    let report = shell(&p, &["expand", "--json", "src/main.watt"], 0);
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert_eq!(
+        parse(&report),
+        parse(&p.cli(&["expand", "main.watt", "--json"], 0))
+    );
+    assert_eq!(p.read("dev"), before);
+    put(&p, "expanded.watt", &plain);
+    assert_eq!(shell(&p, &["run", "expanded.watt"], 0), "42\n");
+    for bad in [
+        source.replace("0x0", "0x1"),
+        source.replace("i32.add", "bad.op"),
+        source.replace("macro $inc", "macro $twice"),
+    ] {
+        put(&p, "bad.watt", &bad);
+        let before = p.read("dev");
+        shell(&p, &["expand", "bad.watt"], 2);
+        assert_eq!(p.read("dev"), before);
+    }
+    shell(&p, &["expand", "--json", "--json", "src/main.watt"], 2);
+    let effect = include_str!("../examples/source/macro.watt");
+    put(&p, "macro.watt", effect);
+    let output = shell(&p, &["expand", "macro.watt"], 0);
+    put(&p, "expanded.watt", &output);
+    assert_eq!(shell(&p, &["run", "expanded.watt"], 0), "917\n");
+    put(
+        &p,
+        "macro.watt",
+        &source.replace("i32.const 39", "unreachable"),
+    );
+    let output = shell(&p, &["expand", "macro.watt"], 0);
+    put(&p, "expanded.watt", &output);
+    assert!(shell(&p, &["run", "expanded.watt"], 2).contains("unreachable"));
+    let trap = r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#;
+    command(&p, "compiler", trap);
+    let before = p.read("dev");
+    shell(&p, &["expand", "src/main.watt"], 2);
+    assert_eq!(p.read("dev"), before);
+}

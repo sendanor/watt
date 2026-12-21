@@ -1,0 +1,11 @@
+(module
+  ;; λ reserves $__watt_0 and $__watt_0_ even inside comments.
+  (macro $twice (param i32) (result i32)
+    ($inc ($inc (local.get 0))))
+  (macro $inc (param i32) (result i32) ;; μ
+    local.get 0 i32.const 1 i32.add)
+  (func $main (result i32) ($twice ($inc (i32.const 39))))
+  (export "main" (func 0x0)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

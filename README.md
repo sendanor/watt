@@ -78,6 +78,8 @@ Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a val
 
 Use `query main.watt --symbol square` to inspect the function’s signature, tests and source locations as JSON. In Studio, `query` reads your unsaved editor text without saving it. When the compiler rejects a function body, look for `INVALID_SOURCE` in the JSON alongside the symbols. Use `query --root src src/main.watt` to limit imports to `src`. Save a new file once before querying its imports. From a local terminal, try `printf '(module $draft)' | watt query draft.watt --stdin`. Try `repl :doc (module (func $price (result i32) i32.const 5))` to inspect a draft without saving it. See [source queries](bootstrap/source-tools.md#preview-a-precise-change) for selecting a single operand.
 
+Try `expand main.watt` in the virtual shell or Studio to inspect private macro calls. Add `--json` for the [source map](bootstrap/source-tools.md#inspect-expansion). Pipeline expansion still requires the Rust CLI.
+
 Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to see the tests, contracts, coverage minimum and benchmarks without running the program. The local MCP server and Studio also offer `query` and `review` to agents with read access.
 
 Run `index` in either shell to list saved sources and their SHA-256 digests. For a [checked index](bootstrap/agent.md#index-saved-sources), name the files and every imported source. Try `index main.watt math.watt --json`. The report includes full source text, symbols and test rules. It stays local to the workspace and needs no model key.

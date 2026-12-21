@@ -3815,3 +3815,37 @@ test("MCP read grants inspect one owner file without executing imports or accept
   assert((await tool("review", { path }, "other")).isError);
   assert.deepEqual(await post({ action: "workspace" }, owner), before);
 });
+
+test("expand preserves nested macro origins and checks private helpers before release", async () => {
+  const owner = "macro-map";
+  const source = read("tests/expand-macro.wat.txt", "utf8");
+  const effect = read("examples/source/macro.watt", "utf8");
+  const trap = source.replace("i32.const 39", "unreachable");
+  const files = { "effect.watt": effect, "trap.watt": trap, "src/main.watt": source, "leak.watt": source.replace("0x0", "0x1"),
+    "bad.watt": source.replace("i32.add", "bad.op") };
+  await commit(env.DB, owner, { revision: 0, directories: ["src"], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const cmd = raw => post({ action: "shell", raw, current: "src/main.watt", revision: 1 }, owner);
+  const plain = await cmd("expand src/main.watt --root src");
+  assert.equal(plain.passed, true, plain.error);
+  const report = JSON.parse((await cmd("expand --json")).output);
+  assert.equal(plain.output, report.text);
+  assert.equal(report.origins.length, 6);
+  assert.ok(report.text.includes("(call $__watt_0__ (call $__watt_1 (i32.const 39)))"));
+  const bytes = Buffer.from(source);
+  const { site, definition } = report.origins[4];
+  assert.equal(bytes.subarray(site.start, site.end).toString(), "$twice");
+  assert.ok(bytes.subarray(definition.start, definition.end).toString().startsWith("(macro $twice"));
+  for (const raw of ["expand leak.watt", "expand bad.watt", "expand --root src leak.watt", "expand --json --json"])
+    assert.ok((await cmd(raw)).error, raw);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  const output = { "nested.watt": plain.output, "effect.watt": (await cmd("expand effect.watt")).output,
+    "trap.watt": (await cmd("expand trap.watt")).output };
+  await commit(env.DB, owner, { revision: 1, directories: [], files: output, artifacts: {} });
+  const run = name => post({ action: "shell", raw: "run " + name, revision: 2 }, owner);
+  assert.equal((await run("nested.watt")).output, "42");
+  assert.equal((await run("effect.watt")).output, "917");
+  const trapped = await run("trap.watt");
+  assert.equal(trapped.passed, false);
+  assert.match(trapped.output, /unreachable/);
+});

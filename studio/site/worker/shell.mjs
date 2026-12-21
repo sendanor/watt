@@ -463,6 +463,22 @@ export async function shell(env, owner, body, modules) {
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
         let run;
         try {
+          if (args[1] === "expand") {
+            const [, , , scope, format] = args;
+            const root = scope ? resolvePath(disk, cwd, scope, true) : "";
+            requireInput(!root || directories.includes(root), "Source directory not found.");
+            requireInput(!root || path.startsWith(root + "/"), "Source outside requested root.");
+            requireInput(Object.hasOwn(files, path), "Source not found.");
+            const record = tool(modules, toolset, "source", args.slice(0, 3), { [path]: files[path] }, []);
+            const { text } = JSON.parse(record.output);
+            validateText(text);
+            const imports = Object.fromEntries(Object.entries(files)
+              .filter(([key]) => !root || key.startsWith(root + "/")));
+            compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+              { ...imports, [path]: text }, ["out.wasm"]);
+            result.output = format ? record.output : text;
+            continue;
+          }
           if (query) {
             // No other source, artifact or write grant reaches a private
             // query tool. A missing file stays missing unless stdin is used.

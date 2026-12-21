@@ -77,8 +77,8 @@
   (data (i32.const 6850) "cov0.wasm\00")
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
-  ;; Reserve 28000..29999 for help before the child argument vector.
-  (data (i32.const 28000) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--root DIR] [--external FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--stdin] [--symbol NAME] [--select EXPR] [--format json|source]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  ;; Reserve 27800..29999 for help before the child argument vector.
+  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict]\0a  lint [FILE] [--root DIR] [--external FILE] [--style | --json | --format markdown|tasks|json] [--strict]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--json]\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -620,7 +620,7 @@
     "review\00 [FILE] [--root DIR]\0a\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
     "patch\00\00"
     "tool\00\00"
-    "expand\00\00"
+    "expand\00 [FILE] [--root DIR] [--json]\0a\0aLower private macros and validate the expanded source. Use --json for source locations.\0a\0aExample\0a  watt expand main.watt --json\0a\00"
     "lsp\00\00"
     "prove\00\00"
     "verify\00\00"
@@ -720,7 +720,7 @@
             (local.set $args (i32.add (local.get $args) (i32.const 4))))
           (else (local.set $show (call $help_flag (local.get $count) (local.get $args)))))))
     (if (i32.eqz (local.get $count))
-      (then (call $message (i32.const 1) (i32.const 28000)) (return (i32.const 1))))
+      (then (call $message (i32.const 1) (i32.const 27800)) (return (i32.const 1))))
     (local.set $name (i32.load (local.get $args)))
     (if (i32.and (call $same (local.get $name) (i32.const 11900)) (i32.gt_u (local.get $count) (i32.const 1)))
       (then
@@ -995,6 +995,35 @@
     (if (call $uses-wasi (local.get $count) (local.get $args))
       (then (call $wasi (local.get $count) (local.get $args)))
       (else (call $scalar-run (call $source-options (local.get $count) (local.get $args)) (local.get $args)))))
+
+  (data (i32.const 18370) "expand\00")
+
+  ;; Normalize the source scope and output selection. Both formats are
+  ;; checked against the exact text of the same expansion record.
+  (func $expand_command (param $count i32) (param $args i32)
+    (local $file i32) (local $json i32) (local $arg i32)
+    (if (local.get $count)
+      (then (local.set $count (call $source-options (local.get $count) (local.get $args)))))
+    (loop $more
+      (if (local.get $count)
+        (then
+          (local.set $arg (i32.load (local.get $args)))
+          (if (call $same (local.get $arg) (i32.const 18506))
+            (then
+              (if (local.get $json) (then (call $usage)))
+              (local.set $json (local.get $arg)))
+            (else
+              (if (i32.or (local.get $file) (i32.eq (i32.load8_u (local.get $arg)) (i32.const 45))) (then (call $usage)))
+              (local.set $file (local.get $arg))))
+          (local.set $args (i32.add (local.get $args) (i32.const 4)))
+          (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+          (br $more))))
+    (i32.store (i32.const 18400) (i32.const 6700))
+    (i32.store (i32.const 18404) (i32.const 18370))
+    (i32.store (i32.const 18408) (select (local.get $file) (global.get $current) (local.get $file)))
+    (i32.store (i32.const 18412) (select (global.get $source-root) (i32.const 18607) (global.get $source-root)))
+    (i32.store (i32.const 18416) (select (local.get $json) (i32.const 18607) (local.get $json)))
+    (call $invoke (i32.const 0) (i32.const 5) (i32.const 18400)))
 
   ;; Normalize options around a single path. Keep the child vector at
   ;; 18400..18439 while a validation build uses its own scratch vector.
@@ -1594,6 +1623,8 @@
       (then (call $index_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 11900))
       (then (call $disk-read (local.get $argc) (local.get $argv)) (return)))
+    (if (call $same (local.get $command) (i32.const 18370))
+      (then (call $expand_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $listed (local.get $command) (i32.const 6300))
       (then (call $invoke (i32.const 3) (local.get $argc) (local.get $argv)) (return)))
     (if (i32.or (i32.or (call $same (local.get $command) (i32.const 6720)) (call $same (local.get $command) (i32.const 18260)))

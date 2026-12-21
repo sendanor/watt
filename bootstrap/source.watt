@@ -3409,6 +3409,256 @@
 
   (data (i32.const 60400) "--stdin\00")
 
+  ;; Expansion owns pages 178..179. Each 16-byte helper stores its
+  ;; definition, first call, decimal index and extra underscore count.
+  ;; The 24-byte origin records follow the 1024 helper slots.
+  (global $helpers (mut i32) (i32.const 11665408))
+  (global $origins (mut i32) (i32.const 11681792))
+  (global $copied (mut i32) (i32.const 65536))
+  (data (i32.const 60600) "expand\00")
+  (data (i32.const 60610) "macro\00")
+  (data (i32.const 60620) "pipeline\00")
+  (data (i32.const 60630) "$__watt_\00")
+  (data (i32.const 60640) "call \00")
+  (data (i32.const 60650) "\0a(func \00")
+  (data (i32.const 60660) "_\00")
+  (data (i32.const 60670) "Expected a unique private macro.\0a\00")
+  (data (i32.const 60710) "Cannot export a generated helper.\0a\00")
+  (data (i32.const 60750) "Pipeline expansion unavailable.\0a\00")
+  (data (i32.const 60800) "{\22text\22:\00")
+  (data (i32.const 60820) ",\22origins\22:[\00")
+  (data (i32.const 60840) "{\22generated\22:{\22start\22:\00")
+  (data (i32.const 60870) "},\22site\22:\00")
+  (data (i32.const 60890) ",\22definition\22:\00")
+  (data (i32.const 60910) ",\22replaced\22:{\22start\22:\00")
+  (data (i32.const 60940) "}}\00")
+
+  ;; Preserve every byte except the original definition and call heads.
+  (func $through (param $limit i32)
+    (call $copy_part (global.get $copied) (local.get $limit))
+    (global.set $copied (local.get $limit)))
+
+  ;; A helper starts at the closing parenthesis and replaces no bytes.
+  (func $origin (param $start i32) (param $site i32) (param $definition i32)
+    (param $from i32) (param $to i32) (local $o i32)
+    (local.set $o (global.get $origins))
+    (call $reject (i32.ge_u (local.get $o) (i32.const 11730944)) (i32.const 4450))
+    (i32.store (local.get $o) (i32.sub (local.get $start) (global.get $report_start)))
+    (i32.store offset=4 (local.get $o) (i32.sub (global.get $write_at) (global.get $report_start)))
+    (i32.store offset=8 (local.get $o) (local.get $site))
+    (i32.store offset=12 (local.get $o) (local.get $definition))
+    (i32.store offset=16 (local.get $o) (i32.sub (local.get $from) (global.get $input)))
+    (i32.store offset=20 (local.get $o) (i32.sub (local.get $to) (global.get $input)))
+    (global.set $origins (i32.add (local.get $o) (i32.const 24))))
+
+  ;; Compare identifiers as tokens. Forward calls use the same table as
+  ;; calls inside ordinary functions, including self-recursive references.
+  (func $macro_lookup (param $id i32) (result i32) (local $h i32)
+    (local.set $h (i32.const 11665408))
+    (loop $more
+      (if (i32.lt_u (local.get $h) (global.get $helpers))
+        (then
+          (if (call $same_name (local.get $id) (i32.add (i32.load (local.get $h)) (i32.const 32)))
+            (then (return (local.get $h))))
+          (local.set $h (call $next (local.get $h)))
+          (br $more))))
+    i32.const 0)
+
+  ;; Match C0's fresh-name rule even for collisions in comments. Temporarily
+  ;; use the report prefix as scratch before emitting any expanded text.
+  (func $declare_macro (param $def i32) (local $id i32) (local $h i32) (local $p i32) (local $n i32)
+    (local.set $h (global.get $helpers))
+    (call $reject (i32.ge_u (local.get $h) (i32.const 11681792)) (i32.const 4450))
+    (local.set $id (i32.add (local.get $def) (i32.const 32)))
+    (call $reject (i32.ge_u (local.get $id) (call $after (local.get $def))) (i32.const 60670))
+    (call $reject (i32.ne (call $initial (local.get $id)) (i32.const 36)) (i32.const 60670))
+    (call $reject (call $macro_lookup (local.get $id)) (i32.const 60670))
+    (call $reject (i32.or (call $child (local.get $def) (i32.const 4220))
+        (i32.or (call $child (local.get $def) (i32.const 4230)) (call $child (local.get $def) (i32.const 4290)))) (i32.const 60670))
+    (i32.store (local.get $h) (local.get $def))
+    (i32.store offset=4 (local.get $h) (local.get $def))
+    (i32.store offset=8 (local.get $h) (i32.shr_u (i32.sub (local.get $h) (i32.const 11665408)) (i32.const 4)))
+    (call $put (i32.const 60630))
+    (call $number (i32.load offset=8 (local.get $h)))
+    (local.set $n (global.get $write_at))
+    (local.set $p (global.get $input))
+    (loop $search
+      (if (i32.le_u (i32.add (local.get $p) (i32.sub (global.get $write_at) (global.get $report_start))) (global.get $end))
+        (then
+          (if (call $equal (local.get $p) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start)))
+            (then (call $put (i32.const 60660)) (br $search)))
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (br $search))))
+    (i32.store offset=12 (local.get $h) (i32.sub (global.get $write_at) (local.get $n)))
+    (global.set $write_at (global.get $report_start))
+    (global.set $helpers (call $next (local.get $h))))
+
+  ;; Emit the same collision-free name for the definition and every use.
+  (func $helper_name (param $h i32) (local $n i32)
+    (call $put (i32.const 60630))
+    (call $number (i32.load offset=8 (local.get $h)))
+    (local.set $n (i32.load offset=12 (local.get $h)))
+    (loop $suffix
+      (if (local.get $n)
+        (then
+          (call $put (i32.const 60660))
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+          (br $suffix)))))
+
+  ;; A space per Unicode scalar keeps original line and column numbers.
+  (func $erase_macro (param $def i32) (local $p i32) (local $limit i32) (local $mark i32)
+    (local.set $p (i32.load (local.get $def)))
+    (call $through (local.get $p))
+    (local.set $mark (global.get $write_at))
+    (local.set $limit (i32.load (call $extent (local.get $def))))
+    (loop $blank
+      (if (i32.eqz (call $continuation (local.get $p)))
+        (then
+          (call $raw (select (local.get $p) (i32.const 5280) (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))) (i32.const 1))))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $blank (i32.lt_u (local.get $p) (local.get $limit))))
+    (call $origin (local.get $mark) (local.get $def) (local.get $def) (global.get $copied) (local.get $limit))
+    (global.set $copied (local.get $limit)))
+
+  ;; Walk the flat token array in source order. Replacing just the head
+  ;; preserves folded argument order and evaluates each operand once.
+  (func $rewrite_calls (param $body i32) (param $map i32)
+    (local $p i32) (local $id i32) (local $h i32) (local $mark i32)
+    (local.set $p (call $next (local.get $body)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $body))))
+        (block $skip
+          (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
+          (call $reject (call $form (local.get $p) (i32.const 60620)) (i32.const 60750))
+          (local.set $id (call $next (local.get $p)))
+          (br_if $skip (i32.ge_u (local.get $id) (call $after (local.get $p))))
+          (br_if $skip (i32.ne (call $initial (local.get $id)) (i32.const 36)))
+          (local.set $h (call $macro_lookup (local.get $id)))
+          (br_if $skip (i32.eqz (local.get $h)))
+          (call $through (i32.load (local.get $id)))
+          (local.set $mark (global.get $write_at))
+          (call $put (i32.const 60640))
+          (call $helper_name (local.get $h))
+          (global.set $copied (i32.add (i32.load (local.get $id)) (call $width (local.get $id))))
+          (if (local.get $map)
+            (then
+              (if (i32.eq (i32.load offset=4 (local.get $h)) (i32.load (local.get $h)))
+                (then (i32.store offset=4 (local.get $h) (local.get $id))))
+              (call $origin (local.get $mark) (local.get $id) (i32.load (local.get $h))
+                (i32.load (local.get $id)) (global.get $copied)))))
+        (local.set $p (call $next (local.get $p)))
+        (br $more))))
+
+  ;; Numeric function exports may only address pre-existing functions.
+  (func $private_exports (param $count i32) (local $p i32) (local $target i32) (local $id i32)
+    (local.set $p (call $next (global.get $output)))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (global.get $free))
+        (then
+          (if (call $form (local.get $p) (i32.const 4220))
+            (then
+              (local.set $target (call $child (local.get $p) (i32.const 4200)))
+              (if (local.get $target)
+                (then
+                  (local.set $id (i32.add (local.get $target) (i32.const 32)))
+                  (call $reject (i32.ge_u (local.get $id) (call $after (local.get $target))) (i32.const 60710))
+                  (if (i32.ne (call $initial (local.get $id)) (i32.const 36))
+                    (then (call $reject (i32.ge_u (call $index (local.get $id)) (local.get $count)) (i32.const 60710))))))))
+          (local.set $p (call $after (local.get $p)))
+          (br $more)))))
+
+  ;; Move definitions after the last user field so numeric references
+  ;; keep their original indices. Helpers retain the full original suffix.
+  (func $append_helpers (param $close_at i32) (local $h i32) (local $def i32) (local $id i32) (local $mark i32)
+    (local.set $h (i32.const 11665408))
+    (loop $more
+      (if (i32.lt_u (local.get $h) (global.get $helpers))
+        (then
+          (local.set $def (i32.load (local.get $h)))
+          (local.set $id (i32.add (local.get $def) (i32.const 32)))
+          (local.set $mark (global.get $write_at))
+          (call $put (i32.const 60650))
+          (call $helper_name (local.get $h))
+          (global.set $copied (i32.add (i32.load (local.get $id)) (call $width (local.get $id))))
+          (call $rewrite_calls (local.get $def) (i32.const 0))
+          (call $through (i32.load (call $extent (local.get $def))))
+          (call $origin (local.get $mark) (i32.load offset=4 (local.get $h)) (local.get $def) (local.get $close_at) (local.get $close_at))
+          (local.set $h (call $next (local.get $h)))
+          (br $more))))
+    (global.set $copied (local.get $close_at)))
+
+  ;; Render one original token or list in the native source-map format.
+  (func $source_span (param $node i32)
+    (call $span (i32.load offset=8 (local.get $node)) (i32.load (local.get $node)) (call $width (local.get $node))))
+
+  ;; Borrow the unused symbol arena for expanded bytes while escaping
+  ;; the text into the report. The host checks these exact bytes.
+  (func $expansion_report (local $n i32) (local $o i32)
+    (local.set $n (i32.sub (global.get $write_at) (global.get $report_start)))
+    (memory.copy (global.get $slots) (global.get $report_start) (local.get $n))
+    (global.set $write_at (global.get $report_start))
+    (call $put (i32.const 60800))
+    (call $string (global.get $slots) (local.get $n))
+    (call $put (i32.const 60820))
+    (local.set $o (i32.const 11681792))
+    (loop $more
+      (if (i32.lt_u (local.get $o) (global.get $origins))
+        (then
+          (if (i32.ne (local.get $o) (i32.const 11681792)) (then (call $put (i32.const 55069))))
+          (call $put (i32.const 60840))
+          (call $number (i32.load (local.get $o)))
+          (call $put (i32.const 55039))
+          (call $number (i32.load offset=4 (local.get $o)))
+          (call $put (i32.const 60870))
+          (call $source_span (i32.load offset=8 (local.get $o)))
+          (call $put (i32.const 60890))
+          (call $source_span (i32.load offset=12 (local.get $o)))
+          (call $put (i32.const 60910))
+          (call $number (i32.load offset=16 (local.get $o)))
+          (call $put (i32.const 55039))
+          (call $number (i32.load offset=20 (local.get $o)))
+          (call $put (i32.const 60940))
+          (local.set $o (i32.add (local.get $o) (i32.const 24)))
+          (br $more))))
+    (call $put (i32.const 55682))
+    (call $send (i32.const 1) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start))))
+
+  ;; First collect private declarations, then lower each function using
+  ;; the complete name table. The original source remains read-only.
+  (func $expand (local $p i32) (local $count i32) (local $close_at i32)
+    (call $load)
+    (call $scan)
+    (call $reject (i32.ne (call $after (global.get $output)) (global.get $free)) (i32.const 4500))
+    (call $reject (i32.eqz (call $form (global.get $output) (i32.const 4280))) (i32.const 4500))
+    (local.set $p (call $next (global.get $output)))
+    (loop $collect_defs
+      (if (i32.lt_u (local.get $p) (global.get $free))
+        (then
+          (if (call $form (local.get $p) (i32.const 60610)) (then (call $declare_macro (local.get $p))))
+          (if (i32.or (call $form (local.get $p) (i32.const 4290)) (call $form (local.get $p) (i32.const 5210)))
+            (then
+              (if (call $child (local.get $p) (i32.const 4200))
+                (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+          (local.set $count (i32.add (local.get $count) (call $form (local.get $p) (i32.const 4200))))
+          (local.set $p (call $after (local.get $p)))
+          (br $collect_defs))))
+    (if (i32.ne (global.get $helpers) (i32.const 11665408)) (then (call $private_exports (local.get $count))))
+    (local.set $p (call $next (global.get $output)))
+    (loop $fields
+      (if (i32.lt_u (local.get $p) (global.get $free))
+        (then
+          (if (call $form (local.get $p) (i32.const 60610)) (then (call $erase_macro (local.get $p))))
+          (if (call $form (local.get $p) (i32.const 4200)) (then (call $rewrite_calls (local.get $p) (i32.const 1))))
+          (local.set $p (call $after (local.get $p)))
+          (br $fields))))
+    (call $reject (i32.gt_u (global.get $origins) (i32.const 11706368)) (i32.const 4450))
+    (local.set $close_at (i32.sub (i32.load (call $extent (global.get $output))) (i32.const 1)))
+    (call $through (local.get $close_at))
+    (call $append_helpers (local.get $close_at))
+    (call $through (global.get $end))
+    (call $expansion_report))
+
   ;; The host normalizes the source path. Options occupy the remaining
   ;; argument slots. Duplicate and incompatible options fail before I/O.
   (func (export "_start") (local $count i32) (local $i i32) (local $arg i32)
@@ -3419,6 +3669,11 @@
     (call $reject (i32.gt_u (i32.load (i32.const 36)) (i32.const 3584)) (i32.const 4450))
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 60600))
+      (then
+        (call $reject (i32.ne (local.get $count) (i32.const 3)) (i32.const 4300))
+        (call $expand)
+        (return)))
     (if (call $option (i32.load (i32.const 260)) (i32.const 60000))
       (then
         (call $reject (i32.ne (local.get $count) (i32.const 4)) (i32.const 4300))
