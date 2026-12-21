@@ -491,3 +491,68 @@ fn directory_guest_rollback_and_conflict_with_host_editor() {
     assert_eq!(p.read("dev/files/file"), b"new");
     delayed_writer(&p, || p.put("dev/files/file", "second writer"));
 }
+
+// Freeze the wire format independently of the shell and both host encoders.
+// Each source is relative to the workspace, but only its basename is stored.
+#[test]
+fn disk_create_portability_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Image {
+        sources: Vec<String>,
+        hex: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Vectors {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        images: Vec<Image>,
+        rejected: Vec<Vec<String>>,
+    }
+    let cases: Vectors = serde_json::from_str(include_str!("disk-create.json")).unwrap();
+    let p = Project::new("disk-create-vectors");
+    for (name, data) in &cases.files {
+        let path = p.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    for (i, image) in cases.images.iter().enumerate() {
+        let file = format!("image-{i}");
+        let folder = format!("tree-{i}");
+        let mut create = vec!["disk", "create", &file];
+        create.extend(image.sources.iter().map(String::as_str));
+        p.cli(&create, 0);
+        let bytes = p.read(&file);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, image.hex);
+        create.splice(2..3, ["--dir", &folder]);
+        p.cli(&create, 0);
+        assert_eq!(p.read(&format!("{folder}/.watt-disk")), b"WATT files 1\n");
+        assert_eq!(
+            p.cli(&["disk", "list", &folder], 0),
+            p.cli(&["disk", "list", &file], 0)
+        );
+        for source in &image.sources {
+            let name = source.rsplit('/').next().unwrap();
+            assert_eq!(
+                p.read(&format!("{folder}/files/{name}")),
+                cases.files[source]
+            );
+        }
+        p.cli(&["disk", "create", &file], 2);
+        p.cli(&["disk", "create", "--dir", &folder], 2);
+        assert_eq!(p.read(&file), bytes);
+        assert_eq!(
+            p.cli(&["disk", "list", &folder], 0),
+            p.cli(&["disk", "list", &file], 0)
+        );
+    }
+    for sources in &cases.rejected {
+        for mut args in [
+            vec!["disk", "create", "failed"],
+            vec!["disk", "create", "--dir", "failed"],
+        ] {
+            args.extend(sources.iter().map(String::as_str));
+            p.cli(&args, 2);
+            assert!(!p.0.join("failed").try_exists().unwrap());
+        }
+    }
+}
