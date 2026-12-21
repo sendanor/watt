@@ -3534,6 +3534,7 @@
   (data (i32.const 60640) "call \00")
   (data (i32.const 60650) "\0a(func \00")
   (data (i32.const 60660) "_\00")
+  (data (i32.const 62970) "duplicate macro\0a\00")
   (data (i32.const 60670) "Expected a unique private macro.\0a\00")
   (data (i32.const 60710) "Cannot export a generated helper.\0a\00")
   (data (i32.const 60750) "Invalid i32 pipeline.\0a\00")
@@ -3583,7 +3584,11 @@
     (local.set $id (i32.add (local.get $def) (i32.const 32)))
     (call $reject (i32.ge_u (local.get $id) (call $after (local.get $def))) (i32.const 60670))
     (call $reject (i32.ne (call $initial (local.get $id)) (i32.const 36)) (i32.const 60670))
-    (call $reject (call $macro_lookup (local.get $id)) (i32.const 60670))
+    ;; Locate a repeated name at its second identifier, not the module root.
+    (if (call $macro_lookup (local.get $id))
+      (then
+        (global.set $lowering_site (local.get $id))
+        (call $reject (i32.const 1) (i32.const 62970))))
     (call $reject (i32.or (call $child (local.get $def) (i32.const 4220))
         (i32.or (call $child (local.get $def) (i32.const 4230)) (call $child (local.get $def) (i32.const 4290)))) (i32.const 60670))
     (call $reserve_helper (local.get $def)))

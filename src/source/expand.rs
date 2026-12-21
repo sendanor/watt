@@ -228,7 +228,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         let name = fresh(src, helpers.len());
         ensure!(
             defs.insert(id.text, (name.clone(), def)).is_none(),
-            "duplicate macro"
+            Located(id.start, format!("duplicate macro near byte {}", id.start))
         );
         let range = def.span(src);
         let suffix = &src[id.start + id.text.len()..range.end];

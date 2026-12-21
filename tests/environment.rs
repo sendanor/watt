@@ -3995,8 +3995,6 @@ fn shared_lsp_session_is_ephemeral() {
         let pointer = match i {
             27 | 29 => "/params/diagnostics/0/message",
             28 => "/error/message",
-            // Duplicate macros currently have different source ranges.
-            31 | 35 => "/params/diagnostics",
             // Linkers still describe import failures differently.
             42 | 43 => "/params/diagnostics",
             // After close the native session falls back to the saved
@@ -4056,6 +4054,16 @@ fn shared_lsp_session_is_ephemeral() {
         out[31]["params"]["diagnostics"][0]["code"],
         "INVALID_SOURCE"
     );
+    for i in [31, 35] {
+        let diagnostic = &out[i]["params"]["diagnostics"][0];
+        assert_eq!(diagnostic["message"], "duplicate macro near byte 35");
+        assert_eq!(
+            diagnostic["range"],
+            serde_json::json!({
+                "start":{"line":0,"character":33},"end":{"line":0,"character":34}
+            })
+        );
+    }
     let related = &out[29]["params"]["diagnostics"][0]["relatedInformation"][0]["location"];
     assert_eq!(related["uri"], "untitled:preview", "{:?}", out[29]);
     assert_eq!(related["range"]["start"]["character"], 8);

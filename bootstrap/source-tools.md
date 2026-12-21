@@ -209,6 +209,8 @@ Send `watt/patch` with `params.textDocument.uri` and a `params.patch` object con
 
 Send `textDocument/hover` with a zero-based line and UTF-16 character position. The WATT source tool resolves the operand of `call`, `return_call` or `ref.func` by identifier or function index. Other positions inside a function show the enclosing declaration. A missing target or a position outside any declaration returns `null`.
 
+When a macro name is defined twice, the diagnostic points to the second identifier. Its message gives the UTF-8 byte offset. Use the UTF-16 range supplied by the language server to highlight the error in an editor.
+
 ### Native language server
 
 `watt lsp` speaks JSON-RPC over standard input and output with `Content-Length` framing. Start it in the workspace root. Send full text on open and change, increasing the document version on each change. Diagnostics use zero-based lines and UTF-16 columns. The server supports hover, document symbols and whole-document formatting. Existing local file paths use workspace resolution. For imports, the linker checks that the file exists inside the workspace before consulting open editor text at its canonical path. This includes transitive imports and typed libraries. Closing a dependency restores the disk version on the next check. Use `watt/query` on the entry to refresh diagnostics after editing a library. Untitled buffers cannot import local source files. Hover on a call resolves its target. The last full replacement in a change notification supplies the current text. Send `shutdown` before `exit` for a successful exit.

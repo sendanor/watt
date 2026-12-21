@@ -4270,7 +4270,14 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies[29].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(replies[29].params.diagnostics[0].relatedInformation[0].location.uri, "untitled:preview");
   assert.deepEqual(replies[30].params.diagnostics, []);
-  assert.equal(replies[31].params.diagnostics[0].code, "INVALID_SOURCE");
+  for (const i of [31, 35]) {
+    const [diagnostic] = replies[i].params.diagnostics;
+    assert.equal(diagnostic.code, "INVALID_SOURCE");
+    assert.equal(diagnostic.message, "duplicate macro near byte 35");
+    assert.deepEqual(diagnostic.range, {
+      start: {line: 0, character: 33}, end: {line: 0, character: 34},
+    });
+  }
   assert.deepEqual(replies[41].params.diagnostics, []);
   for (const i of [42, 43]) assert.equal(replies[i].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.deepEqual(replies[33].params.diagnostics, []);

@@ -1330,6 +1330,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 fs::write(&file, bad)?;
                 run(&["expand", "example"], "", 2)?;
             }
+            fs::write(&file, "(module (;🚀;) (macro $a) (macro $a) (func ($a)))")?;
+            assert_eq!(
+                run(&["dependency-input", "example"], "", 0)?,
+                b"Eduplicate macro near byte 35"
+            );
             fs::write(&file, "(module ;; (macro\n)")?;
             assert!(run(&["query-input", "example"], "", 0)?.is_empty());
             fs::write(&file, r#"(module (func (export ")")) (; ) ;)"#)?;
