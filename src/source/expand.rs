@@ -39,10 +39,16 @@ impl std::fmt::Display for Located {
 }
 
 pub fn offset(error: &anyhow::Error) -> usize {
+    // An outer import site belongs to the entry. A nested parser error
+    // may carry a byte offset into an entirely different file.
     error
-        .downcast_ref::<wast::Error>()
-        .map(|e| e.span().offset())
-        .or_else(|| error.downcast_ref::<Located>().map(|e| e.0))
+        .downcast_ref::<Located>()
+        .map(|e| e.0)
+        .or_else(|| {
+            error
+                .downcast_ref::<wast::Error>()
+                .map(|e| e.span().offset())
+        })
         .unwrap_or_default()
 }
 

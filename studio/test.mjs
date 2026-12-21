@@ -3983,6 +3983,12 @@ test("query prepares only transitive imports inside the source grant", async () 
   assert.equal(limited.diagnostics[0].code, "INVALID_SOURCE");
   assert.deepEqual(await snapshot(env.DB, owner), before);
   let revision = 1;
+  files["src/pipeline.watt"] = '(module (func (export "main") (result i32) call $missing))';
+  await commit(env.DB, owner, { revision, directories, files, artifacts: {} });
+  const linked = (await inspect(undefined, ++revision)).diagnostics[0];
+  assert.equal(linked.file, path);
+  assert.match(linked.message, /src\/pipeline\.watt/);
+  assert.deepEqual(linked.span, { line: 2, column: 3, start: 10, end: 11 });
   for (const broken of [pipeline.replace("i32.mul", "i32.div_s"), "(module"]) {
     files["src/pipeline.watt"] = broken;
     await commit(env.DB, owner, { revision, directories, files, artifacts: {} });

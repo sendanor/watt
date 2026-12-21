@@ -364,9 +364,12 @@ impl Linker {
                 checker
                     .resolve(path, &edge.module, &edge.name, &edge.signature)
                     .with_context(|| {
-                        format!(
-                            "{}: import-source type {:?} {:?}",
-                            edge.span, edge.module, edge.name
+                        source::expand::Located(
+                            edge.span.start,
+                            format!(
+                                "{}: import-source type {:?} {:?}",
+                                edge.span, edge.module, edge.name
+                            ),
                         )
                     })?;
             }
@@ -441,7 +444,12 @@ impl Linker {
                     name,
                     &types[signatures[index as usize] as usize],
                 )
-                .with_context(|| format!("{span}: import-source {module:?} {name:?}"))?;
+                .with_context(|| {
+                    source::expand::Located(
+                        span.start,
+                        format!("{span}: import-source {module:?} {name:?}"),
+                    )
+                })?;
         }
         let mut host = 0;
         for i in 0..import_count {

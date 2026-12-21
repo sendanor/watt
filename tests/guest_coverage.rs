@@ -661,6 +661,12 @@ fn compiler_source_lines() -> Result<()> {
     run(linked, &build, 0, Host::Normal)?;
     run(linked, &cover, 0, Host::Normal)?;
     run(linked, &tests, 0, Host::Normal)?;
+    // Fail inside the nested import while the entry token is still live.
+    fs::write(
+        dir.0.join("lib/add.watt"),
+        r#"(module (func (export "add") (param i32 i32) (result i32) call $missing))"#,
+    )?;
+    run(linked, &build, 2, Host::Normal)?;
     report("compiler.watt", SOURCE, &missing, lines.len());
     Ok(())
 }
@@ -1175,6 +1181,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             for (file, offset, start, end) in [
                 ("example", "4", 3, 5),
                 ("TYPE: example", "6", 6, 7),
+                ("lib.watt: error\nexample", "6", 6, 7),
                 ("example", "999", 14, 14),
                 ("example", "123456789", 0, 1),
                 ("lib/example", "5", 0, 1),

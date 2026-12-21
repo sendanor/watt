@@ -3710,6 +3710,20 @@ fn shared_query_prepares_reachable_source_imports_only() {
         );
     }
     assert_eq!(p.read("dev"), before);
+    let invalid = "(module (func (export \"main\") (result i32) call $missing))";
+    put(&p, "src/pipeline.watt", invalid);
+    p.put("src/pipeline.watt", invalid);
+    let native = parse(&p.cli(&args, 0));
+    let linked = parse(&shell(&p, &args, 0));
+    for result in [native, linked] {
+        let diagnostic = &result["diagnostics"][0];
+        assert_eq!(diagnostic["file"], "src/main.watt");
+        assert_eq!(
+            diagnostic["span"],
+            serde_json::json!({"line":2,"column":3,"start":10,"end":11}),
+            "{result}"
+        );
+    }
     for broken in [pipeline.replace("i32.mul", "i32.div_s"), "(module".into()] {
         put(&p, "src/pipeline.watt", &broken);
         let before = p.read("dev");
