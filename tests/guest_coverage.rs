@@ -1286,6 +1286,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "",
                 0,
             )?;
+            fs::write(&file, "(module")?;
+            assert!(run(&["dependency-input", "example"], "", 0)?.starts_with(b"E"));
+            fs::write(
+                &file,
+                r#"(module (import-source "a\2fb.watt" "f" (func $f)) (macro $m))"#,
+            )?;
+            assert!(run(&["query-input", "example"], "", 0)?.starts_with(b"D[\"a/b.watt\"]\nT"));
             let draft = ["query", "draft.watt", "--stdin", "--format", "source"];
             assert_eq!(run(&draft, "(module $draft)", 0)?, b"(module $draft)");
             run(&["query", "draft.watt", "--stdin", "--stdin"], "", 2)?;

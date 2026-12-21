@@ -1,0 +1,5 @@
+{
+  "src/main.watt": "(module\n  (import-source \"lib/bridge.watt\" \"value\" (func $get (result i32)))\n  (func (export \"main\") (result i32) call $get))",
+  "src/lib/bridge.watt": "(module\n  (import-source \"../pipeline.watt\" \"main\" (func $get (result i32)))\n  (macro $plus (param i32) (result i32) local.get 0 i32.const 1 i32.add)\n  (func (export \"value\") (result i32) ($plus (call $get))))",
+  "src/unrelated.watt": "(module (macro $invalid) (macro $invalid))"
+}

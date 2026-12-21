@@ -19,6 +19,17 @@ function compilerMessage(error) {
     ? message : "Compiler rejected source";
 }
 
+// WATT writes a single JSON line of direct source imports before any
+// expanded text. The body can contain arbitrary line breaks.
+function queryRecord(output) {
+  if (!output.startsWith("D")) return { edges: [], body: output };
+  const end = output.indexOf("\n");
+  requireInput(end > 1, "Missing import list terminator.");
+  const edges = JSON.parse(output.slice(1, end));
+  requireInput(Array.isArray(edges) && edges.every(edge => typeof edge === "string"), "Invalid source imports.");
+  return { edges, body: output.slice(end + 1) };
+}
+
 export async function shell(env, owner, body, modules) {
   const { raw, cwd = "", current = "" } = body;
   requireInput(
@@ -202,6 +213,35 @@ export async function shell(env, owner, body, modules) {
       validateText(files[to]);
       result.open = to;
       changed = true;
+    }
+  }
+
+  // The granted snapshot has already been filtered by owner and root.
+  // Never grant the expander a second file or publish its temporary writes.
+  function prepareImports(imports, entry, edges) {
+    const seen = new Set([entry]);
+    const queue = [[entry, edges]];
+    for (const [file, names] of queue) {
+      for (const name of names) {
+        if (name.startsWith("/") || !/\.watt?$/.test(name)) continue;
+        let path;
+        try {
+          path = resolvePath(disk, parent(file), name, true);
+        } catch {
+          // Leave malformed and missing imports to the compiler.
+          continue;
+        }
+        if (!Object.hasOwn(imports, path) || seen.has(path)) continue;
+        seen.add(path);
+        requireInput(seen.size <= 64, "Query source limit exceeded.");
+        const input = { [path]: imports[path] };
+        const args = ["source.wasm", "dependency-input", path];
+        const record = queryRecord(tool(modules, toolset, "source", args, input, []).output);
+        if (record.body.startsWith("E")) throw new DiskError(path + ": " + record.body.slice(1));
+        requireInput(!record.body || record.body.startsWith("T"), "Invalid query preparation record.");
+        if (record.body) imports[path] = record.body.slice(1);
+        queue.push([path, record.edges]);
+      }
     }
   }
 
@@ -512,8 +552,8 @@ export async function shell(env, owner, body, modules) {
               // Only the compiler sees expanded code. The second source
               // invocation always uses the original revision and symbols.
               const prepare = saved ? "query-input" : "isolated-input";
-              const prepared = args[1] === "inspect2"
-                ? tool(modules, toolset, "source", ["source.wasm", prepare, path], sources, []).output : "";
+              const { edges, body: prepared } = queryRecord(args[1] === "inspect2"
+                ? tool(modules, toolset, "source", ["source.wasm", prepare, path], sources, []).output : "");
               let detail = "";
               let verb = saved ? "checked-query" : "isolated-query";
               if (prepared.startsWith("E")) {
@@ -523,6 +563,7 @@ export async function shell(env, owner, body, modules) {
                 requireInput(!prepared || prepared.startsWith("T"), "Invalid query preparation record.");
                 const code = prepared ? prepared.slice(1) : sources[path];
                 try {
+                  prepareImports(imports, path, edges);
                   compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
                     { ...imports, [path]: code }, ["out.wasm"]);
                 } catch (error) {

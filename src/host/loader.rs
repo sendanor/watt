@@ -560,11 +560,12 @@ fn inspect(
     } else {
         Vec::new()
     };
-    let (verb, detail) = match prepared.as_slice() {
+    let (edges, prepared) = query_record(&prepared)?;
+    let (verb, detail) = match prepared {
         [b'E', diagnostic @ ..] => ("rejected-query", compiler_message(diagnostic)),
         [] | [b'T', ..] => {
             let code = prepared.strip_prefix(b"T").map_or(bytes, <[u8]>::to_vec);
-            let detail = check_query(mount, &path, &prefix, isolated, code)?;
+            let detail = check_query(mount, &path, &prefix, isolated, code, edges)?;
             let verb = if !prepared.is_empty() && !detail.is_empty() {
                 "mapped-query"
             } else if isolated {
@@ -589,6 +590,65 @@ fn inspect(
     Ok(status.into())
 }
 
+// A WATT import header precedes the optional expansion or diagnostic.
+// The remaining bytes are source, so only split at the first newline.
+fn query_record(record: &[u8]) -> Result<(Vec<String>, &[u8])> {
+    let Some(header) = record.strip_prefix(b"D") else {
+        return Ok((Vec::new(), record));
+    };
+    let end = header
+        .iter()
+        .position(|&b| b == b'\n')
+        .context("missing import list terminator")?;
+    let edges: Vec<String> = serde_json::from_slice(&header[..end])?;
+    Ok((edges, &header[end + 1..]))
+}
+
+// Resolve only paths present on the granted source snapshot. Missing
+// files, invalid paths and cycles remain the compiler's responsibility.
+// One private guest invocation sees one file. Match the linker limit
+// even if a replacement guest returns an arbitrary dependency graph.
+fn prepare_imports(
+    disk: &mut Disk,
+    source: &[u8],
+    entry: &str,
+    edges: Vec<String>,
+) -> Result<Option<String>> {
+    let mut seen = std::collections::BTreeSet::from([entry.to_owned()]);
+    let mut queue = std::collections::VecDeque::from([(entry.to_owned(), edges)]);
+    while let Some((file, edges)) = queue.pop_front() {
+        let parent = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for edge in edges {
+            if edge.starts_with('/') || !edge.ends_with(".wat") && !edge.ends_with(".watt") {
+                continue;
+            }
+            let Ok(path) = resolve(disk, parent, &edge) else {
+                continue;
+            };
+            if !disk.exists(&path) || !seen.insert(path.clone()) {
+                continue;
+            }
+            ensure!(seen.len() <= 64, "query source limit exceeded");
+            let mut view = Disk::new(std::path::Path::new(""));
+            view.insert(&path, disk.get(&path)?.to_vec())?;
+            let workspace = Workspace::Scoped(view, source, None);
+            let request = ["dependency-input".into(), path.clone()];
+            let (status, record) = source_record(workspace, &request)?;
+            ensure!(status == 0, "source preparation failed for {path}");
+            let (children, body) = query_record(&record)?;
+            match body {
+                [b'E', detail @ ..] => {
+                    return Ok(Some(format!("{path}: {}", compiler_message(detail))))
+                }
+                [b'T', text @ ..] => disk.insert(&path, text.to_vec())?,
+                _ => ensure!(body.is_empty(), "invalid query preparation record"),
+            }
+            queue.push_back((path, children));
+        }
+    }
+    Ok(None)
+}
+
 // A compiler sees precisely the granted sources and a disposable entry
 // overlay. No compiler output becomes a workspace file.
 fn check_query(
@@ -597,6 +657,7 @@ fn check_query(
     prefix: &str,
     isolated: bool,
     bytes: Vec<u8>,
+    edges: Vec<String>,
 ) -> Result<String> {
     let mut copy = if isolated {
         Disk::new(std::path::Path::new(""))
@@ -604,6 +665,10 @@ fn check_query(
         mount.disk.compiler_snapshot("compiler.wasm", prefix)?
     };
     copy.insert(path, bytes)?;
+    let source = mount.disk.get("source.wasm")?;
+    if let Some(detail) = prepare_imports(&mut copy, source, path, edges)? {
+        return Ok(compiler_message(detail.as_bytes()));
+    }
     let args = [
         "build".into(),
         path.to_owned(),

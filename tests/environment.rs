@@ -3647,3 +3647,63 @@ fn shared_query_expands_without_replacing_editor_coordinates() {
         .contains("UNSAFE_FUSION"));
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shared_query_prepares_reachable_source_imports_only() {
+    let p = workspace("query-imports", false);
+    let mut files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("query-imports.json")).unwrap();
+    let pipeline = include_str!("../examples/source/pipeline.watt");
+    files.insert("src/pipeline.watt".into(), pipeline.into());
+    for (name, text) in &files {
+        put(&p, name, text);
+        p.put(name, text);
+    }
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    let args = ["query", "src/main.watt", "--root", "src"];
+    let before = p.read("dev");
+    let view = parse(&shell(&p, &args, 0));
+    assert_eq!(view, parse(&p.cli(&args, 0)));
+    assert_eq!(view["diagnostics"], serde_json::json!([]));
+    let draft = files["src/main.watt"]
+        .replace("call $get", "($id (call $get))")
+        .replace(
+            "(func (export",
+            "(macro $id (param i32) (result i32) local.get 0) (func (export",
+        );
+    let input = ["query", "src/main.watt", "--stdin", "--root", "src"];
+    assert_eq!(
+        parse(&session(&p, &input, &draft, 0)),
+        parse(&with_input(&p, &input, &draft, 0))
+    );
+    for bad in [
+        "missing.watt",
+        "/home/src/lib/bridge.watt",
+        "../../unmounted.watt",
+        "lib/bridge.wasm",
+        "main.watt",
+    ] {
+        let source = files["src/main.watt"].replace("lib/bridge.watt", bad);
+        let invalid = parse(&session(&p, &input, &source, 0));
+        assert_eq!(
+            invalid["diagnostics"][0]["code"], "INVALID_SOURCE",
+            "{invalid}"
+        );
+    }
+    assert_eq!(p.read("dev"), before);
+    for broken in [pipeline.replace("i32.mul", "i32.div_s"), "(module".into()] {
+        put(&p, "src/pipeline.watt", &broken);
+        let before = p.read("dev");
+        let view = parse(&shell(&p, &args, 0));
+        let diagnostic = &view["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("src/pipeline.watt"),
+            "{view}"
+        );
+        assert_eq!(p.read("dev"), before);
+    }
+}

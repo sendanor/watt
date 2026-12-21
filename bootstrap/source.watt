@@ -3976,9 +3976,13 @@
     (call $put (i32.const 55682))
     (call $send (i32.const 1) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start))))
 
-  ;; Query preparation returns no bytes for ordinary sources, T followed
+  ;; After an optional dependency list, preparation returns no bytes
+  ;; for ordinary sources, T followed
   ;; by expanded text, or E followed by a diagnostic in original coordinates.
   ;; Neither the expansion scratch area nor its helpers enter the snapshot.
+  (data (i32.const 62170) "dependency-input\00")
+  (data (i32.const 62150) "D[\00")
+  (data (i32.const 62160) "]\0a\00")
   (data (i32.const 62130) "isolated-input\00")
   (data (i32.const 62040) "query-input\00")
   (data (i32.const 62060) "mapped-query\00")
@@ -3997,16 +4001,35 @@
     (call $literal (i32.const 62102))
     (call $send (i32.const 1) (local.get $message) (i32.sub (call $length (local.get $message)) (i32.const 1)))
     (call $literal (i32.const 62104))
-    (call $decimal (i32.sub (i32.load (local.get $site)) (global.get $input))))
+    (if (local.get $site)
+      (then (call $decimal (i32.sub (i32.load (local.get $site)) (global.get $input))))
+      (else (call $decimal (i32.const 0)))))
+
+  ;; Report direct source imports in source order. The JSON string
+  ;; encoder escapes line breaks, so the first LF ends the header even
+  ;; when expanded source contains arbitrary newlines or Unicode.
+  (func $query_imports
+    (call $put (i32.const 62150))
+    (global.set $fields (i32.const 0))
+    (call $entries (global.get $output) (i32.const 0) (i32.const 57370))
+    (call $put (i32.const 62160))
+    (call $send (i32.const 1) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start)))
+    (global.set $write_at (global.get $report_start)))
 
   ;; Compile only the expansion. Sending the source map here would limit
   ;; a normal query to the size of its JSON-escaped compiler input.
   (func $query_input (local $p i32)
+    ;; A broken dependency must not end the entry's editor query.
+    (global.set $preparing (call $option (i32.load (i32.const 260)) (i32.const 62170)))
     (call $load)
     (call $scan)
     (if (i32.eqz (call $form (global.get $output) (i32.const 4280))) (then (return)))
-    (if (call $option (i32.load (i32.const 260)) (i32.const 62130))
-      (then (if (call $child (global.get $output) (i32.const 5210)) (then (return)))))
+    (global.set $preparing (i32.const 1))
+    (global.set $lowering_site (global.get $output))
+    (if (call $child (global.get $output) (i32.const 5210))
+      (then
+        (if (call $option (i32.load (i32.const 260)) (i32.const 62130)) (then (return)))
+        (call $query_imports)))
     ;; Skip rewriting plain modules and ignore keywords inside comments
     ;; and strings. Only a form head can request expansion.
     (local.set $p (call $next (global.get $output)))
@@ -4017,8 +4040,6 @@
         (br_if $needed (call $form (local.get $p) (i32.const 60620)))
         (local.set $p (call $next (local.get $p)))
         (br $more)))
-    (global.set $preparing (i32.const 1))
-    (global.set $lowering_site (global.get $output))
     (call $lower)
     (if (i32.ne (global.get $origins) (i32.const 11681792))
       (then
@@ -4100,7 +4121,8 @@
     (call $reject (call $args (i32.const 256) (i32.const 512)) (i32.const 4400))
     (global.set $path (i32.load (i32.const 264)))
     (if (i32.or (call $option (i32.load (i32.const 260)) (i32.const 62040))
-        (call $option (i32.load (i32.const 260)) (i32.const 62130)))
+        (i32.or (call $option (i32.load (i32.const 260)) (i32.const 62130))
+          (call $option (i32.load (i32.const 260)) (i32.const 62170))))
       (then
         (call $reject (i32.ne (local.get $count) (i32.const 3)) (i32.const 4300))
         (call $query_input)

@@ -3943,3 +3943,42 @@ test("query checks expanded programs but maps diagnostics onto saved and draft s
   assert.equal(failure.span.start, Buffer.from(unsafe).indexOf("(pipeline"));
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
+
+test("query prepares only transitive imports inside the source grant", async () => {
+  const owner = "query-imports";
+  const files = JSON.parse(read("tests/query-imports.json", "utf8"));
+  const pipeline = read("examples/source/pipeline.watt", "utf8");
+  const path = "src/main.watt";
+  files["src/pipeline.watt"] = pipeline;
+  const directories = ["src", "src/lib"];
+  await commit(env.DB, owner, { revision: 0, directories, files, artifacts: {} });
+  async function inspect(stdin, revision = 1, raw = "query --root src") {
+    const reply = await post({ action: "shell", raw, current: path, revision, dirty: stdin !== undefined, stdin }, owner);
+    assert.equal(reply.passed, true, reply.error);
+    return JSON.parse(reply.output);
+  }
+  const before = await snapshot(env.DB, owner);
+  assert.deepEqual((await inspect()).diagnostics, []);
+  const draft = files[path].replace("call $get", "($id (call $get))")
+    .replace("(func (export", "(macro $id (param i32) (result i32) local.get 0) (func (export");
+  const view = await inspect(draft);
+  assert.deepEqual(view.diagnostics, []);
+  assert.equal(view.revision, await digest(draft));
+  assert.deepEqual(view.symbols.map(s => s.name), ["get", "main"]);
+  for (const bad of ["missing.watt", "/home/src/lib/bridge.watt", "../../unmounted.watt", "lib/bridge.wasm", "main.watt"]) {
+    const result = await inspect(files[path].replace("lib/bridge.watt", bad));
+    assert.equal(result.diagnostics[0].code, "INVALID_SOURCE");
+  }
+  const limited = await inspect(undefined, 1, "query --root src/lib src/lib/bridge.watt");
+  assert.equal(limited.diagnostics[0].code, "INVALID_SOURCE");
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  let revision = 1;
+  for (const broken of [pipeline.replace("i32.mul", "i32.div_s"), "(module"]) {
+    files["src/pipeline.watt"] = broken;
+    await commit(env.DB, owner, { revision, directories, files, artifacts: {} });
+    const error = (await inspect(undefined, ++revision)).diagnostics[0];
+    assert.equal(error.code, "INVALID_SOURCE");
+    assert.match(error.message, /src\/pipeline\.watt/);
+    assert.equal((await snapshot(env.DB, owner)).revision, revision);
+  }
+});
