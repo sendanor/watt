@@ -428,6 +428,38 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     } else {
         mode
     };
+    if mode == 11 {
+        ensure!(
+            args.len() >= 2 && !args[0].is_empty(),
+            "missing WASI root or command"
+        );
+        let root = resolve(&mount.disk, &mount.cwd, &args[0])?;
+        let path = resolve(&mount.disk, &mount.cwd, &args[1])?;
+        let bytes = mount.disk.get(crate::module_name(path.as_ref())?)?;
+        // The executable comes from the caller. Only the selected directory
+        // becomes a preopen, even when the binary lives outside that tree.
+        let view = if root.is_empty() {
+            mount.disk.clone()
+        } else {
+            mount.disk.subtree(&root)?
+        };
+        let (status, child) = execute(
+            path.as_ref(),
+            &args[2..],
+            Workspace::Scoped(view, bytes, None),
+            Role::Plain,
+            None,
+        )?;
+        if status == 0 {
+            let child = child.context("missing WASI root")?.disk;
+            if root.is_empty() {
+                mount.disk = child;
+            } else {
+                mount.disk.commit_subtree(&root, child)?;
+            }
+        }
+        return Ok(status.into());
+    }
     if mode == 10 {
         ensure!(args.len() >= 2, "missing WASI command");
         let root = resolve(&mount.disk, &mount.cwd, &args[0])?;

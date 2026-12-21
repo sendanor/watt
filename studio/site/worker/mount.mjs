@@ -79,16 +79,18 @@ async function unpack(bytes) {
   return { files, directories, parents, tail, revision: hex(await sha(sum)) };
 }
 
-export async function openMount(disk, root) {
+export async function openMount(disk, root, folder = false) {
   const artifacts = disk.artifacts ?? {};
   let files, revision, directories;
-  if (Object.hasOwn(artifacts, root)) {
+  if (!folder && Object.hasOwn(artifacts, root)) {
     return unpack(decode(artifacts[root]));
   } else {
-    const base = root + "/files";
+    const base = folder ? root : root + "/files";
     if (root) {
-      const marker = root + "/.watt-disk";
-      check(Object.hasOwn(artifacts, marker) && text.decode(decode(artifacts[marker])) === "WATT files 1\n");
+      if (!folder) {
+        const marker = root + "/.watt-disk";
+        check(Object.hasOwn(artifacts, marker) && text.decode(decode(artifacts[marker])) === "WATT files 1\n");
+      }
       check(disk.directories.includes(base));
     }
     const prefix = root ? base + "/" : "";

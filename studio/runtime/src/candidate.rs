@@ -162,7 +162,7 @@ fn entry_name(mut c: Guest, i: u32, p: u32) -> Result<i32> {
 fn launch(mut c: Guest, mode: u32, count: u32, p: u32) -> Result<i32> {
     let (mem, s) = access(&mut c)?;
     require(
-        matches!(mode, 0..=6 | 8..=10 | 12 | 20 | 28)
+        matches!(mode, 0..=6 | 8..=12 | 20 | 28)
             && (1..=64).contains(&count)
             && s.launches.len() < 16384,
     )?;

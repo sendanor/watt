@@ -944,6 +944,47 @@ for (const root of ["image", "tree", "/home"]) {
   });
 }
 
+test("WASI root loads an outer command and grants only the chosen folder", async () => {
+  const owner = "wasi-root";
+  const code = read("tests/wasi-disk.wat", "utf8");
+  const build = text => encode(compile(modules.compiler, { "main.watt": text }, "main.watt"));
+  await commit(env.DB, owner, {
+    revision: 0, directories: ["project"],
+    files: { "input.watt": "outer\n", "project/input.watt": "inside\n" },
+    artifacts: {
+      "copy.wasm": build(code),
+      "fail.wasm": build(code.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))")),
+      "trap.wasm": build(code.replace("(call $exit (i32.const 0))", "unreachable")),
+    },
+  });
+  let revision = 1;
+  const cmd = (raw, cwd = "") => post({ action: "shell", raw, revision, cwd }, owner);
+  const outer = await cmd("run --wasi --root . copy.wasm");
+  assert.equal(outer.stdout, "outer\n", outer.error);
+  assert.equal(outer.revision, ++revision);
+  const workspace = await snapshot(env.DB, owner);
+  workspace.files["private.watt"] = "outside";
+  await commit(env.DB, owner, workspace);
+  revision++;
+  const before = await snapshot(env.DB, owner);
+  assert.equal((await cmd("run --wasi --root project fail.wasm")).status, 7);
+  for (const raw of ["run --wasi --root project trap.wasm", "run --root ../project --wasi copy.wasm",
+    "run --wasi --root project --disk /home copy.wasm", "run --wasi --root input.watt copy.wasm",
+    "run --wasi --root project --root . copy.wasm", "run --wasi --root /tmp copy.wasm"]) {
+    assert.ok((await cmd(raw)).error, raw);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  const result = await cmd("run --root project --wasi copy.wasm");
+  assert.equal(result.stdout, "inside\n", result.error);
+  assert.equal(result.revision, ++revision);
+  const again = await cmd("run /home/copy.wasm --root . --wasi", "project");
+  assert.equal(again.stdout, "inside\n", again.error);
+  assert.equal(again.revision, revision);
+  const saved = await snapshot(env.DB, owner);
+  assert.equal(saved.files["project/result.watt"], "inside\n");
+  assert.equal(saved.files["result.watt"], "outer\n");
+});
+
 test("WASI disk grants isolate module lookup and commit only successful changes", async () => {
   const code = read("tests/wasi-disk.wat", "utf8");
   const compileCommand = text => encode(compile(modules.compiler, { "main.watt": text }, "main.watt"));

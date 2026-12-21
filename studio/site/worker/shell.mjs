@@ -238,15 +238,17 @@ export async function shell(env, owner, body, modules) {
 
   // The trusted WATT plan selects the disk. Only that snapshot reaches
   // Wasmi, even when the workspace contains another module of the same name.
-  async function wasi(args, mounted) {
+  async function wasi(args, mode) {
+    const mounted = mode !== 9, folder = mode === 11;
     const stdin = body.stdin ?? "";
     requireInput(typeof stdin === "string" && utf8.encode(stdin).length <= 65536, "Use up to 64 KiB of WASI input.");
     const selector = mounted ? args.shift() : null;
+    if (folder) requireInput(!selector.startsWith("/") || /^\/home(?:\/|$)/.test(selector), "Only /home is mounted.");
     const root = mounted ? resolvePath(disk, cwd, selector, true) : "";
-    requireInput(!mounted || root || selector === "/home", "Select a disk under /home.");
-    const view = mounted ? await openMount(disk, root) : null;
-    const path = mounted ? args[0].replace(/^\/home\//, "") : resolve(args[0]);
-    const code = mounted ? view.files[path] : binary(path);
+    requireInput(!mounted || root || selector === "/home" || folder, "Select a disk under /home.");
+    const view = mounted ? await openMount(disk, root, folder) : null;
+    const path = mode === 10 ? args[0].replace(/^\/home\//, "") : resolve(args[0]);
+    const code = mode === 10 ? view.files[path] : binary(path);
     requireInput(path.endsWith(".wasm") && code, "WASI command not found.");
     const argv = [path.split("/").pop(), ...args.slice(1)];
     const { stdout, stderr, status, writes } = candidate(modules.runtime, code, argv,
@@ -265,7 +267,7 @@ export async function shell(env, owner, body, modules) {
     } else {
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       for (const [name, data] of writes) {
-        const to = pathOf(root ? root + "/files/" + name : name, true);
+        const to = pathOf(root ? root + (folder ? "/" : "/files/") + name : name, true);
         requireInput(!directories.includes(to), "A directory blocks this path.");
         parents(to, { ...files, ...artifacts }, directories);
         if (/\.watt?$/.test(to) && !Object.hasOwn(artifacts, to)) {
@@ -294,7 +296,7 @@ export async function shell(env, owner, body, modules) {
     if (output.startsWith('{"kind":"diagnostic"')) result.passed = false;
     for (const [mode, args] of calls) {
       const kind = mode & 3;
-      if (kind === 3) {
+      if (mode === 3) {
         const [op, name] = args;
         if (op === "disk-run" || op === "disk-test") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
@@ -427,8 +429,8 @@ export async function shell(env, owner, body, modules) {
         requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
         compute = true;
       }
-      if (mode === 9 || mode === 10) {
-        await wasi(args, mode === 10);
+      if (mode === 9 || mode === 10 || mode === 11) {
+        await wasi(args, mode);
         continue;
       }
       if (mode === 0 && args[0] === "source.wasm") {

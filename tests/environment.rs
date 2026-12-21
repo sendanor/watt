@@ -3131,3 +3131,50 @@ fn shared_disk_binary_run_and_replay() {
     script(&p, "disk put math.wasm bad.wasm\n", 0);
     assert_eq!(script(&p, "run --disk image math.wasm\n", 0), "12\n");
 }
+
+#[test]
+fn shared_wasi_root_only_publishes_successful_folder_writes() {
+    let source = include_str!("wasi-disk.wat");
+    for directory in [false, true] {
+        let p = workspace("root-grant", directory);
+        command(&p, "copy", source);
+        command(
+            &p,
+            "fail",
+            &source.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))"),
+        );
+        command(
+            &p,
+            "trap",
+            &source.replace("(call $exit (i32.const 0))", "unreachable"),
+        );
+        put(&p, "input.watt", "outer\n");
+        assert_eq!(script(&p, "run --wasi --root . copy.wasm\n", 0), "outer\n");
+        put(&p, "private.watt", "outside");
+        shell(&p, &["mkdir", "project"], 0);
+        put(&p, "project/input.watt", "inside\n");
+        for raw in [
+            "run --wasi --root project trap.wasm",
+            "run --wasi --root input.watt copy.wasm",
+            "run --wasi --root ../project copy.wasm",
+            "run --wasi --root /tmp copy.wasm",
+            "run --wasi --root project --disk /home copy.wasm",
+            "run --wasi --root project --root . copy.wasm",
+            "run --wasi --root project missing.wasm",
+        ] {
+            script(&p, &format!("{raw}\n"), 2);
+        }
+        script(&p, "run --wasi --root project fail.wasm\n", 7);
+        assert!(!shell(&p, &["disk", "list"], 0).contains("project/result.watt"));
+        assert_eq!(
+            script(&p, "run --root project --wasi copy.wasm\n", 0),
+            "inside\n"
+        );
+        assert_eq!(
+            script(&p, "cd project\nrun /home/copy.wasm --root . --wasi\n", 0),
+            "inside\n"
+        );
+        assert_eq!(shell(&p, &["cat", "project/result.watt"], 0), "inside\n");
+        assert_eq!(shell(&p, &["cat", "result.watt"], 0), "outer\n");
+    }
+}

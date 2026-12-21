@@ -89,6 +89,11 @@ impl Disk {
         );
         let base = format!("{root}/files");
         ensure!(self.is_dir(&base), "missing directory disk files");
+        self.subtree(&base)
+    }
+
+    pub(crate) fn subtree(&self, base: &str) -> Result<Self> {
+        ensure!(self.is_dir(base), "directory not found");
         let prefix = format!("{base}/");
         let mut disk = Self::new(Path::new(""));
         disk.directory = true;
@@ -117,15 +122,20 @@ impl Disk {
                 self.insert(root, bytes)?;
             }
         } else {
-            let mut next = self.clone();
-            for (name, data) in child.files {
-                let target = format!("{root}/files/{name}");
-                if self.get(&target).ok() != Some(data.as_slice()) {
-                    next.insert(&target, data)?;
-                }
-            }
-            *self = next;
+            self.commit_subtree(&format!("{root}/files"), child)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn commit_subtree(&mut self, base: &str, child: Self) -> Result<()> {
+        let mut next = self.clone();
+        for (name, data) in child.files {
+            let target = format!("{base}/{name}");
+            if self.get(&target).ok() != Some(data.as_slice()) {
+                next.insert(&target, data)?;
+            }
+        }
+        *self = next;
         Ok(())
     }
 
