@@ -1000,6 +1000,28 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["run", "a.wasm", "--wasi"], "", 0)?;
             run(&["run", "--wasi"], "", 2)?;
             run(
+                &["run", "--disk", "dev", "a.wasm", "--invoke", "add", "3"],
+                "",
+                0,
+            )?;
+            run(&["run", "a.wasm", "--disk", "dev", "--"], "", 2)?;
+            run(
+                &["run", "--disk", "dev", "--invoke", "f", "--invoke", "g"],
+                "",
+                2,
+            )?;
+            run(&["run", "--disk", "dev", "--disk", "dev"], "", 2)?;
+            run(&["run", "--disk", "dev"], "", 2)?;
+            run(&["run", "--disk"], "", 2)?;
+            run(&["run", "--disk", "--bad"], "", 2)?;
+            run(&["run", "--disk", "dev", "a.wat"], "", 2)?;
+            run(
+                &["test", "--disk", "dev", "s.wasm", "--target", "m.wasm"],
+                "",
+                0,
+            )?;
+            run(&["test", "--disk", "dev", "s.wasm"], "", 2)?;
+            run(
                 &["run", "--disk", "dev", "--wasi", "a.wasm", "--", "x"],
                 "",
                 0,

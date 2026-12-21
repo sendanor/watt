@@ -896,6 +896,48 @@ test("WASI commands get only argv and stdin and report both streams and status",
   assert.ok((await post({ action: "shell", raw: "run --wasi bin/hello.wasm", revision: 0 }, "other-wasi")).error);
 });
 
+for (const root of ["image", "tree", "/home"]) {
+  test("binary execution and replay only read " + root, async () => {
+    const owner = "disk-binary-" + root;
+    const source = `(module
+      (func (export "main") (result i32) (test (args) (expect 12)) i32.const 12)
+      (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))`;
+    const bad = '(module (func (export "main") (result i32) i32.const 1))';
+    await commit(env.DB, owner, { revision: 0, directories: [], files: { "math.watt": source },
+      artifacts: { "bad.wasm": encode(compile(modules.compiler, { "bad.watt": bad }, "bad.watt")) } });
+    let revision = 1;
+    const cmd = raw => post({ action: "shell", raw, revision }, owner);
+    for (const raw of ["test math.watt math.wasm suite.wasm", "disk create image math.wasm suite.wasm bad.wasm",
+      "disk create --dir tree math.wasm suite.wasm bad.wasm"]) {
+      const saved = await cmd(raw);
+      assert.equal(saved.revision, ++revision, saved.error || raw);
+    }
+    const before = await snapshot(env.DB, owner);
+    assert.equal((await cmd("run --disk " + root + " math.wasm")).output.trim(), "12");
+    assert.equal((await cmd("run --invoke twice --disk " + root + " /home/math.wasm -3")).output.trim(), "-6");
+    assert.equal((await cmd("run math.wasm twice 8 --disk " + root)).output.trim(), "16");
+    const replay = "test --disk " + root + " suite.wasm ";
+    assert.equal((await cmd(replay + "--target math.wasm")).passed, true);
+    const failed = await cmd(replay + "--impl bad.wasm");
+    assert.equal(failed.passed, false);
+    assert.match(failed.output, /FAIL/);
+    for (const raw of ["run --disk tree ../math.wasm", "run --disk image missing.wasm",
+      "run --disk image --disk tree math.wasm", "test --disk tree suite.wasm --target math.wasm --coverage",
+      "test --disk tree suite.wasm --target math.wasm --report out.json"]) {
+      assert.ok((await cmd(raw)).error, raw);
+    }
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+    assert.equal((await cmd("disk put math.wasm bad.wasm")).revision, ++revision);
+    assert.equal((await cmd("run --disk /home math.wasm")).output.trim(), "1");
+    if (root !== "/home") {
+      const raw = "test --disk " + root + " suite.wasm --target math.wasm";
+      const result = await cmd(raw);
+      assert.equal(result.passed, true, result.error || result.output);
+      assert.ok((await post({ action: "shell", raw, revision: 0 }, "other-binary")).error);
+    }
+  });
+}
+
 test("WASI disk grants isolate module lookup and commit only successful changes", async () => {
   const code = read("tests/wasi-disk.wat", "utf8");
   const compileCommand = text => encode(compile(modules.compiler, { "main.watt": text }, "main.watt"));
@@ -943,7 +985,8 @@ test("WASI disk grants isolate module lookup and commit only successful changes"
       assert.equal(saved.files["result.watt"], undefined);
     }
     assert.ok((await cmd("run --wasi --disk /tmp copy.wasm")).error);
-    assert.ok((await cmd("run --disk " + selector + " copy.wasm")).error);
+    const scalar = await cmd("run --disk " + selector + " copy.wasm");
+    assert.ok(scalar.error || scalar.passed === false);
   }
 });
 

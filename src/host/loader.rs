@@ -111,6 +111,28 @@ fn record(input: Disk, args: &[String]) -> Result<(u8, Vec<u8>)> {
 fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
     let disk = &mut mount.disk;
     match (args[0].as_str(), &args[1..]) {
+        ("disk-run" | "disk-test", [selector, file, operands @ ..]) => {
+            // Resolve the executable and target in one view. Neither
+            // invocation receives WASI imports or a directory handle.
+            let scoped;
+            let view = if selector == "/home" {
+                &*disk
+            } else {
+                scoped = disk.scoped(&resolve(disk, &mount.cwd, selector)?)?;
+                &scoped
+            };
+            let module = view.get(crate::module_name(file.as_ref())?)?;
+            if args[0] == "disk-test" {
+                ensure!(operands.len() == 1, "expected one test target");
+                let target = view.get(crate::module_name(operands[0].as_ref())?)?;
+                return Ok(u32::from(!super::test(module, target)?));
+            }
+            if operands.is_empty() {
+                println!("{}", super::run(module, "main")?);
+            } else {
+                scalar(module, operands)?;
+            }
+        }
         ("pwd", []) => println!(
             "/home{}",
             if mount.cwd.is_empty() {

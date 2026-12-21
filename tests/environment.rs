@@ -3043,3 +3043,78 @@ fn shared_wasi_disk_grants_only_the_selected_files() {
         script(&p, &format!("{raw}\n"), 2);
     }
 }
+
+#[test]
+fn shared_disk_binary_run_and_replay() {
+    let p = workspace("disk-binary", false);
+    let source = r#"(module
+        (func (export "main") (result i32) (test (args) (expect 12)) i32.const 12)
+        (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))"#;
+    put(&p, "math.watt", source);
+    shell(&p, &["test", "math.watt", "math.wasm", "suite.wasm"], 0);
+    command(
+        &p,
+        "bad",
+        r#"(module (func (export "main") (result i32) i32.const 1))"#,
+    );
+    for root in ["image", "tree", "/home"] {
+        if root != "/home" {
+            let option = if root == "tree" { "--dir " } else { "" };
+            script(
+                &p,
+                &format!("disk create {option}{root} math.wasm suite.wasm bad.wasm\n"),
+                0,
+            );
+        }
+        let before = p.read("dev");
+        assert_eq!(
+            shell(&p, &["run", "--disk", root, "math.wasm"], 0),
+            p.cli(&["run", "--disk", "dev", "math.wasm"], 0)
+        );
+        assert_eq!(
+            script(
+                &p,
+                &format!("run --invoke twice --disk {root} /home/math.wasm -3\n"),
+                0
+            ),
+            "-6\n"
+        );
+        assert_eq!(
+            script(&p, &format!("run math.wasm twice 8 --disk {root}\n"), 0),
+            "16\n"
+        );
+        let replay = format!("test suite.wasm --disk {root} --target math.wasm\n");
+        assert_eq!(
+            script(&p, &replay, 0),
+            p.cli(
+                &[
+                    "test",
+                    "--disk",
+                    "dev",
+                    "suite.wasm",
+                    "--target",
+                    "math.wasm"
+                ],
+                0
+            )
+        );
+        assert!(script(
+            &p,
+            &format!("test --impl bad.wasm --disk {root} suite.wasm\n"),
+            1
+        )
+        .contains("FAIL"));
+        for bad in [
+            "run --disk DISK ../math.wasm",
+            "run --disk DISK math.wasm --invoke missing",
+            "test --disk DISK suite.wasm --target missing.wasm",
+            "test --disk DISK suite.wasm --coverage --target math.wasm",
+            "test --disk DISK suite.wasm --target math.wasm --report r.json",
+        ] {
+            script(&p, &format!("{}\n", bad.replace("DISK", root)), 2);
+        }
+        assert_eq!(p.read("dev"), before);
+    }
+    script(&p, "disk put math.wasm bad.wasm\n", 0);
+    assert_eq!(script(&p, "run --disk image math.wasm\n", 0), "12\n");
+}

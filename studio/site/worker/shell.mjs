@@ -296,6 +296,23 @@ export async function shell(env, owner, body, modules) {
       const kind = mode & 3;
       if (kind === 3) {
         const [op, name] = args;
+        if (op === "disk-run" || op === "disk-test") {
+          if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          const root = resolvePath(disk, cwd, name, true);
+          requireInput(root || name === "/home", "Select a disk under /home.");
+          const view = await openMount(disk, root);
+          const module = path => {
+            const file = path.replace(/^\/home\//, "");
+            requireInput(file.endsWith(".wasm") && Object.hasOwn(view.files, file), "Module not found on selected disk.");
+            return view.files[file];
+          };
+          // Only module bytes enter the scalar interpreter. No WASI grant.
+          result.output = op === "disk-test"
+            ? invoke(modules.runtime, module(args[3]), module(args[2]), "")
+            : invoke(modules.runtime, module(args[2]), undefined, args.slice(3).join(" ") || "main");
+          result.passed = !/^Error:|^FAIL /m.test(result.output);
+          return result;
+        }
         if (op === "eval") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           result.output = evaluate(modules, name, args[2]);

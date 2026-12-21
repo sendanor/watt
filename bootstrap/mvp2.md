@@ -76,6 +76,8 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `check SUITE.wasm TARGET.wasm` | Run a saved suite against a compiled implementation. |
 | `repl [EXPR]` | [Evaluate numeric instructions](source-tools.md#evaluate-a-line) once or enter a session. Use `:check` to validate without calling the function, `:doc MODULE` to inspect a draft and `:quit` to leave. |
 | `run FILE [--invoke] [EXPORT] [ARGS...]` | Run a pure Wasm module or build a source first on a disposable snapshot. Defaults to `main`. Named exports accept scalar arguments. |
+| `run --disk DISK MODULE.wasm [--invoke EXPORT] [ARGS...]` | Call a scalar export (default `main`) without filesystem access. |
+| `test --disk DISK SUITE.wasm --target MODULE.wasm` | Read both binaries from the same disk. Accepts `--impl` as an alias for `--target`. |
 | `run --wasi [--disk DISK] COMMAND.wasm [-- ARGS...]` | Run a WASI command with standard streams. Optionally grant read and write access to one virtual disk. |
 | `exec COMMAND.wasm [ARGS...]` | Start a local WASI child with access to the mounted disk and inherited standard streams. |
 | `exit` | Finish successfully and publish pending writes. |
@@ -192,6 +194,8 @@ Both backends use relative, case-sensitive UTF-8 paths up to 512 bytes. Empty co
 Use the [compiler command profile](README.md#limits-and-host-boundary) for plain WASI commands. The disk adapter supplies fd 3 at `/home`, with the two preopen queries, relative `path_open`, `fd_read`, `fd_write` and `fd_close`. It supports read and write rights, creation, exclusive creation and truncation. Each command has up to 64 open file handles. Transfers accept at most 1,024 vectors and use up to 64 KiB from the first nonempty vector. Guests must resume partial transfers. Disk commands share an 8 MiB stdout and stderr allowance per invocation.
 
 The loader requires `run --shell --disk DISK`. It accepts validated disk binaries only. Standard WASI mode cannot request the loader. No native command, network socket, host directory, external assembler or nested shell capability is provided.
+
+For read-only binary lookup, mode 3 accepts `disk-run DISK MODULE [EXPORT ARGS...]` and `disk-test DISK SUITE TARGET`. Select `/home` for the workspace or a disk image or directory disk relative to the current directory. Binary paths start at the selected root, including paths prefixed with `/home/`. Only the requested bytes enter the interpreter. Missing files never fall back to the outer workspace.
 
 For numeric expressions, mode 3 accepts `eval value SOURCE` or `eval type SOURCE`. The WATT shell supplies one complete module with a zero-argument `main` export. It checks nesting outside comments and quoted tokens and rejects embedded newlines. A newline before the closing delimiters terminates any trailing line comment. Only the disk's `compiler.wasm` and that source enter a new scratch disk. Studio uses its bundled compiler. The runner receives the resulting bytes without filesystem, AI or loader imports. The host prints a JSON record. A bad expression yields a diagnostic and the session continues. Each evaluation and each `repl enter` or `repl leave` notification counts toward the local shell's launch limit. When started with `-- repl`, the guest stops reading at `:quit`. In a shell script, `:quit` returns to the shell.
 
