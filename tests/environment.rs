@@ -3961,11 +3961,37 @@ fn shared_lsp_session_is_ephemeral() {
     ));
     let native = parse(with_input(&p, &["lsp"], &input, 0));
     assert_eq!(out.len(), native.len(), "{out:?}");
-    for i in [
-        0, 1, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 30, 44, 45, 46, 47,
-    ] {
-        assert_eq!(out[i], native[i], "{i}");
+    // Compare new responses by default. Keep the known differences narrow
+    // so a wording difference cannot hide a changed range or error code.
+    for (i, (actual, expected)) in out.iter().zip(&native).enumerate() {
+        let mut expected = expected.clone();
+        let pointer = match i {
+            2 | 21 | 27 | 29 => "/params/diagnostics/0/message",
+            3 | 22 | 25 | 28 => "/error/message",
+            // Duplicate macros currently have different source ranges.
+            31 | 35 => "/params/diagnostics",
+            // The native process has no virtual /home workspace.
+            33 | 40..=43 => "/params/diagnostics",
+            34 | 36 | 38 => "/result/diagnostics",
+            _ => {
+                assert_eq!(actual, &expected, "reply {i}");
+                continue;
+            }
+        };
+        let value = actual.pointer(pointer).unwrap();
+        if pointer.ends_with("/message") {
+            assert!(value.as_str().is_some_and(|s| !s.is_empty()));
+        }
+        *expected.pointer_mut(pointer).unwrap() = value.clone();
+        assert_eq!(actual, &expected, "reply {i}");
     }
+    for i in [32, 37, 39, 40] {
+        assert_eq!(out[i]["params"]["diagnostics"], serde_json::json!([]));
+    }
+    assert_eq!(
+        out[35]["params"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
     assert_eq!(out[41]["params"]["diagnostics"], serde_json::json!([]));
     for i in [42, 43] {
         assert_eq!(out[i]["params"]["diagnostics"][0]["code"], "INVALID_SOURCE");
