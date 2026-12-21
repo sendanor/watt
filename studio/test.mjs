@@ -4260,9 +4260,11 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies[22].error.code, -32602);
   assert.match(replies[24].result.text, /i32.const 3/);
   assert.equal(replies[25].error.code, -32602);
+  assert.equal(replies[25].error.message, "STALE_REVISION");
   assert.equal(replies[26].result.revision, replies[24].result.diff.revision);
   assert.equal(replies[27].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(replies[28].error.code, -32602);
+  assert.equal(replies[28].error.message, "patch rejected");
   assert.equal(replies[29].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(replies[29].params.diagnostics[0].relatedInformation[0].location.uri, "untitled:preview");
   assert.deepEqual(replies[30].params.diagnostics, []);

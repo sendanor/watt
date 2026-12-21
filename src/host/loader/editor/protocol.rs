@@ -239,6 +239,23 @@ impl Scope {
         Ok((verb, message(&detail).to_owned()))
     }
 
+    // Both hosts discard the private planner's stderr. Confirm a stale
+    // revision with the WATT source tool before asking the client to refresh.
+    fn patch_error(&mut self, text: &str, patch: &Value) -> &'static str {
+        self.text = text.as_bytes().to_vec();
+        let current = self
+            .query(None)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        match (
+            patch["revision"].as_str(),
+            current.as_ref().and_then(|v| v["revision"].as_str()),
+        ) {
+            (Some(old), Some(now)) if old != now => "STALE_REVISION",
+            _ => "patch rejected",
+        }
+    }
+
     fn preview(&mut self, text: &str, patch: &Value, docs: Option<&Documents>) -> Result<Value> {
         self.text = text.as_bytes().to_vec();
         let bytes = patch.to_string();
@@ -449,7 +466,7 @@ pub(super) fn serve(
                 let text = &old.ok_or(fault("missing document"))?.1;
                 match scope.preview(text, &params["patch"], path.map(|_| &docs)) {
                     Ok(preview) => result(preview),
-                    Err(_) => error(-32602, "patch rejected"),
+                    Err(_) => error(-32602, scope.patch_error(text, &params["patch"])),
                 }
             }
             10 => {
