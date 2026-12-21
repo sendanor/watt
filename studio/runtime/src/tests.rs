@@ -631,6 +631,16 @@ fn language_server_replays_an_isolated_transcript() {
     let bytes = INPUT.with_borrow(Clone::clone);
     let text = std::str::from_utf8(&bytes[4..bytes.len() - 4]).unwrap();
     assert!(text.contains("Server shut down"));
+    assert!(text.contains("invalid or unsupported WAT"));
+    let edit = requests.iter().position(|v| v["id"] == 20).unwrap();
+    let mut invalid = requests[edit].clone();
+    invalid["params"]["patch"]["edits"][0]["id"] = "missing".into();
+    let input = frame(&requests[0]) + &frame(&requests[edit - 1]) + &frame(&invalid);
+    assert!(run(&input) > 8);
+    let response = INPUT.with_borrow(Clone::clone);
+    let wire = std::str::from_utf8(&response[4..response.len() - 4]).unwrap();
+    assert!(wire.contains("patch rejected"));
+    assert!(!wire.contains("\"diff\""));
     assert!(text.contains("stale document version"));
     assert!(text.contains("UNKNOWN_DOC_PARAM"), "{text}");
     assert!(text.contains("REDUNDANT_ADD_ZERO"));

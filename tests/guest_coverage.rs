@@ -2016,6 +2016,18 @@ fn editor_source_lines() -> Result<()> {
         for (line, col, expected) in [(0, 0, 1), (1, 1, 3), (1, 2, 7), (1, 9, 9), (3, 0, 10)] {
             assert_eq!(cursor.call(&mut store, (9, line, col))?, expected);
         }
+        let preview = driver.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
+        for (flags, expected) in [
+            ((0, 0, 0), 0),
+            ((0, 1, 0), -1),
+            ((1, 0, 0), -2),
+            ((1, 0, 1), 1),
+            ((1, 1, 1), -1),
+            ((0, 0, 1), 0),
+            ((1, 0, 2), -2),
+        ] {
+            assert_eq!(preview.call(&mut store, flags)?, expected);
+        }
         let route = driver.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
         for (method, flags, expected) in [
             ("initialize", 1, 1),

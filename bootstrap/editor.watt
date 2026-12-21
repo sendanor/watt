@@ -10,6 +10,7 @@
   (export "release" (func $release))
   (export "finish" (func $finish))
   (export "cursor" (func $cursor))
+  (export "preview" (func $preview))
   (export "route" (func $route))
 
   ;; LSP and field editing use separate instances. The transport copies the
@@ -67,6 +68,14 @@
     (if (i32.le_u (i32.sub (local.get $op) (i32.const 1)) (i32.const 1)) (then (return (local.get $op))))
     (if (i32.eqz (i32.and (local.get $flags) (i32.const 2))) (then (return (i32.const -5))))
     (select (local.get $op) (i32.const -6) (local.get $op)))
+
+  ;; Only a checked proposal can leave the session. A failed planner can
+  ;; signal stale input, but its private stderr must never reach the client.
+  ;; The host supplies booleans and maps negative results to JSON-RPC errors.
+  (func $preview (param $planned i32) (param $stale i32) (param $compiled i32) (result i32)
+    (if (local.get $stale) (then (return (i32.const -1))))
+    (if (i32.ne (local.get $planned) (i32.const 1)) (then (return (i32.const 0))))
+    (select (i32.const 1) (i32.const -2) (i32.eq (local.get $compiled) (i32.const 1))))
 
   ;; Convert a zero-based LSP UTF-16 position to the one-based query
   ;; byte position. The adapter stages valid UTF-8 at 196608. A cursor

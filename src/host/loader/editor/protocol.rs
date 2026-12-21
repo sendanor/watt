@@ -251,22 +251,24 @@ impl Scope {
 
     // Both hosts discard the private planner's stderr. Confirm a stale
     // revision with the WATT source tool before asking the client to refresh.
-    fn patch_error(&mut self, text: &str, patch: &Value) -> &'static str {
+    fn stale_patch(&mut self, text: &str, patch: &Value) -> bool {
         self.text = text.as_bytes().to_vec();
         let current = self
             .query(None)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        match (
-            patch["revision"].as_str(),
-            current.as_ref().and_then(|v| v["revision"].as_str()),
-        ) {
-            (Some(old), Some(now)) if old != now => "STALE_REVISION",
-            _ => "patch rejected",
-        }
+        matches!(
+            (patch["revision"].as_str(), current.as_ref().and_then(|v| v["revision"].as_str())),
+            (Some(old), Some(now)) if old != now
+        )
     }
 
-    fn preview(&mut self, text: &str, patch: &Value, docs: Option<&Documents>) -> Result<Value> {
+    fn preview(
+        &mut self,
+        text: &str,
+        patch: &Value,
+        docs: Option<&Documents>,
+    ) -> Result<(Value, bool)> {
         self.text = text.as_bytes().to_vec();
         let bytes = patch.to_string();
         let plan = self.invoke(
@@ -287,10 +289,8 @@ impl Scope {
             .ok_or(fault("invalid patch report"))?;
         self.text = next.as_bytes().to_vec();
         let (verb, message) = self.validate(docs)?;
-        (verb != "rejected-query" && message.is_empty())
-            .then_some(())
-            .ok_or(fault("invalid patch"))?;
-        Ok(json!({"text":next,"diff":diff}))
+        let compiled = verb != "rejected-query" && message.is_empty();
+        Ok((json!({"text":next,"diff":diff}), compiled))
     }
 }
 
@@ -395,6 +395,7 @@ pub(super) fn serve(
         .get_memory(&mut store, "memory")
         .ok_or(fault("missing LSP memory"))?;
     let route = instance.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
+    let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
     let mut docs = BTreeMap::<String, (i64, String)>::new();
     while let Some(req) = read_frame(&mut input)? {
@@ -474,9 +475,20 @@ pub(super) fn serve(
             }
             11 => {
                 let text = &old.ok_or(fault("missing document"))?.1;
-                match scope.preview(text, &params["patch"], path.map(|_| &docs)) {
-                    Ok(preview) => result(preview),
-                    Err(_) => error(-32602, scope.patch_error(text, &params["patch"])),
+                let patch = &params["patch"];
+                let proposal = scope.preview(text, patch, path.map(|_| &docs));
+                let stale = proposal.is_err() && scope.stale_patch(text, patch);
+                let compiled = proposal.as_ref().is_ok_and(|(_, valid)| *valid);
+                let flags = (
+                    u32::from(proposal.is_ok()),
+                    u32::from(stale),
+                    u32::from(compiled),
+                );
+                match preview.call(&mut store, flags)? {
+                    1 if compiled => result(proposal?.0),
+                    -1 => error(-32602, "STALE_REVISION"),
+                    -2 => error(-32602, "invalid or unsupported WAT"),
+                    _ => error(-32602, "patch rejected"),
                 }
             }
             10 => {

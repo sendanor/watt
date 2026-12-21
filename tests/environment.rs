@@ -3994,7 +3994,6 @@ fn shared_lsp_session_is_ephemeral() {
         let mut expected = expected.clone();
         let pointer = match i {
             27 | 29 => "/params/diagnostics/0/message",
-            28 => "/error/message",
             // Linkers still describe import failures differently.
             42 | 43 => "/params/diagnostics",
             // After close the native session falls back to the saved
@@ -4046,6 +4045,7 @@ fn shared_lsp_session_is_ephemeral() {
         "INVALID_SOURCE"
     );
     assert_eq!(out[28]["error"]["code"], -32602);
+    assert_eq!(out[28]["error"]["message"], "invalid or unsupported WAT");
     assert_eq!(
         out[29]["params"]["diagnostics"][0]["code"],
         "INVALID_SOURCE"
@@ -4110,6 +4110,19 @@ fn shared_lsp_session_is_ephemeral() {
     assert_eq!(linked[38]["result"]["diagnostics"], serde_json::json!([]));
     assert_eq!(p.read("dev"), saved);
 
+    // A planner rejection must not change the revision used by the next edit.
+    let open = requests.iter().position(|v| v["id"] == 20).unwrap() - 1;
+    let mut invalid = requests[open + 1].clone();
+    invalid["params"]["patch"]["edits"][0]["id"] = "missing".into();
+    let attempts = [&requests[0], &requests[open], &invalid, &requests[open + 1]]
+        .into_iter()
+        .map(frame)
+        .collect::<String>();
+    let replies = parse(session(&p, &["lsp"], &attempts, 0));
+    assert_eq!(replies[2]["error"]["message"], "patch rejected");
+    assert_eq!(replies[3], out[24]);
+    assert_eq!(p.read("dev"), saved);
+
     // A compiler trap must never approve a valid-looking edit.
     command(
         &p,
@@ -4117,7 +4130,6 @@ fn shared_lsp_session_is_ephemeral() {
         r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#,
     );
     let before = p.read("dev");
-    let open = requests.iter().position(|v| v["id"] == 20).unwrap() - 1;
     let input = [&requests[0], &requests[open], &requests[open + 1]]
         .into_iter()
         .map(frame)

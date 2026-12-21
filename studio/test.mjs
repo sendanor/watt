@@ -4266,7 +4266,14 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies[26].result.revision, replies[24].result.diff.revision);
   assert.equal(replies[27].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(replies[28].error.code, -32602);
-  assert.equal(replies[28].error.message, "patch rejected");
+  assert.equal(replies[28].error.message, "invalid or unsupported WAT");
+  const index = requests.findIndex(request => request.id === 20);
+  const invalid = structuredClone(requests[index]);
+  invalid.params.patch.edits[0].id = "missing";
+  const attempts = [requests[0], requests[index - 1], invalid, requests[index]];
+  const retry = parse(await cmd(attempts.map(frame).join("")));
+  assert.equal(retry[2].error.message, "patch rejected");
+  assert.deepEqual(retry[3], replies[24]);
   assert.equal(replies[29].params.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(replies[29].params.diagnostics[0].relatedInformation[0].location.uri, "untitled:preview");
   assert.deepEqual(replies[30].params.diagnostics, []);
