@@ -162,7 +162,15 @@ A failed lookup, a short buffer, an invalid handle or a trap aborts the transact
 
 ### Portable field sessions
 
-[editor.watt](editor.watt) implements the handle table for a single editing session. The virtual workspace builds it as `editor.wasm`. The Studio test runs the checked-in `edit.watt` fixture against it and sends the proposal to the WATT patch engine. The public `tool` command still needs the native CLI while the execution adapters are under development.
+[editor.watt](editor.watt) implements the handle table for a single editing session. The virtual workspace builds it as `editor.wasm`. Both shells run the bundled session in isolation. Save [main.wat](../examples/source/main.wat) and [edit.watt](../examples/source/edit.watt) in the same folder and run these commands.
+
+```sh
+build edit.watt -o edit.wasm
+tool edit.wasm main.wat
+tool edit.wasm main.wat --write --json
+```
+
+The example checks that the second constant is 2 before proposing 3. Repeating it on the changed file traps and leaves the file intact. Use exact field IDs from `query` and the current disk. Named disks via `tool --disk` still require the native CLI. Each editor receives one million fuel units and only the four field imports. A start function, invalid handle, trap or failed validation cancels publication.
 
 A trusted adapter starts a fresh instance with no imports and stages UTF-8 bytes in two 64 KiB windows at 65536 and 131072. The editing program has its own memory and never receives either window. All lengths and pointers below are unsigned 32-bit integers in bytes.
 

@@ -1,4 +1,5 @@
 import handler from "vinext/server/fetch-handler";
+import editorBytes from "./editor.mjs";
 import catalog from "./catalog.mjs";
 import library from "./library.wasm";
 import watt from "./watt.wasm";
@@ -19,7 +20,7 @@ export default {
       path.startsWith("/oauth/") || path.startsWith("/.well-known/oauth-")
         ? await oauth(request, env)
         : api
-          ? await serve(request, env, { compiler, runtime, ask, watt, tools, source, library, measure, catalog })
+          ? await serve(request, env, { compiler, runtime, ask, watt, tools, source, library, measure, catalog, editorBytes })
           : await handler.fetch(request, env, ctx);
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", "private, no-store");

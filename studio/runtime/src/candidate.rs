@@ -399,6 +399,18 @@ fn execute(
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let code = take(&mut frame)?;
+    if role == 7 {
+        require(code.len() <= 128 * 1024 && argc == 1 && count == 0 && names == 0)?;
+        let driver = take(&mut frame)?;
+        let snapshot = take(&mut frame)?;
+        require(frame.is_empty())?;
+        let proposal = super::editor::run(&engine, &driver, &code, &snapshot)?;
+        require(proposal.len() + 8 <= LIMIT)?;
+        let mut result = (proposal.len() as u32).to_le_bytes().to_vec();
+        result.extend(proposal);
+        result.extend(0u32.to_le_bytes());
+        return Ok(result);
+    }
     // A compiler may produce two Wasm modules and a JSON report. A
     // library install may create one file per virtual disk slot.
     let isolated = role == 5;

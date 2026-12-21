@@ -23,6 +23,7 @@ const modules = Object.fromEntries(
     ],
   ),
 );
+modules.editorBytes = read(dir + "/worker/editor.wasm");
 modules.catalog = (
   await import(pathToFileURL(dir + "/worker/catalog.mjs").href)
 ).default;
@@ -4102,4 +4103,29 @@ test("the WATT field session bridges the trusted editor fixture to patch-plan", 
   const other = new WebAssembly.Instance(modules.editor).exports;
   assert.throws(() => other.read(1, 1), WebAssembly.RuntimeError);
   assert.throws(() => other.finish(), WebAssembly.RuntimeError);
+});
+
+test("tool isolates editors and publishes checked edits only on request", async () => {
+  const owner = "field-editor";
+  const source = read("examples/source/main.wat", "utf8");
+  const editor = read("examples/source/edit.watt", "utf8");
+  const build = text => encode(compile(modules.compiler, { "edit.watt": text }, "edit.watt"));
+  await commit(env.DB, owner, { revision: 0, directories: [], files: { "main.wat": source }, artifacts: {
+    "edit.wasm": build(editor),
+    "loop.wasm": build(editor.replace("(call $release (local.get $field))", "(loop br 0)")),
+    "bad.wasm": build(editor.replaceAll("watt_source_v1", "denied")),
+  } });
+  const cmd = raw => post({ action: "shell", raw, current: "main.wat", revision: 1 }, owner);
+  const before = await snapshot(env.DB, owner);
+  for (const program of ["loop", "bad"]) {
+    assert.ok((await cmd("tool " + program + ".wasm main.wat --write")).error);
+  }
+  const preview = await cmd("tool edit.wasm main.wat");
+  assert.equal(preview.passed, true, preview.error);
+  assert.match(preview.output, /main\/code\/const\/1/);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  const saved = await cmd("tool edit.wasm main.wat --write --json");
+  assert.equal(saved.passed, true, saved.error);
+  assert.equal(JSON.parse(saved.output).revision, await digest(source));
+  assert.equal((await snapshot(env.DB, owner)).files["main.wat"], source.replace("const 2", "const 3"));
 });

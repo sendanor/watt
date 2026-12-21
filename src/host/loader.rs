@@ -5,6 +5,7 @@ use wasmtime::{Caller, Linker, Memory};
 
 mod author;
 mod benchmark;
+mod editor;
 mod explain;
 mod index;
 
@@ -473,7 +474,17 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
     let source = mount.disk.get("source.wasm")?;
     let mut input = Disk::new(std::path::Path::new(""));
     input.insert(&path, mount.disk.get(&path)?.to_vec())?;
-    input.insert(&request, mount.disk.get(&request)?.to_vec())?;
+    let data = mount.disk.get(&request)?;
+    let (request, bytes) = if args[1] == "tool" {
+        ensure!(request.ends_with(".wasm"), "expected a Wasm editor");
+        (
+            "proposal.patch.json".to_string(),
+            editor::propose(input.clone(), source, &path, data)?,
+        )
+    } else {
+        (request, data.to_vec())
+    };
+    input.insert(&request, bytes)?;
     let mut plan = vec!["patch-plan".to_owned(), path.clone(), request];
     if !args[5].is_empty() {
         plan.push(args[5].clone());
@@ -829,7 +840,11 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         )?;
         return Ok(status.into());
     }
-    if mode == 0 && args.len() == 6 && args[0] == "source.wasm" && args[1] == "patch" {
+    if mode == 0
+        && args.len() == 6
+        && args[0] == "source.wasm"
+        && matches!(args[1].as_str(), "patch" | "tool")
+    {
         return patch(mount, &args);
     }
     if mode == 0

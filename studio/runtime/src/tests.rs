@@ -532,3 +532,40 @@ fn mounted_command_releases_changes_only_on_success() {
     )
     .is_err());
 }
+
+#[test]
+fn editor_only_proposes_changes_for_the_current_snapshot() {
+    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
+    let source = include_str!("../../../examples/source/edit.watt");
+    let snapshot =
+        br#"{"revision":"abc","symbols":[{"fields":[{"id":"main/code/const/1","value":"2"}]}]}"#;
+    let run = |program: &str| {
+        let code = wat::parse_str(program).unwrap();
+        let mut frame = Vec::new();
+        for field in [code.as_slice(), driver.as_slice(), snapshot] {
+            frame.extend((field.len() as u32).to_le_bytes());
+            frame.extend(field);
+        }
+        INPUT.with_borrow_mut(|mem| *mem = frame);
+        candidate::candidate(1, 0, 0, 7)
+    };
+    for bad in [
+        source.replace("watt_source_v1", "denied"),
+        source.replace("(i32.const 64)", "(i32.const 65536)"),
+        source.replace("(call $release (local.get $field))", "(loop br 0)"),
+        source.replace(
+            "(call $release (local.get $field))",
+            "(call $release (i32.const 0))",
+        ),
+    ] {
+        assert!(run(&bad) < 0);
+    }
+    let n = run(source);
+    assert!(n > 8, "{:?}", OUTPUT.with_borrow(Clone::clone));
+    let frame = INPUT.with_borrow(Clone::clone);
+    let parsed: serde_json::Value = serde_json::from_slice(&frame[4..frame.len() - 4]).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({"revision":"abc","edits":[{"id":"main/code/const/1","old":"2","value":"3"}]})
+    );
+}

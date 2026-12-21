@@ -1063,6 +1063,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["lint", "--strict", "--style", "--strict"], "", 2)?;
             run(&["patch", "x"], "", 2)?;
             run(&["tool", "x"], "", 2)?;
+            run(&["tool", "editor.wasm", "x"], "", 0)?;
+            run(&["lsp"], "", 2)?;
             run(&["patch", "--json", "x", "y", "--write"], "", 0)?;
             run(&["patch", "--write", "--write"], "", 2)?;
             run(&["patch", "--json", "--json"], "", 2)?;

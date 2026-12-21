@@ -510,13 +510,20 @@ export async function shell(env, owner, body, modules) {
         const outputs = calls.length === 2 && calls[1][0] === 4 ? [path] : [];
         let run;
         try {
-          if (args[1] === "patch") {
-            const request = editablePath(resolve(args[3]));
-            requireInput(request !== path && Object.hasOwn(files, path) && Object.hasOwn(files, request),
+          if (args[1] === "patch" || args[1] === "tool") {
+            const editing = args[1] === "tool";
+            const input = resolve(args[3]);
+            const request = editing ? "proposal.patch.json" : editablePath(input);
+            requireInput(request !== path && Object.hasOwn(files, path) && (editing || Object.hasOwn(files, request)),
               "Choose a saved source and a separate patch file.");
+            let changes = files[request];
+            if (editing) {
+              const snapshot = tool(modules, toolset, "source", ["source.wasm", "query", path], { [path]: files[path] }, []);
+              changes = candidate(modules.runtime, binary(input), [snapshot.output], {}, [], 7, modules.editorBytes).output;
+            }
             const plan = ["source.wasm", "patch-plan", path, request];
             if (args[5]) plan.push(args[5]);
-            const pair = { [path]: files[path], [request]: files[request] };
+            const pair = { [path]: files[path], [request]: changes };
             const record = tool(modules, toolset, "source", plan, pair, []).output;
             const split = record.indexOf("\n");
             requireInput(split > 0, "Missing patch candidate.");

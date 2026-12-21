@@ -3797,3 +3797,39 @@ fn shared_patch_previews_and_publishes_only_checked_revisions() {
     assert!(failure.contains("unreachable"), "{failure}");
     assert_eq!(before, p.read("dev"));
 }
+
+#[test]
+fn shared_editor_isolated_proposals() {
+    let p = workspace("field-editor", false);
+    let source = include_str!("../examples/source/main.wat");
+    let editor = include_str!("../examples/source/edit.watt");
+    put(&p, "a.watt", source);
+    p.put("a.watt", source);
+    for bad in [
+        editor.replace("(i32.const 50)", "(i32.const 51)"),
+        editor.replace(
+            "(call $release (local.get $field))",
+            "(call $release (i32.const 0))",
+        ),
+        editor.replace("(call $release (local.get $field))", "(loop br 0)"),
+        editor.replace("(i32.const 64)", "(i32.const 65536)"),
+        editor.replace("watt_source_v1", "denied"),
+    ] {
+        command(&p, "bad", &bad);
+        let before = p.read("dev");
+        shell(&p, &["tool", "bad.wasm", "a.watt", "--write"], 2);
+        assert_eq!(before, p.read("dev"));
+    }
+    command(&p, "edit", editor);
+    let before = p.read("dev");
+    let args = ["tool", "edit.wasm", "a.watt"];
+    assert_eq!(shell(&p, &args, 0), p.cli(&args, 0));
+    assert_eq!(before, p.read("dev"));
+    let write = ["tool", "edit.wasm", "a.watt", "--json", "--write"];
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert_eq!(parse(&shell(&p, &write, 0)), parse(&p.cli(&write, 0)));
+    assert_eq!(
+        shell(&p, &["cat", "a.watt"], 0).as_bytes(),
+        p.read("a.watt")
+    );
+}
