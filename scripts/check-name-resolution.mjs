@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { defaultHostEnv } from "./default-host-env.mjs"
 
 const root = resolve(import.meta.dirname, "..")
 const watt = resolve(process.env.WATT || join(root, "target/debug/watt"))
@@ -18,7 +19,7 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
 }
 
 function run(...args) {
-  const result = spawnSync(watt, args, { cwd: work, timeout: 60000 })
+  const result = spawnSync(watt, args, { cwd: work, env: defaultHostEnv, timeout: 60000 })
   if (result.error) throw result.error
   assert.equal(result.status, 0, args.join(" ") + "\n" + result.stderr)
   return result.stdout
@@ -187,7 +188,7 @@ function exerciseLocations() {
     // Keep headroom for larger units. Before hoisting the lookup key,
     // both layouts ran out of fuel at this lower compiler allowance.
     const bounded = spawnSync(watt, ["build", "case.watt", "-o", "bounded.wasm"], {
-      cwd: work, timeout: 60000, env: { ...process.env, WATT_COMPILER_FUEL: "480000000" },
+      cwd: work, timeout: 60000, env: { ...defaultHostEnv, WATT_COMPILER_FUEL: "480000000" },
     })
     if (bounded.error) throw bounded.error
     assert.equal(bounded.status, 0, bounded.stderr.toString())

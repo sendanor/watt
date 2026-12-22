@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { defaultHostEnv } from "./default-host-env.mjs"
 
 const root = resolve(import.meta.dirname, "..")
 const watt = resolve(process.env.WATT || join(root, "target/debug/watt"))
@@ -25,7 +26,7 @@ const tokenLimit = (2 << 20) / 16 - 3
 const fixedTokens = 12
 
 function run(code, ...args) {
-  const result = spawnSync(watt, args, { cwd: work, timeout: 60000, maxBuffer: 8 << 20 })
+  const result = spawnSync(watt, args, { cwd: work, env: defaultHostEnv, timeout: 60000, maxBuffer: 8 << 20 })
   if (result.error) throw result.error
   assert.equal(result.status, code, args.join(" ") + "\n" + result.stderr)
   return code ? result.stderr.toString() : result.stdout

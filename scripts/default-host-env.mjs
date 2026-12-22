@@ -1,0 +1,9 @@
+// The boundary suites exercise the documented defaults unless a test
+// explicitly overrides one. Keep the parent process and its WATT path intact.
+export const defaultHostEnv = { ...process.env }
+for (const key of [
+  "WATT_COMMAND_FUEL", "WATT_COMMAND_TIMEOUT_MS", "WATT_COMPILER_FUEL", "WATT_COMPILER_TIMEOUT_MS",
+  "WATT_MEMORY_BYTES", "WATT_TABLE_ELEMENTS", "WATT_RUN_FUEL", "WATT_TEST_FUEL",
+]) {
+  delete defaultHostEnv[key]
+}

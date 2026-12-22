@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { defaultHostEnv } from "./default-host-env.mjs"
 
 const root = resolve(import.meta.dirname, "..")
 const watt = resolve(process.env.WATT || join(root, "target/debug/watt"))
@@ -15,13 +16,9 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
     process.kill(process.pid, signal)
   })
 }
-const env = { ...process.env }
-for (const key of ["WATT_COMMAND_FUEL", "WATT_COMMAND_TIMEOUT_MS", "WATT_COMPILER_FUEL", "WATT_COMPILER_TIMEOUT_MS"]) {
-  delete env[key]
-}
 
 function run(args, settings = {}, error) {
-  const result = spawnSync(watt, args, { cwd: work, env: { ...env, ...settings }, timeout: 60000 })
+  const result = spawnSync(watt, args, { cwd: work, env: { ...defaultHostEnv, ...settings }, timeout: 60000 })
   if (result.error) throw result.error
   const context = JSON.stringify(settings) + " " + args.join(" ") + "\n" + result.stderr
   assert.equal(result.status, error ? 2 : 0, context)
@@ -93,6 +90,45 @@ function checkCompilers() {
   assert(WebAssembly.validate(readFileSync(join(work, "result.wasm"))))
 }
 
+function checkStoreLimits() {
+  // The host checks a non-exported memory at startup and on each grow.
+  // C0 supports table minima but not the reference-types table.grow opcode.
+  writeFileSync(join(work, "limits.wat"), `(module (table 3 funcref) (memory 2)
+    (func (export "main") (result i32) (memory.grow (i32.const 1))))`)
+  const args = ["run", "limits.wat"]
+  run(args, { WATT_TABLE_ELEMENTS: "2" }, /table/i)
+  run(args, { WATT_MEMORY_BYTES: "131071" }, /memory/i)
+  for (const [bytes, result] of [["196607", "-1"], ["196608", "2"]]) {
+    const out = run(args, { WATT_TABLE_ELEMENTS: "3", WATT_MEMORY_BYTES: bytes })
+    assert.equal(out.toString().trim(), result)
+  }
+}
+
+function checkPureBudgets() {
+  // Each call costs more than one million units. Both tests must fit
+  // independently even though their combined cost exceeds two million.
+  writeFileSync(join(work, "work.watt"), `(module
+    (func $work (param $n i32) (result i32)
+      (loop $again
+        (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+      i32.const 7)
+    (func (export "main") (result i32)
+      (test (args) (expect 7))
+      (call $work (i32.const 240000)))
+    (func (export "second") (result i32)
+      (test (args) (expect 7))
+      (call $work (i32.const 240000))))`)
+  const scalar = ["run", "work.watt"]
+  const suite = ["test", "work.watt"]
+  const moreRun = { WATT_RUN_FUEL: "2000000" }
+  const moreTest = { WATT_TEST_FUEL: "2000000" }
+  run(scalar, moreTest, fuel)
+  run(suite, moreRun, fuel)
+  assert.equal(run(scalar, moreRun).toString().trim(), "7")
+  assert.equal(run(suite, moreTest).toString().match(/^PASS /gm)?.length, 2)
+  run(suite, { WATT_TEST_FUEL: "0" }, /WATT_TEST_FUEL/)
+}
+
 function checkInvalidSettings() {
   const before = readFileSync(join(work, "result.wasm"))
   writeFileSync(join(work, "entry.watt"), "(module (distinct $T i32))")
@@ -109,10 +145,12 @@ function checkInvalidSettings() {
 
 try {
   prepare()
+  checkStoreLimits()
+  checkPureBudgets()
   checkCommands()
   checkCompilers()
   checkInvalidSettings()
-  console.log("Verified command and compiler resource settings on the CLI and WATTLE.")
+  console.log("Verified host resource settings on the CLI and WATTLE.")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
