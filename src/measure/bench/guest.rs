@@ -74,20 +74,25 @@ pub(super) fn sample(
 struct Policy {
     store: Store<StoreLimits>,
     meter: Instance,
+    series_fuel: u64,
 }
 
 impl Policy {
     fn new(work: &Workload) -> Result<Self> {
         let mut store = host::store(&host::engine()?)?;
         let meter = driver(&mut store, work)?;
-        Ok(Self { store, meter })
+        Ok(Self {
+            store,
+            meter,
+            series_fuel: host::allowance("WATT_BENCH_RECHECK_FUEL", 250_000)?,
+        })
     }
 
     fn series(&mut self, samples: &[f64]) -> Result<()> {
         // Sorting 31 descending samples for each statistic across 32 cases
         // can exhaust a single store allowance. Bound each series separately.
         // This store runs only the bundled driver and never contains a target.
-        self.store.set_fuel(250_000)?;
+        self.store.set_fuel(self.series_fuel)?;
         let record = self
             .meter
             .get_typed_func::<f64, ()>(&mut self.store, "record")?;

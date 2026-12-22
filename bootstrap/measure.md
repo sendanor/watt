@@ -88,7 +88,15 @@ target/debug/watt bench target/inline.wasm --target examples/measure/square.watt
 - **Runtime** records each warmed sample in nanoseconds per operation. The default is seven batches of 1,000 calls after 32 warmup calls per case. The host generates inputs from seed 42 with a 64-bit linear congruential generator. Every batch reuses the same sequence. The timer includes the host call, Wasm wrapper, target, return and rolling checksum. It excludes input generation, warmup and reporting.
 - **Variation** includes the median, median absolute deviation (MAD) and operations per second based on the median. MAD describes spread. Tiny functions can spend most of their time crossing the host boundary. Repeat runs on an idle machine before drawing conclusions.
 - **Environment** records runtime, engine, fuel, architecture, OS and available CPU model and flags. Compare the same host executable and machine settings. Keep the report and exact target together. A report is an observation supplied by its author and can be edited.
-- **Limits** allow up to 32 cases, 1 to 31 samples, 1 to 1,000,000 iterations and 10 million timed calls overall. Wasmtime gives each case 500 million fuel units. The host supplies no imports to the target. Missing allocator hooks leave allocations and bytes per operation unavailable.
+- **Limits** allow up to 32 cases, 1 to 31 samples, 1 to 1,000,000 iterations and 10 million timed calls overall. Wasmtime gives each case 500 million fuel units by default. The host supplies no imports to the target. Missing allocator hooks leave allocations and bytes per operation unavailable.
+
+The Wasmtime CLI and local WATTLE accept positive decimal environment settings.
+`WATT_BENCH_SETUP_FUEL` covers setup before the first case (default 1000000).
+`WATT_BENCH_FUEL` covers each case including the fixture, warmup and timed
+batches (default 500000000). Reports record both as `environment.setup_fuel`
+and `environment.fuel_per_case`. Changing either makes runs incomparable.
+Rechecking observations never reruns a target. The WATT statistics driver
+receives `WATT_BENCH_RECHECK_FUEL` per series (default 250000).
 
 ## Compare the same work
 
@@ -185,7 +193,7 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
-Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. The separate typed guest frontend and arbitrary prebuilt binaries lack these source maps. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and 500 million fuel units per run. Both tools use the host's 16 MiB linear memory limit.
+Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The default Wasmtime memory limit is 16 MiB.
 
 ## Portable instruction counters
 

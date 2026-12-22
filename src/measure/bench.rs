@@ -134,7 +134,7 @@ impl Timing {
     }
 }
 
-fn environment() -> Value {
+fn environment(setup_fuel: u64, fuel_per_case: u64) -> Value {
     let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let field = |key: &str| {
         cpu.lines()
@@ -142,7 +142,7 @@ fn environment() -> Value {
             .find(|(k, _)| k.trim() == key)
             .map(|(_, v)| v.trim())
     };
-    json!({"runtime":"wasmtime-25.0.3","engine":"cranelift","fuel":true,
+    json!({"runtime":"wasmtime-25.0.3","engine":"cranelift","fuel":true,"setup_fuel":setup_fuel,"fuel_per_case":fuel_per_case,
         "arch":std::env::consts::ARCH,"os":std::env::consts::OS,"cpu":field("model name"),
         "features":field("flags"),"generator":"lcg64-v1","warmup_calls":32})
 }
@@ -183,7 +183,11 @@ impl Workload {
         let mut store =
             wasmtime::Store::new(&engine, host::execution_limits(if guest { 3 } else { 2 })?);
         store.limiter(|limits| limits);
-        store.set_fuel(1_000_000)?;
+        // Both drivers use the same grants. Capture them once so the
+        // comparison metadata always describes the actual run.
+        let setup_fuel = host::allowance("WATT_BENCH_SETUP_FUEL", 1_000_000)?;
+        let fuel_per_case = host::allowance("WATT_BENCH_FUEL", 500_000_000)?;
+        store.set_fuel(setup_fuel)?;
         let driver = if guest {
             Some(guest::driver(&mut store, self)?)
         } else {
@@ -206,9 +210,7 @@ impl Workload {
         for case in &self.cases {
             let func =
                 runner.get_typed_func::<i32, i32>(&mut store, &format!("bench_{}", case.name))?;
-            // TODO: Use a host benchmark budget shared by the native
-            // and guest drivers and record it with the measurement.
-            store.set_fuel(500_000_000)?;
+            store.set_fuel(fuel_per_case)?;
             let result = func.call(&mut store, case.input)?;
             ensure!(
                 case.expected.is_none_or(|v| v == result),
@@ -247,7 +249,7 @@ impl Workload {
             workload_sha256: sha(&serde_json::to_vec(self)?),
             workload: self.clone(),
             max_ns: limit,
-            environment: environment(),
+            environment: environment(setup_fuel, fuel_per_case),
             build: json!({"source_build_ns":build_ns,"cold_compile_ns":compile,"instantiate_ns":instantiate,"wasm_bytes":bytes.len()}),
             runtime,
             unavailable: vec!["allocations_per_op".into(), "allocated_bytes_per_op".into()],

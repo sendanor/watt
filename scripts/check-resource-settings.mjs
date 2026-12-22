@@ -143,6 +143,29 @@ function checkInvalidSettings() {
   assert.deepEqual(readFileSync(join(work, "result.wasm")), before)
 }
 
+function checkBenchSettings() {
+  copyFileSync(join(root, "examples/measure/square.watt"), join(work, "square.watt"))
+  run(["disk", "put", "qa.disk", "square.watt", "square.watt"])
+  for (const prefix of [[], shell]) {
+    const args = [...prefix, "bench", "square.watt", "--iterations", "7", "--samples", "3", "--json"]
+    const settings = { WATT_BENCH_FUEL: "2100000", WATT_BENCH_SETUP_FUEL: "1200000" }
+    const baseline = JSON.parse(run([...args, "--report", "baseline.json"], settings))
+    assert.equal(baseline.environment.fuel_per_case, 2100000)
+    assert.equal(baseline.environment.setup_fuel, 1200000)
+    assert.equal(baseline.passed, true)
+    const changed = JSON.parse(run([...args, "--baseline", "baseline.json"],
+      { ...settings, WATT_BENCH_FUEL: "2200000" }))
+    assert.equal(changed.comparisons[0].reason, "ENVIRONMENT_CHANGED_OR_UNKNOWN")
+    run([...args, "--report", "baseline.json"], { WATT_BENCH_FUEL: "1" }, fuel)
+    run(args, { WATT_BENCH_SETUP_FUEL: "0" }, /WATT_BENCH_SETUP_FUEL/)
+    run(args, { WATT_BENCH_FUEL: "18446744073709551616" }, /WATT_BENCH_FUEL/)
+    const recheck = [...prefix, "bench", "--recheck", "baseline.json", "--max-ns", "1000000000", "--json"]
+    const saved = JSON.parse(run(recheck, { WATT_BENCH_FUEL: "1" }))
+    assert.deepEqual(saved.runtime, baseline.runtime)
+    if (prefix.length) run(recheck, { WATT_BENCH_RECHECK_FUEL: "1" }, fuel)
+  }
+}
+
 function checkProfileSettings() {
   const args = ["profile", "entry.watt", "--invoke", "probe", "--json"]
   const settings = { WATT_PROFILE_TICKS: "1", WATT_PROFILE_PERIOD_US: "17",
@@ -177,6 +200,7 @@ function checkProfileSettings() {
 
 try {
   prepare()
+  checkBenchSettings()
   checkProfileSettings()
   checkStoreLimits()
   checkPureBudgets()

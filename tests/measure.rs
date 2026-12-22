@@ -206,6 +206,15 @@ fn workload_and_criteria_have_independent_history() {
     assert_eq!(rechecked["runtime"][0]["median_ns_per_op"], 100.0);
     assert_eq!(rechecked["runtime"][0]["mad_ns_per_op"], 1.0);
     p.cli(&["bench", "--recheck", "history", "--max-ns", "101"], 1);
+    // Batches of seven calls exposed a one-ULP drift on JSON replay.
+    let samples = json!([1344.5714285714287, 1345.5714285714287, 1247.142857142857]);
+    old["runtime"][0]["samples_ns_per_op"] = samples.clone();
+    p.put("fractional", &old.to_string());
+    let replay = json_run(
+        &p,
+        &["bench", "--recheck", "fractional", "--max-ns", "2000"],
+    );
+    assert_eq!(replay["runtime"][0]["samples_ns_per_op"], samples);
     old["runtime"][0]["samples_ns_per_op"] = json!([]);
     p.put("bad", &old.to_string());
     p.cli(&["bench", "--recheck", "bad", "--max-ns", "101"], 2);
