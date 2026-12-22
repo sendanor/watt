@@ -323,6 +323,8 @@ impl Snapshot {
         Ok(one)
     }
 
+    // TODO(QA): For --duplicates, compare selected trees by resolved bindings and
+    // effects. Keep structural matches advisory, especially across different units.
     fn lint(&mut self, tree: &Tree<'_>) {
         for top in &tree.root.children {
             let Some(f) = top.function_body() else {
