@@ -27,17 +27,27 @@ impl Write for Stdout {
     }
 }
 
+// A closed consumer cancels delivery only. The command can still fail a
+// test, reject a draft or report a later input error. Preserve that result.
+// Protocol writers above instead propagate closure to stop reading requests.
+pub(crate) fn deliver<T>(result: io::Result<T>, discarded: T) -> io::Result<T> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(discarded),
+        other => checked(other),
+    }
+}
+
 pub(crate) fn print(args: std::fmt::Arguments<'_>) {
     if FAILURE.get().is_none() {
-        let _ = Stdout.write_fmt(args);
+        let _ = deliver(io::stdout().write_fmt(args), ());
     }
 }
 
 pub(crate) fn finish(status: anyhow::Result<u8>) -> anyhow::Result<u8> {
     // Even an eight-byte source with no trailing newline can fail here.
-    let _ = Stdout.flush();
+    let _ = deliver(io::stdout().flush(), ());
     match FAILURE.get() {
-        Some(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        Some(error) if error.kind() == io::ErrorKind::BrokenPipe => status.or(Ok(0)),
         Some(error) => anyhow::bail!("write stdout: {error}"),
         None => status,
     }

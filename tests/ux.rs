@@ -219,3 +219,28 @@ fn cli_output_reports_buffered_write_errors() {
     // No trailing newline. An unchecked final flush silently loses all eight bytes.
     check_full_stdout("source");
 }
+
+#[test]
+fn cli_output_closed_reader_preserves_negative_results() {
+    let p = Project::new("ux-closed-result");
+    p.put(
+        "failed.watt",
+        r#"(module (func (export "f") (result i32) (test (args) (expect 2)) i32.const 1))"#,
+    );
+    p.put("invalid.watt", "(module (func (result i32) f32.const 1))");
+    for args in [
+        &["test", "failed.watt"][..],
+        &["lint", "invalid.watt", "--json"],
+    ] {
+        let (report, errors) = streams(&p, args, 1);
+        assert!(!report.is_empty() && errors.is_empty());
+        let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(args)
+            .stdout(closed_pipe())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stderr.is_empty());
+    }
+}
