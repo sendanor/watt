@@ -5,20 +5,11 @@ repository root. Set `WATT` to select another CLI. The fixtures are synthetic.
 The only HTTP listeners are a disposable MCP server and a recording loopback
 provider with random test credentials. No model or account is required.
 
-Run the executable controls even before the [proposed commands](../docs/architecture-review.md)
-are implemented.
+Run the deterministic checks from the [review guide](../docs/architecture-review.md).
+The first two run in `scripts/compat.sh` and the last in `scripts/mcp.sh`.
 
 ```sh
 node tests/review-qa.cjs
-node --test --test-name-pattern='loopback control' tests/architecture-qa.cjs
-```
-
-Run the acceptance suites separately when implementing the two commands.
-An unsupported CLI option or server grant stops those cases before the
-corresponding behavior can be checked. Keep them out of the release gate
-until supported. Then include the deterministic checks in regular testing.
-
-```sh
 node tests/duplicates-qa.cjs
 node tests/architecture-qa.cjs
 ```
@@ -53,12 +44,11 @@ make the example pass is a poor suggestion even with valid references.
 
 ## Resource settings to verify
 
-The current provider adapter limits a response to 2 MiB. A mock Responses
-API object with a completed assistant message padded with ASCII spaces to
-2,097,152 bytes passes. One more space causes an internal assertion. The
-current MCP server accepts `--timeout 60000` and rejects `--timeout 60001`
-with usage text. The 8,192-byte explanation budget is enforced separately
-in the guest excerpt builder and in the host.
+The provider adapter defaults to 2 MiB per reply. Check an exact fit
+and a one-byte overflow with `WATT_AI_WIRE_BYTES`. The MCP server defaults
+to a 60,000 ms timeout ceiling. Test a longer request after raising
+`WATT_MCP_MAX_TIMEOUT_MS`. Check the 8,192-byte explanation budget
+separately in the guest excerpt builder and in the host.
 
 After adding operator settings, try smaller and larger values around each
 default. Exercise the exact boundary and one unit over. Verify a diagnostic

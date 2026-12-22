@@ -11,21 +11,27 @@ watt lint --duplicates ui.watt command.watt --json
 
 The current comparison handles scalar functions and outer folded blocks, loops and conditionals. It skips functions with unsupported instructions, calls, module state, inherited signatures or nominal types. It can miss equivalent code written in different syntactic forms. A match is a review candidate. Check the units and intent before sharing an implementation.
 
-Return a deterministic revision and a list of groups. Each group has a
-`kind` of `exact` or `parameterizable`, a `unit` of `function` or `block`,
-and at least two occurrences. An occurrence identifies the enclosing
-function and inclusive one-based lines, for example
-`{"path":"ui.watt","symbol":"$allowed","startLine":8,"endLine":19}`.
-Use an empty groups array for no matches. Sort by path and source position.
+Select at least two different files. The revision covers each path and
+its exact source bytes in path order. Alternate spellings of the same
+file are rejected. On Unix this includes hard links.
 
-Compare parsed functions and substantial contiguous instruction sequences.
-Ignore comments and normalize local names by binding, preserving shadowing
-and repeated references. Resolve imports, nominal type origins, units,
-global identities and branch targets before declaring an exact match.
-Preserve instruction order, effects, memory identity, offsets and alignment.
-A candidate with differing scalar literals needs evidence that substituting
-those literals suffices. A square and a sum of two squares differ structurally.
-Keep unresolved bindings out of exact matches. Never rewrite a match.
+The report lists groups in source order. Each group has a `kind` of
+`exact` or `parameterizable`, a `unit` of `function` or `block`, and at
+least two occurrences. An empty `groups` array means no matches were found.
+
+```json
+{"path":"ui.watt","symbol":"$allowed","start":143,"end":427,"startLine":8,"endLine":19}
+```
+
+Line numbers start at one and include both endpoints. Byte offsets start
+at zero and exclude the end byte. Use the offsets to distinguish blocks
+on the same line.
+
+The comparison ignores comments, exports and inline tests. It resolves
+local names to indices and folded branch labels to relative depths.
+Instruction order and operand reuse matter. A parameterizable group
+has the same structure with different scalar literals. A square and a
+sum of two squares differ structurally. No files are rewritten.
 
 ## Review a selected architecture
 

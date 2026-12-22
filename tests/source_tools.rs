@@ -923,3 +923,55 @@ fn external_alias_conflicts_keep_both_original_locations() {
     assert_eq!(clean["diagnostics"], json!([]));
     assert_eq!(clean["symbols"][0]["fields"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn duplicates_resolve_shadowed_labels_and_keep_source_revisions() {
+    let p = Project::new("duplicate-bindings");
+    let source = r#"(module
+  (func $named (param $v i32)
+    (block $x (block $x (br_if $x (local.get $v)))))
+  (func (result i32) i32.const 5)
+  (func $variant (result i32) i32.const 8)
+  (func $flat (param i32) (result i32) local.get 0)
+  (func $tested (export "t") (param $a i32) (result i32)
+    (test (args 1) (expect 1)) local.get $a))"#;
+    let other = r#"(module
+  (func $inner (param i32) (block (block (br_if 0 (local.get 0)))))
+  (func $outer (param i32) (block (block (br_if 1 (local.get 0))))))"#;
+    p.put("a.watt", source);
+    p.put("b.watt", other);
+    let args = ["lint", "--duplicates", "b.watt", "a.watt", "--json"];
+    let report = parse(&p.cli(&args, 0));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 4, "{report}");
+    for unit in ["block", "function"] {
+        assert!(groups.iter().any(|g| g["unit"] == unit
+            && g["kind"] == "exact"
+            && g["occurrences"][0]["symbol"] == "$named"
+            && g["occurrences"][1]["symbol"] == "$inner"));
+    }
+    assert!(groups.iter().any(|g| g["kind"] == "parameterizable"));
+    assert!(!report.to_string().contains("outer"));
+    p.put("b.watt", &format!(";; changed\n{other}"));
+    assert_ne!(parse(&p.cli(&args, 0))["revision"], report["revision"]);
+    for bad in [
+        "(param $a i32) (local $a i32) nop",
+        "(param $a $Units) nop",
+        "local.get 1",
+        "local.get $missing",
+        "(block (br 2))",
+        "i32.const $missing",
+        "call $undefined",
+    ] {
+        for file in ["a.watt", "b.watt"] {
+            p.put(file, &format!("(module (func $skip {bad}))"));
+        }
+        assert_eq!(parse(&p.cli(&args, 0))["groups"], json!([]));
+    }
+    p.cli(&["lint", "--duplicates", "a.watt", "a.watt", "--json"], 2);
+    p.cli(&["lint", "--duplicates", "a.watt", "b.watt"], 2);
+    p.cli(
+        &["lint", "--duplicates", "a.watt", "missing.watt", "--json"],
+        2,
+    );
+}

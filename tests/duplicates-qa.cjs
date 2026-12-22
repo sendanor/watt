@@ -21,13 +21,14 @@ function analyze(p, files) {
         assert.deepEqual(occurrences, occurrences.toSorted((a, b) =>
             a.path.localeCompare(b.path, 'en') || a.startLine - b.startLine));
         const seen = new Set();
-        for (const {path, symbol, startLine, endLine} of occurrences) {
+        for (const o of occurrences) {
+            const {path, symbol, startLine, endLine} = o;
             assert(Object.hasOwn(files, path), 'unselected path: ' + path);
             assert.ok(typeof symbol === 'string' && symbol.length);
             assert.ok(Number.isInteger(startLine) && startLine > 0);
             assert.ok(Number.isInteger(endLine) && endLine >= startLine);
             assert.ok(endLine <= files[path].trimEnd().split('\n').length);
-            const key = JSON.stringify([path, symbol, startLine, endLine]);
+            const key = JSON.stringify(o);
             assert(!seen.has(key), 'repeated occurrence: ' + key);
             seen.add(key);
         }
@@ -106,4 +107,64 @@ test('similar tests or comment text alone do not form implementation groups', t 
     ${body})`);
     const files = {'a.watt': f('(local.get $v)'), 'b.watt': f('(i32.mul (local.get $v) (i32.const 1))')};
     assert.deepEqual(analyze(project(t, files), files).groups, []);
+});
+
+test('declared types start unnamed groups even when followed by a scalar', t => {
+    const body = 'local.get 0 drop i32.const 5';
+    const files = {
+        'named.watt': moduleOf(`(func $one (export "one") (param $v i32) (result i32) ${body})`),
+        'wide.watt': moduleOf(`(distinct $Id i64)
+  (func $two (export "two") (param $Id i32) (result i32) ${body})`),
+    };
+    const p = project(t, files);
+    assert.equal(p.build('named.watt').one.length, 1);
+    assert.equal(p.build('wide.watt').two.length, 2);
+    assert.deepEqual(analyze(p, files).groups, []);
+});
+
+test('local groups starting with a type do not introduce a named scalar', t => {
+    const files = {
+        'a.watt': moduleOf('(func $one (local $v i32) local.get 0 drop)'),
+        'b.watt': moduleOf('(alias $Wide i64) (func $two (local $Wide i32) local.get 0 drop)'),
+    };
+    assert.deepEqual(analyze(project(t, files), files).groups, []);
+});
+
+for (const operand of ['local', 'branch']) {
+    test(`WAT hexadecimal and separated indices preserve ${operand} identity`, t => {
+        const files = {};
+        for (const [i, index] of ['0', '0x0', '0_0', '0x0_0'].entries()) {
+            const local = operand === 'local' ? index : '$v';
+            const depth = operand === 'branch' ? index : '$done';
+            files[`f${i}.watt`] = moduleOf(`(func $f${i} (param $v i32)
+  (block $done (br_if ${depth} (local.get ${local}))))`);
+        }
+        const {groups} = analyze(project(t, files), files);
+        const exact = groups.find(g => g.kind === 'exact' && g.unit === 'function');
+        assert.deepEqual(exact?.occurrences.map(o => o.path), Object.keys(files));
+    });
+}
+
+test('two spellings of a single input cannot produce a self-match', t => {
+    const p = project(t, {'one.watt': moduleOf(distance('score', 'x', 'y', 'd'))});
+    assert.throws(() => p.cli('lint', '--duplicates', 'one.watt', './one.watt', '--json'),
+        error => error.status === 2 && /repeat|same file/i.test(error.stderr.toString()));
+});
+
+test('two outer blocks on one line remain distinct occurrences', t => {
+    const block = '(block (local.set $x (i32.add (local.get $x) (i32.const 5))) ' +
+        '(local.set $x (i32.mul (local.get $x) (i32.const 7))))';
+    for (const separator of ['\n    ', ' ']) {
+        const files = {
+            'blocks.watt': moduleOf(`(func $f (param $x i32) (result i32)
+    ${block}${separator}${block} local.get $x)`),
+            'empty.watt': moduleOf(''),
+        };
+        const {groups} = analyze(project(t, files), files);
+        const pair = groups.find(g => g.kind === 'exact' && g.unit === 'block');
+        assert.equal(pair?.occurrences.length, 2);
+        const [first, second] = pair.occurrences;
+        assert.notDeepEqual(first, second);
+        assert.equal(second.startLine - first.startLine, separator.includes('\n') ? 1 : 0);
+    }
 });

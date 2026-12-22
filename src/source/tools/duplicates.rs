@@ -1,5 +1,6 @@
 //! Offline structural comparison. Never resolve a path outside the selection.
 use super::{flag, Form, Tree};
+use crate::source::index;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -9,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all = "camelCase")]
 struct Location {
     path: String,
+    start: usize,
+    end: usize,
     start_line: usize,
     end_line: usize,
     symbol: String,
@@ -33,9 +36,13 @@ enum Atom {
     Literal(String),
 }
 
+// Group first by the instruction tree, then by the ordered literal values.
+// The second key distinguishes exact copies within a family of variants.
+type Variants = BTreeMap<Vec<String>, BTreeSet<Location>>;
+
 #[derive(Default)]
 struct Matches {
-    shapes: BTreeMap<(&'static str, Vec<Atom>), BTreeMap<Vec<String>, BTreeSet<Location>>>,
+    shapes: BTreeMap<(&'static str, Vec<Atom>), Variants>,
 }
 
 impl Matches {
@@ -94,10 +101,10 @@ struct Function<'a> {
 impl<'a> Function<'a> {
     // Conservatively skip nominal and inherited signatures until their
     // declaration origin can be proven. Equal spelling is insufficient.
-    fn declare(&mut self, form: &Form<'a>) -> Option<()> {
+    fn declare(&mut self, form: &Form<'a>, named: bool) -> Option<()> {
         let mut types = &form.children[1..];
-        if let Some(name) = types.first().filter(|n| n.text.starts_with('$')) {
-            if types.len() != 2 || self.locals.insert(name.text, self.count).is_some() {
+        if named {
+            if self.locals.insert(types[0].text, self.count).is_some() {
                 return None;
             }
             types = &types[1..];
@@ -158,7 +165,7 @@ impl<'a> Function<'a> {
                     let index = if operand.starts_with('$') {
                         *self.locals.get(operand)?
                     } else {
-                        operand.parse().ok()?
+                        index(operand)?
                     };
                     if index >= self.count {
                         return None;
@@ -173,7 +180,7 @@ impl<'a> Function<'a> {
                             .rev()
                             .position(|label| *label == Some(target))?
                     } else {
-                        target.parse().ok()?
+                        index(target)?
                     };
                     if depth >= self.labels.len() {
                         return None;
@@ -225,7 +232,11 @@ fn collect(tree: &Tree<'_>, path: &str, matches: &mut Matches) {
         for node in &f.children[1 + usize::from(name.is_some())..] {
             match node.head() {
                 "test" | "export" => continue,
-                "param" | "local" | "result" => valid &= function.declare(node).is_some(),
+                "param" | "local" | "result" => {
+                    valid &= function
+                        .declare(node, tree.named_binding(node, f))
+                        .is_some()
+                }
                 _ => body.push(node),
             }
         }
@@ -236,6 +247,8 @@ fn collect(tree: &Tree<'_>, path: &str, matches: &mut Matches) {
         let location = |start, end| Location {
             path: path.into(),
             symbol: name.map_or_else(|| format!("#{ordinal}"), String::from),
+            start,
+            end,
             start_line: line(start),
             end_line: line(end - 1),
         };
@@ -254,14 +267,28 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
         "expected lint --duplicates FILE FILE... --json"
     );
     args.sort();
-    ensure!(
-        !args.windows(2).any(|p| p[0] == p[1]),
-        "repeated duplicate analysis path"
-    );
+    let mut identities = BTreeSet::new();
     let mut revision = Sha256::new();
     let mut matches = Matches::default();
     for path in args {
-        let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
+        use std::io::Read;
+        // Check the open descriptor, so a second spelling or hard link
+        // cannot turn one definition into two independent occurrences.
+        let mut file = std::fs::File::open(&path).with_context(|| format!("read {path}"))?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = std::fs::canonicalize(&path)?;
+        ensure!(
+            identities.insert(identity),
+            "repeated duplicate analysis input: {path}"
+        );
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
         for value in [&path, &text] {
             revision.update((value.len() as u64).to_le_bytes());
             revision.update(value.as_bytes());
