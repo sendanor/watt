@@ -506,6 +506,11 @@ fn command_and_compiler_budgets_are_host_owned() {
             "{error}"
         );
         assert!(!error.contains("WATT_COMMAND_FUEL"), "{error}");
+        assert!(
+            !error.contains("wasm backtrace") && !error.contains("<unknown>"),
+            "{error}"
+        );
+        assert_eq!(error.matches("fuel limit").count(), 1, "{error}");
     }
     assert_eq!(p.read("case.wasm"), b"original");
     for (key, value) in [

@@ -456,6 +456,26 @@ fn command_budget(compiler: bool, grant: Option<&ai::Grant>) -> Result<(u64, std
     Ok((fuel, std::time::Duration::from_millis(millis)))
 }
 
+// Keep the original grant through nested Wasmtime host calls. Only this
+// typed signal may discard a parent Wasm backtrace.
+#[derive(Clone, Copy, Debug)]
+struct FuelExhausted {
+    limit: u64,
+    setting: &'static str,
+}
+
+impl std::fmt::Display for FuelExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "all fuel consumed by WebAssembly (fuel limit {}, set {} on the host)",
+            self.limit, self.setting
+        )
+    }
+}
+
+impl std::error::Error for FuelExhausted {}
+
 fn execute(
     path: &std::path::Path,
     args: &[String],
@@ -621,9 +641,12 @@ fn execute(
             } else {
                 "WATT_COMMAND_FUEL"
             };
-            anyhow::anyhow!(
-                "all fuel consumed by WebAssembly (fuel limit {fuel}, set {key} on the host)"
-            )
+            anyhow::Error::new(FuelExhausted {
+                limit: fuel,
+                setting: key,
+            })
+        } else if let Some(inner) = error.downcast_ref::<FuelExhausted>() {
+            anyhow::Error::new(*inner)
         } else {
             error
         }
@@ -632,10 +655,9 @@ fn execute(
         .instantiate(&mut store, &module)
         .map_err(budget_error)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-    // TODO(QA): Propagate a nested fuel diagnostic without the outer shell's
-    // Wasm backtrace and repeated "command trapped". Preserve unrelated traps.
     let status = match start.call(&mut store, ()).map_err(budget_error) {
         Ok(()) => 0,
+        Err(error) if error.is::<FuelExhausted>() => return Err(error),
         Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),
         Err(error) => match error.downcast_ref::<I32Exit>() {
             Some(code) => u8::try_from(code.0).context("invalid command exit status")?,

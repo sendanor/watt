@@ -23,6 +23,9 @@ function run(args, settings = {}, error) {
   const context = JSON.stringify(settings) + " " + args.join(" ") + "\n" + result.stderr
   assert.equal(result.status, error ? 2 : 0, context)
   if (error) assert.match(result.stderr.toString(), error, context)
+  if (result.stderr.includes("fuel limit ")) {
+    assert.doesNotMatch(result.stderr.toString(), /wasm backtrace|<unknown>|command trapped/, context)
+  }
   return result.stdout
 }
 
