@@ -1052,3 +1052,66 @@ fn duplicates_keep_nominal_origins_through_scalar_aliases() {
         assert_eq!(items[1]["symbol"], "$b");
     }
 }
+
+#[test]
+fn duplicates_link_only_selected_pure_source_dependencies() {
+    let p = Project::new("duplicate-selected-imports");
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    let library = r#"(module
+        (import-source "leaf.watt" "value" (func $read (result i32)))
+        (func $f (export "price") (result i32) call $read)
+        (export "alias" (func $f))
+        (func (export "other") (result i32) i32.const 6 i32.const 1 i32.add))"#;
+    let left = r#"(module
+        (import-source "../lib.watt" "price" (func $get (result i32)))
+        (func $left (result i32) call $get i32.const 2 i32.add))"#;
+    let right = r#"(module
+        (import-source "./lib.watt" "alias" (func $cost (result i32)))
+        (func $right (result i32) call 0 i32.const 2 i32.add))"#;
+    p.put("leaf.watt", leaf);
+    p.put("lib.watt", library);
+    p.put("ui/left.watt", left);
+    p.put("right.watt", right);
+    for file in ["ui/left.watt", "right.watt"] {
+        p.cli(&["check", file, "--root", "."], 0);
+    }
+    let report = |dependencies: &[&str]| {
+        let mut args = vec![
+            "lint",
+            "--duplicates",
+            "--json",
+            "ui/left.watt",
+            "right.watt",
+        ];
+        args.extend_from_slice(dependencies);
+        parse(&p.cli(&args, 0))["groups"].clone()
+    };
+    let both = &["lib.watt", "leaf.watt"];
+    let groups = report(both);
+    assert_eq!(groups.as_array().unwrap().len(), 1, "{groups}");
+    assert_eq!(groups[0]["kind"], "exact");
+    assert_eq!(groups[0]["occurrences"][0]["symbol"], "$right");
+    assert_eq!(groups[0]["occurrences"][1]["symbol"], "$left");
+    // Omitted files still exist on disk. Neither link may fall back to them.
+    assert_eq!(report(&[]), json!([]));
+    assert_eq!(report(&["lib.watt"]), json!([]));
+    for changed in [
+        right.replace("alias", "other"),
+        right.replace("alias", "missing"),
+        right.replace("$cost (result i32)", "$cost (result i64)"),
+        right.replace("./lib.watt", "/lib.watt"),
+        right.replace("./lib.watt", "file:lib.watt"),
+    ] {
+        p.put("right.watt", &changed);
+        assert_eq!(report(both), json!([]), "{changed}");
+    }
+    p.put("right.watt", right);
+    for changed in [
+        library.replace("leaf.watt", "lib.watt"),
+        library.replace("(module", "(module (memory 1)"),
+        library.replace("(module", "(module (import \"host\" \"f\" (func))"),
+    ] {
+        p.put("lib.watt", &changed);
+        assert_eq!(report(both), json!([]), "{changed}");
+    }
+}

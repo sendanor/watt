@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +35,7 @@ enum Atom {
     // The preceding opcode identifies the namespace. The file ordinal
     // distinguishes separate instances even when import names match.
     Binding(usize, usize),
+    Shared(usize, u32),
     Nominal(usize, usize),
     Local(usize),
     Label(usize),
@@ -119,11 +121,48 @@ impl<'a> Namespace<'a> {
     }
 }
 
+type Exports = BTreeMap<String, (wasmparser::FuncType, u32)>;
+
+#[derive(Default)]
+struct Selection<'a> {
+    files: BTreeMap<PathBuf, &'a str>,
+    libraries: BTreeMap<PathBuf, (usize, Exports)>,
+}
+
+impl Selection<'_> {
+    // Resolve against the selected paths only. File identity is part of
+    // the key because independent links can assign the same function index.
+    fn binding(&mut self, parent: &Path, import: &Form<'_>) -> Option<Atom> {
+        let [_, path, name, decl] = import.children.as_slice() else {
+            return None;
+        };
+        let file = crate::compiler::snapshot_import(parent, &path.string().ok()?)?;
+        let source = self.files.get_key_value(&file)?.0;
+        let ordinal = self.libraries.len();
+        let (owner, exports) = self.libraries.entry(source.clone()).or_insert_with(|| {
+            (
+                ordinal,
+                crate::compiler::selected_library(source, &self.files).unwrap_or_default(),
+            )
+        });
+        let (signature, index) = exports.get(&name.string().ok()?)?;
+        // A type use depends on the caller's type table. Never guess its
+        // ABI by interpreting an index as an inline declaration.
+        if decl.children.iter().any(|field| field.head() == "type")
+            || &decl.isolated_signature().ok()? != signature
+        {
+            return None;
+        }
+        Some(Atom::Shared(*owner, *index))
+    }
+}
+
 #[derive(Default)]
 struct Module<'a> {
     owner: usize,
     globals: Namespace<'a>,
     functions: Namespace<'a>,
+    imported: BTreeMap<usize, Option<Atom>>,
     memories: Namespace<'a>,
     types: BTreeMap<&'a str, Option<Atom>>,
 }
@@ -138,7 +177,7 @@ impl<'a> Module<'a> {
 
     // Imports occupy slots in the same index space as definitions. Never
     // open a dependency to infer whether separate instances share state.
-    fn read(tree: &Tree<'a>, owner: usize) -> Self {
+    fn read(tree: &Tree<'a>, owner: usize, parent: &Path, selection: &mut Selection<'_>) -> Self {
         let mut module = Self {
             owner,
             ..Self::default()
@@ -170,7 +209,14 @@ impl<'a> Module<'a> {
                 }
                 "global" => module.globals.add(item),
                 "memory" => module.memories.add(item),
-                "func" => module.functions.add(item),
+                "func" => {
+                    if top.head() == "import-source" {
+                        module
+                            .imported
+                            .insert(module.functions.count, selection.binding(parent, top));
+                    }
+                    module.functions.add(item);
+                }
                 _ => {}
             }
         }
@@ -325,7 +371,16 @@ impl<'a> Function<'a> {
                         &module.globals
                     };
                     let slot = namespace.resolve(iter.next()?.text)?;
-                    out.push(Atom::Binding(module.owner, slot));
+                    let binding = if op == "call" {
+                        module
+                            .imported
+                            .get(&slot)
+                            .cloned()
+                            .unwrap_or(Some(Atom::Binding(module.owner, slot)))?
+                    } else {
+                        Atom::Binding(module.owner, slot)
+                    };
+                    out.push(binding);
                 }
                 _ if access(op) => {
                     let memory = iter
@@ -360,8 +415,7 @@ impl<'a> Function<'a> {
     }
 }
 
-fn collect(tree: &Tree<'_>, path: &str, owner: usize, matches: &mut Matches) {
-    let module = Module::read(tree, owner);
+fn collect(tree: &Tree<'_>, path: &str, module: &Module<'_>, matches: &mut Matches) {
     let lines: Vec<_> = tree.text.match_indices('\n').map(|(i, _)| i).collect();
     let line = |offset| 1 + lines.partition_point(|&i| i < offset);
     for (ordinal, f) in tree
@@ -384,7 +438,7 @@ fn collect(tree: &Tree<'_>, path: &str, owner: usize, matches: &mut Matches) {
                 "test" | "export" => continue,
                 "param" | "local" | "result" => {
                     valid &= function
-                        .declare(&module, node, tree.named_binding(node, f))
+                        .declare(module, node, tree.named_binding(node, f))
                         .is_some()
                 }
                 _ => body.push(node),
@@ -394,7 +448,7 @@ fn collect(tree: &Tree<'_>, path: &str, owner: usize, matches: &mut Matches) {
         if !valid
             || body.is_empty()
             || function
-                .sequence(&module, body.into_iter(), &mut shape)
+                .sequence(module, body.into_iter(), &mut shape)
                 .is_none()
         {
             continue;
@@ -425,7 +479,8 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
     let mut identities = BTreeSet::new();
     let mut revision = Sha256::new();
     let mut matches = Matches::default();
-    for (owner, path) in args.into_iter().enumerate() {
+    let mut inputs = Vec::new();
+    for path in args {
         use std::io::Read;
         // Check the open descriptor, so a second spelling or hard link
         // cannot turn one definition into two independent occurrences.
@@ -448,7 +503,24 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
             revision.update((value.len() as u64).to_le_bytes());
             revision.update(value.as_bytes());
         }
-        collect(&Tree::parse(&text)?, &path, owner, &mut matches);
+        inputs.push((std::fs::canonicalize(&path)?, path, text));
+    }
+    let mut selection = Selection {
+        files: inputs
+            .iter()
+            .map(|(key, _, text)| (key.clone(), text.as_str()))
+            .collect(),
+        ..Default::default()
+    };
+    for (owner, (key, path, text)) in inputs.iter().enumerate() {
+        let tree = Tree::parse(text)?;
+        let module = Module::read(
+            &tree,
+            owner,
+            key.parent().context("missing source directory")?,
+            &mut selection,
+        );
+        collect(&tree, path, &module, &mut matches);
     }
     println!(
         "{}",

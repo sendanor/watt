@@ -133,21 +133,25 @@ impl<'a> Form<'a> {
             matches!(decl.children.as_slice(), [_, id, func] if id.text.starts_with('$') && func.head() == "func"),
             "{span}: import-source supports only functions or explicit function types"
         );
+        Ok(TypeImport {
+            span,
+            module: module.string()?,
+            name: name.string()?,
+            signature: decl.isolated_signature()?,
+        })
+    }
+
+    fn isolated_signature(&self) -> Result<wasmparser::FuncType> {
         // Parse the declaration in isolation so implicit WAT type indices and
         // earlier declarations cannot change the signature being checked.
-        let bytes = wat::parse_str(format!("(module {})", decl.text))?;
+        let bytes = wat::parse_str(format!("(module {})", self.text))?;
         let mut signature = None;
         for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
             if let wasmparser::Payload::TypeSection(types) = payload? {
                 signature = types.into_iter_err_on_gc_types().next().transpose()?;
             }
         }
-        Ok(TypeImport {
-            span,
-            module: module.string()?,
-            name: name.string()?,
-            signature: signature.context("missing function type")?,
-        })
+        signature.context("missing function type")
     }
 
     fn inline_from(&self, function: u32, span: Span, first: usize) -> Result<Inline> {

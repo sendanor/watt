@@ -16,10 +16,21 @@ retains its defining file and declaration, including through `wrap` and
 
 Within one file, named and numeric references to the same global, memory
 or direct call target can match. The comparison preserves load and store
-width, offset, explicit alignment and instruction order. Imports occupy
-their own index slots. The checker never opens imported files and treats
-bindings in different modules as independent, even when both import
-the same name. This can miss copies that share a dependency at runtime.
+width, offset, explicit alignment and instruction order. Ordinary host
+imports and memory remain specific to each module.
+
+To compare calls through `import-source`, select the shared library and
+its transitive dependencies alongside the callers.
+
+```sh
+watt lint --duplicates ui.watt command.watt prices.watt rates.watt --json
+```
+
+The checker links pure C0 libraries in memory using the selected files
+only. A local name, numeric index or alternate export can identify the
+same function. The caller must declare a matching inline signature.
+The checker skips calls through missing, cyclic or stateful dependencies
+and cannot equate re-exports through different library entry points.
 
 Functions with unsupported instructions, unresolved references or inherited
 signatures are skipped. Equivalent code in different syntactic forms can

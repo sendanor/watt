@@ -51,6 +51,7 @@ impl Reencode for Indices {
 
 #[derive(Default)]
 struct Linker<'a> {
+    selected_only: bool,
     buffers: Option<&'a BTreeMap<PathBuf, &'a str>>,
     root: PathBuf,
     stack: Vec<PathBuf>,
@@ -347,27 +348,70 @@ impl std::fmt::Display for EditorImport {
     }
 }
 
+// Resolve a source edge lexically. A relative parent confines traversal
+// to the snapshot root. An absolute parent still cannot cross its volume.
+pub(crate) fn snapshot_import(parent: &Path, module: &str) -> Option<PathBuf> {
+    let mut relative = parent.to_owned();
+    for part in module.split('/') {
+        match part {
+            "." => continue,
+            ".." if relative.pop() => continue,
+            "" | ".." => return None,
+            name if name.contains([':', '\\']) => return None,
+            name => relative.push(name),
+        }
+    }
+    Some(relative)
+}
+
+// Use the production library linker for purity, transitive signatures,
+// exports and cycle checks. The index is meaningful only within this link.
+pub(crate) fn selected_library(
+    file: &Path,
+    files: &BTreeMap<PathBuf, &str>,
+) -> Result<BTreeMap<String, (FuncType, u32)>> {
+    ensure!(files.contains_key(file), "library outside selection");
+    let mut linker = Linker {
+        buffers: Some(files),
+        selected_only: true,
+        root: file
+            .ancestors()
+            .last()
+            .context("missing filesystem root")?
+            .to_owned(),
+        stack: vec![file.to_owned()],
+        ..Default::default()
+    };
+    let (exports, _) = linker.compile(file, false, None)?;
+    Ok(exports
+        .into_iter()
+        .map(|(name, f)| (name, (f.signature, f.index)))
+        .collect())
+}
+
 impl Linker<'_> {
     // Resolve only within the configured workspace. Check traversal before
     // probing the filesystem, then verify the canonical path for symlinks.
     fn editor_path(&self, parent: &Path, module: &str) -> Result<PathBuf> {
         let invalid = || anyhow::Error::msg(EditorImport("invalid workspace import path".into()));
-        let mut relative = parent.strip_prefix(&self.root)?.to_owned();
-        for part in module.split('/') {
-            match part {
-                "." => continue,
-                ".." if relative.pop() => continue,
-                "" | ".." => return Err(invalid()),
-                name if name.contains([':', '\\']) => return Err(invalid()),
-                name => relative.push(name),
-            }
-        }
+        let relative =
+            snapshot_import(parent.strip_prefix(&self.root)?, module).ok_or_else(invalid)?;
         let missing = || {
             anyhow::Error::msg(EditorImport(format!(
                 "source unavailable: {}",
                 relative.display()
             )))
         };
+        // Offline comparisons grant only a set of in-memory files. Do not
+        // even probe a path from an import in that mode.
+        if self.selected_only {
+            let file = self.root.join(&relative);
+            ensure!(
+                self.buffers.is_some_and(|files| files.contains_key(&file)),
+                missing()
+            );
+            return Ok(file);
+        }
         let file = parent.join(module).canonicalize().map_err(|_| missing())?;
         if !file.starts_with(&self.root) {
             return Err(invalid());
@@ -474,6 +518,7 @@ impl Linker<'_> {
                     root: self.root.clone(),
                     stack: self.stack.clone(),
                     checking_types: true,
+                    selected_only: self.selected_only,
                     buffers: self.buffers,
                     ..Default::default()
                 };
