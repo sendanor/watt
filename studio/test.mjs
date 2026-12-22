@@ -4885,3 +4885,23 @@ test("explain reads just the requested lines across UTF-8 and CRLF boundaries", 
   assert.throws(() => select("x", "", tail), /question: WATT_EXPLAIN_BYTES.*allowed 512 bytes/);
   assert.throws(() => select(tail, ""), /source: WATT_EXPLAIN_BYTES.*allowed 512 bytes/);
 });
+
+test("direct calls diagnose the producing operand in folded and stack syntax", () => {
+  const path = "axis.watt";
+  const prefix = "(module\r\n;; λ\r\n(distinct $X i32) (distinct $Y i32) " +
+    "(func $axis (param $X $Y)) (func $pair (result $X $X) " +
+    "i32.const 1 wrap $X i32.const 2 wrap $X) (func ";
+  const build = body => compile(modules.compiler, { [path]: prefix + body + "))" }, path);
+  for (const [body, position, index, expected, actual] of [
+    ["(call $axis (wrap $Y (i32.const 1)) (wrap $Y (i32.const 2)))", "wrap", 1, "$X", "$Y"],
+    ["i32.const 1 wrap $X i32.const 2 call $axis", "i32.const 2", 2, "$Y", "i32"],
+    ["call $pair call $axis", "call $pair", 2, "$Y", "$X"],
+  ]) {
+    const byte = Buffer.byteLength(prefix + body.slice(0, body.indexOf(position)));
+    const message = `TYPE_MISMATCH: axis.watt: compiler: $axis argument ${index} expected ${expected}, got ${actual} near byte ${byte}`;
+    assert.throws(() => build(body), error => error.message.includes(message));
+  }
+  assert.deepEqual(build("i32.const 1 wrap $X i32.const 2 wrap $Y call $axis"),
+    build("(call $axis (wrap $X (i32.const 1)) (wrap $Y (i32.const 2)))"));
+  assert(WebAssembly.validate(build("unreachable call $axis")));
+});

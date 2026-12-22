@@ -112,7 +112,7 @@
 
   ;; Quoted identifiers are already decoded in the source buffer. On this
   ;; fatal path replace control bytes in place to keep one diagnostic line.
-  (func $missing-name (param $t i32) (local $p i32) (local $endp i32) (local $c i32)
+  (func $diagnostic-name (param $t i32) (local $p i32) (local $endp i32) (local $c i32)
     (local.set $p (i32.load (local.get $t)))
     (local.set $endp (i32.add (local.get $p) (call $size (local.get $t))))
     (loop $more
@@ -121,28 +121,43 @@
         (then (i32.store8 (local.get $p) (i32.const 63))))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $p) (local.get $endp))))
-    (call $send (i32.const 2) (i32.load (local.get $t)) (call $size (local.get $t)))
+    (call $send (i32.const 2) (i32.load (local.get $t)) (call $size (local.get $t))))
+
+  ;; Follow a missing identifier with the standard byte offset label.
+  (func $missing-name (param $t i32)
+    (call $diagnostic-name (local.get $t))
     (call $send (i32.const 2) (i32.const 4740) (i32.const 11)))
 
   ;; Print a file and byte position. A conflict names both declarations.
   (func $location (param $file i32) (param $t i32) (param $message i32)
     (call $location-detail (local.get $file) (local.get $t) (local.get $message) (i32.const 0)))
 
-  ;; A diagnostic can name one declaration while pointing at another token.
-  (func $location-detail (param $file i32) (param $t i32) (param $message i32) (param $name i32)
-    (local $n i32) (local $p i32)
-    (local.set $n (global.get $cursor))
-    (if (local.get $t) (then (local.set $n (i32.load (local.get $t)))))
+  ;; Print a source path once per diagnostic.
+  (func $diagnostic-file (param $file i32) (local $p i32)
     (local.set $p (call $head (local.get $file)))
     (call $send (i32.const 2) (local.get $p) (call $len (local.get $p)))
-    (call $send (i32.const 2) (i32.const 4700) (i32.const 2))
-    (local.set $n (i32.sub (local.get $n) (i32.load offset=12 (local.get $file))))
+    (call $send (i32.const 2) (i32.const 4700) (i32.const 2)))
+
+  ;; Format unsigned numbers in the diagnostic scratch area at 149..159.
+  (func $diagnostic-number (param $n i32) (local $p i32)
     (local.set $p (i32.const 159))
-    (i32.store8 (local.get $p) (i32.const 10))
     (loop $digit
       (local.set $p (i32.sub (local.get $p) (i32.const 1)))
       (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
       (br_if $digit (local.tee $n (i32.div_u (local.get $n) (i32.const 10)))))
+    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 159) (local.get $p))))
+
+  ;; End a diagnostic in zero-based byte coordinates of the active file.
+  (func $diagnostic-position (param $file i32) (param $t i32) (local $n i32)
+    (local.set $n (global.get $cursor))
+    (if (local.get $t) (then (local.set $n (i32.load (local.get $t)))))
+    (call $diagnostic-number (i32.sub (local.get $n) (i32.load offset=12 (local.get $file))))
+    (i32.store8 (i32.const 159) (i32.const 10))
+    (call $send (i32.const 2) (i32.const 159) (i32.const 1)))
+
+  ;; A diagnostic can name one declaration while pointing at another token.
+  (func $location-detail (param $file i32) (param $t i32) (param $message i32) (param $name i32)
+    (call $diagnostic-file (local.get $file))
     (call $send (i32.const 2) (local.get $message) (call $len (local.get $message)))
     (if (i32.eq (local.get $message) (i32.const 8130))
       (then
@@ -153,7 +168,7 @@
           (else (call $send (i32.const 2) (i32.const 4740) (i32.const 11))))))
     (if (i32.or (i32.eq (local.get $message) (i32.const 4940)) (i32.eq (local.get $message) (i32.const 4970)))
       (then (call $missing-name (local.get $t))))
-    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 160) (local.get $p))))
+    (call $diagnostic-position (local.get $file) (local.get $t)))
 
   ;; Borrow the entry import token while linking its entire subtree.
   ;; The diagnostic ends in entry coordinates for single-file editors.
@@ -1406,7 +1421,7 @@
   (data (i32.const 5650) "nan\00")
   (data (i32.const 5660) "nan:0x\00")
 
-  ;; Semantic IDs 2..123 fit the validator's one-byte stack and signatures.
+  ;; Semantic IDs 2..123 fit the validator's one-byte type fields.
   ;; 124..127 remain Wasm numeric types. Bit 7 marks a read-only record view.
   ;; Descriptors hold name, declaration, representation, size, alignment,
   ;; canonical ID, source module, specialization key and template.
@@ -1782,7 +1797,7 @@
         (call $check (i32.le_u (local.get $offset) (local.get $max)) (i32.const 6460) (local.get $p))
         (call $constant (local.get $t) (i32.add (local.get $base) (local.get $offset)))
         (local.set $p (call $next (local.get $p)))))
-    (call $push (i32.load offset=4 (call $slot (i32.const 13710000) (local.get $i))))
+    (call $push (local.get $t) (i32.load offset=4 (call $slot (i32.const 13710000) (local.get $i))))
     local.get $p)
 
   ;; Select a field load or store from its type and write permission.
@@ -1799,7 +1814,7 @@
         (call $check (i32.eqz (i32.or (call $readonly (local.get $f)) (i32.shr_u (local.get $ref) (i32.const 7))))
           (i32.const 6380) (local.get $t))
         (local.set $op (i32.const 54)))
-      (else (call $push (local.get $ty)) (local.set $op (i32.const 40))))
+      (else (call $push (local.get $t) (local.get $ty)) (local.set $op (i32.const 40))))
     (call $generated (local.get $t) (i32.add (local.get $op) (i32.sub (i32.const 127) (call $rep (local.get $ty)))))
     (call $byte (i32.ctz (call $width (local.get $ty))))
     (call $uleb (call $size (local.get $f))))
@@ -1894,7 +1909,7 @@
   (func $value-op (param $t i32) (param $v i32) (param $p i32) (param $op i32) (result i32) (local $i i32)
     (if (i32.eq (local.get $op) (i32.const 224))
       (then
-        (call $constant (local.get $t) (i32.load offset=4 (local.get $v))) (call $push (i32.const 127))
+        (call $constant (local.get $t) (i32.load offset=4 (local.get $v))) (call $push (local.get $t) (i32.const 127))
         (return (local.get $p))))
     (local.set $i (call $nat (local.get $p)))
     (call $check (i32.lt_u (local.get $i) (i32.load offset=4 (local.get $v))) (i32.const 6460) (local.get $p))
@@ -1903,7 +1918,7 @@
         (then (local.set $v (i32.load (local.get $v))) (br $prefix))))
     (call $generated (local.get $t) (i32.const 32))
     (call $uleb (i32.add (i32.load offset=12 (local.get $v)) (i32.sub (local.get $i) (i32.load offset=20 (local.get $v)))))
-    (call $push (i32.load offset=8 (local.get $v)))
+    (call $push (local.get $t) (i32.load offset=8 (local.get $v)))
     (call $next (local.get $p)))
 
   ;; Dispatch type-aware operations before ordinary Wasm encoding.
@@ -1923,8 +1938,8 @@
         (call $require (i32.lt_u (local.get $ty) (i32.const 124)) (local.get $arg))
         (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
         (if (i32.eq (local.get $op) (i32.const 212))
-          (then (call $pop (call $rep (local.get $ty)) (local.get $t)) (call $push (local.get $ty)))
-          (else (call $pop (local.get $ty) (local.get $t)) (call $push (call $rep (local.get $ty)))))
+          (then (call $pop (call $rep (local.get $ty)) (local.get $t)) (call $push (local.get $t) (local.get $ty)))
+          (else (call $pop (local.get $ty) (local.get $t)) (call $push (local.get $t) (call $rep (local.get $ty)))))
         (return (local.get $p))))
     (local.set $ty (call $record (local.get $arg)))
     (local.set $d (call $desc (local.get $ty)))
@@ -1939,10 +1954,10 @@
         (call $constant (local.get $t) (select (call $size (local.get $f))
             (select (i32.load offset=12 (local.get $d)) (i32.load offset=16 (local.get $d)) (i32.eq (local.get $op) (i32.const 214)))
             (i32.eq (local.get $op) (i32.const 216))))
-        (call $push (i32.const 127)) (return (local.get $p))))
+        (call $push (local.get $t) (i32.const 127)) (return (local.get $p))))
     (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
     (if (i32.eq (local.get $op) (i32.const 219))
-      (then (call $pop (local.get $ty) (local.get $t)) (call $push (i32.or (local.get $ty) (i32.const 128))))
+      (then (call $pop (local.get $ty) (local.get $t)) (call $push (local.get $t) (i32.or (local.get $ty) (i32.const 128))))
       (else (call $access (local.get $ty) (local.get $f) (i32.eq (local.get $op) (i32.const 218)) (local.get $t))))
     local.get $p)
 
@@ -1989,12 +2004,14 @@
   (global $floor (mut i32) (i32.const 0))
   (global $dead (mut i32) (i32.const 0))
   (global $result (mut i32) (i32.const 0))
-  ;; Add a type to the bounded validation stack.
-  (func $push (param $type i32)
+  ;; Pack the producer token (below 3 MiB) above its one-byte type.
+  ;; The 65536 words fit exactly before section 1. No guest code is emitted.
+  (func $push (param $t i32) (param $type i32)
     (if (local.get $type)
       (then
         (call $limit (global.get $sp) (i32.const 65535))
-        (i32.store8 (i32.add (i32.const 3801088) (global.get $sp)) (local.get $type))
+        (i32.store offset=4194304 (i32.shl (global.get $sp) (i32.const 2))
+          (i32.or (i32.shl (local.get $t) (i32.const 8)) (local.get $type)))
         (global.set $sp (i32.add (global.get $sp) (i32.const 1))))))
   ;; Unknown (1) unifies with any numeric type only at an unreachable
   ;; frame's floor. Concrete values above that floor still have to match.
@@ -2002,26 +2019,67 @@
     (if (i32.eq (global.get $sp) (global.get $floor))
       (then (call $require (global.get $dead) (local.get $t)) (return (i32.const 1))))
     (global.set $sp (i32.sub (global.get $sp) (i32.const 1)))
-    (i32.load8_u offset=3801088 (global.get $sp)))
+    (i32.load8_u offset=4194304 (i32.shl (global.get $sp) (i32.const 2))))
   ;; Require the next operand to match the expected type.
   (func $pop (param $type i32) (param $t i32) (local $v i32)
     (local.set $v (call $pop-any (local.get $t)))
     (call $check (i32.or (i32.eq (local.get $v) (i32.const 1))
         (i32.eq (local.get $type) (local.get $v))) (i32.const 6300) (local.get $t)))
+  (data (i32.const 7740) "compiler: \00")
+  (data (i32.const 7752) " argument \00")
+  (data (i32.const 7764) " expected \00")
+  (data (i32.const 7776) ", got \00")
+  (data (i32.const 7784) "f64f32i64i32")
+
+  ;; Preserve the nominal type and any read-only view before erasure.
+  (func $diagnostic-type (param $ty i32)
+    (if (i32.ge_u (local.get $ty) (i32.const 128))
+      (then (call $send (i32.const 2) (i32.const 6080) (i32.const 8)) (call $send (i32.const 2) (i32.const 4740) (i32.const 1))))
+    (local.set $ty (i32.and (local.get $ty) (i32.const 127)))
+    (if (i32.ge_u (local.get $ty) (i32.const 124))
+      (then (call $send (i32.const 2) (i32.add (i32.const 7784) (i32.mul (i32.sub (local.get $ty) (i32.const 124)) (i32.const 3))) (i32.const 3)))
+      (else (call $diagnostic-name (i32.load (call $desc (local.get $ty)))))))
+
+  ;; The just-popped slot identifies the producer even for a flat call or
+  ;; several arguments supplied by a single multi-result instruction.
+  (func $argument-error (param $t i32) (param $n i32) (param $expected i32) (param $actual i32)
+    (local $site i32)
+    (local.set $site (i32.shr_u (i32.load offset=4194304 (i32.shl (global.get $sp) (i32.const 2))) (i32.const 8)))
+    (call $send (i32.const 2) (i32.const 6300) (i32.const 15))
+    (call $diagnostic-file (global.get $source))
+    (call $send (i32.const 2) (i32.const 7740) (i32.const 10))
+    (call $diagnostic-name (call $next (local.get $t)))
+    (call $send (i32.const 2) (i32.const 7752) (i32.const 10))
+    (call $diagnostic-number (local.get $n))
+    (call $send (i32.const 2) (i32.const 7764) (i32.const 10))
+    (call $diagnostic-type (local.get $expected))
+    (call $send (i32.const 2) (i32.const 7776) (i32.const 6))
+    (call $diagnostic-type (local.get $actual))
+    (call $send (i32.const 2) (i32.const 4740) (i32.const 11))
+    (call $diagnostic-position (global.get $source) (local.get $site))
+    (call $reject-tail))
+
   ;; Pop signature inputs in reverse evaluation order.
-  (func $consume (param $v i32) (param $t i32) (local $n i32)
+  (func $consume (param $direct i32) (param $v i32) (param $t i32)
+    (local $n i32) (local $expected i32) (local $actual i32)
     (local.set $n (i32.load8_u (local.get $v)))
     (loop $more
       (if (local.get $n)
         (then
-          (call $pop (i32.load8_u (i32.add (local.get $v) (local.get $n))) (local.get $t))
+          (local.set $expected (i32.load8_u (i32.add (local.get $v) (local.get $n))))
+          (local.set $actual (call $pop-any (local.get $t)))
+          (if (i32.and (i32.ne (local.get $actual) (i32.const 1)) (i32.ne (local.get $expected) (local.get $actual)))
+            (then
+              (if (local.get $direct)
+                (then (call $argument-error (local.get $t) (local.get $n) (local.get $expected) (local.get $actual))))
+              (call $check (i32.const 0) (i32.const 6300) (local.get $t))))
           (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br $more)))))
   ;; Push signature outputs in declaration order.
-  (func $produce (param $v i32) (local $i i32)
+  (func $produce (param $t i32) (param $v i32) (local $i i32)
     (loop $more
       (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $v)))
         (then
-          (call $push (call $param-type (local.get $v) (local.get $i)))
+          (call $push (local.get $t) (call $param-type (local.get $v) (local.get $i)))
           (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more)))))
 
   ;; Load and store value types, indexed by opcode from 0x28.
@@ -2101,16 +2159,16 @@
         (if (i32.eq (local.get $op) (i32.const 17))
           (then (call $pop (i32.const 127) (local.get $t)) (local.set $sig (local.get $i)))
           (else (local.set $sig (call $signature (local.get $i)))))
-        (call $consume (local.get $sig) (local.get $t))
-        (call $produce (call $results (local.get $sig))) (return)))
+        (call $consume (i32.eq (local.get $op) (i32.const 16)) (local.get $sig) (local.get $t))
+        (call $produce (local.get $t) (call $results (local.get $sig))) (return)))
     (if (call $range (local.get $op) (i32.const 12) (i32.const 13))
       (then
         (if (i32.eq (local.get $op) (i32.const 13)) (then (call $pop (i32.const 127) (local.get $t))))
         (local.set $a (call $branch-type (local.get $i)))
-        (call $consume (local.get $a) (local.get $t))
+        (call $consume (i32.const 0) (local.get $a) (local.get $t))
         ;; A conditional branch leaves its argument on the fall-through path.
-        (if (i32.eq (local.get $op) (i32.const 13)) (then (call $produce (local.get $a)) (return)))))
-    (if (i32.eq (local.get $op) (i32.const 15)) (then (call $consume (global.get $result) (local.get $t))))
+        (if (i32.eq (local.get $op) (i32.const 13)) (then (call $produce (local.get $t) (local.get $a)) (return)))))
+    (if (i32.eq (local.get $op) (i32.const 15)) (then (call $consume (i32.const 0) (global.get $result) (local.get $t))))
     (if (i32.or (i32.eqz (local.get $op)) (i32.or (i32.eq (local.get $op) (i32.const 12))
           (i32.eq (local.get $op) (i32.const 15))))
       (then (global.set $dead (i32.const 1)) (global.set $sp (global.get $floor)) (return)))
@@ -2124,11 +2182,11 @@
         (if (i32.eq (local.get $a) (i32.const 1)) (then (local.set $a (local.get $b))))
         (call $check (i32.or (i32.eq (local.get $b) (i32.const 1))
             (i32.eq (local.get $a) (local.get $b))) (i32.const 6300) (local.get $t))
-        (call $push (local.get $a)) (return)))
+        (call $push (local.get $t) (local.get $a)) (return)))
     (if (call $range (local.get $op) (i32.const 63) (i32.const 64))
       (then
         (if (i32.eq (local.get $op) (i32.const 64)) (then (call $pop (i32.const 127) (local.get $t))))
-        (call $push (i32.const 127)) (return)))
+        (call $push (local.get $t) (i32.const 127)) (return)))
     (if (call $range (local.get $op) (i32.const 32) (i32.const 36))
       (then
         (local.set $a (i32.const 3211264))
@@ -2139,7 +2197,7 @@
             (local.set $a (i32.const 3178496)) (local.set $op (i32.sub (local.get $op) (i32.const 3)))))
         (local.set $a (i32.load offset=4 (call $slot (local.get $a) (local.get $i))))
         (if (i32.ne (local.get $op) (i32.const 32)) (then (call $pop (local.get $a) (local.get $t))))
-        (if (i32.ne (local.get $op) (i32.const 33)) (then (call $push (local.get $a))))
+        (if (i32.ne (local.get $op) (i32.const 33)) (then (call $push (local.get $t) (local.get $a))))
         (return)))
     (if (i32.or (i32.eq (local.get $op) (i32.const 206)) (i32.eq (local.get $op) (i32.const 210)))
       (then (return)))
@@ -2151,15 +2209,15 @@
         (local.set $a (i32.load8_u offset=37000 (local.get $op)))
         (if (i32.ge_u (local.get $op) (i32.const 54)) (then (call $pop (local.get $a) (local.get $t))))
         (call $pop (i32.const 127) (local.get $t))
-        (if (i32.lt_u (local.get $op) (i32.const 54)) (then (call $push (local.get $a))))
+        (if (i32.lt_u (local.get $op) (i32.const 54)) (then (call $push (local.get $t) (local.get $a))))
         (return)))
     (if (call $range (local.get $op) (i32.const 65) (i32.const 68))
-      (then (call $push (i32.sub (i32.const 192) (local.get $op))) (return)))
+      (then (call $push (local.get $t) (i32.sub (i32.const 192) (local.get $op))) (return)))
     (local.set $a (i32.add (i32.const 36000) (i32.mul (local.get $op) (i32.const 3))))
     (call $pop (i32.load8_u (local.get $a)) (local.get $t))
     (if (i32.eq (i32.load8_u offset=1 (local.get $a)) (i32.const 2))
       (then (call $pop (i32.load8_u (local.get $a)) (local.get $t))))
-    (call $push (i32.load8_u offset=2 (local.get $a))))
+    (call $push (local.get $t) (i32.load8_u offset=2 (local.get $a))))
 
   (data (i32.const 5710) "end\00")
 
@@ -2183,14 +2241,14 @@
   (func $seq (param $t i32) (call $finish (call $sequence (local.get $t))))
 
   ;; Signatures for nested control instructions and indirect calls live in
-  ;; the unused space before section 1. Folded operands may nest before
+  ;; the old byte stack at 3801088. Folded operands may nest before
   ;; the enclosing label becomes visible, so track this depth separately.
   (global $frames (mut i32) (i32.const 0))
   ;; Reserve a bounded control frame for a nested construct.
   (func $frame (result i32)
     (call $limit (global.get $frames) (i32.const 127))
     (global.set $frames (i32.add (global.get $frames) (i32.const 1)))
-    (i32.add (i32.const 4194304) (i32.mul (global.get $frames) (i32.const 128))))
+    (i32.add (i32.const 3801088) (i32.mul (global.get $frames) (i32.const 128))))
   ;; Release the innermost active control frame.
   (func $unframe (global.set $frames (i32.sub (global.get $frames) (i32.const 1))))
 
@@ -2201,9 +2259,9 @@
     (local.set $dead (global.get $dead))
     (global.set $floor (global.get $sp))
     (global.set $dead (i32.const 0))
-    (call $produce (local.get $sig))
+    (call $produce (local.get $t) (local.get $sig))
     (local.set $t (call $sequence (local.get $t)))
-    (call $consume (call $results (local.get $sig)) (local.get $t))
+    (call $consume (i32.const 0) (call $results (local.get $sig)) (local.get $t))
     (call $require (i32.eq (global.get $sp) (global.get $floor)) (local.get $t))
     (global.set $dead (local.get $dead))
     (global.set $floor (local.get $old))
@@ -2253,7 +2311,7 @@
                 (br $condition)))))
         (call $probe (i32.sub (local.get $label) (i32.const 16)))
         (call $pop (i32.const 127) (local.get $p))))
-    (call $consume (local.get $sig) (local.get $p))
+    (call $consume (i32.const 0) (local.get $sig) (local.get $p))
     (global.set $depth (call $bind (i32.const 3244032) (global.get $depth) (local.get $label)
         (select (local.get $sig) (local.get $out) (i32.eq (local.get $op) (i32.const 3)))))
     (call $generated (local.get $t) (local.get $op)) (call $block-type (local.get $sig))
@@ -2281,7 +2339,7 @@
       (then
         (call $require (call $is (local.get $p) (i32.const 5710)) (local.get $p))
         (local.set $p (call $after-marker (local.get $p) (local.get $label)))))
-    (call $produce (local.get $out))
+    (call $produce (local.get $t) (local.get $out))
     (global.set $depth (i32.sub (global.get $depth) (i32.const 1)))
     (call $byte (i32.const 11))
     (call $unframe)
@@ -2890,7 +2948,7 @@
     (local.set $mark (call $reserve (i32.const 5)))
     (local.set $p (call $bindings (local.get $p) (local.get $argc)))
     (call $seq (local.get $p))
-    (call $consume (global.get $result) (local.get $t))
+    (call $consume (i32.const 0) (global.get $result) (local.get $t))
     (call $require (i32.eqz (global.get $sp)) (local.get $t))
     (call $byte (i32.const 11))
     (call $patch (local.get $mark)))

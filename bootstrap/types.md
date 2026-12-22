@@ -2,6 +2,8 @@
 
 Use the local CLI or the self-hosted compiler for the [MVP 4 features](https://wattlang.site/docs/mvp). Both run the same [checker](compiler.watt). The browser Playground uses a pinned compiler.
 
+For direct calls, a type mismatch names the target and argument, starting at 1. The byte offset points to the instruction that produced the value. For example, `$axis argument 2 expected $Heading, got $Vertical` identifies the second argument even when both types use `f64`. A single instruction can produce several arguments, so they can share a byte offset.
+
 From the repository root, build the CLI and run these examples.
 
 ```sh

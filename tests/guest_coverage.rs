@@ -572,6 +572,12 @@ fn compiler_source_lines() -> Result<()> {
     run("(module)", &[], 2, Host::ReturningExit)?;
     run("(module (invalid))", &build, 2, Host::ReturningExit)?;
     run("(module (func (result invalid)))", &build, 2, Host::Normal)?;
+    for input in [
+        "(module (distinct $T i32) (func $f (param $T)) (func i32.const 1 call $f))",
+        "(module (memory 1) (record $R (field $x i32)) (func $f (param i32)) (func (with-object $r $R 64 4 (call $f (readonly $R (object.at $r 0))))))",
+    ] {
+        run(input, &build, 2, Host::Normal)?;
+    }
     run("(module (func unknown))", &build, 2, Host::Normal)?;
     run(
         r#"(module (func global.get $"missing\0aname" drop))"#,
