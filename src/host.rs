@@ -692,7 +692,12 @@ fn execute(
     }
     if args.first().is_some_and(|arg| arg == "lint") {
         if let Some(setting) = instance.get_global(&mut store, "watt_lint_diagnostics") {
-            setting.set(&mut store, wasmtime::Val::I32(lint_limit()? as i32))?;
+            let ty = setting.ty(&store);
+            if ty.mutability() == wasmtime::Mutability::Var
+                && matches!(ty.content(), wasmtime::ValType::I32)
+            {
+                setting.set(&mut store, wasmtime::Val::I32(lint_limit()? as i32))?;
+            }
         }
     }
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;

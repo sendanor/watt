@@ -83,7 +83,7 @@ lint main.watt --external docs.watt --strict
 lint main.watt --external docs.watt --format json
 ```
 
-By default, `doc` prints Markdown and `lint` prints warnings. Both support `--format tasks` and `--json`. Both files resolve from the shell's working directory. The compiler validates the implementation. The documentation file only needs declarations. Use `--strict` to fail on warnings while keeping the report. Style checks use local comments only.
+By default, `doc` prints Markdown and `lint` prints warnings. Both support `--format tasks` and `--json`. Both files resolve from the shell's working directory. The compiler validates the implementation. The documentation file only needs declarations. Use `--strict` to fail on warnings while keeping the report. Style checks use local comments only and support text and JSON output. With an external file, the lint limit keeps the first warnings in report order. Implementation warnings precede conflicts, followed by warnings from the external declarations.
 
 The report keeps the implementation revision, executable fields and inline documentation. A new documentation field carries the external filename and span. Matching values and types appear once. Conflicts preserve the first value and report both locations. The tasks array retains tasks from both files, including conflicting tags.
 

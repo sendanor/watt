@@ -1196,8 +1196,18 @@
   (global $ty (mut i32) (i32.const 0))
   (global $ty_end (mut i32) (i32.const 0))
 
+  ;; While staging the stub, each record starts with its exclusive end.
+  ;; A sentinel before the field table handles an empty warning list.
+  (global $stub_report_end (mut i32) (i32.const 0))
+  (global $stub_link (mut i32) (i32.const 0))
+
   ;; Start a warning at the documented name or tag.
   (func $doc_warning (param $p i32) (param $message i32)
+    (if (global.get $stub_link)
+      (then
+        (i32.store (global.get $stub_link) (global.get $write_at))
+        (global.set $stub_link (global.get $write_at))
+        (call $raw (i32.const 60120) (i32.const 4))))
     (if (global.get $json) (then (call $tag_json (local.get $p) (local.get $message)) (return)))
     (call $warn (global.get $row) (i32.const 4900))
     (call $column (local.get $p))
@@ -1454,6 +1464,25 @@
           (local.set $p (call $next (local.get $p)))
           (br $more)))))
 
+  ;; Compact complete records in place after implementation and conflict
+  ;; warnings have consumed their share. Keep task offsets unchanged.
+  (func $stub_limit (result i32) (local $p i32) (local $end i32) (local $next i32) (local $size i32)
+    (local.set $p (global.get $ext_end))
+    (local.set $end (local.get $p))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (global.get $ext_tasks))
+        (then
+          (local.set $next (i32.load (local.get $p)))
+          (local.set $p (i32.add (local.get $p) (i32.const 4)))
+          (local.set $size (i32.sub (local.get $next) (local.get $p)))
+          (if (i32.eqz (call $omit))
+            (then
+              (memory.copy (local.get $end) (local.get $p) (local.get $size))
+              (local.set $end (i32.add (local.get $end) (local.get $size)))))
+          (local.set $p (local.get $next))
+          (br $more))))
+    local.get $end)
+
   ;; Text mode emits Markdown or tasks before the warnings.
   (func $documentation
     (if (i32.eqz (global.get $external)) (then (call $collect)))
@@ -1466,7 +1495,7 @@
     (if (global.get $text_merge)
       (then
         (call $merge_docs (i32.const 1))
-        (call $text (global.get $ext_end) (global.get $ext_tasks))
+        (call $text (global.get $ext_end) (call $stub_limit))
         (global.set $warnings (i32.add (global.get $warnings) (global.get $ext_warnings))))))
 
   ;; Push or pop one form and keep comments out of the instruction stream.
@@ -2695,10 +2724,11 @@
     (if (global.get $external)
       (then
         (call $merge_docs (i32.const 1))
-        (if (i32.ne (global.get $ext_end) (global.get $ext_tasks))
+        (global.set $stub_report_end (call $stub_limit))
+        (if (i32.ne (global.get $ext_end) (global.get $stub_report_end))
           (then
             (if (global.get $warnings) (then (call $put (i32.const 55069))))
-            (call $copy_part (global.get $ext_end) (global.get $ext_tasks))
+            (call $copy_part (global.get $ext_end) (global.get $stub_report_end))
             (global.set $warnings (i32.add (global.get $warnings) (i32.const 1)))))))
     (if (i32.eqz (global.get $doc)) (then (call $lint)))
     (if (global.get $failure) (then (call $invalid_source)))
@@ -3491,6 +3521,8 @@
   ;; Save the external fields and file-level messages before the parser
   ;; arena is reused. Relative spans now refer to the correct input.
   (func $save_external (local $s i32)
+    (global.set $stub_link (global.get $write_at))
+    (call $raw (i32.const 60120) (i32.const 4))
     (global.set $ext_begin (global.get $write_at))
     (local.set $s (global.get $slots))
     (loop $more
@@ -3505,6 +3537,9 @@
     (global.set $buffer_text (global.get $text_merge))
     (global.set $json (i32.eqz (global.get $text_merge)))
     (call $document_symbols (i32.const 1))
+    (i32.store (global.get $stub_link) (global.get $write_at))
+    (global.set $stub_link (i32.const 0))
+    (global.set $shown (i32.const 0))
     (global.set $ext_tasks (global.get $write_at))
     (global.set $fields (i32.const 0))
     (call $all_tasks)
