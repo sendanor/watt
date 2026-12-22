@@ -15,8 +15,9 @@ command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
 export CARGO_TARGET_DIR="$PWD/target"
 out="$CARGO_TARGET_DIR/coverage"
 mkdir -p "$out"
-work=$(mktemp -d "$out/run.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_testdir "$out/run.XXXXXXXX"
+work=$watt_tmp
 
 if ! WATT_COVERAGE_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/coverage.sh" \
     LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \

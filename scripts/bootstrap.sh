@@ -4,8 +4,9 @@ set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
 mkdir -p target
-work=$(mktemp -d target/bootstrap.XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_testdir target/bootstrap.XXXXXXXX
+work=$watt_tmp
 cp bootstrap/compiler.watt examples/hello.wat examples/hello-wasi.wat examples/bytes.watt examples/square/* "$work/"
 printf '%s\n' '(module (func (result i32) i64.const 42))' > "$work/type-error.watt"
 printf '%s\n' '(module (func (call $missing)))' > "$work/undefined.watt"

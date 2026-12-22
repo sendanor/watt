@@ -56,6 +56,8 @@ Only the host operator moves reviewed changes into tracked files and runs reposi
 
 The workspace and ticket scripts create a private directory under `TMPDIR` (default `/tmp`). Their child tools inherit that directory. The scripts remove it on success, failure, HUP, INT or TERM. The stdio MCP server cancels pending work on these signals so the request can release its own files. Your ticket worktree and development disk persist.
 
+The bootstrap, compatibility, disk, environment, coverage and Studio checks use private build directories under `target`. They also clean up on exit and on HUP, INT or TERM. Where `flock` is available, the next run of the same check removes abandoned directories with its ownership marker and a free lock. This recovery step skips unmarked directories, active runs and shared temporary directories.
+
 A forced kill or power loss can leave temporary files behind. Check that the run has stopped and identify its scratch directory before deleting anything. A `.wasm` file may be a saved program or part of a dependency.
 
 ### Compare two tickets

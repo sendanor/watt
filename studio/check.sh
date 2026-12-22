@@ -6,8 +6,9 @@ export CARGO_TARGET_DIR="$PWD/target/studio-runtime"
 manifest=studio/runtime/Cargo.toml
 cargo fmt --manifest-path "$manifest" --check
 cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
-work=$(mktemp -d "$CARGO_TARGET_DIR/test.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_testdir "$CARGO_TARGET_DIR/test.XXXXXXXX"
+work=$watt_tmp
 WATT_COVERAGE_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/coverage.sh" \
     LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \
     cargo test --locked --manifest-path "$manifest" >"$work/log" 2>&1 || { cat "$work/log"; exit 1; }

@@ -25,6 +25,46 @@ test "$status" = 143
 test "$(ls -A 'temp files')" = keep.wasm
 test "$(cat 'temp files/keep.wasm')" = keep
 echo 'PASS interrupted workspace cleanup'
+# The environment check also owns a build directory outside TMPDIR.
+# Use a private checkout skeleton so a sibling run cannot affect the count.
+mkdir -p fixture/scripts fixture/target
+cp "$root/scripts/environment.sh" "$root/scripts/scratch.sh" fixture/scripts/
+cat > stop-build <<'HOST'
+#!/bin/sh
+set -eu
+test "$3" = -o
+printf 'partial' > "$4"
+kill -TERM "$PPID"
+HOST
+chmod +x stop-build
+status=0
+WATT_SEED= WATT="$PWD/stop-build" fixture/scripts/environment.sh || status=$?
+test "$status" = 143
+test -z "$(ls -A fixture/target)"
+echo 'PASS interrupted environment cleanup'
+if command -v flock >/dev/null 2>&1; then
+    # Simulate a process that cannot execute an EXIT trap. A live test
+    # with the same prefix and unmarked siblings must both survive.
+    mkdir fixture/target/run.abcdefgh
+    (
+        watt_testdir fixture/target/run.XXXXXXXX
+        printf 'partial' > "$watt_tmp/partial.wasm"
+        echo "$watt_tmp" > fixture/stale
+        trap - EXIT
+    )
+    (
+        watt_testdir fixture/target/run.XXXXXXXX
+        test ! -e "$(cat fixture/stale)"
+        echo "$watt_tmp" > fixture/live
+        (
+            watt_testdir fixture/target/run.XXXXXXXX
+            test -d "$(cat fixture/live)"
+            test -d fixture/target/run.abcdefgh
+        )
+    )
+    test ! -e "$(cat fixture/live)"
+    echo 'PASS abandoned test cleanup and live sibling protection'
+fi
 git init -q base
 cp -R "$root/bootstrap" "$root/examples" "$root/scripts" base/
 git -C base add bootstrap examples scripts

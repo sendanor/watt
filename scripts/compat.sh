@@ -4,8 +4,9 @@ set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
 mkdir -p target
-work=$(mktemp -d target/compat.XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_testdir target/compat.XXXXXXXX
+work=$watt_tmp
 cp examples/compat/* examples/types/* bootstrap/compiler.watt "$work/"
 node scripts/scalars.cjs > "$work/scalars.wat"
 echo "Reference assembler: WABT $(wat2wasm --version)"

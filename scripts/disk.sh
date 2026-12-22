@@ -4,8 +4,9 @@ set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
 mkdir -p target
-work=$(mktemp -d target/disk.XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_testdir target/disk.XXXXXXXX
+work=$watt_tmp
 img=$work/workspace.wdisk
 "$watt" build bootstrap/compiler.watt -o "$work/c1.wasm"
 "$watt" disk create "$img" "$work/c1.wasm" bootstrap/compiler.watt \

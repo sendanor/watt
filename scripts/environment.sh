@@ -5,8 +5,9 @@ set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
 mkdir -p target
-work=$(mktemp -d "$PWD/target/environment.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+. ./scripts/scratch.sh
+watt_testdir "$PWD/target/environment.XXXXXXXX"
+work=$watt_tmp
 if [ -n "${WATT_SEED:-}" ]; then
     cp "$WATT_SEED" "$work/seed.wasm"
 else
