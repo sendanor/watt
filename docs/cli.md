@@ -53,6 +53,7 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 ## Use the output in a script
 
 - Read results from stdout and diagnostics from stderr. WATT adds no terminal color codes. Program output and raw files may contain arbitrary bytes.
+- In the native CLI, a reader closing the stdout pipe early (for example, `head`) ends output quietly with status 0. Other stdout write or flush failures return 2. A closed diagnostic stream alone leaves the command status unchanged.
 - `disk list` prints one full guest path per line. With `--json` it prints an array of the same strings sorted by path in UTF-8 byte order. A listed path works with `disk cat` and `disk put`.
 - `disk snapshot` returns JSON with a string `revision` and an array `files` of relative path and source text pairs. It includes WAT and WATT source. Keep snapshots private.
 - Exit 0 means success. Exit 1 indicates a negative result such as a formatting difference, failed test or missed coverage limit. Exit 2 indicates incorrect usage, setup or execution failure. WASI returns the command's own status.

@@ -159,6 +159,6 @@ pub(super) fn lsp(disk: &Disk) -> Result<u32> {
         scope,
         crate::host::lsp_limits()?,
         std::io::stdin().lock(),
-        std::io::stdout().lock(),
+        crate::output::Stdout,
     )
 }

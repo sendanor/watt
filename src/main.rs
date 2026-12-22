@@ -1,5 +1,20 @@
 #![forbid(unsafe_code)]
 
+// The standard printing macros panic on a closed stream. Route CLI text
+// through the same checked writer as raw output and protocol replies.
+macro_rules! print {
+    ($($arg:tt)*) => { crate::output::print(format_args!($($arg)*)) };
+}
+macro_rules! println {
+    ($($arg:tt)*) => { print!("{}\n", format_args!($($arg)*)) };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod compiler;
 mod disk;
 mod disk_wasi;
@@ -7,6 +22,7 @@ mod help;
 mod host;
 mod library;
 mod measure;
+mod output;
 mod proof;
 mod source;
 mod suite;
@@ -411,7 +427,7 @@ fn main() -> ExitCode {
                 .context("expected UTF-8 command arguments")
         })
         .collect::<Result<Vec<_>>>();
-    match parsed.and_then(cli) {
+    match output::finish(parsed.and_then(cli)) {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
             eprintln!("error: {error:#}");

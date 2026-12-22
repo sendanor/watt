@@ -367,7 +367,7 @@ fn frame_size(
 
 pub(super) fn session(command: &str) -> Result<u8> {
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let mut output = crate::output::Stdout;
     let mut editor = Editor::default();
     let mut line = String::new();
     loop {

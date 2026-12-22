@@ -625,7 +625,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             let disk = Disk::open(Path::new(path))?;
             let files = disk.snapshot_sources()?;
             let snapshot = serde_json::json!({"revision": disk.revision()?, "files":files});
-            serde_json::to_writer(io::stdout().lock(), &snapshot).context("write disk snapshot")
+            serde_json::to_writer(crate::output::Stdout, &snapshot).context("write disk snapshot")
         }
         [op, path, name, file, options @ ..] if op == "put" => {
             ensure!(!file.starts_with("--"), "missing host file before {file}");
@@ -682,7 +682,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             Ok(())
         }
         [op, path, name] if op == "cat" => {
-            io::stdout().write_all(Disk::open(Path::new(path))?.get(name)?)?;
+            crate::output::Stdout.write_all(Disk::open(Path::new(path))?.get(name)?)?;
             Ok(())
         }
         _ => bail!("expected disk create, put, list, snapshot or cat (see watt disk --help)"),

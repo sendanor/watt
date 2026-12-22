@@ -2,7 +2,7 @@
 //! single source, no stdin and a private stdout until all checks pass.
 use super::{compile_private, execute, resolve, Disk, Mount, Role, Workspace};
 use anyhow::{ensure, Result};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
 fn select(selection: &str) -> Result<Vec<(&str, &str)>> {
@@ -158,6 +158,6 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
         )?;
         return Ok(status.into());
     }
-    io::stdout().write_all(&parts)?;
+    crate::output::Stdout.write_all(&parts)?;
     Ok(0)
 }

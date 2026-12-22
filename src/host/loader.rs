@@ -552,7 +552,7 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
             mount.disk.insert(&path, candidate.into_bytes())?;
         }
     }
-    std::io::stdout().write_all(&record[end + 1..])?;
+    crate::output::Stdout.write_all(&record[end + 1..])?;
     Ok(0)
 }
 
@@ -594,7 +594,7 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
             String::from_utf8_lossy(&diagnostic).escape_default()
         );
     }
-    std::io::stdout().write_all(if format.is_empty() { text } else { report })?;
+    crate::output::Stdout.write_all(if format.is_empty() { text } else { report })?;
     Ok(0)
 }
 

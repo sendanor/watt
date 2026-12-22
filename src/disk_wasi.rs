@@ -152,11 +152,11 @@ impl Mount {
                 },
                 (1, WRITE) => match &mut self.capture {
                     Some(bytes) => bytes.write(buf),
-                    None => io::stdout().write(buf),
+                    None => crate::output::Stdout.write(buf),
                 },
                 (2, WRITE) => match &mut self.diagnostics {
                     Some(bytes) => bytes.write(buf),
-                    None => io::stderr().write(buf),
+                    None => io::stderr().write(buf).or(Ok::<_, io::Error>(buf.len())),
                 },
                 _ => return Err(BADF),
             }
