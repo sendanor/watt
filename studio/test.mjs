@@ -759,6 +759,26 @@ test("compiler reports the first source byte and token beyond its shared arenas"
     /case\.watt: compiler: scan needs at least 131070 tokens \(limit 131069\) near byte 524271/);
 });
 
+test("compiler report growth keeps WASI output handles and digest bytes intact", () => {
+  const cases = Array.from({length: 800}, (_, i) =>
+    `(test $${i}_${"x".repeat(145)} (args 1) (expect 1))`).join("\n");
+  const source = `(module (func (export "id") (param i32) (result i32) ${cases} local.get 0))`;
+  const files = {"case.watt": source};
+  const outputs = ["suite.wasm", "module.wasm", "report.json"];
+  const {writes} = executeWasi(modules.compiler, [
+    "compiler.wasm", "test", "--emit-wasm", "case.watt", "-o", outputs[0],
+    "--module", outputs[1], "--report", outputs[2],
+  ], files, "", undefined, {outputs});
+  const raw = writes.get("report.json");
+  assert.ok(raw.length > 5 * 65536);
+  const report = JSON.parse(new TextDecoder().decode(raw));
+  assert.equal(report.tests.length, 800);
+  const hash = data => createHash("sha256").update(data).digest("hex");
+  assert.equal(report.suite_sha256, hash(writes.get("suite.wasm")));
+  assert.equal(report.implementation_sha256, hash(writes.get("module.wasm")));
+  assert.deepEqual(writes.get("module.wasm"), compile(modules.compiler, files, "case.watt"));
+});
+
 test("lookup hints cannot override active names, duplicate checks or shadowed labels", () => {
   // Aa and BB hash to the same bucket. The dependency caches Aa in slot
   // one, which belongs to BB in the entry module after alias rebinding.

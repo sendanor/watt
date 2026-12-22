@@ -96,7 +96,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
     const decoder = new TextDecoder();
     return output.map((bytes) => decoder.decode(bytes, { stream: true })).join("") + decoder.decode();
   }
-  const instance = new WebAssembly.Instance(module, {
+  const imports = {
     watt_host_v1: {
       launch(mode, count, table) {
         const args = [];
@@ -122,9 +122,22 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
         return bytes.length;
       },
     },
-  });
-  memory = new Uint8Array(instance.exports.memory.buffer);
-  view = new DataView(memory.buffer);
+  };
+  // memory.grow detaches previous views. Refresh at the import boundary
+  // before reading pointers, including paths and iovecs in the old pages.
+  for (const namespace of Object.values(imports)) {
+    for (const [name, invoke] of Object.entries(namespace)) {
+      namespace[name] = (...args) => {
+        const buffer = instance.exports.memory.buffer;
+        if (memory?.buffer !== buffer) {
+          memory = new Uint8Array(buffer);
+          view = new DataView(buffer);
+        }
+        return invoke(...args);
+      };
+    }
+  }
+  const instance = new WebAssembly.Instance(module, imports);
   try {
     instance.exports._start();
   } catch (e) {
