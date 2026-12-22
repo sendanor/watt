@@ -133,3 +133,26 @@ The guest writes `generator` as `watt-guest/1`. Its `id` holds the Wasm export. 
 The [MVP 5 tools](source-tools.md) include a WATT macro and pipeline expander in the virtual shell and Studio. Both hosts check the expanded module with the guest compiler. The guest emits source maps for fused and staged pipelines and annotates generated helper errors when a compiler byte location is available. C0 expands macro calls and pipelines before compilation. Give C3 the output of `watt expand` for these forms. Both compilers accept ordinary documentation comments and can build [a WATT source editor](../examples/source/edit.watt).
 
 The compatibility script builds the expanded macro and both pipeline variants with C0 and C3. It also removes the inline test lines from the fixtures and assembles those programs with WABT. All three builds must return the same values. A C3-built editor then changes one operand in a copy of [main.wat](../examples/source/main.wat). WABT assembles the result and the host checks that it returns 4.
+
+## Guest import identities
+
+Run `bound SOURCE -o COPY.wasm` in the guest compiler on a snapshot
+containing only selected sources. Validate the output as Wasm before
+reading the final custom section. The bytes preceding that section match
+a normal build. The analysis copy never replaces the production module.
+
+The custom section name is `watt.bind.v1`. Its payload holds zero or more
+records in entry declaration order, followed by a four-byte trailer.
+All integers are little-endian u32. A record contains the zero-based byte
+offset of the opening parenthesis of the entry's `import-source`, the
+zero-based function ordinal among definitions in the linked library,
+the UTF-8 byte length of its normalized workspace path and the path bytes.
+The trailer counts the entire section payload including the one-byte
+name length, the 12-byte name and the trailer itself.
+
+Compare the path and ordinal together within one immutable selection.
+Export aliases of one definition share both. Two definitions with the same
+body retain separate ordinals. Type-only imports and re-exports of functions
+from earlier dependencies supply no record. Treat missing evidence as
+unresolved. Invalid signatures, impure dependencies and cycles fail during
+linking. See `scripts/check-library-bindings.mjs` for executable examples.

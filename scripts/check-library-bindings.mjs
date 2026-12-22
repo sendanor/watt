@@ -21,7 +21,7 @@ const probe = `(module
   (export "second" (func 1))
   (export "third" (func $third)))`
 
-function compile(name, source, entry, status) {
+function compile(name, source, entry, status, command = "bound") {
   put("lib.watt", source)
   put("probe.watt", entry)
   const output = name + ".wasm"
@@ -30,7 +30,7 @@ function compile(name, source, entry, status) {
   let actual
   try {
     const wasi = new WASI({
-      version: "preview1", args: ["compiler", "build", "probe.watt", "-o", output],
+      version: "preview1", args: ["compiler", command, "probe.watt", "-o", output],
       preopens: { "/home": root }, returnOnExit: true, stderr,
     })
     actual = wasi.start(new WebAssembly.Instance(compiler, wasi.getImportObject()))
@@ -43,7 +43,25 @@ function compile(name, source, entry, status) {
 
 try {
   put("leaf.watt", '(module (func (export "value") (result i32) i32.const 5))')
-  compile("valid", library, probe, 0)
+  compile("valid", library, probe, 0, "build")
+  compile("analysis", library, probe, 0)
+  const analysis = readFileSync(join(root, "analysis.wasm"))
+  const binary = readFileSync(join(root, "valid.wasm"))
+  assert.deepEqual(analysis.subarray(0, binary.length), binary)
+  const sections = WebAssembly.Module.customSections(new WebAssembly.Module(analysis), "watt.bind.v1")
+  assert.equal(sections.length, 1)
+  const data = Buffer.from(sections[0])
+  assert.equal(data.readUInt32LE(data.length - 4), data.length + 13)
+  let pos = 0
+  for (const [site, ordinal] of [...probe.matchAll(/\(import-source/g)].map((m, i) => [m.index, i === 2 ? 1 : 0])) {
+    assert.equal(data.readUInt32LE(pos), site)
+    assert.equal(data.readUInt32LE(pos + 4), ordinal)
+    const size = data.readUInt32LE(pos + 8)
+    pos += 12
+    assert.equal(data.toString("utf8", pos, pos + size), "lib.watt")
+    pos += size
+  }
+  assert.equal(pos, data.length - 4)
   const result = new WebAssembly.Module(readFileSync(join(root, "valid.wasm")))
   assert.deepEqual(WebAssembly.Module.imports(result), [])
   const { first, second, third } = new WebAssembly.Instance(result).exports
@@ -51,6 +69,10 @@ try {
   assert.deepEqual([first(), second(), third()], [5, 5, 5])
   assert.equal(first, second)
   assert.notEqual(first, third)
+  compile("reexport", library.replace('(export "alias" (func $a))', '(export "alias" (func $get))'), probe, 0)
+  const indirect = new WebAssembly.Module(readFileSync(join(root, "reexport.wasm")))
+  const records = Buffer.from(WebAssembly.Module.customSections(indirect, "watt.bind.v1")[0])
+  assert.deepEqual(records, Buffer.concat([data.subarray(0, 20), data.subarray(40, 60), Buffer.from([57, 0, 0, 0])]))
   compile("signature", library, probe.replace("i32", "i64"), 2)
   compile("state", library.replace("(module", "(module (memory 1)"), probe, 2)
   compile("cycle", library.replace("leaf.watt", "lib.watt"), probe, 2)

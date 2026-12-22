@@ -3726,6 +3726,45 @@
     (global.set $exports (i32.add (global.get $exports) (i32.const 8)))
     (i32.store offset=8 (global.get $owner) (i32.add (local.get $n) (i32.const 1))))
 
+  ;; Bound builds use the idle map column arena. Every 12-byte record
+  ;; requires at least three input tokens, each with a four-byte column.
+  ;; The final 12 bytes of each 544-byte module slot follow its path.
+  (data (i32.const 7490) "bound\00")
+  (data (i32.const 7720) "\0cwatt.bind.v1")
+  (global $bound (mut i32) (i32.const 0))
+  (global $binding-end (mut i32) (i32.const 13172736))
+
+  ;; Only local definitions have an ordinal relative to this library.
+  ;; An earlier target belongs to a re-export and needs its own origin.
+  (func $binding-site (param $t i32) (param $m i32) (param $index i32)
+    (local $base i32) (local $p i32)
+    (local.set $base (i32.load offset=532 (local.get $m)))
+    (if (i32.lt_u (local.get $index) (local.get $base)) (then (return)))
+    (local.set $p (global.get $binding-end))
+    (i32.store (local.get $p) (i32.sub (i32.load (local.get $t)) (i32.load offset=12 (global.get $source))))
+    (i32.store offset=4 (local.get $p) (i32.sub (local.get $index) (local.get $base)))
+    (i32.store offset=8 (local.get $p) (call $head (local.get $m)))
+    (global.set $binding-end (i32.add (local.get $p) (i32.const 12))))
+
+  ;; Publish import byte, library-local ordinal and length-prefixed path.
+  ;; The trailing payload size allows a reader to locate the final section.
+  (func $binding-section (local $mark i32) (local $p i32) (local $path i32)
+    (call $byte (i32.const 0))
+    (local.set $mark (call $reserve (i32.const 5)))
+    (call $copy (i32.const 7720) (i32.const 13))
+    (local.set $p (i32.const 13172736))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eq (local.get $p) (global.get $binding-end)))
+        (call $copy (local.get $p) (i32.const 8))
+        (local.set $path (i32.load offset=8 (local.get $p)))
+        (i32.store (call $reserve (i32.const 4)) (call $len (local.get $path)))
+        (call $text (local.get $path))
+        (local.set $p (i32.add (local.get $p) (i32.const 12)))
+        (br $more)))
+    (i32.store (call $reserve (i32.const 4)) (i32.sub (call $pos) (i32.add (local.get $mark) (i32.const 5))))
+    (call $patch (local.get $mark)))
+
   ;; Match an imported name and signature to a linked library export.
   (func $reference (param $t i32)
     (local $m i32) (local $base i32) (local $name i32) (local $f i32)
@@ -3747,6 +3786,8 @@
     (local.set $sig (i32.const 7600000))
     (call $finish (call $use-signature (call $after-name (call $first (local.get $f))) (local.get $sig)))
     (call $check-signature (local.get $sig) (call $signature (local.get $i)) (local.get $f))
+    (if (i32.and (global.get $bound) (i32.eq (global.get $source) (i32.const 7400000)))
+      (then (call $binding-site (local.get $t) (local.get $m) (local.get $i))))
     (call $alias (local.get $f) (local.get $i)))
 
   ;; Explicit types are scoped to their source module. Slots point at
@@ -3987,6 +4028,7 @@
     (global.set $names (i32.const 0))
     (global.set $owner (i32.const 0))
     (local.set $start (global.get $functions))
+    (i32.store offset=532 (local.get $m) (local.get $start))
     (if (local.get $via)
       (then (global.set $owner (local.get $m)) (i32.store offset=4 (local.get $m) (global.get $exports)))
       (else (global.set $entry-index (local.get $start))))
@@ -4332,6 +4374,7 @@
       (then
         (call $assemble)
         (if (global.get $mapped) (then (call $location-section)))
+        (if (global.get $bound) (then (call $binding-section)))
         (if (global.get $test-target) (then (call $policy-section)))
         (local.set $size (i32.sub (call $pos) (global.get $binary)))))
     (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (global.get $cases-only)))
@@ -4421,6 +4464,8 @@
           (br_if $ok (global.get $test-target))
           (global.set $mapped (call $same (i32.load (i32.const 260)) (i32.const 7480)))
           (br_if $ok (global.get $mapped))
+          (global.set $bound (call $same (i32.load (i32.const 260)) (i32.const 7490)))
+          (br_if $ok (global.get $bound))
           (global.set $coverage (call $same (i32.load (i32.const 260)) (i32.const 6600)))
           (br_if $ok (i32.or (global.get $coverage) (call $same (i32.load (i32.const 260)) (i32.const 4096))))))
       (if (i32.and (i32.le_u (i32.sub (local.get $argc) (i32.const 6)) (i32.const 6))

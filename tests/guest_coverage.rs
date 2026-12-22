@@ -751,6 +751,21 @@ fn compiler_source_lines() -> Result<()> {
         (import-source "lib/add.watt" "add" (func $add (param i32 i32) (result i32)))
         (func (export "main") (result i32) (test (args) (expect 8))
             i32.const 3 call $double i32.const 2 call $add))"#;
+    let bound = ["bound", "input.watt", "-o", "output.wasm"];
+    run(linked, &bound, 0, Host::Normal)?;
+    fs::write(
+        dir.0.join("lib/reexport.watt"),
+        r#"(module
+        (import-source "add.watt" "add" (func $sum (param i32 i32) (result i32)))
+        (export "add" (func $sum)))"#,
+    )?;
+    run(
+        r#"(module (import-source "lib/reexport.watt" "add"
+            (func $sum (param i32 i32) (result i32))))"#,
+        &bound,
+        0,
+        Host::Normal,
+    )?;
     run(linked, &build, 0, Host::Normal)?;
     run(linked, &cover, 0, Host::Normal)?;
     run(linked, &tests, 0, Host::Normal)?;
