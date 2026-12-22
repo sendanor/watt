@@ -32,3 +32,55 @@ test('require two distinct selected modules and valid inclusive ranges', () => {
         reject(JSON.stringify({findings: [{...issue, evidence: [{...a, ...change}, b]}]}));
     }
 });
+
+const {architecture} = require('../scripts/mcp/approval.cjs');
+
+test('bind approval to server, selected snapshot, analysis, prompt and provider before spending calls', async () => {
+    const config = {permissions:new Set(['architecture']), provider:'openai', disk:'project', calls:1};
+    const env = {WATT_MODEL:'fixture', WATT_OPENAI_API_KEY:'fake-key', WATT_OPENAI_BASE_URL:'http://localhost/v1'};
+    const paths = ['a.watt', 'b.watt'];
+    const signal = new AbortController().signal;
+    const entries = new Map([...sources, ['private.watt', 'fake-key']]);
+    let analysis = [], instructions = 'Review JSON', requests = 0;
+    const prepare = async selected => ({prompt:JSON.stringify(selected), instructions, analysis, omitted:[]});
+    const send = async (url, options) => {
+        requests++;
+        assert.equal(url, 'http://localhost/v1/responses');
+        assert.equal(options.redirect, 'error');
+        const body = JSON.parse(options.body);
+        assert.equal(body.store, false);
+        assert.deepEqual(JSON.parse(body.input), paths.map(path => [path, sources.get(path)]));
+        return Response.json({status:'completed', usage:{total_tokens:10}, output:[
+            {type:'message',role:'assistant',content:[{type:'output_text',text:'{"findings":[]}'}]},
+        ]});
+    };
+    const run = (args, grant = config, settings = env) =>
+        architecture(grant, entries, {paths, ...args}, prepare, signal, settings, {send});
+    const {revision:approve} = await run();
+    assert.equal((await run()).revision, approve);
+    await assert.rejects(run({}, {...config, permissions:new Set()}), /unavailable/);
+    await assert.rejects(run({}, config, {}), /destination/);
+    await assert.rejects(run({paths:paths.slice(1)}), /two modules/);
+    for (const path of ['missing.watt', paths[0], 'private.watt'])
+        await assert.rejects(run({paths:[...paths, path]}), /selection|Credential/);
+    await assert.rejects(run({approve}, {...config}), /Stale/);
+    await assert.rejects(run({approve, paths:paths.toReversed()}), /Stale/);
+    for (const change of [{WATT_MODEL:'other'}, {WATT_OPENAI_API:'chat'}, {WATT_OPENAI_BASE_URL:undefined,OPENAI_API_KEY:'other-key'}])
+        await assert.rejects(run({approve}, config, {...env,...change}), /Stale/);
+    entries.set(paths[0], 'changed');
+    await assert.rejects(run({approve}), /Stale/);
+    entries.set(paths[0], sources.get(paths[0]));
+    analysis = ['new'];
+    await assert.rejects(run({approve}), /Stale/);
+    analysis = [];
+    instructions = 'Changed JSON';
+    await assert.rejects(run({approve}), /Stale/);
+    instructions = 'Review JSON';
+    assert.equal(requests, 0);
+    assert.equal(config.calls, 1);
+    const [first, second] = await Promise.allSettled([run({approve}), run({approve})]);
+    assert.deepEqual(first.value.findings, []);
+    assert.match(second.reason.message, /budget/);
+    assert.equal(requests, 1);
+    assert.equal(config.calls, 0);
+});
