@@ -4,6 +4,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use wasmtime::{Config, Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
 
+// TODO: Make the sampling interval, sample cap and profiling fuel
+// configurable and include effective settings in reproducibility data.
 const PERIOD_US: u64 = 200;
 const MAX_SAMPLES: usize = 4096;
 pub(super) type Stack = Vec<Option<usize>>;

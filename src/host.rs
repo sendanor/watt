@@ -57,6 +57,8 @@ pub(crate) fn limits() -> StoreLimits {
 
 // A measured invocation adds a trusted WATT driver to the two guest
 // instances. Other execution grants retain their original limit.
+// TODO: Take memory and table allowances from host settings. Validate
+// them against the guest's declared minima before allocating a store.
 pub(crate) fn execution_limits(instances: usize) -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(16 * 1024 * 1024)
@@ -70,6 +72,8 @@ pub(crate) fn execution_limits(instances: usize) -> StoreLimits {
 pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
     let mut store = Store::new(engine, limits());
     store.limiter(|limits| limits);
+    // TODO: Expose the pure export and test budget separately so a larger
+    // compiler allowance does not silently increase the cost of each test.
     store.set_fuel(1_000_000)?;
     Ok(store)
 }

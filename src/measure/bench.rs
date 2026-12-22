@@ -206,6 +206,8 @@ impl Workload {
         for case in &self.cases {
             let func =
                 runner.get_typed_func::<i32, i32>(&mut store, &format!("bench_{}", case.name))?;
+            // TODO: Use a host benchmark budget shared by the native
+            // and guest drivers and record it with the measurement.
             store.set_fuel(500_000_000)?;
             let result = func.call(&mut store, case.input)?;
             ensure!(
