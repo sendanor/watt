@@ -372,6 +372,60 @@ function exerciseCaseGrant(limit) {
   console.log("PASS configured case limit,", limit, "named tests and first excess case on all three paths")
 }
 
+// A larger allowance must not allocate a table for tests that do not exist.
+// With 210 initial pages, a 16 MiB host has 46 spare pages. Reserving one
+// page per 256 allowed cases would reject even two tests at 11777.
+function exerciseSparseCases() {
+  const license = ";; @copyright 2026 Sendanor <info@sendanor.fi>\n;; @license MIT\n"
+  const input = license + '(module (distinct $T i32) (func $id (export "id") (param i32) (result i32)\n' +
+    "(test $t0 (args 0) (expect 0))\nlocal.get 0))\n"
+  const extra = license + "(interface $I (func $id (param i32) (result i32)))\n" +
+    "(test-suite $T (target $I) (test $id (args -1) (expect -1)))\n"
+  for (const [file, text] of [["one.watt", input], ["extra.watt", extra]]) {
+    writeFileSync(join(work, file), text)
+    run("disk", "put", "qa.disk", file, file)
+  }
+  writeFileSync(join(work, "sparse.watt"), input.replace("local.get", "nop ".repeat(96000) + "local.get"))
+  const emit = ["test", "--emit-wasm", "one.watt", "-o", "pair.wasm", "--suite", "extra.watt"]
+  const direct = ["run", "--wasi", "--root", ".", "compiler.wasm", "--", ...emit]
+  const shell = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", ...emit]
+  const read = () => readFileSync(join(work, "pair.wasm"))
+  const disk = () => run("disk", "cat", "qa.disk", "pair.wasm")
+  const build = ["build", "sparse.watt", "-o", "sparse.wasm"]
+  const paths = [
+    ["CLI", emit, read],
+    ["WASI", direct, read],
+    ["WATTLE", shell, disk],
+    ["sparse CLI", build, () => readFileSync(join(work, "sparse.wasm"))],
+  ]
+  for (const [name, args, output] of paths) {
+    run(...args)
+    const expected = output()
+    if (args !== build) {
+      const imports = { target: { id: x => x } }
+      const checks = new WebAssembly.Instance(new WebAssembly.Module(expected), imports).exports
+      assert.equal(Object.keys(checks).length, 2)
+      for (const check of Object.values(checks)) assert.equal(check(), 1)
+    }
+    for (const grant of [11776, 11777, 4294967295, 4294967296]) {
+      const label = `case grant ${grant} / ${name}`
+      try {
+        const invalid = grant > 4294967295
+        const result = invoke(args, { WATT_TEST_CASES: String(grant) }, invalid ? 2 : 0)
+        if (invalid) {
+          assert.match(result, /WATT_TEST_CASES/)
+          assert.doesNotMatch(result, /command trapped|wasm backtrace/i)
+        }
+        assert.deepEqual(output(), expected)
+        console.log("PASS", label)
+      } catch (error) {
+        failures.push(label)
+        console.error("FAIL", label, error.message)
+      }
+    }
+  }
+}
+
 try {
   prepare()
   for (const kind of ["func", "global"]) {
@@ -383,6 +437,7 @@ try {
   exerciseNamedCases()
   exerciseCaseGrant(4096)
   exerciseCaseGrant(4608)
+  exerciseSparseCases()
   if (failures.length) {
     console.error("Failed cases:", failures.join(", "))
     process.exitCode = 1
