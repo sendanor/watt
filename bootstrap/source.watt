@@ -574,10 +574,10 @@
     (if (i32.ne (local.get $n) (i32.load offset=4 (local.get $b))) (then (return (i32.const 0))))
     (call $equal (i32.load (local.get $a)) (i32.load (local.get $b)) (local.get $n)))
 
-  ;; Decode a validated decimal or hexadecimal index. Bound the partial
-  ;; value before multiplication so even malformed drafts cannot wrap.
+  ;; Drafts may end at a prefix or separator. Only a digit can finish
+  ;; an index. Return -1 for incomplete tokens and out-of-table values.
   (func $index (param $node i32) (result i32) (local $p i32) (local $end i32)
-    (local $base i32) (local $d i32) (local $value i32)
+    (local $base i32) (local $d i32) (local $value i32) (local $digit i32)
     (local.set $p (i32.load (local.get $node)))
     (local.set $end (i32.add (local.get $p) (i32.load offset=4 (local.get $node))))
     (local.set $base (i32.const 10))
@@ -590,15 +590,23 @@
         (then
           (local.set $d (i32.load8_u (local.get $p)))
           (local.set $p (i32.add (local.get $p) (i32.const 1)))
-          (br_if $more (i32.eq (local.get $d) (i32.const 95)))
+          (if (i32.eq (local.get $d) (i32.const 95))
+            (then
+              (if (i32.eqz (local.get $digit)) (then (return (i32.const -1))))
+              (local.set $digit (i32.const 0))
+              (br $more)))
+          (local.set $digit (i32.const 1))
           (if (i32.gt_u (local.get $d) (i32.const 57))
-            (then (local.set $d (i32.sub (i32.or (local.get $d) (i32.const 32)) (i32.const 87))))
+            (then
+              (local.set $d (i32.or (local.get $d) (i32.const 32)))
+              (if (i32.lt_u (local.get $d) (i32.const 97)) (then (return (i32.const -1))))
+              (local.set $d (i32.sub (local.get $d) (i32.const 87))))
             (else (local.set $d (i32.sub (local.get $d) (i32.const 48)))))
           (if (i32.or (i32.ge_u (local.get $d) (local.get $base)) (i32.gt_u (local.get $value) (i32.const 32767)))
             (then (return (i32.const -1))))
           (local.set $value (i32.add (i32.mul (local.get $value) (local.get $base)) (local.get $d)))
           (br $more))))
-    local.get $value)
+    (select (local.get $value) (i32.const -1) (local.get $digit)))
 
   ;; Resolve type uses by index or name, including forward references.
   ;; For an alias lookup only distinct and alias declarations participate.

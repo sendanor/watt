@@ -624,6 +624,21 @@ fn command_and_compiler_budgets_are_host_owned() {
 }
 
 #[test]
+fn draft_indices_must_end_in_a_digit() {
+    let p = workspace("draft-indices", false);
+    let source = "(module
+      (func (local $hidden i32) local.get 0x drop local.get _0 drop local.get 0__0 drop)
+      (func (local $used i32) local.get 0x0_0 drop))";
+    p.put("draft.watt", source);
+    put(&p, "draft.watt", source);
+    let args = ["lint", "draft.watt", "--style", "--source-only", "--strict"];
+    let native = p.cli(&args, 1);
+    assert!(native.contains("Unused local $hidden"), "{native}");
+    assert!(!native.contains("Unused local $used"), "{native}");
+    assert_eq!(shell(&p, &args, 1), native);
+}
+
+#[test]
 fn shared_unlinked_source_review() {
     let p = workspace("unlinked-source", false);
     let source = "(module\n  ;; TODO Finish integration\n  (func (export \"probe\") (result i32) call $missing))\n";

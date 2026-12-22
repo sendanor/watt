@@ -4648,3 +4648,15 @@ test("architecture preview binds the profile, selected files and saved revision"
     globalThis.fetch = original;
   }
 });
+
+test("unfinished local indices cannot hide unused bindings in a draft", async () => {
+  const owner = "draft-indices";
+  const source = `(module
+    (func (local $hidden i32) local.get 0x drop local.get 0_ drop local.get 0x_0 drop)
+    (func (local $used i32) local.get 0x0_0 drop))`;
+  await post({ action: "write_source", path: "draft.watt", source, revision: 0 }, owner);
+  const raw = "lint draft.watt --style --source-only";
+  const { output } = await post({ action: "shell", raw, revision: 1 }, owner);
+  assert.match(output, /Unused local \$hidden/);
+  assert.doesNotMatch(output, /Unused local \$used/);
+});

@@ -1808,7 +1808,7 @@ i32.add))"#
             for code in ["REDUNDANT_ADD_ZERO", "MISSING_DOC", "NO_INLINE_TEST"] {
                 assert_eq!(text.matches(code).count(), 1, "{text}");
             }
-            let calls = "(module (import \"m\" \"f\" (func $a)) (func $b call $a return_call 0x0 ref.func 0_0 call $missing call 99999))";
+            let calls = "(module (import \"m\" \"f\" (func $a)) (func $b call $a return_call 0x0 ref.func 0_0 call $missing call 99999 call 0x call 0__0 call _0 call 0_ call 0x_1 call 0x@))";
             fs::write(&file, calls)?;
             for (token, name) in [
                 ("module", None),
@@ -1818,6 +1818,12 @@ i32.add))"#
                 ("$b", Some("b")),
                 ("$missing", None),
                 ("99999", None),
+                ("0x call", None),
+                ("0__0", None),
+                ("_0 call 0_", None),
+                ("0_ call", None),
+                ("0x_1", None),
+                ("0x@", None),
             ] {
                 let at = (calls.rfind(token).unwrap() + 1).to_string();
                 let bytes = run(&["query", "example", "--hover", &at], "", 0)?;
