@@ -158,7 +158,7 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     (
       await post({
         action: "install",
-        entries: [["too.watt", "x".repeat(799 * 1024)]],
+        entries: [["too.watt", "x".repeat(2_000_000)]],
       })
     ).error,
     "Request too large.",
@@ -228,15 +228,12 @@ test("MCP and editor share one revisioned disk per user", async () => {
     4,
   );
   assert.equal((await tool("list_files")).structuredContent.revision, 4);
-  assert(
-    (
-      await tool("write_source", {
-        path,
-        source: "x".repeat(327681),
-        revision: 4,
-      })
-    ).isError,
-  );
+  const large = await tool("write_source", { path, source: "x".repeat(327681), revision: 4 });
+  assert.equal(large.structuredContent.revision, 5);
+  const overflow = await tool("write_source", { path, source: "x".repeat(1_999_800), revision: 5 });
+  assert(overflow.isError);
+  assert.match(overflow.content[0].text, /Disk limit/);
+  assert.equal((await tool("list_files")).structuredContent.revision, 5);
 });
 
 test("broken input, traps, fuel exhaustion, wrong answers and guest imports fail closed", async () => {
@@ -760,6 +757,34 @@ test("compiler reports the first source byte and token beyond its shared arenas"
   const program = "(module (distinct $T i32) (func $fill " + "nop ".repeat(131058) + "))";
   assert.throws(() => build(program),
     /case\.watt: compiler: scan needs at least 131070 tokens \(limit 131069\) near byte 524271/);
+});
+
+test("lookup hints cannot override active names, duplicate checks or shadowed labels", () => {
+  // Aa and BB hash to the same bucket. The dependency caches Aa in slot
+  // one, which belongs to BB in the entry module after alias rebinding.
+  const files = {
+    "dep.watt": `(module
+      (func $other)
+      (func $Aa (result i32) i32.const 5)
+      (func (export "value") (result i32) call $Aa))`,
+    "main.watt": `(module
+      (import-source "dep.watt" "value" (func $value (result i32)))
+      (func $BB (result i32) i32.const 2)
+      (func $Aa (result i32) i32.const 3)
+      (global $Aa i32 (i32.const 4))
+      (global $BB i32 (i32.const 1))
+      (func (export "probe") (result i32)
+        (block $same (block $same (br $same)) (return
+          (i32.add (call $value) (i32.add (call $Aa) (i32.add (call $BB)
+            (i32.add (global.get $BB) (global.get $Aa)))))))
+        i32.const 0))`,
+  };
+  const build = () => compile(modules.compiler, files, "main.watt");
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(build())).exports.probe(), 15);
+  files["main.watt"] = "(module (func $Aa) (func $Aa))";
+  assert.throws(build, /invalid or unsupported/);
+  files["main.watt"] = "(module (global $Aa i32 (i32.const 1)) (global $Aa i32 (i32.const 2)))";
+  assert.throws(build, /invalid or unsupported/);
 });
 
 test("each inline case starts with a fresh mutable global", async () => {
@@ -3138,10 +3163,25 @@ test("source size is measured in UTF-8 bytes before a workspace write", async ()
   const user = "source-limit";
   const write = (source, revision) =>
     post({ action: "write_source", path: "big.watt", source, revision }, user);
-  const source = "ä".repeat(163840);
+  const source = "ä".repeat(950000);
   assert.equal((await write(source, 0)).revision, 1);
-  assert.match((await write(source + "!", 1)).error, /320 KiB/);
-  assert.equal((await post({ action: "workspace" }, user)).revision, 1);
+  const read = await tool("read_source", { path: "big.watt" }, user);
+  assert.equal(read.structuredContent.source, source);
+  const reply = await tool("write_source", { path: "big.watt", source, revision: 1 }, user);
+  assert.equal(reply.structuredContent.revision, 2);
+  assert.match((await write("ä".repeat(999900), 2)).error, /Disk limit/);
+  const after = await post({ action: "workspace" }, user);
+  assert.equal(after.revision, 2);
+  assert.equal(after.files["big.watt"], source);
+});
+
+test("install more than 128 files and directories in a single revision", async () => {
+  const entries = Array.from({ length: 256 }, (_, i) => ["lib/" + i + "/main.watt", "(module)"]);
+  const user = "large-tree";
+  assert.equal((await post({ action: "install", entries, revision: 0 }, user)).revision, 1);
+  const disk = await post({ action: "workspace" }, user);
+  assert.equal(disk.directories.length, 257);
+  assert.equal(disk.files["lib/255/main.watt"], "(module)");
 });
 
 test("shell measures each case in isolation without publishing probes", async () => {
@@ -3719,29 +3759,17 @@ test("query selects a unique folded operand by export, sign and position", async
   assert.equal((await post({ action: "workspace" }, owner)).revision, 1);
 });
 
-test("compiled tools and workspace bytes have independent limits and commit together", async () => {
+test("tools, artifacts and sources share one atomic D1 row", async () => {
   const owner = "profile-limits";
-  const chunk = "ä".repeat(132 * 1024);
-  const files = { "first.watt": chunk, "second.watt": chunk, "third.watt": chunk };
-  const toolset = { compiler: "a".repeat(159 * 1024) };
-  const save = (disk) => commit(env.DB, owner, disk);
-  assert.equal(
-    (await save({ revision: 0, files, toolset, directories: [] })).revision,
-    1,
-  );
+  const files = { "first.watt": "ä".repeat(750000) };
+  const toolset = { compiler: "a".repeat(170000) };
+  const artifacts = { "big.wasm": "A".repeat(300000) };
+  const save = disk => commit(env.DB, owner, disk);
+  assert.equal((await save({ revision: 0, files, toolset, artifacts, directories: [] })).revision, 1);
   const before = await snapshot(env.DB, owner);
-  await assert.rejects(
-    save({ ...before, toolset: { compiler: "a".repeat(160 * 1024) } }),
-    /Toolset exceeds/,
-  );
-  await assert.rejects(
-    save({ ...before, files: { ...files, "over.watt": "x".repeat(7 * 1024) } }),
-    /Disk limit/,
-  );
-  await assert.rejects(
-    save({ ...before, artifacts: { "big.wasm": "A".repeat(72 * 1024) } }),
-    /Disk limit/,
-  );
+  await assert.rejects(save({ ...before, files: { ...files, "over.watt": "x".repeat(30000) } }), /Disk limit/);
+  await assert.rejects(save({ ...before, artifacts: { "big.wasm": "A".repeat(330000) } }), /Disk limit/);
+  await assert.rejects(save({ ...before, toolset: { compiler: "a".repeat(200000) } }), /Disk limit/);
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 

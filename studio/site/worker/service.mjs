@@ -269,8 +269,8 @@ export async function serve(request, env, modules) {
       );
       return response;
     }
-    // A full library install can fill the disk in one browser transaction.
-    // Keep MCP and all other actions at the smaller request limit.
+    // A source write can fill the disk in one request through either host.
+    // Other operations keep their smaller bound after action decoding.
     const requestLimit = 400000;
     const reader = request.body.getReader();
     let size = 0,
@@ -280,14 +280,17 @@ export async function serve(request, env, modules) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > (agent ? requestLimit : maxDiskBytes)) {
+      if (size > maxDiskBytes) {
         await reader.cancel();
         return json({ error: "Request too large." }, 413);
       }
       raw += decoder.decode(value, { stream: true });
     }
     const body = JSON.parse(raw + decoder.decode());
-    if (size > requestLimit && body.action !== "install") return json({ error: "Request too large." }, 413);
+    const writesFiles = agent
+      ? body.method === "tools/call" && body.params?.name === "write_source"
+      : body.action === "install" || body.action === "write_source";
+    if (size > requestLimit && !writesFiles) return json({ error: "Request too large." }, 413);
     if (agent)
       return await mcp(
         body,

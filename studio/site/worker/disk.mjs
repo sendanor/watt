@@ -30,16 +30,15 @@ export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
-// Fit the full public catalog while keeping the serialized disk below
-// 1 MiB even with 64 KiB of extra artifacts and a 160 KiB toolset.
-export const maxDiskBytes = 799 * 1024;
-// Leave editing room for the bundled source tool. The workspace and
-// request limits still apply independently to the serialized data.
-export const maxSourceBytes = 320 * 1024;
+// A revision is one atomic D1 row. Count the encoded row at commit so
+// unused tool or artifact space is available to every other kind of file.
+// https://developers.cloudflare.com/d1/platform/limits/
+export const maxDiskBytes = 2_000_000;
+export const maxSourceBytes = maxDiskBytes;
 export function validateText(source) {
   check(
     typeof source === "string" && !source.includes("\0") && new TextEncoder().encode(source).length <= maxSourceBytes,
-    `Use up to ${maxSourceBytes / 1024} KiB of text.`,
+    `Use text without NUL bytes within the disk limit.`,
   );
 }
 export function pathOf(path, dir = false) {
@@ -121,40 +120,28 @@ export async function snapshot(db, owner) {
   return { revision: row.revision, files: data, directories };
 }
 
-export function encodeDisk({ files, directories, artifacts = {}, toolset }) {
-  check(directories.length <= 128, "Disk limit is 128 directories.");
+export function encodeDisk({ files, directories, artifacts = {}, toolset }, owner = "") {
+  const dirs = new Set(directories);
   for (const name of Object.keys(artifacts))
-    check(!directories.includes(name) && !Object.hasOwn(files, name), "An artifact blocks this directory or file.");
+    check(!dirs.has(name) && !Object.hasOwn(files, name), "An artifact blocks this directory or file.");
   // Self-hosting often produces byte-identical compiler artifacts. Store
   // a single local reference for the pinned copy, never a cross-disk link.
   if (toolset) {
     const path = Object.keys(artifacts).find((key) => key.endsWith(".wasm") && artifacts[key] === toolset.compiler);
     if (path) toolset = { ...toolset, compiler: undefined, compilerArtifact: path };
   }
-  // Reserve a separate, bounded allowance for compiled private tools.
-  // Activating a snapshot must leave the same capacity for user files.
+  const data = JSON.stringify({ files, directories, artifacts: storedArtifacts(artifacts), toolset });
   const encoder = new TextEncoder();
-  const workspace = { files, directories, artifacts: storedArtifacts(artifacts) };
-  const contents = JSON.stringify(workspace);
-  // A bootstrap checkout needs space for its first compiled copy.
-  // Reserve 64 KiB for artifacts alone. Keep the source quota intact.
-  const bytes = encoder.encode(contents).length;
-  const fits = bytes <= maxDiskBytes ||
-    (bytes <= maxDiskBytes + 64 * 1024 &&
-     encoder.encode(JSON.stringify({ files, directories, artifacts: {} })).length <= maxDiskBytes);
-  if (toolset) check(encoder.encode(JSON.stringify(toolset)).length <= 160 * 1024, "Toolset exceeds 160 KiB.");
-  const data = toolset ? JSON.stringify({ ...workspace, toolset }) : contents;
-  check(
-    Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
-      fits,
-    `Disk limit is 128 files and ${maxDiskBytes / 1024} KiB plus 64 KiB for artifacts.`,
-  );
+  // SQLite record header plus an eight-byte revision. The owner and
+  // workspace are UTF-8 strings and both count against the same row.
+  const bytes = encoder.encode(data).length + encoder.encode(owner).length + 16;
+  check(bytes <= maxDiskBytes, `Disk limit exceeded. This revision needs ${bytes} of ${maxDiskBytes} bytes.`);
   return data;
 }
 
 export async function commit(db, owner, disk) {
   const { revision } = disk;
-  const data = encodeDisk(disk);
+  const data = encodeDisk(disk, owner);
   const stmt =
     revision === 0
       ? db.prepare("INSERT OR IGNORE INTO disks(owner,revision,files) VALUES(?,1,?)").bind(owner, data)
@@ -208,13 +195,24 @@ export async function operate(env, owner, name, args, modules) {
   if (name === "install") {
     check(revision === args.revision, "Disk changed. Reload before installing.");
     check(
-      Array.isArray(args.entries) && args.entries.length > 0 && args.entries.length <= 128,
+      Array.isArray(args.entries) && args.entries.length > 0,
       "Choose library files.",
     );
+    // Bound generated parent paths during expansion. A short list of
+    // deeply nested names can otherwise exceed the row before encoding.
+    const dirs = new Set(directories);
+    let remaining = maxDiskBytes;
     for (const [name, source] of args.entries) {
       const file = pathOf(name);
-      check(!Object.hasOwn(files, file) && !directories.includes(file), "Already exists: " + file);
-      parents(file, files, directories);
+      check(!Object.hasOwn(files, file) && !dirs.has(file), "Already exists: " + file);
+      for (let dir = parent(file); dir; dir = parent(dir)) {
+        check(!Object.hasOwn(files, dir), "A file blocks this path.");
+        if (dirs.has(dir)) break;
+        remaining -= dir.length + 3;
+        check(remaining >= 0, "Disk limit exceeded.");
+        dirs.add(dir);
+        directories.push(dir);
+      }
       validateText(source);
       files[file] = source;
     }
