@@ -1635,6 +1635,53 @@ fn shell_and_tools_source_lines() -> Result<()> {
             fs::write(&question, "")?;
             fs::write(&file, "X".repeat(8193))?;
             run(&["explain", "example", "", "question"], "", 2)?;
+            for (source, count) in [
+                (include_str!("duplicate-state.txt"), 9),
+                (include_str!("duplicate-types.txt"), 3),
+            ] {
+                fs::write(&file, source)?;
+                let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+                let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(report["skipped"], 0, "{report}");
+                let rows = report["functions"].as_array().unwrap();
+                assert_eq!(rows.len(), count);
+                assert_eq!(rows[0]["shape"], rows[1]["shape"]);
+                assert_ne!(rows[0]["shape"], rows[count - 1]["shape"]);
+            }
+            let refused = r#"(module $draft
+              (import-source "a.watt" "a" (func $imported))
+              (alias $Bad $unknown)
+              (distinct $Invalid $unknown)
+              (memory 1)
+              (global $t i32 (i32.const 0))
+              (func $t nop)
+              (func $dup nop)
+              (func $dup nop)
+              (func $ambiguous call $dup)
+              (func $missing call $unknown)
+              (func $wrong call 999)
+              (func $external call $imported)
+              (func $variable global.get $missing)
+              (func $badtype (param $Bad) nop)
+              (func $raw (param $x other) nop)
+              (func $wrapped wrap i32)
+              (func $invalid wrap $Invalid)
+              (func $badmemory i32.load 1)
+              (func $badfield i32.load offset=4294967296)
+              (func $badalign i32.load align=0x)
+              (func $badlist (call (i32.const 1)))
+              (func $max i32.load offset=0xffff_ffff)
+              (func $max2 i32.load offset=4294967295)
+              (func $forward call $later global.get $t drop)
+              (func $later nop))"#;
+            fs::write(&file, refused)?;
+            let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+            let entries: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(entries["skipped"], 13, "{entries}");
+            let rows = entries["functions"].as_array().unwrap();
+            assert_eq!(rows.len(), 7);
+            assert_eq!(rows[3]["shape"], rows[4]["shape"]);
+            assert_eq!(rows[3]["shape"][4], 4294967295_u32);
             let candidates = r#"(module
               (distinct $Id i64)
               (func $named (export "a") (param $a i32) (param $b i32) (result i32)
@@ -1660,9 +1707,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             fs::write(&file, candidates)?;
             let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
             let entries: serde_json::Value = serde_json::from_slice(&bytes)?;
-            assert_eq!(entries["skipped"], 10, "{entries}");
+            assert_eq!(entries["skipped"], 9, "{entries}");
             let rows = entries["functions"].as_array().unwrap();
-            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[4]["signature"][3], "param");
+            assert_eq!(rows[4]["signature"][4], "i32");
             assert_eq!(rows[0]["symbol"], "$named");
             assert_eq!(rows[1]["symbol"], "#1");
             assert_eq!(rows[0]["shape"], rows[1]["shape"]);

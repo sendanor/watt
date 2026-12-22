@@ -1,0 +1,14 @@
+(module
+  (alias $Number i32)
+  (distinct $Length $Number)
+  (alias $Metres $Length)
+  (distinct $Time $Number)
+  (func $a (param $v $Length) (result $Length)
+    (wrap $Length (unwrap $Length (local.get $v))))
+  (func $b (param $Metres) (result $Metres)
+    (wrap $Length (unwrap $Length (local.get 0))))
+  (func $other (param $Time) (result $Time)
+    (wrap $Time (unwrap $Time (local.get 0)))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

@@ -240,3 +240,33 @@ test('WATTLE and native comparison preserve outer regions and relative branch ta
     }
     assert.deepEqual(p.read('dev'), before);
 });
+
+test('WATTLE resolves aliases and module slots without sharing state across files', t => {
+    const {resolve} = require('node:path');
+    const read = kind => require('node:fs').readFileSync(resolve('tests', 'duplicate-' + kind + '.txt'), 'utf8');
+    const files = {'left.wat':read('state'), 'right.wat':read('state'),
+        'units.watt':read('types'), 'copy.watt':read('types')};
+    const p = project(t, files);
+    for (const name of ['shell', 'source'])
+        p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap', name + '.watt'), '-o', name + '.wasm');
+    const paths = Object.keys(files);
+    p.cli('disk', 'create', 'dev', 'shell.wasm', 'source.wasm', ...paths);
+    const before = p.read('dev');
+    const {groups} = analyze(p, files);
+    assert.equal(groups.length, 6);
+    const keys = new Map();
+    for (const path of paths) {
+        const pin = require('node:crypto').createHash('sha256').update(files[path]).digest('hex');
+        const index = JSON.parse(p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--',
+            'exec', 'source.wasm', 'index-entry', path, 'duplicates', pin));
+        assert.equal(index.skipped, 0);
+        for (const {shape, values, symbol} of index.functions) {
+            const key = JSON.stringify([shape, values]);
+            if (!keys.has(key)) keys.set(key, []);
+            keys.get(key).push(path + ':' + symbol.slice(1));
+        }
+    }
+    const matches = [...keys.values()].filter(items => items.length > 1).map(items => items.sort());
+    assert.deepEqual(matches.sort(), groups.map(members).sort());
+    assert.deepEqual(p.read('dev'), before);
+});

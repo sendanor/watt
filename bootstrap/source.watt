@@ -574,12 +574,16 @@
     (if (i32.ne (local.get $n) (i32.load offset=4 (local.get $b))) (then (return (i32.const 0))))
     (call $equal (i32.load (local.get $a)) (i32.load (local.get $b)) (local.get $n)))
 
-  ;; Drafts may end at a prefix or separator. Only a digit can finish
-  ;; an index. Return -1 for incomplete tokens and out-of-table values.
-  (func $index (param $node i32) (result i32) (local $p i32) (local $end i32)
-    (local $base i32) (local $d i32) (local $value i32) (local $digit i32)
+  ;; Syntax indices are bounded by the record table. An invalid index
+  ;; wraps to -1, outside every table used by the source tool.
+  (func $index (param $node i32) (result i32) (local $p i32)
     (local.set $p (i32.load (local.get $node)))
-    (local.set $end (i32.add (local.get $p) (i32.load offset=4 (local.get $node))))
+    (i32.wrap_i64 (call $unsigned (local.get $p) (i32.add (local.get $p) (i32.load offset=4 (local.get $node))))))
+
+  ;; Accept the full u32 range for memory offsets. Keep failure distinct
+  ;; from 0xffffffff and reject trailing separators in incomplete drafts.
+  (func $unsigned (param $p i32) (param $end i32) (result i64)
+    (local $base i32) (local $d i32) (local $value i64) (local $digit i32)
     (local.set $base (i32.const 10))
     (if (i32.eq (i32.load16_u (local.get $p)) (i32.const 30768))
       (then
@@ -592,21 +596,22 @@
           (local.set $p (i32.add (local.get $p) (i32.const 1)))
           (if (i32.eq (local.get $d) (i32.const 95))
             (then
-              (if (i32.eqz (local.get $digit)) (then (return (i32.const -1))))
+              (if (i32.eqz (local.get $digit)) (then (return (i64.const -1))))
               (local.set $digit (i32.const 0))
               (br $more)))
           (local.set $digit (i32.const 1))
           (if (i32.gt_u (local.get $d) (i32.const 57))
             (then
               (local.set $d (i32.or (local.get $d) (i32.const 32)))
-              (if (i32.lt_u (local.get $d) (i32.const 97)) (then (return (i32.const -1))))
+              (if (i32.lt_u (local.get $d) (i32.const 97)) (then (return (i64.const -1))))
               (local.set $d (i32.sub (local.get $d) (i32.const 87))))
             (else (local.set $d (i32.sub (local.get $d) (i32.const 48)))))
-          (if (i32.or (i32.ge_u (local.get $d) (local.get $base)) (i32.gt_u (local.get $value) (i32.const 32767)))
-            (then (return (i32.const -1))))
-          (local.set $value (i32.add (i32.mul (local.get $value) (local.get $base)) (local.get $d)))
+          (if (i32.ge_u (local.get $d) (local.get $base))
+            (then (return (i64.const -1))))
+          (local.set $value (i64.add (i64.mul (local.get $value) (i64.extend_i32_u (local.get $base))) (i64.extend_i32_u (local.get $d))))
+          (if (i64.gt_u (local.get $value) (i64.const 4294967295)) (then (return (i64.const -1))))
           (br $more))))
-    (select (local.get $value) (i32.const -1) (local.get $digit)))
+    (select (local.get $value) (i64.const -1) (local.get $digit)))
 
   ;; Resolve type uses by index or name, including forward references.
   ;; For an alias lookup only distinct and alias declarations participate.
@@ -3094,6 +3099,202 @@
         (return (call $copy_word (local.get $p) (local.get $endp) (local.get $node)))))
     (call $copy_token (local.get $node) (i32.const 52400)))
 
+  ;; The duplicate pass runs after scanning, with no documentation pass.
+  ;; Reuse list comment links as hash chains and head-token line words as
+  ;; resolved slots. The list's own line remains available for source spans.
+  (data (i32.const 53300) "global\00")
+  (data (i32.const 53310) "memory\00")
+  (data (i32.const 53320) "global.get\00global.set\00\00")
+  (data (i32.const 53350) "wrap\00unwrap\00\00")
+  (data (i32.const 53370) "call\00")
+  (data (i32.const 53400) "i32.load\00i64.load\00f32.load\00f64.load\00i32.store\00i64.store\00f32.store\00f64.store\00i32.load8_s\00i32.load8_u\00i32.load16_s\00i32.load16_u\00i64.load8_s\00i64.load8_u\00i64.load16_s\00i64.load16_u\00i64.load32_s\00i64.load32_u\00i32.store8\00i32.store16\00i64.store8\00i64.store16\00i64.store32\00\00")
+  (data (i32.const 53700) "offset=\00align=\00")
+  (data (i32.const 53720) ",\22offset\22,\00")
+  (data (i32.const 53740) ",\22align\22,\00")
+  (data (i32.const 53760) ",[\00")
+  (global $copy_functions (mut i32) (i32.const 0))
+  (global $copy_globals (mut i32) (i32.const 0))
+  (global $copy_memories (mut i32) (i32.const 0))
+
+  ;; Alias and distinct declarations share a namespace. A second matching
+  ;; declaration makes a named lookup ambiguous even if the types agree.
+  (func $copy_lookup (param $name i32) (param $kind i32) (result i32)
+    (local $p i32) (local $found i32)
+    (local.set $p (i32.load (call $bucket (local.get $name))))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $p)))
+        (block $skip
+          (br_if $skip (i32.eqz (call $same_name (local.get $name) (i32.add (local.get $p) (i32.const 32)))))
+          (if (local.get $kind)
+            (then (br_if $skip (i32.eqz (call $form (local.get $p) (local.get $kind)))))
+            (else
+              (br_if $skip (i32.eqz (i32.or (call $form (local.get $p) (i32.const 5120))
+                    (call $form (local.get $p) (i32.const 5130)))))))
+          (if (local.get $found) (then (return (i32.const 0))))
+          (local.set $found (local.get $p)))
+        (local.set $p (i32.load offset=4 (local.get $p)))
+        (br $more)))
+    local.get $found)
+
+  ;; A scalar origin is either a primitive token or the defining distinct
+  ;; form. Resolve each alias once, in declaration order.
+  (func $copy_origin (param $node i32) (result i32) (local $def i32)
+    (if (call $copy_token (local.get $node) (i32.const 52280)) (then (return (local.get $node))))
+    (if (i32.ne (call $initial (local.get $node)) (i32.const 36)) (then (return (i32.const 0))))
+    (local.set $def (call $copy_lookup (local.get $node) (i32.const 0)))
+    (if (local.get $def) (then (return (i32.load offset=24 (local.get $def)))))
+    i32.const 0)
+
+  ;; Each declaration consumes its namespace slot even without a name.
+  ;; Source imports need evidence from the selected dependency graph.
+  ;; Keep their ordinal but mark them unavailable for single-file analysis.
+  ;; One byte per function above the largest possible region table fits
+  ;; below the list extents at 11796480.
+  (func $copy_register (param $p i32) (param $source i32)
+    (local $name i32) (local $slot i32) (local $bucket i32)
+    (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return)))
+    (local.set $name (i32.add (local.get $p) (i32.const 32)))
+    (block $record
+      (if (call $form (local.get $p) (i32.const 4200))
+        (then
+          (local.set $slot (global.get $copy_functions))
+          (i32.store8 offset=10551296 (local.get $slot) (local.get $source))
+          (global.set $copy_functions (i32.add (local.get $slot) (i32.const 1)))
+          (br $record)))
+      (if (call $form (local.get $p) (i32.const 53300))
+        (then
+          (local.set $slot (global.get $copy_globals))
+          (global.set $copy_globals (i32.add (local.get $slot) (i32.const 1)))
+          (br $record)))
+      (if (call $form (local.get $p) (i32.const 53310))
+        (then
+          (local.set $slot (global.get $copy_memories))
+          (global.set $copy_memories (i32.add (local.get $slot) (i32.const 1)))
+          (br $record)))
+      (if (i32.eqz (i32.or (call $form (local.get $p) (i32.const 5120))
+            (call $form (local.get $p) (i32.const 5130)))) (then (return)))
+      (if (i32.ne (i32.add (local.get $name) (i32.const 32)) (call $after (local.get $p))) (then (return)))
+      (local.set $slot (call $copy_origin (call $next (local.get $name))))
+      (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (call $form (local.get $p) (i32.const 5130)))
+        (then (local.set $slot (local.get $p)))))
+    (if (i32.ge_u (local.get $name) (call $after (local.get $p))) (then (return)))
+    (if (i32.ne (call $initial (local.get $name)) (i32.const 36)) (then (return)))
+    (local.set $bucket (call $bucket (local.get $name)))
+    (i32.store offset=4 (local.get $p) (i32.load (local.get $bucket)))
+    (i32.store offset=24 (local.get $p) (local.get $slot))
+    (i32.store (local.get $bucket) (local.get $p)))
+
+  ;; Index imports and definitions before resolving forward calls.
+  (func $copy_module (local $p i32) (local $item i32) (local $source i32)
+    (memory.fill (i32.const 16384) (i32.const 0) (i32.const 16384))
+    (local.set $p (call $next (global.get $output)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (call $after (global.get $output))))
+        (local.set $item (local.get $p))
+        (local.set $source (call $form (local.get $p) (i32.const 5210)))
+        (if (i32.or (local.get $source) (call $form (local.get $p) (i32.const 4290)))
+          (then (local.set $item (i32.add (local.get $p) (i32.const 64)))))
+        (if (i32.lt_u (local.get $item) (call $after (local.get $p)))
+          (then (call $copy_register (local.get $item) (local.get $source))))
+        (local.set $p (call $after (local.get $p)))
+        (br $more))))
+
+  ;; Pair an ordinal or nominal declaration byte with its selected file.
+  ;; The surrounding opcode or declaration determines the namespace.
+  (func $copy_identity (param $slot i32)
+    (call $put (i32.const 53760))
+    (call $filename)
+    (call $put (i32.const 55069))
+    (call $number (local.get $slot))
+    (call $put (i32.const 55076)))
+
+  ;; Wrapping requires a nominal origin even through a chain of aliases.
+  (func $copy_type (param $node i32) (param $nominal i32) (result i32) (local $origin i32)
+    (local.set $origin (call $copy_origin (local.get $node)))
+    (if (i32.eqz (local.get $origin)) (then (return (i32.const 0))))
+    (if (i32.eq (call $initial (local.get $origin)) (i32.const 40))
+      (then (call $copy_identity (i32.sub (i32.load (local.get $origin)) (global.get $input))))
+      (else
+        (if (local.get $nominal) (then (return (i32.const 0))))
+        (call $put (i32.const 55069))
+        (call $node_text (local.get $origin))))
+    i32.const 1)
+
+  ;; Zero denotes the implicit memory operand. All explicit references
+  ;; must exist in the requested namespace before they can be compared.
+  (func $copy_reference (param $operand i32) (param $kind i32) (param $limit i32) (result i32)
+    (local $slot i32) (local $def i32)
+    (if (local.get $operand)
+      (then
+        (if (i32.eq (call $initial (local.get $operand)) (i32.const 36))
+          (then
+            (local.set $def (call $copy_lookup (local.get $operand) (local.get $kind)))
+            (if (i32.eqz (local.get $def)) (then (return (i32.const 0))))
+            (local.set $slot (i32.load offset=24 (local.get $def))))
+          (else (local.set $slot (call $index (local.get $operand)))))))
+    (if (i32.ge_u (local.get $slot) (local.get $limit)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (i32.const 4200))
+      (then (if (i32.load8_u offset=10551296 (local.get $slot)) (then (return (i32.const 0))))))
+    (call $copy_identity (local.get $slot))
+    i32.const 1)
+
+  ;; Keep offset and alignment as unsigned immediates. A value of zero
+  ;; returned here means malformed input, never a valid syntax address.
+  (func $copy_immediate (param $p i32) (param $endp i32) (param $key i32) (param $tag i32) (result i32)
+    (local $n i32) (local $start i32) (local $value i64)
+    (if (i32.ge_u (local.get $p) (local.get $endp)) (then (return (local.get $p))))
+    (if (i32.eq (call $initial (local.get $p)) (i32.const 40)) (then (return (local.get $p))))
+    (local.set $n (call $length (local.get $key)))
+    (local.set $start (i32.load (local.get $p)))
+    (if (i32.lt_u (i32.load offset=4 (local.get $p)) (local.get $n)) (then (return (local.get $p))))
+    (if (i32.eqz (call $equal (local.get $start) (local.get $key) (local.get $n))) (then (return (local.get $p))))
+    (local.set $value (call $unsigned (i32.add (local.get $start) (local.get $n))
+        (i32.add (local.get $start) (i32.load offset=4 (local.get $p)))))
+    (if (i64.lt_s (local.get $value) (i64.const 0)) (then (return (i32.const 0))))
+    (call $put (local.get $tag))
+    (call $number (i32.wrap_i64 (local.get $value)))
+    (call $next (local.get $p)))
+
+  ;; An omitted memory selects slot zero. Folded address expressions
+  ;; belong to the instruction sequence, never to the memory selector.
+  (func $copy_access (param $p i32) (param $endp i32) (result i32) (local $operand i32) (local $c i32)
+    (if (i32.lt_u (local.get $p) (local.get $endp))
+      (then
+        (local.set $c (call $initial (local.get $p)))
+        (if (i32.or (i32.eq (local.get $c) (i32.const 36))
+            (i32.lt_u (i32.sub (local.get $c) (i32.const 48)) (i32.const 10)))
+          (then
+            (local.set $operand (local.get $p))
+            (local.set $p (call $next (local.get $p)))))))
+    (if (i32.eqz (call $copy_reference (local.get $operand) (i32.const 53310) (global.get $copy_memories)))
+      (then (return (i32.const 0))))
+    (local.set $p (call $copy_immediate (local.get $p) (local.get $endp) (i32.const 53700) (i32.const 53720)))
+    (if (i32.eqz (local.get $p)) (then (return (i32.const 0))))
+    (call $copy_immediate (local.get $p) (local.get $endp) (i32.const 53708) (i32.const 53740)))
+
+  ;; Module-dependent instructions have one binding operand except for
+  ;; loads and stores, whose optional immediates are parsed separately.
+  (func $copy_bound (param $op i32) (param $p i32) (param $endp i32) (result i32)
+    (if (call $copy_token (local.get $op) (i32.const 53400))
+      (then (return (call $copy_access (local.get $p) (local.get $endp)))))
+    (if (i32.ge_u (local.get $p) (local.get $endp)) (then (return (i32.const 0))))
+    (if (i32.eq (call $initial (local.get $p)) (i32.const 40)) (then (return (i32.const 0))))
+    (block $done
+      (if (call $is (local.get $op) (i32.const 53370))
+        (then
+          (br_if $done (call $copy_reference (local.get $p) (i32.const 4200) (global.get $copy_functions)))
+          (return (i32.const 0))))
+      (if (call $copy_token (local.get $op) (i32.const 53320))
+        (then
+          (br_if $done (call $copy_reference (local.get $p) (i32.const 53300) (global.get $copy_globals)))
+          (return (i32.const 0))))
+      (if (call $copy_token (local.get $op) (i32.const 53350))
+        (then (br_if $done (call $copy_type (local.get $p) (i32.const 1)))))
+      (return (i32.const 0)))
+    (call $next (local.get $p)))
+
   ;; Slot names occupy one word per parameter or local, including anonymous
   ;; slots. The block scratch range holds one word per literal occurrence.
   (global $copy_count (mut i32) (i32.const 0))
@@ -3126,11 +3327,9 @@
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $form))))
-        (if (i32.eqz (call $copy_token (local.get $p) (i32.const 52280))) (then (return (i32.const 0))))
         (call $put (i32.const 55069))
         (call $node_text (call $next (local.get $form)))
-        (call $put (i32.const 55069))
-        (call $node_text (local.get $p))
+        (if (i32.eqz (call $copy_type (local.get $p) (i32.const 0))) (then (return (i32.const 0))))
         (if (i32.eqz (call $form (local.get $form) (i32.const 4910)))
           (then
             (local.set $slot (i32.add (global.get $slots) (i32.mul (global.get $copy_count) (i32.const 4))))
@@ -3269,6 +3468,8 @@
         (if (i32.eqz (i32.or (i32.or (local.get $branch) (local.get $local_op)) (call $copy_token (local.get $op) (i32.const 52300))))
           (then
             (br_if $more (call $copy_scalar (local.get $op)))
+            (local.set $p (call $copy_bound (local.get $op) (local.get $p) (local.get $endp)))
+            (br_if $more (local.get $p))
             (return (i32.const 0))))
         (if (i32.ge_u (local.get $p) (local.get $endp)) (then (return (i32.const 0))))
         (if (i32.eq (call $initial (local.get $p)) (i32.const 40)) (then (return (i32.const 0))))
@@ -3347,6 +3548,7 @@
 
   ;; Publish only complete candidates. Count skipped definitions explicitly.
   (func $copy_entries (local $f i32) (local $saved i32) (local $ordinal i32) (local $skipped i32)
+    (call $copy_module)
     (call $put (i32.const 52120))
     (local.set $f (call $next (global.get $output)))
     (block $done

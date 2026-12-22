@@ -4716,3 +4716,20 @@ test("the compiler names missing functions and globals in the original file", ()
   assert.throws(() => compile(modules.compiler, { [path]: main, "src/lib.watt": dependency }, path),
     /lib\.watt: compiler: unknown function \$missing near byte \d+\n.*main\.watt: compiler:/);
 });
+
+test("duplicate keys keep globals, memory and nominal types local to the selected file", () => {
+  for (const kind of ["state", "types"]) {
+    const source = read("tests/duplicate-" + kind + ".txt", "utf8");
+    const rows = ["a.watt", "b.watt"].map(path => {
+      const { output } = executeWasi(modules.source,
+        ["source.wasm", "index-entry", path, "duplicates", ""], { [path]: source }, "", null, { outputs: [] });
+      const { functions, skipped } = JSON.parse(output);
+      assert.equal(skipped, 0);
+      assert.deepEqual(functions[0].shape, functions[1].shape);
+      for (const other of functions.slice(kind === "state" ? 3 : 2))
+        assert.notDeepEqual(functions[0].shape, other.shape);
+      return functions;
+    });
+    assert.notDeepEqual(rows[0][0].shape, rows[1][0].shape);
+  }
+});
