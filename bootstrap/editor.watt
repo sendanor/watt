@@ -9,6 +9,7 @@
   (export "replace" (func $replace))
   (export "release" (func $release))
   (export "finish" (func $finish))
+  (export "item" (func $item))
   (export "position" (func $position))
   (export "cursor" (func $cursor))
   (export "preview" (func $preview))
@@ -232,9 +233,105 @@
       (then (return (i32.const 0))))
     (i32.load (local.get $slot)))
 
+  ;; Item records use the transfer page only until the adapter copies
+  ;; them. Byte 1 inserts one JSON value. No user bytes enter the layout.
+  ;; The longest record is under 512 bytes even with eight-digit offsets.
+  (global $out (mut i32) (i32.const 65536))
+  (data (i32.const 10240) "{\"end\":{\"character\":\00")
+  (data (i32.const 10272) ",\"line\":\00")
+  (data (i32.const 10288) "},\"start\":{\"character\":\00")
+  (data (i32.const 10320) "}}\00")
+  (data (i32.const 10336) "{\"kind\":12,\"name\":\01,\"range\":\00")
+  (data (i32.const 10384) ",\"selectionRange\":\00")
+  (data (i32.const 10416) "}\00")
+  (data (i32.const 10432) "{\"newText\":\01,\"range\":\00")
+  (data (i32.const 10464) "{\"code\":\01,\"message\":\01,\"range\":\00")
+  (data (i32.const 10512) ",\"relatedInformation\":[{\"location\":{\"range\":\00")
+  (data (i32.const 10576) ",\"uri\":\01},\"message\":\"Defined here\"}]\00")
+  (data (i32.const 10624) ",\"severity\":1,\"source\":\"watt\"}\00")
+  (data (i32.const 10672) ",\"severity\":2,\"source\":\"watt\"}\00")
+  (data (i32.const 10720) "INVALID_SOURCE\00")
+  (data (i32.const 10752) "{\"code\":\"INVALID_SOURCE\",\"message\":\01,\"range\":\00")
+  (data (i32.const 10816) ",\"severity\":1}\00")
+
+  ;; Append a trusted literal, never a document or a diagnostic string.
+  (func $part (param $p i32) (local $end i32)
+    (local.set $end (local.get $p))
+    (loop $more
+      (local.set $end (i32.add (local.get $end) (i32.const 1)))
+      (br_if $more (i32.load8_u (local.get $end))))
+    (memory.copy (global.get $out) (local.get $p) (i32.sub (local.get $end) (local.get $p)))
+    (global.set $out (i32.add (global.get $out) (i32.sub (local.get $end) (local.get $p)))))
+
+  ;; Coordinates never exceed the 8 MiB document quota.
+  (func $decimal (param $n i32)
+    (if (i32.ge_u (local.get $n) (i32.const 10))
+      (then (call $decimal (i32.div_u (local.get $n) (i32.const 10)))))
+    (i32.store8 (global.get $out) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+    (global.set $out (i32.add (global.get $out) (i32.const 1))))
+
+  ;; Emit character before line to preserve the native wire order.
+  (func $coordinates (param $point i64)
+    (call $decimal (i32.wrap_i64 (local.get $point)))
+    (call $part (i32.const 10272))
+    (call $decimal (i32.wrap_i64 (i64.shr_u (local.get $point) (i64.const 32)))))
+
+  ;; Compute in source order so the second lookup resumes at the first.
+  (func $range (param $slot i32) (param $start i32) (param $end i32) (local $first i64)
+    (local.set $first (call $position (local.get $slot) (local.get $start)))
+    (call $part (i32.const 10240))
+    (call $coordinates (call $position (local.get $slot) (local.get $end)))
+    (call $part (i32.const 10288))
+    (call $coordinates (local.get $first))
+    (call $part (i32.const 10320)))
+
+  ;; Render one symbol (7), whole-document edit (9), failed snapshot
+  ;; (-4) or diagnostic (4). A related start of -1 means no location.
+  (func $item (param $action i32) (param $slot i32) (param $start i32) (param $end i32)
+    (param $related i32) (param $stop i32) (param $code_size i32) (result i32)
+    (local $saved i32) (local $size i32) (local $error i32)
+    (global.set $out (i32.const 65536))
+    (block $done
+      (if (i32.eq (local.get $action) (i32.const 7))
+        (then
+          (call $part (i32.const 10336))
+          (local.set $saved (global.get $out))
+          (call $range (local.get $slot) (local.get $start) (local.get $end))
+          (local.set $size (i32.sub (global.get $out) (local.get $saved)))
+          (call $part (i32.const 10384))
+          (memory.copy (global.get $out) (local.get $saved) (local.get $size))
+          (global.set $out (i32.add (global.get $out) (local.get $size)))
+          (call $part (i32.const 10416))
+          (br $done)))
+      (if (i32.eq (local.get $action) (i32.const 9))
+        (then
+          (call $part (i32.const 10432))
+          (call $range (local.get $slot) (i32.const 0) (i32.const -1))
+          (call $part (i32.const 10416))
+          (br $done)))
+      (if (i32.eq (local.get $action) (i32.const -4))
+        (then
+          (call $part (i32.const 10752))
+          (call $range (local.get $slot) (i32.const 0) (i32.const 0))
+          (call $part (i32.const 10816))
+          (br $done)))
+      (call $require (i32.eq (local.get $action) (i32.const 4)))
+      ;; Compare the staged code before reusing its page for the result.
+      (if (i32.eq (local.get $code_size) (i32.const 14))
+        (then (local.set $error (call $staged_equal (i32.const 10720) (local.get $code_size)))))
+      (call $part (i32.const 10464))
+      (call $range (local.get $slot) (local.get $start) (local.get $end))
+      (if (i32.ne (local.get $related) (i32.const -1))
+        (then
+          (call $part (i32.const 10512))
+          (call $range (local.get $slot) (local.get $related) (local.get $stop))
+          (call $part (i32.const 10576))))
+      (call $part (select (i32.const 10624) (i32.const 10672) (local.get $error))))
+    (i32.sub (global.get $out) (i32.const 65536)))
+
   ;; Compare one staged chunk. Both ranges have exactly size bytes.
   ;; Read complete words first to keep long shared prefixes within fuel.
-  (func $uri_equal (param $start i32) (param $size i32) (result i32)
+  (func $staged_equal (param $start i32) (param $size i32) (result i32)
     (local $i i32)
     (block $tail
       (loop $words
@@ -273,7 +370,7 @@
           (then (br_if $next (i32.ne (i32.load offset=12 (local.get $slot)) (local.get $offset)))))
         (i32.store offset=12 (local.get $slot) (i32.const 0))
         (local.set $start (i32.add (i32.load (local.get $slot)) (i32.load offset=4 (local.get $slot))))
-        (br_if $next (i32.eqz (call $uri_equal (i32.add (local.get $start) (local.get $offset)) (local.get $size))))
+        (br_if $next (i32.eqz (call $staged_equal (i32.add (local.get $start) (local.get $offset)) (local.get $size))))
         (local.set $matched (i32.add (local.get $offset) (local.get $size)))
         (if (i32.eq (local.get $matched) (local.get $total)) (then (return (local.get $slot))))
         (i32.store offset=12 (local.get $slot) (local.get $matched)))

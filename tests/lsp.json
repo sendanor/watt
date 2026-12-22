@@ -77,6 +77,7 @@
   {"id":49,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:coordinates"}}},
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:signature","text":"(module\n ;; First \"quoted\" line.\n ;; @param {i32} $v Input.\n ;; @returns Output.\n ;; Next λ.\n (func $echo (param $v i32) (param f64) (result i32 i64) unreachable))","version":1}}},
   {"id":50,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:signature"},"position":{"line":5,"character":9}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:related\u0001\"λ","text":"(module (macro $bad (result i32) bad.op) (func (result i32) ($bad)))","version":1}}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

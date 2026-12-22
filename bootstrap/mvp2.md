@@ -49,6 +49,17 @@ The WATT editor indexes URIs by their exact spelling. The editor owns 256 record
 
 For symbols, diagnostics and formatting, `position(handle: i32, offset: i32) -> i64` converts a zero-based byte offset to a zero-based UTF-16 position. The high word holds the line and the low word holds the character. Offsets past EOF clamp to the end. An offset inside a UTF-8 scalar rounds down to its start. The editor reuses the last position for ordered lookups in the same open body. Always reserve before changing text, even when the new byte length matches.
 
+The trusted editor exports `item(action, handle, start, end, relatedStart, relatedEnd, codeBytes) -> i32`. Arguments are i32 and spans are zero-based, half-open byte ranges. Use -1 for an absent related start. Stage the first page of the diagnostic code at 65536 and pass its full byte length. The editor checks the exact code before reusing that address for the output. The return value counts bytes in a record of at most 512 bytes. Read it before the next editor operation.
+
+| Action | Record | JSON values inserted at successive byte-1 markers |
+| --- | --- | --- |
+| 4 | Diagnostic, optionally with a related location | Code, message, then URI when related |
+| -4 | Failed source snapshot at the start of the document | Message |
+| 7 | Function symbol with matching selection and declaration ranges | Name |
+| 9 | Whole-document replacement | Formatted source |
+
+Only record bytes are scanned for markers. Insertions are separately JSON-encoded and may exceed the transfer page. The adapter rejects invalid UTF-8, missing or surplus markers and item arrays over 8 MiB before writing the frame. This bounds repeated URI expansion across related diagnostics.
+
 For hover, the WATT editor's `cursor(handle, line, character)` converts UTF-16 coordinates to a one-based byte position. The internal `source.wasm query FILE --hover POSITION` request returns a snapshot with zero or one symbol. The editor uses `source.wasm query FILE --hover-text POSITION` to request the final JSON payload directly. The WATT source tool formats the effective function signature and documentation values in declaration order. It returns `null` for a miss. The host rejects malformed payloads, extra properties and any markup kind other than plaintext.
 
 Mode 0 accepts `source.wasm tool SOURCE PROGRAM WRITE FORMAT [DISK]`. The host queries the saved source and runs PROGRAM against its fields. A selector lookup runs the WATT source tool against the same single-file snapshot and checks the revision before handing the field ID to the session. Only the resulting proposal enters the patch workflow. The program has no disk or WASI imports.

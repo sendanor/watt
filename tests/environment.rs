@@ -4114,6 +4114,10 @@ fn shared_lsp_session_is_ephemeral() {
             })
         );
     }
+    assert_eq!(
+        out[77]["params"]["diagnostics"][0]["relatedInformation"][0]["location"]["uri"],
+        "untitled:related\u{1}\"λ"
+    );
     let related = &out[29]["params"]["diagnostics"][0]["relatedInformation"][0]["location"];
     assert_eq!(related["uri"], "untitled:preview", "{:?}", out[29]);
     assert_eq!(related["range"]["start"]["character"], 8);

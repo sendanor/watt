@@ -366,29 +366,42 @@ fn snapshot(
         .ok_or(fault("incomplete source snapshot"))
 }
 
-fn diagnostics(
-    scope: &mut Scope,
-    uri: &str,
-    text: &str,
-    view: Result<Value>,
-    mut range: impl FnMut(&Value) -> Result<Value>,
-) -> Result<Vec<Value>> {
-    let Ok(view) = view else {
-        return Ok(vec![
-            json!({"code":"INVALID_SOURCE","severity":1,"message":scope.source_error(text, "Invalid source"),"range":range(&Value::Null)?}),
-        ]);
+// The editor emits literal UTF-8 fragments separated by byte 1. Values
+// from tools and clients are always serialized separately. Check the
+// aggregate size as a long URI can recur in many related locations.
+fn append_item(out: &mut String, record: &[u8], values: &[&Value]) -> Result<()> {
+    let mut parts = record.split(|&byte| byte == 1);
+    let mut literal = || {
+        parts
+            .next()
+            .and_then(|part| std::str::from_utf8(part).ok())
+            .ok_or(fault("invalid editor item"))
     };
-    let mut out = Vec::new();
-    for d in view["diagnostics"].as_array().unwrap() {
-        let severity = if d["code"] == "INVALID_SOURCE" { 1 } else { 2 };
-        let mut item = json!({"code":d["code"],"severity":severity,"source":"watt","message":d["message"],"range":range(&d["span"])?});
-        if let Some(span) = d["related"].get(1) {
-            item["relatedInformation"] =
-                json!([{"location":{"uri":uri,"range":range(span)?},"message":"Defined here"}]);
-        }
-        out.push(item);
+    if out.len() > 1 {
+        out.push(',');
     }
-    Ok(out)
+    out.push_str(literal()?);
+    for value in values {
+        out.push_str(&value.to_string());
+        out.push_str(literal()?);
+    }
+    (parts.next().is_none() && out.len() < LIMIT)
+        .then_some(())
+        .ok_or(fault("invalid or oversized editor item"))
+}
+
+#[test]
+fn editor_item_slots_are_isolated_from_values() {
+    let value = json!("λ\u{1}\"\n");
+    let mut out = String::from("[");
+    append_item(&mut out, b"{\"name\":\x01}", &[&value]).unwrap();
+    append_item(&mut out, b"\x01", &[&value]).unwrap();
+    out.push(']');
+    assert_eq!(out, json!([{"name":value},value]).to_string());
+    for record in [b"".as_slice(), b"\x01\x01", b"\xff\x01"] {
+        assert!(append_item(&mut String::from("["), record, &[&value]).is_err());
+    }
+    assert!(append_item(&mut " ".repeat(LIMIT - 1), b"{}", &[]).is_err());
 }
 
 // A private source module may supply text, never active editor markup.
@@ -451,17 +464,47 @@ pub(super) fn serve(
     let route = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
-    let position = instance.get_typed_func::<(u32, u32), u64>(&mut store, "position")?;
-    let range = |store: &mut super::Store<super::StoreLimits>,
-                 handle: u32,
-                 span: &Value|
-     -> Result<Value> {
-        let mut point = |key: &str| -> Result<Value> {
-            let at = span[key].as_u64().unwrap_or_default().min(LIMIT as u64) as u32;
-            let packed = position.call(&mut *store, (handle, at))?;
-            Ok(json!({"line":packed >> 32,"character":packed as u32}))
-        };
-        Ok(json!({"start":point("start")?,"end":point("end")?}))
+    let item =
+        instance.get_typed_func::<(i32, u32, u32, u32, u32, u32, u32), u32>(&mut store, "item")?;
+    let render = |store: &mut super::Store<super::StoreLimits>,
+                  handle: u32,
+                  action: i32,
+                  rows: &[Value],
+                  uri: &str|
+     -> Result<String> {
+        let mut out = String::from("[");
+        let location = json!(uri);
+        for row in rows {
+            let at = |span: &Value, key: &str| {
+                span[key].as_u64().unwrap_or_default().min(LIMIT as u64) as u32
+            };
+            let span = &row["span"];
+            let related = row["related"].get(1);
+            let code = row["code"].as_str().unwrap_or_default().as_bytes();
+            memory.write(&mut *store, WINDOW, &code[..code.len().min(WINDOW)])?;
+            let args = (
+                action,
+                handle,
+                at(span, "start"),
+                at(span, "end"),
+                related.map_or(u32::MAX, |r| at(r, "start")),
+                related.map_or(0, |r| at(r, "end")),
+                code.len() as u32,
+            );
+            let n = item.call(&mut *store, args)? as usize;
+            let record = memory.data(&*store)[WINDOW..WINDOW + 512]
+                .get(..n)
+                .ok_or(fault("invalid editor item size"))?;
+            let values: &[&Value] = match action {
+                7 => &[&row["name"]],
+                4 if related.is_some() => &[&row["code"], &row["message"], &location],
+                4 => &[&row["code"], &row["message"]],
+                _ => &[row],
+            };
+            append_item(&mut out, record, values)?;
+        }
+        out.push(']');
+        Ok(out)
     };
     let lookup = instance.get_typed_func::<(u32, u32), u32>(&mut store, "lookup")?;
     // The header, URI and method each borrow the same transfer page in turn.
@@ -539,7 +582,7 @@ pub(super) fn serve(
                     if slot != 0 {
                         close.call(&mut store, slot)?;
                     }
-                    vec![]
+                    "[]".to_owned()
                 } else {
                     let text =
                         if op == 4 { open } else { replacement }.ok_or(fault("missing text"))?;
@@ -559,14 +602,24 @@ pub(super) fn serve(
                     let mut read = |key: &str| load(&mut store, key);
                     let view =
                         snapshot(&mut scope, text, None, path.map(|_| &mut read as Documents));
-                    let locate = |span: &Value| range(&mut store, handle, span);
-                    diagnostics(&mut scope, uri, text, view, locate)?
+                    match view {
+                        Ok(view) => render(
+                            &mut store,
+                            handle,
+                            4,
+                            view["diagnostics"].as_array().unwrap(),
+                            uri,
+                        )?,
+                        Err(_) => render(
+                            &mut store,
+                            handle,
+                            -4,
+                            &[json!(scope.source_error(text, "Invalid source"))],
+                            uri,
+                        )?,
+                    }
                 };
-                (
-                    false,
-                    json!(uri).to_string(),
-                    Value::Array(items).to_string(),
-                )
+                (false, json!(uri).to_string(), items)
             }
             11 => {
                 let text = document(memory.data(&store), slot)?.to_owned();
@@ -611,11 +664,18 @@ pub(super) fn serve(
             7..=9 => {
                 let text = document(memory.data(&store), slot)?;
                 if op == 9 {
-                    let whole = json!({"start":0,"end":text.len()});
                     scope.text = text.as_bytes().to_vec();
                     match scope.source("fmt", None) {
-                        Ok(bytes) => result(
-                            json!([{"range":range(&mut store,slot,&whole)?,"newText":String::from_utf8_lossy(&bytes)}]),
+                        Ok(bytes) => (
+                            false,
+                            id.to_string(),
+                            render(
+                                &mut store,
+                                slot,
+                                9,
+                                &[json!(String::from_utf8_lossy(&bytes))],
+                                uri,
+                            )?,
                         ),
                         Err(_) => error(scope.source_error(text, "invalid source")),
                     }
@@ -651,14 +711,17 @@ pub(super) fn serve(
                             }
                             result(view)
                         }
-                        Ok(view) => {
-                            let mut symbols = Vec::new();
-                            for symbol in view["symbols"].as_array().unwrap() {
-                                let span = range(&mut store, slot, &symbol["span"])?;
-                                symbols.push(json!({"name":symbol["name"],"range":span,"selectionRange":span,"kind":12}));
-                            }
-                            result(Value::Array(symbols))
-                        }
+                        Ok(view) => (
+                            false,
+                            id.to_string(),
+                            render(
+                                &mut store,
+                                slot,
+                                7,
+                                view["symbols"].as_array().unwrap(),
+                                uri,
+                            )?,
+                        ),
                     }
                 }
             }

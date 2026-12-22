@@ -2088,6 +2088,50 @@ fn editor_source_lines() -> Result<()> {
         assert_eq!(position.call(&mut store, (active, 9))?, 9);
         mem.write(&mut store, 196608, source.as_bytes())?;
         assert_eq!(reserve.call(&mut store, (active, 2, 9, 4))?, active as i32);
+        let item = driver
+            .get_typed_func::<(i32, u32, u32, u32, u32, u32, u32), u32>(&mut store, "item")?;
+        let long = reserve.call(&mut store, (0, 0, 24, 1))? as u32;
+        let body_start =
+            u32::from_le_bytes(mem.data(&store)[long as usize..long as usize + 4].try_into()?)
+                as usize;
+        mem.write(&mut store, body_start, b"abcdefghijkl\nabcdefghijk")?;
+        for (op, code, related, slots) in [
+            (7, "", u32::MAX, 1),
+            (9, "", u32::MAX, 1),
+            (-4, "", u32::MAX, 1),
+            (4, "INVALID_SOURCE", 0, 3),
+            (4, "INVALID_SOURC_", u32::MAX, 2),
+            (4, "OTHER", u32::MAX, 2),
+        ] {
+            mem.write(&mut store, 65536, code.as_bytes())?;
+            let n = item.call(
+                &mut store,
+                (op, long, 12, 24, related, 2, code.len() as u32),
+            )? as usize;
+            assert!(n < 512);
+            let record = std::str::from_utf8(&mem.data(&store)[65536..65536 + n])?;
+            assert_eq!(record.matches('\x01').count(), slots);
+            let value: serde_json::Value =
+                serde_json::from_str(&record.replace('\x01', "\"data\""))?;
+            if op != -4 {
+                assert_eq!(
+                    value["range"]["end"],
+                    serde_json::json!({"line":1,"character":11})
+                );
+            }
+            if op == 7 {
+                assert_eq!(value["selectionRange"], value["range"]);
+                assert_eq!(value["range"]["start"]["character"], 12);
+            } else if op == 4 {
+                assert_eq!(
+                    value["severity"],
+                    if code == "INVALID_SOURCE" { 1 } else { 2 }
+                );
+                assert_eq!(value.get("relatedInformation").is_some(), related == 0);
+            }
+        }
+        assert!(item.call(&mut store, (8, long, 0, 0, 0, 0, 0)).is_err());
+        close.call(&mut store, long)?;
         let header = driver.get_typed_func::<u32, i32>(&mut store, "header")?;
         assert_eq!(header.call(&mut store, 8193)?, -1);
         for (line, expected) in [
