@@ -563,10 +563,13 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             if let Some(p) = external {
                 doc::merge(&mut view, &p)?;
             }
-            match check(&text) {
-                Ok(_) if command == "lint" => view.lint(&tree),
-                Err(e) => view.compile_error(&text, &e),
-                _ => {}
+            // These warnings depend only on the parsed tree. Keep them in
+            // report order even if another function fails type checking.
+            if command == "lint" {
+                view.lint(&tree);
+            }
+            if let Err(error) = check(&text) {
+                view.compile_error(&text, &error);
             }
             doc::render(&view, &format, command == "lint")?;
             return Ok(u8::from(

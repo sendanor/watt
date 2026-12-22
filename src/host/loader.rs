@@ -366,14 +366,14 @@ fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
     compile_under(disk, args, "")
 }
 
-// Only an ordinary nonzero compiler exit gets this marker. An actual
+// Ordinary compiler rejection and input errors use this marker. An actual
 // Wasm trap must retain its execution context across the shell boundary.
 #[derive(Debug)]
 pub(super) struct Rejection(String);
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "candidate failed: {}", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -388,7 +388,10 @@ fn compile_under(disk: &Disk, args: &[String], prefix: &str) -> Result<Disk> {
     if status != 0 {
         let bytes = child.diagnostics.unwrap_or_default();
         let detail = String::from_utf8_lossy(&bytes);
-        bail!(Rejection(detail.trim_end().escape_default().to_string()));
+        bail!(Rejection(format!(
+            "candidate failed: {}",
+            detail.trim_end().escape_default()
+        )));
     }
     Ok(child.disk)
 }
@@ -627,7 +630,11 @@ fn inspect(
         std::io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
         bytes
     } else {
-        mount.disk.get(&path)?.to_vec()
+        mount
+            .disk
+            .get(&path)
+            .map_err(|error| Rejection(error.to_string().escape_default().to_string()))?
+            .to_vec()
     };
     let mut view = Disk::new(std::path::Path::new(""))?;
     view.insert(&path, bytes.clone())?;
