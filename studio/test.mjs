@@ -4559,3 +4559,28 @@ test("lint counts omitted diagnostics and isolates the next session", async () =
   assert.equal(JSON.parse((await run("--json")).output).omitted, 20);
   assert.throws(() => hostPolicy(modules, {WATT_LINT_DIAGNOSTICS:"0"}), /WATT_LINT_DIAGNOSTICS/);
 });
+
+test("external lint limits keep the implementation and conflicts first", async () => {
+  const owner = "lint-order";
+  const files = {
+    "main.watt": "(module $m\n;; First\n;; @param wrong1 Unknown.\n(func $f (param $x i32) (result i32) local.get $x))",
+    "docs.watt": "(module $m\n;; Second\n;; @param wrong2 Unknown.\n;; @param wrong3 Unknown.\n(func $f (param $x i32) (result i32)))",
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const read = async () => JSON.parse((await post({
+    action: "shell", raw: "lint main.watt --external docs.watt --json", revision: 1,
+  }, owner)).output);
+  const {diagnostics} = await read();
+  assert.deepEqual(diagnostics.map(d => d.code),
+    ["UNKNOWN_DOC_PARAM", "DOC_CONFLICT", "UNKNOWN_DOC_PARAM", "UNKNOWN_DOC_PARAM"]);
+  try {
+    for (const limit of [1, 2, 3]) {
+      env.WATT_LINT_DIAGNOSTICS = String(limit);
+      const report = await read();
+      assert.deepEqual(report.diagnostics, diagnostics.slice(0, limit));
+      assert.equal(report.omitted, diagnostics.length - limit);
+    }
+  } finally {
+    delete env.WATT_LINT_DIAGNOSTICS;
+  }
+});
