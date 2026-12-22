@@ -158,7 +158,7 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     (
       await post({
         action: "install",
-        entries: [["too.watt", "x".repeat(768 * 1024)]],
+        entries: [["too.watt", "x".repeat(792 * 1024)]],
       })
     ).error,
     "Request too large.",
@@ -3711,7 +3711,7 @@ test("query selects a unique folded operand by export, sign and position", async
 
 test("compiled tools and workspace bytes have independent limits and commit together", async () => {
   const owner = "profile-limits";
-  const chunk = "ä".repeat(127 * 1024);
+  const chunk = "ä".repeat(131 * 1024);
   const files = { "first.watt": chunk, "second.watt": chunk, "third.watt": chunk };
   const toolset = { compiler: "a".repeat(159 * 1024) };
   const save = (disk) => commit(env.DB, owner, disk);
@@ -4317,6 +4317,8 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies[64].result.revision, replies[63].result.diff.revision);
   assert.deepEqual(replies[67].params.diagnostics, []);
   assert.equal(replies[68].params.diagnostics[0].message, "peer/util.watt: duplicate macro near byte 26");
+  assert.deepEqual(replies[72].result[0].range.start, { line: 0, character: 15 });
+  assert.deepEqual(replies[74].result[0].range.start, { line: 1, character: 9 });
   assert.equal(replies[70].id, "λ\"\n\0");
   assert.deepEqual(replies[70].result.diagnostics, []);
   const [problem] = replies[36].result.diagnostics;

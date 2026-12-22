@@ -597,10 +597,10 @@ fn language_server_replays_an_isolated_transcript() {
         let s = v.to_string();
         format!("Content-Length: {}\r\n\r\n{s}", s.len())
     };
-    let run = |input: &str| {
+    let replay = |driver: &[u8], input: &str| {
         let mut data = vec![];
         for bytes in [
-            driver.as_slice(),
+            driver,
             source.as_slice(),
             compiler.as_slice(),
             input.as_bytes(),
@@ -615,6 +615,14 @@ fn language_server_replays_an_isolated_transcript() {
         INPUT.with_borrow_mut(|mem| *mem = data);
         candidate::candidate(2, 0, 0, 8)
     };
+    // A coordinate trap must abort the session instead of publishing a bogus range.
+    let broken = wat::parse_str(
+        include_str!("../../../bootstrap/editor.watt")
+            .replace("(global.set $point_byte (local.get $at))", "unreachable"),
+    )
+    .unwrap();
+    assert!(replay(&broken, &(frame(&requests[0]) + &frame(&requests[3]))) < 0);
+    let run = |input: &str| replay(&driver, input);
     assert!(run(&frame(requests.last().unwrap())) < 0);
     for malformed in [
         "Content-Length: 9\r\n\r\n{}",

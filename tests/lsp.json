@@ -71,6 +71,10 @@
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/peer/main.watt","text":"(module (import-source \"util.watt\" \"f\" (func $f)) (export \"f\" (func $f)))","version":1}}},
   {"method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///home/peer/util.watt"}}},
   {"id":"λ\"\n\u0000","method":"watt/query","params":{"textDocument":{"uri":"file:///home/left/main.watt"}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:coordinates","text":"(module (;🎵;) (func $f))","version":1}}},
+  {"id":48,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:coordinates"}}},
+  {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:coordinates","version":2},"contentChanges":[{"text":"(module\n(;abcd;) (func $f))"}]}},
+  {"id":49,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:coordinates"}}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

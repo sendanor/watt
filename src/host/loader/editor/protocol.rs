@@ -48,17 +48,6 @@ fn read_frame(
         .ok_or(fault("invalid JSON-RPC message"))
 }
 
-fn position(text: &str, at: usize) -> Value {
-    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
-    let col = before.rsplit('\n').next().unwrap().encode_utf16().count();
-    json!({"line":before.matches('\n').count(),"character":col})
-}
-
-fn range(text: &str, span: &Value) -> Value {
-    let point = |key: &str| position(text, span[key].as_u64().unwrap_or_default() as usize);
-    json!({"start":point("start"),"end":point("end")})
-}
-
 // A private source tool can return arbitrary bytes. Only recognized
 // records may proceed to the compiler or the diagnostic renderer.
 fn prepared_body(record: &[u8]) -> Result<&[u8]> {
@@ -381,24 +370,25 @@ fn diagnostics(
     scope: &mut Scope,
     uri: &str,
     text: &str,
-    docs: Option<Documents<'_>>,
-) -> Vec<Value> {
-    let Ok(view) = snapshot(scope, text, None, docs) else {
-        return vec![
-            json!({"code":"INVALID_SOURCE","severity":1,"message":scope.source_error(text, "Invalid source"),"range":range(text,&Value::Null)}),
-        ];
+    view: Result<Value>,
+    mut range: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    let Ok(view) = view else {
+        return Ok(vec![
+            json!({"code":"INVALID_SOURCE","severity":1,"message":scope.source_error(text, "Invalid source"),"range":range(&Value::Null)?}),
+        ]);
     };
     let mut out = Vec::new();
     for d in view["diagnostics"].as_array().unwrap() {
         let severity = if d["code"] == "INVALID_SOURCE" { 1 } else { 2 };
-        let mut item = json!({"code":d["code"],"severity":severity,"source":"watt","message":d["message"],"range":range(text,&d["span"])});
+        let mut item = json!({"code":d["code"],"severity":severity,"source":"watt","message":d["message"],"range":range(&d["span"])?});
         if let Some(span) = d["related"].get(1) {
             item["relatedInformation"] =
-                json!([{"location":{"uri":uri,"range":range(text,span)},"message":"Defined here"}]);
+                json!([{"location":{"uri":uri,"range":range(span)?},"message":"Defined here"}]);
         }
         out.push(item);
     }
-    out
+    Ok(out)
 }
 
 // WATT selects at most one function. Marshal its effective signature
@@ -463,6 +453,18 @@ pub(super) fn serve(
     let route = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
+    let position = instance.get_typed_func::<(u32, u32), u64>(&mut store, "position")?;
+    let range = |store: &mut super::Store<super::StoreLimits>,
+                 handle: u32,
+                 span: &Value|
+     -> Result<Value> {
+        let mut point = |key: &str| -> Result<Value> {
+            let at = span[key].as_u64().unwrap_or_default().min(LIMIT as u64) as u32;
+            let packed = position.call(&mut *store, (handle, at))?;
+            Ok(json!({"line":packed >> 32,"character":packed as u32}))
+        };
+        Ok(json!({"start":point("start")?,"end":point("end")?}))
+    };
     let lookup = instance.get_typed_func::<(u32, u32), u32>(&mut store, "lookup")?;
     // The header, URI and method each borrow the same transfer page in turn.
     // Even the empty URI needs one lookup, and chunks may split a scalar.
@@ -557,7 +559,10 @@ pub(super) fn serve(
                     memory.write(&mut store, body.start, text.as_bytes())?;
                     memory.write(&mut store, body.end, uri.as_bytes())?;
                     let mut read = |key: &str| load(&mut store, key);
-                    diagnostics(&mut scope, uri, text, path.map(|_| &mut read as Documents))
+                    let view =
+                        snapshot(&mut scope, text, None, path.map(|_| &mut read as Documents));
+                    let locate = |span: &Value| range(&mut store, handle, span);
+                    diagnostics(&mut scope, uri, text, view, locate)?
                 };
                 (
                     false,
@@ -608,10 +613,11 @@ pub(super) fn serve(
             7..=9 => {
                 let text = document(memory.data(&store), slot)?;
                 if op == 9 {
+                    let whole = json!({"start":0,"end":text.len()});
                     scope.text = text.as_bytes().to_vec();
                     match scope.source("fmt", None) {
                         Ok(bytes) => result(
-                            json!([{"range":{"start":position(text,0),"end":position(text,text.len())},"newText":String::from_utf8_lossy(&bytes)}]),
+                            json!([{"range":range(&mut store,slot,&whole)?,"newText":String::from_utf8_lossy(&bytes)}]),
                         ),
                         Err(_) => error(scope.source_error(text, "invalid source")),
                     }
@@ -650,7 +656,7 @@ pub(super) fn serve(
                         Ok(view) => {
                             let mut symbols = Vec::new();
                             for symbol in view["symbols"].as_array().unwrap() {
-                                let span = range(text, &symbol["span"]);
+                                let span = range(&mut store, slot, &symbol["span"])?;
                                 symbols.push(json!({"name":symbol["name"],"range":span,"selectionRange":span,"kind":12}));
                             }
                             result(Value::Array(symbols))

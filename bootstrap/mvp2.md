@@ -47,6 +47,8 @@ The WATT editor indexes URIs by their exact spelling. The editor owns 256 record
 
 `lookup(total, offset) -> i32` compares exact URI bytes. Starting at offset zero, copy up to 65536 bytes of the key to address 65536 and call once per chunk, including one call for an empty key. Both arguments count bytes as i32 values. Fill each chunk except the last. Finish the sequence before another lookup or mutation. Only a complete match returns a positive handle. Intermediate calls and misses return zero.
 
+For symbols, diagnostics and formatting, `position(handle: i32, offset: i32) -> i64` converts a zero-based byte offset to a zero-based UTF-16 position. The high word holds the line and the low word holds the character. Offsets past EOF clamp to the end. An offset inside a UTF-8 scalar rounds down to its start. The editor reuses the last position for ordered lookups in the same open body. Always reserve before changing text, even when the new byte length matches.
+
 For hover, the WATT editor's `cursor(handle, line, character)` converts UTF-16 coordinates to a one-based byte position. The internal `source.wasm query FILE --hover POSITION` request returns a snapshot with zero or one symbol. The adapter serializes that signature and its documentation as plaintext.
 
 Mode 0 accepts `source.wasm tool SOURCE PROGRAM WRITE FORMAT [DISK]`. The host queries the saved source and runs PROGRAM against its fields. A selector lookup runs the WATT source tool against the same single-file snapshot and checks the revision before handing the field ID to the session. Only the resulting proposal enters the patch workflow. The program has no disk or WASI imports.

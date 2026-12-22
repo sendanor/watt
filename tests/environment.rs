@@ -4045,6 +4045,12 @@ fn shared_lsp_session_is_ephemeral() {
         out[68]["params"]["diagnostics"][0]["message"],
         "peer/util.watt: duplicate macro near byte 26"
     );
+    for (index, line, character) in [(72, 0, 15), (74, 1, 9)] {
+        assert_eq!(
+            out[index]["result"][0]["range"]["start"],
+            serde_json::json!({"line":line,"character":character})
+        );
+    }
     assert_eq!(out[70]["id"], "λ\"\n\0");
     assert_eq!(out[70]["result"]["diagnostics"], serde_json::json!([]));
     let import = &out[36]["result"]["diagnostics"][0];

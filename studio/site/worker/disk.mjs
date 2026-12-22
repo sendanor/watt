@@ -30,7 +30,9 @@ export class DiskError extends Error {}
 function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
-export const maxDiskBytes = 768 * 1024;
+// Fit the full public catalog while keeping the serialized disk below
+// 1 MiB even with 64 KiB of extra artifacts and a 160 KiB toolset.
+export const maxDiskBytes = 792 * 1024;
 // Leave editing room for the bundled source tool. The workspace and
 // request limits still apply independently to the serialized data.
 export const maxSourceBytes = 320 * 1024;
@@ -145,7 +147,7 @@ export function encodeDisk({ files, directories, artifacts = {}, toolset }) {
   check(
     Object.keys(files).length + Object.keys(artifacts).length <= 128 &&
       fits,
-    "Disk limit is 128 files and 768 KiB plus 64 KiB for artifacts.",
+    `Disk limit is 128 files and ${maxDiskBytes / 1024} KiB plus 64 KiB for artifacts.`,
   );
   return data;
 }

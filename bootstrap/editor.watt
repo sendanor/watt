@@ -9,6 +9,7 @@
   (export "replace" (func $replace))
   (export "release" (func $release))
   (export "finish" (func $finish))
+  (export "position" (func $position))
   (export "cursor" (func $cursor))
   (export "preview" (func $preview))
   (export "header" (func $header))
@@ -166,6 +167,63 @@
   ;; i64 version. Each body is immediately followed by its exact URI bytes.
   (global $used (mut i32) (i32.const 0))
 
+  ;; Resume ordered span lookups only within one immutable document.
+  ;; The cached byte boundary is relative to the body, even after compaction.
+  (global $point_slot (mut i32) (i32.const 0))
+  (global $point_byte (mut i32) (i32.const 0))
+  (global $point_value (mut i64) (i64.const 0))
+
+  ;; Return the zero-based line in the high word and UTF-16 column in
+  ;; the low word. Clamp to EOF and round partial UTF-8 scalars down.
+  (func $position (param $slot i32) (param $at i32) (result i64)
+    (local $base i32) (local $size i32) (local $i i32) (local $point i64)
+    (local $c i32) (local $word i64) (local $lf i64)
+    (local.set $base (call $active (local.get $slot)))
+    (call $require (local.get $base))
+    (local.set $size (i32.load offset=4 (local.get $slot)))
+    (if (i32.ge_u (local.get $at) (local.get $size))
+      (then (local.set $at (local.get $size)))
+      (else
+        (loop $boundary
+          (if (i32.eq (i32.and (i32.load8_u (i32.add (local.get $base) (local.get $at))) (i32.const 192)) (i32.const 128))
+            (then
+              (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+              (br $boundary))))))
+    (if (i32.and (i32.eq (local.get $slot) (global.get $point_slot))
+        (i32.ge_u (local.get $at) (global.get $point_byte)))
+      (then
+        (local.set $i (global.get $point_byte))
+        (local.set $point (global.get $point_value))))
+    (block $done
+      (loop $scan
+        (br_if $done (i32.eq (local.get $i) (local.get $at)))
+        ;; Skip eight plain ASCII bytes within the session fuel limit.
+        ;; XOR maps LF to zero. A borrow into a high bit flags a zero
+        ;; byte, and any original high bit also forces scalar handling.
+        (if (i32.ge_u (i32.sub (local.get $at) (local.get $i)) (i32.const 8))
+          (then
+            (local.set $word (i64.load align=1 (i32.add (local.get $base) (local.get $i))))
+            (local.set $lf (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
+            (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
+                  (i64.or (local.get $word) (i64.sub (local.get $lf) (i64.const 0x0101010101010101)))))
+              (then
+                (local.set $point (i64.add (local.get $point) (i64.const 8)))
+                (local.set $i (i32.add (local.get $i) (i32.const 8)))
+                (br $scan)))))
+        (local.set $c (i32.load8_u (i32.add (local.get $base) (local.get $i))))
+        (if (i32.eq (local.get $c) (i32.const 10))
+          (then (local.set $point (i64.add (i64.and (local.get $point) (i64.const 0xffffffff00000000)) (i64.const 4294967296))))
+          (else
+            (if (i32.ne (i32.and (local.get $c) (i32.const 192)) (i32.const 128))
+              (then (local.set $point (i64.add (local.get $point)
+                    (select (i64.const 2) (i64.const 1) (i32.ge_u (local.get $c) (i32.const 240)))))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (global.set $point_slot (local.get $slot))
+    (global.set $point_byte (local.get $at))
+    (global.set $point_value (local.get $point))
+    local.get $point)
+
   ;; Validate a session handle before reading or moving an open body.
   (func $active (param $slot i32) (result i32)
     (if (i32.ge_u (i32.sub (local.get $slot) (i32.const 16384)) (i32.const 6144))
@@ -229,6 +287,7 @@
     (local.set $start (call $active (local.get $slot)))
     (call $require (local.get $start))
     (local.set $length (i32.add (i32.load offset=4 (local.get $slot)) (i32.load offset=8 (local.get $slot))))
+    (global.set $point_slot (i32.const 0))
     (memory.fill (local.get $slot) (i32.const 0) (i32.const 24))
     (if (i32.eqz (local.get $length)) (then (return)))
     (local.set $end (i32.add (local.get $start) (local.get $length)))
@@ -262,6 +321,7 @@
       (then
         (if (i32.eq (local.get $size) (i32.load offset=4 (local.get $slot)))
           (then
+            (global.set $point_slot (i32.const 0))
             (i64.store offset=16 (local.get $slot) (local.get $version))
             (return (local.get $slot))))
         (call $close (local.get $slot)))

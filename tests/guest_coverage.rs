@@ -2022,6 +2022,7 @@ fn editor_source_lines() -> Result<()> {
         let replace = driver.get_typed_func::<(u32, u32), ()>(&mut store, "replace")?;
         let release = driver.get_typed_func::<u32, ()>(&mut store, "release")?;
         let finish = driver.get_typed_func::<(), u32>(&mut store, "finish")?;
+        let position = driver.get_typed_func::<(u32, u32), u64>(&mut store, "position")?;
         let cursor = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
         let reserve = driver.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "reserve")?;
         let close = driver.get_typed_func::<u32, ()>(&mut store, "close")?;
@@ -2050,6 +2051,22 @@ fn editor_source_lines() -> Result<()> {
         for (line, col, expected) in [(0, 0, 1), (1, 1, 3), (1, 2, 7), (1, 9, 9), (3, 0, 10)] {
             assert_eq!(cursor.call(&mut store, (active, line, col))?, expected);
         }
+        let source = "x\n🎵λ\n";
+        for at in (0..=source.len()).chain((0..source.len()).rev()) {
+            let before = &source[..source.floor_char_boundary(at)];
+            let line = before.matches('\n').count() as u64;
+            let col = before.rsplit('\n').next().unwrap().encode_utf16().count() as u64;
+            assert_eq!(
+                position.call(&mut store, (active, at as u32))?,
+                line << 32 | col
+            );
+        }
+        assert_eq!(position.call(&mut store, (active, u32::MAX))?, 2 << 32);
+        assert_eq!(reserve.call(&mut store, (active, 2, 9, 3))?, active as i32);
+        mem.write(&mut store, 196608, b"abcdefghi")?;
+        assert_eq!(position.call(&mut store, (active, 9))?, 9);
+        mem.write(&mut store, 196608, source.as_bytes())?;
+        assert_eq!(reserve.call(&mut store, (active, 2, 9, 4))?, active as i32);
         let header = driver.get_typed_func::<u32, i32>(&mut store, "header")?;
         assert_eq!(header.call(&mut store, 8193)?, -1);
         for (line, expected) in [
@@ -2152,6 +2169,7 @@ fn editor_source_lines() -> Result<()> {
         }
         close.call(&mut store, active)?;
         assert!(cursor.call(&mut store, (active, 0, 0)).is_err());
+        assert!(position.call(&mut store, (active, 0)).is_err());
         if case == "space" {
             let wide = reserve.call(&mut store, (0, 65537, 0, 1))? as u32;
             let name = vec![b'x'; 65537];

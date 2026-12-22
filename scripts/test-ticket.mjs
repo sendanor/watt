@@ -66,6 +66,11 @@ assert.equal(prefix, peer);
 const doc = left.reserve(0, 4, 4, 2n);
 leftBytes.write("keep", leftBytes.readUInt32LE(doc));
 rightBytes.write("other", rightBytes.readUInt32LE(peer));
+leftBytes.write("🎵\n", leftBytes.readUInt32LE(prefix));
+assert.equal(left.position(prefix, 3), 0n);
+assert.equal(left.position(prefix, 4), 2n);
+assert.equal(left.position(prefix, 5), 1n << 32n);
+assert.equal(right.position(peer, 5), 5n);
 leftBytes.write("one", leftBytes.readUInt32LE(prefix) + 5);
 rightBytes.write("two", rightBytes.readUInt32LE(peer) + 5);
 leftBytes.write("name", leftBytes.readUInt32LE(doc) + 4);
@@ -81,6 +86,27 @@ const start = leftBytes.readUInt32LE(doc);
 assert.equal(leftBytes.toString("utf8", start, start + 4), "keep");
 assert.equal(rightBytes.toString("utf8", start, start + 5), "other");
 assert.throws(() => left.close(prefix), WebAssembly.RuntimeError);
+// Move LF and multibyte scalars across every alignment of the word scan.
+// JS string lengths count UTF-16 units independently of the editor.
+for (let padding = 0; padding < 8; padding++) {
+  const text = "a".repeat(16 + padding) + "\r\nβ🎵λ\n" + "z".repeat(17);
+  const bytes = Buffer.byteLength(text);
+  const slot = left.reserve(0, 0, bytes, 1n);
+  leftBytes.write(text, leftBytes.readUInt32LE(slot));
+  let line = 0n;
+  let column = 0n;
+  const expected = [];
+  for (const scalar of text) {
+    for (let i = 0; i < Buffer.byteLength(scalar); i++) expected.push((line << 32n) | column);
+    if (scalar === "\n") {
+      line++;
+      column = 0n;
+    } else column += BigInt(scalar.length);
+  }
+  expected.push((line << 32n) | column);
+  for (let at = bytes; at >= 0; at--) assert.equal(left.position(slot, at), expected[at]);
+  left.close(slot);
+}
 console.log("PASS isolated WATTLE editor records and compaction");
 
 const a = connect(first);
