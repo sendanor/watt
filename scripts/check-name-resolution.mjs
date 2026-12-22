@@ -18,11 +18,17 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
   })
 }
 
-function run(...args) {
-  const result = spawnSync(watt, args, { cwd: work, env: defaultHostEnv, timeout: 60000 })
+function invoke(args, settings = {}, status = 0) {
+  const result = spawnSync(watt, args, {
+    cwd: work, env: { ...defaultHostEnv, ...settings }, timeout: 60000,
+  })
   if (result.error) throw result.error
-  assert.equal(result.status, 0, args.join(" ") + "\n" + result.stderr)
-  return result.stdout
+  assert.equal(result.status, status, args.join(" ") + "\n" + result.stderr)
+  return status ? result.stderr.toString() : result.stdout
+}
+
+function run(...args) {
+  return invoke(args)
 }
 
 function prepare() {
@@ -217,6 +223,88 @@ function exerciseLocations() {
   }
 }
 
+// Exercise the documented suite boundary with explicit labels. Unlike the
+// 47 anonymous cases above, each label needs a distinct export and case ID.
+function exerciseNamedCases() {
+  const limit = 1024
+  const label = i => "sample_" + String(i).padStart(4, "0")
+  const test = i => `(test $${label(i)} (args ${i}) (expect ${i}))`
+  const tests = Array.from({ length: limit }, (_, i) => test(i))
+  const after = '(func $later (export "later") (param i32) (result i32)\n' +
+    tests.join("\n") + "\nlocal.get 0)"
+  const text = mixedProgram(true, true, { withTest: false, after, segments: 382 })
+  const input = join(work, "case.watt")
+  const load = source => {
+    const padded = source.padEnd(593210)
+    assert.equal(Buffer.byteLength(padded), 593210)
+    writeFileSync(input, padded)
+    run("disk", "put", "qa.disk", "case.watt", "case.watt")
+  }
+  const read = path => readFileSync(join(work, path))
+  const disk = path => run("disk", "cat", "qa.disk", path)
+  const cli = ["build", "case.watt", "-o", "named.wasm"]
+  const shell = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", "--compiler", "compiler.wasm"]
+  const guest = [...shell, "build", "case.watt", "named.wasm"]
+  const emit = [...shell, "test", "--emit-wasm", "case.watt", "-o", "named-suite.wasm"]
+  const extract = ["run", "--wasi", "--root", ".", "compiler.wasm", "--", "test", "--emit-wasm",
+    "case.watt", "-o", "named-suite.wasm", "--module", "named-module.wasm", "--cases", "named.json"]
+
+  load(text)
+  run(...cli)
+  const production = read("named.wasm")
+  run(...guest)
+  assert.deepEqual(disk("named.wasm"), production)
+  invoke(cli, { WATT_COMPILER_FUEL: "500000000" })
+  assert.deepEqual(read("named.wasm"), production)
+  run(...extract)
+  assert.deepEqual(read("named-module.wasm"), production)
+  run(...emit)
+  const suite = read("named-suite.wasm")
+  assert.deepEqual(disk("named-suite.wasm"), suite)
+  const target = new WebAssembly.Instance(new WebAssembly.Module(production)).exports
+  assert.equal(target.probe(), mixedSum)
+  const checks = new WebAssembly.Instance(new WebAssembly.Module(suite), { target }).exports
+  const cases = JSON.parse(read("named.json"))
+  assert.equal(cases.length, limit)
+  assert.equal(Object.keys(checks).length, limit)
+  let start = text.indexOf(tests[0])
+  const firstLine = text.slice(0, start).split("\n").length
+  for (const [i, entry] of cases.entries()) {
+    const id = "test_later@" + label(i)
+    assert.equal(entry.id, id)
+    assert.equal(entry.export, id)
+    assert.equal(entry.target, "later")
+    assert.deepEqual(entry.args, [i])
+    assert.equal(entry.expect, i)
+    const end = start + tests[i].length
+    assert.deepEqual(entry.span, { line: firstLine + i, column: 1, start, end })
+    assert.equal(checks[id](), 1, id)
+    start = end + 1
+  }
+  console.log("PASS named cases", limit, "spans and exports,", production.length, "production bytes")
+
+  // Change a production instruction so an accidental replacement is observable.
+  const changed = text.replace("local.get 0)\n)\n", "i32.const 0)\n)\n")
+  assert.notEqual(changed, text)
+  load(changed)
+  for (const args of [cli, guest]) {
+    assert.match(invoke(args, { WATT_COMPILER_FUEL: "1000" }, 2), /fuel/i)
+  }
+  assert.deepEqual(read("named.wasm"), production)
+  assert.deepEqual(disk("named.wasm"), production)
+  // The extra case must hit the suite limit, not the source or fuel budget.
+  load(changed.replace(tests.at(-1), tests.at(-1) + "\n" + test(limit)))
+  for (const args of [cli, guest, emit]) {
+    const error = invoke(args, {}, 2)
+    assert.match(error, /capacity|test limit|case limit/i)
+    assert.doesNotMatch(error, /fuel|source bytes|tokens/i)
+  }
+  assert.deepEqual(read("named.wasm"), production)
+  assert.deepEqual(disk("named.wasm"), production)
+  assert.deepEqual(disk("named-suite.wasm"), suite)
+  console.log("PASS named cases, exhausted fuel and first excess case preserve previous outputs")
+}
+
 try {
   prepare()
   for (const kind of ["func", "global"]) {
@@ -225,6 +313,7 @@ try {
   }
   exerciseMixed()
   exerciseLocations()
+  exerciseNamedCases()
   if (failures.length) {
     console.error("Failed cases:", failures.join(", "))
     process.exitCode = 1
