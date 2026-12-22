@@ -141,6 +141,17 @@ fn private_compiler_must_return_both_modules_and_only_named_outputs() {
     let rejected = tool(compiler, 0, &args, &outputs, "", &[("main.watt", &pair)]);
     set_test_cases(1024);
     assert!(rejected.unwrap_err().contains("limit"));
+    // A generous policy must leave the small merged suite within the
+    // private compiler's memory grant. Neither file needs extra pages.
+    let combined = [args.as_slice(), &["--suite", "extra.watt"]].concat();
+    let extra = r#"(interface $I (func $square (param i32) (result i32)))
+        (test-suite $T (target $I) (test $square (args 4) (expect 16)))"#;
+    let inputs = [files[0], ("extra.watt", extra)];
+    let baseline = tool(compiler, 0, &combined, &outputs, "", &inputs).unwrap();
+    set_test_cases(u32::MAX as usize);
+    let expanded = tool(compiler, 0, &combined, &outputs, "", &inputs);
+    set_test_cases(1024);
+    assert_eq!(expanded.unwrap(), baseline);
     let result = tool(compiler, 0, &args, &outputs, "", &files).unwrap();
     assert_eq!(
         result.windows(4).filter(|bytes| *bytes == b"\0asm").count(),

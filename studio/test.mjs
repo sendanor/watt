@@ -4512,3 +4512,22 @@ test("test exports grow beyond the production namespace without changing product
   const maximum = hostPolicy(modules, {WATT_TEST_CASES: "4294967295"});
   assert.deepEqual(compile(maximum.compiler, files, "large.watt"), compile(grant.compiler, files, "large.watt"));
 });
+
+test("merged reports keep both original source spans under a maximal case grant", () => {
+  const files = {
+    "main.watt": '(module (func (export "id") (param i32) (result i32)\n  (test $a (args 0) (expect 0)) local.get 0))',
+    "extra.watt": ';; λ\r\n(interface $I (func $id (param i32) (result i32)))\r\n(test-suite $T (target $I)\r\n    (test $id (args 1) (expect 1)))',
+  };
+  const outputs = ["suite.wasm", "module.wasm", "report.json"];
+  const run = compiler => executeWasi(compiler, [
+    "compiler.wasm", "test", "--emit-wasm", "main.watt", "-o", outputs[0],
+    "--module", outputs[1], "--report", outputs[2], "--suite", "extra.watt",
+  ], files, "", undefined, {outputs}).writes;
+  const writes = run(hostPolicy(modules, {WATT_TEST_CASES: "4294967295"}).compiler);
+  assert.deepEqual(writes, run(modules.compiler));
+  const {tests} = JSON.parse(new TextDecoder().decode(writes.get("report.json")));
+  assert.deepEqual(tests.map(({file, span}) => [file, span.line, span.column, span.start]), [
+    ["main.watt", 2, 3, Buffer.from(files["main.watt"]).indexOf("(test $a")],
+    ["extra.watt", 4, 5, Buffer.from(files["extra.watt"]).indexOf("(test $id")],
+  ]);
+});
