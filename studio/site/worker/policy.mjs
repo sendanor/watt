@@ -1,15 +1,28 @@
-// Wrap shared modules per request. Only fresh instances receive the grant.
-export function casePolicy(modules, raw) {
-  if (raw === undefined) return modules;
-  const caseLimit = Number(raw);
-  if (!/^[0-9]+$/.test(raw) || caseLimit < 1 || caseLimit > 4096)
-    throw Error("WATT_TEST_CASES must be an integer from 1 to 4096");
-  const wrap = module => ({ module, caseLimit });
-  return { ...modules, compiler: wrap(modules.compiler), runtime: wrap(modules.runtime) };
+// Wrap shared modules per request. Only fresh instances receive the grants.
+function allowance(env, key, fallback, maximum) {
+  const raw = env[key] ?? String(fallback);
+  const value = Number(raw);
+  if (!/^[0-9]+$/.test(raw) || value < 1 || value > maximum)
+    throw Error(`${key} must be an integer from 1 to ${maximum}`);
+  return value;
+}
+
+export function hostPolicy(modules, env) {
+  const caseLimit = allowance(env, "WATT_TEST_CASES", 1024, 4096);
+  const header = allowance(env, "WATT_LSP_HEADER_BYTES", 8192, 65536);
+  const body = allowance(env, "WATT_LSP_BODY_BYTES", 8388608, 8388608);
+  return {
+    ...modules,
+    compiler: { module: modules.compiler, caseLimit },
+    runtime: { module: modules.runtime, caseLimit, header, body },
+  };
 }
 
 export function runtimeExports(runtime) {
   const vm = new WebAssembly.Instance(runtime.module ?? runtime, {}).exports;
-  if (runtime.caseLimit) vm.set_test_cases(runtime.caseLimit);
+  if (runtime.caseLimit) {
+    vm.set_test_cases(runtime.caseLimit);
+    vm.set_lsp_limits(runtime.header, runtime.body);
+  }
   return vm;
 }

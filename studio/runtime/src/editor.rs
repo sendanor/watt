@@ -130,6 +130,16 @@ pub(super) fn run(
     bridge::run(engine, driver, code, scope, &snapshot, limits())
 }
 
+thread_local! {
+    static FRAME_LIMITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((8192, 8 << 20)) };
+}
+
+#[no_mangle]
+pub extern "C" fn set_lsp_limits(header: usize, body: usize) {
+    assert!((1..=65536).contains(&header) && (1..=8 << 20).contains(&body));
+    FRAME_LIMITS.set((header, body));
+}
+
 pub(super) fn lsp(
     engine: &Engine,
     driver: &[u8],
@@ -148,7 +158,14 @@ pub(super) fn lsp(
     };
     let mut buffer = vec![0; (1 << 20) - 8];
     let mut output = &mut buffer[..];
-    let status = protocol::serve(engine, driver, scope, input, &mut output)?;
+    let status = protocol::serve(
+        engine,
+        driver,
+        scope,
+        FRAME_LIMITS.get(),
+        input,
+        &mut output,
+    )?;
     let left = output.len();
     buffer.truncate(buffer.len() - left);
     if status != 0 {

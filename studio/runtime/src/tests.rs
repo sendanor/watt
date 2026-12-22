@@ -640,6 +640,12 @@ fn language_server_replays_an_isolated_transcript() {
     .unwrap();
     assert!(replay(&broken, &(frame(&requests[0]) + &frame(&requests[3]))) < 0);
     let run = |input: &str| replay(&driver, input);
+    let extended = format!("X:{}\n{}", "a".repeat(8192), frame(&requests[2]));
+    editor::set_lsp_limits(65536, 1);
+    assert!(run(&extended) < 0);
+    editor::set_lsp_limits(65536, 8 << 20);
+    assert!(run(&extended) > 0);
+    editor::set_lsp_limits(8192, 8 << 20);
     assert!(run(&frame(requests.last().unwrap())) < 0);
     for malformed in [
         "Content-Length: 9\r\n\r\n{}",

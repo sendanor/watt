@@ -67,7 +67,7 @@
   ;; or -1 to end a malformed session. Never read beyond the staged line.
   (func $header (param $size i32) (result i32)
     (local $end i32) (local $i i32) (local $byte i32) (local $same i32)
-    (if (i32.ge_u (i32.sub (local.get $size) (i32.const 1)) (i32.const 8192))
+    (if (i32.ge_u (i32.sub (local.get $size) (i32.const 1)) (i32.const 65536))
       (then (return (i32.const -1))))
     (local.set $end (i32.add (i32.const 65535) (local.get $size)))
     (if (i32.ne (i32.load8_u (local.get $end)) (i32.const 10)) (then (return (i32.const -1))))

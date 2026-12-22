@@ -4774,3 +4774,47 @@ fn shared_lsp_session_is_ephemeral() {
     assert_eq!(replies[2]["error"]["code"], -32602);
     assert_eq!(before, p.read("dev"));
 }
+
+#[test]
+fn lsp_host_frame_budgets() {
+    let p = workspace("lsp-budgets", false);
+    for args in [
+        &["lsp"][..],
+        &["run", "--shell", "--disk", "dev", "shell.wasm", "--", "lsp"],
+    ] {
+        let run = |header: usize, body: usize, wire: &str, status: i32| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .args(args)
+                .env("WATT_LSP_HEADER_BYTES", header.to_string())
+                .env("WATT_LSP_BODY_BYTES", body.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(wire.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(status), "{args:?} {out:?}");
+            String::from_utf8(out.stderr).unwrap()
+        };
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let head = format!(
+            "X:{}\nContent-Length: {}\r\n\r\n",
+            "x".repeat(8192),
+            request.len()
+        );
+        let wire = format!("{head}{request}");
+        run(head.len(), request.len(), &wire.repeat(2), 0);
+        run(head.len() - 1, request.len(), &wire, 2);
+        assert!(run(head.len(), request.len() - 1, &head, 2).contains("WATT_LSP_BODY_BYTES"));
+        for (h, b) in [(0, 1), (65537, 1), (1, 8388609)] {
+            assert!(run(h, b, "", 2).contains("WATT_LSP_"));
+        }
+    }
+}

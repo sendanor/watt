@@ -2347,7 +2347,7 @@ fn editor_source_lines() -> Result<()> {
         assert!(item.call(&mut store, (8, long, 0, 0, 0, 0, 0)).is_err());
         close.call(&mut store, long)?;
         let header = driver.get_typed_func::<u32, i32>(&mut store, "header")?;
-        assert_eq!(header.call(&mut store, 8193)?, -1);
+        assert_eq!(header.call(&mut store, 65537)?, -1);
         for (line, expected) in [
             ("bad", -1),
             ("bad\n", -1),

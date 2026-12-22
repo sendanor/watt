@@ -5,19 +5,17 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 
-// TODO: Configure header and body quotas at the host boundary. Check
-// them against the session's available buffers before reading a frame.
 const LIMIT: usize = 8 << 20;
 const WINDOW: usize = 65536;
-const HEADER_LIMIT: usize = 8192;
 
 // The host bounds reads and allocations. The WATT session owns framing,
 // including header syntax, duplicate detection and the pending body size.
 fn read_frame(
     input: &mut impl BufRead,
+    (header_limit, body_limit): (usize, usize),
     mut header: impl FnMut(&[u8]) -> Result<i32>,
 ) -> Result<Option<usize>> {
-    let mut remaining = HEADER_LIMIT;
+    let mut remaining = header_limit;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -27,7 +25,7 @@ fn read_frame(
             .read_until(b'\n', &mut line)
             .ok()
             .ok_or(fault("invalid LSP header"))?;
-        if n == 0 && remaining == HEADER_LIMIT {
+        if n == 0 && remaining == header_limit {
             return Ok(None);
         }
         (n > 0)
@@ -36,7 +34,12 @@ fn read_frame(
         remaining -= n;
         match header(&line)? {
             0 => continue,
-            size if (1..=LIMIT as i32).contains(&size) => return Ok(Some(size as usize)),
+            size if size > 0 => {
+                if size as usize > body_limit {
+                    return Err(fault("LSP body exceeds WATT_LSP_BODY_BYTES"));
+                }
+                return Ok(Some(size as usize));
+            }
             _ => return Err(fault("invalid LSP header")),
         }
     }
@@ -495,6 +498,7 @@ pub(super) fn serve(
     engine: &Engine,
     driver: &[u8],
     mut scope: Scope,
+    limits: (usize, usize),
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<u32> {
@@ -587,7 +591,7 @@ pub(super) fn serve(
             let bytes = memory.data(&*store);
             Ok(Some(bytes[body_range(bytes, slot)?].to_vec()))
         };
-    while let Some(size) = read_frame(&mut input, |line| {
+    while let Some(size) = read_frame(&mut input, limits, |line| {
         memory.write(&mut store, WINDOW, line)?;
         header.call(&mut store, line.len() as u32)
     })? {

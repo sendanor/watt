@@ -326,14 +326,17 @@ fn evaluate(line: &str) -> Result<Value> {
 
 // Bound the entire header before allocating a body, including extension
 // lines. A duplicate length makes the boundary between messages ambiguous.
-fn frame_size(input: &mut impl BufRead) -> Result<Option<usize>> {
-    let mut remaining = 8192;
+fn frame_size(
+    input: &mut impl BufRead,
+    (header_limit, body_limit): (usize, usize),
+) -> Result<Option<usize>> {
+    let mut remaining = header_limit as u64;
     let mut size = None;
     let mut line = String::new();
     loop {
         line.clear();
         let n = io::Read::take(&mut *input, remaining).read_line(&mut line)?;
-        if n == 0 && remaining == 8192 {
+        if n == 0 && remaining == header_limit as u64 {
             return Ok(None);
         }
         ensure!(line.ends_with('\n'), "truncated or oversized LSP header");
@@ -355,7 +358,8 @@ fn frame_size(input: &mut impl BufRead) -> Result<Option<usize>> {
                 "invalid Content-Length"
             );
             let n = digits.parse::<usize>()?;
-            ensure!((1..=8 << 20).contains(&n), "invalid message size");
+            ensure!(n > 0, "invalid message size");
+            ensure!(n <= body_limit, "LSP body exceeds WATT_LSP_BODY_BYTES");
             size = Some(n);
         }
     }
@@ -375,7 +379,7 @@ pub(super) fn session(command: &str) -> Result<u8> {
             let result = evaluate(line.trim()).unwrap_or_else(host::expression::failure);
             writeln!(output, "{result}")?;
         } else {
-            let Some(size) = frame_size(&mut input)? else {
+            let Some(size) = frame_size(&mut input, crate::host::lsp_limits()?)? else {
                 break;
             };
             let mut data = vec![0; size];

@@ -190,3 +190,7 @@ The bundled WATT compiler, command sources, starter programs and library entries
 ## Test suite budget
 
 Set the Worker environment variable `WATT_TEST_CASES` to a decimal integer from 1 to 4096. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.
+
+## Editor input budgets
+
+Use the Worker environment settings [WATT_LSP_HEADER_BYTES and WATT_LSP_BODY_BYTES](../bootstrap/source-tools.md#portable-language-server) to bound each incoming editor frame. The Worker initializes each new runtime with `set_lsp_limits(header, body)` before running the transcript. A request cannot override these settings.

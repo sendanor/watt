@@ -440,6 +440,21 @@ pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
         .with_context(|| format!("{key} must be a positive decimal integer"))
 }
 
+/// The editor transfers one header page and decodes into an eight MiB arena.
+pub(crate) fn lsp_limits() -> Result<(usize, usize)> {
+    let header = allowance("WATT_LSP_HEADER_BYTES", 8192)?;
+    let body = allowance("WATT_LSP_BODY_BYTES", 8 << 20)?;
+    ensure!(
+        header <= 65536,
+        "WATT_LSP_HEADER_BYTES requested {header} bytes, maximum 65536 bytes"
+    );
+    ensure!(
+        body <= 8 << 20,
+        "WATT_LSP_BODY_BYTES requested {body} bytes, maximum 8388608 bytes"
+    );
+    Ok((header as usize, body as usize))
+}
+
 fn command_budget(compiler: bool, grant: Option<&ai::Grant>) -> Result<(u64, std::time::Duration)> {
     let mut fuel = allowance("WATT_COMMAND_FUEL", 500_000_000)?;
     let mut millis = allowance(

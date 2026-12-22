@@ -157,6 +157,7 @@ pub(super) fn lsp(disk: &Disk) -> Result<u32> {
         &crate::host::engine()?,
         &driver,
         scope,
+        crate::host::lsp_limits()?,
         std::io::stdin().lock(),
         std::io::stdout().lock(),
     )
