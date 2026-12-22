@@ -53,11 +53,23 @@ function prepare() {
 }
 
 function checkCommands() {
-  run(command, {}, fuel)
-  run(command, { WATT_COMPILER_FUEL: "1000000000" }, fuel)
+  const defaultCommand = /fuel limit 500000000, set WATT_COMMAND_FUEL/
+  run(command, {}, defaultCommand)
+  run(command, { WATT_COMPILER_FUEL: "1000000000" }, defaultCommand)
   run(command, { WATT_COMMAND_FUEL: "1000000000", WATT_COMPILER_FUEL: "1", WATT_COMPILER_TIMEOUT_MS: "1" })
   run(command, { WATT_COMMAND_TIMEOUT_MS: "1", WATT_COMMAND_FUEL: "1000000000" }, timeout)
   run([...command, "--", "WATT_COMMAND_FUEL=1000000000"], { WATT_COMMAND_FUEL: "1" }, fuel)
+  // The start section runs during instantiation, before the WASI entry point.
+  writeFileSync(join(work, "init.wat"), `(module (memory (export "memory") 1)
+    (func $init (local $n i32)
+      (local.set $n (i32.const 10000))
+      (loop $again
+        (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+    (start $init) (func (export "_start")))`)
+  run(["build", "init.wat", "-o", "init.wasm"])
+  const init = ["run", "--wasi", "init.wasm"]
+  run(init, { WATT_COMMAND_FUEL: "2345" }, /fuel limit 2345, set WATT_COMMAND_FUEL/)
+  run(init)
 }
 
 function checkCompilers() {
@@ -68,6 +80,12 @@ function checkCompilers() {
   run(["disk", "put", "qa.disk", "entry.watt", "entry.watt"])
   const low = { WATT_COMPILER_FUEL: "1" }
   const override = { WATT_COMMAND_FUEL: "1", WATT_COMPILER_FUEL: "500000000" }
+  // An inherited number still belongs to the compiler. Conversely, an
+  // exhausted outer shell never reaches the more generous compiler grant.
+  run(build, { WATT_COMMAND_FUEL: "2345" }, /fuel limit 2345, set WATT_COMPILER_FUEL/)
+  assert.deepEqual(readFileSync(join(work, "result.wasm")), previous)
+  run([...shell, ...guestBuild], override, /fuel limit 1, set WATT_COMMAND_FUEL/)
+  assert.deepEqual(run(["disk", "cat", "qa.disk", "result.wasm"]), previous)
   run(build, override)
   const next = readFileSync(join(work, "result.wasm"))
   assert.notDeepEqual(next, previous)

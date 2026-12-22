@@ -632,6 +632,8 @@ fn execute(
         .instantiate(&mut store, &module)
         .map_err(budget_error)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
+    // TODO(QA): Propagate a nested fuel diagnostic without the outer shell's
+    // Wasm backtrace and repeated "command trapped". Preserve unrelated traps.
     let status = match start.call(&mut store, ()).map_err(budget_error) {
         Ok(()) => 0,
         Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),
