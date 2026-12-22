@@ -783,3 +783,63 @@ fn shell_explain_reports_reply_bytes_without_trapping_or_printing_source() {
         assert!(!error.contains("backtrace") && !error.contains(marker));
     }
 }
+
+// Exercise the selector directly. No shell argument, disk quota or provider
+// reply buffer should impose a separate limit on these two input streams.
+fn explain_raw(input: &str, question: &str, budget: &str) -> serde_json::Value {
+    let p = Project::new(&format!("explain-raw-{budget}"));
+    build(&p, "source.wasm", include_str!("../bootstrap/source.watt"));
+    p.put("input", input);
+    p.put("question", question);
+    let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env("WATT_EXPLAIN_BYTES", budget)
+        .env("WATT_MEMORY_BYTES", "33554432")
+        .env("WATT_COMMAND_FUEL", "6000000000")
+        .env("WATT_COMMAND_TIMEOUT_MS", "90000")
+        .args([
+            "run",
+            "--wasi",
+            "--root",
+            ".",
+            "source.wasm",
+            "--",
+            "explain",
+            "input",
+            "1",
+            "question",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frame = String::from_utf8(output.stdout).unwrap();
+    let prompt = frame.strip_prefix("1-1\n").unwrap();
+    serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap()
+}
+
+#[test]
+fn explain_raw_ignores_a_large_unselected_tail() {
+    let input = format!("x\n{}", "z".repeat((4 << 20) - 1));
+    let data = explain_raw(&input, "Why?", "512");
+    assert_eq!(
+        data,
+        serde_json::json!({"question":"Why?", "first":1, "snippet":"x"})
+    );
+}
+
+#[test]
+fn explain_raw_keeps_large_question_and_snippet_separate() {
+    // Split different UTF-8 scalars across the old limit in both streams.
+    // The encoded record and retained input together require memory growth.
+    let boundary = (4 << 20) - 1;
+    let question = format!("{}λ?", "q".repeat(boundary));
+    let snippet = format!("{}🛰", "s".repeat(boundary));
+    let data = explain_raw(&format!("{snippet}\nexcluded"), &question, "9000000");
+    assert_eq!(data["first"], 1);
+    assert!(data["question"] == question);
+    assert!(data["snippet"] == snippet);
+}
