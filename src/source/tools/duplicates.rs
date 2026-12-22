@@ -31,6 +31,10 @@ enum Atom {
     Open,
     Close,
     Token(String),
+    // The preceding opcode identifies the namespace. The file ordinal
+    // distinguishes separate instances even when import names match.
+    Binding(usize, usize),
+    Nominal(usize, usize),
     Local(usize),
     Label(usize),
     Literal(String),
@@ -90,6 +94,122 @@ impl Matches {
 }
 
 #[derive(Default)]
+struct Namespace<'a> {
+    count: usize,
+    names: BTreeMap<&'a str, Option<usize>>,
+}
+
+impl<'a> Namespace<'a> {
+    fn add(&mut self, form: &Form<'a>) {
+        if let Some(name) = form.children.get(1).filter(|n| n.text.starts_with('$')) {
+            // Duplicate declarations make named references ambiguous.
+            self.names
+                .entry(name.text)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(self.count));
+        }
+        self.count += 1;
+    }
+
+    fn resolve(&self, operand: &str) -> Option<usize> {
+        if operand.starts_with('$') {
+            return *self.names.get(operand)?;
+        }
+        index(operand).filter(|&i| i < self.count)
+    }
+}
+
+#[derive(Default)]
+struct Module<'a> {
+    owner: usize,
+    globals: Namespace<'a>,
+    functions: Namespace<'a>,
+    memories: Namespace<'a>,
+    types: BTreeMap<&'a str, Option<Atom>>,
+}
+
+impl<'a> Module<'a> {
+    fn scalar(&self, name: &str) -> Option<Atom> {
+        match name {
+            "i32" | "i64" | "f32" | "f64" => Some(Atom::Token(name.into())),
+            _ => self.types.get(name)?.clone(),
+        }
+    }
+
+    // Imports occupy slots in the same index space as definitions. Never
+    // open a dependency to infer whether separate instances share state.
+    fn read(tree: &Tree<'a>, owner: usize) -> Self {
+        let mut module = Self {
+            owner,
+            ..Self::default()
+        };
+        for top in &tree.root.children {
+            let item = if matches!(top.head(), "import" | "import-source") {
+                top.children.get(3).unwrap_or(top)
+            } else {
+                top
+            };
+            match item.head() {
+                "alias" | "distinct" => {
+                    // Resolve aliases in declaration order. Distinct identities
+                    // belong to one selected file and one declaration.
+                    if let [_, name, base] = item.children.as_slice() {
+                        let ty = module.scalar(base.text).map(|base| {
+                            if item.head() == "alias" {
+                                base
+                            } else {
+                                Atom::Nominal(owner, item.start)
+                            }
+                        });
+                        module
+                            .types
+                            .entry(name.text)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(ty);
+                    }
+                }
+                "global" => module.globals.add(item),
+                "memory" => module.memories.add(item),
+                "func" => module.functions.add(item),
+                _ => {}
+            }
+        }
+        module
+    }
+}
+
+// Decode only scalar memory instructions. Preserve the access width and
+// sign in the opcode, and retain alignment and offset as immediates.
+fn access(op: &str) -> bool {
+    matches!(
+        op,
+        "i32.load"
+            | "i64.load"
+            | "f32.load"
+            | "f64.load"
+            | "i32.store"
+            | "i64.store"
+            | "f32.store"
+            | "f64.store"
+            | "i32.load8_s"
+            | "i32.load8_u"
+            | "i32.load16_s"
+            | "i32.load16_u"
+            | "i64.load8_s"
+            | "i64.load8_u"
+            | "i64.load16_s"
+            | "i64.load16_u"
+            | "i64.load32_s"
+            | "i64.load32_u"
+            | "i32.store8"
+            | "i32.store16"
+            | "i64.store8"
+            | "i64.store16"
+            | "i64.store32"
+    )
+}
+
+#[derive(Default)]
 struct Function<'a> {
     locals: BTreeMap<&'a str, usize>,
     count: usize,
@@ -99,9 +219,8 @@ struct Function<'a> {
 }
 
 impl<'a> Function<'a> {
-    // Conservatively skip nominal and inherited signatures until their
-    // declaration origin can be proven. Equal spelling is insufficient.
-    fn declare(&mut self, form: &Form<'a>, named: bool) -> Option<()> {
+    // Keep declaration order for both named and grouped index slots.
+    fn declare(&mut self, module: &Module<'_>, form: &Form<'a>, named: bool) -> Option<()> {
         let mut types = &form.children[1..];
         if named {
             if self.locals.insert(types[0].text, self.count).is_some() {
@@ -110,11 +229,8 @@ impl<'a> Function<'a> {
             types = &types[1..];
         }
         for ty in types {
-            if !matches!(ty.text, "i32" | "i64" | "f32" | "f64") {
-                return None;
-            }
             self.signature.push(Atom::Token(form.head().into()));
-            self.signature.push(Atom::Token(ty.text.into()));
+            self.signature.push(module.scalar(ty.text)?);
             self.count += usize::from(form.head() != "result");
         }
         Some(())
@@ -122,13 +238,14 @@ impl<'a> Function<'a> {
 
     fn sequence<'b>(
         &mut self,
+        module: &Module<'_>,
         nodes: impl Iterator<Item = &'b Form<'a>>,
         out: &mut Vec<Atom>,
     ) -> Option<()>
     where
         'a: 'b,
     {
-        let mut iter = nodes;
+        let mut iter = nodes.peekable();
         while let Some(node) = iter.next() {
             if !node.children.is_empty() {
                 let start = out.len();
@@ -141,7 +258,7 @@ impl<'a> Function<'a> {
                     self.labels.push(label);
                     body = &body[1 + usize::from(label.is_some())..];
                 }
-                self.sequence(body.iter(), out)?;
+                self.sequence(module, body.iter(), out)?;
                 out.push(Atom::Close);
                 if scoped {
                     self.labels.pop();
@@ -194,8 +311,40 @@ impl<'a> Function<'a> {
                     }
                     out.push(Atom::Literal(value.into()));
                 }
-                // A free call, memory or global operand has module identity.
-                // Never compare it as an unqualified index or identifier.
+                "wrap" | "unwrap" => {
+                    let ty = module.scalar(iter.next()?.text)?;
+                    if !matches!(ty, Atom::Nominal(..)) {
+                        return None;
+                    }
+                    out.push(ty);
+                }
+                "global.get" | "global.set" | "call" => {
+                    let namespace = if op == "call" {
+                        &module.functions
+                    } else {
+                        &module.globals
+                    };
+                    let slot = namespace.resolve(iter.next()?.text)?;
+                    out.push(Atom::Binding(module.owner, slot));
+                }
+                _ if access(op) => {
+                    let memory = iter
+                        .next_if(|n| {
+                            n.text.starts_with('$')
+                                || n.text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        })
+                        .map_or("0", |n| n.text);
+                    out.push(Atom::Binding(
+                        module.owner,
+                        module.memories.resolve(memory)?,
+                    ));
+                    for prefix in ["offset=", "align="] {
+                        if let Some(arg) = iter.next_if(|n| n.text.starts_with(prefix)) {
+                            let value = index(&arg.text[prefix.len()..])?;
+                            out.push(Atom::Token(format!("{prefix}{value}")));
+                        }
+                    }
+                }
                 "then" | "else" | "return" | "drop" | "select" | "unreachable" | "nop"
                 | "result" | "i32" | "i64" | "f32" | "f64" => {}
                 _ if ["i32.", "i64.", "f32.", "f64."]
@@ -211,7 +360,8 @@ impl<'a> Function<'a> {
     }
 }
 
-fn collect(tree: &Tree<'_>, path: &str, matches: &mut Matches) {
+fn collect(tree: &Tree<'_>, path: &str, owner: usize, matches: &mut Matches) {
+    let module = Module::read(tree, owner);
     let lines: Vec<_> = tree.text.match_indices('\n').map(|(i, _)| i).collect();
     let line = |offset| 1 + lines.partition_point(|&i| i < offset);
     for (ordinal, f) in tree
@@ -234,14 +384,19 @@ fn collect(tree: &Tree<'_>, path: &str, matches: &mut Matches) {
                 "test" | "export" => continue,
                 "param" | "local" | "result" => {
                     valid &= function
-                        .declare(node, tree.named_binding(node, f))
+                        .declare(&module, node, tree.named_binding(node, f))
                         .is_some()
                 }
                 _ => body.push(node),
             }
         }
         let mut shape = function.signature.clone();
-        if !valid || body.is_empty() || function.sequence(body.into_iter(), &mut shape).is_none() {
+        if !valid
+            || body.is_empty()
+            || function
+                .sequence(&module, body.into_iter(), &mut shape)
+                .is_none()
+        {
             continue;
         }
         let location = |start, end| Location {
@@ -270,7 +425,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
     let mut identities = BTreeSet::new();
     let mut revision = Sha256::new();
     let mut matches = Matches::default();
-    for path in args {
+    for (owner, path) in args.into_iter().enumerate() {
         use std::io::Read;
         // Check the open descriptor, so a second spelling or hard link
         // cannot turn one definition into two independent occurrences.
@@ -293,7 +448,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
             revision.update((value.len() as u64).to_le_bytes());
             revision.update(value.as_bytes());
         }
-        collect(&Tree::parse(&text)?, &path, &mut matches);
+        collect(&Tree::parse(&text)?, &path, owner, &mut matches);
     }
     println!(
         "{}",

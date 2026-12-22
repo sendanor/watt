@@ -975,3 +975,80 @@ fn duplicates_resolve_shadowed_labels_and_keep_source_revisions() {
         2,
     );
 }
+
+#[test]
+fn duplicates_resolve_module_state_and_preserve_access_immediates() {
+    let p = Project::new("duplicate-state");
+    let source = r#"(module
+  (import "host" "tick" (func $tick))
+  (import "host" "first" (global $first i32))
+  (memory $mem 1)
+  (global $second (mut i32) (i32.const 0))
+  (func $named (result i32) call $tick global.get $first i32.load $mem offset=4 align=2)
+  (func $indexed (result i32) call 0 global.get 0 i32.load 0 offset=0x4 align=2)
+  (func $implicit (result i32) call 0 global.get 0 i32.load offset=4 align=2)
+  (func $other (result i32) call 0 global.get 1 i32.load offset=4 align=2)
+  (func $aligned (result i32) call 0 global.get 0 i32.load offset=4 align=1)
+  (func $shifted (result i32) call 0 global.get 0 i32.load offset=8 align=2)
+  (func $narrow (result i32) call 0 global.get 0 i32.load16_u offset=4 align=2)
+  (func $write (param $v i32) (global.set $second (local.get $v))
+    (i32.store (global.get $first) (local.get $v)))
+  (func $copy (param i32) (global.set 1 (local.get 0))
+    (i32.store (global.get 0) (local.get 0))))"#;
+    for file in ["left.wat", "right.wat"] {
+        p.put(file, source);
+        p.cli(&["check", file], 0);
+    }
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "left.wat", "right.wat", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 4, "{report}");
+    for group in groups {
+        assert_eq!(group["kind"], "exact");
+        let items = group["occurrences"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["path"] == items[0]["path"]));
+        let symbols: Vec<_> = items
+            .iter()
+            .map(|item| item["symbol"].as_str().unwrap())
+            .collect();
+        assert!(
+            symbols == ["$named", "$indexed", "$implicit"] || symbols == ["$write", "$copy"],
+            "{symbols:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicates_keep_nominal_origins_through_scalar_aliases() {
+    let p = Project::new("duplicate-units");
+    let source = r#"(module
+  (alias $Number i32)
+  (distinct $Length $Number)
+  (alias $Metres $Length)
+  (distinct $Time $Number)
+  (func $a (param $v $Length) (result $Length)
+    (wrap $Length (unwrap $Length (local.get $v))))
+  (func $b (param $Metres) (result $Metres)
+    (wrap $Length (unwrap $Length (local.get 0))))
+  (func $other (param $Time) (result $Time)
+    (wrap $Time (unwrap $Time (local.get 0)))))"#;
+    for file in ["units.watt", "copy.watt"] {
+        p.put(file, source);
+        p.cli(&["check", file], 0);
+    }
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "units.watt", "copy.watt", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{report}");
+    for group in groups {
+        let items = group["occurrences"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["path"], items[1]["path"]);
+        assert_eq!(items[0]["symbol"], "$a");
+        assert_eq!(items[1]["symbol"], "$b");
+    }
+}

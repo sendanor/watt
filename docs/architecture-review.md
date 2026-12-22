@@ -9,7 +9,22 @@ contracts. Ordinary lint, builds and tests never contact a model.
 watt lint --duplicates ui.watt command.watt --json
 ```
 
-The current comparison handles scalar functions and outer folded blocks, loops and conditionals. It skips functions with unsupported instructions, calls, module state, inherited signatures or nominal types. It can miss equivalent code written in different syntactic forms. A match is a review candidate. Check the units and intent before sharing an implementation.
+Compare scalar functions and outer folded blocks, loops and conditionals.
+The checker resolves aliases in declaration order. Each `distinct` type
+retains its defining file and declaration, including through `wrap` and
+`unwrap`. Check the units and intent before sharing an implementation.
+
+Within one file, named and numeric references to the same global, memory
+or direct call target can match. The comparison preserves load and store
+width, offset, explicit alignment and instruction order. Imports occupy
+their own index slots. The checker never opens imported files and treats
+bindings in different modules as independent, even when both import
+the same name. This can miss copies that share a dependency at runtime.
+
+Functions with unsupported instructions, unresolved references or inherited
+signatures are skipped. Equivalent code in different syntactic forms can
+also go undetected. The comparison does not validate the source. Run
+`watt check FILE` separately.
 
 Select at least two different files. The revision covers each path and
 its exact source bytes in path order. Alternate spellings of the same
