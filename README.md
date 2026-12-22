@@ -313,7 +313,7 @@ Use `--provider openai` for the OpenAI API or a [configured compatible server](b
 
 ## Connect an external coding agent
 
-Give an MCP client access to a [private WATT workspace](bootstrap/mcp.md). With Node.js 24 and a local build, create a new disk and start a read-only server over standard input and output.
+Give an MCP client access to a [private WATT workspace](bootstrap/mcp.md). The host can [configure timeouts, message sizes and session limits](bootstrap/mcp.md#configure-the-local-mcp-host). With Node.js 24 and a local build, create a new disk and start a read-only server over standard input and output.
 
 ```sh
 scripts/workspace.sh --dir my-disk

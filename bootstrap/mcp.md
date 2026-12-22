@@ -66,7 +66,32 @@ A preview uses the same WATT reviewer before and after the edit and checks the e
 
 For `build`, `run` or `test`, set the optional `compiler` argument to a relative WATT source path. The server builds a disposable disk with its own trusted shell and compiler, compiles the candidate and runs it through `--compiler`. For `test`, include `suite` to combine inline tests and a [standalone numeric suite](compatibility.md#combined-tests) on the same disk. Read `exitStatus`, `stdout` and `stderr` for their results. Set `coverage` to `true` for a line summary. A candidate must implement the [cover command](compatibility.md#line-coverage). Both runners measure automatically when the source or suite declares a coverage minimum. Omit `compiler` for native reports and contracts. A compiler can change test results, so retain independent checks.
 
-Builds and tests use a private temporary copy. They never publish changes. The host invokes fixed CLI operations without a shell or inherited credentials. Clients cannot request arbitrary WASI commands, host paths or command-line options. The server accepts one active tool per session and messages up to 5 MiB. The default deadline is 10 seconds. Choose 1 to 60000 milliseconds with `--timeout`. The client can send `notifications/cancelled` with the request ID. Cancellation stops pending work. A disk publication that has already started finishes under the [disk transaction rules](mvp2.md). Read the revision after a lost response. As with the CLI, run the service on a trusted host and use operating system limits for compiler CPU and memory. Wasm fuel limits apply to guest execution.
+Builds and tests use a private temporary copy. They never publish changes. The host invokes fixed CLI operations without a shell or inherited credentials. Clients cannot request arbitrary WASI commands, host paths or command-line options. The server accepts one active tool per session. By default messages can contain up to 5 MiB and each tool has 10 seconds. Set `--timeout` in milliseconds within the host ceiling. The client can send `notifications/cancelled` with the request ID. Cancellation stops pending work. A disk publication that has already started finishes under the [disk transaction rules](mvp2.md). Read the revision after a lost response. As with the CLI, run the service on a trusted host and use operating system limits for compiler CPU and memory. Wasm fuel limits apply to guest execution.
+
+## Configure the local MCP host
+
+Set positive decimal integers in the server environment before startup.
+For example, to allow a 90-second tool call on a slower machine, run
+
+```sh
+WATT_MCP_MAX_TIMEOUT_MS=90000 node scripts/mcp/server.cjs --disk my-disk --timeout 90000
+```
+
+| Variable | Default | Scope |
+| --- | ---: | --- |
+| `WATT_MCP_MAX_TIMEOUT_MS` | 60000 | Maximum tool deadline. Lower values also cap the default deadline. |
+| `WATT_MCP_MESSAGE_BYTES` | 5242880 | One incoming UTF-8 JSON message on either transport, excluding the stdio newline |
+| `WATT_MCP_REQUEST_TIMEOUT_MS` | 15000 | HTTP request receipt |
+| `WATT_MCP_HEADERS_TIMEOUT_MS` | 10000 | HTTP header receipt. The default shrinks to fit the request deadline. |
+| `WATT_MCP_CONNECTIONS` | 32 | Concurrent HTTP connections |
+| `WATT_MCP_SESSIONS` | 8 | Active HTTP sessions per process |
+| `WATT_MCP_SESSION_IDLE_MS` | 900000 | Idle time before a subsequent authenticated request can expire a session |
+
+Explicit header deadlines cannot exceed the request deadline. Timer values
+must fit Node's 2147483647 ms timer range. Idle expiry uses elapsed time
+instead of a scheduled timer. The message ceiling cannot exceed the Node
+string length limit. A rejected HTTP body reports the bytes observed so far.
+Changing a transport limit grants no extra disk permissions or AI calls.
 
 ## Connect over Streamable HTTP
 
@@ -78,7 +103,7 @@ node scripts/mcp/server.cjs --disk my-disk --execute --http 8787
 
 Use `http://127.0.0.1:8787/mcp` locally. For remote use, provide an authenticated encrypted tunnel or a trusted HTTPS gateway with the upstream Host set to `127.0.0.1:8787`. The server binds to IPv4 loopback, rejects browser Origin headers and checks the bearer token on every request. It provides no TLS termination or OAuth discovery. Each token grants the configured disk permissions to its holder. Use separate processes, disks and secrets for different users.
 
-The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. Up to eight sessions can be active. Sessions expire after 15 idle minutes. Previews and downloads are private to each session.
+The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. By default up to eight sessions can be active and sessions expire after 15 idle minutes. Previews and downloads are private to each session.
 
 The [optional WATT authoring agent](agent.md#choose-a-provider) can connect to this server as a client. Its grants are limited to `list_files`, `read_source`, `review` and `query`, even if the server advertises other tools.
 

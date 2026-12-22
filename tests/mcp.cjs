@@ -30,8 +30,12 @@ function project(t, dir = false) {
 }
 
 function server(t, disk, ...options) {
+    return configuredServer(t, {}, disk, ...options);
+}
+
+function configuredServer(t, settings, disk, ...options) {
     const child = spawn(process.execPath, ['scripts/mcp/server.cjs','--disk',disk,...options],
-        {env:{...process.env,WATT:watt,WATT_MCP_TOKEN:token}});
+        {env:{...process.env,WATT:watt,WATT_MCP_TOKEN:token,...settings}});
     t.after(async () => {
         if (child.exitCode === null && child.signalCode === null) {
             const done = once(child, 'exit');
@@ -388,4 +392,47 @@ test('a private compiler enforces declared minimums without an explicit measurem
     assert.match(complete.stdout,/PASS coverage 3\/3/);
     assert.equal(complete.exitStatus,0);
     assert.deepEqual(await call('list_files'),before);
+});
+
+test('transport settings bound stdio messages and reject timer overflow before startup', () => {
+    const json = JSON.stringify(init);
+    const bytes = Buffer.byteLength(json);
+    const start = (settings, ...args) => execFileSync(process.execPath,
+        ['scripts/mcp/server.cjs','--disk','unused',...args], {
+            env:{PATH:process.env.PATH,...settings}, stdio:'pipe', encoding:'utf8',
+            input:json+' \n'+json+'\n'
+        });
+    assert.throws(() => start({},'--timeout','60001'), /60001 ms, allowed 60000 ms/);
+    assert.throws(() => start({WATT_MCP_MAX_TIMEOUT_MS:'2147483648'}), /2147483647/);
+    assert.throws(() => start({WATT_MCP_MESSAGE_BYTES:'1e2'}), /WATT_MCP_MESSAGE_BYTES/);
+    assert.throws(() => start({WATT_MCP_REQUEST_TIMEOUT_MS:'500',WATT_MCP_HEADERS_TIMEOUT_MS:'501'}), /WATT_MCP_HEADERS_TIMEOUT_MS/);
+    assert.throws(() => start({},'--ai-calls','0'), /--ai-calls/);
+    for (const [ceiling, args] of [['1',[]], ['60001',['--timeout','60001']]]) {
+        const output = start({WATT_MCP_MESSAGE_BYTES:String(bytes), WATT_MCP_MAX_TIMEOUT_MS:ceiling}, ...args);
+        const [large, accepted] = output.trim().split('\n').map(JSON.parse);
+        assert.equal(large.error.message, `Message received at least ${bytes+1} bytes, allowed ${bytes} bytes.`);
+        assert.equal(accepted.result.protocolVersion, version);
+    }
+});
+
+test('transport settings bound HTTP messages and active sessions', async t => {
+    const body = JSON.stringify(init);
+    const bytes = Buffer.byteLength(body);
+    const child = configuredServer(t, {WATT_MCP_MESSAGE_BYTES:String(bytes), WATT_MCP_SESSIONS:'1'},
+        'unused','--http','0');
+    const [banner] = await once(child.stderr,'data');
+    const url = banner.toString().trim().split(' ').at(-1);
+    const headers = {authorization:'Bearer '+token,accept:'application/json, text/event-stream','content-type':'application/json'};
+    const post = data => fetch(url,{method:'POST',headers,body:data});
+    const large = await post(body+' ');
+    assert.equal(large.status,413);
+    assert.equal((await large.json()).error.message, `Message received at least ${bytes+1} bytes, allowed ${bytes} bytes.`);
+    const first = await post(body);
+    assert.equal(first.status,200);
+    const busy = await post(body);
+    assert.equal(busy.status,503);
+    assert.match((await busy.json()).error.message,/2 sessions, allowed 1/);
+    const key = first.headers.get('mcp-session-id');
+    assert.equal((await fetch(url,{method:'DELETE',headers:{...headers,'mcp-session-id':key}})).status,204);
+    assert.equal((await post(body)).status,200);
 });
