@@ -300,6 +300,16 @@ For a disk transfer, mode 0 launches `tools.wasm put SOURCE DEST PIN` or `tools.
 
 Mode 3 accepts `index MODE ROOT SELECTION`. The shell packs the relative names and optional pins into one LF-separated argument. An empty selection uses `list` mode. For `text` and `json` the compiler can read only the named files under the selected root. The host validates each scratch build and discards it. Each `source.wasm index-entry FILE MODE PIN` invocation reads one file, with an empty final argument for an unpinned revision. The host buffers up to 4 MiB of records. In JSON mode, `source.wasm index-join parts` reads alternating pin and entry lines from a temporary file. No child receives terminal input, an AI grant or a persistent output path. Update the shell, compiler and source tool together.
 
+For `lint --duplicates FILE FILE ... --json`, mode 3 receives
+`index duplicates . SELECTION`. The host mounts only the selected saved
+sources for `source.wasm duplicates SELECTION`. Paths are LF-separated,
+unique and unpinned. The guest sorts paths by byte order and hashes each
+path and source in turn, prefixing each with its little-endian u64 byte
+length. This binds the revision to the compared files regardless of
+argument order. The guest compares full keys within hash buckets and
+orders occurrences by path and byte position. Only the JSON report leaves
+the guest on success. No disk changes are committed.
+
 The private `index-entry FILE duplicates PIN` mode returns a JSON object with
 `functions` in declaration order and a `skipped` count. Each record contains
 the original `symbol` (or zero-based `#N`), a half-open UTF-8 byte `span`

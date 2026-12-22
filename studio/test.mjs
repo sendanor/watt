@@ -4733,3 +4733,34 @@ test("duplicate keys keep globals, memory and nominal types local to the selecte
     assert.notDeepEqual(rows[0][0].shape, rows[1][0].shape);
   }
 });
+
+test("the Studio lint command compares only selected saved files in the current folder", async () => {
+  const { copies, blocks } = await import("../tests/lint-fixtures.cjs").then(m => m.default);
+  const files = { ...copies, ...blocks };
+  const names = Object.keys(files).sort();
+  const act = (action, params = {}) => post({ action, ...params }, "duplicate-review");
+  const entries = names.map(name => ["pkg/" + name, files[name]]);
+  entries.push(["pkg/extra.watt", copies["first.watt"]], ["pkg/broken.watt", "(module"]);
+  assert.equal((await act("install", { revision: 0, entries })).revision, 1);
+  const before = await act("workspace");
+  const cmd = raw => act("shell", { raw, cwd: "pkg", revision: 1 });
+  const result = await cmd("watt lint --duplicates " + names.join(" ") + " --json");
+  assert.equal(result.passed, true, result.error);
+  const { revision, groups } = JSON.parse(result.output);
+  const hash = createHash("sha256");
+  for (const name of names) {
+    for (const part of [name, files[name]]) {
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64LE(BigInt(Buffer.byteLength(part)));
+      hash.update(length).update(part);
+    }
+  }
+  assert.equal(revision, hash.digest("hex"));
+  assert.deepEqual(groups.map(g => [g.kind, g.unit, g.occurrences.length]), [
+    ["exact", "function", 3], ["parameterizable", "function", 4], ["exact", "block", 2],
+  ]);
+  assert.equal((await cmd("lint --json --duplicates " + names.toReversed().join(" "))).output, result.output);
+  for (const second of ["first.watt", "second.watt@pin", "missing.watt", "broken.watt"])
+    assert((await cmd("lint --duplicates first.watt " + second + " --json")).error);
+  assert.deepEqual(await act("workspace"), before);
+});

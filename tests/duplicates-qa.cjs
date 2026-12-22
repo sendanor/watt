@@ -270,3 +270,23 @@ test('WATTLE resolves aliases and module slots without sharing state across file
     assert.deepEqual(matches.sort(), groups.map(members).sort());
     assert.deepEqual(p.read('dev'), before);
 });
+
+test('the public WATTLE lint command groups files deterministically without writes', t => {
+    const {resolve} = require('node:path');
+    const files = {...copies, ...blocks, 'state.wat':require('node:fs').readFileSync('tests/duplicate-state.txt', 'utf8')};
+    const p = project(t, {...files, 'unselected.watt':copies['first.watt'], 'bad.watt':'(module'});
+    for (const name of ['shell', 'source'])
+        p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap', name + '.watt'), '-o', name + '.wasm');
+    const paths = Object.keys(files);
+    p.cli('disk', 'create', 'dev', 'shell.wasm', 'source.wasm', ...paths, 'unselected.watt', 'bad.watt');
+    const before = p.read('dev');
+    const lint = (...args) => p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--', 'lint', ...args);
+    const expected = analyze(p, files);
+    assert.deepEqual(JSON.parse(lint('--duplicates', ...paths, '--json')), expected);
+    assert.deepEqual(JSON.parse(lint('--json', '--duplicates', ...paths.toReversed())), expected);
+    for (const file of ['first.watt', './first.watt', 'bad.watt', 'missing.watt', 'second.watt@pin']) {
+        assert.throws(() => lint('--duplicates', 'first.watt', file, '--json'),
+            error => error.status === 2 && !error.stdout.length && !/command trapped|wasm backtrace/i.test(error.stderr));
+    }
+    assert.deepEqual(p.read('dev'), before);
+});

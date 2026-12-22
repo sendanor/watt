@@ -1,6 +1,6 @@
 # Multi-file review
 
-The native CLI supports both commands. Existing `watt review FILE` inspects local test
+The native CLI, WATTLE and Studio support offline duplicate detection. Existing `watt review FILE` inspects local test
 contracts. Ordinary lint, builds and tests never contact a model.
 
 ## Find repeated code offline
@@ -19,7 +19,9 @@ or direct call target can match. The comparison preserves load and store
 width, offset, explicit alignment and instruction order. Ordinary host
 imports and memory remain specific to each module.
 
-To compare calls through `import-source`, select the shared library and
+In WATTLE and Studio, select at least two saved files by relative path without revision pins. The guest skips functions with unsupported instructions or calls through source imports. An empty list means no matches among the code compared. It does not guarantee every function was checked.
+
+To compare calls through `import-source`, use the native CLI and select the shared library and
 its transitive dependencies alongside the callers.
 
 ```sh

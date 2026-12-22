@@ -971,7 +971,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "review --architecture a.watt b.watt --json --approve rev --mcp-port=1234",
                 0,
             )?;
+            run(&[], "lint --json a.wat --duplicates b.watt", 0)?;
             for line in [
+                "lint --duplicates a.watt --json",
+                "lint --duplicates a.watt b.watt",
+                "lint --duplicates --duplicates --json a.watt b.watt",
+                "lint --duplicates --json --json a.watt b.watt",
+                "lint --duplicates --strict --json a.watt b.watt",
                 "review --architecture a.watt",
                 "review --architecture --json --json",
                 "review --architecture --approve",
@@ -1682,6 +1688,55 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(rows.len(), 7);
             assert_eq!(rows[3]["shape"], rows[4]["shape"]);
             assert_eq!(rows[3]["shape"][4], 4294967295_u32);
+            let other = dir.0.join("other.watt");
+            let example = dir.0.join("example.watt");
+            let first = "(module (func $a (result i32) (block (result i32) i32.const 5))
+                (func $b (result i32) (block (result i32) i32.const 5))
+                (func $c (result i32) (block (result i32) i32.const 6))
+                (func $x nop))";
+            fs::write(&example, first)?;
+            fs::write(&other, "(module (func $z nop))")?;
+            let args = ["duplicates", "other.watt\nexample.watt"];
+            let bytes = run(&args, "", 0)?;
+            assert_eq!(
+                bytes,
+                run(&["duplicates", "example.watt\nother.watt"], "", 0)?
+            );
+            let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(report["groups"].as_array().unwrap().len(), 5);
+            assert_eq!(report["groups"][0]["kind"], "exact");
+            assert_eq!(report["groups"][1]["kind"], "parameterizable");
+            fs::write(
+                &example,
+                first.replace(
+                    "$b (result i32) (block (result i32) i32.const 5",
+                    "$b (result i32) (block (result i32) i32.const 7",
+                ),
+            )?;
+            fs::write(&other, first)?;
+            let report: serde_json::Value = serde_json::from_slice(&run(&args, "", 0)?)?;
+            assert_eq!(report["groups"][0]["kind"], "parameterizable");
+            for paths in ["example.watt", "example.watt\nexample.watt", "other.watt\n"] {
+                assert!(run(&["duplicates", paths], "", 2)?.is_empty());
+            }
+            fs::write(&other, "(module")?;
+            assert!(run(&args, "", 2)?.is_empty());
+            // Pairs share buckets 20856 and 18788 respectively. Resolve
+            // the final copy past a collision without grouping either decoy.
+            fs::write(&example, "(module
+                (func $a unreachable unreachable unreachable drop drop nop nop nop nop)
+                (func $b (param i32) unreachable drop nop unreachable unreachable unreachable nop nop nop)
+                (func $c (param i32) unreachable unreachable drop drop nop drop nop nop nop)
+                (func $d (param i32) unreachable nop drop drop unreachable nop nop drop nop))")?;
+            fs::write(
+                &other,
+                "(module (func $e unreachable unreachable unreachable drop drop nop nop nop nop))",
+            )?;
+            let report: serde_json::Value = serde_json::from_slice(&run(&args, "", 0)?)?;
+            let groups = report["groups"].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["occurrences"][0]["symbol"], "$a");
+            assert_eq!(groups[0]["occurrences"][1]["symbol"], "$e");
             let candidates = r#"(module
               (distinct $Id i64)
               (func $named (export "a") (param $a i32) (param $b i32) (result i32)

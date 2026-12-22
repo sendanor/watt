@@ -7,7 +7,7 @@ use std::path::Path;
 
 fn select(selection: &str) -> Result<Vec<(&str, &str)>> {
     let mut files: Vec<(&str, &str)> = Vec::new();
-    ensure!(selection.split('\n').count() <= 66, "too many index inputs");
+
     for spec in selection.split('\n') {
         let (file, pin) = spec.split_once('@').unwrap_or((spec, ""));
         ensure!(file == spec || !pin.is_empty(), "PIN_MISMATCH");
@@ -35,6 +35,22 @@ fn select(selection: &str) -> Result<Vec<(&str, &str)>> {
     Ok(files)
 }
 
+// Only selected saved sources enter the read-only analysis guest.
+fn duplicate_input(disk: &Disk, prefix: &str, selection: &str) -> Result<Disk> {
+    let mut input = Disk::new(Path::new(""))?;
+    input.insert("source.wasm", disk.get("source.wasm")?.to_vec())?;
+    let files = select(selection)?;
+    ensure!(
+        files.len() == selection.split('\n').count(),
+        "repeated duplicate analysis input"
+    );
+    for (file, pin) in files {
+        ensure!(pin.is_empty(), "expected an unpinned source path");
+        input.insert(file, disk.get(&format!("{prefix}{file}"))?.to_vec())?;
+    }
+    Ok(input)
+}
+
 pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Result<u32> {
     let disk = &mount.disk;
     let root = resolve(disk, &mount.cwd, root)?;
@@ -44,6 +60,26 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
     } else {
         format!("{root}/")
     };
+    if mode == "duplicates" {
+        // A bad selection is a command error. Preserve actual guest traps
+        // from execute below, including their execution context.
+        let input = match duplicate_input(disk, &prefix, selection) {
+            Ok(input) => input,
+            Err(error) => {
+                eprintln!("lint: {error}");
+                return Ok(2);
+            }
+        };
+        let args = [mode, selection].map(String::from);
+        let (status, _) = execute(
+            "source.wasm".as_ref(),
+            &args,
+            Workspace::Image(input),
+            Role::Inspector,
+            None,
+        )?;
+        return Ok(status.into());
+    }
     let names;
     let files = if mode == "list" {
         ensure!(selection.is_empty(), "unexpected index inputs");
@@ -51,6 +87,7 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
         names.iter().map(|name| (name.as_str(), "")).collect()
     } else {
         ensure!(matches!(mode, "text" | "json"), "invalid index mode");
+        ensure!(selection.split('\n').count() <= 66, "too many index inputs");
         select(selection)?
     };
     let mut snapshot = Disk::new(Path::new(""))?;

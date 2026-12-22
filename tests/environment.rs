@@ -5095,3 +5095,25 @@ fn lint_json_keeps_the_same_warnings_on_compiler_rejection() {
         );
     }
 }
+
+#[test]
+fn shared_duplicate_report_matches_native() {
+    let p = workspace("duplicate-report", false);
+    let source = "(module (func $double (param i32) (result i32) local.get 0 local.get 0 i32.add))";
+    for file in ["a.watt", "b.watt"] {
+        p.put(file, source);
+        put(&p, file, source);
+    }
+    let before = p.read("dev");
+    let args = ["lint", "--duplicates", "b.watt", "a.watt", "--json"];
+    let parse = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    assert_eq!(parse(shell(&p, &args, 0)), parse(p.cli(&args, 0)));
+    for file in ["a.watt", "b.watt@pin", "missing.watt"] {
+        let log = shell(&p, &["lint", "--duplicates", "a.watt", file, "--json"], 2);
+        assert!(
+            log.contains("lint:") && !log.contains("command trapped"),
+            "{log}"
+        );
+    }
+    assert_eq!(p.read("dev"), before);
+}

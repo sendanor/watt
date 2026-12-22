@@ -1790,9 +1790,11 @@
       (then (return (i32.sub (i32.load (call $extent (local.get $p))) (i32.load (local.get $p))))))
     (i32.load offset=4 (local.get $p)))
 
+  (global $write_limit (mut i32) (i32.const 16777216))
+
   ;; Append a trusted fragment or a run of ordinary UTF-8 bytes.
   (func $raw (param $p i32) (param $n i32)
-    (call $reject (i32.gt_u (local.get $n) (i32.sub (i32.const 16777216) (global.get $write_at))) (i32.const 4450))
+    (call $reject (i32.gt_u (local.get $n) (i32.sub (global.get $write_limit) (global.get $write_at))) (i32.const 4450))
     (memory.copy (global.get $write_at) (local.get $p) (local.get $n))
     (global.set $write_at (i32.add (global.get $write_at) (local.get $n))))
 
@@ -3427,6 +3429,271 @@
         (local.set $p (i32.add (local.get $p) (i32.const 4)))
         (br $values))))
 
+  ;; The host mounts only selected files. Sort their names by UTF-8 bytes
+  ;; before reading, so the revision and occurrence order agree with C0.
+  ;; The argv byte limit bounds this pointer vector in lookahead page 65.
+  (global $copy_paths i32 (i32.const 4268032))
+  (global $copy_join (mut i32) (i32.const 0))
+  (global $copy_first (mut i32) (i32.const 0))
+  (global $copy_last (mut i32) (i32.const 0))
+  (global $copy_symbol (mut i32) (i32.const 0))
+  (global $copy_symbol_size (mut i32) (i32.const 0))
+  (global $copy_sig (mut i32) (i32.const 0))
+  (global $copy_sig_size (mut i32) (i32.const 0))
+  (data (i32.const 53800) "Repeated duplicate analysis input.\0a\00")
+  (data (i32.const 53850) "{\22path\22:\00")
+  (data (i32.const 53870) ",\22startLine\22:\00")
+  (data (i32.const 53890) ",\22endLine\22:\00")
+  (data (i32.const 53910) ",\22symbol\22:\00")
+  (data (i32.const 53930) "{\22revision\22:\22\00")
+  (data (i32.const 53950) "\22,\22groups\22:[\00")
+  (data (i32.const 53970) "{\22kind\22:\22exact\22,\22unit\22:\22\00")
+  (data (i32.const 54010) "{\22kind\22:\22parameterizable\22,\22unit\22:\22\00")
+  (data (i32.const 54060) "function\22,\22occurrences\22:[\00")
+  (data (i32.const 54100) "block\22,\22occurrences\22:[\00")
+
+  ;; Equal names would duplicate a definition as its own peer.
+  (func $copy_before (param $a i32) (param $b i32) (result i32) (local $x i32) (local $y i32)
+    (block $different
+      (loop $more
+        (local.set $x (i32.load8_u (local.get $a)))
+        (local.set $y (i32.load8_u (local.get $b)))
+        (br_if $different (i32.ne (local.get $x) (local.get $y)))
+        (call $reject (i32.eqz (local.get $x)) (i32.const 53800))
+        (local.set $a (i32.add (local.get $a) (i32.const 1)))
+        (local.set $b (i32.add (local.get $b) (i32.const 1)))
+        (br $more)))
+    (i32.lt_u (local.get $x) (local.get $y)))
+
+  ;; Split the shell's LF-separated selection in its writable argv buffer.
+  (func $copy_sort (param $path i32) (result i32) (local $p i32) (local $endp i32) (local $c i32)
+    (local.set $endp (global.get $copy_paths))
+    (loop $file
+      (local.set $p (local.get $path))
+      (loop $scan
+        (local.set $c (i32.load8_u (local.get $p)))
+        (if (i32.and (i32.ne (local.get $c) (i32.const 10)) (i32.ne (local.get $c) (i32.const 0)))
+          (then (local.set $p (i32.add (local.get $p) (i32.const 1))) (br $scan))))
+      (call $reject (i32.eq (local.get $p) (local.get $path)) (i32.const 4300))
+      (i32.store8 (local.get $p) (i32.const 0))
+      (local.set $c (select (i32.add (local.get $p) (i32.const 1)) (i32.const 0) (local.get $c)))
+      (local.set $p (local.get $endp))
+      (block $insert
+        (loop $shift
+          (br_if $insert (i32.eq (local.get $p) (global.get $copy_paths)))
+          (br_if $insert (call $copy_before (i32.load (i32.sub (local.get $p) (i32.const 4))) (local.get $path)))
+          (i32.store (local.get $p) (i32.load (i32.sub (local.get $p) (i32.const 4))))
+          (local.set $p (i32.sub (local.get $p) (i32.const 4)))
+          (br $shift)))
+      (i32.store (local.get $p) (local.get $path))
+      (local.set $endp (i32.add (local.get $endp) (i32.const 4)))
+      (br_if $file (local.tee $path (local.get $c))))
+    (call $reject (i32.lt_u (i32.sub (local.get $endp) (global.get $copy_paths)) (i32.const 8)) (i32.const 4300))
+    local.get $endp)
+
+  ;; Frame paths and original bytes with little-endian u64 lengths. Read
+  ;; each file once. No bytes can change between hashing and analysis.
+  (func $copy_snapshot (param $limit i32) (local $p i32) (local $n i32) (local $start i32)
+    (local.set $p (global.get $copy_paths))
+    (loop $file
+      (global.set $path (i32.load (local.get $p)))
+      (local.set $n (call $length (global.get $path)))
+      (local.set $start (i32.add (global.get $end) (i32.add (local.get $n) (i32.const 16))))
+      (call $reject (i32.gt_u (local.get $start) (i32.const 4259840)) (i32.const 4450))
+      (i64.store (global.get $end) (i64.extend_i32_u (local.get $n)))
+      (memory.copy (i32.add (global.get $end) (i32.const 8)) (global.get $path) (local.get $n))
+      (global.set $end (local.get $start))
+      (call $load)
+      (i64.store (i32.sub (local.get $start) (i32.const 8)) (i64.extend_i32_u (i32.sub (global.get $end) (local.get $start))))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $file (i32.lt_u (local.get $p) (local.get $limit))))
+    (call $digest (global.get $input) (i32.sub (global.get $end) (global.get $input)) (i32.const 50900)))
+
+  ;; Consume the snapshot from left to right. Removing the frame leaves
+  ;; space for a zero lookahead without touching the next unread source.
+  (func $copy_files (param $limit i32) (local $p i32) (local $next i32) (local $n i32)
+    (local.set $p (global.get $copy_paths))
+    (local.set $next (global.get $input))
+    (global.set $end (global.get $input))
+    (global.set $copy_join (i32.const 1))
+    (global.set $json (i32.const 1))
+    (global.set $doc (i32.const 1))
+    (global.set $query (i32.const 1))
+    (global.set $reviewing (i32.const 1))
+    (loop $file
+      (call $reset_doc_index)
+      (global.set $last_position (i32.const 0))
+      (global.set $copy_functions (i32.const 0))
+      (global.set $copy_globals (i32.const 0))
+      (global.set $copy_memories (i32.const 0))
+      (global.set $path (i32.load (local.get $p)))
+      (local.set $next (i32.add (local.get $next) (i32.add (i32.const 8) (i32.load (local.get $next)))))
+      (local.set $n (i32.load (local.get $next)))
+      (local.set $next (i32.add (local.get $next) (i32.const 8)))
+      (memory.copy (global.get $input) (local.get $next) (local.get $n))
+      (local.set $next (i32.add (local.get $next) (local.get $n)))
+      (global.set $end (i32.add (global.get $input) (local.get $n)))
+      (i32.store (global.get $end) (i32.const 0))
+      (call $utf8 (global.get $input) (global.get $end))
+      (call $scan)
+      (global.set $aliases (i32.or (call $child (global.get $output) (i32.const 5120))
+          (call $child (global.get $output) (i32.const 5130))))
+      (call $copy_entries)
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $file (i32.lt_u (local.get $p) (local.get $limit)))))
+
+  ;; Store immutable slices into the high JSON arena. Rows are in path
+  ;; and byte order. The first 32 bytes hold list and hash links, followed
+  ;; by the unit and three (start,size) pairs for signature, body, values.
+  (func $copy_row (param $node i32) (param $unit i32) (param $shape i32) (param $size i32) (param $values i32)
+    (local $r i32) (local $start i32) (local $endp i32) (local $line i32)
+    (local.set $r (global.get $write_at))
+    (call $reject (i32.gt_u (local.get $r) (i32.const 16777152)) (i32.const 4450))
+    (memory.fill (local.get $r) (i32.const 0) (i32.const 64))
+    (global.set $write_at (i32.add (local.get $r) (i32.const 64)))
+    (i32.store (local.get $r) (global.get $copy_last))
+    (if (global.get $copy_last)
+      (then (i32.store offset=4 (global.get $copy_last) (local.get $r)))
+      (else (global.set $copy_first (local.get $r))))
+    (global.set $copy_last (local.get $r))
+    (i32.store offset=32 (local.get $r) (local.get $unit))
+    (i32.store offset=36 (local.get $r) (global.get $copy_sig))
+    (i32.store offset=40 (local.get $r) (global.get $copy_sig_size))
+    (i32.store offset=44 (local.get $r) (local.get $shape))
+    (i32.store offset=48 (local.get $r) (local.get $size))
+    (i32.store offset=52 (local.get $r) (local.get $values))
+    (i32.store offset=56 (local.get $r) (i32.sub (local.get $r) (local.get $values)))
+    (call $put (i32.const 53850))
+    (call $filename)
+    (local.set $start (i32.load (local.get $node)))
+    (local.set $endp (i32.add (local.get $start) (call $width (local.get $node))))
+    (call $put (i32.const 55029))
+    (call $number (i32.sub (local.get $start) (global.get $input)))
+    (call $put (i32.const 55039))
+    (call $number (i32.sub (local.get $endp) (global.get $input)))
+    (call $put (i32.const 53870))
+    (local.set $line (i32.load offset=8 (local.get $node)))
+    (call $number (local.get $line))
+    (loop $lines
+      (local.set $line (i32.add (local.get $line) (i32.eq (i32.load8_u (local.get $start)) (i32.const 10))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1)))
+      (br_if $lines (i32.lt_u (local.get $start) (local.get $endp))))
+    (call $put (i32.const 53890))
+    (call $number (local.get $line))
+    (call $put (i32.const 53910))
+    (call $raw (global.get $copy_symbol) (global.get $copy_symbol_size))
+    (call $put (i32.const 55047))
+    (i32.store offset=60 (local.get $r) (i32.sub (global.get $write_at) (i32.add (local.get $r) (i32.const 64)))))
+
+  ;; Bucket by bytes, then compare every slice. A hash collision can
+  ;; increase work but can never turn different bodies into a match.
+  (func $copy_hash (param $hash i32) (param $slice i32) (result i32) (local $p i32) (local $endp i32)
+    (local.set $p (i32.load (local.get $slice)))
+    (local.set $endp (i32.add (local.get $p) (i32.load offset=4 (local.get $slice))))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
+        (local.set $hash (i32.mul (i32.xor (local.get $hash) (i32.load8_u (local.get $p))) (i32.const 16777619)))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $more)))
+    local.get $hash)
+
+  ;; A row participates in two independent lists. Lane zero compares
+  ;; structure, lane four includes the ordered literal values as well.
+  (func $copy_match (param $a i32) (param $b i32) (param $lane i32) (result i32)
+    (if (i32.ne (i32.load offset=32 (local.get $a)) (i32.load offset=32 (local.get $b))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $same_name (i32.add (local.get $a) (i32.const 36)) (i32.add (local.get $b) (i32.const 36))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $same_name (i32.add (local.get $a) (i32.const 44)) (i32.add (local.get $b) (i32.const 44))))
+      (then (return (i32.const 0))))
+    (if (local.get $lane)
+      (then (return (call $same_name (i32.add (local.get $a) (i32.const 52)) (i32.add (local.get $b) (i32.const 52))))))
+    i32.const 1)
+
+  ;; Insert backwards so the next matching row is always the next source
+  ;; occurrence. Both bucket arrays reuse the retired syntax arena.
+  (func $copy_link (param $r i32) (param $lane i32) (param $hash i32)
+    (local $bucket i32) (local $p i32) (local $slot i32)
+    (local.set $bucket (i32.add (select (i32.const 4587520) (global.get $output) (local.get $lane))
+        (i32.mul (i32.and (local.get $hash) (i32.const 65535)) (i32.const 4))))
+    (local.set $p (i32.load (local.get $bucket)))
+    (local.set $slot (i32.add (local.get $r) (local.get $lane)))
+    (i32.store offset=8 (local.get $slot) (local.get $p))
+    (i32.store (local.get $bucket) (local.get $r))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $p)))
+        (if (call $copy_match (local.get $r) (local.get $p) (local.get $lane))
+          (then
+            (i32.store offset=16 (local.get $slot) (local.get $p))
+            (i32.store offset=24 (local.get $slot) (i32.const 1))
+            (i32.store offset=24 (i32.add (local.get $p) (local.get $lane)) (i32.const 0))
+            (br $done)))
+        (local.set $p (i32.load offset=8 (i32.add (local.get $p) (local.get $lane))))
+        (br $more))))
+
+  ;; Emit one complete occurrence list in ascending source order.
+  (func $copy_group (param $r i32) (param $lane i32)
+    (if (global.get $fields) (then (call $put (i32.const 55069))))
+    (global.set $fields (i32.const 1))
+    (call $put (select (i32.const 53970) (i32.const 54010) (local.get $lane)))
+    (call $put (i32.load offset=32 (local.get $r)))
+    (loop $more
+      (call $raw (i32.add (local.get $r) (i32.const 64)) (i32.load offset=60 (local.get $r)))
+      (local.set $r (i32.load offset=16 (i32.add (local.get $r) (local.get $lane))))
+      (if (local.get $r) (then (call $put (i32.const 55069)) (br $more))))
+    (call $put (i32.const 52220)))
+
+  ;; C0 sorts by the entire occurrence vector. An exact prefix precedes
+  ;; its family. An intervening variant puts the family first instead.
+  (func $copy_groups (param $r i32) (local $p i32) (local $exact i32)
+    (local.set $exact (i32.load offset=28 (local.get $r)))
+    (if (i32.load offset=24 (local.get $r))
+      (then
+        (local.set $p (local.get $r))
+        (loop $common
+          (if (i32.ne (i32.load offset=16 (local.get $p)) (i32.load offset=20 (local.get $p)))
+            (then
+              (if (i32.and (local.get $exact) (i32.eqz (i32.load offset=20 (local.get $p))))
+                (then (call $copy_group (local.get $r) (i32.const 4)) (local.set $exact (i32.const 0))))
+              (call $copy_group (local.get $r) (i32.const 0)))
+            (else (br_if $common (local.tee $p (i32.load offset=16 (local.get $p)))))))))
+    (if (local.get $exact) (then (call $copy_group (local.get $r) (i32.const 4)))))
+
+  ;; Reuse the consumed input for the final bounded JSON report. Nothing
+  ;; reaches stdout until all selected modules and both lists are ready.
+  (func $duplicates (param $selection i32) (local $limit i32) (local $r i32) (local $hash i32)
+    (local.set $limit (call $copy_sort (local.get $selection)))
+    (call $copy_snapshot (local.get $limit))
+    (call $copy_files (local.get $limit))
+    (memory.fill (global.get $output) (i32.const 0) (i32.const 524288))
+    (local.set $r (global.get $copy_last))
+    (block $ready
+      (loop $index
+        (br_if $ready (i32.eqz (local.get $r)))
+        (local.set $hash (call $copy_hash (i32.load offset=32 (local.get $r)) (i32.add (local.get $r) (i32.const 36))))
+        (local.set $hash (call $copy_hash (local.get $hash) (i32.add (local.get $r) (i32.const 44))))
+        (call $copy_link (local.get $r) (i32.const 0) (local.get $hash))
+        (call $copy_link (local.get $r) (i32.const 4) (call $copy_hash (local.get $hash) (i32.add (local.get $r) (i32.const 52))))
+        (local.set $r (i32.load (local.get $r)))
+        (br $index)))
+    (global.set $write_at (global.get $input))
+    (global.set $write_limit (i32.const 4259840))
+    (global.set $fields (i32.const 0))
+    (call $put (i32.const 53930))
+    (call $raw (i32.const 50900) (i32.const 64))
+    (call $put (i32.const 53950))
+    (local.set $r (global.get $copy_first))
+    (block $done
+      (loop $emit
+        (br_if $done (i32.eqz (local.get $r)))
+        (call $copy_groups (local.get $r))
+        (local.set $r (i32.load offset=4 (local.get $r)))
+        (br $emit)))
+    (call $put (i32.const 52220))
+    (call $put (i32.const 4902))
+    (call $send (i32.const 1) (global.get $input) (i32.sub (global.get $write_at) (global.get $input))))
+
   ;; Share the parent signature across all regions. Repeating a large
   ;; signature for every small block would cause quadratic output growth.
   (func $copy_blocks (param $signature i32) (param $body i32) (local $p i32) (local $form i32)
@@ -3500,13 +3767,14 @@
   ;; Omit exports and inline cases. Keep byte spans in the original file.
   (func $copy_function (param $f i32) (param $ordinal i32) (result i32)
     (local $p i32) (local $endp i32) (local $body i32) (local $start i32)
-    (local $signature i32)
+    (local $signature i32) (local $values i32)
     (global.set $copy_regions (i32.const 8519680))
     (global.set $copy_count (i32.const 0))
     (global.set $copy_literals (global.get $blocks))
     (local.set $p (i32.add (local.get $f) (i32.const 32)))
     (local.set $endp (call $after (local.get $f)))
     (call $put (i32.const 52140))
+    (global.set $copy_symbol (global.get $write_at))
     (if (i32.and (i32.lt_u (local.get $p) (local.get $endp)) (i32.eq (call $initial (local.get $p)) (i32.const 36)))
       (then
         (call $node_text (local.get $p))
@@ -3515,6 +3783,7 @@
         (call $put (i32.const 52250))
         (call $number (local.get $ordinal))
         (call $put (i32.const 55007))))
+    (global.set $copy_symbol_size (i32.sub (global.get $write_at) (global.get $copy_symbol)))
     (call $put (i32.const 52160))
     (call $span (i32.load offset=8 (local.get $f)) (i32.load (local.get $f)) (call $width (local.get $f)))
     (call $put (i32.const 52180))
@@ -3541,7 +3810,25 @@
         (local.set $p (call $after (local.get $p)))
         (br $more)))
     (if (i32.eqz (local.get $body)) (then (return (i32.const 0))))
+    (local.set $values (global.get $write_at))
     (call $copy_values (global.get $blocks) (global.get $copy_literals))
+    (if (global.get $copy_join)
+      (then
+        (global.set $copy_sig (local.get $signature))
+        (global.set $copy_sig_size (i32.sub (local.get $body) (local.get $signature)))
+        (call $copy_row (local.get $f) (i32.const 54060) (local.get $body)
+          (i32.sub (local.get $values) (local.get $body)) (local.get $values))
+        (local.set $p (i32.const 8519680))
+        (block $finish
+          (loop $regions
+            (br_if $finish (i32.ge_u (local.get $p) (global.get $copy_regions)))
+            (local.set $values (global.get $write_at))
+            (call $copy_values (i32.load offset=12 (local.get $p)) (i32.load offset=16 (local.get $p)))
+            (call $copy_row (i32.load (local.get $p)) (i32.const 54100)
+              (i32.load offset=4 (local.get $p)) (i32.load offset=8 (local.get $p)) (local.get $values))
+            (local.set $p (i32.add (local.get $p) (i32.const 20)))
+            (br $regions)))
+        (return (i32.const 1))))
     (call $copy_blocks (local.get $signature) (local.get $body))
     (call $put (i32.const 52220))
     i32.const 1)
@@ -5368,6 +5655,11 @@
       (then
         (call $reject (i32.ne (local.get $count) (i32.const 5)) (i32.const 4300))
         (call $explain)
+        (return)))
+    (if (call $option (i32.load (i32.const 260)) (i32.const 52100))
+      (then
+        (call $reject (i32.ne (local.get $count) (i32.const 3)) (i32.const 4300))
+        (call $duplicates (global.get $path))
         (return)))
     (if (call $option (i32.load (i32.const 260)) (i32.const 57500))
       (then

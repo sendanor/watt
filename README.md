@@ -82,7 +82,7 @@ watt test main.watt
 
 For a large typed build, the host can [configure compiler fuel and timeouts](bootstrap/mvp2.md#configure-host-command-budgets) without changing the project's source or its Wasm output.
 
-Find repeated scalar code locally with `watt lint --duplicates first.watt second.watt --json`. The [offline report](docs/architecture-review.md#find-repeated-code-offline) distinguishes exact copies from candidates that differ in constants.
+Find repeated scalar code offline in the native CLI, WATTLE and Studio with `watt lint --duplicates first.watt second.watt --json`. The [offline report](docs/architecture-review.md#find-repeated-code-offline) distinguishes exact copies from candidates that differ in constants.
 
 To compare decisions across modules, [preview an architecture review](docs/architecture-review.md#review-a-selected-architecture) with `watt review --architecture ui.watt command.watt --json` in the native CLI, WATTLE or Studio. Check the selected disk paths and destination before approving a model call. Ordinary `watt review FILE` stays offline.
 

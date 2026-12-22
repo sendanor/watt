@@ -58,9 +58,9 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 - Exit 0 means success. Exit 1 indicates a negative result such as a formatting difference, failed test or missed coverage limit. Exit 2 indicates incorrect usage, setup or execution failure. WASI returns the command's own status.
 - Pass arguments to a guest after `--`. For example, `watt run --shell --disk my-disk shell.wasm -- --help` prints the guest shell's help.
 
-## Compare files in the native CLI
+## Compare selected files
 
-- `watt lint --duplicates ui.watt command.watt --json` compares selected local files offline. Include shared libraries in the selection to resolve source imports.
+- `watt lint --duplicates ui.watt command.watt --json` compares selected local files offline. In WATTLE and Studio, use saved paths relative to the current directory. For calls through source imports, use the native CLI and include the shared libraries.
 - `watt review --architecture ui.watt command.watt --json` previews selected paths on the local MCP disk. Check the files, omissions and destination before adding `--approve REVISION` to send the selection to the model. The MCP server must grant `--allow-ai openai --allow-architecture`.
 
 See [multi-file review](architecture-review.md) for setup and report formats.

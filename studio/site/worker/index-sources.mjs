@@ -28,6 +28,11 @@ export function indexSources(modules, disk, cwd, [, mode, root, selection]) {
     if (!Object.hasOwn(disk.files, prefix + file)) throw Error("File not found.");
     files[file] = disk.files[prefix + file];
   }
+  if (mode === "duplicates") {
+    if (selection.includes("@") || pins.size !== selection.split("\n").length)
+      throw Error("Select distinct source paths without pins.");
+    return tool(modules, snapshot, "source", ["source.wasm", mode, selection], files, []).output;
+  }
   const parts = [];
   let size = 0;
   for (const [file, pin] of pins) {
