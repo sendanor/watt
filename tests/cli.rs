@@ -382,9 +382,17 @@ fn rejected_guest_builds_preserve_existing_output() {
     let p = Project::new("guest-errors");
     p.seed();
     p.put("keep.wasm", "sentinel");
+    p.put("invalid.watt", "(module (func (call $missing)))");
+    let build = ["build", "invalid.watt", "-o", "keep.wasm"];
+    let log = p.guest("c1.wasm", &build, 2);
+    assert!(
+        log.lines()
+            .any(|line| line == "invalid.watt: compiler: unknown function $missing near byte 20"),
+        "{log}"
+    );
+    assert_eq!(p.read("keep.wasm"), b"sentinel");
     for src in [
         "(module (func (result i32) i64.const 1))",
-        "(module (func (call $missing)))",
         "(module (func i32.add))",
         "(module (func (result i32) i32.const 4294967296))",
         "(module (func $a) (func $a))",
@@ -396,7 +404,7 @@ fn rejected_guest_builds_preserve_existing_output() {
         "(module (func (result f32) f64.const 1))",
     ] {
         p.put("invalid.watt", src);
-        let log = p.guest("c1.wasm", &["build", "invalid.watt", "-o", "keep.wasm"], 2);
+        let log = p.guest("c1.wasm", &build, 2);
         assert!(log.contains("unsupported source near byte"), "{src}: {log}");
         assert_eq!(p.read("keep.wasm"), b"sentinel");
     }
