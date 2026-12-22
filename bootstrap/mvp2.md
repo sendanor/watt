@@ -41,7 +41,16 @@ Mode 3 accepts `lsp` without operands. Each session instantiates the bundled WAT
 
 The host instantiates the same import-free editor a second time for request decoding. This keeps the input apart from open documents, even when both use their full 8 MiB quotas. The decoder shares no memory with the session. Its session budget is one billion fuel units. The host checks UTF-8 and writes each complete frame body at 196608. Call `decode(size: i32) -> i32` before reading any fields. A malformed message traps and ends the session before dispatch. The decoder checks JSON syntax, including ignored subtrees, escapes and surrogate pairs. At most 127 containers may be nested. Later duplicate keys replace earlier ones, including all fields of a replaced parent.
 
-Read ten little-endian pairs of i32 byte addresses and lengths starting at 12000. The slots hold raw JSON slices for the ID, method, URI, version, open text, final replacement text, line, character, patch and selector. Zero pairs mean absent fields. The host checks each slice against the current frame and deserializes only these values. No slice survives the next call.
+Read ten eight-byte records starting at 12000. The decoder unescapes text directly in the frame and combines UTF-16 surrogate pairs into UTF-8. Replacements never extend past the original escape. The adapter borrows the resulting slices only until the next decode.
+
+| Slot | Field | Little-endian representation |
+| --- | --- | --- |
+| 0, 8 | Request ID, patch | Raw JSON byte address and length, both i32 |
+| 1, 2, 4, 5, 9 | Method, URI, open text, final replacement text, selector | Decoded UTF-8 byte address and length, both i32 |
+| 3 | Version | Signed i64 |
+| 6, 7 | Line, character | Unsigned i64 |
+
+A zero address means absent. Empty strings have a nonzero address. Check the i32 flags at 12100 before using numbers. Bits 1, 4 and 5 indicate a valid version, line and character respectively. The decoder rejects out-of-range values, negative zero, fractions and exponents as integer fields. The host checks slice bounds against the current frame and deserializes the ID and patch as JSON.
 
 The return value is -2 for absent or non-array changes, -1 for a rejected batch, zero for an empty batch or the one-based index of the last full replacement. Only use the replacement after successful routing. The decoder applies `change(offset, count) -> i32` while visiting the array. This helper accepts up to 65536 change shapes at 65536, one byte each. Bit 0 indicates a non-null range and bit 1 a string text field. An invalid entry rejects the whole batch.
 

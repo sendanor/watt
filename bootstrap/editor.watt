@@ -439,7 +439,7 @@
     local.get $slot)
 
   ;; The decoder runs in a separate instance. Input is validated UTF-8 at
-  ;; 196608. Retain raw start/length pairs at 12000 for ID, method, URI,
+  ;; 196608. Retain typed records at 12000 for ID, method, URI,
   ;; version, open text, final replacement, line, character, patch and
   ;; selector. Slots 10 and 11 are local to the current change object.
   (export "decode" (func $decode))
@@ -502,43 +502,78 @@
       (br_if $more (i32.lt_u (local.get $n) (i32.const 4))))
     local.get $v)
 
-  ;; Only ASCII letters can match a field. Other valid escapes return
-  ;; zero so they cannot alias a recognized name, even after truncation.
-  (data (i32.const 11320) "\22\5c/bfnrt")
-  ;; Validate escapes even when the field will be discarded.
-  (func $escaped_key (result i32) (local $c i32) (local $i i32)
+  (data (i32.const 11320) "\22\5c/bfnrt\22\5c/\08\0c\0a\0d\09")
+
+  ;; Join a high and low surrogate before encoding the scalar as UTF-8.
+  (func $escaped_scalar (result i32) (local $c i32) (local $i i32)
     (if (call $eat (i32.const 117))
       (then
         (local.set $c (call $hex_word))
-        (if (i32.lt_u (local.get $c) (i32.const 128)) (then (return (local.get $c))))
-        (if (i32.lt_u (i32.sub (local.get $c) (i32.const 55296)) (i32.const 2048))
-          (then
-            (call $require (i32.lt_u (local.get $c) (i32.const 56320)))
-            (call $require (call $eat (i32.const 92)))
-            (call $require (call $eat (i32.const 117)))
-            (call $require (i32.lt_u (i32.sub (call $hex_word) (i32.const 56320)) (i32.const 1024)))))
-        (return (i32.const 0))))
+        (if (i32.ge_u (i32.sub (local.get $c) (i32.const 55296)) (i32.const 2048))
+          (then (return (local.get $c))))
+        (call $require (i32.lt_u (local.get $c) (i32.const 56320)))
+        (call $require (call $eat (i32.const 92)))
+        (call $require (call $eat (i32.const 117)))
+        (local.set $i (i32.sub (call $hex_word) (i32.const 56320)))
+        (call $require (i32.lt_u (local.get $i) (i32.const 1024)))
+        (return (i32.add (i32.add (i32.const 65536) (local.get $i))
+            (i32.shl (i32.sub (local.get $c) (i32.const 55296)) (i32.const 10))))))
     (loop $more
-      (if (call $eat (i32.load8_u offset=11320 (local.get $i))) (then (return (i32.const 0))))
+      (if (call $eat (i32.load8_u offset=11320 (local.get $i)))
+        (then (return (i32.load8_u offset=11328 (local.get $i)))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $i) (i32.const 8))))
     unreachable)
 
-  ;; Copy only a bounded key prefix. Data strings stay in the input.
+  ;; Only validated escapes reach this writer. Each scalar occupies
+  ;; fewer bytes than its escape so unread input cannot be overwritten.
+  (func $encode_scalar (param $p i32) (param $cp i32) (result i32) (local $n i32) (local $i i32)
+    (if (i32.lt_u (local.get $cp) (i32.const 128))
+      (then (i32.store8 (local.get $p) (local.get $cp)) (return (i32.const 1))))
+    (local.set $n (i32.add (i32.const 1) (i32.add (i32.ge_u (local.get $cp) (i32.const 2048))
+          (i32.ge_u (local.get $cp) (i32.const 65536)))))
+    (local.set $i (local.get $n))
+    (loop $write
+      (i32.store8 (i32.add (local.get $p) (local.get $i))
+        (i32.or (i32.const 128) (i32.and (local.get $cp) (i32.const 63))))
+      (local.set $cp (i32.shr_u (local.get $cp) (i32.const 6)))
+      (br_if $write (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+    (i32.store8 (local.get $p) (i32.or (local.get $cp) (i32.shl (i32.const -1) (i32.sub (i32.const 7) (local.get $n)))))
+    (i32.add (local.get $n) (i32.const 1)))
+
+  ;; Mode 18 decodes retained text in place and returns its length.
+  ;; Mode 17 preserves raw JSON. Object keys need only an ASCII prefix.
   (func $quoted (param $parent i32) (result i32) (local $n i32) (local $c i32) (local $row i32)
+    (local $out_at i32) (local $start i32)
     (call $require (call $eat (i32.const 34)))
+    (local.set $start (global.get $p))
+    (local.set $out_at (local.get $start))
     (block $end
       (loop $more
         (local.set $c (call $peek))
         (call $require (i32.ge_u (local.get $c) (i32.const 32)))
         (global.set $p (i32.add (global.get $p) (i32.const 1)))
         (br_if $end (i32.eq (local.get $c) (i32.const 34)))
-        (if (i32.eq (local.get $c) (i32.const 92)) (then (local.set $c (call $escaped_key))))
+        (if (i32.eq (local.get $c) (i32.const 92))
+          (then
+            (local.set $c (call $escaped_scalar))
+            (if (i32.eq (local.get $parent) (i32.const 18))
+              (then
+                (local.set $out_at (i32.add (local.get $out_at) (call $encode_scalar (local.get $out_at) (local.get $c))))
+                (br $more)))))
+        (if (i32.eq (local.get $parent) (i32.const 18))
+          (then
+            (i32.store8 (local.get $out_at) (local.get $c))
+            (local.set $out_at (i32.add (local.get $out_at) (i32.const 1)))
+            (br $more)))
         (if (i32.lt_u (local.get $n) (i32.const 16))
-          (then (i32.store8 offset=65536 (local.get $n) (local.get $c))))
+          (then (i32.store8 offset=65536 (local.get $n)
+              (select (local.get $c) (i32.const 0) (i32.lt_u (local.get $c) (i32.const 128))))))
         (local.set $n (i32.add (local.get $n) (i32.const 1)))
         (br $more)))
-    (if (i32.ge_u (local.get $parent) (i32.const 17)) (then (return (i32.const 17))))
+    (if (i32.eq (local.get $parent) (i32.const 18))
+      (then (return (i32.sub (local.get $out_at) (local.get $start)))))
+    (if (i32.eq (local.get $parent) (i32.const 17)) (then (return (i32.const 17))))
     (local.set $row (i32.const 11008))
     (loop $keys
       (if (i32.and (i32.eq (i32.load8_u (local.get $row)) (local.get $parent))
@@ -598,6 +633,18 @@
         (i64.store (i32.const 12040) (i64.const 0))))
     (call $ws)
     (local.set $start (global.get $p))
+    ;; Method, URI, open text, selector and change text are string slots.
+    ;; Clear a previous value even when its replacement has the wrong type.
+    (if (i32.and (i32.shl (i32.const 1) (local.get $k)) (i32.const 0xa16))
+      (then
+        (local.set $slot (i32.shl (local.get $k) (i32.const 3)))
+        (i64.store offset=12000 (local.get $slot) (i64.const 0))
+        (if (i32.eq (call $peek) (i32.const 34))
+          (then
+            (i32.store offset=12000 (local.get $slot) (i32.add (local.get $start) (i32.const 1)))
+            (i32.store offset=12004 (local.get $slot) (call $quoted (i32.const 18)))
+            (return)))
+        (local.set $k (i32.const 17))))
     (block $done
       (if (call $eat (i32.const 123))
         (then (call $object (local.get $k) (local.get $depth)) (br $done)))
@@ -645,12 +692,40 @@
             (i32.or
               (i32.and (i32.ne (local.get $range_ptr) (i32.const 0))
                 (i32.ne (i32.load8_u (local.get $range_ptr)) (i32.const 110)))
-              (i32.shl (i32.eq (i32.load8_u (i32.load (i32.const 12088))) (i32.const 34)) (i32.const 1))))
+              (i32.shl (i32.ne (i32.load (i32.const 12088)) (i32.const 0)) (i32.const 1))))
           (global.set $batch (call $change (global.get $batch) (i32.const 1)))
           (i64.store (i32.const 12040) (i64.load (i32.const 12088)))))
       (call $ws)
       (br_if $more (call $eat (i32.const 44))))
     (call $require (call $eat (i32.const 93))))
+
+  ;; Convert one retained integer without rounding through f64. Reject
+  ;; negative zero, fractions, exponents and values outside the wire type.
+  (func $integer (param $slot i32) (param $signed i32) (result i32)
+    (local $i i32) (local $end i32) (local $minus i32) (local $d i32) (local $n i64)
+    (local.set $i (i32.load (local.get $slot)))
+    (local.set $end (i32.add (local.get $i) (i32.load offset=4 (local.get $slot))))
+    (i64.store (local.get $slot) (i64.const 0))
+    (if (i32.eqz (local.get $i)) (then (return (i32.const 0))))
+    (local.set $minus (i32.eq (i32.load8_u (local.get $i)) (i32.const 45)))
+    (if (i32.gt_u (local.get $minus) (local.get $signed)) (then (return (i32.const 0))))
+    (local.set $i (i32.add (local.get $i) (local.get $minus)))
+    (loop $more
+      (local.set $d (i32.sub (i32.load8_u (local.get $i)) (i32.const 48)))
+      (if (i32.gt_u (local.get $d) (i32.const 9)) (then (return (i32.const 0))))
+      ;; UINT64_MAX divided by ten has remainder five.
+      (if (i64.gt_u (local.get $n) (i64.const 1844674407370955161)) (then (return (i32.const 0))))
+      (if (i32.and (i64.eq (local.get $n) (i64.const 1844674407370955161)) (i32.gt_u (local.get $d) (i32.const 5)))
+        (then (return (i32.const 0))))
+      (local.set $n (i64.add (i64.mul (local.get $n) (i64.const 10)) (i64.extend_i32_u (local.get $d))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $more (i32.lt_u (local.get $i) (local.get $end))))
+    (if (local.get $minus)
+      (then (local.set $n (i64.sub (i64.const 0) (local.get $n)))))
+    (if (i32.and (local.get $signed) (i32.ne (local.get $minus) (i64.lt_s (local.get $n) (i64.const 0))))
+      (then (return (i32.const 0))))
+    (i64.store (local.get $slot) (local.get $n))
+    i32.const 1)
 
   ;; Reject malformed frames before the session can observe any fields.
   (func $decode (param $size i32) (result i32)
@@ -662,6 +737,11 @@
     (call $member (i32.const 12) (i32.const 0))
     (call $ws)
     (call $require (i32.eq (global.get $p) (global.get $limit)))
+    ;; Numeric presence bits share the request router's flag positions.
+    (i32.store (i32.const 12100)
+      (i32.or (i32.shl (call $integer (i32.const 12024) (i32.const 1)) (i32.const 1))
+        (i32.or (i32.shl (call $integer (i32.const 12048) (i32.const 0)) (i32.const 4))
+          (i32.shl (call $integer (i32.const 12056) (i32.const 0)) (i32.const 5)))))
     global.get $batch)
 
   ;; Negative request statuses -2 through -13 index 32-byte records.

@@ -4179,12 +4179,20 @@ fn shared_lsp_session_is_ephemeral() {
         r#"{"method":"exit","m\u0065thod":"textDocument/didOpen","params":{"textDocument":{"uri":"a","text":"(module (func $picked))","version":1}}}"#,
         r#"{"id":"\ud834\udd1e","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"b"}},"params":{"textDoc\u0075ment":{"uri":"a"}},"extra":[true,-1.2e+3,{"method":"exit"}]}"#,
         r#"{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"a"},"textDocument":{}}}"#,
+        r#"{"method":"textDocument/did\u004fpen","params":{"textDocument":{"uri":"test:\ud834\udd1e\u0000","version":-9223372036854775808,"text":"(module\n (; \u03bb\u20ac ;) (func $first))"}}}"#,
+        r#"{"id":3,"method":"textDocument/didChange","params":{"textDocument":{"uri":"test:𝄞\u0000","version":9223372036854775808},"contentChanges":[{"text":"("}]}}"#,
+        r#"{"method":"textDocument/didChange","params":{"textDocument":{"uri":"test:𝄞\u0000","version":9223372036854775807},"contentChanges":[{"text":"(module (func $\u0061fter))"}]}}"#,
+        r#"{"id":4,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"test:\ud834\udd1e\u0000"}}}"#,
+        r#"{"id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"test:𝄞\u0000"},"position":{"line":18446744073709551616,"character":0}}}"#,
     ].map(raw).concat();
     let replies = parse(session(&p, &["lsp"], &unusual, 0));
     assert_eq!(replies, parse(with_input(&p, &["lsp"], &unusual, 0)));
     assert_eq!(replies[1]["id"], "𝄞");
     assert_eq!(replies[1]["result"][0]["name"], "picked");
     assert_eq!(replies[2]["error"]["message"], "document not open");
+    assert_eq!(replies[4]["error"]["message"], "missing version");
+    assert_eq!(replies[6]["result"][0]["name"], "after");
+    assert_eq!(replies[7]["error"]["message"], "missing line");
     for invalid in [
         r#"{"ignored":"\ud800"}"#,
         r#"{"ignored":[1,]}"#,

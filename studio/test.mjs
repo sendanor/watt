@@ -4343,10 +4343,18 @@ test("lsp replays framed messages without persisting documents", async () => {
     String.raw`{"method":"exit","m\u0065thod":"textDocument/didOpen","params":{"textDocument":{"uri":"a","text":"(module (func $picked))","version":1}}}`,
     String.raw`{"id":"\ud834\udd1e","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"b"}},"params":{"textDoc\u0075ment":{"uri":"a"}},"extra":[true,-1.2e+3,{"method":"exit"}]}`,
     String.raw`{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"a"},"textDocument":{}}}`,
+    String.raw`{"method":"textDocument/did\u004fpen","params":{"textDocument":{"uri":"test:\ud834\udd1e\u0000","version":-9223372036854775808,"text":"(module\n (; \u03bb\u20ac ;) (func $first))"}}}`,
+    String.raw`{"id":3,"method":"textDocument/didChange","params":{"textDocument":{"uri":"test:𝄞\u0000","version":9223372036854775808},"contentChanges":[{"text":"("}]}}`,
+    String.raw`{"method":"textDocument/didChange","params":{"textDocument":{"uri":"test:𝄞\u0000","version":9223372036854775807},"contentChanges":[{"text":"(module (func $\u0061fter))"}]}}`,
+    String.raw`{"id":4,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"test:\ud834\udd1e\u0000"}}}`,
+    String.raw`{"id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"test:𝄞\u0000"},"position":{"line":18446744073709551616,"character":0}}}`,
   ].map(rawFrame).join("")));
   assert.equal(unusual[1].id, "𝄞");
   assert.equal(unusual[1].result[0].name, "picked");
   assert.equal(unusual[2].error.message, "document not open");
+  assert.equal(unusual[4].error.message, "missing version");
+  assert.equal(unusual[6].result[0].name, "after");
+  assert.equal(unusual[7].error.message, "missing line");
   for (const bad of [String.raw`{"ignored":"\ud800"}`, '{"ignored":[1,]}', '{"ignored":01}']) {
     assert.ok((await cmd(rawFrame(bad))).error);
   }

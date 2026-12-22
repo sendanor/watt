@@ -40,15 +40,24 @@ fn read_frame(
     }
 }
 
-// Decode only the retained wire values. The guest has already traversed
-// nested objects and validated every entry of the change array. Reject
-// offsets outside the current frame, including stale data from a prior call.
-fn projected(memory: &[u8], size: usize) -> Result<[Value; 10]> {
-    let mut fields = std::array::from_fn(|_| Value::Null);
-    for (index, field) in fields.iter_mut().enumerate() {
+// Text views borrow the decoder until the next frame. The ID and
+// patch are arbitrary JSON, so only those slots still carry wire syntax.
+struct Projection<'a> {
+    text: [Option<&'a str>; 10],
+    flags: u32,
+    version: i64,
+    line: u64,
+    column: u64,
+}
+
+fn projected(memory: &[u8], size: usize) -> Result<Projection<'_>> {
+    let mut text = [None; 10];
+    let word = |at: usize| u32::from_le_bytes(memory[at..at + 4].try_into().unwrap());
+    let wide = |at: usize| u64::from_le_bytes(memory[at..at + 8].try_into().unwrap());
+    for index in [0, 1, 2, 4, 5, 8, 9] {
         let record = 12000 + index * 8;
-        let start = u32::from_le_bytes(memory[record..record + 4].try_into().unwrap()) as usize;
-        let len = u32::from_le_bytes(memory[record + 4..record + 8].try_into().unwrap()) as usize;
+        let start = word(record) as usize;
+        let len = word(record + 4) as usize;
         if start == 0 && len == 0 {
             continue;
         }
@@ -57,11 +66,19 @@ fn projected(memory: &[u8], size: usize) -> Result<[Value; 10]> {
             .and_then(|offset| memory[3 * WINDOW..3 * WINDOW + size].get(offset..))
             .and_then(|tail| tail.get(..len))
             .ok_or(fault("invalid editor field range"))?;
-        *field = serde_json::from_slice(bytes)
-            .ok()
-            .ok_or(fault("invalid editor field"))?;
+        text[index] = Some(
+            std::str::from_utf8(bytes)
+                .ok()
+                .ok_or(fault("invalid editor string"))?,
+        );
     }
-    Ok(fields)
+    Ok(Projection {
+        text,
+        flags: word(12100),
+        version: wide(12024) as i64,
+        line: wide(12048),
+        column: wide(12056),
+    })
 }
 
 #[test]
@@ -71,7 +88,7 @@ fn editor_projection_cannot_read_stale_bytes() {
     memory[12000..12004].copy_from_slice(&(3u32 * WINDOW as u32).to_le_bytes());
     memory[12004..12008].copy_from_slice(&2u32.to_le_bytes());
     assert!(projected(&memory, 1).is_err());
-    assert_eq!(projected(&memory, 2).unwrap()[0], 42);
+    assert_eq!(projected(&memory, 2).unwrap().text[0], Some("42"));
     memory[12000..12004].fill(0);
     assert!(projected(&memory, 2).is_err());
 }
@@ -584,35 +601,23 @@ pub(super) fn serve(
             .ok()
             .ok_or(fault("invalid JSON-RPC encoding"))?;
         let selected = decode.call(&mut parser, size as u32)?;
-        let values = projected(input_memory.data(&parser), size)?;
-        let field = |key: usize| &values[key];
-        let id = field(0);
-        let method = field(1).as_str();
-        let uri = field(2).as_str().unwrap_or_default();
+        let frame = projected(input_memory.data(&parser), size)?;
+        let id: Value = serde_json::from_str(frame.text[0].unwrap_or("null"))
+            .ok()
+            .ok_or(fault("invalid request ID"))?;
+        let method = frame.text[1].unwrap_or_default();
+        let uri = frame.text[2].unwrap_or_default();
         let slot = find(&mut store, uri)?;
-        let version = field(3).as_i64();
-        let open = field(4).as_str();
-        let line = field(6).as_u64();
-        let column = field(7).as_u64();
-        let flags = u32::from(!id.is_null())
-            | (u32::from(version.is_some()) << 1)
-            | (u32::from(open.is_some()) << 2)
+        let flags = frame.flags
+            | u32::from(!id.is_null())
+            | (u32::from(frame.text[4].is_some()) << 2)
             | (u32::from(selected != -2) << 3)
-            | (u32::from(line.is_some()) << 4)
-            | (u32::from(column.is_some()) << 5)
-            | (u32::from(method.is_none()) << 6);
-        let method = method.unwrap_or_default();
+            | (u32::from(frame.text[1].is_none()) << 6);
         (method.len() <= 65536)
             .then_some(())
             .ok_or(fault("oversized method"))?;
         memory.write(&mut store, 65536, method.as_bytes())?;
-        let fields = (
-            method.len() as u32,
-            flags,
-            slot,
-            version.unwrap_or_default(),
-            selected,
-        );
+        let fields = (method.len() as u32, flags, slot, frame.version, selected);
         let path = source_path(uri);
         scope.path = path.unwrap_or("buffer.watt").to_owned();
         let op = request.call(&mut store, fields)?;
@@ -630,14 +635,8 @@ pub(super) fn serve(
                     }
                     "[]".to_owned()
                 } else {
-                    let text = if op == 4 { open } else { field(5).as_str() }
-                        .ok_or(fault("missing text"))?;
-                    let update = (
-                        slot,
-                        uri.len() as u32,
-                        text.len() as u32,
-                        version.unwrap_or_default(),
-                    );
+                    let text = frame.text[op as usize].ok_or(fault("missing text"))?;
+                    let update = (slot, uri.len() as u32, text.len() as u32, frame.version);
                     let handle = reserved(reserve.call(&mut store, update)?)?;
                     let body = body_range(memory.data(&store), handle)?;
                     (body.len() == text.len())
@@ -671,7 +670,9 @@ pub(super) fn serve(
                 let text = document(memory.data(&store), slot)?.to_owned();
                 let text = text.as_str();
                 let mut read = |key: &str| load(&mut store, key);
-                let patch = field(8);
+                let patch: &Value = &serde_json::from_str(frame.text[8].unwrap_or("null"))
+                    .ok()
+                    .ok_or(fault("invalid patch JSON"))?;
                 let proposal = scope.preview(text, patch, path.map(|_| &mut read as Documents));
                 let stale = proposal.is_err() && scope.stale_patch(text, patch);
                 let compiled = proposal.as_ref().is_ok_and(|(_, valid)| *valid);
@@ -690,8 +691,8 @@ pub(super) fn serve(
             10 => {
                 let coords = (
                     slot,
-                    line.unwrap_or_default().min(u32::MAX as u64) as u32,
-                    column.unwrap_or_default().min(u32::MAX as u64) as u32,
+                    frame.line.min(u32::MAX as u64) as u32,
+                    frame.column.min(u32::MAX as u64) as u32,
                 );
                 let offset = cursor.call(&mut store, coords)?;
                 let text = document(memory.data(&store), slot)?;
@@ -719,7 +720,7 @@ pub(super) fn serve(
                         Err(_) => error(scope.source_error(text, "invalid source")),
                     }
                 } else {
-                    let selector = if op == 8 { field(9).as_str() } else { None };
+                    let selector = if op == 8 { frame.text[9] } else { None };
                     let text = text.to_owned();
                     let text = text.as_str();
                     let mut read = |key: &str| load(&mut store, key);

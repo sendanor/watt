@@ -2061,7 +2061,7 @@ fn editor_source_lines() -> Result<()> {
                     -2,
                 ),
                 (
-                    r#"{"\u00ff":0,"i\u0064":1,"id\u0000":2,"params":{"patch":{"id":3},"select":"x"}}"#,
+                    r#"{"method":"exit","method":{"method":"exit"},"\u00ff":0,"i\u0064":1,"id\u0000":2,"params":{"patch":{"id":3},"select":"x"}}"#,
                     -2,
                 ),
             ] {
@@ -2076,6 +2076,63 @@ fn editor_source_lines() -> Result<()> {
             let start = u32::from_le_bytes(bytes[12000..12004].try_into()?) as usize;
             assert_eq!(bytes[start], b'1');
             assert_eq!(&bytes[12008..12064], &[0; 56]);
+            // Escaped key suffixes cannot alias ASCII by dropping high bits.
+            let escaped = r#"{"method":"\u0061","id":9,"\u0169d":0,"params":{"textDocument":{"uri":"🌱\ud834\udd1e\u03bb\u20AC","text":"\b\f\r\n\t\/\\\"\u0000"},"select":""}}"#;
+            mem.write(&mut store, 196608, escaped.as_bytes())?;
+            decode.call(&mut store, escaped.len() as u32)?;
+            let bytes = mem.data(&store);
+            let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+            for (slot, expected) in [
+                (0, "9"),
+                (1, "a"),
+                (2, "🌱𝄞λ€"),
+                (4, "\x08\x0c\r\n\t/\\\"\0"),
+                (9, ""),
+            ] {
+                let start = word(12000 + slot * 8);
+                assert!(start >= 196608);
+                assert_eq!(
+                    &bytes[start..start + word(12004 + slot * 8)],
+                    expected.as_bytes()
+                );
+            }
+            for number in [
+                "0",
+                "-0",
+                "-1",
+                "1.5",
+                "2e3",
+                "9223372036854775807",
+                "-9223372036854775808",
+                "-9223372036854775809",
+                "9223372036854775808",
+                "18446744073709551615",
+                "18446744073709551616",
+                "99999999999999999999",
+                "null",
+                "true",
+                "\"1\"",
+            ] {
+                let raw = r#"{"params":{"textDocument":{"version":N},"position":{"line":N,"character":N}}}"#.replace('N',number);
+                let reference: serde_json::Value = serde_json::from_str(number)?;
+                mem.write(&mut store, 196608, raw.as_bytes())?;
+                decode.call(&mut store, raw.len() as u32)?;
+                let bytes = mem.data(&store);
+                let flags = bytes[12100];
+                let wide = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                assert_eq!(
+                    (flags & 2 != 0).then(|| wide(12024) as i64),
+                    reference.as_i64(),
+                    "{number}"
+                );
+                for (bit, at) in [(16, 12048), (32, 12056)] {
+                    assert_eq!(
+                        (flags & bit != 0).then(|| wide(at)),
+                        reference.as_u64(),
+                        "{number}"
+                    );
+                }
+            }
             for raw in [
                 "",
                 "[",
