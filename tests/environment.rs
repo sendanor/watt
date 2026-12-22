@@ -869,6 +869,88 @@ fn warm_shell_reloads_bytes_and_never_reuses_mutable_state() {
     );
 }
 
+// TODO: In compiler.watt, diagnose a missing test export both in $tests
+// and when checking a library before extracting the entry suite.
+#[test]
+fn private_inline_test_diagnostic_names_the_function_at_the_test() {
+    let p = workspace("private-inline-diagnostic", false);
+    let save = |file: &str, text: &str| {
+        p.put(file, text);
+        put(&p, file, text);
+    };
+    let source = "(module (distinct $Samples i32)\r\n\
+        ;; Count samples after a delay of 1 µs.\r\n\
+        (func $rise (param $v $Samples) (result i32)\r\n\
+        (test $one (args 1) (expect 2))\r\n\
+        (i32.add (unwrap $Samples (local.get $v)) (i32.const 1))))";
+    let plain = source
+        .replace("(distinct $Samples i32)", "")
+        .replace("$v $Samples", "$v i32")
+        .replace("(unwrap $Samples (local.get $v))", "(local.get $v)");
+    let anonymous = source.replace("$rise ", "");
+    let library = format!(
+        "{} (func (export \"public\") (result i32) i32.const 5))",
+        source.strip_suffix(')').unwrap()
+    );
+    save(
+        "entry.watt",
+        r#"(module (distinct $T i32)
+        (import-source "lib.watt" "public" (func $p (result i32)))
+        (func (export "main") (result i32) (test (args) (expect 5)) call $p))"#,
+    );
+
+    // Both inline and separate module exports satisfy the current rule.
+    let inline = source.replace("$rise ", "$rise (export \"rise\") ");
+    let separate = format!(
+        "{} (export \"rise\" (func $rise)))",
+        source.strip_suffix(')').unwrap()
+    );
+    for public in [inline, separate] {
+        save("public.watt", &public);
+        let args = ["test", "public.watt"];
+        for log in [p.cli(&args, 0), shell(&p, &args, 0)] {
+            assert!(log.contains("PASS test_rise@one"), "{log}");
+        }
+    }
+
+    let mut failures = Vec::new();
+    for (file, text) in [
+        ("plain.watt", plain.as_str()),
+        ("typed.watt", source),
+        ("anonymous.watt", anonymous.as_str()),
+        ("lib.watt", library.as_str()),
+    ] {
+        save(file, text);
+        let entry = if file == "lib.watt" {
+            "entry.watt"
+        } else {
+            file
+        };
+        let args = ["test", entry];
+        let at = format!("byte {}", text.find("(test ").unwrap());
+        for (host, log) in [("CLI", p.cli(&args, 2)), ("WATTLE", shell(&p, &args, 2))] {
+            let ok = log.lines().any(|line| {
+                if !line.contains(file) || !line.contains("test requires an exported function") {
+                    return false;
+                }
+                if host == "CLI" && file == "plain.watt" {
+                    return line.contains("4:1:");
+                }
+                let named = if file == "anonymous.watt" {
+                    !line.contains("$one")
+                } else {
+                    line.contains("$rise")
+                };
+                named && line.ends_with(&at)
+            });
+            if !ok {
+                failures.push(format!("{host} {file} at {at}: {log}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn typed_case_metadata_survives_a_wider_column_number() {
     use std::fmt::Write as _;
