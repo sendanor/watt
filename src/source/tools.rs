@@ -569,12 +569,13 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             if let Some(p) = external {
                 doc::merge(&mut view, &p)?;
             }
-            // These warnings depend only on the parsed tree. Keep them in
-            // report order even if another function fails type checking.
-            if command == "lint" {
+            // JSON snapshots retain parsed warnings across compiler errors,
+            // as in WATTLE. Text suggestions assume a valid operand stack.
+            let checked = check(&text);
+            if command == "lint" && (checked.is_ok() || format == "json") {
                 view.lint(&tree);
             }
-            if let Err(error) = check(&text) {
+            if let Err(error) = checked {
                 view.compile_error(&text, &error);
             }
             doc::render(&view, &format, command == "lint")?;
