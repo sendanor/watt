@@ -8,7 +8,7 @@ function allowance(env, key, fallback, maximum) {
 }
 
 export function hostPolicy(modules, env) {
-  const caseLimit = allowance(env, "WATT_TEST_CASES", 1024, 4096);
+  const caseLimit = allowance(env, "WATT_TEST_CASES", 1024, 0xffffffff);
   const header = allowance(env, "WATT_LSP_HEADER_BYTES", 8192, 65536);
   const body = allowance(env, "WATT_LSP_BODY_BYTES", 8388608, 8388608);
   return {

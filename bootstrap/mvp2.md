@@ -324,7 +324,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_TABLE_ELEMENTS` | 10000 | Per Wasmtime table, including growth. Maximum 4294967295 |
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
-| `WATT_TEST_CASES` | 1024 | Cases per suite during compilation and execution. The compiler export table supports 1 to 4096 cases |
+| `WATT_TEST_CASES` | 1024 | Cases per suite during compilation and execution. Positive unsigned 32-bit grant. The test table grows within available memory |
 
 A module whose minimum memory or table size exceeds the configured allowance cannot start. A later guest growth request beyond the allowance fails with the normal Wasm growth result.
 

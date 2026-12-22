@@ -189,7 +189,7 @@ The bundled WATT compiler, command sources, starter programs and library entries
 
 ## Test suite budget
 
-Set the Worker environment variable `WATT_TEST_CASES` to a decimal integer from 1 to 4096. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.
+Set the Worker environment variable `WATT_TEST_CASES` to a positive unsigned 32-bit decimal integer. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.
 
 ## Editor input budgets
 

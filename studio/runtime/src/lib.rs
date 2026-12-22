@@ -11,7 +11,7 @@ use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, Val};
 
 #[no_mangle]
 pub extern "C" fn set_test_cases(limit: usize) {
-    assert!((1..=4096).contains(&limit));
+    assert!((1..=u32::MAX as usize).contains(&limit));
     TEST_CASES.set(limit);
 }
 

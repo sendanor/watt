@@ -131,7 +131,7 @@ fn compiler_source_lines() -> Result<()> {
             instance
                 .get_global(&mut store, "watt_test_cases")
                 .unwrap()
-                .set(&mut store, wasmtime::Val::I32(1025))?;
+                .set(&mut store, wasmtime::Val::I32(4608))?;
         }
         let result = instance
             .get_typed_func::<(), ()>(&mut store, "_start")?
@@ -370,6 +370,24 @@ fn compiler_source_lines() -> Result<()> {
         run(module, &combined, 0, Host::Normal)?;
         run("(module)", &combined, 2, Host::Normal)?;
     }
+    // Exceed the production namespace size in the separate suite. The
+    // external case must resolve after the inline table has grown.
+    let mut large = String::from(r#"(module (func (export "id") (param i32) (result i32)"#);
+    for n in 0..4100 {
+        large.push_str(&format!("(test $t{n} (args {n}) (expect {n}))"));
+    }
+    large.push_str("local.get 0))");
+    fs::write(
+        &extra,
+        r#"(interface $I (func $id (param i32) (result i32)))
+        (test-suite $T (target $I) (test $id (args -1) (expect -1)))"#,
+    )?;
+    run(
+        &large,
+        &[tests.as_slice(), &["--suite", "checks.watt"]].concat(),
+        0,
+        Host::ExpandedCases,
+    )?;
     fs::write(&extra, "(module)")?;
     run(module, &combined, 2, Host::Normal)?;
     // Distinct cases exercise hash probing and both sides of the runner limit.

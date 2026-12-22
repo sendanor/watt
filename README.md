@@ -34,7 +34,7 @@ target/debug/watt test examples/square/square.watt
 
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
-For suites larger than 1,024 tests, set the host budget, for example `WATT_TEST_CASES=2048 target/debug/watt test main.watt`. See [compiler limits](bootstrap/README.md#limits-and-host-boundary).
+For suites larger than 1,024 tests, set the host budget, for example `WATT_TEST_CASES=4608 target/debug/watt test main.watt`. See [compiler limits](bootstrap/README.md#limits-and-host-boundary).
 
 Run `target/debug/watt --help` to find a command. Try `target/debug/watt help test` or `target/debug/watt disk put --help` for examples. The [CLI guide](docs/cli.md) walks through a safe first edit and shows how to use the output in scripts.
 

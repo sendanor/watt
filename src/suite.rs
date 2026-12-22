@@ -1,14 +1,11 @@
 pub mod command;
 pub mod generate;
-// A suite exports one function per test. The compiler has 4096 name slots.
-// TODO: Allow larger host grants by growing the compiler's export table
-// within its memory budget. Keep the runner and Studio in sync and reject
-// an undersized table before replacing any artifacts.
+// The compiler grant and the Wasm export vector length are unsigned i32.
 pub fn case_limit() -> Result<usize> {
     let n = crate::host::allowance("WATT_TEST_CASES", 1024)?;
     ensure!(
-        n <= 4096,
-        "WATT_TEST_CASES exceeds the 4096-entry export table"
+        n <= u32::MAX as u64,
+        "WATT_TEST_CASES exceeds the unsigned 32-bit case count"
     );
     Ok(n as usize)
 }

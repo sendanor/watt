@@ -461,7 +461,11 @@ fn configured_test_case_budget_is_shared_by_compilers_and_runner() {
         invoke(args, "1025", 0);
     }
     assert_eq!(p.read("large.wasm"), p.read("direct.wasm"));
-    for bad in ["0", "4097", "-1"] {
+    for command in ["build", "test"] {
+        assert!(p.cli(&[command, "--help"], 0).contains("WATT_TEST_CASES"));
+    }
+    invoke(&build, "4294967295", 0);
+    for bad in ["0", "4294967296", "-1"] {
         assert!(invoke(&build, bad, 2).contains("WATT_TEST_CASES"));
     }
     let small = source(2).replace("(distinct $T i32)", "");

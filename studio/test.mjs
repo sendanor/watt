@@ -4488,7 +4488,7 @@ test("lsp replays framed messages without persisting documents", async () => {
 
 import { hostPolicy, runtimeExports } from "./site/worker/policy.mjs";
 test("case grants belong to one compiler and runtime request", () => {
-  for (const raw of ["", "0", "4097", "1.5"]) assert.throws(() => hostPolicy(modules, {WATT_TEST_CASES: raw}), /WATT_TEST_CASES/);
+  for (const raw of ["", "0", "4294967296", "1.5"]) assert.throws(() => hostPolicy(modules, {WATT_TEST_CASES: raw}), /WATT_TEST_CASES/);
   for (const [key, value] of [["WATT_LSP_HEADER_BYTES", "65537"], ["WATT_LSP_BODY_BYTES", "8388609"]])
     assert.throws(() => hostPolicy(modules, {[key]: value}), new RegExp(key));
   const limited = hostPolicy(modules, {WATT_TEST_CASES: "1", WATT_LSP_HEADER_BYTES: "65536", WATT_LSP_BODY_BYTES: "1"});
@@ -4496,4 +4496,19 @@ test("case grants belong to one compiler and runtime request", () => {
   assert.throws(() => compile(limited.compiler, files, "id.watt"), /capacity|limit|test cases/);
   assert.ok(runtimeExports(limited.runtime).memory);
   assert.ok(compile(modules.compiler, files, "id.watt"));
+});
+
+test("test exports grow beyond the production namespace without changing production", () => {
+  const grant = hostPolicy(modules, {WATT_TEST_CASES: "4608"});
+  const cases = Array.from({length: 4608}, (_, i) =>
+    `(test $t${i} (args ${i}) (expect ${i}))`).join("\n");
+  const source = `(module (func (export "id") (param i32) (result i32) ${cases} local.get 0))`;
+  const files = {"large.watt": source};
+  const suite = new WebAssembly.Module(compile(grant.compiler, files, "large.watt", true));
+  assert.equal(WebAssembly.Module.exports(suite).length, 4608);
+  assert.throws(() => compile(modules.compiler, files, "large.watt"), /WATT_TEST_CASES/);
+  const tiny = {"large.watt": source.replace(cases, "")};
+  assert.deepEqual(compile(grant.compiler, files, "large.watt"), compile(modules.compiler, tiny, "large.watt"));
+  const maximum = hostPolicy(modules, {WATT_TEST_CASES: "4294967295"});
+  assert.deepEqual(compile(maximum.compiler, files, "large.watt"), compile(grant.compiler, files, "large.watt"));
 });

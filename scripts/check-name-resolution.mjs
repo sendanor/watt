@@ -306,8 +306,7 @@ function exerciseNamedCases() {
 }
 
 // Keep the source small enough to isolate the export table from fuel limits.
-function exerciseCaseGrant() {
-  const limit = 4096
+function exerciseCaseGrant(limit) {
   const settings = { WATT_TEST_CASES: String(limit) }
   const test = i => `(test $t${i} (args ${i}) (expect ${i}))`
   const header = ";; @copyright 2026 Sendanor <info@sendanor.fi>\n;; @license MIT\n" +
@@ -343,19 +342,34 @@ function exerciseCaseGrant() {
     assert.equal(checks[id](), 1, id)
   }
 
+  // The merged-suite patch list must also grow past 4096 entries.
+  writeFileSync(join(work, "more.watt"),
+    "(interface $I (func $id (param i32) (result i32))) " +
+    "(test-suite $T (target $I) (test $id (args -1) (expect -1)))")
+  const merge = [...direct.slice(0, -4), "--module", "merged.wasm", "--suite", "more.watt"]
+  merge[merge.indexOf("checks.wasm")] = "merged-tests.wasm"
+  const overflow = invoke(merge, settings, 2)
+  assert.match(overflow, /more.watt: WATT_TEST_CASES/)
+  invoke(merge, { WATT_TEST_CASES: String(limit + 1) })
+  assert.deepEqual(read("merged.wasm"), production)
+  const merged = new WebAssembly.Instance(new WebAssembly.Module(read("merged-tests.wasm")), { target }).exports
+  assert.equal(Object.keys(merged).length, limit + 1)
+  for (const check of Object.values(merged)) assert.equal(check(), 1)
+
   // A changed result makes any accidental replacement observable.
   load(test(limit) + "\ni32.const 0")
   for (const args of [cli, direct, guest]) {
     const error = invoke(args, settings, 2)
     assert.ok(error.includes("grant.watt"), error)
-    assert.ok(error.includes(`4097 cases (limit 4096) near byte ${Buffer.byteLength(prefix)}`), error)
+    assert.ok(error.includes("WATT_TEST_CASES"), error)
+    assert.ok(error.includes(`${limit + 1} cases (limit ${limit}) near byte ${Buffer.byteLength(prefix)}`), error)
   }
   assert.deepEqual(read("grant.wasm"), production)
   assert.deepEqual(read("target.wasm"), production)
   assert.deepEqual(read("checks.wasm"), suite)
   assert.deepEqual(read("checks.json"), metadata)
   assert.deepEqual(diskSuite(), suite)
-  console.log("PASS configured case limit, 4096 named tests and first excess case on all three paths")
+  console.log("PASS configured case limit,", limit, "named tests and first excess case on all three paths")
 }
 
 try {
@@ -367,7 +381,8 @@ try {
   exerciseMixed()
   exerciseLocations()
   exerciseNamedCases()
-  exerciseCaseGrant()
+  exerciseCaseGrant(4096)
+  exerciseCaseGrant(4608)
   if (failures.length) {
     console.error("Failed cases:", failures.join(", "))
     process.exitCode = 1
