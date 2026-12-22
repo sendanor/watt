@@ -228,12 +228,16 @@ fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
         }
     }
     let mut env = serde_json::Map::new();
-    let mut names = vec!["WATT_MODEL"];
+    let mut names = vec!["WATT_MODEL", "WATT_AI_WIRE_BYTES", "WATT_AI_TIMEOUT_MS"];
     if provider == "mcp" {
         names = vec!["WATT_MCP_PORT", "WATT_MCP_TOKEN"];
     }
     if provider == "openai" {
-        names.extend(["WATT_OPENAI_BASE_URL", "WATT_OPENAI_API"]);
+        names.extend([
+            "WATT_OPENAI_BASE_URL",
+            "WATT_OPENAI_API",
+            "WATT_AI_OUTPUT_TOKENS",
+        ]);
         names.push(if std::env::var_os("WATT_OPENAI_BASE_URL").is_some() {
             "WATT_OPENAI_API_KEY"
         } else {

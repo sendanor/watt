@@ -7,14 +7,38 @@ const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
-const timeout = 90_000;
-const maxWireBytes = 2 << 20;
+// Only errors constructed here may be shown outside the adapter. Never
+// include the supplied value, a provider response or a transport exception.
+class LimitError extends Error {}
+
+function limits(env) {
+    function setting(key, fallback, max = Number.MAX_SAFE_INTEGER) {
+        const raw = env[key] ?? fallback;
+        const n = Number(raw);
+        if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(n) || n < 1 || n > max) {
+            throw new LimitError(`${key} must be a positive decimal integer up to ${max}.`);
+        }
+        return n;
+    }
+    // Node timers above INT32_MAX can fire after just one millisecond.
+    return {
+        wire: setting('WATT_AI_WIRE_BYTES', 2 << 20, require('node:buffer').constants.MAX_STRING_LENGTH),
+        timeout: setting('WATT_AI_TIMEOUT_MS', 90000, 2147483647),
+        draftTimeout: setting('WATT_AI_DRAFT_TIMEOUT_MS', 60000, 2147483647),
+        tokens: setting('WATT_AI_OUTPUT_TOKENS', 1024),
+        draftTokens: setting('WATT_AI_DRAFT_OUTPUT_TOKENS', 4096),
+    };
+}
+
+function checkSize(size, limit) {
+    if (size > limit) throw new LimitError(`AI response received at least ${size} bytes, allowed ${limit} bytes.`);
+}
 
 // Only host configuration can select an endpoint. A custom base has its own
 // optional credential, so a change of destination cannot forward the default key.
 function configuration(provider, env) {
     const model = env.WATT_MODEL || undefined;
-    if (provider !== 'openai') return {provider, model};
+    if (provider !== 'openai') return {provider, model, policy:limits(env)};
     const base = env.WATT_OPENAI_BASE_URL;
     const api = env.WATT_OPENAI_API ?? 'responses';
     assert(api === 'responses' || api === 'chat');
@@ -25,16 +49,16 @@ function configuration(provider, env) {
             && ['127.0.0.1','[::1]','localhost'].includes(url.hostname)));
     }
     const key = base === undefined ? env.OPENAI_API_KEY : env.WATT_OPENAI_API_KEY;
-    return {provider, model, base, api, key};
+    return {provider, model, base, api, key, policy:limits(env)};
 }
 
-async function openai({key, base, api, model, prompt, instructions, signal}, send) {
+async function openai({key, base, api, model, prompt, instructions, signal, policy}, send) {
     assert(model && (base !== undefined || key));
     assert(!key || (!prompt.includes(key) && !model.includes(key)));
     const chat = api === 'chat';
     const endpoint = (base ?? 'https://api.openai.com/v1').replace(/\/+$/, '')
         + (chat ? '/chat/completions' : '/responses');
-    const max = instructions ? 4096 : 1024;
+    const max = instructions ? policy.draftTokens : policy.tokens;
     const body = chat ? {
         model, max_tokens:max, messages:[
             ...(instructions ? [{role:'system',content:instructions}] : []),
@@ -48,7 +72,7 @@ async function openai({key, base, api, model, prompt, instructions, signal}, sen
     const headers = {'Content-Type':'application/json'};
     if (key) headers.Authorization = 'Bearer ' + key;
     const reply = await send(endpoint, {
-        method:'POST', redirect:'error', signal:AbortSignal.any([signal, AbortSignal.timeout(instructions ? 60000 : timeout)]),
+        method:'POST', redirect:'error', signal:AbortSignal.any([signal, AbortSignal.timeout(instructions ? policy.draftTimeout : policy.timeout)]),
         headers, body:JSON.stringify(body)
     });
     assert(reply.ok);
@@ -56,7 +80,7 @@ async function openai({key, base, api, model, prompt, instructions, signal}, sen
     const chunks = [];
     for await (const chunk of reply.body) {
         size += chunk.length;
-        assert(size <= maxWireBytes);
+        checkSize(size, policy.wire);
         chunks.push(chunk);
     }
     const data = JSON.parse(Buffer.concat(chunks).toString());
@@ -74,19 +98,20 @@ async function openai({key, base, api, model, prompt, instructions, signal}, sen
 }
 
 // Bound the entire JSONL stream, including incomplete lines and notifications.
-async function* messages(stream) {
+async function* messages(stream, policy) {
     let line = '', size = 0;
-    for await (const chunk of stream.setEncoding('utf8')) {
-        size += Buffer.byteLength(chunk);
-        assert(size <= maxWireBytes);
-        const lines = (line + chunk).split('\n');
+    const decoder = new TextDecoder('utf-8', {fatal:true});
+    for await (const chunk of stream) {
+        size += chunk.length;
+        checkSize(size, policy.wire);
+        const lines = (line + decoder.decode(chunk, {stream:true})).split('\n');
         line = lines.pop();
         for (const complete of lines) yield JSON.parse(complete);
     }
 }
 
-async function turn(child, cwd, {prompt, model, instructions}) {
-    const incoming = messages(child.stdout);
+async function turn(child, cwd, {prompt, model, instructions, policy}) {
+    const incoming = messages(child.stdout, policy);
     const send = value => child.stdin.write(JSON.stringify(value) + '\n');
     async function rpc(id, method, params) {
         send({id, method, params});
@@ -152,7 +177,7 @@ async function codex(request, launch) {
             if (process.env[name]) env[name] = process.env[name];
         }
         const child = launch('codex', ['app-server', '--listen', 'stdio://', '--disable', 'hooks'],
-            {cwd, env, stdio: ['pipe', 'pipe', 'ignore'], signal: request.signal, timeout, killSignal: 'SIGKILL'});
+            {cwd, env, stdio: ['pipe', 'pipe', 'ignore'], signal: request.signal, timeout: request.policy.timeout, killSignal: 'SIGKILL'});
         // A missing executable or broken pipe ends the response stream.
         const stop = () => child.stdout.destroy();
         child.on('error', stop);
@@ -168,6 +193,7 @@ async function codex(request, launch) {
 }
 
 async function complete(request, {send = globalThis.fetch, launch = spawn} = {}) {
+    request = {...request, policy:request.policy ?? limits({})};
     request.signal ??= new AbortController().signal;
     request.signal.throwIfAborted();
     let result;
@@ -187,4 +213,4 @@ async function main(request, adapters) {
     return (await complete(request, adapters)).text;
 }
 
-module.exports = {main, complete, configuration};
+module.exports = {main, complete, configuration, LimitError};

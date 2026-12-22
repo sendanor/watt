@@ -34,7 +34,7 @@ printf 'What is 6 times 7?\n' | target/debug/watt run --wasi --allow-ai codex ta
 
 Isolation uses an experimental protocol feature. The startup handshake was checked with Codex CLI 0.179.0. A server that omits the acknowledgement cannot receive the prompt. Trust the installed executables, account, provider configuration and host. Use a dedicated Codex profile for a shared service. An ephemeral thread does not guarantee that the host or provider retains no logs.
 
-The direct [OpenAI text adapter](https://developers.openai.com/api/docs/guides/text) posts to `https://api.openai.com/v1/responses` with `store: false`, a 1,024 output-token limit and redirects disabled. Only this backend receives the API key. The Rust host passes it to the embedded Node adapter via a private input pipe. It never appears in guest arguments, guest environment or virtual disk. Keep credentials out of prompts and mounted files. The adapter returns completed assistant text and suppresses raw provider errors.
+The direct [OpenAI text adapter](https://developers.openai.com/api/docs/guides/text) posts to `https://api.openai.com/v1/responses` with `store: false`, a default 1,024 output-token limit and redirects disabled. Only this backend receives the API key. The Rust host passes it to the embedded Node adapter via a private input pipe. It never appears in guest arguments, guest environment or virtual disk. Keep credentials out of prompts and mounted files. The adapter returns completed assistant text and suppresses raw provider errors.
 
 ## Configure an OpenAI-compatible server
 
@@ -138,6 +138,29 @@ target/debug/watt run --shell --disk my-disk --allow-ai openai --ai-command opti
 A new session requires an unused `.json` path in an existing folder. Start it with no pending disk writes. The host saves the reservation before sending, so a failed command or an interrupted connection still consumes that attempt. On success the record is sealed with `"passed":true`, even if you discard the draft. Start a new session to try another solution. `echo` only previews the first prompt and never saves a reservation.
 
 A checkpoint contains a request digest, the attempt count and the success flag when applicable. It contains no key, prompt, source or answer. Resuming checks the task, selection, source digests and provider configuration. Changed inputs, corrupt records and completed sessions are rejected. A resumed request starts from the original indexed context without a previous answer. This record is separate from the [native agent’s full history](agent.md#try-a-failed-draft-and-resume). Treat it as editable workspace data. The host grant and Studio quotas limit actual spending independently of the checkpoint.
+
+## Local provider limits
+
+Set these positive decimal integers on the host. The server and local CLI
+read them before calling a provider. Guest programs cannot supply them.
+
+| Variable | Default | Applies to |
+| --- | ---: | --- |
+| `WATT_AI_WIRE_BYTES` | 2097152 | Entire OpenAI response body or Codex JSONL stream, including notifications |
+| `WATT_AI_TIMEOUT_MS` | 90000 | OpenAI text calls and the Codex App Server process |
+| `WATT_AI_DRAFT_TIMEOUT_MS` | 60000 | Native OpenAI JSON authoring requests |
+| `WATT_AI_OUTPUT_TOKENS` | 1024 | OpenAI text calls, including local WATTLE's text adapter and MCP explanations |
+| `WATT_AI_DRAFT_OUTPUT_TOKENS` | 4096 | Native authoring reservation and OpenAI JSON output limit |
+
+Codex reports usage after the turn. Its reservation cannot enforce a provider
+output ceiling. A changed draft reservation requires a new authoring session.
+Node timers must fit 2147483647 ms and wire limits must fit Node's maximum
+string length. A shorter enclosing MCP or command deadline still applies.
+Wire bytes include provider framing. Increasing the wire limit does not
+change guest memory ranges, prompt limits or the response buffer below.
+The guest ABI keeps its numeric error codes. Native authoring and MCP report
+the observed lower bound and ceiling for oversized responses without
+returning the response body.
 
 ## Guest ABI
 

@@ -295,7 +295,8 @@ function selectProvider(o,env) {
     let config;
     try {
         config=ai.configuration(provider,env);
-    } catch {
+    } catch (error) {
+        if (error instanceof ai.LimitError) throw error;
         throw new Error('Check WATT_OPENAI_BASE_URL and WATT_OPENAI_API');
     }
     config.model=o.model ?? o.openai ?? config.model;
@@ -312,7 +313,8 @@ async function proposal(config,host,input) {
     let result;
     try {
         result=await ai.complete({...config,instructions,prompt:input},{send:host.fetch,launch:host.launch});
-    } catch {
+    } catch (error) {
+        if (error instanceof ai.LimitError) throw error;
         throw new Error(config.provider==='codex' ?
             'Codex request failed. Check codex login status and App Server support.' :
             'Host request failed. Check the OpenAI endpoint, model, credentials and usage reporting.');
@@ -422,7 +424,10 @@ async function generate(o,w,host) {
     // Keep existing default OpenAI and scripted sessions resumable. Pin any
     // other transport and endpoint without storing credentials in the session.
     const transport=provider==='codex' || base!==undefined || api==='chat' ? {provider,base,api} : undefined;
-    const key=fingerprint({context,mock,model,port:o['mcp-port'],price:o.price,transport});
+    // OpenAI enforces this output limit. Codex only reports usage after
+    // a turn, so use the same value as a local reservation for Codex.
+    const outputTokens=config.policy?.draftTokens ?? 4096;
+    const key=fingerprint({context,mock,model,outputTokens:outputTokens===4096 ? undefined : outputTokens,port:o['mcp-port'],price:o.price,transport});
     const {state,save}=checkpoint(o,key);
     state.before=before;
     state.pins=indexData.pins;
@@ -432,7 +437,7 @@ async function generate(o,w,host) {
         const input=protect(JSON.stringify({...context,previous:state.attempts.at(-1),feedback:state.feedback}),host.env);
         // Reserve conservatively before any external request. Interrupted
         // sessions retain the reservation. Use reported usage on completion.
-        const reserve=mock ? 1 : Buffer.byteLength(input+instructions)+512+4096;
+        const reserve=mock ? 1 : Buffer.byteLength(input+instructions)+512+outputTokens;
         const exceeds=total=>total>o.tokens || (o.budget!==undefined && total*o.price>o.budget*10000);
         if (exceeds(state.tokens+reserve)) break;
         const attempt={iteration:i+1};

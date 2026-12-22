@@ -77,8 +77,9 @@ async function explain(config, inspect, text, {lines, question = ''}, signal) {
     }
     signal.throwIfAborted();
     if (config.calls <= 0) throw new ToolError('Explanation budget exhausted.');
+    const settings = ai.configuration(config.provider, process.env);
     config.calls--;
-    const explanation = await ai.main({...ai.configuration(config.provider, process.env), prompt, signal});
+    const explanation = await ai.main({...settings, prompt, signal});
     if (secrets.some(s => s && explanation.includes(s))) throw new ToolError('Credential in reply.');
     return {lines:range, explanation};
 }
