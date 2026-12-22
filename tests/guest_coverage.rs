@@ -1685,6 +1685,27 @@ i32.add))"#
                 let view: serde_json::Value = serde_json::from_slice(&bytes)?;
                 assert_eq!(view["symbols"][0]["name"].as_str(), name, "{token}: {view}");
             }
+            for (program, token, expected) in [
+                (calls, "$missing", None),
+                (calls, "0x0", Some("a [] -> []\n")),
+                (r#"(module
+                    ;; First "quoted" line.
+                    ;; @param {i32} $v Input.
+                    ;; @returns Output.
+                    ;; @example Demo.
+                    ;; Next λ.
+                    (func $echo (param $v i32) (param f64) (result i32 i64)))"#,
+                 "$echo", Some("echo [(\"v\", \"i32\"), (\"\", \"f64\")] -> [\"i32\", \"i64\"]\nFirst \"quoted\" line.\nInput.\nOutput.\nDemo.\nNext λ.")),
+                ("(module (; Wrapper ;) (generic $id (param $T scalar) (; Inner ;) (func $id (param $x $T) (result $T))))",
+                 "$id", Some("id [(\"x\", \"$T\")] -> [\"$T\"]\nWrapper\nInner")),
+            ] {
+                fs::write(&file, program)?;
+                let at = (program.rfind(token).unwrap() + 1).to_string();
+                let bytes = run(&["query", "example", "--hover-text", &at], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let wanted = expected.map(|value| serde_json::json!({"contents":{"kind":"plaintext","value":value}}));
+                assert_eq!(view, serde_json::json!(wanted), "{program}");
+            }
             let sum = r#"(module (func $f (export "sum") (param i32) (result i32) nop (i32.add (local.get 0) (i32.const 2))))"#;
             let select = r#"(select (; target ;) (export "sum") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"#;
             fs::write(&file, sum)?;

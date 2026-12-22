@@ -1,7 +1,7 @@
 // Exercise two real stdio sessions on the disposable worktrees created by
 // test-ticket.sh. Keep both live but stagger expensive compiler requests.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -108,6 +108,26 @@ for (let padding = 0; padding < 8; padding++) {
   left.close(slot);
 }
 console.log("PASS isolated WATTLE editor records and compaction");
+
+// Ask the ticket's source module for a signature through its actual shell.
+const uri = "untitled:ticket";
+const text = "(module\n ;; Double λ.\n (func $twice (param $x i32) (result i32) local.get $x local.get $x i32.add))";
+const input = [
+  { id: 1, method: "initialize" },
+  { method: "textDocument/didOpen", params: { textDocument: { uri, text, version: 1 } } },
+  { id: 2, method: "textDocument/hover", params: { textDocument: { uri }, position: { line: 2, character: 9 } } },
+].map(request => {
+  const body = JSON.stringify(request);
+  return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
+}).join("");
+const session = spawnSync(process.env.WATT, [
+  "run", "--shell", "--disk", first + "/target/ticket", "watt.wasm", "--", "lsp",
+], { input, encoding: "utf8" });
+assert.equal(session.status, 0, session.stderr);
+const response = JSON.parse(session.stdout.slice(session.stdout.lastIndexOf("\r\n\r\n") + 4));
+assert.deepEqual(response, { id: 2, jsonrpc: "2.0", result: { contents: {
+  kind: "plaintext", value: 'twice [("x", "i32")] -> ["i32"]\nDouble λ.',
+} } });
 
 const a = connect(first);
 const b = connect(second);

@@ -391,46 +391,44 @@ fn diagnostics(
     Ok(out)
 }
 
-// WATT selects at most one function. Marshal its effective signature
-// and documentation in the same plaintext layout as the native server.
-#[derive(serde::Deserialize)]
-struct Hover {
-    symbols: Vec<Function>,
-}
-#[derive(serde::Deserialize)]
-struct Function {
-    name: String,
-    params: Vec<(String, String)>,
-    results: Vec<String>,
-    fields: Vec<Field>,
-}
-#[derive(serde::Deserialize)]
-struct Field {
-    kind: String,
-    value: String,
-}
-
+// A private source module may supply text, never active editor markup.
 fn hover(scope: &mut Scope, text: &str, offset: u32) -> Result<Value> {
     scope.text = text.as_bytes().to_vec();
-    let data = scope.source("query", Some(("--hover", &offset.to_string())))?;
-    let view: Hover = serde_json::from_slice(&data)
+    let data = scope.source("query", Some(("--hover-text", &offset.to_string())))?;
+    checked_hover(&data)
+}
+
+fn checked_hover(data: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(data)
         .ok()
         .ok_or(fault("invalid hover result"))?;
-    let [symbol] = view.symbols.as_slice() else {
-        return Ok(Value::Null);
-    };
-    let docs = symbol
-        .fields
-        .iter()
-        .filter(|f| f.kind == "doc")
-        .map(|f| f.value.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let value = format!(
-        "{} {:?} -> {:?}\n{docs}",
-        symbol.name, symbol.params, symbol.results
-    );
-    Ok(json!({"contents":{"kind":"plaintext","value":value}}))
+    let content = &value["contents"];
+    (value.is_null()
+        || (value.as_object().is_some_and(|obj| obj.len() == 1)
+            && content.as_object().is_some_and(|obj| obj.len() == 2)
+            && content["kind"] == "plaintext"
+            && content["value"].is_string()))
+    .then_some(value)
+    .ok_or(fault("invalid hover result"))
+}
+
+#[test]
+fn private_hover_accepts_only_plaintext_or_null() {
+    for invalid in [
+        "bad",
+        "[]",
+        "{}",
+        r#"{"contents":"rich"}"#,
+        r#"{"contents":{"kind":"markdown","value":"link"}}"#,
+        r#"{"contents":{"kind":"plaintext","value":false}}"#,
+        r#"{"contents":{"kind":"plaintext","value":"x","extra":0}}"#,
+        r#"{"contents":{"kind":"plaintext","value":"x"},"range":{}}"#,
+    ] {
+        assert!(checked_hover(invalid.as_bytes()).is_err());
+    }
+    assert!(checked_hover(b"null").unwrap().is_null());
+    let plain = json!({"contents":{"kind":"plaintext","value":"λ"}});
+    assert_eq!(checked_hover(plain.to_string().as_bytes()).unwrap(), plain);
 }
 
 pub(super) fn serve(

@@ -75,6 +75,8 @@
   {"id":48,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:coordinates"}}},
   {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:coordinates","version":2},"contentChanges":[{"text":"(module\n(;abcd;) (func $f))"}]}},
   {"id":49,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:coordinates"}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:signature","text":"(module\n ;; First \"quoted\" line.\n ;; @param {i32} $v Input.\n ;; @returns Output.\n ;; Next λ.\n (func $echo (param $v i32) (param f64) (result i32 i64) unreachable))","version":1}}},
+  {"id":50,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:signature"},"position":{"line":5,"character":9}}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

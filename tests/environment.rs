@@ -4051,6 +4051,7 @@ fn shared_lsp_session_is_ephemeral() {
             serde_json::json!({"line":line,"character":character})
         );
     }
+    assert_eq!(out[76]["result"]["contents"]["value"], "echo [(\"v\", \"i32\"), (\"\", \"f64\")] -> [\"i32\", \"i64\"]\nFirst \"quoted\" line.\nInput.\nOutput.\nNext λ.");
     assert_eq!(out[70]["id"], "λ\"\n\0");
     assert_eq!(out[70]["result"]["diagnostics"], serde_json::json!([]));
     let import = &out[36]["result"]["diagnostics"][0];
