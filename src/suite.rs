@@ -1,6 +1,9 @@
 pub mod command;
 pub mod generate;
 // The compiler grant and the Wasm export vector length are unsigned i32.
+// TODO: Size the guest ID table from actual cases. At the default memory
+// budget, a grant of 11777 rejects a two-case combined suite or a single
+// inline test among 96000 nops when the compiler estimates from tokens.
 pub fn case_limit() -> Result<usize> {
     let n = crate::host::allowance("WATT_TEST_CASES", 1024)?;
     ensure!(

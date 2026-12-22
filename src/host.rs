@@ -666,6 +666,8 @@ fn execute(
     let instance = linker
         .instantiate(&mut store, &module)
         .map_err(budget_error)?;
+    // TODO: Propagate invalid WATT_TEST_CASES through nested WATTLE calls
+    // as a configuration error without adding a command trap and Wasm stack.
     // A compiler opts into the case grant through a mutable i32 export.
     // Keep ordinary commands and older compiler binaries unchanged.
     if let Some(setting) = instance.get_global(&mut store, "watt_test_cases") {
