@@ -300,6 +300,21 @@ For a disk transfer, mode 0 launches `tools.wasm put SOURCE DEST PIN` or `tools.
 
 Mode 3 accepts `index MODE ROOT SELECTION`. The shell packs the relative names and optional pins into one LF-separated argument. An empty selection uses `list` mode. For `text` and `json` the compiler can read only the named files under the selected root. The host validates each scratch build and discards it. Each `source.wasm index-entry FILE MODE PIN` invocation reads one file, with an empty final argument for an unpinned revision. The host buffers up to 4 MiB of records. In JSON mode, `source.wasm index-join parts` reads alternating pin and entry lines from a temporary file. No child receives terminal input, an AI grant or a persistent output path. Update the shell, compiler and source tool together.
 
+The private `index-entry FILE duplicates PIN` mode returns a JSON object with
+`functions` in declaration order and a `skipped` count. Each record contains
+the original `symbol` (or zero-based `#N`), a half-open UTF-8 byte `span`
+with one-based line and column, a `shape` array and a `values` array.
+Shape strings preserve scalar declarations, folded parentheses and operation
+order. Numbers in the shape identify parameter and local slots. Each scalar
+constant instruction consumes one raw spelling in `values`, in order.
+Compare both arrays for an exact match and just the shape for a possible
+parameterization. The index omits comments, exports and inline tests.
+A missing binding or unsupported operation discards the entire function.
+The mode does not load dependencies or validate the program. It currently
+handles scalar arithmetic and local bindings. Module-dependent references,
+named types and branch targets require further resolution before comparison.
+
+
 Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
 
 Mode 3 accepts `architecture PATHS APPROVAL PORT`. PATHS contains at least two LF-separated virtual paths in selection order. Empty approval requests a local preview. Only `--allow-ai mcp --ai-command architecture` grants the local shell this operation. The host resolves paths relative to the mounted working directory and supplies the disk revision. Studio uses profile credentials and rejects a port override. See [architecture review](../docs/architecture-review.md#review-from-wattle-or-studio).

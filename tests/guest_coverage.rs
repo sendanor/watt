@@ -1629,6 +1629,41 @@ fn shell_and_tools_source_lines() -> Result<()> {
             fs::write(&question, "")?;
             fs::write(&file, "X".repeat(8193))?;
             run(&["explain", "example", "", "question"], "", 2)?;
+            let candidates = r#"(module
+              (distinct $Id i64)
+              (func $named (export "a") (param $a i32) (param $b i32) (result i32)
+                (local $v i32) (local.set $v (i32.sub (local.get $a) (local.get $b)))
+                (i32.mul (local.get $v) (i32.const 5)) (test (args 3 2) (expect 5)))
+              (func (param i32 i32) (result i32) (local i32)
+                (local.set 0x2 (i32.sub (local.get 0_0) (local.get 1)))
+                (i32.mul (local.get 2) (i32.const 7)))
+              (func $repeat (param $x i32) (param $y i32) (result i32) (local $z i32)
+                (local.set $z (i32.sub (local.get $x) (local.get $x)))
+                (i32.mul (local.get $z) (i32.const 5)))
+              (func $flat i32.const 2 i32.const 3 i32.div_u drop f64.const 1 f64.sqrt drop nop)
+              (func $bad (local $x i32) (local $x i32) nop)
+              (func $bad2 (param $Id i32) nop)
+              (func $state global.get 0 drop)
+              (func $unknown call $missing)
+              (func $unbound (local i32) local.get $missing drop)
+              (func $incomplete i32.const)
+              (func $wrong (local.get (i32.const 0)))
+              (func $symbolic i64.const $n)
+              (func $invalid foo.add)
+              (func $empty))"#;
+            fs::write(&file, candidates)?;
+            let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+            let entries: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(entries["skipped"], 10, "{entries}");
+            let rows = entries["functions"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[0]["symbol"], "$named");
+            assert_eq!(rows[1]["symbol"], "#1");
+            assert_eq!(rows[0]["shape"], rows[1]["shape"]);
+            assert_ne!(rows[0]["shape"], rows[2]["shape"]);
+            assert_eq!(rows[0]["values"], serde_json::json!(["5"]));
+            assert_eq!(rows[1]["values"], serde_json::json!(["7"]));
+            assert_eq!(rows[3]["values"], serde_json::json!(["2", "3", "1"]));
             fs::write(&file, "(module)")?;
             let list = String::from_utf8(run(&["index-entry", "example", "list", ""], "", 0)?)?;
             let pin = list.split_whitespace().last().unwrap();

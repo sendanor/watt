@@ -4660,3 +4660,17 @@ test("unfinished local indices cannot hide unused bindings in a draft", async ()
   assert.match(output, /Unused local \$hidden/);
   assert.doesNotMatch(output, /Unused local \$used/);
 });
+
+test("the bundled WATT index preserves scalar binding identity across files", async () => {
+  const { copies } = await import("../tests/lint-fixtures.cjs").then(m => m.default);
+  const rows = Object.entries(copies).flatMap(([path, text]) => {
+    const { output } = executeWasi(modules.source,
+      ["source.wasm", "index-entry", path, "duplicates", ""], { [path]: text }, "", null, { outputs: [] });
+    const report = JSON.parse(output);
+    assert.equal(report.skipped, 0);
+    return report.functions;
+  });
+  assert.deepEqual(rows.map(row => row.symbol), ["$score", "$again", "$weight", "$variant"]);
+  for (const row of rows) assert.deepEqual(row.shape, rows[0].shape);
+  assert.deepEqual(rows.map(row => row.values), [["3"], ["3"], ["3"], ["5"]]);
+});

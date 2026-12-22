@@ -168,3 +168,36 @@ test('two outer blocks on one line remain distinct occurrences', t => {
         assert.equal(second.startLine - first.startLine, separator.includes('\n') ? 1 : 0);
     }
 });
+
+test('WATT scalar keys agree with native groups and original byte spans', t => {
+    const {resolve} = require('node:path');
+    const p = project(t, copies);
+    p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap/source.watt'), '-o', 'source.wasm');
+    p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap/shell.watt'), '-o', 'shell.wasm');
+    p.cli('disk', 'create', 'dev', 'shell.wasm', 'source.wasm', ...Object.keys(copies));
+    const before = p.read('dev');
+    const shell = (path, pin) => p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--',
+        'exec', 'source.wasm', 'index-entry', path, 'duplicates', pin);
+    const {groups} = analyze(p, copies);
+    assert.deepEqual(groups.map(g => g.kind).sort(), ['exact', 'parameterizable']);
+    const files = new Map();
+    for (const path of Object.keys(copies)) {
+        const row = JSON.parse(p.cli('run', '--wasi', '--root', '.', 'source.wasm', '--',
+            'index-entry', path, 'duplicates', ''));
+        assert.equal(row.skipped, 0);
+        const pin = require('node:crypto').createHash('sha256').update(copies[path]).digest('hex');
+        assert.deepEqual(JSON.parse(shell(path, pin)), row);
+        files.set(path, row.functions);
+    }
+    assert.throws(() => shell('first.watt', '0'.repeat(64)), error => error.status === 2);
+    assert.deepEqual(p.read('dev'), before);
+    for (const {kind, occurrences} of groups) {
+        const rows = occurrences.map(({path, symbol, start, end, startLine}) => {
+            const row = files.get(path).find(candidate => candidate.symbol === symbol);
+            assert.deepEqual([row.span.start, row.span.end, row.span.line], [start, end, startLine]);
+            return row;
+        });
+        for (const row of rows) assert.deepEqual(row.shape, rows[0].shape);
+        assert.equal(new Set(rows.map(row => JSON.stringify(row.values))).size, kind === 'exact' ? 1 : 2);
+    }
+});
