@@ -445,6 +445,8 @@ pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
 
 // Reserve 16 bytes of the four MiB source tool output arena for the
 // inclusive line range (two seven-digit positions, dash and LF).
+// TODO: Grow the selector output buffer within the host memory budget so a
+// larger explain allowance does not require changing all three hosts.
 fn explain_limit() -> Result<u32> {
     let n = allowance("WATT_EXPLAIN_BYTES", 8192)?;
     ensure!(

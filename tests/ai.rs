@@ -708,3 +708,78 @@ server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
         run(&p, &args, "generate task --output x.watt\n", 2).contains("invalid authoring request")
     );
 }
+
+#[test]
+fn shell_explain_reports_reply_bytes_without_trapping_or_printing_source() {
+    let p = Project::new("ai-explain-reply");
+    build(&p, "shell.wasm", include_str!("../bootstrap/shell.watt"));
+    p.cli(&["disk", "create", "dev", "shell.wasm"], 0);
+    // Echo returns the encoded prompt verbatim. Keep the input allowance
+    // above both replies so only the independent reply check can reject one.
+    let echo = |source: &str, limit: Option<&str>| {
+        p.put("sample.watt", source);
+        p.cli(&["disk", "put", "dev", "sample.watt", "sample.watt"], 0);
+        let before = p.read("dev");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .env_clear()
+            .env("WATT_EXPLAIN_BYTES", "65536");
+        if let Some(n) = limit {
+            cmd.env("WATT_EXPLAIN_REPLY_BYTES", n);
+        }
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = cmd
+            .args([
+                "run",
+                "--shell",
+                "--disk",
+                "dev",
+                "--allow-ai",
+                "echo",
+                "--ai-command",
+                "explain",
+                "shell.wasm",
+                "--",
+                "explain",
+                "sample.watt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(p.read("dev"), before);
+        output
+    };
+    // Measure the instruction overhead instead of pinning the prompt text.
+    let marker = "excerpt-λ";
+    let small = echo(marker, None);
+    assert!(small.status.success() && small.stderr.is_empty());
+    let size = small.stdout.strip_suffix(b"\n").unwrap().len();
+    let exact = format!("{marker}{}", "x".repeat(32768 - size));
+    let larger = format!("{exact}x");
+    let accepted = echo(&exact, None);
+    assert!(accepted.status.success() && accepted.stderr.is_empty());
+    assert_eq!(accepted.stdout.strip_suffix(b"\n").unwrap().len(), 32768);
+    let rejected = echo(&larger, None);
+    let error = String::from_utf8(rejected.stderr).unwrap();
+    assert_eq!(rejected.status.code(), Some(2), "{error}");
+    assert!(rejected.stdout.is_empty() && !error.contains(marker));
+    assert!(
+        !error.contains("command trapped") && !error.contains("backtrace"),
+        "{error}"
+    );
+    assert!(
+        error.contains("WATT_EXPLAIN_REPLY_BYTES: received 32769 bytes, allowed 32768 bytes"),
+        "{error}"
+    );
+    let raised = echo(&larger, Some("32769"));
+    assert!(raised.status.success() && raised.stderr.is_empty());
+    assert_eq!(raised.stdout.strip_suffix(b"\n").unwrap().len(), 32769);
+    for invalid in ["0", "+32769", "32769 "] {
+        let out = echo(marker, Some(invalid));
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{error}");
+        assert!(out.stdout.is_empty() && error.contains("WATT_EXPLAIN_REPLY_BYTES"));
+        assert!(!error.contains("backtrace") && !error.contains(marker));
+    }
+}
