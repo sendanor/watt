@@ -18,7 +18,7 @@ const definitions = [
     ['read_source', 'Read UTF-8 source at a relative project path.', 'read', ['path']],
     ['review', 'Inspect tests, contracts, coverage, benchmarks and dependencies without running the source.', 'read', ['path']],
     ['query', 'Inspect source symbols and fields without compiling. Optionally select a symbol or a unique constant operand.', 'read', ['path'], ['symbol', 'select']],
-    ['architecture', 'Preview selected modules. Send only after explicit user approval of the preview revision.', 'architecture', ['paths'], ['approve']],
+    ['architecture', 'Preview selected modules. Send only after explicit user approval of the preview revision.', 'architecture', ['paths'], ['approve','diskRevision']],
     ['explain', 'Send the selected source to the configured AI for a read-only explanation. Optional lines is N or N-M (1-based, inclusive). No compilation.', 'explain', ['path'], ['lines', 'question', 'revision']],
     ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts, coverage and workloads before applying.', 'write', ['path', 'revision', 'text']],
     ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
@@ -147,7 +147,8 @@ async function call(session, name, args, signal) {
         const {revision, files} = JSON.parse(snapshot.stdout);
         const entries = new Map(files);
         if (name === 'architecture') {
-            return await architecture(session.config, entries, args, async selected => {
+            if (args.diskRevision !== undefined && args.diskRevision !== revision) throw new ToolError('Stale disk revision.');
+            const report = await architecture(session.config, entries, args, async selected => {
                 const analysis = [], omitted = ['Only selected sources and their local review reports are included. No execution or history.'];
                 const paths = new Set(args.paths);
                 let instructions;
@@ -166,6 +167,7 @@ async function call(session, name, args, signal) {
                 const prompt = JSON.stringify({sources:selected, analysis, omitted});
                 return {instructions, prompt, analysis, omitted};
             }, signal);
+            return args.diskRevision === undefined ? report : {...report, diskRevision:revision};
         }
         if (name === 'list_files') return {revision, paths: [...entries.keys()]};
         if (name === 'apply_edit') {

@@ -941,6 +941,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         if matches!(args[0].as_str(), "generate" | "optimize") {
             return author::run(mount, state.ai.as_ref(), &args);
         }
+        if args[0] == "architecture" {
+            return explain::architecture(mount, state.ai.as_ref(), &args[1..]);
+        }
         if args[0] == "explain" {
             return explain::run(mount, state.ai.as_ref(), &args[1..]);
         }

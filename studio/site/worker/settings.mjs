@@ -1,3 +1,8 @@
+import { executeWasi } from "./wasm.mjs";
+import { digest } from "./access.mjs";
+import { parent, resolvePath } from "./paths.mjs";
+import { DiskError } from "./disk.mjs";
+
 const encoder = new TextEncoder();
 const encode = (data) => btoa(String.fromCharCode(...new Uint8Array(data)));
 const decode = (text) => Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
@@ -77,7 +82,7 @@ export async function listModels(secret, owner, settings, preview, send = fetch)
   return [...new Set(ids)].sort();
 }
 
-export async function requestText(secret, owner, settings, prompt, send = fetch) {
+export async function requestText(secret, owner, settings, prompt, send = fetch, instructions) {
   const key = await decrypt(secret, owner, settings);
   if (!prompt || prompt.includes(key)) throw Error("Invalid input");
   const result = await readReply(
@@ -86,7 +91,7 @@ export async function requestText(secret, owner, settings, prompt, send = fetch)
       redirect: "error",
       signal: AbortSignal.timeout(30000),
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
-      body: JSON.stringify({ input: prompt, model: settings.model, store: false, max_output_tokens: 1024 }),
+      body: JSON.stringify({ input: prompt, ...(instructions && { instructions, text: { format: { type: "json_object" } } }), model: settings.model, store: false, max_output_tokens: 1024 }),
     }),
   );
   const text = result.output
@@ -97,4 +102,44 @@ export async function requestText(secret, owner, settings, prompt, send = fetch)
     .join("");
   if (result.status !== "completed" || !text || text.includes(key)) throw Error("Invalid reply");
   return text;
+}
+
+// Use the bundled policy even when the profile has a private compiler.
+export async function reviewSelection(secret, owner, settings, body, disk, modules, reserve) {
+  const paths = [body.path, ...(Array.isArray(body.use) ? body.use : [])];
+  if (disk.revision !== body.revision || paths.length < 2 ||
+      new Set(paths).size !== paths.length || !paths.every(path =>
+        typeof path === "string" && /\.watt?$/.test(path) && Object.hasOwn(disk.files, path)))
+    throw new DiskError("Select distinct saved WATT sources on the current disk.");
+  const key = await decrypt(secret, owner, settings);
+  const sources = paths.map(path => [path, disk.files[path]]);
+  const files = [], analysis = [], omitted = ["Only selected files. No execution or history."];
+  let instructions;
+  for (const [path, input] of sources) {
+    if (input.includes(key) || path.includes(key)) throw Error("Invalid input");
+    const { output } = executeWasi(modules.source, ["source.wasm", "architecture-entry", "input"],
+      { input }, "", null, { outputs: [] });
+    const split = output.indexOf("\n");
+    if (split < 1) throw new DiskError("Cannot prepare review.");
+    instructions = output.slice(0, split);
+    const report = JSON.parse(output.slice(split + 1));
+    analysis.push({ path, report });
+    files.push({ path, sha256: await digest(input) });
+    for (const dependency of report.dependencies) {
+      let target;
+      try { target = resolvePath(disk, parent(path), dependency, true); } catch { target = null; }
+      if (!paths.includes(target)) omitted.push({ path, dependency });
+    }
+  }
+  const prompt = JSON.stringify({ sources, analysis, omitted });
+  const destination = { provider: "openai", model: settings.model, endpoint: "https://api.openai.com/v1/responses" };
+  const revision = await digest(JSON.stringify([owner, settings.envelope, destination, disk.revision, instructions, prompt]));
+  const preview = { revision, files, analysis, omitted, destination };
+  if (body.approve !== undefined) {
+    if (body.approve !== revision) throw new DiskError("Review selection changed. Preview again.");
+    await reserve();
+    const reply = await requestText(secret, owner, settings, prompt, fetch, instructions);
+    preview.findings = modules.reviewFindings(reply, sources, [key]);
+  }
+  return { output: JSON.stringify(preview) };
 }

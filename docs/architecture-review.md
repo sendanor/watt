@@ -108,3 +108,27 @@ files by path and inclusive one-based line range. Invalid replies fail the
 request. The server checks the references. Evaluate the reasoning independently.
 An empty list is valid. Run `node tests/architecture-qa.cjs` to exercise the
 protocol with synthetic sources and a local recording provider.
+
+## Review from WATTLE or Studio
+
+For WATTLE, mount the same disk as the local MCP server. Set
+`WATT_MCP_PORT` and `WATT_MCP_TOKEN` on the host. Start a trusted shell
+with a dedicated grant.
+
+```sh
+watt run --shell --disk my-disk --allow-ai mcp --ai-command architecture shell.wasm
+```
+
+In Studio, configure your own OpenAI key and model in Settings and save
+your edits. Run this command in either terminal.
+
+```sh
+review --architecture ui.watt command.watt --json
+```
+
+Check the ordered files, omissions and destination. To send that selection,
+repeat the command with `--approve` followed by the preview's `revision`.
+Studio also asks for confirmation before spending your API quota. Studio
+uses the bundled analysis tool even with a private toolset. A change to
+your profile credentials, model or disk invalidates the Studio preview.
+The result is read-only. Studio MCP clients cannot invoke this billed action.

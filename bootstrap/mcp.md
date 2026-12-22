@@ -164,3 +164,8 @@ The default limit is ten valid requests across all sessions per server process. 
 ## Verify the server
 
 After building the CLI, run `scripts/mcp.sh`. The tests use temporary images and directory disks, start a loopback listener, check permissions, stale edits, interruption and recovery, and require 100% line and function coverage in the server. Set `WATT` to select a trusted host binary.
+
+For [architecture review in WATTLE](../docs/architecture-review.md#review-from-wattle-or-studio),
+the shell host sends the mounted disk's `diskRevision`. The server compares
+it with the snapshot before preview or approval and echoes it on success.
+The separate `revision` identifies the proposed model request.

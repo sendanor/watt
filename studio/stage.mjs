@@ -13,6 +13,10 @@ settings.d1 = "DB";
 settings.capabilities = [...new Set([...(settings.capabilities ?? []), "mcp"])];
 writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
 cpSync(join(root, "studio/site"), site, { recursive: true });
+// Package the same MIT evidence validator for the ESM Worker.
+const validator = readFileSync(join(root, "scripts/mcp/evidence.cjs"), "utf8");
+writeFileSync(join(site, "worker/evidence.mjs"),
+  validator.replace("module.exports = {reviewFindings};", "export { reviewFindings };"));
 for (const [source, name] of [
   ["bootstrap/compiler.watt", "compiler"],
   ["examples/ask.watt", "ask"],

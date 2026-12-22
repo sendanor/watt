@@ -617,7 +617,7 @@
     "disk put\00 [DISK] DEST SOURCE [--dry-run] [--revision SHA256]\0a\0aCopy a saved workspace file into the current or named disk.\0a\00"
     "disk snapshot\00 [DISK]\0a\0aPrint the disk revision and saved WAT and WATT sources as JSON.\0a\00"
     "query\00 [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes. --stdin reads a draft until EOF.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
-    "review\00 [FILE] [--root DIR]\0a\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
+    "review\00 [FILE] [--root DIR]\0a  watt review --architecture FILE FILE... --json [--approve REVISION] [--mcp-port PORT]\0a\0aPreview selected files before approving a local MCP review.\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
     "patch\00 SOURCE PATCH.json [--write] [--json]\0a\0aPreview a checked field edit. Only --write saves the source. Use query to get the revision and field IDs.\0a\00"
     "tool\00 PROGRAM.wasm SOURCE [--write] [--json]\0a\0aPreview changes from a sandboxed editor. Only --write updates the source.\0a\00"
     "expand\00 [FILE] [--root DIR] [--unfused] [--json]\0a\0aExpand macros and pipelines. Use --unfused for separate stages and --json for source locations.\0a\0aExample\0a  watt expand main.watt --json\0a\00"
@@ -1489,6 +1489,57 @@
     (i32.store (i32.const 6020) (select (local.get $port) (i32.const 18607) (local.get $port)))
     (call $invoke (i32.const 3) (i32.const 6) (i32.const 6000)))
 
+  (data (i32.const 18660) "--architecture\00")
+  (data (i32.const 18680) "--approve\00")
+
+  ;; Pack the ordered file selection using the same arena as index.
+  ;; The host binds the disk revision and keeps the MCP credential private.
+  (func $architecture (param $count i32) (param $args i32)
+    (local $end i32) (local $files i32) (local $json i32)
+    (local $approval i32) (local $port i32) (local $arg i32) (local $value i32)
+    (local.set $end (i32.const 36864))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $count)))
+        (local.set $arg (i32.load (local.get $args)))
+        (local.set $args (i32.add (local.get $args) (i32.const 4)))
+        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+        (if (i32.ne (i32.load8_u (local.get $arg)) (i32.const 45))
+          (then
+            (local.set $end (call $index_file (local.get $end) (local.get $arg)))
+            (local.set $files (i32.add (local.get $files) (i32.const 1)))
+            (br $more)))
+        (if (call $same (local.get $arg) (i32.const 18506))
+          (then
+            (if (local.get $json) (then (call $usage)))
+            (local.set $json (i32.const 1))
+            (br $more)))
+        (local.set $value (call $attached_value (local.get $arg)))
+        (if (i32.eqz (local.get $value))
+          (then
+            (if (i32.eqz (local.get $count)) (then (call $usage)))
+            (local.set $value (i32.load (local.get $args)))
+            (local.set $args (i32.add (local.get $args) (i32.const 4)))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))))
+        (if (i32.or (i32.eqz (i32.load8_u (local.get $value)))
+            (i32.eq (i32.load8_u (local.get $value)) (i32.const 45))) (then (call $usage)))
+        (if (call $same (local.get $arg) (i32.const 18680))
+          (then
+            (if (local.get $approval) (then (call $usage)))
+            (local.set $approval (local.get $value))
+            (br $more)))
+        (if (i32.or (local.get $port) (i32.eqz (call $same (local.get $arg) (i32.const 18640))))
+          (then (call $usage)))
+        (local.set $port (local.get $value))
+        (br $more)))
+    (if (i32.or (i32.eqz (local.get $json)) (i32.lt_u (local.get $files) (i32.const 2))) (then (call $usage)))
+    (i32.store8 (local.get $end) (i32.const 0))
+    (i32.store (i32.const 6000) (i32.const 18662))
+    (i32.store (i32.const 6004) (i32.const 36864))
+    (i32.store (i32.const 6008) (select (local.get $approval) (i32.const 18607) (local.get $approval)))
+    (i32.store (i32.const 6012) (select (local.get $port) (i32.const 18607) (local.get $port)))
+    (call $invoke (i32.const 3) (i32.const 4) (i32.const 6000)))
+
   ;; Keep session state inside the shell. A direct argv session ends at
   ;; :quit even if the remaining stdin contains valid disk commands.
   (global $session (mut i32) (i32.const 0))
@@ -1713,6 +1764,12 @@
       (then (call $expression (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (i32.or (call $same (local.get $command) (i32.const 18700)) (call $same (local.get $command) (i32.const 18710)))
       (then (call $author_command (local.get $command) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
+    (if (i32.and (call $same (local.get $command) (i32.const 18300)) (i32.gt_u (local.get $argc) (i32.const 1)))
+      (then
+        (if (call $same (i32.load (local.get $operands)) (i32.const 18660))
+          (then
+            (call $architecture (i32.sub (local.get $argc) (i32.const 2)) (i32.add (local.get $operands) (i32.const 4)))
+            (return)))))
     (if (call $same (local.get $command) (i32.const 18600))
       (then (call $explain_command (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 18500))

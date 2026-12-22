@@ -2,7 +2,7 @@ import { hostPolicy } from "./policy.mjs";
 import { shell } from "./shell.mjs";
 import { author } from "./agent.mjs";
 import { DiskError, maxDiskBytes, operate, snapshot } from "./disk.mjs";
-import { seal, requestText, listModels, changeModel } from "./settings.mjs";
+import { reviewSelection, seal, requestText, listModels, changeModel } from "./settings.mjs";
 import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
 import { dispatch } from "./toolset.mjs";
 import { ask, evaluate } from "./wasm.mjs";
@@ -209,7 +209,7 @@ async function browser(body, env, owner, modules, audience) {
     const line = JSON.parse(output);
     return { output: line.kind === "value" && line.type === "i32" ? String(line.value) : output };
   }
-  if (["ask", "explain", "generate", "optimize"].includes(action)) {
+  if (["architecture", "ask", "explain", "generate", "optimize"].includes(action)) {
     const settings = await db
       .prepare("SELECT envelope,model FROM credentials WHERE owner=?")
       .bind(owner)
@@ -219,6 +219,10 @@ async function browser(body, env, owner, modules, audience) {
     const reserve = async () => {
       if (!(await allowed(db, owner, "ai"))) throw new DiskError("AI command limit reached. Try later.");
     };
+    if (action === "architecture") {
+      if (!(await allowed(db, owner, "compute"))) throw new DiskError("Compute limit reached.");
+      return reviewSelection(env.WATT_SETTINGS_KEY, owner, settings, body, await snapshot(db, owner), modules, reserve);
+    }
     if (action === "generate" || action === "optimize")
       return author(db, owner, body, modules, (text) =>
         requestText(env.WATT_SETTINGS_KEY, owner, settings, text), settings.model, async () => {

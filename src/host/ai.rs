@@ -29,7 +29,15 @@ const MCP: &str = concat!(
 const input = JSON.parse(fs.readFileSync(0,'utf8'));
 const env = input.env;
 const selection = JSON.parse(protect(input.prompt,env));
-mcp({env,fetch},Number(env.WATT_MCP_PORT),'explain',selection).then(result=>{
+mcp({env,fetch},Number(env.WATT_MCP_PORT),input.method,selection).then(result=>{
+    if(input.method==='architecture'){
+        assert(result.diskRevision===selection.diskRevision && typeof result.revision==='string' &&
+            (!selection.approve || (result.revision===selection.approve && Array.isArray(result.findings))) &&
+            result.files.length===selection.paths.length &&
+            result.files.every((file,i)=>file.path===selection.paths[i]));
+        process.stdout.write(protect(JSON.stringify(result),env));
+        return;
+    }
     assert(result.path===selection.path && result.revision===selection.revision &&
         result.lines===selection.lines && typeof result.explanation==='string');
     process.stdout.write(protect(result.explanation,env));
@@ -53,12 +61,20 @@ impl Grant {
         child: Option<String>,
         requests: u8,
     ) -> Result<Self> {
-        let builtin = child
-            .clone()
-            .filter(|name| shell && matches!(name.as_str(), "explain" | "generate" | "optimize"));
+        let builtin = child.clone().filter(|name| {
+            shell
+                && matches!(
+                    name.as_str(),
+                    "explain" | "generate" | "optimize" | "architecture"
+                )
+        });
         ensure!(
-            matches!(provider.as_str(), "echo" | "openai" | "codex")
-                || (builtin.as_deref() == Some("explain") && provider == "mcp"),
+            match builtin.as_deref() {
+                Some("architecture") => provider == "mcp",
+                _ =>
+                    matches!(provider.as_str(), "echo" | "openai" | "codex")
+                        || (builtin.as_deref() == Some("explain") && provider == "mcp"),
+            },
             "unknown AI provider"
         );
         let child = if let (true, Workspace::Image(disk)) = (shell && builtin.is_none(), workspace)
@@ -103,6 +119,28 @@ impl Grant {
         Ok(format!("{:x}", Sha256::digest(settings.to_string())))
     }
 
+    fn check_port(port: &str) -> Result<()> {
+        let approved = std::env::var("WATT_MCP_PORT").context("set WATT_MCP_PORT on the host")?;
+        ensure!(
+            approved.parse::<u16>().is_ok_and(|n| n != 0) && (port.is_empty() || port == approved),
+            "MCP port must match WATT_MCP_PORT"
+        );
+        Ok(())
+    }
+
+    pub(super) fn architecture(&self, port: &str, selection: &serde_json::Value) -> Result<String> {
+        ensure!(
+            self.builtin.as_deref() == Some("architecture"),
+            "use --ai-command architecture for this request"
+        );
+        Self::check_port(port)?;
+        if selection.get("approve").is_some() {
+            ensure!(self.reserve(), "AI request budget exhausted");
+        }
+        let bytes = request(&self.provider, &selection.to_string(), "architecture")?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
     pub(super) fn explain(
         &self,
         port: &str,
@@ -116,13 +154,7 @@ impl Grant {
         ensure!(prompt.len() <= MAX_INPUT, "explanation request too large");
         let body;
         let input = if self.provider == "mcp" {
-            let approved =
-                std::env::var("WATT_MCP_PORT").context("set WATT_MCP_PORT on the host")?;
-            ensure!(
-                approved.parse::<u16>().is_ok_and(|n| n != 0)
-                    && (port.is_empty() || port == approved),
-                "MCP port must match WATT_MCP_PORT"
-            );
+            Self::check_port(port)?;
             body = selection.to_string();
             &body
         } else {
@@ -150,7 +182,7 @@ impl Grant {
     }
 
     fn send(&self, input: &str) -> Result<String> {
-        let reply = request(&self.provider, input)?;
+        let reply = request(&self.provider, input, "explain")?;
         ensure!(reply.len() <= MAX_OUTPUT, "AI response too large");
         Ok(String::from_utf8(reply)?)
     }
@@ -194,7 +226,7 @@ pub(super) fn generate(
     if !grant.reserve() {
         return Ok(-3);
     }
-    let Ok(reply) = request(&grant.provider, prompt) else {
+    let Ok(reply) = request(&grant.provider, prompt, "explain") else {
         return Ok(-4);
     };
     if reply.len() > capacity {
@@ -204,7 +236,7 @@ pub(super) fn generate(
     Ok(reply.len() as i32)
 }
 
-fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
+fn request(provider: &str, prompt: &str, method: &str) -> Result<Vec<u8>> {
     // A preview should work on the same offline host as the compiler.
     // No interpreter process, settings or credentials are needed.
     if provider == "echo" {
@@ -256,7 +288,7 @@ fn request(provider: &str, prompt: &str) -> Result<Vec<u8>> {
             );
         }
     }
-    let body = serde_json::json!({"provider":provider, "prompt":prompt, "env":env});
+    let body = serde_json::json!({"provider":provider, "prompt":prompt, "env":env,"method":method});
     let mut child = node
         .arg("-e")
         .arg(if provider == "mcp" { MCP } else { ADAPTER })

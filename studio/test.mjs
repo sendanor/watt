@@ -26,6 +26,7 @@ const modules = Object.fromEntries(
     ],
   ),
 );
+modules.reviewFindings = (await import(pathToFileURL(dir + "/worker/evidence.mjs"))).reviewFindings;
 modules.compilerBytes = read(dir + "/worker/compiler.wasm");
 modules.sourceBytes = read(dir + "/worker/source.wasm");
 modules.editorBytes = read(dir + "/worker/editor.wasm");
@@ -4598,4 +4599,52 @@ test("JSON lint retains a failed compiler report without requiring strict mode",
     assert.equal(report.diagnostics[0].span.line, 1);
   }
   assert.deepEqual((await snapshot(env.DB, owner)).files, files);
+});
+
+test("architecture preview binds the profile, selected files and saved revision", async () => {
+  const key = "sk-" + "synthetic-".repeat(4);
+  const act = (action, params) => post({ action, ...params }, "reviewer");
+  await act("configure", { key, accepted: true });
+  const a = "a.watt", b = "b.watt";
+  await act("write_source", { path: a, revision: 0,
+    source: '(module (import-source "other.watt" "value" (func $v (result i32))))\n' });
+  await act("write_source", { path: b, revision: 1, source: "(module (func $check))\n" });
+  const raw = "review --architecture a.watt b.watt --json";
+  const command = await act("shell", { raw, revision: 2 });
+  assert.deepEqual(command.intent, ["architecture", a + "\n" + b, "", ""]);
+  const opts = agentArgs("architecture", command.intent.slice(1), file => file);
+  assert.throws(() => agentArgs("architecture", ["a\nb", "", "42"], file => file));
+  const review = params => act("architecture", { ...opts, revision: 2, ...params });
+  const original = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = async (_, options) => {
+      calls++;
+      const { instructions, input } = JSON.parse(options.body);
+      assert.match(instructions, /review/i);
+      assert.deepEqual(JSON.parse(input).sources.map(([path]) => path), [a, b]);
+      return Response.json({ status: "completed", output: [{ type: "message", role: "assistant",
+        content: [{ type: "output_text", text: calls === 1 ? '{"findings":[]}' : '{"findings":[{}]}' }] }] });
+    };
+    const preview = JSON.parse((await review()).output);
+    const approve = preview.revision;
+    assert.equal(preview.omitted[1].dependency, "other.watt");
+    assert((await review({ approve, path: b, use: [a] })).error);
+    assert((await review({ approve, revision: 1 })).error);
+    assert((await review({ approve, use: [a] })).error);
+    assert.equal(calls, 0);
+    assert.deepEqual(JSON.parse((await review({ approve })).output).findings, []);
+    assert((await review({ approve })).error);
+    assert.equal(calls, 2);
+    await act("configure", { key: key + "new", accepted: true });
+    assert((await review({ approve })).error);
+    const fresh = JSON.parse((await review()).output).revision;
+    assert.notEqual(fresh, approve);
+    assert((await review({ approve: fresh })).error);
+    assert.match((await review({ approve: fresh })).error, /limit reached/);
+    assert.equal(calls, 3);
+    assert.equal((await act("workspace")).revision, 2);
+  } finally {
+    globalThis.fetch = original;
+  }
 });

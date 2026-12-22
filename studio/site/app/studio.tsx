@@ -295,7 +295,7 @@ export default function Studio({
       );
     }
     if (
-      ["model", "models", "ask", "explain", "generate", "optimize"].includes(
+      ["architecture", "model", "models", "ask", "explain", "generate", "optimize"].includes(
         verb,
       )
     ) {
@@ -321,6 +321,8 @@ export default function Studio({
           "Save your edits first. Agent commands use the saved disk.",
         );
       const opts = verb === "ask" ? null : agentArgs(verb, args, resolve);
+      if (verb === "architecture" && !opts?.approve)
+        return print(raw, (await request<Draft>(verb, { ...opts, revision: disk.revision })).output);
       const names = opts
         ? [
             ...(verb === "generate" ? [] : [opts.path]),

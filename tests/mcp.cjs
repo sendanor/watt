@@ -482,6 +482,7 @@ test('architecture preview checks paths and reports missing dependencies without
     const {call}=await client(configuredServer(t,settings,disk,'--allow-ai','openai','--allow-architecture','--timeout','30000'));
     for (const paths of [main,[main,1],[main,'../other.watt']])
         assert.match(await call('architecture',{paths},true),/Invalid/);
+    assert.match(await call('architecture',{paths:[main,lib],diskRevision:'stale'},true),/Stale/);
     const preview=await call('architecture',{paths:[main,'extra.watt']});
     assert.deepEqual(preview.omitted.at(-1),{path:main,dependency:'../lib/math.watt'});
     assert.deepEqual(preview.files.map(f=>f.path),[main,'extra.watt']);

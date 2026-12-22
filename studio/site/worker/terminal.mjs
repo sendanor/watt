@@ -2,6 +2,12 @@
 export function agentArgs(verb, args, resolve) {
   // WATT already parsed the flags. Keep the resolved path and range
   // visible in the confirmation before making a separate AI request.
+  if (verb === "architecture") {
+    const [packed, approve, port] = args;
+    if (args.length !== 3 || port) throw Error("Studio uses your profile. Omit --mcp-port.");
+    const [path, ...use] = packed.split("\n").map(file => resolve(file));
+    return { path, use, approve: approve || undefined, json: true };
+  }
   if (verb === "explain") {
     const [file, range, question, format, port] = args;
     if (args.length !== 5 || port) throw Error("Invalid explanation request.");

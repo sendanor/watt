@@ -260,3 +260,28 @@ test('a plausible but wrong recommendation has no write or execution authority',
     assert.equal(step(10), 1);
     assert.equal(new DataView(memory.buffer).getUint32(4, true), 10);
 });
+
+test('WATTLE binds the approved selection to its mounted disk and host grant', async t => {
+    const {client, service, p, disk, snapshot, review} = await fixture(t);
+    p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap/shell.watt'), '-o', 'shell.wasm');
+    p.cli('disk', 'put', disk, 'shell.wasm', 'shell.wasm');
+    p.cli('disk', 'create', 'other.disk', 'shell.wasm', ...selected);
+    const before = snapshot();
+    const run = await client({calls:1});
+    const shell = (grant = 'architecture', mount = disk) =>
+        ['run', '--shell', '--disk', mount, '--allow-ai', 'mcp', '--ai-command', grant, 'shell.wasm', '--'];
+    const preview = JSON.parse(await run([...shell(), ...review(selected)]));
+    assert.equal(preview.diskRevision, JSON.parse(before).revision);
+    assert.deepEqual(preview.files.map(f => f.path), selected);
+    const approve = review(selected, preview.revision);
+    await run([...shell('explain'), ...approve], true);
+    await run([...shell('architecture', 'other.disk'), ...approve], true);
+    await run([...shell(), ...approve, '--mcp-port', '0'], true);
+    await run([...shell(), ...review(['ui.watt', './ui.watt'])], true);
+    await run([...shell(), ...review(selected.toReversed(), preview.revision)], true);
+    assert.equal(service.bodies.length, 0);
+    const report = JSON.parse(await run([...shell(), ...approve]));
+    assert.deepEqual(report.findings, [finding]);
+    assert.equal(service.bodies.length, 1);
+    assert.equal(snapshot(), before);
+});

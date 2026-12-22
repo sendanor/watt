@@ -50,3 +50,30 @@ pub(super) fn run(mount: &Mount, grant: Option<&Grant>, args: &[String]) -> Resu
     }
     Ok(0)
 }
+
+// Resolve only the WATT-selected paths on the mounted disk. The server
+// rechecks this snapshot before preparing evidence or contacting a model.
+pub(super) fn architecture(mount: &Mount, grant: Option<&Grant>, args: &[String]) -> Result<u32> {
+    let [files, approval, port] = args else {
+        bail!("invalid architecture request");
+    };
+    let grant = grant.context("use --allow-ai mcp --ai-command architecture")?;
+    let mut paths = Vec::new();
+    for file in files.split('\n') {
+        let path = resolve(&mount.disk, &mount.cwd, file)?;
+        ensure!(
+            path.ends_with(".watt") || path.ends_with(".wat"),
+            "expected WAT or WATT source"
+        );
+        mount.disk.get(&path)?;
+        ensure!(!paths.contains(&path), "repeated architecture source");
+        paths.push(path);
+    }
+    ensure!(paths.len() >= 2, "select at least two modules");
+    let mut selection = serde_json::json!({"paths":paths,"diskRevision":mount.disk.revision()?});
+    if !approval.is_empty() {
+        selection["approve"] = approval.as_str().into();
+    }
+    println!("{}", grant.architecture(port, &selection)?);
+    Ok(0)
+}

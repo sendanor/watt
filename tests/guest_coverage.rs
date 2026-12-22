@@ -960,6 +960,21 @@ fn shell_and_tools_source_lines() -> Result<()> {
             ] {
                 run(&[], line, 2)?;
             }
+            run(
+                &[],
+                "review --architecture a.watt b.watt --json --approve rev --mcp-port=1234",
+                0,
+            )?;
+            for line in [
+                "review --architecture a.watt",
+                "review --architecture --json --json",
+                "review --architecture --approve",
+                "review --architecture --approve --json",
+                "review --architecture --approve a --approve b",
+                "review --architecture --unknown x",
+            ] {
+                run(&[], line, 2)?;
+            }
             run(&["explain"], "", 0)?;
             run(
                 &[],
