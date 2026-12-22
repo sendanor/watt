@@ -151,3 +151,8 @@ These are design proposals from application development. Require identical produ
 - [ ] Show parameter names and documented units at call sites, unambiguous record fields for offsets and expanded WAT. For an incompatible argument identify the call, argument, expected type and actual type.
 - [x] Support style review and documentation tasks on unfinished source units with unresolved references via [single-file review](../bootstrap/source-tools.md#review-a-file-before-linking). Keep normal compilation diagnostics intact.
 - [ ] Diagnose a nominal type mismatch across source imports with both module paths, function name, expected and actual type origins and the scalar adapter option. Evaluate explicit selection of a shared declaration by module and name. Never merge unrelated declarations by spelling. Test a valid shared unit, a wrong unit, same-name independent declarations and byte parity with a scalar implementation.
+
+### Resource policy
+
+- [ ] Verify host-owned command and compiler fuel and timeouts in the native CLI, WATTLE and Studio. Exercise typed builds, tests, direct WASI commands and nested private compilers. Keep the existing defaults. Reject malformed, zero and overflowing values and preserve previous outputs. Disallow guest, project and MCP overrides.
+- [ ] Inventory memory and table allowances, source and token arenas, test and report storage, source tools, disk, editor, measurement and AI limits. Separate configurable policy from Wasm, storage and wire-format constraints. Test the default and both sides of each configured limit on both hosts.

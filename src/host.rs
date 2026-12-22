@@ -408,6 +408,32 @@ pub fn typed(
     })
 }
 
+// Host policy only. Never copy these environment variables into WASI or
+// accept overrides from a mounted project, a guest command or an MCP call.
+fn allowance(key: &str, default: u64) -> Result<u64> {
+    let Some(raw) = std::env::var_os(key) else {
+        return Ok(default);
+    };
+    raw.to_str()
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|n| *n != 0)
+        .with_context(|| format!("{key} must be a positive decimal integer"))
+}
+
+fn command_budget(compiler: bool, grant: Option<&ai::Grant>) -> Result<(u64, std::time::Duration)> {
+    let mut fuel = allowance("WATT_COMMAND_FUEL", 500_000_000)?;
+    let mut millis = allowance(
+        "WATT_COMMAND_TIMEOUT_MS",
+        grant.map_or(30, ai::Grant::seconds) * 1000,
+    )?;
+    if compiler {
+        fuel = allowance("WATT_COMPILER_FUEL", fuel)?;
+        millis = allowance("WATT_COMPILER_TIMEOUT_MS", millis)?;
+    }
+    Ok((fuel, std::time::Duration::from_millis(millis)))
+}
+
 fn execute(
     path: &std::path::Path,
     args: &[String],
@@ -416,6 +442,11 @@ fn execute(
     grant: Option<ai::Grant>,
 ) -> Result<(u8, Option<Mount>)> {
     use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+    // The WATTLE loader resolves its built-in compiler at the disk root.
+    // A standalone WASI file with the same name is still a plain command.
+    let compiler =
+        role == Role::Checker || (role == Role::Child && path == Path::new("compiler.wasm"));
+    let (fuel, timeout) = command_budget(compiler, grant.as_ref())?;
     let engine = cache::engine(true)?;
     let name = path
         .file_name()
@@ -543,7 +574,7 @@ fn execute(
     );
     store.limiter(|state| &mut state.limits);
     // Reassembling the entire compiler needs more fuel than a scalar test.
-    store.set_fuel(500_000_000)?;
+    store.set_fuel(fuel)?;
     let mut linker = wasmtime::Linker::new(&engine);
     if allow_ai {
         linker.func_wrap(ai::ABI, "generate", ai::generate)?;
@@ -554,8 +585,7 @@ fn execute(
         loader::install(&mut linker, role)?;
     }
     // Bound the wall clock by the host allowance, never by guest arguments.
-    let seconds = store.data().ai.as_ref().map_or(30, ai::Grant::seconds);
-    let _cancel = deadline(&mut store, std::time::Duration::from_secs(seconds))?;
+    let _cancel = deadline(&mut store, timeout)?;
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
     let status = match start.call(&mut store, ()) {
@@ -576,7 +606,9 @@ fn deadline(
     timeout: std::time::Duration,
 ) -> Result<std::sync::mpsc::Sender<()>> {
     let (cancel, timer) = std::sync::mpsc::channel::<()>();
-    let end = std::time::Instant::now() + timeout;
+    let end = std::time::Instant::now()
+        .checked_add(timeout)
+        .context("command timeout exceeds the host clock range")?;
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(move |_| {
         if std::time::Instant::now() >= end {

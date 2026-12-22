@@ -402,6 +402,77 @@ fn cli_scalar_invocation_checks_argument_types() {
 }
 
 #[test]
+fn command_and_compiler_budgets_are_host_owned() {
+    let p = workspace("host-budgets", false);
+    let source = r#"(module (distinct $T i32) (func (export "probe") (result i32) (test (args) (expect 7)) i32.const 7))"#;
+    p.put("case.watt", source);
+    put(&p, "case.watt", source);
+    let invoke = |args: &[&str], settings: &[(&str, &str)], expected: i32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(args)
+            .envs(settings.iter().copied())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(expected), "{args:?}: {log}");
+        log.into_owned()
+    };
+    let build = ["build", "case.watt", "-o", "case.wasm"];
+    let command = [
+        "run",
+        "--wasi",
+        "--root",
+        ".",
+        "compiler.wasm",
+        "--",
+        "build",
+        "case.watt",
+        "-o",
+        "case.wasm",
+    ];
+    let nested = [
+        "run",
+        "--shell",
+        "--disk",
+        "dev",
+        "shell.wasm",
+        "--",
+        "build",
+        "case.watt",
+        "case.wasm",
+    ];
+    p.put("case.wasm", "original");
+    let low = [("WATT_COMPILER_FUEL", "1")];
+    for args in [&build[..], &["test", "case.watt"], &nested] {
+        assert!(invoke(args, &low, 2).contains("fuel"));
+    }
+    assert_eq!(p.read("case.wasm"), b"original");
+    for (key, value) in [
+        ("WATT_COMMAND_TIMEOUT_MS", "0"),
+        ("WATT_COMMAND_FUEL", "-1"),
+        ("WATT_COMPILER_FUEL", "+2"),
+        ("WATT_COMPILER_TIMEOUT_MS", " 30000"),
+        ("WATT_COMPILER_TIMEOUT_MS", "18446744073709551616"),
+        ("WATT_COMMAND_FUEL", ""),
+    ] {
+        assert!(invoke(&build, &[(key, value)], 2).contains(key));
+    }
+    let overrides = [
+        ("WATT_COMMAND_FUEL", "1"),
+        ("WATT_COMPILER_FUEL", "700000000"),
+        ("WATT_COMPILER_TIMEOUT_MS", "60000"),
+    ];
+    assert!(invoke(&command, &overrides, 2).contains("fuel"));
+    invoke(&build, &overrides, 0);
+    let expected = p.read("case.wasm");
+    invoke(&command, &low, 0);
+    assert_eq!(p.read("case.wasm"), expected);
+    invoke(&nested, &overrides[1..], 0);
+    assert_eq!(p.read("case.wasm"), expected);
+}
+
+#[test]
 fn shared_unlinked_source_review() {
     let p = workspace("unlinked-source", false);
     let source = "(module\n  ;; TODO Finish integration\n  (func (export \"probe\") (result i32) call $missing))\n";

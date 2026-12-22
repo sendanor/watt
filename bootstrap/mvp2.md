@@ -310,6 +310,20 @@ With `--coverage`, the shell launches `cover SRC -o COPY` before the suite runne
 
 Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
 
+### Configure host command budgets
+
+Set positive decimal integers in the environment of the native WATT process. Guests do not receive these settings. A project file, shell argument or MCP request cannot change them.
+
+| Host setting | Default | Scope |
+| --- | --- | --- |
+| `WATT_COMMAND_FUEL` | 500000000 | Each Wasmtime command, including a direct `run --wasi` |
+| `WATT_COMMAND_TIMEOUT_MS` | 30000, with the AI allowance described above when granted | Elapsed time per command in milliseconds |
+| `WATT_COMPILER_FUEL` | Inherits command fuel | Typed CLI compilation and compiler invocations inside WATTLE |
+| `WATT_COMPILER_TIMEOUT_MS` | Inherits the command timeout | The same compiler invocations |
+
+For example, `WATT_COMPILER_FUEL=750000000 watt build main.watt -o main.wasm` grants the typed compiler more instructions. A nested compiler runs inside a shell with its own deadline. Set the command timeout as well if a long-running shell needs more time. Pure exports and individual test invocations keep their separate execution limits. Zero, signs, whitespace and values outside the unsigned 64-bit range are errors. No value disables metering.
+
+
 ## Offline acceptance
 
 Run `scripts/environment.sh` after building the host. It needs Git, WABT and `sha256sum` for setup and independent checks. Set `WATT_SEED` to an existing trusted compiler Wasm to skip C0 entirely. By default C0 creates the initial seed. The script records the seed and source digests in `target/mvp2-inputs.sha256`. Review seed provenance before use. The runtime is Wasmtime 25.0.3 with WASI Preview 1 and the [locked Rust dependencies](../Cargo.lock). The [guest feature set](README.md#supported-input) includes core memory32, numeric operations, tables and bulk memory.
