@@ -324,6 +324,9 @@ pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Resu
     };
     disk.insert(name, text.as_bytes().to_vec())?;
     let mut args = if style {
+        // TODO: Let the host configure source.watt's diagnostic limit and
+        // report omissions. With 60 undocumented exports lacking tests,
+        // the checker silently prints 100 of 120 warnings.
         vec!["lint".into(), name.into(), "--style".into()]
     } else {
         vec!["doc".into(), name.into(), "--format".into(), "tasks".into()]
