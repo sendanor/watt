@@ -4,6 +4,8 @@
 
 An unresolved function or global name reports its namespace, identifier, source path and zero-based UTF-8 byte offset. For example, `call $absent` produces `compiler: unknown function $absent near byte …`. Quoted identifiers are decoded and control bytes are displayed as `?`. A failure in a source dependency also reports the entry import location. Numeric index errors remain separate.
 
+An inline test needs a function export. Both an inline export and a separate module export work. If the export is missing, the compiler points to the opening parenthesis of the test in its source file. The diagnostic includes the function identifier when present. An anonymous function has no identifier, even if its test has a name.
+
 An unrecognized instruction emits an `unknown operator` line before the existing file and byte location on stderr. The source tool uses that line to distinguish instruction errors and maps the generated position to the original source for editors.
 
 ## Reproduce the fixed point

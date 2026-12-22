@@ -382,15 +382,23 @@ fn rejected_guest_builds_preserve_existing_output() {
     let p = Project::new("guest-errors");
     p.seed();
     p.put("keep.wasm", "sentinel");
-    p.put("invalid.watt", "(module (func (call $missing)))");
     let build = ["build", "invalid.watt", "-o", "keep.wasm"];
-    let log = p.guest("c1.wasm", &build, 2);
-    assert!(
-        log.lines()
-            .any(|line| line == "invalid.watt: compiler: unknown function $missing near byte 20"),
-        "{log}"
-    );
-    assert_eq!(p.read("keep.wasm"), b"sentinel");
+    for (source, reason) in [
+        (
+            "(module (func (call $missing)))",
+            "unknown function $missing near byte 20",
+        ),
+        (
+            "(module (func (test (args) (expect 1))))",
+            "test requires an exported function near byte 14",
+        ),
+    ] {
+        p.put("invalid.watt", source);
+        let log = p.guest("c1.wasm", &build, 2);
+        let expected = format!("invalid.watt: compiler: {reason}");
+        assert!(log.lines().any(|line| line == expected), "{log}");
+        assert_eq!(p.read("keep.wasm"), b"sentinel");
+    }
     for src in [
         "(module (func (result i32) i64.const 1))",
         "(module (func i32.add))",
@@ -398,7 +406,6 @@ fn rejected_guest_builds_preserve_existing_output() {
         "(module (func $a) (func $a))",
         "(module (func (export \"f\")) (func (export \"f\")))",
         "(module (memory 1) (data (i32.const 0) \"unterminated))",
-        "(module (func (test (args) (expect 1))))",
         "(module (func (export \"f\") (result i32) (test (args 1) (expect 1)) i32.const 1))",
         "(module (func (result i32) (i32.const 1))",
         "(module (func (result f32) f64.const 1))",

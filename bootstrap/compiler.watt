@@ -125,7 +125,12 @@
     (call $send (i32.const 2) (i32.const 4740) (i32.const 11)))
 
   ;; Print a file and byte position. A conflict names both declarations.
-  (func $location (param $file i32) (param $t i32) (param $message i32) (local $n i32) (local $p i32)
+  (func $location (param $file i32) (param $t i32) (param $message i32)
+    (call $location-detail (local.get $file) (local.get $t) (local.get $message) (i32.const 0)))
+
+  ;; A diagnostic can name one declaration while pointing at another token.
+  (func $location-detail (param $file i32) (param $t i32) (param $message i32) (param $name i32)
+    (local $n i32) (local $p i32)
     (local.set $n (global.get $cursor))
     (if (local.get $t) (then (local.set $n (i32.load (local.get $t)))))
     (local.set $p (call $head (local.get $file)))
@@ -139,6 +144,13 @@
       (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
       (br_if $digit (local.tee $n (i32.div_u (local.get $n) (i32.const 10)))))
     (call $send (i32.const 2) (local.get $message) (call $len (local.get $message)))
+    (if (i32.eq (local.get $message) (i32.const 8130))
+      (then
+        (if (call $id (local.get $name))
+          (then
+            (call $send (i32.const 2) (i32.const 4740) (i32.const 1))
+            (call $missing-name (local.get $name)))
+          (else (call $send (i32.const 2) (i32.const 4740) (i32.const 11))))))
     (if (i32.or (i32.eq (local.get $message) (i32.const 4940)) (i32.eq (local.get $message) (i32.const 4970)))
       (then (call $missing-name (local.get $t))))
     (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 160) (local.get $p))))
@@ -154,6 +166,10 @@
   ;; Keep the entry location last even when an imported file fills an arena.
   (func $reject (param $t i32) (param $message i32)
     (call $location (global.get $source) (local.get $t) (local.get $message))
+    (call $reject-tail))
+
+  ;; Include the entry edge when the rejected source belongs to a library.
+  (func $reject-tail
     (if (i32.and (i32.ne (global.get $entry-import) (i32.const 0))
         (i32.ne (global.get $source) (i32.const 7400000)))
       (then (call $location (i32.const 7400000) (global.get $entry-import) (i32.const 4480))))
@@ -2778,6 +2794,15 @@
       (then (call $field (local.get $p) (i32.const 1)) (call $finish (call $next (local.get $p))))
       (else (call $finish (local.get $p)) (call $field (local.get $t) (i32.const 2)))))
 
+  (data (i32.const 8130) "compiler: test requires an exported function\00")
+
+  ;; The test name belongs to its case. Only the function's first child
+  ;; can supply a declaration name, even for an out-of-line export.
+  (func $missing-test-export (param $index i32) (param $test i32)
+    (call $location-detail (global.get $source) (local.get $test) (i32.const 8130)
+      (call $first (call $function (local.get $index))))
+    (call $reject-tail))
+
   ;; Locate a function entry by its assigned index.
   (func $function (param $i i32) (result i32)
     (i32.load offset=4 (call $slot (i32.const 3145728) (local.get $i))))
@@ -2844,7 +2869,8 @@
                 (if (global.get $owner)
                   (then
                     ;; Library tests are checked but only entry tests get a suite.
-                    (call $require (i32.load (call $slot (i32.const 3145728) (local.get $i))) (local.get $p))
+                    (if (i32.eqz (i32.load (call $slot (i32.const 3145728) (local.get $i))))
+                      (then (call $missing-test-export (local.get $i) (local.get $p))))
                     (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0) (i32.const 0) (i32.const 0)))))
               (else
                 (br_if $code (i32.eqz (call $form (local.get $p) (i32.const 5180))))
@@ -3561,7 +3587,7 @@
     (loop $more
       (if (call $form (local.get $p) (i32.const 5260))
         (then
-          (call $require (local.get $name) (local.get $p))
+          (if (i32.eqz (local.get $name)) (then (call $missing-test-export (local.get $index) (local.get $p))))
           (call $require (i32.eq (i32.load8_u (call $results (local.get $sig))) (i32.const 1)) (local.get $p))
           (if (i32.eqz (local.get $ordinal))
             (then

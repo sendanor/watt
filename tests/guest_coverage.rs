@@ -775,6 +775,17 @@ fn compiler_source_lines() -> Result<()> {
         r#"(module (func (export "add") (param i32 i32) (result i32) call $missing))"#,
     )?;
     run(linked, &build, 2, Host::Normal)?;
+    let private = "(module (func $rise (result i32) (test $one (args) (expect 1)) i32.const 1))";
+    run(private, &build, 2, Host::Normal)?;
+    run(&private.replace("$rise ", ""), &build, 2, Host::Normal)?;
+    fs::write(
+        dir.0.join("lib/add.watt"),
+        private.replace(
+            "(module",
+            "(module (func (export \"add\") (param i32 i32) (result i32) i32.const 0)",
+        ),
+    )?;
+    run(linked, &build, 2, Host::Normal)?;
     run(&" ".repeat(983040), &build, 2, Host::Normal)?;
     run(
         &format!("(module (func {}))", "nop ".repeat(131070)),
