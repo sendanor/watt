@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 
+// TODO: Configure header and body quotas at the host boundary. Check
+// them against the session's available buffers before reading a frame.
 const LIMIT: usize = 8 << 20;
 const WINDOW: usize = 65536;
 const HEADER_LIMIT: usize = 8192;

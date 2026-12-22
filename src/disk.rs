@@ -10,6 +10,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8] = b"WATTDISK\x01";
+// TODO: Allow host quotas for entry count, file size and total data.
+// Keep image decoding and directory writes consistent, including growth
+// checks when reopening an existing disk under a smaller quota.
 const MAX_FILES: usize = 1024;
 pub const MAX_PATH: usize = 512;
 const MAX_FILE: usize = 4 << 20;

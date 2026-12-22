@@ -212,3 +212,4 @@ JS
 echo "Verified C3 test labels, float bits and trap expectations against C0."
 WATT="$watt" node scripts/check-capacity.mjs
 WATT="$watt" node scripts/check-name-resolution.mjs
+WATT="$watt" node scripts/check-resource-settings.mjs

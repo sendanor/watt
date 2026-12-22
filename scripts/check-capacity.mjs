@@ -15,6 +15,9 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
     process.kill(process.pid, signal)
   })
 }
+// TODO: Exercise smaller and larger configured source and token arenas
+// as well as these defaults. Check layout safety and reported limits on
+// both hosts, including the first rejected byte and token.
 const byteLimit = 983039
 // Three slots at the end of the 2 MiB token arena are reserved. Each
 // parenthesis (including a closing sentinel) and each atom takes one slot.
