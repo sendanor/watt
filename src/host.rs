@@ -690,7 +690,16 @@ fn execute(
             setting.set(&mut store, wasmtime::Val::I32(suite::case_limit()? as i32))?;
         }
     }
-    if args.first().is_some_and(|arg| arg == "lint") {
+    if args.first().is_some_and(|arg| arg == "lint")
+        || (role == Role::Child
+            && args.first().is_some_and(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "checked-query" | "mapped-query" | "rejected-query" | "isolated-query"
+                )
+            })
+            && args.get(3).is_some_and(|arg| arg == "lint"))
+    {
         if let Some(setting) = instance.get_global(&mut store, "watt_lint_diagnostics") {
             let ty = setting.ty(&store);
             if ty.mutability() == wasmtime::Mutability::Var

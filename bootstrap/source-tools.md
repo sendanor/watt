@@ -94,7 +94,7 @@ Both modules must have the same explicit name. The operation matches each declar
 The guest reuses its syntax index between files. Declaration names, signatures, staged fields, temporary comparisons and the result share a 4 MiB buffer. Selectors containing a NUL byte are rejected. Text reports stage external comments and warnings before rendering so a failed signature check cannot emit a partial report.
 
 
-The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. Both native commands accept `--json`. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
+The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. For a parseable file, `lint FILE --json` keeps the source snapshot and compiler diagnostic on failure in the native CLI, WATTLE and Studio. The compiler generations can report different locations. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 
 ## Preview a precise change
 

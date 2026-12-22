@@ -654,7 +654,8 @@ export async function shell(env, owner, body, modules) {
           // Wasmi prefixes the guest log with its exit message. Keep the
           // report on the failed, read-only path and discard any writes.
           const start = error.message.search(/\{"(?:revision|diagnostics)":/);
-          if (start < 0 || outputs.length || !args.includes("--strict")) throw error;
+          const checkedLint = args[1] === "inspect2" && args[5] === "lint";
+          if (start < 0 || outputs.length || !(checkedLint || args.includes("--strict"))) throw error;
           const output = error.message.slice(start).trim();
           const report = JSON.parse(output);
           if (!Array.isArray(report.diagnostics)) throw error;

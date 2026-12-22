@@ -1151,6 +1151,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["lint", "--style", "--source-only", "--strict"], "", 0)?;
             run(&["lint", "--style", "--strict", "--json"], "", 0)?;
             run(&["lint", "--json", "--json"], "", 2)?;
+            run(&["lint", "example.watt", "--json"], "", 0)?;
             run(&["lint", "--source-only"], "", 2)?;
             run(&["doc", "--source-only", "--root", "."], "", 2)?;
             run(&["doc", "--source-only", "--source-only"], "", 2)?;
@@ -1349,6 +1350,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             let marker = ": compiler: invalid or unsupported source near byte ";
             run(&["checked-query", "example"], "", 2)?;
             run(&["checked-query", "example", ""], "", 0)?;
+            run(
+                &["checked-query", "example", "error", "lint", "--json"],
+                "",
+                1,
+            )?;
             for (file, offset, start, end) in [
                 ("example", "4", 3, 5),
                 ("TYPE: example", "6", 6, 7),

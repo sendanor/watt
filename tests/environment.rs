@@ -4983,3 +4983,33 @@ fn lint_grant_only_applies_to_a_mutable_i32_export() {
         );
     }
 }
+
+#[test]
+fn lint_json_preserves_invalid_source_and_exit_status() {
+    let p = workspace("lint-invalid-json", false);
+    let source = "(module (func $broken (result i32) f32.const 0))";
+    p.put("invalid.watt", source);
+    put(&p, "invalid.watt", source);
+    for guest in [false, true] {
+        for options in [vec!["--json"], vec!["--format", "json", "--strict"]] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+            cmd.current_dir(&p.0);
+            if guest {
+                cmd.args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"]);
+            }
+            let out = cmd
+                .args(["lint", "invalid.watt"])
+                .args(options)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{guest} {out:?}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["file"], "invalid.watt");
+            assert_eq!(report["symbols"][0]["name"], "broken");
+            let error = &report["diagnostics"][0];
+            assert_eq!(error["code"], "INVALID_SOURCE", "{report}");
+            assert_eq!(error["span"]["line"], 1);
+            assert!(!error["message"].as_str().unwrap().is_empty());
+        }
+    }
+}

@@ -4584,3 +4584,18 @@ test("external lint limits keep the implementation and conflicts first", async (
     delete env.WATT_LINT_DIAGNOSTICS;
   }
 });
+
+test("JSON lint retains a failed compiler report without requiring strict mode", async () => {
+  const owner = "lint-invalid";
+  const files = {"invalid.watt": "(module (func $broken (result i32) f32.const 0))"};
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  for (const flags of ["--json", "--strict --format json"]) {
+    const result = await post({action: "shell", raw: "lint invalid.watt " + flags, revision: 1}, owner);
+    assert.equal(result.passed, false, result.error);
+    const report = JSON.parse(result.output);
+    assert.equal(report.symbols[0].name, "broken");
+    assert.equal(report.diagnostics[0].code, "INVALID_SOURCE");
+    assert.equal(report.diagnostics[0].span.line, 1);
+  }
+  assert.deepEqual((await snapshot(env.DB, owner)).files, files);
+});

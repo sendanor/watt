@@ -1085,7 +1085,7 @@
   (func $source_command (param $command i32) (param $count i32) (param $args i32)
     (local $file i32) (local $arg i32) (local $n i32) (local $validate i32) (local $flags i32) (local $format i32) (local $bit i32)
     (local $query i32) (local $stream i32) (local $raw i32)
-    (local $source-only i32) (local $style i32) (local $tasks i32) (local $json i32)
+    (local $source-only i32) (local $style i32) (local $tasks i32) (local $json i32) (local $report i32)
     (local.set $query (call $same (local.get $command) (i32.const 18260)))
     (local.set $validate (i32.eqz (i32.or (call $same (local.get $command) (i32.const 6720))
           (local.get $query))))
@@ -1148,6 +1148,7 @@
                   (local.set $count (i32.sub (local.get $count) (i32.const 1)))
                   (if (i32.eq (local.get $bit) (i32.const 1))
                     (then
+                      (local.set $report (call $same (i32.load (local.get $args)) (i32.const 18545)))
                       (local.set $tasks (call $same (i32.load (local.get $args)) (i32.const 18488)))
                       (local.set $raw (call $same (i32.load (local.get $args)) (i32.const 18360)))))
                   (i32.store offset=18400 (i32.mul (local.get $n) (i32.const 4)) (i32.load (local.get $args)))
@@ -1176,6 +1177,20 @@
               (i32.and (local.get $tasks) (call $same (local.get $command) (i32.const 6800)))))
           (then (call $usage)))
         (local.set $validate (i32.const 0))))
+    ;; A checked lint snapshot retains symbols on a compiler rejection.
+    ;; Keep the external two-file renderer and isolated style checks separate.
+    (if (i32.and (call $same (local.get $command) (i32.const 6730))
+        (i32.and (i32.or (local.get $json) (local.get $report))
+          (i32.eqz (i32.or (local.get $style) (i32.and (local.get $format) (i32.const 16))))))
+      (then
+        (i32.store (i32.const 18388) (i32.const 6700))
+        (i32.store (i32.const 18392) (i32.const 18340))
+        (i32.store (i32.const 18396) (local.get $file))
+        (i32.store (i32.const 18400) (select (global.get $source-root) (i32.const 18607) (global.get $source-root)))
+        (i32.store (i32.const 18404) (i32.const 18607))
+        (i32.store (i32.const 18408) (local.get $command))
+        (call $invoke (i32.const 0) (i32.add (local.get $n) (i32.const 3)) (i32.const 18388))
+        (return)))
     ;; Prefix the rendering options with the compiler scope and input
     ;; grant. Raw source skips compilation and retains the old query ABI.
     (if (local.get $query)
