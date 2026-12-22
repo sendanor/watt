@@ -7,6 +7,8 @@ const {resolve} = require('node:path');
 const {parseArgs} = require('node:util');
 const {Session, error} = require('./protocol.cjs');
 
+// TODO(QA): Expose host settings for the message size and timeout ceiling.
+// The current --timeout rejects 60001 ms even for an operator-selected model.
 const limit = 5 << 20;
 const decode = bytes => JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
 const hash = text => createHash('sha256').update(text).digest();

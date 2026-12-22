@@ -354,6 +354,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
     }
     match command.as_str() {
         "review" => {
+            // TODO(QA): Keep contract review offline. Require separate server permission
+            // and approval of the selected bytes and destination for --architecture.
             let reviewed = source::spec::review(&fs::read_to_string(&path)?)?;
             println!("{reviewed}");
         }

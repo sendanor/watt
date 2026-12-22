@@ -7,6 +7,8 @@ const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
+// TODO(QA): Allow validated host settings for provider timeouts, response
+// bytes and output tokens. Keep bounded defaults and report the active limit.
 const timeout = 90_000;
 const maxWireBytes = 2 << 20;
 

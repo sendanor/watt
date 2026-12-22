@@ -72,6 +72,8 @@ async function explain(config, inspect, text, {lines, question = ''}, signal) {
     const range = result.stdout.slice(0,split), prompt = result.stdout.slice(split+1);
     const {OPENAI_API_KEY, WATT_OPENAI_API_KEY, WATT_MCP_TOKEN} = process.env;
     const secrets = [OPENAI_API_KEY, WATT_OPENAI_API_KEY, WATT_MCP_TOKEN];
+    // TODO(QA): Make the prompt byte budget configurable across host and guest.
+    // Report size failures separately without disclosing any credential value.
     if (split < 1 || !prompt || Buffer.byteLength(prompt) > 8192 || secrets.some(s => s && prompt.includes(s))) {
         throw new ToolError('Select a smaller, nonempty excerpt without credentials.');
     }
