@@ -1795,10 +1795,20 @@
 
   (global $write_limit (mut i32) (i32.const 16777216))
 
+  ;; Only explain owns the entire tail of memory. Two input slices of
+  ;; at most 4 MiB each expand at most sixfold, so page math fits i32.
+  ;; Check the actual encoded size before growing or publishing anything.
+  (func $reserve_prompt (param $end_at i32) (local $pages i32)
+    (call $check_prompt (i32.sub (local.get $end_at) (global.get $prompt_start)))
+    (if (i32.le_u (local.get $end_at) (global.get $write_limit)) (then (return)))
+    (local.set $pages (i32.shr_u (i32.add (i32.sub (local.get $end_at) (global.get $write_limit)) (i32.const 65535)) (i32.const 16)))
+    (call $reject (i32.eq (memory.grow (local.get $pages)) (i32.const -1)) (i32.const 58470))
+    (global.set $write_limit (i32.add (global.get $write_limit) (i32.shl (local.get $pages) (i32.const 16)))))
+
   ;; Append a trusted fragment or a run of ordinary UTF-8 bytes.
   (func $raw (param $p i32) (param $n i32)
     (if (global.get $prompt_start)
-      (then (call $check_prompt (i32.add (i32.sub (global.get $write_at) (global.get $prompt_start)) (local.get $n)))))
+      (then (call $reserve_prompt (i32.add (global.get $write_at) (local.get $n)))))
     (call $reject (i32.gt_u (local.get $n) (i32.sub (global.get $write_limit) (global.get $write_at))) (i32.const 4450))
     (memory.copy (global.get $write_at) (local.get $p) (local.get $n))
     (global.set $write_at (i32.add (global.get $write_at) (local.get $n))))
@@ -3992,6 +4002,7 @@
   (data (i32.const 58120) "WATT_EXPLAIN_BYTES: need at least \00")
   (data (i32.const 58442) " bytes, allowed \00")
   (data (i32.const 58460) " bytes.\0a\00")
+  (data (i32.const 58470) "Explain needs more memory.\0a\00")
   (global $explain_limit (export "watt_explain_bytes") (mut i32) (i32.const 8192))
   (global $prompt_start (mut i32) (i32.const 0))
 
@@ -4078,7 +4089,7 @@
 
   ;; Borrow the unused formatting arena for the question. Keeping it
   ;; outside argv allows the full prompt budget and embedded newlines.
-  (func $explain (local $size i32)
+  (func $explain (local $size i32) (local $frame i32)
     (global.set $path (i32.load (i32.const 272)))
     (call $load)
     (local.set $size (i32.sub (global.get $end) (global.get $input)))
@@ -4088,8 +4099,12 @@
     (global.set $end (global.get $input))
     (global.set $path (i32.load (i32.const 264)))
     (call $load)
+    ;; This path never builds syntax tables. Reuse everything after the
+    ;; saved question, then grow only if the encoded request needs it.
+    (global.set $write_at (i32.add (global.get $output) (local.get $size)))
+    (local.set $frame (global.get $write_at))
     (call $excerpt (i32.load (i32.const 268)) (local.get $size))
-    (call $flush))
+    (call $send (i32.const 1) (local.get $frame) (i32.sub (global.get $write_at) (local.get $frame))))
 
   ;; The host runs the bundled indexer on each explicitly selected file.
   ;; The private two-line records arrive in selection order. The task is

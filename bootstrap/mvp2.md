@@ -156,6 +156,8 @@ The same grant applies to `doc` and `lint` validation. With [`--external FILE`](
 
 For `explain`, the host sets the mutable i32 export `watt_explain_bytes` before `_start`. The selector counts the encoded prompt without its line range header. The host checks it again before sending. Neither the grant nor the selected text changes the permissions of child commands.
 
+The selector borrows the unused space after the question and grows memory in 64 KiB pages as it escapes the selection. A large grant alone allocates nothing. Each raw input still fits in its own 4 MiB read buffer. Increase `WATT_MEMORY_BYTES` for encoded output that cannot fit in the initial 16 MiB memory. The host allows room for the line range in the private record. The shell and unrelated commands keep their own output budgets.
+
 The source tool exports the mutable i32 global `watt_lint_diagnostics`. Set it before `_start` to supply the [lint display budget](source-tools.md#limit-lint-output). Older custom binaries retain their own behavior. The shell can combine `--style`, `--strict` and `--json`.
 
 For source builds the shell appends `--root DIR` to the five launch arguments in modes 0, 4, 8 and 12. The host consumes the grant before invoking the compiler. It preserves workspace-relative paths in the filtered source snapshot and publishes only the requested output. Modes 4 and 12 keep it temporary. The grant expires at the end of the command.
@@ -399,7 +401,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
 | `WATT_EXPLAIN_REPLY_BYTES` | 32768 | Built-in explanation reply bytes before display, 1 to 9,007,199,254,740,991 (largest safe integer shared with Studio). Transport limits still apply. |
-| `WATT_EXPLAIN_BYTES` | 8192 | Encoded explanation prompt bytes, 1 to 4,194,288. The 4 MiB output arena reserves 16 bytes for the line range. |
+| `WATT_EXPLAIN_BYTES` | 8192 | Encoded explanation prompt bytes, positive unsigned 32-bit grant. The range header is separate. |
 | `WATT_LINT_DIAGNOSTICS` | 100 | Warnings displayed by lint. Positive unsigned 32-bit grant |
 | `WATT_TEST_CASES` | 1024 | Cases per suite during compilation and execution. Positive unsigned 32-bit grant. The test table grows within available memory |
 

@@ -5281,6 +5281,7 @@ fn shared_explain_limits_encoded_bytes_before_sending() {
     let bytes = prompt.strip_suffix('\n').unwrap().len();
     assert!(bytes > 8192);
     assert_eq!(run(&bytes.to_string(), 0), prompt);
+    assert_eq!(run("4294967295", 0), prompt);
     let under = bytes - 1;
     let message = run(&under.to_string(), 2);
     assert!(
@@ -5289,8 +5290,55 @@ fn shared_explain_limits_encoded_bytes_before_sending() {
         )),
         "{message}"
     );
-    for invalid in ["0", "+1", "4194289"] {
+    for invalid in ["0", "+1", "4294967296"] {
         run(invalid, 2);
     }
     assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn explain_grows_within_the_host_memory_grant() {
+    let p = Project::new("explain-growth");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(&p, "source", include_str!("../bootstrap/source.watt"));
+    p.put("question", "");
+    let input = format!("x{}", "\t".repeat(2_100_000));
+    p.put("input", &input);
+    let select = |memory: &str| {
+        Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_EXPLAIN_BYTES", "13000000")
+            .env("WATT_MEMORY_BYTES", memory)
+            .env("WATT_COMMAND_FUEL", "4000000000")
+            .env("WATT_COMMAND_TIMEOUT_MS", "60000")
+            .args([
+                "run",
+                "--wasi",
+                "--root",
+                ".",
+                "source.wasm",
+                "--",
+                "explain",
+                "input",
+                "",
+                "question",
+            ])
+            .output()
+            .unwrap()
+    };
+    let denied = select("16777216");
+    assert_eq!(denied.status.code(), Some(2));
+    assert!(denied.stdout.is_empty());
+    let error = String::from_utf8(denied.stderr).unwrap();
+    assert!(error.contains("Explain needs more memory."), "{error}");
+    let out = select("17039360");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frame = String::from_utf8(out.stdout).unwrap();
+    assert!(frame.starts_with("1-1\n"));
+    let data: serde_json::Value = serde_json::from_str(&frame[frame.find('{').unwrap()..]).unwrap();
+    assert!(data["snippet"] == input);
 }

@@ -4827,7 +4827,7 @@ test("explain grants use encoded bytes and remain scoped to one request", async 
   await assert.rejects(explain(undefined), /allowed 8192 bytes/);
   await explain(String(size));
   assert.deepEqual(sent, [sent[0], sent[0]]);
-  assert.throws(() => hostPolicy(modules, { WATT_EXPLAIN_BYTES: "4194289" }), /WATT_EXPLAIN_BYTES/);
+  assert.throws(() => hostPolicy(modules, { WATT_EXPLAIN_BYTES: "4294967296" }), /WATT_EXPLAIN_BYTES/);
 });
 
 test("explain checks reply bytes before trimming and never prints rejected text", async () => {
@@ -4844,4 +4844,22 @@ test("explain checks reply bytes before trimming and never prints rejected text"
   });
   assert.equal((await explain("32769", reply + "!")).output, reply + "!");
   assert.throws(() => hostPolicy(modules, { WATT_EXPLAIN_REPLY_BYTES: "0" }), /WATT_EXPLAIN_REPLY_BYTES/);
+});
+
+test("the selector grows past 16 MiB only for encoded output and refreshes WASI views", () => {
+  const input = "x" + "\t".repeat(2100000);
+  const select = bytes => executeWasi(
+    hostPolicy(modules, { WATT_EXPLAIN_BYTES: String(bytes) }).source,
+    ["source.wasm", "explain", "input", "", "question"],
+    { input, question: "Why?" }, "",
+  ).output;
+  const frame = select(0xffffffff);
+  assert(frame.startsWith("1-1\n"));
+  const prompt = frame.slice(4);
+  const size = Buffer.byteLength(prompt);
+  assert(size > (16 << 20) - 4325376);
+  const data = JSON.parse(prompt.slice(prompt.indexOf("{")));
+  assert.equal(data.question, "Why?");
+  assert(data.snippet === input);
+  assert.throws(() => select(size - 1), new RegExp(`need at least ${size} bytes, allowed ${size - 1} bytes`));
 });

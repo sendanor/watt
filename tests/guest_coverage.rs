@@ -828,7 +828,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
         ("library.watt", include_str!("../bootstrap/library.watt")),
         ("source.watt", include_str!("../bootstrap/source.watt")),
     ] {
-        let (bytes, base, lines) = instrument(source)?;
+        // Exercise real memory.grow with a short excerpt. Keep all writes
+        // below the coverage page by shortening only the initial grant.
+        let instrumented_source = source.replace(
+            "(local.set $frame (global.get $write_at))",
+            "(local.set $frame (global.get $write_at)) (global.set $write_limit (i32.add (local.get $frame) (i32.const 16)))",
+        );
+        let (bytes, base, lines) = instrument(&instrumented_source)?;
         check_data_ranges(name, &bytes)?;
         let mut missing = lines.clone();
         let module = Module::from_binary(&engine, &bytes)?;

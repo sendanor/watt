@@ -443,17 +443,9 @@ pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
         .with_context(|| format!("{key} must be a positive decimal integer"))
 }
 
-// Reserve 16 bytes of the four MiB source tool output arena for the
-// inclusive line range (two seven-digit positions, dash and LF).
-// TODO: Grow the selector output buffer within the host memory budget so a
-// larger explain allowance does not require changing all three hosts.
 fn explain_limit() -> Result<u32> {
-    let n = allowance("WATT_EXPLAIN_BYTES", 8192)?;
-    ensure!(
-        n <= (4 << 20) - 16,
-        "WATT_EXPLAIN_BYTES requested {n} bytes, maximum 4194288 bytes"
-    );
-    Ok(n as u32)
+    u32::try_from(allowance("WATT_EXPLAIN_BYTES", 8192)?)
+        .context("WATT_EXPLAIN_BYTES exceeds the unsigned 32-bit prompt length")
 }
 
 pub(crate) fn lint_limit() -> Result<u32> {
@@ -600,6 +592,11 @@ fn execute(
             }
             if role == Role::Record {
                 mount.capture = Some(Vec::new());
+                if args.first().is_some_and(|arg| arg == "explain") {
+                    // The private record includes two seven-digit line numbers,
+                    // a dash and LF. A grant is a ceiling, never a reservation.
+                    mount.allow_record(explain_limit()?);
+                }
             }
             if executable.is_some() || matches!(role, Role::Inspector | Role::Record) {
                 // An inspector may print a snapshot but must never consume the

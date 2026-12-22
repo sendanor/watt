@@ -504,6 +504,6 @@ test('explain enforces the configured UTF-8 prompt budget before charging a call
     assert.match(message,new RegExp(`need at least ${bytes+1} bytes, allowed ${bytes} bytes`));
     assert(!message.includes('λ'));
     assert.equal((await exact.call('explain',args)).explanation,explanation);
-    const invalid=await open('4194289');
+    const invalid=await open('4294967296');
     assert.match(await invalid.call('explain',{path:lib},true),/WATT_EXPLAIN_BYTES/);
 });

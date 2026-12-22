@@ -72,8 +72,8 @@ async function explain(config, inspect, text, {lines, question = ''}, signal) {
         throw new ToolError('Invalid source line range.');
     const raw = process.env.WATT_EXPLAIN_BYTES ?? '8192';
     const limit = Number(raw);
-    if (!/^[0-9]+$/.test(raw) || limit < 1 || limit > (4 << 20) - 16) {
-        throw new ToolError('WATT_EXPLAIN_BYTES must be an integer from 1 to 4194288.');
+    if (!/^[0-9]+$/.test(raw) || limit < 1 || limit > 0xffffffff) {
+        throw new ToolError('WATT_EXPLAIN_BYTES must be an integer from 1 to 4294967295.');
     }
     const result = await inspect('explain', text, {path:'input', lines, question, limit});
     if (result.exitStatus) throw new ToolError(result.stderr.trim() || 'Cannot prepare explanation.');
@@ -144,7 +144,7 @@ async function call(session, name, args, signal) {
             argv.push(option, value);
         }
         await fs.writeFile(join(inspection, path), text);
-        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv], command === 'explain' ? {limit} : {});
+        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv], command === 'explain' ? {limit, maxBuffer:Math.max(8 << 20, limit + 16)} : {});
     }
     try {
         await fs.mkdir(root);
