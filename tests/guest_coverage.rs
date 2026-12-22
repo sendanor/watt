@@ -2027,6 +2027,40 @@ fn editor_source_lines() -> Result<()> {
         for (line, col, expected) in [(0, 0, 1), (1, 1, 3), (1, 2, 7), (1, 9, 9), (3, 0, 10)] {
             assert_eq!(cursor.call(&mut store, (9, line, col))?, expected);
         }
+        let header = driver.get_typed_func::<u32, i32>(&mut store, "header")?;
+        assert_eq!(header.call(&mut store, 8193)?, -1);
+        for (line, expected) in [
+            ("bad", -1),
+            ("bad\n", -1),
+            ("bad key: 1\n", -1),
+            (": 1\n", -1),
+            ("Content-Type: application/json\r\n", 0),
+            ("\n", -1),
+            ("Content-Length: 8388609\n", -1),
+            ("Content-Length: 1 2\n", -1),
+            ("Content-Length: +2\n", -1),
+            ("Content-Length: 0\n", -1),
+            ("CONTENT-length:\t8388608 \r\n", 0),
+            ("Content-Length: 2\n", -1),
+            ("\r\n", 8388608),
+            ("Content-Length: 012\n", 0),
+            ("\n", 12),
+        ] {
+            mem.write(&mut store, 65536, line.as_bytes())?;
+            assert_eq!(
+                header.call(&mut store, line.len() as u32)?,
+                expected,
+                "{line}"
+            );
+        }
+        let reply = driver.get_typed_func::<u32, u32>(&mut store, "reply")?;
+        for size in [0, 7, 8388608, u32::MAX] {
+            let start = reply.call(&mut store, size)? as usize;
+            assert_eq!(
+                &mem.data(&store)[start..65568],
+                format!("Content-Length: {size}\r\n\r\n").as_bytes()
+            );
+        }
         let preview = driver.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
         for (flags, expected) in [
             ((0, 0, 0), 0),

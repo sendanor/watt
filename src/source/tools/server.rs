@@ -324,35 +324,60 @@ fn evaluate(line: &str) -> Result<Value> {
     host::expression::run(&wasm, check_only)
 }
 
+// Bound the entire header before allocating a body, including extension
+// lines. A duplicate length makes the boundary between messages ambiguous.
+fn frame_size(input: &mut impl BufRead) -> Result<Option<usize>> {
+    let mut remaining = 8192;
+    let mut size = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = io::Read::take(&mut *input, remaining).read_line(&mut line)?;
+        if n == 0 && remaining == 8192 {
+            return Ok(None);
+        }
+        ensure!(line.ends_with('\n'), "truncated or oversized LSP header");
+        remaining -= n as u64;
+        let line = line.strip_suffix("\r\n").unwrap_or(&line[..line.len() - 1]);
+        if line.is_empty() {
+            return Ok(Some(size.context("missing Content-Length")?));
+        }
+        let (key, value) = line.split_once(':').context("invalid LSP header")?;
+        ensure!(
+            !key.is_empty() && key.bytes().all(|c| c.is_ascii_graphic()),
+            "invalid header name"
+        );
+        if key.eq_ignore_ascii_case("Content-Length") {
+            ensure!(size.is_none(), "duplicate Content-Length");
+            let digits = value.trim_matches([' ', '\t']);
+            ensure!(
+                digits.bytes().all(|c| c.is_ascii_digit()),
+                "invalid Content-Length"
+            );
+            let n = digits.parse::<usize>()?;
+            ensure!((1..=8 << 20).contains(&n), "invalid message size");
+            size = Some(n);
+        }
+    }
+}
+
 pub(super) fn session(command: &str) -> Result<u8> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut editor = Editor::default();
     let mut line = String::new();
     loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            break;
-        }
         if command == "repl" {
-            if line.trim() == ":quit" {
+            line.clear();
+            if input.read_line(&mut line)? == 0 || line.trim() == ":quit" {
                 break;
             }
             let result = evaluate(line.trim()).unwrap_or_else(host::expression::failure);
             writeln!(output, "{result}")?;
         } else {
-            let mut size = None;
-            while !line.trim().is_empty() {
-                if let Some((key, value)) = line.split_once(':') {
-                    if key.eq_ignore_ascii_case("Content-Length") {
-                        size = Some(value.trim().parse::<usize>()?);
-                    }
-                }
-                line.clear();
-                input.read_line(&mut line)?;
-            }
-            let size = size.context("missing Content-Length")?;
-            ensure!(size <= 8 << 20, "message too large");
+            let Some(size) = frame_size(&mut input)? else {
+                break;
+            };
             let mut data = vec![0; size];
             io::Read::read_exact(&mut input, &mut data)?;
             let req: Value = serde_json::from_slice(&data)?;

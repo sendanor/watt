@@ -6,40 +6,38 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 
 const LIMIT: usize = 8 << 20;
-fn read_frame(input: &mut impl BufRead) -> Result<Option<Value>> {
-    let mut length = None;
-    let mut header = String::new();
-    loop {
-        let start = header.len();
+const WINDOW: usize = 65536;
+const HEADER_LIMIT: usize = 8192;
+
+// The host bounds reads and allocations. The WATT session owns framing,
+// including header syntax, duplicate detection and the pending body size.
+fn read_frame(
+    input: &mut impl BufRead,
+    mut header: impl FnMut(&[u8]) -> Result<i32>,
+) -> Result<Option<Value>> {
+    let mut remaining = HEADER_LIMIT;
+    let mut line = Vec::new();
+    let size = loop {
+        line.clear();
         let n = input
             .by_ref()
-            .take(8192)
-            .read_line(&mut header)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut line)
             .ok()
             .ok_or(fault("invalid LSP header"))?;
-        if n == 0 && start == 0 {
+        if n == 0 && remaining == HEADER_LIMIT {
             return Ok(None);
         }
-        (n > 0 && header.len() <= 8192)
+        (n > 0)
             .then_some(())
             .ok_or(fault("truncated or oversized LSP header"))?;
-        let line = header[start..].trim();
-        if line.is_empty() {
-            break;
+        remaining -= n;
+        match header(&line)? {
+            0 => continue,
+            size if (1..=LIMIT as i32).contains(&size) => break size as usize,
+            _ => return Err(fault("invalid LSP header")),
         }
-        let (key, value) = line.split_once(':').ok_or(fault("invalid LSP header"))?;
-        if key.eq_ignore_ascii_case("Content-Length") {
-            length
-                .is_none()
-                .then_some(())
-                .ok_or(fault("duplicate Content-Length"))?;
-            length = value.trim().parse::<usize>().ok();
-            length.ok_or(fault("invalid Content-Length"))?;
-        }
-    }
-    let size = length
-        .filter(|n| *n <= LIMIT)
-        .ok_or(fault("missing or oversized Content-Length"))?;
+    };
     let mut bytes = vec![0; size];
     input
         .read_exact(&mut bytes)
@@ -403,11 +401,16 @@ pub(super) fn serve(
     let memory = instance
         .get_memory(&mut store, "memory")
         .ok_or(fault("missing LSP memory"))?;
+    let header = instance.get_typed_func::<u32, i32>(&mut store, "header")?;
+    let reply = instance.get_typed_func::<u32, u32>(&mut store, "reply")?;
     let route = instance.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
     let mut docs = BTreeMap::<String, (i64, String)>::new();
-    while let Some(req) = read_frame(&mut input)? {
+    while let Some(req) = read_frame(&mut input, |line| {
+        memory.write(&mut store, WINDOW, line)?;
+        header.call(&mut store, line.len() as u32)
+    })? {
         let method = req["method"].as_str().unwrap_or_default();
         let params = &req["params"];
         let doc = &params["textDocument"];
@@ -569,7 +572,18 @@ pub(super) fn serve(
             _ => error(-32602, "unsupported method"),
         };
         let body = msg.to_string();
-        write!(output, "Content-Length: {}\r\n\r\n{}", body.len(), body)
+        let size = u32::try_from(body.len())
+            .ok()
+            .ok_or(fault("oversized LSP response"))?;
+        let start = reply.call(&mut store, size)? as usize;
+        let prefix = memory
+            .data(&store)
+            .get(start..WINDOW + 32)
+            .filter(|_| start >= WINDOW)
+            .ok_or(fault("invalid LSP response header"))?;
+        output
+            .write_all(prefix)
+            .and_then(|()| output.write_all(body.as_bytes()))
             .and_then(|()| output.flush())
             .ok()
             .ok_or(fault("LSP output failed"))?;

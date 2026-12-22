@@ -4315,6 +4315,15 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);
+  const mixed = frame(requests[2]).replace("Content-Length: ", "cONTENT-Length:\t");
+  assert.deepEqual(parse(await cmd(mixed.repeat(2))), [replies[1], replies[1]]);
+  for (const bad of [
+    "Content-Length: 2\r\nCONTENT-LENGTH: 2\r\n\r\n{}",
+    "Content-Length: 4294967298\n\n{}",
+    "Content-Length: 2\n",
+    "Ignored header\nContent-Length: 2\n\n{}",
+    "X:" + "a".repeat(8192) + "\nContent-Length: 2\n\n{}",
+  ]) assert.ok((await cmd(bad)).error);
   assert.deepEqual(await snapshot(env.DB, owner), before);
   await post({ action: "install", entries: [["lib/math.watt", read("examples/link/lib/math.watt", "utf8")]], revision: 0 }, owner);
   const draft = parse(await cmd(requests.map(frame).join(""), 1));

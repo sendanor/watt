@@ -616,7 +616,18 @@ fn language_server_replays_an_isolated_transcript() {
         candidate::candidate(2, 0, 0, 8)
     };
     assert!(run(&frame(requests.last().unwrap())) < 0);
-    assert!(run("Content-Length: 9\r\n\r\n{}") < 0);
+    for malformed in [
+        "Content-Length: 9\r\n\r\n{}",
+        "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}",
+        "Content-Length: 2\r\n",
+        "Content-Length: 4294967298\n\n{}",
+        "Content-Length: +2\n\n{}",
+        "Content-Length: 2\n\nxx",
+        "Bad header\nContent-Length: 2\n\n{}",
+        &format!("X:{}\nContent-Length: 2\n\n{{}}", "a".repeat(8192)),
+    ] {
+        assert!(run(malformed) < 0);
+    }
     assert_eq!(run(""), 8);
     let missing = serde_json::json!({"method":"textDocument/didOpen","params":{"textDocument":{
         "uri":"file:///home/src/main.watt","version":1,

@@ -81,7 +81,7 @@ Implement `patch`, `tool` and `lsp` over bounded source handles and a host messa
 - [ ] Exercise the same Wasm editing tool on a mounted disk and in Studio. Test denied imports, invalid handles, traps and resource exhaustion. Check disk bytes after every rejection.
 - [ ] Replay editor sessions through both transports. Match initialization, unsaved edits, diagnostics, hover, close, shutdown and exit. Check invalid requests, message framing and isolation between sessions.
 
-The [shared transcript](../tests/lsp.json) exercises saved imports, closed buffers, selector results, malformed edits, nested errors and UTF-16 ranges. The [WATTLE test](../tests/environment.rs) and [Studio test](test.mjs) compare full saved-session replies against the native server after mapping workspace URIs. The diskless session separately checks that closing an import removes its unsaved text. These fixtures do not establish parity for arbitrary editor requests or move JSON-RPC framing into the guest.
+The [shared transcript](../tests/lsp.json) exercises saved imports, closed buffers, selector results, malformed edits, nested errors and UTF-16 ranges. The [WATTLE test](../tests/environment.rs) and [Studio test](test.mjs) compare full saved-session replies against the native server after mapping workspace URIs. The diskless session separately checks that closing an import removes its unsaved text. The [WATT editor](../bootstrap/editor.watt) parses length headers and formats reply headers. The host bounds reads and allocations. JSON decoding, document storage and response assembly still use the shared Rust adapter.
 
 ### 4. Proofs and verification
 

@@ -11,6 +11,8 @@
   (export "finish" (func $finish))
   (export "cursor" (func $cursor))
   (export "preview" (func $preview))
+  (export "header" (func $header))
+  (export "reply" (func $reply))
   (export "route" (func $route))
 
   ;; LSP and field editing use separate instances. The transport copies the
@@ -21,6 +23,92 @@
   (data (i32.const 8192)
     "initialize\00shutdown\00exit\00textDocument/didOpen\00textDocument/didChange\00"
     "textDocument/didClose\00textDocument/documentSymbol\00watt/query\00textDocument/formatting\00textDocument/hover\00watt/patch\00\00")
+
+  ;; In LSP mode the transport lends us one line at 65536, including
+  ;; LF or CRLF. Each session owns its pending length. Only an empty
+  ;; line after exactly one valid Content-Length releases a body.
+  (global $pending (mut i32) (i32.const 0))
+  (data (i32.const 8500) "content-length")
+  (data (i32.const 8520) "Content-Length: ")
+
+  ;; Header values allow horizontal whitespace around the decimal digits.
+  (func $space (param $byte i32) (result i32)
+    (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9))))
+
+  ;; Reject overflow before a subsequent multiply can wrap. The maximum
+  ;; intermediate value is 8388608 * 10 + 9, which fits in an i32.
+  (func $body_size (param $p i32) (param $end i32) (result i32)
+    (local $n i32) (local $byte i32) (local $started i32) (local $trailing i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        (local.set $byte (i32.load8_u (local.get $p)))
+        (if (call $space (local.get $byte))
+          (then (local.set $trailing (local.get $started)))
+          (else
+            (local.set $byte (i32.sub (local.get $byte) (i32.const 48)))
+            (if (i32.or (local.get $trailing) (i32.gt_u (local.get $byte) (i32.const 9)))
+              (then (return (i32.const 0))))
+            (local.set $started (i32.const 1))
+            (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (local.get $byte)))
+            (if (i32.gt_u (local.get $n) (i32.const 8388608)) (then (return (i32.const 0))))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $more)))
+    local.get $n)
+
+  ;; Return zero for another line, a positive byte count for the body,
+  ;; or -1 to end a malformed session. Never read beyond the staged line.
+  (func $header (param $size i32) (result i32)
+    (local $end i32) (local $i i32) (local $byte i32) (local $same i32)
+    (if (i32.ge_u (i32.sub (local.get $size) (i32.const 1)) (i32.const 8192))
+      (then (return (i32.const -1))))
+    (local.set $end (i32.add (i32.const 65535) (local.get $size)))
+    (if (i32.ne (i32.load8_u (local.get $end)) (i32.const 10)) (then (return (i32.const -1))))
+    (if (i32.gt_u (local.get $end) (i32.const 65536))
+      (then
+        (if (i32.eq (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 13))
+          (then (local.set $end (i32.sub (local.get $end) (i32.const 1)))))))
+    (if (i32.eq (local.get $end) (i32.const 65536))
+      (then
+        (local.set $byte (global.get $pending))
+        (global.set $pending (i32.const 0))
+        (return (select (local.get $byte) (i32.const -1) (local.get $byte)))))
+    (local.set $same (i32.const 1))
+    (block $colon
+      (loop $key
+        (if (i32.ge_u (i32.add (i32.const 65536) (local.get $i)) (local.get $end))
+          (then (return (i32.const -1))))
+        (local.set $byte (i32.load8_u offset=65536 (local.get $i)))
+        (br_if $colon (i32.eq (local.get $byte) (i32.const 58)))
+        (if (i32.gt_u (i32.sub (local.get $byte) (i32.const 33)) (i32.const 93))
+          (then (return (i32.const -1))))
+        (if (i32.lt_u (local.get $i) (i32.const 14))
+          (then
+            (if (i32.ne (i32.or (local.get $byte) (i32.const 32)) (i32.load8_u offset=8500 (local.get $i)))
+              (then (local.set $same (i32.const 0))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $key)))
+    (if (i32.eqz (local.get $i)) (then (return (i32.const -1))))
+    (if (i32.and (local.get $same) (i32.eq (local.get $i) (i32.const 14)))
+      (then
+        (if (global.get $pending) (then (return (i32.const -1))))
+        (global.set $pending (call $body_size (i32.add (i32.const 65537) (local.get $i)) (local.get $end)))
+        (if (i32.eqz (global.get $pending)) (then (return (i32.const -1))))))
+    i32.const 0)
+
+  ;; Format the UTF-8 byte count backwards. Return the start of the
+  ;; response header in the shared window ending at 65568 (exclusive).
+  (func $reply (param $size i32) (result i32) (local $p i32)
+    (local.set $p (i32.const 65564))
+    (i32.store (local.get $p) (i32.const 0x0a0d0a0d))
+    (loop $digits
+      (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+      (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $size) (i32.const 10))))
+      (local.set $size (i32.div_u (local.get $size) (i32.const 10)))
+      (br_if $digits (local.get $size)))
+    (local.set $p (i32.sub (local.get $p) (i32.const 16)))
+    (memory.copy (local.get $p) (i32.const 8520) (i32.const 16))
+    local.get $p)
 
   ;; Compare length and bytes so an embedded NUL cannot terminate a method.
   (func $method (param $size i32) (result i32)

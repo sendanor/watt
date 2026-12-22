@@ -609,7 +609,7 @@ fn incomplete_buffers_do_not_break_later_requests() {
         &p,
         "lsp",
         &format!(
-            "Ignored header\r\nContent-Length: {}\r\n\r\n{open}",
+            "X-Ignored: header\r\nContent-Length: {}\r\n\r\n{open}",
             open.len()
         ),
     );

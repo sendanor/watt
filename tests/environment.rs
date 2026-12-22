@@ -4100,10 +4100,29 @@ fn shared_lsp_session_is_ephemeral() {
         "Content-Length: 2\r\n\r\n{",
         "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
         "Content-Length: 99999999\r\n\r\n",
+        "Content-Length: +2\n\n{}",
+        "Ignored header\r\nContent-Length: 2\r\n\r\n{}",
+        "Content-Length : 2\n\n{}",
+        "Content-Length: 0\n\n",
+        "Content-Length: 2\r\n",
+        "X-Type: ignored\n\n{}",
+        "Content-Length: 1 2\n\n",
+        &format!("X: {}\nContent-Length: 2\n\n{{}}", "x".repeat(8192)),
     ] {
         session(&p, &["lsp"], bad, 2);
+        with_input(&p, &["lsp"], bad, 2);
     }
     assert_eq!(before, p.read("dev"));
+
+    let request = frame(&requests[2]).replace("Content-Length: ", "cONTENT-lENGTH:\t");
+    let prefix = format!(
+        "X:{}\n",
+        "a".repeat(8192 - request.find("\r\n\r\n").unwrap() - 7)
+    );
+    let wire = format!("{prefix}{request}{request}");
+    let expected = frame(&out[1]).repeat(2);
+    assert_eq!(session(&p, &["lsp"], &wire, 0), expected);
+    assert_eq!(with_input(&p, &["lsp"], &wire, 0), expected);
 
     // A saved entry may fall back to its saved dependency after didClose.
     // The open entry still overrides its deliberately invalid disk copy.
