@@ -151,7 +151,12 @@ impl Grant {
             self.builtin.as_deref() == Some("explain"),
             "use --ai-command explain for this request"
         );
-        ensure!(prompt.len() <= MAX_INPUT, "explanation request too large");
+        let limit = super::explain_limit()? as usize;
+        ensure!(
+            prompt.len() <= limit,
+            "WATT_EXPLAIN_BYTES: need {} bytes, allowed {limit} bytes",
+            prompt.len()
+        );
         let body;
         let input = if self.provider == "mcp" {
             Self::check_port(port)?;

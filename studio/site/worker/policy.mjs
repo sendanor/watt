@@ -9,13 +9,14 @@ function allowance(env, key, fallback, maximum) {
 
 export function hostPolicy(modules, env) {
   const caseLimit = allowance(env, "WATT_TEST_CASES", 1024, 0xffffffff);
+  const explainLimit = allowance(env, "WATT_EXPLAIN_BYTES", 8192, (4 << 20) - 16);
   const lintLimit = allowance(env, "WATT_LINT_DIAGNOSTICS", 100, 0xffffffff);
   const header = allowance(env, "WATT_LSP_HEADER_BYTES", 8192, 65536);
   const body = allowance(env, "WATT_LSP_BODY_BYTES", 8388608, 8388608);
   return {
     ...modules,
     compiler: { module: modules.compiler, caseLimit },
-    source: { module: modules.source, lintLimit },
+    source: { module: modules.source, lintLimit, explainLimit },
     runtime: { module: modules.runtime, caseLimit, lintLimit, header, body },
   };
 }

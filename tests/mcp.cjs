@@ -490,3 +490,20 @@ test('architecture preview checks paths and reports missing dependencies without
     cli('put',disk,'extra.watt',extra);
     assert.match(await call('architecture',{paths:['extra.watt',lib]},true),/Cannot prepare/);
 });
+
+test('explain enforces the configured UTF-8 prompt budget before charging a call', async t=>{
+    const {disk}=project(t);
+    const open=limit=>client(configuredServer(t,{WATT_EXPLAIN_BYTES:limit},disk,'--allow-ai','echo','--ai-calls','1'));
+    const args={path:lib,question:'λ"\\'.repeat(1500)};
+    const large=await open('16384');
+    const {explanation}=await large.call('explain',args);
+    const bytes=Buffer.byteLength(explanation);
+    assert(bytes>8192);
+    const exact=await open(String(bytes));
+    const message=await exact.call('explain',{...args,question:args.question+'a'},true);
+    assert.match(message,new RegExp(`need at least ${bytes+1} bytes, allowed ${bytes} bytes`));
+    assert(!message.includes('λ'));
+    assert.equal((await exact.call('explain',args)).explanation,explanation);
+    const invalid=await open('4194289');
+    assert.match(await invalid.call('explain',{path:lib},true),/WATT_EXPLAIN_BYTES/);
+});

@@ -443,6 +443,17 @@ pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
         .with_context(|| format!("{key} must be a positive decimal integer"))
 }
 
+// Reserve 16 bytes of the four MiB source tool output arena for the
+// inclusive line range (two seven-digit positions, dash and LF).
+fn explain_limit() -> Result<u32> {
+    let n = allowance("WATT_EXPLAIN_BYTES", 8192)?;
+    ensure!(
+        n <= (4 << 20) - 16,
+        "WATT_EXPLAIN_BYTES requested {n} bytes, maximum 4194288 bytes"
+    );
+    Ok(n as u32)
+}
+
 pub(crate) fn lint_limit() -> Result<u32> {
     u32::try_from(allowance("WATT_LINT_DIAGNOSTICS", 100)?)
         .context("WATT_LINT_DIAGNOSTICS exceeds the unsigned 32-bit diagnostic count")
@@ -688,6 +699,16 @@ fn execute(
             && matches!(ty.content(), wasmtime::ValType::I32)
         {
             setting.set(&mut store, wasmtime::Val::I32(suite::case_limit()? as i32))?;
+        }
+    }
+    if args.first().is_some_and(|arg| arg == "explain") {
+        if let Some(setting) = instance.get_global(&mut store, "watt_explain_bytes") {
+            let ty = setting.ty(&store);
+            if ty.mutability() == wasmtime::Mutability::Var
+                && matches!(ty.content(), wasmtime::ValType::I32)
+            {
+                setting.set(&mut store, wasmtime::Val::I32(explain_limit()? as i32))?;
+            }
         }
     }
     if args.first().is_some_and(|arg| arg == "lint")

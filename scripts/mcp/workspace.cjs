@@ -70,17 +70,23 @@ function diff(before, after) {
 async function explain(config, inspect, text, {lines, question = ''}, signal) {
     if (lines !== undefined && (!lines || lines.includes('\0') || lines.length > 32))
         throw new ToolError('Invalid source line range.');
-    const result = await inspect('explain', text, {path:'input', lines, question});
+    const raw = process.env.WATT_EXPLAIN_BYTES ?? '8192';
+    const limit = Number(raw);
+    if (!/^[0-9]+$/.test(raw) || limit < 1 || limit > (4 << 20) - 16) {
+        throw new ToolError('WATT_EXPLAIN_BYTES must be an integer from 1 to 4194288.');
+    }
+    const result = await inspect('explain', text, {path:'input', lines, question, limit});
     if (result.exitStatus) throw new ToolError(result.stderr.trim() || 'Cannot prepare explanation.');
     const split = result.stdout.indexOf('\n');
     const range = result.stdout.slice(0,split), prompt = result.stdout.slice(split+1);
     const {OPENAI_API_KEY, WATT_OPENAI_API_KEY, WATT_MCP_TOKEN} = process.env;
     const secrets = [OPENAI_API_KEY, WATT_OPENAI_API_KEY, WATT_MCP_TOKEN];
-    // TODO(QA): Make the prompt byte budget configurable across host and guest.
-    // Report size failures separately without disclosing any credential value.
-    if (split < 1 || !prompt || Buffer.byteLength(prompt) > 8192 || secrets.some(s => s && prompt.includes(s))) {
+    if (split < 1 || !prompt || secrets.some(s => s && prompt.includes(s))) {
         throw new ToolError('Select a smaller, nonempty excerpt without credentials.');
     }
+    // Independently bound older inspectors before charging a call.
+    const size = Buffer.byteLength(prompt);
+    if (size > limit) throw new ToolError(`WATT_EXPLAIN_BYTES: need ${size} bytes, allowed ${limit} bytes.`);
     signal.throwIfAborted();
     if (config.calls <= 0) throw new ToolError('Explanation budget exhausted.');
     const settings = ai.configuration(config.provider, process.env);
@@ -102,11 +108,11 @@ async function call(session, name, args, signal) {
     const root = join(temp, 'src');
     // Keep host credentials, stdio and executable lookup outside the guest.
     // The client supplies neither a command nor an option, even for "-x.watt".
-    async function cli(argv, {publish = false, maxBuffer = 8 << 20} = {}) {
+    async function cli(argv, {publish = false, maxBuffer = 8 << 20, limit} = {}) {
         signal.throwIfAborted();
         const result = await execute(watt, argv, {
             cwd: root, signal: publish ? undefined : signal,
-            killSignal: 'SIGKILL', env: {}, maxBuffer,
+            killSignal: 'SIGKILL', env: limit ? {WATT_EXPLAIN_BYTES:String(limit)} : {}, maxBuffer,
         }).catch(error => {
             if (![1, 2].includes(error.code)) throw error;
             return error;
@@ -119,7 +125,7 @@ async function call(session, name, args, signal) {
     const inspection = join(temp, 'inspection');
     const inspector = join(temp, 'source.wasm');
     let ready = false;
-    async function inspect(command, text, {path, symbol, select, lines, question}) {
+    async function inspect(command, text, {path, symbol, select, lines, question, limit}) {
         if (!ready) {
             const bootstrap = join(__dirname, '..', '..', 'bootstrap');
             const build = await cli(['build', '--root', bootstrap, join(bootstrap, 'source.watt'), '-o', inspector]);
@@ -138,7 +144,7 @@ async function call(session, name, args, signal) {
             argv.push(option, value);
         }
         await fs.writeFile(join(inspection, path), text);
-        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv]);
+        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv], command === 'explain' ? {limit} : {});
     }
     try {
         await fs.mkdir(root);

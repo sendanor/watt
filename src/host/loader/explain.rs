@@ -19,6 +19,10 @@ pub(super) fn run(mount: &Mount, grant: Option<&Grant>, args: &[String]) -> Resu
         path.ends_with(".watt") || path.ends_with(".wat"),
         "expected WAT or WATT source"
     );
+    if let Err(error) = crate::host::explain_limit() {
+        eprintln!("explain: {error}");
+        return Ok(2);
+    }
     let revision = mount.disk.revision()?;
     let mut disk = Disk::new(Path::new(""))?;
     disk.insert("source.wasm", crate::host::bundled_source()?)?;

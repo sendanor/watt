@@ -5238,3 +5238,59 @@ fn shared_duplicates_link_only_selected_dependencies() {
     }
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shared_explain_limits_encoded_bytes_before_sending() {
+    let p = workspace("explain-budget", false);
+    put(&p, "long.watt", &"λ".repeat(4200));
+    let before = p.read("dev");
+    let run = |limit: &str, status| {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_EXPLAIN_BYTES", limit)
+            .args([
+                "run",
+                "--shell",
+                "--disk",
+                "dev",
+                "--allow-ai",
+                "echo",
+                "--ai-command",
+                "explain",
+                "shell.wasm",
+                "--",
+                "explain",
+                "long.watt",
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(status), "{error}");
+        if status == 0 {
+            return String::from_utf8(out.stdout).unwrap();
+        }
+        assert!(out.stdout.is_empty());
+        assert!(
+            !error.contains('λ') && !error.contains("backtrace"),
+            "{error}"
+        );
+        assert!(error.contains("WATT_EXPLAIN_BYTES"), "{error}");
+        error
+    };
+    let prompt = run("16384", 0);
+    let bytes = prompt.strip_suffix('\n').unwrap().len();
+    assert!(bytes > 8192);
+    assert_eq!(run(&bytes.to_string(), 0), prompt);
+    let under = bytes - 1;
+    let message = run(&under.to_string(), 2);
+    assert!(
+        message.contains(&format!(
+            "need at least {bytes} bytes, allowed {under} bytes"
+        )),
+        "{message}"
+    );
+    for invalid in ["0", "+1", "4194289"] {
+        run(invalid, 2);
+    }
+    assert_eq!(p.read("dev"), before);
+}

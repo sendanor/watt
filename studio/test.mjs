@@ -4809,3 +4809,23 @@ test("private inline tests point to the test and name only the enclosing functio
   const exported = source.slice(0, -1) + ' (export "rise" (func $rise)))';
   assert(WebAssembly.validate(compile(modules.compiler, { [path]: exported }, path)));
 });
+
+test("explain grants use encoded bytes and remain scoped to one request", async () => {
+  const owner = "explain-grant";
+  const path = "demo.watt";
+  await post({ action: "write_source", path, source: "(module)", revision: 0 }, owner);
+  const sent = [];
+  const send = async text => { sent.push(text); return "Answer"; };
+  const question = 'λ"\\'.repeat(1500);
+  const explain = (limit, extra = "") => author(env.DB, owner, {
+    action: "explain", path, question: question + extra, revision: 1,
+  }, hostPolicy(modules, { WATT_EXPLAIN_BYTES: limit }), send);
+  await explain("16384");
+  const size = Buffer.byteLength(sent[0]);
+  assert(size > 8192);
+  await assert.rejects(explain(String(size), "a"), new RegExp(`need at least ${size+1} bytes, allowed ${size} bytes`));
+  await assert.rejects(explain(undefined), /allowed 8192 bytes/);
+  await explain(String(size));
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.throws(() => hostPolicy(modules, { WATT_EXPLAIN_BYTES: "4194289" }), /WATT_EXPLAIN_BYTES/);
+});

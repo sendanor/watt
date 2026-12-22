@@ -154,6 +154,8 @@ Use `check --root src src/main.watt`, `run src/main.watt --root src` or `build s
 
 The same grant applies to `doc` and `lint` validation. With [`--external FILE`](source-tools.md#resolve-external-declarations-in-watt), the shell resolves the named documentation file separately from compiler imports. Try `doc --root src src/main.watt --json` or `lint src/main.watt --root src --style`. The formatter can preview or check text without resolving imports. With `fmt --write --root src src/main.watt`, the shell validates the staged edit under the selected root before publishing it. A missing or out-of-scope import leaves the original bytes intact.
 
+For `explain`, the host sets the mutable i32 export `watt_explain_bytes` before `_start`. The selector counts the encoded prompt without its line range header. The host checks it again before sending. Neither the grant nor the selected text changes the permissions of child commands.
+
 The source tool exports the mutable i32 global `watt_lint_diagnostics`. Set it before `_start` to supply the [lint display budget](source-tools.md#limit-lint-output). Older custom binaries retain their own behavior. The shell can combine `--style`, `--strict` and `--json`.
 
 For source builds the shell appends `--root DIR` to the five launch arguments in modes 0, 4, 8 and 12. The host consumes the grant before invoking the compiler. It preserves workspace-relative paths in the filtered source snapshot and publishes only the requested output. Modes 4 and 12 keep it temporary. The grant expires at the end of the command.
@@ -396,6 +398,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_TABLE_ELEMENTS` | 10000 | Per Wasmtime table, including growth. Maximum 4294967295 |
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
+| `WATT_EXPLAIN_BYTES` | 8192 | Encoded explanation prompt bytes, 1 to 4,194,288. The 4 MiB output arena reserves 16 bytes for the line range. |
 | `WATT_LINT_DIAGNOSTICS` | 100 | Warnings displayed by lint. Positive unsigned 32-bit grant |
 | `WATT_TEST_CASES` | 1024 | Cases per suite during compilation and execution. Positive unsigned 32-bit grant. The test table grows within available memory |
 

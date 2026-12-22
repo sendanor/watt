@@ -44,7 +44,14 @@ export async function author(db, owner, body, modules, send, model, reserve) {
   if (action === "explain") {
     requireInput(!use.length && suite === undefined, "Explain accepts a single source.");
     const selection = excerpt(modules, read(path), question, lines);
-    const explanation = await ask(modules.ask, selection.prompt, send);
+    // The WATT selector already produced a complete single-line request.
+    // Avoid truncating it through the interactive ask command's line buffer.
+    const size = new TextEncoder().encode(selection.prompt).length;
+    const limit = modules.source.explainLimit ?? 8192;
+    requireInput(size > 0 && size <= limit, `WATT_EXPLAIN_BYTES: need ${size} bytes, allowed ${limit} bytes.`);
+    const answer = await send(selection.prompt);
+    requireInput(new TextEncoder().encode(answer).length <= 32768, "AI response too large.");
+    const explanation = answer.trim();
     const report = { path, revision: String(revision), lines: selection.lines, explanation };
     return { output: body.json === true ? JSON.stringify(report) : explanation };
   }
