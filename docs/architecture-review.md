@@ -19,17 +19,20 @@ or direct call target can match. The comparison preserves load and store
 width, offset, explicit alignment and instruction order. Ordinary host
 imports and memory remain specific to each module.
 
-In WATTLE and Studio, select at least two saved files by relative path without revision pins. The guest skips functions with unsupported instructions or calls through source imports. An empty list means no matches among the code compared. It does not guarantee every function was checked.
+In WATTLE and Studio, select at least two saved files by relative path without revision pins. The guest skips functions with unsupported instructions or unresolved calls. An empty list means no matches among the code compared. It does not guarantee every function was checked.
 
-To compare calls through `import-source`, use the native CLI and select the shared library and
+To compare calls through `import-source`, select the shared library and
 its transitive dependencies alongside the callers.
 
 ```sh
 watt lint --duplicates ui.watt command.watt prices.watt rates.watt --json
 ```
 
-The checker links pure C0 libraries in memory using the selected files
-only. A local name, numeric index or alternate export can identify the
+WATTLE and Studio use the guest compiler to link each caller against
+the selected files. If a caller fails to compile, the report omits its
+functions that depend on source imports. Local functions can still match.
+Re-exports of imported functions are unresolved in this mode. The native
+CLI links pure C0 libraries independently using the selected files only. A local name, numeric index or alternate export can identify the
 same function. The caller must declare a matching inline signature.
 The checker skips calls through missing, cyclic or stateful dependencies
 and cannot equate re-exports through different library entry points.

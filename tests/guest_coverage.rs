@@ -1705,6 +1705,37 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(rows[3]["shape"][4], 4294967295_u32);
             let other = dir.0.join("other.watt");
             let example = dir.0.join("example.watt");
+            // The first import is a re-export without an origin. Only the
+            // second declaration has a binding in the compiler's trailer.
+            let entry = r#"(module (import-source "a.watt" "a" (func $a))
+                (import-source "b.watt" "b" (func $b))
+                (func $caller call $b))"#;
+            let evidence = dir.0.join("example.watt.bound");
+            let second = entry.rfind("(import-source").unwrap() as u32;
+            let mut section = b"\x0cwatt.bind.v1".to_vec();
+            for word in [second, 0, 6] {
+                section.extend(word.to_le_bytes());
+            }
+            section.extend(b"b.watt");
+            section.extend((section.len() as u32 + 4).to_le_bytes());
+            let args = ["duplicates", "example.watt\nother.watt"];
+            for path in [&example, &other] {
+                fs::write(path, entry)?;
+                fs::write(path.with_extension("watt.bound"), &section)?;
+            }
+            let report: serde_json::Value = serde_json::from_slice(&run(&args, "", 0)?)?;
+            assert_eq!(
+                report["groups"][0]["occurrences"].as_array().unwrap().len(),
+                2
+            );
+            for offset in [0, 21, section.len() - 1] {
+                let mut malformed = section.clone();
+                malformed[offset] = 255;
+                fs::write(&evidence, malformed)?;
+                assert!(run(&args, "", 2)?.is_empty());
+            }
+            fs::remove_file(evidence)?;
+            fs::remove_file(other.with_extension("watt.bound"))?;
             let first = "(module (func $a (result i32) (block (result i32) i32.const 5))
                 (func $b (result i32) (block (result i32) i32.const 5))
                 (func $c (result i32) (block (result i32) i32.const 6))

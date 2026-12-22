@@ -310,6 +310,17 @@ argument order. The guest compares full keys within hash buckets and
 orders occurrences by path and byte position. Only the JSON report leaves
 the guest on success. No disk changes are committed.
 
+For selected inputs containing `import-source`, the host requests a
+[bound build](compatibility.md#guest-import-identities) from the guest
+compiler. Only selected sources are visible during linking. The host
+validates each successful module and mounts it as `FILE.bound` in the
+temporary analysis disk. User artifacts and previous builds are excluded.
+The source tool reads the final custom section before parsing each file.
+A matched import contributes `[1, libraryPath, definitionOrdinal]` to the
+call key. This separates shared definitions from module-local slots.
+If linking fails, the source tool skips functions using unresolved calls.
+Generated modules are excluded from the revision and never executed.
+
 The private `index-entry FILE duplicates PIN` mode returns a JSON object with
 `functions` in declaration order and a `skipped` count. Each record contains
 the original `symbol` (or zero-based `#N`), a half-open UTF-8 byte `span`
@@ -337,10 +348,8 @@ unsigned integers, so `offset=0x4` and `offset=4` match.
 
 A scalar alias resolves to its original type. A distinct type contributes
 `[path, declarationByte]` to the signature and to `wrap` or `unwrap`.
-Identically named types in different files remain separate. The index
-does not validate the program or open dependencies. It skips functions
-that call an `import-source` binding until the selected library graph can
-establish the target.
+Identically named types in different files remain separate. The private single-file index has no dependency snapshot and skips
+functions that call an `import-source` binding.
 
 Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
 

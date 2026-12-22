@@ -277,13 +277,16 @@
 
   ;; A query may read an editor buffer from stdin. The caller owns fd 0
   ;; and the supplied path is a display name, never a fallback input.
-  (func $read_source (param $fd i32) (local $n i32)
+  (func $read_source (param $fd i32) (call $read_until (local.get $fd) (i32.const 4259840)))
+
+  ;; Leave one byte of lookahead after the caller's arena.
+  (func $read_until (param $fd i32) (param $limit i32) (local $n i32)
     (loop $read_more
       (i32.store (i32.const 64) (global.get $end))
-      (i32.store (i32.const 68) (i32.sub (i32.const 4259841) (global.get $end)))
+      (i32.store (i32.const 68) (i32.sub (i32.add (local.get $limit) (i32.const 1)) (global.get $end)))
       (call $reject (call $read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)) (i32.const 4400))
       (global.set $end (i32.add (global.get $end) (local.tee $n (i32.load (i32.const 72)))))
-      (call $reject (i32.gt_u (global.get $end) (i32.const 4259840)) (i32.const 4450))
+      (call $reject (i32.gt_u (global.get $end) (local.get $limit)) (i32.const 4450))
       (br_if $read_more (local.get $n)))
     (if (local.get $fd) (then (call $reject (call $close (local.get $fd)) (i32.const 4400)))))
 
@@ -3148,11 +3151,52 @@
     (if (local.get $def) (then (return (i32.load offset=24 (local.get $def)))))
     i32.const 0)
 
-  ;; Each declaration consumes its namespace slot even without a name.
-  ;; Source imports need evidence from the selected dependency graph.
-  ;; Keep their ordinal but mark them unavailable for single-file analysis.
-  ;; One byte per function above the largest possible region table fits
-  ;; below the list extents at 11796480.
+  (data (i32.const 53764) ".bound\00")
+  (data (i32.const 53772) "\0cwatt.bind.v1")
+  (data (i32.const 53786) ",[1,\00")
+  (global $binding_next (mut i32) (i32.const 0))
+  (global $binding_stop (mut i32) (i32.const 0))
+
+  ;; Before scanning, borrow the syntax arena for the validated analysis
+  ;; copy. Keep only the final section's records in the immutable key arena.
+  ;; The host never mounts a user file under this generated suffix.
+  (func $copy_evidence (local $n i32) (local $start i32) (local $saved i32)
+    (global.set $binding_next (i32.const 0))
+    (global.set $binding_stop (i32.const 0))
+    (local.set $n (call $length (global.get $path)))
+    (memory.copy (i32.const 4280000) (global.get $path) (local.get $n))
+    (memory.copy (i32.add (i32.const 4280000) (local.get $n)) (i32.const 53764) (i32.const 6))
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 4280000) (i32.add (local.get $n) (i32.const 6))
+        (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 96)) (then (return)))
+    (local.set $saved (global.get $end))
+    (global.set $end (global.get $output))
+    (call $read_until (i32.load (i32.const 96)) (i32.add (global.get $output) (global.get $capacity)))
+    (local.set $n (i32.load (i32.sub (global.get $end) (i32.const 4))))
+    (call $reject (i32.or (i32.lt_u (local.get $n) (i32.const 17))
+        (i32.gt_u (local.get $n) (i32.sub (global.get $end) (global.get $output)))) (i32.const 4400))
+    (local.set $start (i32.sub (global.get $end) (local.get $n)))
+    (call $reject (i32.eqz (call $equal (local.get $start) (i32.const 53772) (i32.const 13))) (i32.const 4400))
+    (global.set $binding_next (global.get $write_at))
+    (call $raw (i32.add (local.get $start) (i32.const 13)) (i32.sub (local.get $n) (i32.const 17)))
+    (global.set $binding_stop (global.get $write_at))
+    (global.set $end (local.get $saved)))
+
+  ;; Entry imports and binding records are both in source order. A gap
+  ;; means the compiler could not identify this declaration independently.
+  (func $copy_import (param $form i32) (result i32) (local $p i32) (local $left i32) (local $n i32)
+    (local.set $p (global.get $binding_next))
+    (local.set $left (i32.sub (global.get $binding_stop) (local.get $p)))
+    (if (i32.eqz (local.get $left)) (then (return (i32.const 1))))
+    (call $reject (i32.lt_u (local.get $left) (i32.const 12)) (i32.const 4400))
+    (if (i32.ne (i32.load (local.get $p)) (i32.sub (i32.load (local.get $form)) (global.get $input)))
+      (then (return (i32.const 1))))
+    (local.set $n (i32.load offset=8 (local.get $p)))
+    (call $reject (i32.gt_u (local.get $n) (i32.sub (local.get $left) (i32.const 12))) (i32.const 4400))
+    (global.set $binding_next (i32.add (local.get $p) (i32.add (local.get $n) (i32.const 12))))
+    local.get $p)
+
+  ;; One word per function above the region table. Zero means local, one
+  ;; unresolved, and a pointer identifies a checked source import.
   (func $copy_register (param $p i32) (param $source i32)
     (local $name i32) (local $slot i32) (local $bucket i32)
     (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return)))
@@ -3161,7 +3205,7 @@
       (if (call $form (local.get $p) (i32.const 4200))
         (then
           (local.set $slot (global.get $copy_functions))
-          (i32.store8 offset=10551296 (local.get $slot) (local.get $source))
+          (i32.store offset=10551296 (i32.shl (local.get $slot) (i32.const 2)) (local.get $source))
           (global.set $copy_functions (i32.add (local.get $slot) (i32.const 1)))
           (br $record)))
       (if (call $form (local.get $p) (i32.const 53300))
@@ -3198,6 +3242,7 @@
         (local.set $source (call $form (local.get $p) (i32.const 5210)))
         (if (i32.or (local.get $source) (call $form (local.get $p) (i32.const 4290)))
           (then (local.set $item (i32.add (local.get $p) (i32.const 64)))))
+        (if (local.get $source) (then (local.set $source (call $copy_import (local.get $p)))))
         (if (i32.lt_u (local.get $item) (call $after (local.get $p)))
           (then (call $copy_register (local.get $item) (local.get $source))))
         (local.set $p (call $after (local.get $p)))
@@ -3238,7 +3283,17 @@
           (else (local.set $slot (call $index (local.get $operand)))))))
     (if (i32.ge_u (local.get $slot) (local.get $limit)) (then (return (i32.const 0))))
     (if (i32.eq (local.get $kind) (i32.const 4200))
-      (then (if (i32.load8_u offset=10551296 (local.get $slot)) (then (return (i32.const 0))))))
+      (then
+        (local.set $def (i32.load offset=10551296 (i32.shl (local.get $slot) (i32.const 2))))
+        (if (i32.eq (local.get $def) (i32.const 1)) (then (return (i32.const 0))))
+        (if (local.get $def)
+          (then
+            (call $put (i32.const 53786))
+            (call $string (i32.add (local.get $def) (i32.const 12)) (i32.load offset=8 (local.get $def)))
+            (call $put (i32.const 55069))
+            (call $number (i32.load offset=4 (local.get $def)))
+            (call $put (i32.const 55076))
+            (return (i32.const 1))))))
     (call $copy_identity (local.get $slot))
     i32.const 1)
 
@@ -3527,6 +3582,7 @@
       (global.set $copy_globals (i32.const 0))
       (global.set $copy_memories (i32.const 0))
       (global.set $path (i32.load (local.get $p)))
+      (call $copy_evidence)
       (local.set $next (i32.add (local.get $next) (i32.add (i32.const 8) (i32.load (local.get $next)))))
       (local.set $n (i32.load (local.get $next)))
       (local.set $next (i32.add (local.get $next) (i32.const 8)))

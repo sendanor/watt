@@ -31,7 +31,24 @@ export function indexSources(modules, disk, cwd, [, mode, root, selection]) {
   if (mode === "duplicates") {
     if (selection.includes("@") || pins.size !== selection.split("\n").length)
       throw Error("Select distinct source paths without pins.");
-    return tool(modules, snapshot, "source", ["source.wasm", mode, selection], files, []).output;
+    // Keep compiler outputs separate from the immutable selected sources.
+    const analysis = { ...files };
+    for (const [file, text] of Object.entries(files)) {
+      if (!text.includes("import-source")) continue;
+      const args = ["compiler.wasm", "bound", file, "-o", "result.wasm"];
+      let result;
+      try {
+        result = compiler(modules, snapshot, args, files, ["result.wasm"]);
+      } catch (error) {
+        // Unlinked drafts can still contain comparable local functions.
+        if (error instanceof WebAssembly.RuntimeError || !error.message.includes("compiler:")) throw error;
+        continue;
+      }
+      const bytes = result.writes.get("result.wasm");
+      if (!WebAssembly.validate(bytes)) throw Error("Invalid binding module.");
+      analysis[file + ".bound"] = bytes;
+    }
+    return tool(modules, snapshot, "source", ["source.wasm", mode, selection], analysis, []).output;
   }
   const parts = [];
   let size = 0;

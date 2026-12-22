@@ -4764,3 +4764,31 @@ test("the Studio lint command compares only selected saved files in the current 
     assert((await cmd("lint --duplicates first.watt " + second + " --json")).error);
   assert.deepEqual(await act("workspace"), before);
 });
+
+test("duplicate analysis shares only linked functions from the selected snapshot", async () => {
+  const act = (action, params = {}) => post({ action, ...params }, "duplicate-bindings");
+  const caller = name => `(module (import-source "lib.watt" "${name}" (func $get (result i32)))
+    (func $${name} (result i32) call $get i32.const 2 i32.add))`;
+  const entries = [
+    ["pkg/a.watt", caller("price")], ["pkg/b.watt", caller("alias")],
+    ["pkg/c.watt", caller("different")],
+    ["pkg/lib.watt", `(module (import-source "leaf.watt" "value" (func $read (result i32)))
+      (func $f (export "price") (result i32) call $read)
+      (export "alias" (func $f))
+      (func (export "different") (result i32) i32.const 4))`],
+    ["pkg/leaf.watt", '(module (func (export "value") (result i32) i32.const 5))'],
+  ];
+  assert.equal((await act("install", { revision: 0, entries })).revision, 1);
+  const before = await act("workspace");
+  const compare = async extra => {
+    const raw = "lint --duplicates --json a.watt b.watt c.watt lib.watt" + extra;
+    const result = await act("shell", { raw, cwd: "pkg", revision: 1 });
+    assert.equal(result.passed, true, result.error);
+    return JSON.parse(result.output).groups;
+  };
+  assert.deepEqual(await compare(""), []);
+  const groups = await compare(" leaf.watt");
+  assert.deepEqual(groups.map(g => [g.kind, g.occurrences.map(o => o.path)]),
+    [["exact", ["a.watt", "b.watt"]], ["parameterizable", ["leaf.watt", "lib.watt"]]]);
+  assert.deepEqual(await act("workspace"), before);
+});

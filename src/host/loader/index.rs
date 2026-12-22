@@ -48,6 +48,30 @@ fn duplicate_input(disk: &Disk, prefix: &str, selection: &str) -> Result<Disk> {
         ensure!(pin.is_empty(), "expected an unpinned source path");
         input.insert(file, disk.get(&format!("{prefix}{file}"))?.to_vec())?;
     }
+    // A byte prefilter avoids launching a compiler for standalone files.
+    // Only the guest linker interprets imports. Its snapshot contains
+    // selected sources only, even when other libraries exist on disk.
+    let mut snapshot = Disk::new(Path::new(""))?;
+    for file in selection.split('\n') {
+        let bytes = input.get(file)?;
+        if !bytes.windows(13).any(|s| s == b"import-source") {
+            continue;
+        }
+        if snapshot.get("compiler.wasm").is_err() {
+            snapshot.insert("compiler.wasm", disk.get("compiler.wasm")?.to_vec())?;
+            for path in selection.split('\n') {
+                snapshot.insert(path, input.get(path)?.to_vec())?;
+            }
+        }
+        let args = ["compiler.wasm", "bound", file, "-o", "result.wasm"].map(String::from);
+        let output = match compile_private(&snapshot, &args) {
+            Err(error) if error.is::<super::Rejection>() => continue,
+            result => result?,
+        };
+        let bound = output.get("result.wasm")?;
+        super::super::validate(bound)?;
+        input.insert(&format!("{file}.bound"), bound.to_vec())?;
+    }
     Ok(input)
 }
 

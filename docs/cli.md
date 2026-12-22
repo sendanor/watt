@@ -60,7 +60,7 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 
 ## Compare selected files
 
-- `watt lint --duplicates ui.watt command.watt --json` compares selected local files offline. In WATTLE and Studio, use saved paths relative to the current directory. For calls through source imports, use the native CLI and include the shared libraries.
+- `watt lint --duplicates ui.watt command.watt --json` compares selected local files offline. In WATTLE and Studio, use saved paths relative to the current directory. Include shared libraries and their dependencies in the selection to compare imported calls.
 - `watt review --architecture ui.watt command.watt --json` previews selected paths on the local MCP disk. Check the files, omissions and destination before adding `--approve REVISION` to send the selection to the model. The MCP server must grant `--allow-ai openai --allow-architecture`.
 
 See [multi-file review](architecture-review.md) for setup and report formats.

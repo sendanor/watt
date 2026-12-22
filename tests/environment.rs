@@ -5117,3 +5117,44 @@ fn shared_duplicate_report_matches_native() {
     }
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shared_duplicates_link_only_selected_dependencies() {
+    let p = workspace("duplicate-links", false);
+    let left = r#"(module (import-source "lib.watt" "price" (func $get (result i32)))
+        (func $left (result i32) call $get i32.const 2 i32.add))"#;
+    let right = left
+        .replace("price", "alias")
+        .replace("$left", "$right")
+        .replace("call $get", "call 0");
+    let lib = r#"(module (import-source "leaf.watt" "value" (func $read (result i32)))
+        (func $f (export "price") (result i32) call $read)
+        (export "alias" (func $f)))"#;
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    for (file, source) in [
+        ("a.watt", left),
+        ("b.watt", &right),
+        ("lib.watt", lib),
+        ("leaf.watt", leaf),
+    ] {
+        p.put(file, source);
+        put(&p, file, source);
+    }
+    let before = p.read("dev");
+    let mut args = vec![
+        "lint",
+        "--duplicates",
+        "--json",
+        "a.watt",
+        "b.watt",
+        "lib.watt",
+    ];
+    for count in [0, 1] {
+        let parse = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        let report = parse(shell(&p, &args, 0));
+        assert_eq!(report, parse(p.cli(&args, 0)));
+        assert_eq!(report["groups"].as_array().unwrap().len(), count);
+        args.push("leaf.watt");
+    }
+    assert_eq!(p.read("dev"), before);
+}
