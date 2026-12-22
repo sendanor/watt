@@ -667,6 +667,13 @@ fn compiler_source_lines() -> Result<()> {
         r#"(module (func (export "add") (param i32 i32) (result i32) call $missing))"#,
     )?;
     run(linked, &build, 2, Host::Normal)?;
+    run(&" ".repeat(983040), &build, 2, Host::Normal)?;
+    run(
+        &format!("(module (func {}))", "nop ".repeat(131070)),
+        &build,
+        2,
+        Host::Normal,
+    )?;
     report("compiler.watt", SOURCE, &missing, lines.len());
     Ok(())
 }
@@ -1233,6 +1240,14 @@ fn shell_and_tools_source_lines() -> Result<()> {
             let filled = run(&plan, "", 0)?;
             assert!(String::from_utf8_lossy(&filled).contains("@returns {i32} Triple"));
             fs::write(&file, ";; λ\n(module)")?;
+            for message in [
+                "example: compiler: read needs at least 983040 source bytes (limit 983039) near byte 6",
+                "example: compiler: scan needs at least 131070 tokens (limit 131069) near byte 6",
+            ] {
+                let report = run(&["checked-query", "example", message], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                assert_eq!(view["diagnostics"][0]["span"]["start"], 6);
+            }
             let marker = ": compiler: invalid or unsupported source near byte ";
             run(&["checked-query", "example"], "", 2)?;
             run(&["checked-query", "example", ""], "", 0)?;

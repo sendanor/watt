@@ -358,7 +358,7 @@ pub fn typed(
             // Only the bundled compiler writes this diagnostic. The filename
             // can itself contain a copy of the marker, so use the last one.
             let at = message
-                .rsplit_once(": compiler: invalid or unsupported source near byte ")
+                .rsplit_once(" near byte ")
                 .and_then(|(_, n)| n.parse().ok())
                 .unwrap_or_default();
             bail!(crate::source::expand::Located(at, message.into()));
@@ -554,6 +554,7 @@ fn execute(
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
     let status = match start.call(&mut store, ()) {
         Ok(()) => 0,
+        Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),
         Err(error) => match error.downcast_ref::<I32Exit>() {
             Some(code) => u8::try_from(code.0).context("invalid command exit status")?,
             None => return Err(error.context("command trapped")),

@@ -366,6 +366,19 @@ fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
     compile_under(disk, args, "")
 }
 
+// Only an ordinary nonzero compiler exit gets this marker. An actual
+// Wasm trap must retain its execution context across the shell boundary.
+#[derive(Debug)]
+pub(super) struct Rejection(String);
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "candidate failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Rejection {}
+
 fn compile_under(disk: &Disk, args: &[String], prefix: &str) -> Result<Disk> {
     let copy = disk.compiler_snapshot(&args[0], prefix)?;
     let program = args[0].as_ref();
@@ -375,7 +388,7 @@ fn compile_under(disk: &Disk, args: &[String], prefix: &str) -> Result<Disk> {
     if status != 0 {
         let bytes = child.diagnostics.unwrap_or_default();
         let detail = String::from_utf8_lossy(&bytes);
-        bail!("candidate failed: {}", detail.escape_default());
+        bail!(Rejection(detail.trim_end().escape_default().to_string()));
     }
     Ok(child.disk)
 }

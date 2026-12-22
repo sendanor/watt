@@ -210,3 +210,4 @@ const mod = new WebAssembly.Module(read("numbers.wasm"));
 assert.deepEqual(WebAssembly.Module.customSections(mod, "watt.tests.v1"), []);
 JS
 echo "Verified C3 test labels, float bits and trap expectations against C0."
+WATT="$watt" node scripts/check-capacity.mjs

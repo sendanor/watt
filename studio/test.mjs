@@ -158,7 +158,7 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     (
       await post({
         action: "install",
-        entries: [["too.watt", "x".repeat(798 * 1024)]],
+        entries: [["too.watt", "x".repeat(799 * 1024)]],
       })
     ).error,
     "Request too large.",
@@ -750,6 +750,16 @@ test("reject oversized provider replies and require a compiler artifact even on 
     compile(modules.compiler, { [path]: source }, path),
   );
   assert.throws(() => compile(stub, {}, path), /Compiler returned no module/);
+});
+
+test("compiler reports the first source byte and token beyond its shared arenas", () => {
+  const path = "case.watt";
+  const build = text => compile(modules.compiler, { [path]: text }, path);
+  assert.throws(() => build("(module)".padEnd(983040)),
+    /case\.watt: compiler: read needs at least 983040 source bytes \(limit 983039\) near byte 983039/);
+  const program = "(module (distinct $T i32) (func $fill " + "nop ".repeat(131058) + "))";
+  assert.throws(() => build(program),
+    /case\.watt: compiler: scan needs at least 131070 tokens \(limit 131069\) near byte 524271/);
 });
 
 test("each inline case starts with a fresh mutable global", async () => {
@@ -3725,11 +3735,11 @@ test("compiled tools and workspace bytes have independent limits and commit toge
     /Toolset exceeds/,
   );
   await assert.rejects(
-    save({ ...before, files: { ...files, "over.watt": "x".repeat(6 * 1024) } }),
+    save({ ...before, files: { ...files, "over.watt": "x".repeat(7 * 1024) } }),
     /Disk limit/,
   );
   await assert.rejects(
-    save({ ...before, artifacts: { "big.wasm": "A".repeat(71 * 1024) } }),
+    save({ ...before, artifacts: { "big.wasm": "A".repeat(72 * 1024) } }),
     /Disk limit/,
   );
   assert.deepEqual(await snapshot(env.DB, owner), before);
