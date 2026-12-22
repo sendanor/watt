@@ -19,7 +19,7 @@ Both commands read one file with the WATT source tool. They do not compile the p
 
 ### Style findings
 
-- `MISSING_DOC` asks for a comment immediately above a function. Describe the behavior, units, ownership or failure conditions that a caller needs to know.
+- `MISSING_DOC` requires a description in the adjacent comment group above a function or its generic wrapper. Empty comments and task lines do not count as descriptions. A blank physical line breaks the group. Describe the behavior, units, ownership or failure conditions that a caller needs to know.
 - `NO_INLINE_TEST` flags a function with an inline export or a generic function that declares a result and lacks an inline test or property. Check separate suites before adding a duplicate test. Standalone export declarations and external suites are outside this rule.
 - `UNUSED_LOCAL` points to a named local without a `local.get`, `local.set` or `local.tee` reference in its function. The checker counts decimal and hexadecimal indices after all parameters and preceding unnamed locals. Type aliases and generic type parameters can start an unnamed group.
 - `REDUNDANT_ADD_ZERO` identifies the flat sequence `i32.const 0 i32.add` inside a body, including nested blocks.

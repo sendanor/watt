@@ -785,15 +785,21 @@
   (global $symbol (mut i32) (i32.const 0))
 
   ;; Save comments separately so a source query never mistakes one for
-  ;; an instruction or an operand. Style-only checks use scanner flags.
+  ;; an instruction or an operand. Style checks reuse one comment slot
+  ;; while scanning. Only prose on an adjacent outer line counts.
   (func $remember (param $start i32) (local $p i32)
-    (if (global.get $style) (then (return)))
     (local.set $p (global.get $comments))
     (call $reject (i32.ge_u (local.get $p) (i32.const 9568256)) (i32.const 4450))
-    (if (i32.eqz (global.get $pending)) (then (global.set $pending (local.get $p))))
     (i32.store (local.get $p) (local.get $start))
     (i32.store offset=4 (local.get $p) (global.get $cursor))
     (i32.store offset=8 (local.get $p) (global.get $token_line))
+    (if (global.get $style)
+      (then
+        (if (global.get $newline)
+          (then (call $lines (local.get $p)))
+          (else (global.set $documented (i32.const 0))))
+        (return)))
+    (if (i32.eqz (global.get $pending)) (then (global.set $pending (local.get $p))))
     (global.set $comments (call $next (local.get $p)))
     (i32.store offset=12 (global.get $pending) (global.get $comments)))
 
@@ -1205,6 +1211,10 @@
     (if (i32.or (call $matches (local.get $start) (local.get $p) (i32.const 5405))
         (call $matches (local.get $start) (local.get $p) (i32.const 5417)))
       (then (local.set $tag (i32.const 5405))))
+    (if (global.get $style)
+      (then
+        (if (i32.eqz (local.get $tag)) (then (global.set $documented (i32.const 1))))
+        (return)))
     (if (i32.eqz (local.get $tag)) (then (return)))
     (global.set $tag_end (local.get $p))
     (loop $colons
@@ -1254,7 +1264,8 @@
   ;; ordinary prose, including copyright and licensing annotations.
   (func $doc_line (param $start i32) (param $end i32)
     (local $key i32) (local $param i32) (local $returns i32) (local $value i32) (local $name_end i32)
-    (if (i32.eq (global.get $pass) (i32.const 2)) (then (call $task (local.get $start) (local.get $end)) (return)))
+    (if (i32.or (global.get $style) (i32.eq (global.get $pass) (i32.const 2)))
+      (then (call $task (local.get $start) (local.get $end)) (return)))
     (if (i32.ge_u (global.get $warnings) (i32.const 100)) (then (return)))
     (local.set $key (call $until (local.get $start) (local.get $end) (i32.const 0)))
     (local.set $param (call $matches (local.get $start) (local.get $key) (i32.const 5300)))
@@ -1432,9 +1443,9 @@
               (then (local.set $shift (call $flat (local.get $start)))))))))
     (if (global.get $format) (then (call $emit (local.get $start) (local.get $kind) (local.get $shift))))
     (if (i32.ne (local.get $kind) (i32.const 59))
-      (then (global.set $head (i32.eq (local.get $kind) (i32.const 40)))))
-    (global.set $documented (i32.and (i32.eq (local.get $kind) (i32.const 59))
-        (i32.and (global.get $newline) (i32.gt_u (i32.sub (global.get $cursor) (local.get $start)) (i32.const 2)))))
+      (then
+        (global.set $head (i32.eq (local.get $kind) (i32.const 40)))
+        (global.set $documented (i32.const 0))))
     (global.set $previous (local.get $kind))
     (global.set $newline (i32.const 0)))
 

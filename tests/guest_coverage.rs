@@ -1688,6 +1688,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 run(&["review", "example"], "", 2)?;
             }
             let code = r#"(module
+;; Return the input unchanged.
 (; Parent (; nested ;) ;)
 (generic $id (param $T scalar)
   (func $id (param $x $T) (result $T)
@@ -2000,6 +2001,9 @@ i32.add))"#
             }
             fs::write(&file, "(interface $A)\n(test-suite $T (target $A))")?;
             run(&["fmt", "example", "--check"], "", 0)?;
+            fs::write(&file, "(module ;; trailing\r\n  ;; TODO: describe\r\n  (func $a)\r\n  (; Prose. ;)\r\n  ;;\r\n  (func $b))")?;
+            let style = run(&["lint", "example", "--style", "--strict"], "", 1)?;
+            assert_eq!(String::from_utf8(style)?.matches("MISSING_DOC").count(), 1);
             fs::write(&file, format!("(module {})", "(func)".repeat(101)))?;
             let report = run(&["lint", "example", "--style"], "", 0)?;
             assert_eq!(String::from_utf8(report)?.lines().count(), 100);
