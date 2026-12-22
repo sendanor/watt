@@ -57,3 +57,5 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 - `disk snapshot` returns JSON with a string `revision` and an array `files` of relative path and source text pairs. It includes WAT and WATT source. Keep snapshots private.
 - Exit 0 means success. Exit 1 indicates a negative result such as a formatting difference, failed test or missed coverage limit. Exit 2 indicates incorrect usage, setup or execution failure. WASI returns the command's own status.
 - Pass arguments to a guest after `--`. For example, `watt run --shell --disk my-disk shell.wasm -- --help` prints the guest shell's help.
+
+See the [proposed multi-file review](architecture-review.md) for planned duplicate detection and architecture checks.
