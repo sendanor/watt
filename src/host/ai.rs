@@ -186,6 +186,8 @@ impl Grant {
         Ok(Some(self.send(prompt)?))
     }
 
+    // TODO: Give explain replies a host setting independent of the guest ABI.
+    // Report the byte counts without trapping or exposing the rejected reply.
     fn send(&self, input: &str) -> Result<String> {
         let reply = request(&self.provider, input, "explain")?;
         ensure!(reply.len() <= MAX_OUTPUT, "AI response too large");
