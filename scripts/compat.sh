@@ -8,6 +8,8 @@ mkdir -p target
 watt_testdir target/compat.XXXXXXXX
 work=$watt_tmp
 cp examples/compat/* examples/types/* bootstrap/compiler.watt "$work/"
+WATT="$watt" node tests/duplicates-qa.cjs
+WATT="$watt" node tests/review-qa.cjs
 node scripts/scalars.cjs > "$work/scalars.wat"
 echo "Reference assembler: WABT $(wat2wasm --version)"
 guest() {

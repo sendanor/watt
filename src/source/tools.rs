@@ -9,6 +9,7 @@ use std::path::Path;
 use std::{fs, io};
 
 mod doc;
+mod duplicates;
 mod edit;
 mod server;
 mod tool;
@@ -409,6 +410,9 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
 
 // TODO(portability): Reimplement doc, lint, fmt, query, review, patch and expand as WATT commands over a shared source tree. Port the tool ABI and LSP transport to bounded guest handles.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
+    if command == "lint" && flag(&mut args, "--duplicates") {
+        return duplicates::run(args);
+    }
     if matches!(command, "lsp" | "repl") {
         ensure!(args.is_empty(), "unexpected session arguments");
         return server::session(command);

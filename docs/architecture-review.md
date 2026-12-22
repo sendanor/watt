@@ -1,6 +1,6 @@
 # Multi-file review
 
-Offline duplicate detection is planned. Existing `watt review FILE` inspects local test
+The native CLI supports both commands. Existing `watt review FILE` inspects local test
 contracts. Ordinary lint, builds and tests never contact a model.
 
 ## Find repeated code offline
@@ -8,6 +8,8 @@ contracts. Ordinary lint, builds and tests never contact a model.
 ```sh
 watt lint --duplicates ui.watt command.watt --json
 ```
+
+The current comparison handles scalar functions and outer folded blocks, loops and conditionals. It skips functions with unsupported instructions, calls, module state, inherited signatures or nominal types. It can miss equivalent code written in different syntactic forms. A match is a review candidate. Check the units and intent before sharing an implementation.
 
 Return a deterministic revision and a list of groups. Each group has a
 `kind` of `exact` or `parameterizable`, a `unit` of `function` or `block`,
