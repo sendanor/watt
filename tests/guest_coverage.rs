@@ -2209,29 +2209,50 @@ fn editor_source_lines() -> Result<()> {
         ] {
             assert_eq!(preview.call(&mut store, flags)?, expected);
         }
-        let route = driver.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
-        for (method, flags, slot, expected) in [
-            ("initialize", 1, 0, 1),
-            ("initialized", 0, 0, 0),
-            ("unknown", 1, 0, -5),
-            ("exit", 0, 0, -1),
-            ("textDocument/didOpen", 2, 0, 4),
-            ("textDocument/didOpen", 5, 0, -4),
-            ("textDocument/didChange", 5, active, -3),
-            ("textDocument/didChange", 5, 0, -3),
-            ("textDocument/didClose", 0, 0, 6),
-            ("watt/query", 1, active, 8),
-            ("unknown", 1, active, -6),
-            ("shutdown", 1, 0, 2),
-            ("initialize", 1, 0, -2),
-            ("exit", 0, 0, 3),
+        let change = driver.get_typed_func::<(u32, u32), i32>(&mut store, "change")?;
+        mem.write(&mut store, 65536, &vec![2; 65536])?;
+        assert_eq!(change.call(&mut store, (0, 65536))?, 65536);
+        assert_eq!(change.call(&mut store, (65536, 1))?, 65537);
+        mem.write(&mut store, 65536, &[2, 3, 2])?;
+        assert_eq!(change.call(&mut store, (0, 3))?, -1);
+        assert!(change.call(&mut store, (0, 65537)).is_err());
+        assert!(change.call(&mut store, (8388609, 1)).is_err());
+        let request =
+            driver.get_typed_func::<(u32, u32, u32, i64, i32), i32>(&mut store, "request")?;
+        mem.write(&mut store, 65536, b"textDocument/didChange")?;
+        assert_eq!(request.call(&mut store, (22, 11, active, 4, 1))?, -3);
+        for (method, flags, slot, selected, expected) in [
+            ("initialize", 1, 0, 0, 1),
+            ("initialized", 0, 0, 0, 0),
+            ("unknown", 1, 0, 0, -5),
+            ("", 65, 0, 0, -7),
+            ("exit", 0, 0, 0, -1),
+            ("textDocument/didOpen", 6, 0, 0, 4),
+            ("textDocument/didOpen", 5, 0, 0, -8),
+            ("textDocument/didOpen", 3, 0, 0, -9),
+            ("textDocument/didChange", 11, active, 1, 5),
+            ("textDocument/didChange", 11, 0, 1, -3),
+            ("textDocument/didChange", 3, active, 0, -10),
+            ("textDocument/didChange", 11, active, 0, -11),
+            ("textDocument/didChange", 11, active, -1, -4),
+            ("textDocument/didChange", 10, active, -1, 0),
+            ("textDocument/hover", 1, active, 0, -12),
+            ("textDocument/hover", 17, active, 0, -13),
+            ("textDocument/hover", 49, active, 0, 10),
+            ("textDocument/didClose", 0, 0, 0, 6),
+            ("watt/query", 1, active, 0, 8),
+            ("unknown", 1, active, 0, -6),
+            ("shutdown", 1, 0, 0, 2),
+            ("initialize", 1, 0, 0, -2),
+            ("exit", 0, 0, 0, 3),
         ] {
             mem.write(&mut store, 65536, method.as_bytes())?;
             assert_eq!(
-                route.call(&mut store, (method.len() as u32, flags, slot, 2))?,
+                request.call(&mut store, (method.len() as u32, flags, slot, 5, selected))?,
                 expected
             );
         }
+
         close.call(&mut store, active)?;
         assert!(cursor.call(&mut store, (active, 0, 0)).is_err());
         assert!(position.call(&mut store, (active, 0)).is_err());

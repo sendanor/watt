@@ -4118,6 +4118,18 @@ fn shared_lsp_session_is_ephemeral() {
         out[77]["params"]["diagnostics"][0]["relatedInformation"][0]["location"]["uri"],
         "untitled:related\u{1}\"λ"
     );
+    for (reply, expected) in out[78..85].iter().zip([
+        "missing method",
+        "missing version",
+        "missing text",
+        "missing changes",
+        "empty changes",
+        "missing version",
+        "expected a full document",
+    ]) {
+        assert_eq!(reply["error"]["message"], expected);
+    }
+    assert_eq!(out[86]["result"][0]["name"], "winner");
     let related = &out[29]["params"]["diagnostics"][0]["relatedInformation"][0]["location"];
     assert_eq!(related["uri"], "untitled:preview", "{:?}", out[29]);
     assert_eq!(related["range"]["start"]["character"], 8);
@@ -4159,6 +4171,26 @@ fn shared_lsp_session_is_ephemeral() {
     let expected = frame(&out[1]).repeat(2);
     assert_eq!(session(&p, &["lsp"], &wire, 0), expected);
     assert_eq!(with_input(&p, &["lsp"], &wire, 0), expected);
+
+    // A bad entry after the first page must not consume the version.
+    // Retry the same version with a valid final replacement.
+    let mut wire = frame(&serde_json::json!({"method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":"untitled:pages","text":"(module)","version":1}}}));
+    let page = r#"{"text":""},"#.repeat(65536);
+    for last in [r#"{"text":false}"#, r#"{"text":"(module (func $last))"}"#] {
+        let body = format!(
+            r#"{{"id":1,"method":"textDocument/didChange","params":{{"textDocument":{{"uri":"untitled:pages","version":2}},"contentChanges":[{page}{last}]}}}}"#
+        );
+        wire.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    }
+    wire.push_str(&frame(
+        &serde_json::json!({"id":2,"method":"textDocument/documentSymbol",
+        "params":{"textDocument":{"uri":"untitled:pages"}}}),
+    ));
+    let pages = parse(session(&p, &["lsp"], &wire, 0));
+    assert_eq!(pages, parse(with_input(&p, &["lsp"], &wire, 0)));
+    assert_eq!(pages[1]["error"]["message"], "expected a full document");
+    assert_eq!(pages[3]["result"][0]["name"], "last");
 
     // The UTF-8 sequence for λ crosses the transfer page. A different
     // suffix must not resolve to the handle that matched the first page.

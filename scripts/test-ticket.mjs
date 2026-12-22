@@ -60,6 +60,15 @@ for (const guest of [left, right]) {
   const reply = JSON.parse(fragments[0] + '"closed"' + fragments[1] + "7" + fragments[2]);
   assert.deepEqual(reply, { id: 7, jsonrpc: "2.0", error: { code: -32600, message: "closed" } });
 }
+// A full first page cannot hide a malformed edit in the following page.
+leftBytes.fill(2, 65536, 131072);
+assert.equal(left.change(0, 65536), 65536);
+leftBytes[65536] = 3;
+assert.equal(left.change(65536, 2), -1);
+assert.equal(right.change(0, 0), 0);
+const openSize = rightBytes.write("textDocument/didOpen", 65536);
+assert.equal(right.request(openSize, 5, 0, 0n, 0), -8);
+assert.equal(right.request(openSize, 7, 0, 1n, 0), 4);
 const prefix = left.reserve(0, 3, 5, 1n);
 const peer = right.reserve(0, 3, 5, 1n);
 assert.equal(prefix, peer);

@@ -461,7 +461,23 @@ pub(super) fn serve(
     let reply = instance.get_typed_func::<u32, u32>(&mut store, "reply")?;
     let reserve = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "reserve")?;
     let close = instance.get_typed_func::<u32, ()>(&mut store, "close")?;
-    let route = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
+    let request =
+        instance.get_typed_func::<(u32, u32, u32, i64, i32), i32>(&mut store, "request")?;
+    let change = instance.get_typed_func::<(u32, u32), i32>(&mut store, "change")?;
+    // The guest owns the projection. Keep the table local so subsequent
+    // calls can borrow the guest memory for staging without aliasing it.
+    let mut schema = [0; 512];
+    memory.read(&store, 11008, &mut schema)?;
+    let paths = std::str::from_utf8(&schema)
+        .ok()
+        .ok_or(fault("invalid editor schema"))?;
+    let mut fields = paths.split_terminator('\0');
+    let paths: [&str; 12] = std::array::from_fn(|_| fields.next().unwrap_or_default());
+    paths
+        .iter()
+        .all(|path| path.starts_with('/'))
+        .then_some(())
+        .ok_or(fault("missing editor pointer"))?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
     let item =
@@ -534,25 +550,38 @@ pub(super) fn serve(
         memory.write(&mut store, WINDOW, line)?;
         header.call(&mut store, line.len() as u32)
     })? {
-        let method = req["method"].as_str().unwrap_or_default();
-        let params = &req["params"];
-        let doc = &params["textDocument"];
-        let uri = doc["uri"].as_str().unwrap_or_default();
-        let id = &req["id"];
+        let field = |key: usize| req.pointer(paths[key]).unwrap_or(&Value::Null);
+        let id = field(0);
+        let method = field(1).as_str();
+        let uri = field(2).as_str().unwrap_or_default();
         let slot = find(&mut store, uri)?;
-        let version = doc["version"].as_i64();
-        let changes = params["contentChanges"].as_array();
-        let replacement = changes
-            .filter(|list| {
-                list.iter()
-                    .all(|c| c["range"].is_null() && c["text"].is_string())
-            })
-            .and_then(|list| list.last())
-            .and_then(|item| item["text"].as_str());
-        let open = doc["text"].as_str();
+        let version = field(3).as_i64();
+        let open = field(4).as_str();
+        let changes = field(5).as_array();
+        let line = field(6).as_u64();
+        let column = field(7).as_u64();
         let flags = u32::from(!id.is_null())
-            | (u32::from(version.is_some() && open.is_some()) << 1)
-            | (u32::from(version.is_some() && replacement.is_some()) << 2);
+            | (u32::from(version.is_some()) << 1)
+            | (u32::from(open.is_some()) << 2)
+            | (u32::from(changes.is_some()) << 3)
+            | (u32::from(line.is_some()) << 4)
+            | (u32::from(column.is_some()) << 5)
+            | (u32::from(method.is_none()) << 6);
+        let method = method.unwrap_or_default();
+        let mut selected = 0;
+        if let Some(list) = changes {
+            for (page, chunk) in list.chunks(WINDOW).enumerate() {
+                let shapes = &mut memory.data_mut(&mut store)[WINDOW..WINDOW + chunk.len()];
+                for (shape, entry) in shapes.iter_mut().zip(chunk) {
+                    *shape = u8::from(!entry[&paths[10][1..]].is_null())
+                        | (u8::from(entry[&paths[11][1..]].is_string()) << 1);
+                }
+                selected = change.call(&mut store, ((page * WINDOW) as u32, chunk.len() as u32))?;
+                if selected < 0 {
+                    break;
+                }
+            }
+        }
         (method.len() <= 65536)
             .then_some(())
             .ok_or(fault("oversized method"))?;
@@ -562,19 +591,16 @@ pub(super) fn serve(
             flags,
             slot,
             version.unwrap_or_default(),
+            selected,
         );
         let path = source_path(uri);
         scope.path = path.unwrap_or("buffer.watt").to_owned();
-        let op = route.call(&mut store, fields)?;
+        let op = request.call(&mut store, fields)?;
         let result = |value: Value| (false, id.to_string(), value.to_string());
         let error = |message: &str| (true, id.to_string(), json!(message).to_string());
         let (failed, key, payload) = match op {
             0 => continue,
             -1 | 3 => return Ok(u32::from(op < 0)),
-            -2 => error("Server shut down"),
-            -3 => error("stale document version"),
-            -4 => error("expected a full document"),
-            -5 => error("document not open"),
             1 => (false, id.to_string(), String::new()),
             2 => result(Value::Null),
             4..=6 => {
@@ -584,8 +610,14 @@ pub(super) fn serve(
                     }
                     "[]".to_owned()
                 } else {
-                    let text =
-                        if op == 4 { open } else { replacement }.ok_or(fault("missing text"))?;
+                    let text = if op == 4 {
+                        open
+                    } else {
+                        changes
+                            .and_then(|list| list.get(selected.wrapping_sub(1) as usize))
+                            .and_then(|entry| entry[&paths[11][1..]].as_str())
+                    }
+                    .ok_or(fault("missing text"))?;
                     let update = (
                         slot,
                         uri.len() as u32,
@@ -625,7 +657,7 @@ pub(super) fn serve(
                 let text = document(memory.data(&store), slot)?.to_owned();
                 let text = text.as_str();
                 let mut read = |key: &str| load(&mut store, key);
-                let patch = &params["patch"];
+                let patch = field(8);
                 let proposal = scope.preview(text, patch, path.map(|_| &mut read as Documents));
                 let stale = proposal.is_err() && scope.stale_patch(text, patch);
                 let compiled = proposal.as_ref().is_ok_and(|(_, valid)| *valid);
@@ -642,23 +674,16 @@ pub(super) fn serve(
                 }
             }
             10 => {
-                let pos = &params["position"];
-                match (pos["line"].as_u64(), pos["character"].as_u64()) {
-                    (Some(line), Some(col)) => {
-                        let coords = (
-                            slot,
-                            u32::try_from(line).unwrap_or(u32::MAX),
-                            u32::try_from(col).unwrap_or(u32::MAX),
-                        );
-                        let offset = cursor.call(&mut store, coords)?;
-                        let text = document(memory.data(&store), slot)?;
-                        match hover(&mut scope, text, offset) {
-                            Ok(value) => result(value),
-                            Err(_) => error(scope.source_error(text, "invalid source")),
-                        }
-                    }
-                    (None, _) => error("missing line"),
-                    _ => error("missing character"),
+                let coords = (
+                    slot,
+                    line.unwrap_or_default().min(u32::MAX as u64) as u32,
+                    column.unwrap_or_default().min(u32::MAX as u64) as u32,
+                );
+                let offset = cursor.call(&mut store, coords)?;
+                let text = document(memory.data(&store), slot)?;
+                match hover(&mut scope, text, offset) {
+                    Ok(value) => result(value),
+                    Err(_) => error(scope.source_error(text, "invalid source")),
                 }
             }
             7..=9 => {
@@ -680,11 +705,7 @@ pub(super) fn serve(
                         Err(_) => error(scope.source_error(text, "invalid source")),
                     }
                 } else {
-                    let selector = if op == 8 {
-                        params["select"].as_str()
-                    } else {
-                        None
-                    };
+                    let selector = if op == 8 { field(9).as_str() } else { None };
                     let text = text.to_owned();
                     let text = text.as_str();
                     let mut read = |key: &str| load(&mut store, key);
@@ -725,7 +746,19 @@ pub(super) fn serve(
                     }
                 }
             }
-            _ => error("unsupported method"),
+            _ => {
+                (-13..=-2)
+                    .contains(&op)
+                    .then_some(())
+                    .ok_or(fault("invalid editor operation"))?;
+                let offset = 11520 + 32 * (-op - 2) as usize;
+                let bytes = &memory.data(&store)[offset..offset + 32];
+                let message = std::ffi::CStr::from_bytes_until_nul(bytes)
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .ok_or(fault("invalid editor error"))?;
+                error(message)
+            }
         };
         // Stream the guest's literals and the two encoded values separately.
         // A single value can be much larger than the transfer page.

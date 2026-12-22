@@ -19,7 +19,8 @@
   (export "lookup" (func $lookup))
   (export "reserve" (func $reserve))
   (export "close" (func $close))
-  (export "route" (func $route))
+  (export "request" (func $request))
+  (export "change" (func $change))
 
   ;; LSP and field editing use separate instances. The transport copies the
   ;; method or URI chunk to 65536 and keeps no document index.
@@ -437,36 +438,87 @@
     (global.set $used (local.get $next))
     local.get $slot)
 
-  ;; Flags describe request ID, versioned open text and versioned changes.
-  ;; The operation selects the required payload. Only active records can
-  ;; provide a previous version for stale edit detection.
-  (func $route (param $size i32) (param $flags i32) (param $slot i32) (param $new i64) (result i32)
-    (local $op i32) (local $request i32)
+  ;; JSON pointers in ABI order. The first ten select message fields.
+  ;; The final pair selects fields relative to each change object.
+  (data (i32.const 11008)
+    "/id\00/method\00/params/textDocument/uri\00/params/textDocument/version\00"
+    "/params/textDocument/text\00/params/contentChanges\00/params/position/line\00"
+    "/params/position/character\00/params/patch\00/params/select\00/range\00/text\00")
+
+  ;; Negative request statuses -2 through -13 index 32-byte records.
+  (data (i32.const 11520) "Server shut down\00")
+  (data (i32.const 11552) "stale document version\00")
+  (data (i32.const 11584) "expected a full document\00")
+  (data (i32.const 11616) "document not open\00")
+  (data (i32.const 11648) "unsupported method\00")
+  (data (i32.const 11680) "missing method\00")
+  (data (i32.const 11712) "missing version\00")
+  (data (i32.const 11744) "missing text\00")
+  (data (i32.const 11776) "missing changes\00")
+  (data (i32.const 11808) "empty changes\00")
+  (data (i32.const 11840) "missing line\00")
+  (data (i32.const 11872) "missing character\00")
+
+  ;; Inspect a page of change shapes, one byte each. Bit 0 marks a
+  ;; non-null range and bit 1 a string value. Reject the entire batch
+  ;; on any partial edit. Otherwise the final full replacement wins.
+  (func $change (param $offset i32) (param $count i32) (result i32) (local $i i32)
+    (call $require (i32.le_u (local.get $count) (i32.const 65536)))
+    (call $require (i32.le_u (local.get $offset) (i32.const 8388608)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
+        (if (i32.ne (i32.load8_u offset=65536 (local.get $i)) (i32.const 2))
+          (then (return (i32.const -1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more)))
+    (i32.add (local.get $offset) (local.get $count)))
+
+  ;; Rejected notifications have no response and cannot mutate a buffer.
+  (func $reject_request (param $id i32) (param $status i32) (result i32)
+    (select (local.get $status) (i32.const 0) (local.get $id)))
+
+  ;; Flags report raw JSON types. Check version before edit shape and
+  ;; document presence before cursor fields, as in the native server.
+  (func $request (param $size i32) (param $flags i32) (param $slot i32) (param $new i64) (param $selected i32) (result i32)
+    (local $op i32) (local $id i32)
     (local.set $op (call $method (local.get $size)))
-    (local.set $request (i32.and (local.get $flags) (i32.const 1)))
+    (local.set $id (i32.and (local.get $flags) (i32.const 1)))
     (if (i32.eq (local.get $op) (i32.const 3))
       (then (return (select (i32.const 3) (i32.const -1) (global.get $shutdown)))))
     (if (global.get $shutdown)
-      (then (return (select (i32.const -2) (i32.const 0) (local.get $request)))))
+      (then (return (call $reject_request (local.get $id) (i32.const -2)))))
+    (if (i32.and (local.get $flags) (i32.const 64))
+      (then (return (call $reject_request (local.get $id) (i32.const -7)))))
     (if (i32.eq (local.get $op) (i32.const 2)) (then (global.set $shutdown (i32.const 1))))
-    (if (i32.eq (local.get $op) (i32.const 5))
+    (if (i32.le_u (i32.sub (local.get $op) (i32.const 4)) (i32.const 1))
       (then
+        (if (i32.eqz (i32.and (local.get $flags) (i32.const 2)))
+          (then (return (call $reject_request (local.get $id) (i32.const -8)))))
+        (if (i32.eq (local.get $op) (i32.const 4))
+          (then (return (select (i32.const 4) (call $reject_request (local.get $id) (i32.const -9))
+                (i32.and (local.get $flags) (i32.const 4))))))
         (if (i32.eqz (call $active (local.get $slot)))
-          (then (return (select (i32.const -3) (i32.const 0) (local.get $request)))))
+          (then (return (call $reject_request (local.get $id) (i32.const -3)))))
         (if (i64.le_s (local.get $new) (i64.load offset=16 (local.get $slot)))
-          (then (return (select (i32.const -3) (i32.const 0) (local.get $request)))))))
-    (if (i32.or (i32.eq (local.get $op) (i32.const 4)) (i32.eq (local.get $op) (i32.const 5)))
-      (then (return (select (local.get $op) (select (i32.const -4) (i32.const 0) (local.get $request))
-            (i32.and (local.get $flags)
-              (select (i32.const 2) (i32.const 4) (i32.eq (local.get $op) (i32.const 4))))))))
+          (then (return (call $reject_request (local.get $id) (i32.const -3)))))
+        (if (i32.eqz (i32.and (local.get $flags) (i32.const 8)))
+          (then (return (call $reject_request (local.get $id) (i32.const -10)))))
+        (if (i32.eqz (local.get $selected))
+          (then (return (call $reject_request (local.get $id) (i32.const -11)))))
+        (if (i32.lt_s (local.get $selected) (i32.const 0))
+          (then (return (call $reject_request (local.get $id) (i32.const -4)))))
+        (return (i32.const 5))))
     (if (i32.eq (local.get $op) (i32.const 6)) (then (return (local.get $op))))
-    (if (i32.eqz (local.get $request)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $id)) (then (return (i32.const 0))))
     (if (i32.le_u (i32.sub (local.get $op) (i32.const 1)) (i32.const 1)) (then (return (local.get $op))))
     (if (i32.eqz (call $active (local.get $slot))) (then (return (i32.const -5))))
+    (if (i32.eq (local.get $op) (i32.const 10))
+      (then
+        (if (i32.eqz (i32.and (local.get $flags) (i32.const 16))) (then (return (i32.const -12))))
+        (if (i32.eqz (i32.and (local.get $flags) (i32.const 32))) (then (return (i32.const -13))))))
     (select (local.get $op) (i32.const -6) (local.get $op)))
 
-  ;; Only a checked proposal can leave the session. A failed planner can
-  ;; signal stale input, but its private stderr must never reach the client.
   ;; The host supplies booleans and maps negative results to JSON-RPC errors.
   (func $preview (param $planned i32) (param $stale i32) (param $compiled i32) (result i32)
     (if (local.get $stale) (then (return (i32.const -1))))
