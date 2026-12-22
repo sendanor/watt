@@ -1263,16 +1263,22 @@
     (i32.add (local.get $base) (i32.mul (local.get $i) (i32.const 8))))
   ;; Search the bounded name table for a matching identifier.
   (func $find (param $base i32) (param $count i32) (param $t i32) (result i32)
-    (local $s i32)
+    (local $s i32) (local $p i32) (local $n i32) (local $text i32)
+    ;; Repeated misses dominate duplicate checks in large modules. Keep
+    ;; the search key fixed and step backwards by one eight-byte slot.
+    ;; Reverse order is required for labels that shadow an outer block.
+    (local.set $n (call $size (local.get $t)))
+    (local.set $text (i32.load (local.get $t)))
+    (local.set $p (call $slot (local.get $base) (local.get $count)))
     (block $done
       (loop $more
-        (br_if $done (i32.eqz (local.get $count)))
-        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
-        (local.set $s (i32.load (call $slot (local.get $base) (local.get $count))))
-        (if (i32.eq (call $size (local.get $s)) (call $size (local.get $t)))
+        (br_if $done (i32.eq (local.get $p) (local.get $base)))
+        (local.set $p (i32.sub (local.get $p) (i32.const 8)))
+        (local.set $s (i32.load (local.get $p)))
+        (if (i32.eq (call $size (local.get $s)) (local.get $n))
           (then
-            (if (call $equal (i32.load (local.get $s)) (i32.load (local.get $t)) (call $size (local.get $t)))
-              (then (return (local.get $count))))))
+            (if (call $equal (i32.load (local.get $s)) (local.get $text) (local.get $n))
+              (then (return (i32.shr_u (i32.sub (local.get $p) (local.get $base)) (i32.const 3)))))))
         (br $more)))
     i32.const -1)
   ;; Record a declaration and guard against duplicate identifiers.

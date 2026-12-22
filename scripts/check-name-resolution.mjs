@@ -184,6 +184,14 @@ function exerciseLocations() {
       const bytes = compile(label, guest, `locations-${target}.wasm`, reference, mixedSum)
       reference ??= bytes
     }
+    // Keep headroom for larger units. Before hoisting the lookup key,
+    // both layouts ran out of fuel at this lower compiler allowance.
+    const bounded = spawnSync(watt, ["build", "case.watt", "-o", "bounded.wasm"], {
+      cwd: work, timeout: 60000, env: { ...process.env, WATT_COMPILER_FUEL: "480000000" },
+    })
+    if (bounded.error) throw bounded.error
+    assert.equal(bounded.status, 0, bounded.stderr.toString())
+    assert.deepEqual(readFileSync(join(work, "bounded.wasm")), reference)
     // A build that skips test metadata must not mask a broken --cases path.
     const label = `locations/${target}/cases`
     try {
