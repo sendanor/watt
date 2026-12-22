@@ -627,6 +627,8 @@ fn inspect(
         std::io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
         bytes
     } else {
+        // TODO: Report a missing lint input as an ordinary file error. The
+        // checked JSON path currently adds a shell trap and Wasm backtrace.
         mount.disk.get(&path)?.to_vec()
     };
     let mut view = Disk::new(std::path::Path::new(""))?;

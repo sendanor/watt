@@ -5013,3 +5013,70 @@ fn lint_json_preserves_invalid_source_and_exit_status() {
         }
     }
 }
+
+#[test]
+fn lint_json_missing_input_is_not_a_command_trap() {
+    let p = workspace("lint-missing-json", false);
+    for options in [&["--json"][..], &["--format", "json"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args([
+                "run",
+                "--shell",
+                "--disk",
+                "dev",
+                "shell.wasm",
+                "--",
+                "lint",
+                "missing.watt",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{log}");
+        assert!(out.stdout.is_empty());
+        assert!(log.contains("missing.watt"), "{log}");
+        assert!(
+            !log.contains("command trapped") && !log.contains("wasm backtrace"),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn lint_json_keeps_the_same_warnings_on_compiler_rejection() {
+    let p = workspace("lint-mixed-invalid", false);
+    let source = "(module
+  ;; @param bad Unknown parameter.
+  (func $id (param $x i32) (result i32)
+    (local $unused i32)
+    local.get $x i32.const 0 i32.add)
+  (func $bad (result i32) f32.const 0))";
+    p.put("mixed.watt", source);
+    put(&p, "mixed.watt", source);
+    // Compare warnings independently of the compiler-specific failure span.
+    let warnings = |guest: bool, limit: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0).env("WATT_LINT_DIAGNOSTICS", limit);
+        if guest {
+            cmd.args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"]);
+        }
+        let out = cmd.args(["lint", "mixed.watt", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut items = report["diagnostics"].as_array().unwrap().clone();
+        let count = items.len();
+        items.retain(|d| d["code"] != "INVALID_SOURCE");
+        assert_eq!(items.len() + 1, count);
+        assert_eq!(items[0]["code"], "UNKNOWN_DOC_PARAM");
+        (items, report["omitted"].as_u64().unwrap_or(0))
+    };
+    for limit in ["100", "1"] {
+        assert_eq!(
+            warnings(true, limit),
+            warnings(false, limit),
+            "limit {limit}"
+        );
+    }
+}

@@ -563,6 +563,9 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             if let Some(p) = external {
                 doc::merge(&mut view, &p)?;
             }
+            // TODO: Align body warnings with the checked WATTLE snapshot
+            // when a different function fails validation. The visible list
+            // and omitted count should agree across hosts.
             match check(&text) {
                 Ok(_) if command == "lint" => view.lint(&tree),
                 Err(e) => view.compile_error(&text, &e),
