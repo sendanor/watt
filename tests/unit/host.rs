@@ -39,7 +39,8 @@ fn file_adapter_fails_closed_without_memory_or_mount() -> Result<()> {
                 ai: None,
                 wasi: wasmtime_wasi::WasiCtxBuilder::new().build_p1(),
                 limits: limits().unwrap(),
-                mount: mounted.then(|| Mount::new(Disk::new(std::path::Path::new("unused")))),
+                mount: mounted
+                    .then(|| Mount::new(Disk::new(std::path::Path::new("unused")).unwrap())),
             },
         );
         store.set_fuel(1000)?;

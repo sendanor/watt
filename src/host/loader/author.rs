@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
 
 fn source(args: &[&str], files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
-    let mut disk = Disk::new(Path::new(""));
+    let mut disk = Disk::new(Path::new(""))?;
     disk.insert("source.wasm", bundled_source()?)?;
     for (name, bytes) in files {
         disk.insert(name, bytes.to_vec())?;
@@ -54,7 +54,7 @@ pub(super) fn run(mount: &mut Mount, grant: Option<&Grant>, args: &[String]) -> 
         optimize || !(mount.disk.exists(&path) || mount.disk.is_dir(&path)),
         "choose a new output file"
     );
-    let mut disk = Disk::new(Path::new(""));
+    let mut disk = Disk::new(Path::new(""))?;
     disk.insert("compiler.wasm", bundled_compiler()?)?;
     let mut parts = Vec::new();
     let mut select = |name: &str, pin: &str| -> Result<()> {

@@ -229,7 +229,7 @@ pub fn isolated(text: &str) -> Result<()> {
     let mut linker = Linker::default();
     match linker.compile(Path::new(file), true, Some(text)) {
         Err(err) if err.is::<source::Typed>() => {
-            let mut disk = crate::disk::Disk::new(Path::new(""));
+            let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
             let mut build = crate::host::typed(
                 disk,
@@ -272,7 +272,7 @@ fn typed_disk<'a>(
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<(crate::disk::Disk, &'a str, bool)> {
-    let mut disk = crate::disk::Disk::new(Path::new(""));
+    let mut disk = crate::disk::Disk::new(Path::new(""))?;
     let mut pending = vec![entry.to_path_buf()];
     let mut tests = false;
     while let Some(file) = pending.pop() {

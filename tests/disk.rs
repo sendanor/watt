@@ -556,3 +556,158 @@ fn disk_create_portability_vectors() {
         }
     }
 }
+
+#[test]
+fn disk_host_quotas_bound_reopen_preview_and_publication() {
+    let p = Project::new("disk-grants");
+    p.put("three", "abc");
+    p.put("four", "abcd");
+    p.put("one", "z");
+    let run = |args: &[&str], overrides: &[(&str, &str)], code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .arg("disk")
+            .args(args)
+            .env("WATT_DISK_FILES", "2")
+            .env("WATT_DISK_DIRECTORIES", "1")
+            .env("WATT_DISK_FILE_BYTES", "3")
+            .env("WATT_DISK_BYTES", "4")
+            .envs(overrides.iter().copied())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {log}");
+        if code == 0 {
+            out.stdout
+        } else {
+            out.stderr
+        }
+    };
+    for disk in ["image", "tree"] {
+        let create = if disk == "tree" {
+            vec!["create", "--dir", disk]
+        } else {
+            vec!["create", disk]
+        };
+        run(&create, &[], 0);
+        run(&["put", disk, "a/b", "three"], &[], 0);
+        let before = run(&["snapshot", disk], &[], 0);
+        for (path, file, setting) in [
+            ("a/b", "four", "WATT_DISK_FILE_BYTES"),
+            ("c", "three", "WATT_DISK_BYTES"),
+            ("a/new/file", "one", "WATT_DISK_DIRECTORIES"),
+        ] {
+            for preview in [true, false] {
+                let mut args = vec!["put", disk, path, file];
+                if preview {
+                    args.push("--dry-run");
+                }
+                let log = run(&args, &[], 2);
+                assert!(String::from_utf8_lossy(&log).contains(setting), "{log:?}");
+                assert_eq!(run(&["snapshot", disk], &[], 0), before);
+            }
+        }
+        run(&["put", disk, "c", "one"], &[], 0);
+        let full = run(&["snapshot", disk], &[], 0);
+        run(&["put", disk, "d", "one"], &[], 2);
+        for (key, value) in [
+            ("WATT_DISK_FILES", "1"),
+            ("WATT_DISK_BYTES", "3"),
+            ("WATT_DISK_FILE_BYTES", "2"),
+        ] {
+            let log = run(&["list", disk], &[(key, value)], 2);
+            assert!(String::from_utf8_lossy(&log).contains(key));
+            assert_eq!(run(&["snapshot", disk], &[], 0), full);
+        }
+        run(&["put", disk, "a/b", "one"], &[], 0);
+        run(&["put", disk, "c", "three"], &[], 0);
+        assert_eq!(run(&["cat", disk, "c"], &[], 0), b"abc");
+        let extra = [
+            ("WATT_DISK_DIRECTORIES", "2"),
+            ("WATT_DISK_FILES", "3"),
+            ("WATT_DISK_BYTES", "5"),
+        ];
+        run(&["put", disk, "a/new/file", "one"], &extra, 0);
+        run(&["list", disk], &extra[1..], 2);
+        assert_eq!(run(&["cat", disk, "a/new/file"], &extra, 0), b"z");
+    }
+    for (key, value) in [
+        ("WATT_DISK_BYTES", "0"),
+        ("WATT_DISK_BYTES", "18446744073709551615"),
+        ("WATT_DISK_FILES", "4294967296"),
+        ("WATT_DISK_DIRECTORIES", "-1"),
+        ("WATT_DISK_FILE_BYTES", "1.5"),
+    ] {
+        assert!(
+            String::from_utf8_lossy(&run(&["create", "invalid"], &[(key, value)], 2)).contains(key)
+        );
+        assert!(!p.0.join("invalid").exists());
+    }
+}
+
+#[test]
+fn larger_disk_grants_round_trip_on_both_backends() {
+    let p = Project::new("disk-expanded");
+    let size = (4 << 20) + 1;
+    fs::write(p.0.join("large"), vec![42; size]).unwrap();
+    for disk in ["image", "tree"] {
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .arg("disk")
+                .args(args)
+                .env("WATT_DISK_FILE_BYTES", size.to_string())
+                .env("WATT_DISK_BYTES", (size * 4).to_string())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        if disk == "image" {
+            run(&["create", disk, "large"]);
+        } else {
+            run(&["create", "--dir", disk, "large"]);
+        }
+        for name in ["a", "b", "c"] {
+            run(&["put", disk, name, "large"]);
+        }
+        assert_eq!(run(&["cat", disk, "c"]), p.read("large"));
+        p.cli(&["disk", "list", disk], 2);
+        assert_eq!(run(&["cat", disk, "large"]), p.read("large"));
+    }
+}
+
+#[test]
+fn disk_wasi_total_grant_checks_growth_after_truncation() {
+    for directory in [false, true] {
+        let p = Project::new(if directory {
+            "directory-growth"
+        } else {
+            "image-growth"
+        });
+        p.put("file", "x");
+        if directory {
+            p.cli(&["disk", "create", "--dir", "dev", "file"], 0);
+        } else {
+            p.cli(&["disk", "create", "dev", "file"], 0);
+        }
+        writer(&p, "");
+        for (limit, status, expected) in [(2, 2, "x"), (3, 0, "new")] {
+            let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .env(
+                    "WATT_DISK_BYTES",
+                    (p.read("writer.wasm").len() + limit).to_string(),
+                )
+                .args(["run", "--wasi", "--disk", "dev", "writer.wasm"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status), "{out:?}");
+            assert_eq!(p.cli(&["disk", "cat", "dev", "file"], 0), expected);
+        }
+    }
+}

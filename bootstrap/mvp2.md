@@ -261,9 +261,24 @@ The image is a deterministic sorted snapshot. `disk put` creates or replaces one
 | Optional directory table | ASCII `DIRS`, little-endian u32 count, then a little-endian u16 path byte count and relative UTF-8 bytes for each explicitly created directory. Omitted when empty. |
 | Trailer | SHA-256 of all preceding bytes for corruption detection. Anyone with write access can replace the checksum. |
 
-Older images remain readable. Hosts predating the directory table reject images containing it. File paths still imply their parents. The image supports 1,024 explicit directories. The directory backend can scan 1,024 directories.
+Older images remain readable. Hosts predating the directory table reject images containing it. File paths still imply their parents. Both backends count distinct directories, including parents implied by file paths. The root is free.
 
-Both backends use relative, case-sensitive UTF-8 paths up to 512 bytes. Empty components, `.`, `..`, control characters, backslashes and colons are invalid in stored names. Files cannot be parents. Limits are 1,024 files, 4 MiB per file and 16 MiB of file contents in total.
+Both backends use relative, case-sensitive UTF-8 paths up to 512 bytes. Empty components, `.`, `..`, control characters, backslashes and colons are invalid in stored names. Files cannot be parents. The host checks these limits before committing an image or directory batch.
+
+### Disk budgets
+
+The native CLI and WATTLE use the following host environment settings for each disk, including temporary compiler workspaces. Use positive decimal integers.
+
+| Setting | Default | Scope |
+| --- | ---: | --- |
+| `WATT_DISK_FILES` | 1024 | File count |
+| `WATT_DISK_DIRECTORIES` | 1024 | Directory count |
+| `WATT_DISK_FILE_BYTES` | 4194304 | Single file payload |
+| `WATT_DISK_BYTES` | 16777216 | Combined file payloads |
+
+For example, set `export WATT_DISK_FILE_BYTES=8388608 WATT_DISK_BYTES=33554432` in the host shell to allow 8 MiB per file and 32 MiB total. Keep these settings for subsequent commands. Reopening an oversized disk fails without discarding data. Restore a sufficient grant to read it or resume a committed directory journal. A failed preview never stages a change.
+
+The on-disk u32 fields bound counts and individual file lengths. The combined data plus maximum metadata must fit in the host address space. The journal has its own metadata allowance derived from the entry counts. Changing settings leaves the format and revisions unchanged. Studio has separate service quotas.
 
 ## Host contract
 

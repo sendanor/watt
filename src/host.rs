@@ -314,7 +314,7 @@ fn bundled_compiler() -> Result<Vec<u8>> {
 // The source tool sees only this snapshot. No host paths or provider
 // grants are available, and no guest writes are published.
 pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Result<u8> {
-    let mut disk = Disk::new(Path::new(""));
+    let mut disk = Disk::new(Path::new(""))?;
     let path = "source.wasm";
     disk.insert(path, bundled_source()?)?;
     let name = if crate::disk::valid(file) && !disk.exists(file) && !disk.conflicts(file) {

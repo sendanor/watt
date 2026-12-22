@@ -44,7 +44,7 @@ impl Scope {
         code: &[u8],
         files: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<String> {
-        let mut disk = Disk::new(std::path::Path::new(""));
+        let mut disk = Disk::new(std::path::Path::new(""))?;
         disk.insert(&self.path, code.to_vec())?;
         for (path, data) in files {
             disk.insert(&path, data)?;
@@ -73,7 +73,7 @@ impl Scope {
     }
 
     fn invoke(&mut self, verb: &str, extra: &[&str], patch: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut input = Disk::new(std::path::Path::new(""));
+        let mut input = Disk::new(std::path::Path::new(""))?;
         input.insert(&self.path, self.text.clone())?;
         if let Some(data) = patch {
             input.insert("change.patch.json", data.to_vec())?;

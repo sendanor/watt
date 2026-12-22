@@ -162,7 +162,7 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
         ("repl", [_]) => {} // UI mode notification. The guest owns stdin.
         ("eval", [operation, source]) if operation == "doc" => {
             let program = std::path::Path::new("source.wasm");
-            let mut input = Disk::new(std::path::Path::new(""));
+            let mut input = Disk::new(std::path::Path::new(""))?;
             input.insert("source.wasm", disk.get("source.wasm")?.to_vec())?;
             input.insert("repl", source.as_bytes().to_vec())?;
             let args = ["repl", "repl"].map(String::from);
@@ -201,7 +201,7 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
 // Only the compiler and a single scratch file exist on this ephemeral disk.
 // No writes or inherited provider credentials can cross the boundary.
 fn expression(disk: &Disk, source: &str, check: bool) -> Result<serde_json::Value> {
-    let mut input = Disk::new(std::path::Path::new(""));
+    let mut input = Disk::new(std::path::Path::new(""))?;
     input.insert("compiler.wasm", disk.get("compiler.wasm")?.to_vec())?;
     input.insert("expr.watt", source.as_bytes().to_vec())?;
     let args = ["compiler.wasm", "build", "expr.watt", "-o", "result.wasm"].map(String::from);
@@ -410,7 +410,7 @@ fn mounted_copy(parent: &mut Disk, root: &str, source: &str, args: &[String]) ->
     let bytes = parent.get(source)?;
     let old = disk.get(target).ok();
     let same = old == Some(bytes);
-    let mut stage = Disk::new(std::path::Path::new(""));
+    let mut stage = Disk::new(std::path::Path::new(""))?;
     // A flat temporary input must never shadow the requested path.
     let input = if target.starts_with("input") {
         "source"
@@ -500,7 +500,7 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         "invalid patch request"
     );
     let source = mount.disk.get("source.wasm")?;
-    let mut input = Disk::new(std::path::Path::new(""));
+    let mut input = Disk::new(std::path::Path::new(""))?;
     input.insert(&path, disk.get(&path)?.to_vec())?;
     let data = disk.get(&request)?;
     let (request, bytes) = if args[1] == "tool" {
@@ -526,7 +526,7 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         .position(|&b| b == b'\n')
         .context("missing patch candidate")?;
     let candidate: String = serde_json::from_slice(&record[..end])?;
-    let mut view = Disk::new(std::path::Path::new(""));
+    let mut view = Disk::new(std::path::Path::new(""))?;
     view.insert(&path, candidate.as_bytes().to_vec())?;
     let (status, prepared) = source_record(
         Workspace::Scoped(view, source, None),
@@ -563,7 +563,7 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
         "expected WATT or WAT source"
     );
     let prefix = source_prefix(mount, &path, root)?;
-    let mut view = Disk::new(std::path::Path::new(""));
+    let mut view = Disk::new(std::path::Path::new(""))?;
     view.insert(&path, mount.disk.get(&path)?.to_vec())?;
     view.insert("source.wasm", mount.disk.get("source.wasm")?.to_vec())?;
     let (status, report) = record(view.clone(), &[verb.into(), path.clone()])?;
@@ -629,7 +629,7 @@ fn inspect(
     } else {
         mount.disk.get(&path)?.to_vec()
     };
-    let mut view = Disk::new(std::path::Path::new(""));
+    let mut view = Disk::new(std::path::Path::new(""))?;
     view.insert(&path, bytes.clone())?;
     // A new draft has no established workspace. Do not copy any saved
     // dependency into its compilation, even if the draft names a root.
@@ -730,7 +730,7 @@ fn prepare_imports(
                 continue;
             }
             ensure!(seen.len() <= 64, "query source limit exceeded");
-            let mut view = Disk::new(std::path::Path::new(""));
+            let mut view = Disk::new(std::path::Path::new(""))?;
             view.insert(&path, disk.get(&path)?.to_vec())?;
             let workspace = Workspace::Scoped(view, source, None);
             let request = ["dependency-input".into(), path.clone()];
@@ -763,7 +763,7 @@ fn check_prepared(
     bytes: Vec<u8>,
     edges: Vec<String>,
 ) -> Result<String> {
-    let mut copy = Disk::new(std::path::Path::new(""));
+    let mut copy = Disk::new(std::path::Path::new(""))?;
     if let Some(disk) = sources {
         for name in disk.sources(prefix) {
             let path = format!("{prefix}{name}");

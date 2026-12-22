@@ -101,7 +101,7 @@ const TOPICS: &[Topic] = &[
         "SOURCE|MODULE.wasm [--invoke NAME] [--iterations N] [--pprof FILE]\n               [--no-sampling] [--report FILE] [--json] [--root DIR]",
         "Runs main once by default. --no-sampling keeps instruction counters.", "examples/measure/profile.watt --pprof target/profile.pb"),
     ("disk", "Manage an image or a directory-backed workspace.", "COMMAND [ARGS...]",
-        "create     Initialize a new disk\nlist       Show paths under /home\ncat        Read a file as bytes\nput        Preview or save a file\nsnapshot   Read source and the disk revision as JSON\n\nUse watt disk COMMAND --help for details.", "list my-disk"),
+        "create     Initialize a new disk\nlist       Show paths under /home\ncat        Read a file as bytes\nput        Preview or save a file\nsnapshot   Read source and the disk revision as JSON\n\nHost quotas: WATT_DISK_FILES, WATT_DISK_DIRECTORIES,\nWATT_DISK_FILE_BYTES and WATT_DISK_BYTES.\nUse watt disk COMMAND --help for details.", "list my-disk"),
     ("disk create", "Initialize a new disk.", "[--dir] DISK [HOST_FILE...]",
         "The default is an image. --dir stores ordinary files under DISK/files/.\nFiles are imported by basename. Choose a new disk path.", "--dir my-disk examples/hello.wat"),
     ("disk list", "List guest paths in name order.", "DISK [--json]",

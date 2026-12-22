@@ -10,17 +10,96 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8] = b"WATTDISK\x01";
-// TODO: Allow host quotas for entry count, file size and total data.
-// Keep image decoding and directory writes consistent, including growth
-// checks when reopening an existing disk under a smaller quota.
 const MAX_FILES: usize = 1024;
 pub const MAX_PATH: usize = 512;
 const MAX_FILE: usize = 4 << 20;
 const MAX_DATA: usize = 16 << 20;
-const MAX_IMAGE: usize = MAGIC.len() + 12 + MAX_FILES * (8 + 2 * MAX_PATH) + MAX_DATA + 32;
+// Counts and individual file lengths are u32 fields in the image.
+// Host settings never travel in snapshots, revisions or guest arguments.
+#[derive(Clone, Copy)]
+struct Quotas {
+    files: usize,
+    dirs: usize,
+    file: usize,
+    data: usize,
+    image: usize,
+}
+
+impl Quotas {
+    fn load() -> Result<Self> {
+        let field = |key, default| -> Result<usize> {
+            let value = crate::host::allowance(key, default as u64)?;
+            ensure!(
+                value <= u32::MAX as u64,
+                "{key} exceeds the u32 disk format"
+            );
+            Ok(value as usize)
+        };
+        let files = field("WATT_DISK_FILES", MAX_FILES)?;
+        let dirs = field("WATT_DISK_DIRECTORIES", MAX_FILES)?;
+        let file = field("WATT_DISK_FILE_BYTES", MAX_FILE)?;
+        let data = crate::host::allowance("WATT_DISK_BYTES", MAX_DATA as u64)?;
+        // Include all metadata and checksum bytes. Use wide arithmetic
+        // before conversion so a huge grant cannot wrap the read bound.
+        let overhead = (MAGIC.len() + 12 + 32) as u128
+            + files as u128 * (6 + MAX_PATH) as u128
+            + dirs as u128 * (2 + MAX_PATH) as u128;
+        let image = overhead + data as u128;
+        ensure!(
+            image < isize::MAX as u128,
+            "WATT_DISK_BYTES and disk metadata exceed host address space"
+        );
+        Ok(Self {
+            files,
+            dirs,
+            file,
+            data: data as usize,
+            image: image as usize,
+        })
+    }
+
+    fn check_files(self, count: usize) -> Result<()> {
+        ensure!(
+            count <= self.files,
+            "disk entry limit exceeded: too many files ({count}) (WATT_DISK_FILES limit {})",
+            self.files
+        );
+        Ok(())
+    }
+
+    fn check_dirs(self, count: usize) -> Result<()> {
+        ensure!(
+            count <= self.dirs,
+            "too many directories: {count} (WATT_DISK_DIRECTORIES limit {})",
+            self.dirs
+        );
+        Ok(())
+    }
+
+    fn check_bytes(self, size: usize, total: usize) -> Result<()> {
+        ensure!(
+            size <= self.file,
+            "disk quota exceeded: {size} bytes (WATT_DISK_FILE_BYTES limit {})",
+            self.file
+        );
+        ensure!(
+            total <= self.data,
+            "disk quota exceeded: {total} bytes (WATT_DISK_BYTES limit {})",
+            self.data
+        );
+        Ok(())
+    }
+
+    fn read_file(self, path: &Path) -> Result<Vec<u8>> {
+        let size = usize::try_from(fs::metadata(path)?.len())?;
+        self.check_bytes(size, size)?;
+        read_limited(path, self.file.min(self.data))
+    }
+}
 
 #[derive(Clone)]
 pub struct Disk {
+    quotas: Quotas,
     path: PathBuf,
     original: Option<[u8; 32]>,
     directory: bool,
@@ -61,8 +140,9 @@ fn u32_field(input: &mut &[u8]) -> Result<usize> {
 }
 
 impl Disk {
-    pub(crate) fn new(path: &Path) -> Self {
-        Self {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            quotas: Quotas::load()?,
             path: path.into(),
             original: None,
             directory: false,
@@ -70,14 +150,14 @@ impl Disk {
             dirs: BTreeSet::new(),
             used: 0,
             dirty: true,
-        }
+        })
     }
 
     pub fn open(path: &Path) -> Result<Self> {
         if path.is_dir() {
             return directory::open(path);
         }
-        Self::from_image(path, &read_limited(path, MAX_IMAGE)?)
+        Self::from_image(path, &read_limited(path, Quotas::load()?.image)?)
     }
 
     // Only the parent disk can supply a mount. Never interpret a guest
@@ -98,7 +178,7 @@ impl Disk {
     pub(crate) fn subtree(&self, base: &str) -> Result<Self> {
         ensure!(self.is_dir(base), "directory not found");
         let prefix = format!("{base}/");
-        let mut disk = Self::new(Path::new(""));
+        let mut disk = Self::new(Path::new(""))?;
         disk.directory = true;
         for (path, data) in &self.files {
             if let Some(name) = path.strip_prefix(&prefix) {
@@ -143,7 +223,7 @@ impl Disk {
     }
 
     fn from_image(path: &Path, bytes: &[u8]) -> Result<Self> {
-        let mut disk = Self::new(path);
+        let mut disk = Self::new(path)?;
         let end = bytes
             .len()
             .checked_sub(32)
@@ -159,7 +239,7 @@ impl Disk {
             "unsupported disk format"
         );
         let count = u32_field(&mut input)?;
-        ensure!(count <= MAX_FILES, "too many disk entries");
+        disk.quotas.check_files(count)?;
         for _ in 0..count {
             let n = u16::from_le_bytes(take(&mut input, 2)?.try_into()?) as usize;
             let size = u32_field(&mut input)?;
@@ -170,7 +250,8 @@ impl Disk {
                     .is_none_or(|(last, _)| last.as_str() < name),
                 "duplicate or unordered disk entry"
             );
-            ensure!(size <= MAX_FILE, "disk file too large");
+            disk.quotas
+                .check_bytes(size, disk.used.saturating_add(size))?;
             disk.insert(name, take(&mut input, size)?.to_vec())?;
         }
         // Old images end after the file table. Only explicit directories
@@ -178,7 +259,7 @@ impl Disk {
         if let Some(tail) = input.strip_prefix(b"DIRS") {
             input = tail;
             let count = u32_field(&mut input)?;
-            ensure!(count <= MAX_FILES, "too many directories");
+            disk.quotas.check_dirs(count)?;
             for _ in 0..count {
                 let n = u16::from_le_bytes(take(&mut input, 2)?.try_into()?) as usize;
                 let path = std::str::from_utf8(take(&mut input, n)?)?;
@@ -194,6 +275,7 @@ impl Disk {
             }
         }
         ensure!(input.is_empty(), "trailing disk content");
+        disk.check_parents()?;
         disk.dirty = false;
         Ok(disk)
     }
@@ -229,7 +311,7 @@ impl Disk {
     // A user-built compiler receives source text and its own executable.
     // Keep stale artifacts, unrelated files and publication metadata out.
     pub(crate) fn compiler_snapshot(&self, program: &str, prefix: &str) -> Result<Self> {
-        let mut copy = Self::new(Path::new(""));
+        let mut copy = Self::new(Path::new(""))?;
         for (name, bytes) in &self.files {
             if name.starts_with(prefix) && (name.ends_with(".watt") || name.ends_with(".wat")) {
                 copy.insert(name, bytes.clone())?;
@@ -343,16 +425,27 @@ impl Disk {
         Ok(())
     }
 
+    // A file can introduce many parents in one operation. Check the
+    // resulting tree before committing, including implicit image paths.
+    fn check_parents(&self) -> Result<()> {
+        let mut dirs: BTreeSet<_> = self.dirs.iter().map(String::as_str).collect();
+        for path in self.files.keys().chain(self.dirs.iter()) {
+            for (end, _) in path.match_indices('/') {
+                dirs.insert(&path[..end]);
+                self.quotas.check_dirs(dirs.len())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn directory_change(&mut self, path: &str, create: bool) -> Result<()> {
         ensure!(
             self.accepts(path) && !self.exists(path),
             "invalid directory path"
         );
         if create {
-            ensure!(
-                !self.is_dir(path) && self.dirs.len() < MAX_FILES,
-                "directory already exists or limit reached"
-            );
+            ensure!(!self.is_dir(path), "directory already exists");
+            self.quotas.check_dirs(self.dirs.len() + 1)?;
             self.dirs.insert(path.into());
         } else {
             ensure!(
@@ -382,15 +475,10 @@ impl Disk {
             "invalid or conflicting disk path {name:?}"
         );
         let old = self.files.get(name);
-        ensure!(
-            old.is_some() || self.files.len() < MAX_FILES,
-            "disk entry limit exceeded"
-        );
-        let used = self.used - old.map_or(0, Vec::len) + data.len();
-        ensure!(
-            data.len() <= MAX_FILE && used <= MAX_DATA,
-            "disk quota exceeded"
-        );
+        self.quotas
+            .check_files(self.files.len() + usize::from(old.is_none()))?;
+        let used = (self.used - old.map_or(0, Vec::len)).saturating_add(data.len());
+        self.quotas.check_bytes(data.len(), used)?;
         self.used = used;
         self.files.insert(name.into(), data);
         self.dirty = true;
@@ -404,10 +492,8 @@ impl Disk {
         let bytes = self.files.get_mut(name).context("missing open file")?;
         let end = offset.checked_add(data.len()).context("file too large")?;
         let growth = end.saturating_sub(bytes.len());
-        ensure!(
-            end <= MAX_FILE && growth <= MAX_DATA - self.used,
-            "disk quota exceeded"
-        );
+        self.quotas
+            .check_bytes(end, self.used.saturating_add(growth))?;
         self.used += growth;
         bytes.resize(bytes.len() + growth, 0);
         bytes[offset..end].copy_from_slice(data);
@@ -457,6 +543,7 @@ impl Disk {
         if !self.dirty {
             return Ok(());
         }
+        self.check_parents()?;
         if self.directory {
             return directory::publish(&self);
         }
@@ -480,7 +567,7 @@ impl Disk {
             let old = self.path.symlink_metadata();
             if let Some(expected) = self.original {
                 ensure!(old?.is_file(), "expected a regular disk image");
-                let current = read_limited(&self.path, MAX_IMAGE)?;
+                let current = read_limited(&self.path, self.quotas.image)?;
                 ensure!(
                     current.len() >= 32
                         && Sha256::digest(&current[..current.len() - 32]).as_slice() == expected
@@ -522,7 +609,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 .split_first()
                 .context("missing disk path")?;
             ensure!(!path.starts_with("--"), "unknown disk option {path}");
-            let mut disk = Disk::new(Path::new(path));
+            let mut disk = Disk::new(Path::new(path))?;
             disk.directory = directory;
             for file in files {
                 let name = Path::new(file)
@@ -530,7 +617,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                     .and_then(|s| s.to_str())
                     .context("missing file name")?;
                 ensure!(!disk.exists(name), "duplicate disk file {name:?}");
-                disk.insert(name, read_limited(Path::new(file), MAX_FILE)?)?;
+                disk.insert(name, disk.quotas.read_file(Path::new(file))?)?;
             }
             disk.publish()
         }
@@ -561,7 +648,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 "stale or invalid disk revision"
             );
             let name = relative(name)?;
-            let data = read_limited(Path::new(file), MAX_FILE)?;
+            let data = disk.quotas.read_file(Path::new(file))?;
             let old = disk.files.get(name);
             let action = match old {
                 None => "Create",
@@ -572,6 +659,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             let after = data.len();
             disk.insert(name, data)?;
             if preview {
+                disk.check_parents()?;
                 println!("{action} /home/{name}  {before} -> {after} bytes\nNo changes saved. Recheck with --revision {current}");
                 return Ok(());
             }

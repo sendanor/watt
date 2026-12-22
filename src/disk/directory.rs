@@ -1,7 +1,7 @@
 //! A checkout is authoritative. Only an unfinished batch needs a journal.
 //! The dedicated root and its parent must be trusted local directories.
 //! Never run Git or another external writer during a WATT operation.
-use super::{read_limited, Disk, MAX_FILE, MAX_FILES};
+use super::{read_limited, Disk};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ fn lock(root: &Path) -> Result<File> {
 }
 
 fn scan(root: &Path) -> Result<Disk> {
-    let mut disk = Disk::new(root);
+    let mut disk = Disk::new(root)?;
     disk.directory = true;
     let base = root.join("files");
     // Empty directories are absent from Git checkouts.
@@ -88,12 +88,12 @@ fn scan(root: &Path) -> Result<Disk> {
                 .context("non-UTF-8 disk path")?;
             ensure!(disk.accepts(name), "invalid directory disk path {name:?}");
             if path.symlink_metadata()?.is_dir() {
-                ensure!(disk.dirs.len() < MAX_FILES, "too many directories");
+                disk.quotas.check_dirs(disk.dirs.len() + 1)?;
                 disk.dirs.insert(name.to_owned());
                 dirs.push(path);
             } else {
                 regular(&path)?;
-                disk.insert(name, read_limited(&path, MAX_FILE)?)?;
+                disk.insert(name, disk.quotas.read_file(&path)?)?;
             }
         }
     }
@@ -131,8 +131,15 @@ fn recover(disk: &mut Disk) -> Result<()> {
     let plan = stage.join("pending");
     if plan.try_exists()? {
         regular(&plan)?;
-        let changes: Vec<Change> = serde_json::from_slice(&read_limited(&plan, MAX_FILE)?)?;
-        ensure!(changes.len() <= MAX_FILES, "oversized disk journal");
+        // A transaction can replace every file and remove and recreate
+        // all directories. Escaped paths and two digest arrays fit in
+        // 2048 bytes per record, independently of the payload quota.
+        let records = disk.quotas.files + 2 * disk.quotas.dirs;
+        let changes: Vec<Change> = serde_json::from_slice(&read_limited(
+            &plan,
+            records.saturating_mul(2048).min(isize::MAX as usize),
+        )?)?;
+        ensure!(changes.len() <= records, "oversized disk journal");
         let mut names = BTreeSet::new();
         let mut moves = Vec::new();
         let mut folders = Vec::new();
@@ -147,7 +154,7 @@ fn recover(disk: &mut Disk) -> Result<()> {
                 if disk.dirs.contains(name) != create {
                     // A staged file may already imply its parent in memory.
                     if create {
-                        ensure!(disk.dirs.len() < MAX_FILES, "too many directories");
+                        disk.quotas.check_dirs(disk.dirs.len() + 1)?;
                         disk.dirs.insert(name.clone());
                     } else {
                         disk.directory_change(name, false)?;
@@ -166,11 +173,12 @@ fn recover(disk: &mut Disk) -> Result<()> {
             );
             let from = stage.join(i.to_string());
             regular(&from)?;
-            let bytes = read_limited(&from, MAX_FILE)?;
+            let bytes = disk.quotas.read_file(&from)?;
             ensure!(hash(&bytes) == change.after, "damaged staged file");
             disk.insert(name, bytes)?;
             moves.push((from, root.join("files").join(name)));
         }
+        disk.check_parents()?;
         for (path, create) in folders {
             if create {
                 fs::create_dir_all(&path)?;
@@ -275,7 +283,6 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
             directory: Some(disk.dirs.contains(name)),
         });
     }
-    ensure!(changes.len() <= MAX_FILES, "oversized disk journal");
     let plan = stage.join("plan");
     write_new(&plan, &serde_json::to_vec(&changes)?)?;
     fs::rename(plan, stage.join("pending"))?;

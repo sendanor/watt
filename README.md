@@ -61,6 +61,8 @@ COMMANDS
 
 Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. The virtual shell and Studio also accept `watt run --invoke square main.watt 9`.
 
+For larger workspaces, adjust the [disk budgets](bootstrap/mvp2.md#disk-budgets) in your host shell before opening the disk.
+
 To [develop the compiler in WATTLE](docs/develop-toolchain.md), try `watt --compiler next.wasm test main.watt` or activate a private toolset in Studio Settings. For parallel development, [create a separate Git worktree, WATTLE disk and MCP connection per ticket](docs/develop-toolchain.md#compare-two-tickets).
 
 Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `verify`. See [command support](studio/PORTABILITY.md).

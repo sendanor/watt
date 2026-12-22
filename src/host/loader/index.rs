@@ -53,7 +53,7 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
         ensure!(matches!(mode, "text" | "json"), "invalid index mode");
         select(selection)?
     };
-    let mut snapshot = Disk::new(Path::new(""));
+    let mut snapshot = Disk::new(Path::new(""))?;
     let mut size = 0;
     if mode != "list" {
         snapshot.insert("compiler.wasm", disk.get("compiler.wasm")?.to_vec())?;
@@ -68,7 +68,7 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
     for (file, pin) in files {
         let bytes = disk.get(&format!("{prefix}{file}"))?;
         let args = ["index-entry", file, mode, pin].map(String::from);
-        let mut input = Disk::new(Path::new(""));
+        let mut input = Disk::new(Path::new(""))?;
         input.insert("source.wasm", disk.get("source.wasm")?.to_vec())?;
         input.insert(file, bytes.to_vec())?;
         let (status, record) = super::record(input, &args)?;
@@ -84,7 +84,7 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
         }
     }
     if mode == "json" {
-        let mut input = Disk::new(Path::new(""));
+        let mut input = Disk::new(Path::new(""))?;
         input.insert("source.wasm", disk.get("source.wasm")?.to_vec())?;
         input.insert("parts", parts)?;
         let args = ["index-join", "parts"].map(String::from);
