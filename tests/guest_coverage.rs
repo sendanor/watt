@@ -2076,6 +2076,37 @@ fn editor_source_lines() -> Result<()> {
                 "{line}"
             );
         }
+        let envelope = driver.get_typed_func::<(i32, i32), u32>(&mut store, "envelope")?;
+        for (op, failed, payload, field) in [
+            (1, 0, "", "result"),
+            (2, 0, "null", "result"),
+            (4, 0, "[]", "params"),
+            (5, 0, "[]", "params"),
+            (6, 0, "[]", "params"),
+            (7, 0, "[]", "result"),
+            (-2, 1, "\"shutdown\"", "error"),
+            (10, 1, "\"missing line\"", "error"),
+        ] {
+            let start = envelope.call(&mut store, (op, failed))? as usize;
+            let mut pieces = mem.data(&store)[start + 1..start + 256].split(|&b| b == 0);
+            let mut next = || std::str::from_utf8(pieces.next().unwrap()).unwrap();
+            let key = "\"λ\\u0000\"";
+            let (a, b) = if mem.data(&store)[start] == 1 {
+                (payload, key)
+            } else {
+                (key, payload)
+            };
+            let wire = format!("{}{a}{}{b}{}", next(), next(), next());
+            let value: serde_json::Value = serde_json::from_str(&wire)?;
+            assert_eq!(value["jsonrpc"], "2.0");
+            assert!(value.get(field).is_some());
+            if field == "params" {
+                assert_eq!(value["params"]["uri"], "λ\0");
+                assert!(value.get("id").is_none());
+            } else {
+                assert_eq!(value["id"], "λ\0");
+            }
+        }
         let reply = driver.get_typed_func::<u32, u32>(&mut store, "reply")?;
         for size in [0, 7, 8388608, u32::MAX] {
             let start = reply.call(&mut store, size)? as usize;

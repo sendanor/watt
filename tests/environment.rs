@@ -3954,12 +3954,14 @@ fn shared_lsp_session_is_ephemeral() {
         }
         replies
     };
-    let out = parse(with_input(
+    let wire = with_input(
         &p,
         &["run", "--shell", "--disk", "dev", "shell.wasm", "--", "lsp"],
         &input,
         0,
-    ));
+    );
+    let out = parse(wire.clone());
+    assert_eq!(wire, out.iter().map(frame).collect::<String>());
     // Give the native linker real workspace paths rather than unrelated
     // file:///home URIs. Reframe after rewriting to preserve byte lengths.
     let prefix = format!("file://{}/", p.0.canonicalize().unwrap().display());
@@ -4043,6 +4045,7 @@ fn shared_lsp_session_is_ephemeral() {
         out[68]["params"]["diagnostics"][0]["message"],
         "peer/util.watt: duplicate macro near byte 26"
     );
+    assert_eq!(out[70]["id"], "λ\"\n\0");
     assert_eq!(out[70]["result"]["diagnostics"], serde_json::json!([]));
     let import = &out[36]["result"]["diagnostics"][0];
     assert_eq!(import["file"], "file:///home/src/main.watt");

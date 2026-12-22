@@ -456,6 +456,7 @@ pub(super) fn serve(
         .get_memory(&mut store, "memory")
         .ok_or(fault("missing LSP memory"))?;
     let header = instance.get_typed_func::<u32, i32>(&mut store, "header")?;
+    let envelope = instance.get_typed_func::<(i32, i32), u32>(&mut store, "envelope")?;
     let reply = instance.get_typed_func::<u32, u32>(&mut store, "reply")?;
     let reserve = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "reserve")?;
     let close = instance.get_typed_func::<u32, ()>(&mut store, "close")?;
@@ -522,18 +523,16 @@ pub(super) fn serve(
         let path = source_path(uri);
         scope.path = path.unwrap_or("buffer.watt").to_owned();
         let op = route.call(&mut store, fields)?;
-        let result = |value: Value| json!({"jsonrpc":"2.0","id":id,"result":value});
-        let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
-        let msg = match op {
+        let result = |value: Value| (false, id.to_string(), value.to_string());
+        let error = |message: &str| (true, id.to_string(), json!(message).to_string());
+        let (failed, key, payload) = match op {
             0 => continue,
             -1 | 3 => return Ok(u32::from(op < 0)),
-            -2 => error(-32600, "Server shut down"),
-            -3 => error(-32602, "stale document version"),
-            -4 => error(-32602, "expected a full document"),
-            -5 => error(-32602, "document not open"),
-            1 => result(
-                json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true,"hoverProvider":true}}),
-            ),
+            -2 => error("Server shut down"),
+            -3 => error("stale document version"),
+            -4 => error("expected a full document"),
+            -5 => error("document not open"),
+            1 => (false, id.to_string(), String::new()),
             2 => result(Value::Null),
             4..=6 => {
                 let items = if op == 6 {
@@ -560,7 +559,11 @@ pub(super) fn serve(
                     let mut read = |key: &str| load(&mut store, key);
                     diagnostics(&mut scope, uri, text, path.map(|_| &mut read as Documents))
                 };
-                json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
+                (
+                    false,
+                    json!(uri).to_string(),
+                    Value::Array(items).to_string(),
+                )
             }
             11 => {
                 let text = document(memory.data(&store), slot)?.to_owned();
@@ -577,9 +580,9 @@ pub(super) fn serve(
                 );
                 match preview.call(&mut store, flags)? {
                     1 if compiled => result(proposal?.0),
-                    -1 => error(-32602, "STALE_REVISION"),
-                    -2 => error(-32602, "invalid or unsupported WAT"),
-                    _ => error(-32602, "patch rejected"),
+                    -1 => error("STALE_REVISION"),
+                    -2 => error("invalid or unsupported WAT"),
+                    _ => error("patch rejected"),
                 }
             }
             10 => {
@@ -595,11 +598,11 @@ pub(super) fn serve(
                         let text = document(memory.data(&store), slot)?;
                         match hover(&mut scope, text, offset) {
                             Ok(value) => result(value),
-                            Err(_) => error(-32602, scope.source_error(text, "invalid source")),
+                            Err(_) => error(scope.source_error(text, "invalid source")),
                         }
                     }
-                    (None, _) => error(-32602, "missing line"),
-                    _ => error(-32602, "missing character"),
+                    (None, _) => error("missing line"),
+                    _ => error("missing character"),
                 }
             }
             7..=9 => {
@@ -610,7 +613,7 @@ pub(super) fn serve(
                         Ok(bytes) => result(
                             json!([{"range":{"start":position(text,0),"end":position(text,text.len())},"newText":String::from_utf8_lossy(&bytes)}]),
                         ),
-                        Err(_) => error(-32602, scope.source_error(text, "invalid source")),
+                        Err(_) => error(scope.source_error(text, "invalid source")),
                     }
                 } else {
                     let selector = if op == 8 {
@@ -627,7 +630,7 @@ pub(super) fn serve(
                         selector,
                         path.map(|_| &mut read as Documents),
                     ) {
-                        Err(_) => error(-32602, scope.source_error(text, "invalid selector")),
+                        Err(_) => error(scope.source_error(text, "invalid selector")),
                         Ok(mut view) if op == 8 => {
                             if selector.is_none() {
                                 view["file"] = json!(uri);
@@ -655,11 +658,37 @@ pub(super) fn serve(
                     }
                 }
             }
-            _ => error(-32602, "unsupported method"),
+            _ => error("unsupported method"),
         };
-        let body = msg.to_string();
-        let size = u32::try_from(body.len())
-            .ok()
+        // Stream the guest's literals and the two encoded values separately.
+        // A single value can be much larger than the transfer page.
+        let base = envelope.call(&mut store, (op, i32::from(failed)))? as usize;
+        let mut template = [0; 256];
+        memory.read(&store, base, &mut template)?;
+        let (first, second) = if template[0] == 1 {
+            (payload, key)
+        } else {
+            (key, payload)
+        };
+        let mut parts = template[1..].split_inclusive(|&byte| byte == 0);
+        let mut literal = || {
+            parts
+                .next()
+                .and_then(|part| part.strip_suffix(&[0]))
+                .ok_or(fault("invalid LSP envelope"))
+        };
+        let body = [
+            literal()?,
+            first.as_bytes(),
+            literal()?,
+            second.as_bytes(),
+            literal()?,
+        ];
+        let size = body
+            .iter()
+            .try_fold(0u32, |size, part| {
+                size.checked_add(u32::try_from(part.len()).ok()?)
+            })
             .ok_or(fault("oversized LSP response"))?;
         let start = reply.call(&mut store, size)? as usize;
         let prefix = memory
@@ -669,7 +698,7 @@ pub(super) fn serve(
             .ok_or(fault("invalid LSP response header"))?;
         output
             .write_all(prefix)
-            .and_then(|()| output.write_all(body.as_bytes()))
+            .and_then(|()| body.iter().try_for_each(|part| output.write_all(part)))
             .and_then(|()| output.flush())
             .ok()
             .ok_or(fault("LSP output failed"))?;

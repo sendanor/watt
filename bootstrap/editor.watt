@@ -12,6 +12,7 @@
   (export "cursor" (func $cursor))
   (export "preview" (func $preview))
   (export "header" (func $header))
+  (export "envelope" (func $envelope))
   (export "reply" (func $reply))
   (export "lookup" (func $lookup))
   (export "reserve" (func $reserve))
@@ -98,6 +99,28 @@
         (global.set $pending (call $body_size (i32.add (i32.const 65537) (local.get $i)) (local.get $end)))
         (if (i32.eqz (global.get $pending)) (then (return (i32.const -1))))))
     i32.const 0)
+
+  ;; Each envelope has an order byte followed by three NUL-terminated fragments within 256 bytes.
+  ;; The transport inserts the encoded ID (or URI) and payload between
+  ;; them, payload first when the order byte is one. Encoded JSON never enters the template scanner. Initialization
+  ;; has a fixed result and takes an empty second insert.
+  (data (i32.const 8704) "\00{\"id\":\00,\"jsonrpc\":\"2.0\",\"result\":\00}\00")
+  (data (i32.const 8960) "\01{\"error\":{\"code\":-32602,\"message\":\00},\"id\":\00,\"jsonrpc\":\"2.0\"}\00")
+  (data (i32.const 9216) "\01{\"error\":{\"code\":-32600,\"message\":\00},\"id\":\00,\"jsonrpc\":\"2.0\"}\00")
+  (data (i32.const 9472)
+    "\01{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"diagnostics\":\00,\"uri\":\00}}\00")
+  (data (i32.const 9728)
+    "\00{\"id\":\00,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"documentFormattingProvider\":true,"
+    "\"documentSymbolProvider\":true,\"hoverProvider\":true,\"textDocumentSync\":1}}\00}\00")
+
+  ;; Choose the wire format from the routed action and operation outcome.
+  (func $envelope (param $action i32) (param $failed i32) (result i32)
+    (if (i32.eq (local.get $action) (i32.const -2)) (then (return (i32.const 9216))))
+    (if (local.get $failed) (then (return (i32.const 8960))))
+    (if (i32.eq (local.get $action) (i32.const 1)) (then (return (i32.const 9728))))
+    (if (i32.lt_u (i32.sub (local.get $action) (i32.const 4)) (i32.const 3))
+      (then (return (i32.const 9472))))
+    i32.const 8704)
 
   ;; Format the UTF-8 byte count backwards. Return the start of the
   ;; response header in the shared window ending at 65568 (exclusive).

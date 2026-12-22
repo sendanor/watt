@@ -53,6 +53,13 @@ const left = editor(first);
 const right = editor(second);
 const leftBytes = Buffer.from(left.memory.buffer);
 const rightBytes = Buffer.from(right.memory.buffer);
+for (const guest of [left, right]) {
+  const pos = guest.envelope(-2, 1);
+  assert.equal(new Uint8Array(guest.memory.buffer)[pos], 1);
+  const fragments = Buffer.from(guest.memory.buffer, pos + 1, 255).toString().split("\0");
+  const reply = JSON.parse(fragments[0] + '"closed"' + fragments[1] + "7" + fragments[2]);
+  assert.deepEqual(reply, { id: 7, jsonrpc: "2.0", error: { code: -32600, message: "closed" } });
+}
 const prefix = left.reserve(0, 3, 5, 1n);
 const peer = right.reserve(0, 3, 5, 1n);
 assert.equal(prefix, peer);

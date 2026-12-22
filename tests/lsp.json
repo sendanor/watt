@@ -70,7 +70,7 @@
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/left/main.watt","text":"(module (import-source \"util.watt\" \"f\" (func $f)) (export \"f\" (func $f)))","version":1}}},
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/peer/main.watt","text":"(module (import-source \"util.watt\" \"f\" (func $f)) (export \"f\" (func $f)))","version":1}}},
   {"method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///home/peer/util.watt"}}},
-  {"id":47,"method":"watt/query","params":{"textDocument":{"uri":"file:///home/left/main.watt"}}},
+  {"id":"λ\"\n\u0000","method":"watt/query","params":{"textDocument":{"uri":"file:///home/left/main.watt"}}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}
