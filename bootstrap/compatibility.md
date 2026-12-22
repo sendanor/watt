@@ -113,6 +113,8 @@ Both compilers check the library, including the exact parameter and result types
 
 ## Guest reports
 
+The guest test command accepts either `--report FILE` for the complete report or `--cases FILE` for its JSON `tests` array alone. Both extract the same suite and preserve the same spans. The latter omits artifact digests and report metadata. It cannot serve as comparison evidence. The native typed build uses the array to check case identities even when only production Wasm is requested.
+
 After the bootstrap check, run the following in a fresh workspace.
 
 ```sh

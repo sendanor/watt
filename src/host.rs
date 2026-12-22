@@ -365,7 +365,9 @@ pub fn typed(
         }
         Ok(mount.disk)
     };
-    // Keep the implementation and test report tied to one source traversal.
+    // Normalize every case even for production-only builds. Hashing both
+    // binaries for an unused guest report can exhaust the compiler budget.
+    // The native suite writer computes its own final artifact digests.
     let tests = if let TypedCommand::Build { tests: true } = command {
         disk = run(
             disk,
@@ -377,11 +379,11 @@ pub fn typed(
                 &suite,
                 "--module",
                 &output,
-                "--report",
+                "--cases",
                 &report,
             ],
         )?;
-        serde_json::from_slice::<crate::suite::Report>(disk.get(&report)?)?.tests
+        serde_json::from_slice(disk.get(&report)?)?
     } else {
         let op = if matches!(command, TypedCommand::Cover) {
             "cover"

@@ -565,6 +565,8 @@ fn compiler_source_lines() -> Result<()> {
     let report_source = include_str!("../examples/compat/report.watt");
     for (flag, name, status) in [
         ("--bad", "out.json", 2),
+        ("--cases", "input.watt", 2),
+        ("--cases", "cases.json", 0),
         ("--report", "input.watt", 2),
         ("--report", "out.json", 0),
     ] {
@@ -584,6 +586,8 @@ fn compiler_source_lines() -> Result<()> {
         )?;
     }
     let json: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join("out.json"))?)?;
+    let cases: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join("cases.json"))?)?;
+    assert_eq!(cases, json["tests"]);
     assert_eq!(json["tests"][0]["args"][0], i64::MIN);
     assert_eq!(json["tests"][1]["expect"], i64::MAX);
     let suite = fs::read(&output)?;

@@ -1016,6 +1016,28 @@ fn nominal_identity_erases_to_a_plain_integer() {
 }
 
 #[test]
+fn typed_production_build_still_checks_case_identity() {
+    let p = Project::new("typed-case-identity");
+    let case = "(test (args 7) (expect 7))";
+    let source = |cases: &str| {
+        format!(
+            r#"(module (distinct $T i32) (func (export "id") (param i32) (result i32) {cases} local.get 0))"#
+        )
+    };
+    let build = &["build", "id.watt", "-o", "id.wasm"];
+    p.put("id.watt", &source(case));
+    p.cli(build, 0);
+    let bytes = p.read("id.wasm");
+    p.put("id.watt", &source(&case.repeat(2)));
+    let error = p.cli(build, 2);
+    assert!(
+        error.contains("duplicate case at byte") && error.contains("previous case at byte"),
+        "{error}"
+    );
+    assert_eq!(p.read("id.wasm"), bytes);
+}
+
+#[test]
 fn typed_build_propagates_resource_limits_without_truncating_output() {
     let p = Project::new("types-limits");
     // Long common prefixes make duplicate-name checks expensive enough to
