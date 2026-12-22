@@ -394,6 +394,9 @@ pub fn typed(
     // Normalize every case even for production-only builds. Hashing both
     // binaries for an unused guest report can exhaust the compiler budget.
     // The native suite writer computes its own final artifact digests.
+    // TODO(QA): Decouple valid typed builds from the guest report buffer.
+    // Moving a test from column 1 to 10 can overflow --cases by one byte.
+    // Keep duplicate detection and accurate spans when scaling the transfer.
     let tests = if let TypedCommand::Build { tests: true } = command {
         disk = run(
             disk,
