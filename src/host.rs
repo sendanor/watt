@@ -610,6 +610,9 @@ fn execute(
     let _cancel = deadline(&mut store, timeout)?;
     let instance = linker.instantiate(&mut store, &module)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
+    // TODO(QA): Report the active fuel allowance and the host setting for the
+    // exhausted store. A nested compiler uses WATT_COMPILER_FUEL even when
+    // the outer shell and a direct WASI invocation use WATT_COMMAND_FUEL.
     let status = match start.call(&mut store, ()) {
         Ok(()) => 0,
         Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),

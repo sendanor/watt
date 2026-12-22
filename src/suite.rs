@@ -1,5 +1,7 @@
 pub mod command;
 pub mod generate;
+// TODO(QA): Coordinate a configurable case budget with the guest compiler's
+// ID table and export limit. On overflow, report the count, limit and location.
 pub const MAX_CASES: usize = 1024;
 pub const MAX_NAME: usize = 512;
 use crate::source::{
