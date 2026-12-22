@@ -11,7 +11,7 @@ const grants = new WeakMap();
 // The caller supplies a fresh disk snapshot and the trusted WATT preparation
 // capability. Only selected strings cross that boundary. No disk reads after
 // approval checking, even if a writer replaces the project during transport.
-async function architecture(config, entries, {paths, approve}, prepare, signal, env = process.env, adapters) {
+async function architecture(config, entries, {paths, approve, diskRevision}, prepare, signal, env = process.env, adapters) {
     if (!config.permissions.has('architecture') || config.provider !== 'openai')
         throw new Error('Architecture review unavailable.');
     const settings = ai.configuration(config.provider, env);
@@ -42,9 +42,11 @@ async function architecture(config, entries, {paths, approve}, prepare, signal, 
     check(JSON.stringify({analysis, omitted}));
     if (!grants.has(config)) grants.set(config, randomBytes(32));
     const metadata = {files, destination, omitted, analysis};
+    // A remounted shell can agree with the server on a newer snapshot.
+    // Bind the original mount even when the selected files did not change.
     // JSON array framing keeps path boundaries and ordering unambiguous.
     const revision = createHmac('sha256', grants.get(config))
-        .update(JSON.stringify(['architecture-v1', config.disk, metadata, instructions, prompt])).digest('hex');
+        .update(JSON.stringify(['architecture-v2', config.disk, diskRevision, metadata, instructions, prompt])).digest('hex');
     const preview = {revision, ...metadata};
     if (approve === undefined) return preview;
     if (approve !== revision) throw new Error('Stale review approval.');

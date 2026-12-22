@@ -58,6 +58,10 @@ test('bind approval to server, selected snapshot, analysis, prompt and provider 
         architecture(grant, entries, {paths, ...args}, prepare, signal, settings, {send});
     const {revision:approve} = await run();
     assert.equal((await run()).revision, approve);
+    const mounted = await run({diskRevision:"first"});
+    assert.notEqual(mounted.revision, approve);
+    await assert.rejects(run({approve:mounted.revision, diskRevision:"second"}), /Stale/);
+    await assert.rejects(run({approve:mounted.revision}), /Stale/);
     await assert.rejects(run({}, {...config, permissions:new Set()}), /unavailable/);
     await assert.rejects(run({}, config, {}), /destination/);
     await assert.rejects(run({paths:paths.slice(1)}), /two modules/);

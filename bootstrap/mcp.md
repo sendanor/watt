@@ -168,4 +168,6 @@ After building the CLI, run `scripts/mcp.sh`. The tests use temporary images and
 For [architecture review in WATTLE](../docs/architecture-review.md#review-from-wattle-or-studio),
 the shell host sends the mounted disk's `diskRevision`. The server compares
 it with the snapshot before preview or approval and echoes it on success.
+A WATTLE approval also binds that disk revision. After any disk change,
+preview again even if the selected files have the same hashes.
 The separate `revision` identifies the proposed model request.

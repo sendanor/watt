@@ -280,8 +280,18 @@ test('WATTLE binds the approved selection to its mounted disk and host grant', a
     await run([...shell(), ...review(['ui.watt', './ui.watt'])], true);
     await run([...shell(), ...review(selected.toReversed(), preview.revision)], true);
     assert.equal(service.bodies.length, 0);
-    const report = JSON.parse(await run([...shell(), ...approve]));
+    // A fresh mount can agree with the server even though the user
+    // approved a previous disk revision. Selected bytes stay identical.
+    p.cli('disk', 'put', disk, 'unselected.watt', 'private.watt');
+    const changed = snapshot();
+    assert.notEqual(JSON.parse(changed).revision, preview.diskRevision);
+    await run([...shell(), ...approve], true);
+    assert.equal(service.bodies.length, 0);
+    const fresh = JSON.parse(await run([...shell(), ...review(selected)]));
+    assert.deepEqual(fresh.files, preview.files);
+    assert.notEqual(fresh.revision, preview.revision);
+    const report = JSON.parse(await run([...shell(), ...review(selected, fresh.revision)]));
     assert.deepEqual(report.findings, [finding]);
     assert.equal(service.bodies.length, 1);
-    assert.equal(snapshot(), before);
+    assert.equal(snapshot(), changed);
 });
