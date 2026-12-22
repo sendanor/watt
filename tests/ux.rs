@@ -115,3 +115,107 @@ fn disk_preview_revision_and_machine_output() {
         .0
         .is_empty());
 }
+
+// Close the only reader before spawn. Unlike piping to head, this does not
+// depend on the platform's pipe capacity or the order the processes run in.
+fn closed_pipe() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+#[test]
+fn cli_output_query_allows_an_early_reader_exit() {
+    let p = Project::new("ux-query-pipe");
+    let mut source = String::from("(module\n");
+    for i in 0..600 {
+        source.push_str(&format!(
+            ";; Return counter {i}\n(func $counter{i} (result i32) (i32.const {i}))\n"
+        ));
+    }
+    source.push_str(")\n");
+    p.put("large.watt", &source);
+    let args = ["query", "large.watt", "--format", "json"];
+    let (out, err) = streams(&p, &args, 0);
+    assert!(err.is_empty());
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["symbols"].as_array().unwrap().len(), 600);
+    check_closed_stdout(&p, &args);
+}
+
+fn check_closed_stdout(p: &Project, args: &[&str]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(args)
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {err}");
+    assert!(err.is_empty(), "{args:?}: {err}");
+}
+
+#[test]
+fn cli_output_disk_writers_allow_an_early_reader_exit() {
+    let p = Project::new("ux-disk-pipe");
+    p.put("source.watt", "(module)\n");
+    p.cli(&["disk", "create", "image", "source.watt"], 0);
+    for args in [
+        &["disk", "cat", "image", "source.watt"][..],
+        &["disk", "snapshot", "image"],
+    ] {
+        check_closed_stdout(&p, args);
+    }
+}
+
+#[test]
+fn cli_output_closed_streams_preserve_input_errors() {
+    let p = Project::new("ux-input-error");
+    for close_stderr in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .args(["query", "missing.watt"])
+            .stdout(closed_pipe());
+        if close_stderr {
+            cmd.stderr(closed_pipe());
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        if !close_stderr {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("missing.watt"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_full_stdout(format: &str) {
+    let p = Project::new(&format!("ux-full-{format}"));
+    let args = ["query", "tiny.watt", "--format", format];
+    p.put("tiny.watt", "(module)");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(args)
+        .stdout(full)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+    assert!(err.contains("error:") && !err.contains("panicked"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_output_reports_immediate_write_errors() {
+    check_full_stdout("json");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_output_reports_buffered_write_errors() {
+    // No trailing newline. An unchecked final flush silently loses all eight bytes.
+    check_full_stdout("source");
+}

@@ -397,6 +397,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
     Ok(0)
 }
 
+// TODO: Handle stdout write and final flush errors at the CLI boundary. Only a
+// closed stdout pipe is a normal early exit. Losing stderr must preserve the status.
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let hint = args
