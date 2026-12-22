@@ -150,6 +150,7 @@ function http(config, port) {
 function start() {
     const {values} = parseArgs({options: {
         help: {type:'boolean',short:'h'}, version: {type:'boolean',short:'V'},
+        'allow-architecture': {type:'boolean'},
         'allow-ai': {type: 'string'}, 'ai-calls': {type: 'string', default: '10'},
         disk: {type: 'string'}, write: {type: 'boolean'}, execute: {type: 'boolean'},
         http: {type: 'string'}, timeout: {type: 'string'},
@@ -164,7 +165,8 @@ Options
   --write               Preview and commit checked edits
   --execute             Build, test and run pure modules
   --allow-ai PROVIDER   Enable explain with echo (offline), openai or codex
-  --ai-calls N          Limit explanations across sessions (default 10)
+  --allow-architecture  Enable approved multi-file reviews with --allow-ai openai
+  --ai-calls N          Limit AI requests across sessions (default 10)
   --http PORT           Listen on loopback. Requires WATT_MCP_TOKEN.
   --timeout MS          Per tool (default 10000, capped by WATT_MCP_MAX_TIMEOUT_MS)
                         Host ceiling defaults to 60000 ms
@@ -178,7 +180,7 @@ Example
         return;
     }
     const provider = values['allow-ai'], calls = positive('--ai-calls', values['ai-calls']);
-    if (!values.disk
+    if (!values.disk || (values['allow-architecture'] && provider !== 'openai')
         || ![undefined,'echo','codex','openai'].includes(provider)) {
         throw new Error('Usage: node scripts/mcp/server.cjs --disk DISK [OPTIONS]');
     }
@@ -186,6 +188,7 @@ Example
     if (values.write) permissions.add('write');
     if (values.execute) permissions.add('execute');
     if (provider) permissions.add('explain');
+    if (values['allow-architecture']) permissions.add('architecture');
     const config = {
         disk: resolve(values.disk), watt: resolve(process.env.WATT || 'target/debug/watt'),
         ...transport(values), permissions, provider, calls,

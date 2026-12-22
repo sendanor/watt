@@ -277,9 +277,17 @@ test('explain uses only the configured MCP tool without reading local code', asy
             if(msg.method==='initialize')return Response.json({result:{protocolVersion:'2025-11-25'}},
                 {headers:{'Mcp-Session-Id':'session'}});
             if(msg.method==='notifications/initialized')return new Response(null,{status:202});
+            if(msg.params.name==='architecture') {
+                assert.deepEqual(msg.params.arguments,{paths:['ui.watt','cmd.watt'],approve:'revision'});
+                return Response.json({id:2,result:{structuredContent:{revision:'revision',findings:[]}}});
+            }
             assert.deepEqual(msg.params,{name:'explain',arguments:{path:'broken.watt',lines:'2-3',question:'What?'}});
             return Response.json({id:2,result:{structuredContent:{explanation:'Reads the input.'}}});
         }};
+    const review=[watt,'review','--architecture','ui.watt','cmd.watt','--json','--approve','revision'];
+    assert.equal(await main(review,host),0);
+    assert.deepEqual(JSON.parse(out.pop()),{revision:'revision',findings:[]});
+    assert.equal(await main([...review,'--approve','again'],host),2);
     const args=[watt,'explain','broken.watt','--lines','2-3','--question','What?'];
     assert.equal(await main(args,host),0);
     assert.equal(out.pop(),'Reads the input.');

@@ -1724,6 +1724,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
   (generic $T (func $g (test))))"#;
             fs::write(&file, rules)?;
             let view = run(&["review", "example", "--root", "."], "", 0)?;
+            let prepared = run(&["architecture-entry", "example"], "", 0)?;
+            assert!(prepared.starts_with(b"Review the selected WATT modules"));
+            assert!(prepared.ends_with(&view));
+            run(&["architecture-entry", "example", "extra"], "", 2)?;
             let report: serde_json::Value = serde_json::from_slice(&view)?;
             assert_eq!(report["coverage"], 0);
             assert_eq!(report["dependencies"][0], "a 🍕λ");

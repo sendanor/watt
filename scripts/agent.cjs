@@ -364,6 +364,21 @@ async function mcp(host,port,name,args) {
 
 // Only an explicit user command may request a paid explanation. Generated
 // actions still go through the read-only allowlist in tool().
+async function architecture(argv,host) {
+    const {values,positionals,tokens}=parseArgs({args:argv,allowPositionals:true,tokens:true,options:{
+        'mcp-port':{type:'string'},approve:{type:'string'},json:{type:'boolean'}
+    }});
+    for (const key of Object.keys(values))
+        assert(values[key]!=='' && tokens.filter(t=>t.name===key).length===1,'Invalid or repeated --'+key);
+    const port=Number(values['mcp-port']??host.env.WATT_MCP_PORT);
+    assert(values.json && positionals.length>=2 && Number.isInteger(port) && port>0 && port<=65535
+        && host.env.WATT_MCP_TOKEN,'Expected two or more MCP paths, --json and a configured MCP connection');
+    const result=await mcp(host,port,'architecture',{paths:positionals,approve:values.approve});
+    assert(typeof result?.revision==='string','Missing architecture review');
+    host.log(protect(JSON.stringify(result),host.env));
+    return 0;
+}
+
 async function explain(argv,host) {
     const {values,positionals,tokens}=parseArgs({args:argv,allowPositionals:true,tokens:true,options:{
         'mcp-port':{type:'string'},lines:{type:'string'},question:{type:'string'},json:{type:'boolean'}
@@ -517,6 +532,7 @@ async function main([watt,...argv],host={fetch:globalThis.fetch,env:process.env,
     let dir;
     try {
         protect(JSON.stringify(argv),host.env);
+        if (argv[0]==='review' && argv[1]==='--architecture') return await architecture(argv.slice(2),host);
         if (argv[0]==='explain') return await explain(argv.slice(1),host);
         const o=options(argv);
         dir=fs.mkdtempSync(path.join(tmpdir(),'watt-agent-'));

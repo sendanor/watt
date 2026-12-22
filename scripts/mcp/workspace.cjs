@@ -7,6 +7,7 @@ const {tmpdir} = require('node:os');
 const {dirname, join} = require('node:path');
 const {promisify} = require('node:util');
 const ai = require('../ai.cjs');
+const {architecture} = require('./approval.cjs');
 
 const execute = promisify(execFile);
 const digest = data => createHash('sha256').update(data).digest('hex');
@@ -17,6 +18,7 @@ const definitions = [
     ['read_source', 'Read UTF-8 source at a relative project path.', 'read', ['path']],
     ['review', 'Inspect tests, contracts, coverage, benchmarks and dependencies without running the source.', 'read', ['path']],
     ['query', 'Inspect source symbols and fields without compiling. Optionally select a symbol or a unique constant operand.', 'read', ['path'], ['symbol', 'select']],
+    ['architecture', 'Preview selected modules. Send only after explicit user approval of the preview revision.', 'architecture', ['paths'], ['approve']],
     ['explain', 'Send the selected source to the configured AI for a read-only explanation. Optional lines is N or N-M (1-based, inclusive). No compilation.', 'explain', ['path'], ['lines', 'question', 'revision']],
     ['preview_edit', 'Check new or replacement source against a disk revision. Review the diff, tests, contracts, coverage and workloads before applying.', 'write', ['path', 'revision', 'text']],
     ['apply_edit', 'Commit a preview once if the disk revision still matches.', 'write', ['preview']],
@@ -34,7 +36,7 @@ function tools(permissions) {
             name, description,
             inputSchema: {
                 type: 'object', additionalProperties: false, required,
-                properties: Object.fromEntries([...required, ...optional].map(key => [key, {type: key === 'coverage' ? 'boolean' : 'string'}])),
+                properties: Object.fromEntries([...required, ...optional].map(key => [key, key === 'paths' ? {type:'array', items:{type:'string'}, minItems:2, uniqueItems:true} : {type: key === 'coverage' ? 'boolean' : 'string'}])),
             },
         }));
 }
@@ -46,7 +48,9 @@ function validate(list, name, args) {
     if (!args || typeof args !== 'object' || Array.isArray(args)
         || required.some(key => !Object.hasOwn(args, key))
         || Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key)
-            || (key === 'coverage' ? typeof value !== 'boolean' : typeof value !== 'string' || !value.isWellFormed())
+            || (key === 'paths' ? !Array.isArray(value) || !value.every(path =>
+                typeof path === 'string' && path.isWellFormed() && source(path))
+                : key === 'coverage' ? typeof value !== 'boolean' : typeof value !== 'string' || !value.isWellFormed())
             || (['path', 'suite', 'compiler'].includes(key) && !source(value)))) {
         throw new ToolError('Invalid tool arguments or source path.');
     }
@@ -140,6 +144,27 @@ async function call(session, name, args, signal) {
         if (snapshot.exitStatus) throw new ToolError('Cannot open workspace.');
         const {revision, files} = JSON.parse(snapshot.stdout);
         const entries = new Map(files);
+        if (name === 'architecture') {
+            return await architecture(session.config, entries, args, async selected => {
+                const analysis = [], omitted = ['Only selected sources and their local review reports are included. No execution or history.'];
+                const paths = new Set(args.paths);
+                let instructions;
+                for (const [path, text] of selected) {
+                    const result = await inspect('architecture-entry', text, {path:'input'});
+                    const split = result.stdout.indexOf('\n');
+                    if (result.exitStatus || split < 1) throw new ToolError('Cannot prepare architecture review.');
+                    instructions = result.stdout.slice(0, split);
+                    const report = JSON.parse(result.stdout.slice(split + 1));
+                    analysis.push({path, report});
+                    for (const dependency of report.dependencies) {
+                        const target = require('node:path').posix.join(dirname(path), dependency);
+                        if (!paths.has(target)) omitted.push({path, dependency});
+                    }
+                }
+                const prompt = JSON.stringify({sources:selected, analysis, omitted});
+                return {instructions, prompt, analysis, omitted};
+            }, signal);
+        }
         if (name === 'list_files') return {revision, paths: [...entries.keys()]};
         if (name === 'apply_edit') {
             const edit = session.edit;

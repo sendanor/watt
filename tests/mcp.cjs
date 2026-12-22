@@ -410,6 +410,7 @@ test('transport settings bound stdio messages and reject timer overflow before s
     assert.throws(() => start({WATT_MCP_MESSAGE_BYTES:'1e2'}), /WATT_MCP_MESSAGE_BYTES/);
     assert.throws(() => start({WATT_MCP_REQUEST_TIMEOUT_MS:'500',WATT_MCP_HEADERS_TIMEOUT_MS:'501'}), /WATT_MCP_HEADERS_TIMEOUT_MS/);
     assert.throws(() => start({},'--ai-calls','0'), /--ai-calls/);
+    assert.throws(() => start({},'--allow-architecture','--allow-ai','echo'), /Usage/);
     for (const [ceiling, args] of [['1',[]], ['60001',['--timeout','60001']]]) {
         const output = start({WATT_MCP_MESSAGE_BYTES:String(bytes), WATT_MCP_MAX_TIMEOUT_MS:ceiling}, ...args);
         const [large, accepted] = output.trim().split('\n').map(JSON.parse);
@@ -468,4 +469,23 @@ test('explain reports only wire counts and charges one attempt for a rejected re
     assert.equal(reply,`AI response received at least ${Buffer.byteLength(body)} bytes, allowed 8 bytes.`);
     assert.match(await active.call('explain',{path:lib},true),/budget exhausted/);
     assert.equal(calls,1);
+});
+
+test('architecture preview checks paths and reports missing dependencies without reading them', async t => {
+    const {disk,cli}=project(t);
+    const dir=join(disk,'..');
+    const extra=join(dir,'extra.watt');
+    fs.writeFileSync(extra,'(module)');
+    cli('put',disk,'extra.watt',extra);
+    const settings={WATT_MODEL:'local',WATT_OPENAI_BASE_URL:'http://127.0.0.1:1/v1',
+        WATT_OPENAI_API_KEY:'',OPENAI_API_KEY:''};
+    const {call}=await client(configuredServer(t,settings,disk,'--allow-ai','openai','--allow-architecture','--timeout','30000'));
+    for (const paths of [main,[main,1],[main,'../other.watt']])
+        assert.match(await call('architecture',{paths},true),/Invalid/);
+    const preview=await call('architecture',{paths:[main,'extra.watt']});
+    assert.deepEqual(preview.omitted.at(-1),{path:main,dependency:'../lib/math.watt'});
+    assert.deepEqual(preview.files.map(f=>f.path),[main,'extra.watt']);
+    fs.writeFileSync(extra,'(module');
+    cli('put',disk,'extra.watt',extra);
+    assert.match(await call('architecture',{paths:['extra.watt',lib]},true),/Cannot prepare/);
 });

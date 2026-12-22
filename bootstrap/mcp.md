@@ -53,6 +53,7 @@ Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.wa
 | Read | `review` | `path` | [Implementation digest and acceptance rules](source-tools.md#review-test-changes) |
 | Read | `query` | `path`, optional `symbol` and `select` | [Syntax snapshot or selected field](source-tools.md#preview-a-precise-change) |
 | Explain | `explain` | `path`, optional `lines`, `question` and `revision` | Model explanation of raw text at the selected revision |
+| Architecture | `architecture` | ordered `paths`, optional `approve` revision | [Preview or request a cross-module review](../docs/architecture-review.md) |
 | Write | `preview_edit` | `path`, `revision`, `text` | Checked replacement or new file, diff and single-use preview ID |
 | Write | `apply_edit` | `preview` | Save the latest preview for this session |
 | Execute | `build` | `path` | Build status, size and artifact ID |
@@ -106,6 +107,23 @@ Use `http://127.0.0.1:8787/mcp` locally. For remote use, provide an authenticate
 The server supports the JSON response option of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Send a POST with `Authorization: Bearer …`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Initialize first. Include the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version` in subsequent POST requests, starting with `notifications/initialized`. Notifications receive 202. GET receives 405. DELETE ends a session. By default up to eight sessions can be active and sessions expire after 15 idle minutes. Previews and downloads are private to each session.
 
 The [optional WATT authoring agent](agent.md#choose-a-provider) can connect to this server as a client. Its grants are limited to `list_files`, `read_source`, `review` and `query`, even if the server advertises other tools.
+
+## Review decisions across modules
+
+Grant `--allow-ai openai --allow-architecture` only to a trusted client.
+Configure the endpoint, model and credentials on the server and use a
+separate process for each client. The grant lets the client approve its
+own preview. Require the operator to check the destination and file list
+before submitting the revision. The server verifies the snapshot and
+destination again. It cannot verify that a person read the preview.
+
+The [native CLI workflow](../docs/architecture-review.md#review-a-selected-architecture)
+uses the same loopback token and port as explanations. Preview is local.
+Both tools spend the same process-wide `--ai-calls` allowance on submission.
+Each selected source goes to the bundled WATT tool in isolation. Its
+`architecture-entry` operation emits a trusted policy line followed by
+the local JSON review. No disk program is executed. Review requires no
+write grant and returns findings without applying them.
 
 ## Explain code without compiling it
 

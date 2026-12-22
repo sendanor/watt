@@ -123,7 +123,12 @@ fn cli(args: Vec<String>) -> Result<u8> {
     if matches!(
         command.as_str(),
         "index" | "generate" | "optimize" | "explain"
-    ) {
+    ) || (command == "review"
+        && args
+            .as_slice()
+            .first()
+            .is_some_and(|s| s == "--architecture"))
+    {
         // Bundle the trusted adapter. Never resolve a script from the project.
         // Ordinary builds and guest programs never start this optional host.
         let status = std::process::Command::new("node")

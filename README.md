@@ -82,6 +82,8 @@ watt test main.watt
 
 For a large typed build, the host can [configure compiler fuel and timeouts](bootstrap/mvp2.md#configure-host-command-budgets) without changing the project's source or its Wasm output.
 
+To compare decisions across modules, [preview an architecture review](docs/architecture-review.md#review-a-selected-architecture) with `watt review --architecture ui.watt command.watt --json` in the native CLI. Check the selected MCP disk paths and destination before approving a model call. Ordinary `watt review FILE` stays offline.
+
 Still writing a module that calls missing functions? Use `watt lint main.watt --style --source-only` or `watt doc main.watt --format tasks --source-only` to review that file in isolation. Run `watt check main.watt` to validate the complete program.
 
 Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Read a function’s comments with `doc main.watt` or list outstanding tasks with `doc main.watt --format tasks`. In Studio, omit the filename to use the open file.
