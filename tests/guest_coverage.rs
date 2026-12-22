@@ -574,6 +574,12 @@ fn compiler_source_lines() -> Result<()> {
     run("(module (func (result invalid)))", &build, 2, Host::Normal)?;
     run("(module (func unknown))", &build, 2, Host::Normal)?;
     run(
+        r#"(module (func global.get $"missing\0aname" drop))"#,
+        &build,
+        2,
+        Host::Normal,
+    )?;
+    run(
         "(module (func (result f32) f64.const 0))",
         &build,
         2,

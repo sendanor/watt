@@ -2,6 +2,8 @@
 
 [compiler.watt](compiler.watt) is a single-file WATT compiler. It reads text from a WASI directory, scans nested lists, resolves function signatures before bodies, checks the numeric operand stack and emits WebAssembly binary sections. It has no assembler, compiler or process imports. It can compile its own source.
 
+An unresolved function or global name reports its namespace, identifier, source path and zero-based UTF-8 byte offset. For example, `call $absent` produces `compiler: unknown function $absent near byte …`. Quoted identifiers are decoded and control bytes are displayed as `?`. A failure in a source dependency also reports the entry import location. Numeric index errors remain separate.
+
 An unrecognized instruction emits an `unknown operator` line before the existing file and byte location on stderr. The source tool uses that line to distinguish instruction errors and maps the generated position to the original source for editors.
 
 ## Reproduce the fixed point
