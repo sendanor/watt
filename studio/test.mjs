@@ -4315,6 +4315,9 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.deepEqual(replies[61].params.diagnostics, []);
   assert.match(replies[63].result.text, /i32.const 3/);
   assert.equal(replies[64].result.revision, replies[63].result.diff.revision);
+  assert.deepEqual(replies[67].params.diagnostics, []);
+  assert.equal(replies[68].params.diagnostics[0].message, "peer/util.watt: duplicate macro near byte 26");
+  assert.deepEqual(replies[70].result.diagnostics, []);
   const [problem] = replies[36].result.diagnostics;
   assert.equal(problem.file, "file:///home/src/main.watt");
   assert.equal(problem.message, "lib/math.watt: duplicate macro near byte 35");
@@ -4322,6 +4325,14 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);
+  const key = "untitled:".padEnd(65535, "x") + "λ";
+  const wide = parse(await cmd([
+    {method:"textDocument/didOpen", params:{textDocument:{uri:key, version:1, text:"(module (func $retained))"}}},
+    {id:1, method:"textDocument/documentSymbol", params:{textDocument:{uri:key.replace("λ", "μ")}}},
+    {id:2, method:"textDocument/documentSymbol", params:{textDocument:{uri:key}}},
+  ].map(frame).join("")));
+  assert.equal(wide[1].error.message, "document not open");
+  assert.equal(wide[2].result[0].name, "retained");
   const mixed = frame(requests[2]).replace("Content-Length: ", "cONTENT-Length:\t");
   assert.deepEqual(parse(await cmd(mixed.repeat(2))), [replies[1], replies[1]]);
   for (const bad of [

@@ -634,6 +634,18 @@ fn language_server_replays_an_isolated_transcript() {
         "text":r#"(module (import-source "missing.watt" "f" (func $f)))"#
     }}});
     assert!(run(&(frame(&requests[0]) + &frame(&missing))) > 8);
+    let key = format!("untitled:{}λ", "x".repeat(65535 - "untitled:".len()));
+    let wide = frame(
+        &serde_json::json!({"method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":key,"version":1,"text":"(module (func $wide))"}
+        }}),
+    ) + &frame(
+        &serde_json::json!({"id":1,"method":"textDocument/documentSymbol",
+        "params":{"textDocument":{"uri":key}}}),
+    );
+    assert!(run(&wide) > 8);
+    let response = INPUT.with_borrow(Clone::clone);
+    assert!(String::from_utf8_lossy(&response).contains("\"name\":\"wide\""));
     let input = format!(
         "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n{}",
         requests.iter().map(frame).collect::<String>()

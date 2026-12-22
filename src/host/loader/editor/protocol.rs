@@ -100,13 +100,10 @@ fn reject_invalid_preparation_and_bound_diagnostic_arguments() {
     assert_eq!(message(" ok\n"), "ok");
 }
 
-// Only URI keys survive between host calls. The trusted editor supplies
-// stable record addresses. Borrow body ranges anew after every mutation.
-#[derive(Clone, Copy)]
-struct Documents<'a> {
-    index: &'a BTreeMap<String, u32>,
-    bytes: &'a [u8],
-}
+// The editor resolves open dependencies by exact URI. Copy only a reached
+// body before making a nested source call. No borrowed address survives a
+// guest mutation and a lookup failure cannot fall back to saved bytes.
+type Documents<'a> = &'a mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>;
 
 fn reserved(handle: i32) -> Result<u32> {
     match handle {
@@ -214,7 +211,7 @@ impl Scope {
 
     // Only the compiler sees expanded bytes. Ask WATT to map any error
     // back to the original document before producing the query snapshot.
-    fn validate(&mut self, docs: Option<Documents<'_>>) -> Result<(&'static str, String)> {
+    fn validate(&mut self, mut docs: Option<Documents<'_>>) -> Result<(&'static str, String)> {
         let verb = if docs.is_some() {
             "query-input"
         } else {
@@ -252,18 +249,12 @@ impl Scope {
                 if files.contains_key(&path) {
                     continue;
                 }
-                let open = docs
-                    .and_then(|docs| {
-                        let slot = docs.index.get(&format!("{HOME}{path}"))?;
-                        Some(document(docs.bytes, *slot))
-                    })
-                    .transpose()?;
-                let Some(text) = open.map(str::as_bytes).or_else(|| {
-                    self.saved
-                        .get(path.as_bytes())
-                        .filter(|_| backed)
-                        .map(Vec::as_slice)
-                }) else {
+                // Isolated input has no resolver and must never request dependencies.
+                let read = docs.as_mut().ok_or(fault("isolated import denied"))?;
+                let open = read(&format!("{HOME}{path}"))?;
+                let Some(text) =
+                    open.or_else(|| self.saved.get(path.as_bytes()).filter(|_| backed).cloned())
+                else {
                     return Ok(reject(&format!("source unavailable: {path}")));
                 };
                 (files.len() < 63)
@@ -271,7 +262,7 @@ impl Scope {
                     .ok_or(fault("query source limit exceeded"))?;
                 // Only expose this dependency to its preparation pass.
                 let entry = std::mem::replace(&mut self.path, path.clone());
-                let original = std::mem::replace(&mut self.text, text.to_vec());
+                let original = std::mem::replace(&mut self.text, text);
                 let result = self.invoke("dependency-input", &[], None);
                 self.path = entry;
                 let text = std::mem::replace(&mut self.text, original);
@@ -471,7 +462,30 @@ pub(super) fn serve(
     let route = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
-    let mut index = BTreeMap::<String, u32>::new();
+    let lookup = instance.get_typed_func::<(u32, u32), u32>(&mut store, "lookup")?;
+    // The header, URI and method each borrow the same transfer page in turn.
+    // Even the empty URI needs one lookup, and chunks may split a scalar.
+    let find = |store: &mut super::Store<super::StoreLimits>, key: &str| -> Result<u32> {
+        let mut offset = 0;
+        loop {
+            let end = (offset + WINDOW).min(key.len());
+            memory.write(&mut *store, WINDOW, &key.as_bytes()[offset..end])?;
+            let slot = lookup.call(&mut *store, (key.len() as u32, offset as u32))?;
+            if end == key.len() {
+                return Ok(slot);
+            }
+            offset = end;
+        }
+    };
+    let load =
+        |store: &mut super::Store<super::StoreLimits>, key: &str| -> Result<Option<Vec<u8>>> {
+            let slot = find(store, key)?;
+            if slot == 0 {
+                return Ok(None);
+            }
+            let bytes = memory.data(&*store);
+            Ok(Some(bytes[body_range(bytes, slot)?].to_vec()))
+        };
     while let Some(req) = read_frame(&mut input, |line| {
         memory.write(&mut store, WINDOW, line)?;
         header.call(&mut store, line.len() as u32)
@@ -481,7 +495,7 @@ pub(super) fn serve(
         let doc = &params["textDocument"];
         let uri = doc["uri"].as_str().unwrap_or_default();
         let id = &req["id"];
-        let slot = index.get(uri).copied().unwrap_or_default();
+        let slot = find(&mut store, uri)?;
         let version = doc["version"].as_i64();
         let changes = params["contentChanges"].as_array();
         let replacement = changes
@@ -523,8 +537,8 @@ pub(super) fn serve(
             2 => result(Value::Null),
             4..=6 => {
                 let items = if op == 6 {
-                    if let Some(handle) = index.remove(uri) {
-                        close.call(&mut store, handle)?;
+                    if slot != 0 {
+                        close.call(&mut store, slot)?;
                     }
                     vec![]
                 } else {
@@ -542,30 +556,18 @@ pub(super) fn serve(
                         .then_some(())
                         .ok_or(fault("invalid document size"))?;
                     memory.write(&mut store, body.start, text.as_bytes())?;
-                    index.insert(uri.to_owned(), handle);
-                    diagnostics(
-                        &mut scope,
-                        uri,
-                        text,
-                        path.map(|_| Documents {
-                            index: &index,
-                            bytes: memory.data(&store),
-                        }),
-                    )
+                    memory.write(&mut store, body.end, uri.as_bytes())?;
+                    let mut read = |key: &str| load(&mut store, key);
+                    diagnostics(&mut scope, uri, text, path.map(|_| &mut read as Documents))
                 };
                 json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
             }
             11 => {
-                let text = document(memory.data(&store), slot)?;
+                let text = document(memory.data(&store), slot)?.to_owned();
+                let text = text.as_str();
+                let mut read = |key: &str| load(&mut store, key);
                 let patch = &params["patch"];
-                let proposal = scope.preview(
-                    text,
-                    patch,
-                    path.map(|_| Documents {
-                        index: &index,
-                        bytes: memory.data(&store),
-                    }),
-                );
+                let proposal = scope.preview(text, patch, path.map(|_| &mut read as Documents));
                 let stale = proposal.is_err() && scope.stale_patch(text, patch);
                 let compiled = proposal.as_ref().is_ok_and(|(_, valid)| *valid);
                 let flags = (
@@ -616,14 +618,14 @@ pub(super) fn serve(
                     } else {
                         None
                     };
+                    let text = text.to_owned();
+                    let text = text.as_str();
+                    let mut read = |key: &str| load(&mut store, key);
                     match snapshot(
                         &mut scope,
                         text,
                         selector,
-                        path.map(|_| Documents {
-                            index: &index,
-                            bytes: memory.data(&store),
-                        }),
+                        path.map(|_| &mut read as Documents),
                     ) {
                         Err(_) => error(-32602, scope.source_error(text, "invalid selector")),
                         Ok(mut view) if op == 8 => {

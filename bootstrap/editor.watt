@@ -13,12 +13,13 @@
   (export "preview" (func $preview))
   (export "header" (func $header))
   (export "reply" (func $reply))
+  (export "lookup" (func $lookup))
   (export "reserve" (func $reserve))
   (export "close" (func $close))
   (export "route" (func $route))
 
   ;; LSP and field editing use separate instances. The transport copies the
-  ;; method to 65536 and indexes session handles by the original URI.
+  ;; method or URI chunk to 65536 and keeps no document index.
   ;; Return an action number, zero to ignore a notification, or a negative
   ;; protocol status. Only exit is accepted after shutdown.
   (global $shutdown (mut i32) (i32.const 0))
@@ -138,9 +139,8 @@
 
   ;; LSP instances use 256 stable records at 16384, separate from the
   ;; method and header window. Each 24-byte record contains the body
-  ;; pointer (zero when free), text size, URI size, padding and i64 version.
-  ;; The host owns the URI index. Only the editor owns the packed bodies.
-  (global $tail (mut i32) (i32.const 196608))
+  ;; pointer (zero when free), text size, URI size, lookup progress and
+  ;; i64 version. Each body is immediately followed by its exact URI bytes.
   (global $used (mut i32) (i32.const 0))
 
   ;; Validate a session handle before reading or moving an open body.
@@ -151,21 +151,68 @@
       (then (return (i32.const 0))))
     (i32.load (local.get $slot)))
 
-  ;; Compact the suffix and repair pointers without changing other handles.
-  ;; Empty documents may share the next body's start and need no copy.
+  ;; Compare one staged chunk. Both ranges have exactly size bytes.
+  ;; Read complete words first to keep long shared prefixes within fuel.
+  (func $uri_equal (param $start i32) (param $size i32) (result i32)
+    (local $i i32)
+    (block $tail
+      (loop $words
+        (br_if $tail (i32.lt_u (i32.sub (local.get $size) (local.get $i)) (i32.const 8)))
+        (if (i64.ne (i64.load align=1 (i32.add (local.get $start) (local.get $i)))
+            (i64.load offset=65536 (local.get $i)))
+          (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 8)))
+        (br $words)))
+    (loop $bytes
+      (if (i32.lt_u (local.get $i) (local.get $size))
+        (then
+          (if (i32.ne (i32.load8_u (i32.add (local.get $start) (local.get $i)))
+              (i32.load8_u offset=65536 (local.get $i)))
+            (then (return (i32.const 0))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $bytes))))
+    i32.const 1)
+
+  ;; A new lookup always starts at zero. Compare up to one page per call.
+  ;; Offset 12 tracks the matched prefix for each candidate. Only a full
+  ;; byte match returns a handle, including embedded NULs and split UTF-8.
+  (func $lookup (param $total i32) (param $offset i32) (result i32)
+    (local $size i32) (local $slot i32) (local $start i32) (local $matched i32)
+    (call $require (i32.le_u (local.get $total) (i32.const 8388608)))
+    (call $require (i32.le_u (local.get $offset) (local.get $total)))
+    (local.set $size (i32.sub (local.get $total) (local.get $offset)))
+    (if (i32.gt_u (local.get $size) (i32.const 65536))
+      (then (local.set $size (i32.const 65536))))
+    (local.set $slot (i32.const 16384))
+    (loop $records
+      (block $next
+        (br_if $next (i32.eqz (i32.load (local.get $slot))))
+        (br_if $next (i32.ne (i32.load offset=8 (local.get $slot)) (local.get $total)))
+        (if (local.get $offset)
+          (then (br_if $next (i32.ne (i32.load offset=12 (local.get $slot)) (local.get $offset)))))
+        (i32.store offset=12 (local.get $slot) (i32.const 0))
+        (local.set $start (i32.add (i32.load (local.get $slot)) (i32.load offset=4 (local.get $slot))))
+        (br_if $next (i32.eqz (call $uri_equal (i32.add (local.get $start) (local.get $offset)) (local.get $size))))
+        (local.set $matched (i32.add (local.get $offset) (local.get $size)))
+        (if (i32.eq (local.get $matched) (local.get $total)) (then (return (local.get $slot))))
+        (i32.store offset=12 (local.get $slot) (local.get $matched)))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 24)))
+      (br_if $records (i32.lt_u (local.get $slot) (i32.const 22528))))
+    i32.const 0)
+
+  ;; Compact text and URI together, preserving all other handles.
   (func $close (param $slot i32)
     (local $start i32) (local $length i32) (local $end i32) (local $record i32)
     (local.set $start (call $active (local.get $slot)))
     (call $require (local.get $start))
-    (local.set $length (i32.load offset=4 (local.get $slot)))
-    (global.set $used (i32.sub (global.get $used)
-        (i32.add (local.get $length) (i32.load offset=8 (local.get $slot)))))
+    (local.set $length (i32.add (i32.load offset=4 (local.get $slot)) (i32.load offset=8 (local.get $slot))))
     (memory.fill (local.get $slot) (i32.const 0) (i32.const 24))
     (if (i32.eqz (local.get $length)) (then (return)))
     (local.set $end (i32.add (local.get $start) (local.get $length)))
-    (memory.copy (local.get $start) (local.get $end) (i32.sub (global.get $tail) (local.get $end)))
-    (global.set $tail (i32.sub (global.get $tail) (local.get $length)))
-    (memory.fill (global.get $tail) (i32.const 0) (local.get $length))
+    (memory.copy (local.get $start) (local.get $end)
+      (i32.sub (i32.add (i32.const 196608) (global.get $used)) (local.get $end)))
+    (global.set $used (i32.sub (global.get $used) (local.get $length)))
+    (memory.fill (i32.add (i32.const 196608) (global.get $used)) (i32.const 0) (local.get $length))
     (local.set $record (i32.const 16384))
     (loop $shift
       (if (i32.ge_u (i32.load (local.get $record)) (local.get $end))
@@ -175,7 +222,7 @@
 
   ;; Zero requests a new handle. Check the post-edit quota before making
   ;; any change. The trusted adapter immediately fills the returned record's
-  ;; body from the decoded request, discarding the instance on a write trap.
+  ;; body and URI, discarding the instance on a write trap.
   (func $reserve (param $slot i32) (param $uri i32) (param $size i32) (param $version i64) (result i32)
     (local $next i32)
     (if (i32.or (i32.gt_u (local.get $uri) (i32.const 8388608))
@@ -203,11 +250,10 @@
               (local.set $slot (i32.add (local.get $slot) (i32.const 24)))
               (if (i32.eq (local.get $slot) (i32.const 22528)) (then (return (i32.const -1))))
               (br $free))))))
-    (i32.store (local.get $slot) (global.get $tail))
+    (i32.store (local.get $slot) (i32.add (i32.const 196608) (global.get $used)))
     (i32.store offset=4 (local.get $slot) (local.get $size))
     (i32.store offset=8 (local.get $slot) (local.get $uri))
     (i64.store offset=16 (local.get $slot) (local.get $version))
-    (global.set $tail (i32.add (global.get $tail) (local.get $size)))
     (global.set $used (local.get $next))
     local.get $slot)
 

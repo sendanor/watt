@@ -65,6 +65,12 @@
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/patch.watt","text":"(module (import-source \"library.watt\" \"inc\" (func $f (param i32) (result i32))) (func (export \"main\") (result i32) (call $f (i32.const 2))))","version":1}}},
   {"id":45,"method":"watt/patch","params":{"textDocument":{"uri":"file:///home/patch.watt"},"patch":{"revision":"e4252a12a63d96fd32d2d361fe8628db783f24171a0fa446069f2b79c37a93d5","edits":[{"id":"main/code/const/0","old":"2","value":"3"}]}}},
   {"id":46,"method":"watt/query","params":{"textDocument":{"uri":"file:///home/patch.watt"}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/left/util.watt","text":"(module (func (export \"f\")))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/peer/util.watt","text":"(module (macro $x) (macro $x) (func ($x)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/left/main.watt","text":"(module (import-source \"util.watt\" \"f\" (func $f)) (export \"f\" (func $f)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/peer/main.watt","text":"(module (import-source \"util.watt\" \"f\" (func $f)) (export \"f\" (func $f)))","version":1}}},
+  {"method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///home/peer/util.watt"}}},
+  {"id":47,"method":"watt/query","params":{"textDocument":{"uri":"file:///home/left/main.watt"}}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

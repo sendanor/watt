@@ -63,13 +63,14 @@ fn with_input(p: &Project, args: &[&str], input: &str, code: i32) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    // A reply may fill stdout before the client has sent the next frame.
+    let mut stdin = child.stdin.take().unwrap();
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        output
+    });
     if args.last() == Some(&"lsp") && code == 0 {
         assert!(output.status.success(), "{:?}", output);
         return String::from_utf8(output.stdout).unwrap();
@@ -4037,6 +4038,12 @@ fn shared_lsp_session_is_ephemeral() {
         out[64]["result"]["revision"],
         out[63]["result"]["diff"]["revision"]
     );
+    assert_eq!(out[67]["params"]["diagnostics"], serde_json::json!([]));
+    assert_eq!(
+        out[68]["params"]["diagnostics"][0]["message"],
+        "peer/util.watt: duplicate macro near byte 26"
+    );
+    assert_eq!(out[70]["result"]["diagnostics"], serde_json::json!([]));
     let import = &out[36]["result"]["diagnostics"][0];
     assert_eq!(import["file"], "file:///home/src/main.watt");
     assert_eq!(
@@ -4138,6 +4145,19 @@ fn shared_lsp_session_is_ephemeral() {
     let expected = frame(&out[1]).repeat(2);
     assert_eq!(session(&p, &["lsp"], &wire, 0), expected);
     assert_eq!(with_input(&p, &["lsp"], &wire, 0), expected);
+
+    // The UTF-8 sequence for λ crosses the transfer page. A different
+    // suffix must not resolve to the handle that matched the first page.
+    let key = format!("untitled:{}λ", "x".repeat(65535 - "untitled:".len()));
+    let wire = [
+        serde_json::json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":key,"version":1,"text":"(module (func $retained))"}}}),
+        serde_json::json!({"id":1,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":key.replace('λ',"μ")}}}),
+        serde_json::json!({"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":key}}}),
+    ].iter().map(frame).collect::<String>();
+    let replies = parse(session(&p, &["lsp"], &wire, 0));
+    assert_eq!(replies, parse(with_input(&p, &["lsp"], &wire, 0)));
+    assert_eq!(replies[1]["error"]["message"], "document not open");
+    assert_eq!(replies[2]["result"][0]["name"], "retained");
 
     // A saved entry may fall back to its saved dependency after didClose.
     // The open entry still overrides its deliberately invalid disk copy.
