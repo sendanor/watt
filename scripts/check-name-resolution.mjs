@@ -372,6 +372,83 @@ function exerciseCaseGrant(limit) {
   console.log("PASS configured case limit,", limit, "named tests and first excess case on all three paths")
 }
 
+function exerciseUnknownNames() {
+  const file = "missing.watt"
+  const out = "last-good.wasm"
+  const prefix = [
+    ";; @copyright 2026 Sendanor <info@sendanor.fi>",
+    ";; @license MIT",
+    ";; UTF-8 byte positions after café and 🛰.",
+    "(module (distinct $Tick i32)",
+    "  (global $value (mut i32) (i32.const 5))",
+    "  (func $five (result i32) (i32.const 5))",
+    "  (func $id (param i32) (result i32) (local.get 0))",
+    '  (func $probe (export "probe") (result i32)',
+    "    (test $ok (args) (expect 5))",
+    "    ",
+  ].join("\r\n")
+  function save(body) {
+    const text = prefix + body + "))\r\n"
+    writeFileSync(join(work, file), text)
+    run("disk", "put", "qa.disk", file, file)
+    return text
+  }
+  const guest = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", "--compiler", "compiler.wasm"]
+  const paths = [
+    ["CLI", ["build", file, "-o", out], ["test", file], () => readFileSync(join(work, out))],
+    ["WATTLE", [...guest, "build", file, out], [...guest, "test", file], () => run("disk", "cat", "qa.disk", out)],
+  ]
+  save("call $five global.set $value (call $id (global.get $value))")
+  let reference
+  for (const [, build, test, read] of paths) {
+    run(...build)
+    const bytes = read()
+    assert.equal(new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.probe(), 5)
+    reference ??= bytes
+    assert.deepEqual(bytes, reference)
+    run(...test)
+  }
+
+  // A symbol defined only in the other namespace is still missing.
+  // The byte offset belongs to the use, not the earlier declaration.
+  const func = /\bfunc(?:tion)?\b/i
+  const global = /\bglobal\b/i
+  for (const [body, operand, kind] of [
+    ["call $absent call $id", "$absent", func],
+    ["(call $id (call $value))", "$value", func],
+    ["global.get $absent call $id", "$absent", global],
+    ["(call $id (global.get $five))", "$five", global],
+    ["i32.const 5 global.set $absent global.get $value", "$absent", global],
+    ["call 99", "99", null],
+  ]) {
+    const text = save(body)
+    const offset = Buffer.byteLength(text.slice(0, text.lastIndexOf(operand)))
+    const position = new RegExp("\\bbyte (?:offset )?" + offset + "\\b")
+    for (const [host, build, test, read] of paths) {
+      for (const args of [build, test]) {
+        const label = [host, args === build ? "build" : "test", body].join("/")
+        try {
+          const message = invoke(args, {}, 2)
+          assert.deepEqual(read(), reference)
+          assert.doesNotMatch(message, /command trapped|wasm backtrace/i)
+          const line = message.split("\n").find(s => s.includes(file) && position.test(s))
+          assert.ok(line, message)
+          if (kind) {
+            assert.ok(line.includes(operand), message)
+            assert.match(line, kind)
+          } else {
+            assert.doesNotMatch(line, /\$(?:five|value|probe|id|absent)\b/)
+          }
+          console.log("PASS", label)
+        } catch (error) {
+          failures.push(label)
+          console.error("FAIL", label, error.message)
+        }
+      }
+    }
+  }
+}
+
 // A larger allowance must not allocate a table for tests that do not exist.
 // With 210 initial pages, a 16 MiB host has 46 spare pages. Reserving one
 // page per 256 allowed cases would reject even two tests at 11777.
@@ -428,6 +505,7 @@ function exerciseSparseCases() {
 
 try {
   prepare()
+  exerciseUnknownNames()
   for (const kind of ["func", "global"]) {
     exercise(kind, 512, 10000)
     exercise(kind, 1024, 24000)
