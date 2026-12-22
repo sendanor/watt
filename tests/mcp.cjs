@@ -48,7 +48,10 @@ function configuredServer(t, settings, disk, ...options) {
 }
 
 async function stdio(t, disk, ...options) {
-    const child = server(t, disk, ...options);
+    return client(server(t, disk, ...options));
+}
+
+async function client(child) {
     const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
     const send = msg => child.stdin.write((typeof msg === 'string' ? msg : JSON.stringify(msg)) + '\n');
     const next = async () => JSON.parse((await lines.next()).value);
@@ -435,4 +438,34 @@ test('transport settings bound HTTP messages and active sessions', async t => {
     const key = first.headers.get('mcp-session-id');
     assert.equal((await fetch(url,{method:'DELETE',headers:{...headers,'mcp-session-id':key}})).status,204);
     assert.equal((await post(body)).status,200);
+});
+
+test('explain reports only wire counts and charges one attempt for a rejected response', async t=>{
+    const {disk}=project(t);
+    const body=JSON.stringify({error:'private provider details'});
+    let calls=0;
+    const provider=require('node:http').createServer(async(req,res)=>{
+        for await (const chunk of req) assert.ok(chunk.length);
+        calls++;
+        res.end(body);
+    });
+    provider.listen(0,'127.0.0.1');
+    t.after(()=>provider.close());
+    await once(provider,'listening');
+    const settings={
+        WATT_MODEL:'local',WATT_AI_WIRE_BYTES:'8',
+        WATT_OPENAI_BASE_URL:'http://127.0.0.1:'+provider.address().port+'/v1',
+        WATT_OPENAI_API_KEY:'',OPENAI_API_KEY:''
+    };
+    const open=env=>client(configuredServer(t,env,disk,'--allow-ai','openai','--ai-calls','1'));
+    const invalid=await open({...settings,WATT_AI_WIRE_BYTES:'0'});
+    for (let i=0;i<2;i++) {
+        assert.match(await invalid.call('explain',{path:lib},true),/WATT_AI_WIRE_BYTES/);
+    }
+    assert.equal(calls,0);
+    const active=await open(settings);
+    const reply=await active.call('explain',{path:lib},true);
+    assert.equal(reply,`AI response received at least ${Buffer.byteLength(body)} bytes, allowed 8 bytes.`);
+    assert.match(await active.call('explain',{path:lib},true),/budget exhausted/);
+    assert.equal(calls,1);
 });

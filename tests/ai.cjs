@@ -188,6 +188,13 @@ test('Codex authoring repairs failed checks and refuses missing usage or an over
     const log=s=>out.push(s);
     const host={env:{},log,error:log,fetch:()=>assert.fail('unexpected HTTP call')};
     const text=JSON.stringify({reuse:{file:'math.watt',export:'add'}});
+    const env={WATT_AI_DRAFT_OUTPUT_TOKENS:'50001'};
+    assert.equal(await agent(args,{...host,env,launch:()=>assert.fail('unreserved call')}),1);
+    assert.equal(JSON.parse(out.pop()).failure,'BUDGET_EXHAUSTED');
+    assert.equal(await agent(args,{...host,env:{WATT_AI_WIRE_BYTES:'0'}}),2);
+    assert.match(out.pop(),/WATT_AI_WIRE_BYTES/);
+    assert.equal(await agent(args,{...host,env:{WATT_AI_WIRE_BYTES:'1'},launch:fixture().launch}),2);
+    assert.match(out.pop(),/allowed 1 bytes/);
     const first=fixture({text:JSON.stringify({source:fs.readFileSync(join(dir,'math.watt'),'utf8').replace('i32.add','i32.sub')}),tokens:111});
     const second=fixture({text,tokens:222});
     const calls=[first,second];
@@ -230,7 +237,8 @@ test('WASI and authoring share the configured Chat Completions endpoint over loo
     t.after(()=>server.close());
     await once(server,'listening');
     const env={PATH:process.env.PATH,WATT_OPENAI_BASE_URL:'http://127.0.0.1:'+server.address().port+'/v1',
-        WATT_OPENAI_API:'chat',WATT_MODEL:'local',OPENAI_API_KEY:key};
+        WATT_OPENAI_API:'chat',WATT_MODEL:'local',OPENAI_API_KEY:key,
+        WATT_AI_OUTPUT_TOKENS:'311', WATT_AI_DRAFT_OUTPUT_TOKENS:'2200'};
     const run=promisify(execFile);
     const guest=run(watt,['run','--wasi','--allow-ai','openai',module],{env,timeout:6000});
     guest.child.stdin.end('What is 6 times 7?\n');
@@ -240,6 +248,61 @@ test('WASI and authoring share the configured Chat Completions endpoint over loo
     assert(JSON.parse(preview.stdout).passed);
     assert.deepEqual(requests.map(r=>r.path),['/v1/chat/completions','/v1/chat/completions']);
     assert(requests.every(r=>!r.auth && r.body.model==='local'));
+    assert.deepEqual(requests.map(r=>r.body.max_tokens),[311,2200]);
     assert.equal(requests[0].body.messages[0].role,'user');
     assert.equal(requests[1].body.messages[0].role,'system');
+});
+
+test('host provider limits count wire bytes and preserve independent output budgets',async()=>{
+    const {configuration,LimitError}=require('../scripts/ai.cjs');
+    const config=(env={})=>configuration('openai',{WATT_MODEL:'test',OPENAI_API_KEY:key,...env});
+    const json=JSON.stringify({status:'completed',usage:{total_tokens:6},output:[
+        {type:'message',role:'assistant',content:[{type:'output_text',text:'λ'}]}
+    ]});
+    for (const [name,value] of Object.entries({
+        WATT_AI_TIMEOUT_MS:'2147483648',WATT_AI_DRAFT_TIMEOUT_MS:'0',
+        WATT_AI_OUTPUT_TOKENS:'1.2',WATT_AI_DRAFT_OUTPUT_TOKENS:'1e2',WATT_AI_WIRE_BYTES:key
+    })) {
+        assert.throws(()=>config({[name]:value}),e=>e instanceof LimitError &&
+            e.message.includes(name) && !e.message.includes(key));
+    }
+    for (const instructions of [undefined,'draft']) {
+        const short=config({WATT_AI_TIMEOUT_MS:instructions ? '90000' : '1',
+            WATT_AI_DRAFT_TIMEOUT_MS:instructions ? '1' : '60000'});
+        const send=async(url,{signal})=>new Promise((resolve,reject)=>{
+            const watchdog=setTimeout(()=>reject(new Error('deadline missing')),1000);
+            signal.addEventListener('abort',()=>{
+                clearTimeout(watchdog);
+                reject(signal.reason);
+            },{once:true});
+        });
+        await assert.rejects(main({...short,prompt,instructions},{send}),{name:'TimeoutError'});
+    }
+    const size=Buffer.byteLength(json);
+    const policy=config({WATT_AI_WIRE_BYTES:String(size),WATT_AI_OUTPUT_TOKENS:'45',
+        WATT_AI_DRAFT_OUTPUT_TOKENS:'678',WATT_AI_DRAFT_TIMEOUT_MS:'3000'});
+    for (const instructions of [undefined,'draft']) {
+        assert.equal(await main({...policy,prompt,instructions},{send:async(url,options)=>{
+            assert.equal(JSON.parse(options.body).max_output_tokens,instructions ? 678 : 45);
+            return new Response(json);
+        }}),'λ');
+    }
+    await assert.rejects(main({...policy,prompt},{send:async()=>new Response(json+' ')}),
+        e=>e instanceof LimitError && e.message===`AI response received at least ${size+1} bytes, allowed ${size} bytes.`);
+    const large=json+' '.repeat((2<<20)+1-size);
+    const send=async()=>new Response(large);
+    await assert.rejects(main({...config(),prompt},{send}),/2097153 bytes, allowed 2097152 bytes/);
+    assert.equal(await main({...config({WATT_AI_WIRE_BYTES:'2097154'}),prompt},{send}),'λ');
+});
+
+test('host Codex stream and process deadlines are independent of the guest',async()=>{
+    const {configuration}=require('../scripts/ai.cjs');
+    const config=configuration('codex',{WATT_AI_TIMEOUT_MS:'75000',WATT_AI_WIRE_BYTES:'1'});
+    const f=fixture();
+    await assert.rejects(main({...config,prompt},{launch:(cmd,args,options)=>{
+        assert.equal(options.timeout,75000);
+        assert.equal(options.env.WATT_AI_TIMEOUT_MS,undefined);
+        return f.launch(cmd,args,options);
+    }}),/allowed 1 bytes/);
+    assert.equal(f.child.killed,true);
 });

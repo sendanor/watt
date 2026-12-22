@@ -309,7 +309,7 @@ target/debug/watt generate "Reuse add" --root examples/agent \
 
 Look for `import-source` and `Preview passed`. WATT checks two sums against [independent tests](examples/agent/checks.watt). The preview needs no key and leaves the project unchanged. To use your ChatGPT login, run `codex login` and replace `--mock reuse.json` with `--provider codex`. Both `generate` and `optimize` can ask for a new draft when checks fail. The [agent guide](bootstrap/agent.md) covers permissions, limits and saving an edit.
 
-Use `--provider openai` for the OpenAI API or a [configured compatible server](bootstrap/ai.md#configure-an-openai-compatible-server). Live providers receive selected sources and checks and can consume quota.
+The host can [set provider deadlines, response sizes and output budgets](bootstrap/ai.md#local-provider-limits). Use `--provider openai` for the OpenAI API or a [configured compatible server](bootstrap/ai.md#configure-an-openai-compatible-server). Live providers receive selected sources and checks and can consume quota.
 
 ## Connect an external coding agent
 
