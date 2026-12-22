@@ -372,6 +372,76 @@ function exerciseCaseGrant(limit) {
   console.log("PASS configured case limit,", limit, "named tests and first excess case on all three paths")
 }
 
+// TODO: Preserve argument origins in compiler.watt's direct call check.
+// $consume pops the last argument first, but positions use source order.
+function exerciseDistinctArguments() {
+  const file = "axis.watt"
+  const out = "axis.wasm"
+  const guest = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", "--compiler", "compiler.wasm"]
+  const paths = [
+    ["CLI", ["check", file], ["build", file, "-o", out], () => readFileSync(join(work, out))],
+    ["WATTLE", [...guest, "check", file], [...guest, "build", file, out], () => run("disk", "cat", "qa.disk", out)],
+  ]
+  function save(first, second) {
+    const text = [
+      ";; @copyright 2026 Sendanor <info@sendanor.fi>",
+      ";; @license MIT",
+      "(module",
+      "  (distinct $Vertical f64)",
+      "  (distinct $Heading f64)",
+      "  (func $axis (param $up $Vertical) (param $front $Heading) (result f64)",
+      "    (f64.add (unwrap $Vertical (local.get $up)) (unwrap $Heading (local.get $front))))",
+      '  (func (export "probe") (result f64)',
+      "    ;; Both values have the same f64 representation. Check UTF-8 offsets after λ.",
+      "    (call $axis (wrap " + first + " (f64.const 1)) (wrap " + second + " (f64.const 2)))))",
+    ].join("\r\n")
+    writeFileSync(join(work, file), text)
+    run("disk", "put", "qa.disk", file, file)
+    return text
+  }
+
+  // Use the same guest encoder for the plain WAT reference. The seed can
+  // use a different section length encoding for the same instructions.
+  const plain = '(module (func $axis (param f64 f64) (result f64) (f64.add (local.get 0) (local.get 1))) ' +
+    '(func (export "probe") (result f64) (call $axis (f64.const 1) (f64.const 2))))'
+  writeFileSync(join(work, "axis.wat"), plain)
+  run("disk", "put", "qa.disk", "axis.wat", "axis.wat")
+  run(...guest, "build", "axis.wat", "plain.wasm")
+  const reference = run("disk", "cat", "qa.disk", "plain.wasm")
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(reference)).exports.probe(), 3)
+  save("$Vertical", "$Heading")
+  for (const [, check, build, read] of paths) {
+    run(...check)
+    run(...build)
+    assert.deepEqual(read(), reference)
+  }
+
+  for (const [index, expected, actual] of [[1, "$Vertical", "$Heading"], [2, "$Heading", "$Vertical"]]) {
+    const text = save(actual, actual)
+    const start = index === 1 ? text.indexOf("(wrap ") : text.lastIndexOf("(wrap ")
+    const offset = Buffer.byteLength(text.slice(0, start))
+    const position = new RegExp("\\bbyte (?:" + offset + "|" + (offset + 1) + ")\\b")
+    for (const [host, check, build, read] of paths) {
+      for (const args of [check, build]) {
+        const label = [host, args === check ? "check" : "build", "argument " + index].join("/")
+        try {
+          const message = invoke(args, {}, 2)
+          assert.deepEqual(read(), reference)
+          const line = message.split("\n").find(s => s.includes("TYPE_MISMATCH") && s.includes(file))
+          assert.ok(line && line.includes("$axis"), message)
+          assert.match(line, new RegExp("\\bargument #?" + index + "\\b", "i"))
+          assert.ok(line.indexOf(expected) >= 0 && line.indexOf(actual) > line.indexOf(expected), message)
+          assert.match(line, position)
+          console.log("PASS", label)
+        } catch (error) {
+          failures.push(label)
+          console.error("FAIL", label, error.message)
+        }
+      }
+    }
+  }
+}
+
 function exerciseUnknownNames() {
   const file = "missing.watt"
   const out = "last-good.wasm"
@@ -505,6 +575,7 @@ function exerciseSparseCases() {
 
 try {
   prepare()
+  exerciseDistinctArguments()
   exerciseUnknownNames()
   for (const kind of ["func", "global"]) {
     exercise(kind, 512, 10000)
