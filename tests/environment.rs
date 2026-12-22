@@ -402,6 +402,83 @@ fn cli_scalar_invocation_checks_argument_types() {
 }
 
 #[test]
+fn configured_test_case_budget_is_shared_by_compilers_and_runner() {
+    let p = workspace("case-grants", false);
+    let invoke = |args: &[&str], budget: &str, status: i32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(args)
+            .env("WATT_TEST_CASES", budget)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{args:?}: {log}");
+        log.into_owned()
+    };
+    let source = |n: usize| {
+        let mut text = String::from(
+            "(module (distinct $T i32) (func (export \"id\") (param i32) (result i32)\n",
+        );
+        for i in 0..n {
+            text.push_str(&format!("(test (args {i}) (expect {i}))\n"));
+        }
+        text.push_str("local.get 0))");
+        text
+    };
+    let large = source(1025);
+    p.put("large.watt", &large);
+    put(&p, "large.watt", &large);
+    let build = ["build", "large.watt", "-o", "large.wasm"];
+    let nested = [
+        "run",
+        "--shell",
+        "--disk",
+        "dev",
+        "shell.wasm",
+        "--",
+        "build",
+        "large.watt",
+        "large.wasm",
+    ];
+    let direct = [
+        "run",
+        "--wasi",
+        "--root",
+        ".",
+        "compiler.wasm",
+        "--",
+        "build",
+        "large.watt",
+        "-o",
+        "direct.wasm",
+    ];
+    for args in [&build[..], &direct, &nested] {
+        let error = invoke(args, "1024", 2);
+        assert!(
+            error.contains("large.watt") && error.contains("1025 cases (limit 1024) near byte"),
+            "{error}"
+        );
+        invoke(args, "1025", 0);
+    }
+    assert_eq!(p.read("large.wasm"), p.read("direct.wasm"));
+    for bad in ["0", "4097", "-1"] {
+        assert!(invoke(&build, bad, 2).contains("WATT_TEST_CASES"));
+    }
+    let small = source(2).replace("(distinct $T i32)", "");
+    p.put("small.watt", &small);
+    assert!(invoke(&["check", "small.watt"], "1", 2).contains("2 cases"));
+    invoke(&["build", "small.watt", "-o", "small.wasm"], "2", 0);
+    invoke(
+        &["test", "--emit-wasm", "small.watt", "-o", "tests.wasm"],
+        "2",
+        0,
+    );
+    let replay = ["test", "tests.wasm", "--target", "small.wasm"];
+    assert!(invoke(&replay, "1", 2).contains("2 cases"));
+    invoke(&replay, "2", 0);
+}
+
+#[test]
 fn command_and_compiler_budgets_are_host_owned() {
     let p = workspace("host-budgets", false);
     let source = r#"(module (distinct $T i32) (func (export "probe") (result i32) (test (args) (expect 7)) i32.const 7))"#;

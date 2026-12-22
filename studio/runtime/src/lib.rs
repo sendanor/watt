@@ -9,7 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmi::core::TrapCode;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, Val};
 
+#[no_mangle]
+pub extern "C" fn set_test_cases(limit: usize) {
+    assert!((1..=4096).contains(&limit));
+    TEST_CASES.set(limit);
+}
+
 thread_local! {
+    static TEST_CASES: std::cell::Cell<usize> = const { std::cell::Cell::new(1024) };
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OUTPUT: RefCell<String> = const { RefCell::new(String::new()) };
 }
@@ -543,9 +550,16 @@ fn run(
     let mut fuel = 2_000_000;
     if let Some(tests) = suite {
         let mut lines = vec![];
+        let count = tests.exports().count();
+        let limit = TEST_CASES.get();
+        if count > limit {
+            return Err(
+                format!("Suite has {count} test cases, limit {limit} (WATT_TEST_CASES)").into(),
+            );
+        }
         for export in tests.exports() {
             let name = export.name();
-            if lines.len() >= 1024 || name.len() > 512 || !name.starts_with("test_") {
+            if name.len() > 512 || !name.starts_with("test_") {
                 return Err("Invalid test suite export or limit exceeded".into());
             }
             let (mut store, instance, mut linker) = fresh(engine, module, fuel)?;

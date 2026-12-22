@@ -15,7 +15,7 @@ for (const stage of stages.slice(1)) {
     module: "wasi_snapshot_preview1", name, kind: "function",
   })))
   assert.deepEqual(Module.exports(compiler), [
-    { name: "memory", kind: "memory" }, { name: "_start", kind: "function" },
+    { name: "memory", kind: "memory" }, { name: "watt_test_cases", kind: "global" }, { name: "_start", kind: "function" },
   ])
 }
 for (const stage of stages) {

@@ -45,10 +45,8 @@ pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> R
             "missing independent oracle for {}",
             property.name
         );
-        ensure!(
-            cases.len() + property.cases as usize <= super::MAX_CASES,
-            "suite exceeds test limit"
-        );
+        super::check_count(cases.len() + property.cases as usize)
+            .with_context(|| property.span.to_string())?;
         let mut state = property.seed;
         let mut attempts = 0;
         for index in 0..property.cases {

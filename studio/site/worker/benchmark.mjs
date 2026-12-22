@@ -1,3 +1,4 @@
+import { runtimeExports } from "./policy.mjs";
 // Only the two bundled modules run directly in the Worker. Targets,
 // harnesses and private compilers stay inside fresh Wasmi interpreters.
 import { compiler, decode } from "./toolset.mjs";
@@ -41,7 +42,7 @@ function validate(modules, bytes, cases) {
 }
 
 function execute(modules, target, harness, iterations, samples, seed, max) {
-  const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
+  const vm = runtimeExports(modules.runtime);
   const meter = new WebAssembly.Instance(modules.measure, {}).exports;
   const size = target.length + harness.length;
   if (size > 1048576) throw Error("Benchmark modules exceed 1 MiB.");

@@ -61,6 +61,9 @@ fn reset_target_and_suite_for_every_case() {
         (global $count (mut i32) (i32.const 0))
         (func $once (export "test_a") (export "test_b") (result i32)
           call $next global.get $count i32.sub i32.const 1 global.set $count))"#;
+    set_test_cases(1);
+    assert!(invoke(source, suite, "").contains("2 test cases, limit 1"));
+    set_test_cases(1024);
     let results = invoke(source, suite, "");
     assert_eq!(results.matches("PASS ").count(), 2);
     assert!(invoke(source, &suite.replace("test_b", "bad"), "").starts_with("Error:"));
@@ -124,6 +127,20 @@ fn private_compiler_must_return_both_modules_and_only_named_outputs() {
         "main.watt",
         include_str!("../../../examples/square/square.watt"),
     )];
+    let legacy = compiler.replace("(export \"watt_test_cases\")", "");
+    assert!(tool(&legacy, 0, &args, &outputs, "", &files).is_ok());
+    let immutable = r#"(module (global (export "watt_test_cases") i32 (i32.const 1)) (func (export "_start")))"#;
+    assert!(tool(immutable, 0, &args, &outputs, "", &files)
+        .unwrap_err()
+        .contains("invalid request"));
+    let pair = files[0].1.replace(
+        "(test (args 5)",
+        "(test (args 4) (expect 16)) (test (args 5)",
+    );
+    set_test_cases(1);
+    let rejected = tool(compiler, 0, &args, &outputs, "", &[("main.watt", &pair)]);
+    set_test_cases(1024);
+    assert!(rejected.unwrap_err().contains("limit"));
     let result = tool(compiler, 0, &args, &outputs, "", &files).unwrap();
     assert_eq!(
         result.windows(4).filter(|bytes| *bytes == b"\0asm").count(),

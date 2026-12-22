@@ -186,3 +186,7 @@ Set the Sites runtime secret `WATT_SETTINGS_KEY` to 32 random bytes encoded as 6
 Copyright 2026 Sendanor <info@sendanor.fi>. The Studio code in this directory uses [FSL-1.1-MIT](LICENSE.md). Under its [terms](https://fsl.software/), each version is also licensed under MIT on the second anniversary of its first availability. The change applies to new Studio versions. Earlier MIT releases retain their terms.
 
 The bundled WATT compiler, command sources, starter programs and library entries retain their [MIT license](../LICENSE). Third-party dependencies retain their respective licenses. The public deployment serves [Studio terms](https://studio.wattlang.site/STUDIO-LICENSE.txt) and [library terms](https://studio.wattlang.site/LICENSE.txt) separately.
+
+## Test suite budget
+
+Set the Worker environment variable `WATT_TEST_CASES` to a decimal integer from 1 to 4096. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.

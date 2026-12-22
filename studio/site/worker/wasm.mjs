@@ -1,3 +1,4 @@
+import { runtimeExports } from "./policy.mjs";
 // The compiler can read a snapshot and write only the requested artifacts. It has
 // no handles for D1, the network, settings, or the user's live disk.
 const utf8 = new TextEncoder();
@@ -137,7 +138,8 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
       };
     }
   }
-  const instance = new WebAssembly.Instance(module, imports);
+  const instance = new WebAssembly.Instance(module.module ?? module, imports);
+  if (module.caseLimit) instance.exports.watt_test_cases.value = module.caseLimit;
   try {
     instance.exports._start();
   } catch (e) {
@@ -174,7 +176,7 @@ export function evaluate(modules, operation, source) {
     if (operation === "doc")
       return executeWasi(modules.source, ["source.wasm", "repl", "repl"], { repl: source }, "").output;
     const binary = compile(modules.compiler, { "expr.watt": source }, "expr.watt");
-    const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
+    const vm = runtimeExports(modules.runtime);
     const start = vm.prepare(binary.length);
     new Uint8Array(vm.memory.buffer, start, binary.length).set(binary);
     const length = vm.evaluate(operation === "type");
@@ -185,7 +187,7 @@ export function evaluate(modules, operation, source) {
 }
 
 export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure) {
-  const vm = new WebAssembly.Instance(runtime, {}).exports;
+  const vm = runtimeExports(runtime);
   const input = probes ?? utf8.encode(call);
   const size = binary.length + suite.length + input.length;
   if (size > 1048576) throw Error("Module exceeds 1 MiB");
@@ -211,7 +213,7 @@ export function candidate(runtime, code, args, files, outputs, role = 0, stdin =
   ];
   const size = fields.reduce((n, field) => n + 4 + field.length, 0);
   if (size > 1048576) throw Error("compiler: snapshot exceeds 1 MiB");
-  const vm = new WebAssembly.Instance(runtime, {}).exports;
+  const vm = runtimeExports(runtime);
   let p = vm.prepare(size);
   const bytes = new Uint8Array(vm.memory.buffer);
   const view = new DataView(bytes.buffer);

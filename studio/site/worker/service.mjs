@@ -1,3 +1,4 @@
+import { casePolicy } from "./policy.mjs";
 import { shell } from "./shell.mjs";
 import { author } from "./agent.mjs";
 import { DiskError, maxDiskBytes, operate, snapshot } from "./disk.mjs";
@@ -255,6 +256,7 @@ export async function serve(request, env, modules) {
   try {
     if (!agent && request.headers.get("x-watt-profile") !== (await digest("profile:" + owner)))
       return json({ error: "Account changed. Reload this page." }, 403);
+    modules = casePolicy(modules, env.WATT_TEST_CASES);
     const audience = url.origin + "/api/mcp";
     const connection = external
       ? await authenticate(env.DB, request.headers.get("authorization"), audience)

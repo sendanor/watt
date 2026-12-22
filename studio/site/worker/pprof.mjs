@@ -1,3 +1,4 @@
+import { runtimeExports } from "./policy.mjs";
 // Only the trusted WATT decoder reads compiler metadata. File labels
 // never authorize reads, including when a private compiler supplied them.
 export function readLocations(measure, mapped) {
@@ -21,7 +22,7 @@ export function readLocations(measure, mapped) {
 // Instantiate only the bundled driver and interpreter in the Worker.
 // The interpreter validates and executes both binaries without capabilities.
 export function collectCounters(modules, binary, name, iterations, requested = false) {
-  const vm = new WebAssembly.Instance(modules.runtime, {}).exports;
+  const vm = runtimeExports(modules.runtime);
   const label = new TextEncoder().encode(name);
   const stacks = [];
   function run(code, prefix, sampler) {

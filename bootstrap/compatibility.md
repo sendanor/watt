@@ -76,7 +76,7 @@ Each case runs on fresh instances of the original and measured programs. Results
 
 ## Host test extensions
 
-The [native CLI](contracts.md) also supports contracts, generated cases and report comparisons. Both compilers reserve `@` for explicit test labels and `#` for ordinals. Both compilers escape literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. In labels, only `%` and `@` need escaping. Extraction rejects unsupported test forms. Both inline and standalone suites allow 1,024 tests with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
+The [native CLI](contracts.md) also supports contracts, generated cases and report comparisons. Both compilers reserve `@` for explicit test labels and `#` for ordinals. Both compilers escape literal `%`, `@` and `#` in target names as `%25`, `%40` and `%23` in test exports. In labels, only `%` and `@` need escaping. Extraction rejects unsupported test forms. Both inline and standalone suites allow 1,024 tests by default (`WATT_TEST_CASES` on the host) with export names up to 512 bytes. In standalone reports the implementation digest covers zero bytes because the implementation is chosen at execution time. The compatibility script runs one host-generated suite against two C3 builds and requires the faulty one to fail.
 
 ## Proof checking
 

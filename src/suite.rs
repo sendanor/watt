@@ -1,8 +1,24 @@
 pub mod command;
 pub mod generate;
-// TODO(QA): Coordinate a configurable case budget with the guest compiler's
-// ID table and export limit. On overflow, report the count, limit and location.
-pub const MAX_CASES: usize = 1024;
+// A suite exports one function per test. The compiler has 4096 name slots.
+pub fn case_limit() -> Result<usize> {
+    let n = crate::host::allowance("WATT_TEST_CASES", 1024)?;
+    ensure!(
+        n <= 4096,
+        "WATT_TEST_CASES exceeds the 4096-entry export table"
+    );
+    Ok(n as usize)
+}
+
+pub fn check_count(count: usize) -> Result<()> {
+    let limit = case_limit()?;
+    ensure!(
+        count <= limit,
+        "test limit exceeded: {count} cases (limit {limit}, WATT_TEST_CASES)"
+    );
+    Ok(())
+}
+
 pub const MAX_NAME: usize = 512;
 use crate::source::{
     contract::{Expression, Rules},
@@ -237,7 +253,14 @@ impl Case {
     }
 
     pub fn normalize(cases: &mut [Self]) -> Result<()> {
-        ensure!(cases.len() <= MAX_CASES, "suite exceeds test limit");
+        let limit = case_limit()?;
+        if let Some(first) = cases.get(limit) {
+            bail!(
+                "{}: test limit exceeded: {} cases (limit {limit}, WATT_TEST_CASES)",
+                first.span,
+                cases.len()
+            );
+        }
         let mut names = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
         for case in cases {

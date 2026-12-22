@@ -79,6 +79,7 @@ impl Drop for Scratch {
 enum Host {
     Normal,
     ReturningExit,
+    ExpandedCases,
     WriteError,
 }
 
@@ -126,6 +127,12 @@ fn compiler_source_lines() -> Result<()> {
             )?;
         }
         let instance = linker.instantiate(&mut store, &module)?;
+        if host == Host::ExpandedCases {
+            instance
+                .get_global(&mut store, "watt_test_cases")
+                .unwrap()
+                .set(&mut store, wasmtime::Val::I32(1025))?;
+        }
         let result = instance
             .get_typed_func::<(), ()>(&mut store, "_start")?
             .call(&mut store, ());
@@ -376,6 +383,12 @@ fn compiler_source_lines() -> Result<()> {
         &tests,
         2,
         Host::Normal,
+    )?;
+    run(
+        &format!("{many} (test (args -1) (expect -1)) local.get 0))"),
+        &tests,
+        0,
+        Host::ExpandedCases,
     )?;
     run(
         external,

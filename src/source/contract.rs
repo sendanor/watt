@@ -320,7 +320,8 @@ fn property(text: &str, item: &Form<'_>, params: &[String]) -> Result<Property> 
         "expected one range per input"
     );
     let cases = cases.context("missing generation count")?;
-    ensure!((1..=1024).contains(&cases), "invalid generation count");
+    ensure!(cases > 0, "invalid generation count");
+    crate::suite::check_count(cases as usize)?;
     Ok(Property {
         name: item.identifier()[1..].into(),
         seed: seed.context("missing seed")?,

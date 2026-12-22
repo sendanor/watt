@@ -218,10 +218,7 @@ fn execute_cases(
     }
 
     ensure!(suite.exports().len() > 0, "suite has no tests");
-    ensure!(
-        suite.exports().len() <= suite::MAX_CASES,
-        "suite exceeds test limit"
-    );
+    suite::check_count(suite.exports().len())?;
     for export in suite.exports() {
         let name = export.name();
         ensure!(name.len() <= suite::MAX_NAME, "test name too long");
@@ -654,6 +651,16 @@ fn execute(
     let instance = linker
         .instantiate(&mut store, &module)
         .map_err(budget_error)?;
+    // A compiler opts into the case grant through a mutable i32 export.
+    // Keep ordinary commands and older compiler binaries unchanged.
+    if let Some(setting) = instance.get_global(&mut store, "watt_test_cases") {
+        let ty = setting.ty(&store);
+        if ty.mutability() == wasmtime::Mutability::Var
+            && matches!(ty.content(), wasmtime::ValType::I32)
+        {
+            setting.set(&mut store, wasmtime::Val::I32(suite::case_limit()? as i32))?;
+        }
+    }
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
     let status = match start.call(&mut store, ()).map_err(budget_error) {
         Ok(()) => 0,

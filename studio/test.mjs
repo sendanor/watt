@@ -4485,3 +4485,13 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.deepEqual(linked[38].result.diagnostics, []);
   assert.deepEqual(await snapshot(env.DB, owner), saved);
 });
+
+import { casePolicy, runtimeExports } from "./site/worker/policy.mjs";
+test("case grants belong to one compiler and runtime request", () => {
+  for (const raw of ["", "0", "4097", "1.5"]) assert.throws(() => casePolicy(modules, raw), /WATT_TEST_CASES/);
+  const limited = casePolicy(modules, "1");
+  const files = {"id.watt": "(module (func (export \"id\") (param i32) (result i32) (test (args 1) (expect 1)) (test (args 2) (expect 2)) local.get 0))"};
+  assert.throws(() => compile(limited.compiler, files, "id.watt"), /capacity|limit|test cases/);
+  assert.ok(runtimeExports(limited.runtime).memory);
+  assert.ok(compile(modules.compiler, files, "id.watt"));
+});
