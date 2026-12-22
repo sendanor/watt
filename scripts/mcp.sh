@@ -8,4 +8,4 @@ watt_scratch mcp-tests
 # Keep the suite watchdog independent of the per-request deadline.
 node --test --test-concurrency=1 --test-timeout=120000 --experimental-test-coverage \
     --test-coverage-include='scripts/mcp/*.cjs' \
-    --test-coverage-lines=100 --test-coverage-functions=100 tests/mcp.cjs
+    --test-coverage-lines=100 --test-coverage-functions=100 tests/mcp.cjs tests/evidence.cjs
