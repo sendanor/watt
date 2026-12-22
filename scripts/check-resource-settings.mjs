@@ -143,8 +143,41 @@ function checkInvalidSettings() {
   assert.deepEqual(readFileSync(join(work, "result.wasm")), before)
 }
 
+function checkProfileSettings() {
+  const args = ["profile", "entry.watt", "--invoke", "probe", "--json"]
+  const settings = { WATT_PROFILE_TICKS: "1", WATT_PROFILE_PERIOD_US: "17",
+    WATT_PROFILE_FUEL: "1234567", WATT_PROFILE_DRIVER_FUEL: "120000000" }
+  for (const prefix of [[], shell]) {
+    const command = [...prefix, ...args]
+    const { cpu, results } = JSON.parse(run(command, settings))
+    assert.deepEqual(results, [7])
+    assert.equal(cpu.period_us, 17)
+    assert.equal(cpu.tick_limit, 1)
+    assert.equal(cpu.fuel_per_pass, 1234567)
+    assert.ok(cpu.samples <= 1)
+    assert.equal(cpu.sample_limit_reached, cpu.samples === 1)
+    if (prefix.length) assert.equal(cpu.driver_fuel, 120000000)
+    run(command, { WATT_PROFILE_FUEL: "1" }, fuel)
+    run(command, { WATT_PROFILE_PERIOD_US: "0" }, /WATT_PROFILE_PERIOD_US/)
+    run(command, { WATT_PROFILE_TICKS: "-1" }, /WATT_PROFILE_TICKS/)
+  }
+  const binary = ["profile", "result.wasm", "--invoke", "probe", "--json"]
+  for (const prefix of [[], shell]) {
+    const { cpu, results } = JSON.parse(run([...prefix, ...binary], settings))
+    assert.deepEqual(results, [7])
+    assert.equal(cpu.driver_fuel, 120000000)
+    assert.equal(cpu.tick_limit, 1)
+  }
+  run([...shell, ...args], { WATT_PROFILE_DRIVER_FUEL: "1" }, fuel)
+  run([...shell, ...args], { WATT_PROFILE_TICKS: "4097" }, /WATT_PROFILE_TICKS/)
+  writeFileSync(join(work, "plain.wat"), '(module (func (export "probe") (result i32) i32.const 7))')
+  args[1] = "plain.wat"
+  assert.equal(JSON.parse(run(args, { WATT_PROFILE_TICKS: "4097" })).cpu.tick_limit, 4097)
+}
+
 try {
   prepare()
+  checkProfileSettings()
   checkStoreLimits()
   checkPureBudgets()
   checkCommands()

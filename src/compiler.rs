@@ -123,7 +123,7 @@ fn instrument_native(
 
 // Retain origins only when profiling. Keep the ordinary linker and the
 // uninstrumented bytes as the reference used to check the measured run.
-pub fn mapped(entry: &Path, root: &Path) -> Result<(Vec<u8>, crate::measure::Locations)> {
+pub fn mapped(entry: &Path, root: &Path) -> Result<(Vec<u8>, Option<crate::measure::Locations>)> {
     let entry = entry.canonicalize()?;
     let root = root.canonicalize()?;
     ensure!(entry.starts_with(&root), "entry outside workspace");
@@ -133,10 +133,18 @@ pub fn mapped(entry: &Path, root: &Path) -> Result<(Vec<u8>, crate::measure::Loc
         locations: Some(Default::default()),
         ..Linker::default()
     };
-    let (_, bytes) = linker.compile(&entry, true, None)?;
+    let (_, bytes) = match linker.compile(&entry, true, None) {
+        Err(err) if err.is::<source::Typed>() => {
+            // The guest emits its own map in a private custom section.
+            let (disk, name, _) = typed_disk(&entry, &linker.root, None, None)?;
+            let build = crate::host::typed(disk, name, crate::host::TypedCommand::Mapped)?;
+            return Ok((build.wasm, None));
+        }
+        result => result?,
+    };
     Case::normalize(&mut linker.tests)?;
     validate(&bytes)?;
-    Ok((bytes, linker.locations.context("missing profile map")?))
+    Ok((bytes, linker.locations))
 }
 
 pub fn build(entry: &Path, root: &Path) -> Result<Build> {
@@ -248,6 +256,22 @@ fn typed(
     coverage: bool,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<Build> {
+    let (disk, name, tests) = typed_disk(entry, root, buffer, buffers)?;
+    let command = if coverage {
+        crate::host::TypedCommand::Cover
+    } else {
+        crate::host::TypedCommand::Build { tests }
+    };
+    crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())
+}
+
+// Collect exactly the same confined source graph for builds and profiling.
+fn typed_disk<'a>(
+    entry: &'a Path,
+    root: &Path,
+    buffer: Option<&str>,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+) -> Result<(crate::disk::Disk, &'a str, bool)> {
     let mut disk = crate::disk::Disk::new(Path::new(""));
     let mut pending = vec![entry.to_path_buf()];
     let mut tests = false;
@@ -288,12 +312,7 @@ fn typed(
         .strip_prefix(root)?
         .to_str()
         .context("non-UTF-8 path")?;
-    let command = if coverage {
-        crate::host::TypedCommand::Cover
-    } else {
-        crate::host::TypedCommand::Build { tests }
-    };
-    crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())
+    Ok((disk, name, tests))
 }
 
 fn input(

@@ -140,6 +140,31 @@ The CLI builds the ordinary module, adds counters to a private copy and checks t
 
 Use `--no-sampling` for counters only. A disabled sampler or a run too short to sample marks CPU samples unavailable. Both commands support `--json` on standard output and `--report FILE` for JSON on disk.
 
+## Profile typed source and binaries
+
+Use `watt profile app.watt --json` for source locations or
+`watt profile app.wasm --json` for offsets in a saved binary. The native
+CLI uses the WATT instrumenter for typed sources and binaries, as does
+local WATTLE. Typed compilation adds a private map that the driver removes
+before measuring and hashing production bytes. A standalone binary has no
+source locations. The WATT driver rejects start functions. Plain C0 source
+keeps the native instrumenter.
+
+These positive decimal host settings apply to Wasmtime, outside the
+virtual disk. Studio has separate execution limits.
+
+| Setting | Default | Scope |
+| --- | ---: | --- |
+| `WATT_PROFILE_FUEL` | 500000000 | Each production, counted or sampled pass |
+| `WATT_PROFILE_DRIVER_FUEL` | 100000000 | Each WATT map decoder, instrumenter or pprof encoder instance |
+| `WATT_PROFILE_PERIOD_US` | 200 | Microseconds between sampling requests |
+| `WATT_PROFILE_TICKS` | 4096 | Maximum sampling requests per run |
+
+See `cpu.fuel_per_pass`, `cpu.driver_fuel` (WATT driver only),
+`cpu.period_us` and `cpu.tick_limit` in JSON. The WATT stack format accepts
+up to 4096 samples. A higher tick setting requires native C0 profiling or
+`--no-sampling`. A timer tick can expire without producing a stack.
+
 ## Read a pprof report
 
 The optional `--pprof` file uses the [uncompressed profile format](https://github.com/google/pprof/blob/main/proto/profile.proto). Each mapped location records a Wasm byte offset, function, source file, line and byte column. Profile comments identify the production Wasm by SHA-256 and list unavailable measurements.

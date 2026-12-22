@@ -98,7 +98,7 @@ const TOPICS: &[Topic] = &[
         "SOURCE [--suite FILE] [--iterations N] [--samples N] [--seed N]\n  watt bench SOURCE --emit-wasm -o HARNESS.wasm\n  watt bench SUITE --target MODULE [--max-ns N] [--baseline REPORT]\n             [--baseline-target MODULE]\n  watt bench --recheck REPORT --max-ns N",
         "Runs inline cases by default. Use --json, --report FILE or --root DIR.", "examples/measure/square.watt --json"),
     ("profile", "Profile a closed module with a zero-argument i32 export.",
-        "SOURCE [--invoke NAME] [--iterations N] [--pprof FILE]\n               [--no-sampling] [--report FILE] [--json] [--root DIR]",
+        "SOURCE|MODULE.wasm [--invoke NAME] [--iterations N] [--pprof FILE]\n               [--no-sampling] [--report FILE] [--json] [--root DIR]",
         "Runs main once by default. --no-sampling keeps instruction counters.", "examples/measure/profile.watt --pprof target/profile.pb"),
     ("disk", "Manage an image or a directory-backed workspace.", "COMMAND [ARGS...]",
         "create     Initialize a new disk\nlist       Show paths under /home\ncat        Read a file as bytes\nput        Preview or save a file\nsnapshot   Read source and the disk revision as JSON\n\nUse watt disk COMMAND --help for details.", "list my-disk"),

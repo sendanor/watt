@@ -4,103 +4,118 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use wasmtime::{Config, Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
 
-// TODO: Make the sampling interval, sample cap and profiling fuel
-// configurable and include effective settings in reproducibility data.
-const PERIOD_US: u64 = 200;
-const MAX_SAMPLES: usize = 4096;
 pub(super) type Stack = Vec<Option<usize>>;
 
-fn execute(
-    bytes: &[u8],
-    name: &str,
-    n: u32,
-    sites: &mut [Site],
-    sample: bool,
-    prefix: &str,
-) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
-    let engine = Engine::new(
-        Config::new()
-            .consume_fuel(true)
-            .epoch_interruption(sample)
-            .generate_address_map(true),
-    )
-    .context("create profiling engine")?;
-    let module = Module::from_binary(&engine, bytes)?;
-    let mut store = host::store(&engine)?;
-    store.set_fuel(500_000_000)?;
-    store.set_epoch_deadline(1);
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let function = instance.get_typed_func::<(), i32>(&mut store, name)?;
-    let stacks = Arc::new(Mutex::new(Vec::new()));
-    if sample {
-        let stacks = stacks.clone();
-        let offsets: BTreeMap<_, _> = sites
-            .iter()
-            .enumerate()
-            .map(|(i, s)| ((s.function, s.offset), i))
-            .collect();
-        store.epoch_deadline_callback(move |ctx| {
-            let mut out = stacks.lock().unwrap();
+// Take one snapshot for all passes so the reported settings describe
+// both the production execution and its instrumented comparison.
+struct Policy {
+    fuel: u64,
+    period_us: u64,
+    ticks: u64,
+}
 
-            let trace = WasmBacktrace::force_capture(&ctx);
-            let stack = trace
-                .frames()
-                .iter()
-                .take(64)
-                .map(|f| {
-                    let index = f.func_index();
-                    offsets
-                        .range((index, 0)..=(index, f.module_offset()?))
-                        .next_back()
-                        .map(|(_, i)| *i)
-                })
-                .collect();
-            out.push(stack);
-            Ok(UpdateDeadline::Continue(1))
-        });
+impl Policy {
+    fn read() -> Result<Self> {
+        Ok(Self {
+            fuel: host::allowance("WATT_PROFILE_FUEL", 500_000_000)?,
+            period_us: host::allowance("WATT_PROFILE_PERIOD_US", 200)?,
+            ticks: host::allowance("WATT_PROFILE_TICKS", 4096)?,
+        })
     }
-    let mut results = Vec::with_capacity(n as usize);
-    let elapsed = std::thread::scope(|scope| -> Result<u64> {
-        let (stop, rx) = mpsc::channel::<()>();
-        if sample {
-            let engine = &engine;
-            scope.spawn(move || {
-                // Each tick can cross at most one guest deadline.
-                for _ in 0..MAX_SAMPLES {
-                    if rx.recv_timeout(Duration::from_micros(PERIOD_US))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
-                        break;
-                    }
 
-                    engine.increment_epoch();
-                }
+    fn execute(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        n: u32,
+        sites: &mut [Site],
+        sample: bool,
+        prefix: &str,
+    ) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
+        let engine = Engine::new(
+            Config::new()
+                .consume_fuel(true)
+                .epoch_interruption(sample)
+                .generate_address_map(true),
+        )
+        .context("create profiling engine")?;
+        let module = Module::from_binary(&engine, bytes)?;
+        let mut store = host::store(&engine)?;
+        store.set_fuel(self.fuel)?;
+        store.set_epoch_deadline(1);
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let function = instance.get_typed_func::<(), i32>(&mut store, name)?;
+        let stacks = Arc::new(Mutex::new(Vec::new()));
+        if sample {
+            let stacks = stacks.clone();
+            let offsets: BTreeMap<_, _> = sites
+                .iter()
+                .enumerate()
+                .map(|(i, s)| ((s.function, s.offset), i))
+                .collect();
+            store.epoch_deadline_callback(move |ctx| {
+                let mut out = stacks.lock().unwrap();
+
+                let trace = WasmBacktrace::force_capture(&ctx);
+                let stack = trace
+                    .frames()
+                    .iter()
+                    .take(64)
+                    .map(|f| {
+                        let index = f.func_index();
+                        offsets
+                            .range((index, 0)..=(index, f.module_offset()?))
+                            .next_back()
+                            .map(|(_, i)| *i)
+                    })
+                    .collect();
+                out.push(stack);
+                Ok(UpdateDeadline::Continue(1))
             });
         }
-        let start = Instant::now();
-        for _ in 0..n {
-            results.push(function.call(&mut store, ())?);
-        }
-        let elapsed = start.elapsed().as_nanos().max(1) as u64;
-        drop(stop);
-        Ok(elapsed)
-    })?;
-    if !sample {
-        for site in sites {
-            let mut count = |kind: &str| -> Result<u64> {
-                let g = instance
-                    .get_global(&mut store, &format!("{prefix}{kind}_{}", site.offset))
-                    .context("missing profile probe")?;
-                Ok(g.get(&mut store).i64().context("invalid profile probe")? as u64)
-            };
-            site.hits = count("hits")?;
-            if site.growth_pages.is_some() {
-                site.growth_pages = Some(count("pages")?);
+        let mut results = Vec::with_capacity(n as usize);
+        let elapsed = std::thread::scope(|scope| -> Result<u64> {
+            let (stop, rx) = mpsc::channel::<()>();
+            if sample {
+                let engine = &engine;
+                scope.spawn(move || {
+                    // Each tick can cross at most one guest deadline.
+                    for _ in 0..self.ticks {
+                        if rx.recv_timeout(Duration::from_micros(self.period_us))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
+
+                        engine.increment_epoch();
+                    }
+                });
+            }
+            let start = Instant::now();
+            for _ in 0..n {
+                results.push(function.call(&mut store, ())?);
+            }
+            let elapsed = start.elapsed().as_nanos().max(1) as u64;
+            drop(stop);
+            Ok(elapsed)
+        })?;
+        if !sample {
+            for site in sites {
+                let mut count = |kind: &str| -> Result<u64> {
+                    let g = instance
+                        .get_global(&mut store, &format!("{prefix}{kind}_{}", site.offset))
+                        .context("missing profile probe")?;
+                    Ok(g.get(&mut store).i64().context("invalid profile probe")? as u64)
+                };
+                site.hits = count("hits")?;
+                if site.growth_pages.is_some() {
+                    site.growth_pages = Some(count("pages")?);
+                }
             }
         }
+        let data = std::mem::take(&mut *stacks.lock().unwrap());
+        Ok((results, elapsed, data))
     }
-    let data = std::mem::take(&mut *stacks.lock().unwrap());
-    Ok((results, elapsed, data))
 }
 
 // Both frontends measure only calls on prepared instances.
@@ -113,16 +128,42 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
-    let (bytes, map) = compiler::mapped(path, &o.root)?;
+    let (bytes, map) = if binary(path) {
+        (read(path)?, None)
+    } else {
+        compiler::mapped(path, &o.root)?
+    };
+    // Only C0 has a native location table. Typed sources carry the WATT
+    // map, while standalone binaries use instruction offsets.
+    let Some(map) = map else {
+        let (report, encoded) = profile_guest(
+            &bytes,
+            name,
+            n,
+            if o.json { "json" } else { "text" },
+            o.pprof.is_some(),
+            !binary(path),
+            !o.no_sampling,
+        )?;
+        if let Some(file) = &o.pprof {
+            write(file, &encoded)?;
+        }
+        if let Some(file) = &o.report {
+            write(file, report.as_bytes())?;
+        }
+        return Ok(0);
+    };
     let prefix = crate::source::coverage::probe_prefix(&bytes)?;
     let (copy, mut sites) = map.instrument(&bytes, &prefix)?;
-    let (results, plain, _) = execute(&bytes, name, n, &mut [], false, &prefix)?;
-    let (observed, counted, _) = execute(&copy, name, n, &mut sites, false, &prefix)?;
+    let policy = Policy::read()?;
+    let (results, plain, _) = policy.execute(&bytes, name, n, &mut [], false, &prefix)?;
+    let (observed, counted, _) = policy.execute(&copy, name, n, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let (sampling, stacks) = if o.no_sampling {
         (None, vec![])
     } else {
-        let (observed, time, stacks) = execute(&bytes, name, n, &mut sites, true, &prefix)?;
+        let (observed, time, stacks) =
+            policy.execute(&bytes, name, n, &mut sites, true, &prefix)?;
         ensure!(results == observed, "sampling changed results");
         (Some(time), stacks)
     };
@@ -153,8 +194,8 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
             &pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable),
         )?;
     }
-    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":PERIOD_US,
-        "sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
+    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel,
+        "sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
     let timing = durations(plain, counted, sampling);
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
@@ -197,6 +238,12 @@ pub(crate) fn profile_guest(
     mapped: bool,
     sample: bool,
 ) -> Result<(String, Vec<u8>)> {
+    let policy = Policy::read()?;
+    // The WATT attribute and pprof ABIs accept at most 4096 stacks.
+    ensure!(
+        !sample || policy.ticks <= 4096,
+        "WATT_PROFILE_TICKS exceeds the WATT stack ABI maximum of 4096"
+    );
     let engine = host::engine()?;
     let code = wat::parse_str(include_str!("../../bootstrap/measure.watt"))?;
     let module = Module::from_binary(&engine, &code)?;
@@ -205,7 +252,7 @@ pub(crate) fn profile_guest(
     if mapped {
         ensure!(bytes.len() <= 2097152, "mapped module too large");
         let mut store = host::store(&engine)?;
-        store.set_fuel(100_000_000)?;
+        store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
         let decoder = Instance::new(&mut store, &module, &[])?;
         let memory = decoder
             .get_memory(&mut store, "memory")
@@ -235,9 +282,9 @@ pub(crate) fn profile_guest(
             "profile disallows start functions"
         );
     }
-    let (results, plain, _) = execute(bytes, name, n, &mut [], false, "")?;
+    let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
     let mut store = host::store(&engine)?;
-    store.set_fuel(100_000_000)?;
+    store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
     let meter = Instance::new(&mut store, &module, &[])?;
     let memory = meter
         .get_memory(&mut store, "memory")
@@ -268,7 +315,7 @@ pub(crate) fn profile_guest(
         });
     }
     let copy = &data[2097152..2097152 + size];
-    let (observed, counted, _) = execute(copy, name, n, &mut sites, false, &prefix)?;
+    let (observed, counted, _) = policy.execute(copy, name, n, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
@@ -276,7 +323,7 @@ pub(crate) fn profile_guest(
     let instrumented_sha256 = sha(copy);
     // Only the original module is sampled. Never sample the inserted probes.
     let (sampling, stacks) = if sample {
-        let (actual, time, frames) = execute(bytes, name, n, &mut sites, true, &prefix)?;
+        let (actual, time, frames) = policy.execute(bytes, name, n, &mut sites, true, &prefix)?;
         ensure!(actual == results, "sampling changed results");
         (Some(time), frames)
     } else {
@@ -300,8 +347,8 @@ pub(crate) fn profile_guest(
         site.exclusive = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()).into();
         site.inclusive = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()).into();
     }
-    let cpu = json!({"requested":sample,"enabled":sample,"samples":stacks.len(),"unattributed":missing,
-        "period_us":PERIOD_US,"sample_limit_reached":stacks.len()==MAX_SAMPLES,"stacks":stacks});
+    let cpu = json!({"driver_fuel":host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?,"requested":sample,"enabled":sample,"samples":stacks.len(),"unattributed":missing,
+        "period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel,"sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
     // The WATT writer reuses the attribution arena after the last read.
     let limitations = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "limitations")?;
     let mapped = sites.iter().all(|site| site.line != 0);
@@ -433,7 +480,7 @@ fn encode_counters(
         label(file);
     }
     let mut store = host::store(engine)?;
-    store.set_fuel(100_000_000)?;
+    store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
     let meter = Instance::new(&mut store, &Module::from_binary(engine, code)?, &[])?;
     let memory = meter
         .get_memory(&mut store, "memory")

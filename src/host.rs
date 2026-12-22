@@ -342,6 +342,7 @@ pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Resu
 pub enum TypedCommand {
     Build { tests: bool },
     Cover,
+    Mapped,
 }
 
 // Assemble the trusted compiler source with the seed assembler. Its own
@@ -410,10 +411,10 @@ pub fn typed(
         )?;
         serde_json::from_slice(disk.get(&report)?)?
     } else {
-        let op = if matches!(command, TypedCommand::Cover) {
-            "cover"
-        } else {
-            "build"
+        let op = match command {
+            TypedCommand::Cover => "cover",
+            TypedCommand::Mapped => "mapped",
+            TypedCommand::Build { .. } => "build",
         };
         disk = run(disk, &[op, source, "-o", &output])?;
         Vec::new()
@@ -431,7 +432,7 @@ pub fn typed(
 
 // Host policy only. Never copy these environment variables into WASI or
 // accept overrides from a mounted project, a guest command or an MCP call.
-fn allowance(key: &str, default: u64) -> Result<u64> {
+pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
     let Some(raw) = std::env::var_os(key) else {
         return Ok(default);
     };

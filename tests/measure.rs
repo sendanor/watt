@@ -739,3 +739,56 @@ fn maps_linking_expansion_guards_and_failed_growth() {
     p.put("binary.wat", r#"(module binary "\00asm\01\00\00\00")"#);
     p.cli(&["profile", "binary.wat"], 2);
 }
+
+#[test]
+fn typed_and_binary_profiles_share_watt_counters() {
+    let p = project("typed-profile");
+    p.put(
+        "typed.watt",
+        "(module (distinct $T i32)\n  (func (export \"main\") (result i32)\n    i32.const 7))",
+    );
+    p.cli(&["build", "typed.watt", "-o", "main.wasm"], 0);
+    let production = p.read("main.wasm");
+    let typed = json_run(
+        &p,
+        &[
+            "profile",
+            "typed.watt",
+            "--no-sampling",
+            "--pprof",
+            "typed.pb",
+            "--report",
+            "typed.json",
+        ],
+    );
+    assert_eq!(typed["results"], json!([7]));
+    assert_eq!(typed["sites"][0]["file"], "typed.watt");
+    assert_eq!(typed["sites"][0]["line"], 3);
+    assert_eq!(
+        typed,
+        serde_json::from_slice::<Value>(&p.read("typed.json")).unwrap()
+    );
+    check_pprof(&p.read("typed.pb"), &typed);
+    let binary = json_run(&p, &["profile", "main.wasm", "--no-sampling"]);
+    for key in [
+        "wasm_sha256",
+        "instrumented_sha256",
+        "results",
+        "instructions",
+        "growth_bytes",
+    ] {
+        assert_eq!(typed[key], binary[key], "{key}");
+    }
+    assert_eq!(binary["sites"][0]["line"], 0);
+    assert!(p
+        .cli(&["profile", "main.wasm"], 0)
+        .contains("instructions="));
+    p.cli(&["profile", "main.wasm", "--report", "main.wasm"], 2);
+    p.put("bad.wasm", "invalid");
+    p.cli(&["profile", "bad.wasm", "--report", "typed.json"], 2);
+    assert_eq!(
+        typed,
+        serde_json::from_slice::<Value>(&p.read("typed.json")).unwrap()
+    );
+    assert_eq!(production, p.read("main.wasm"));
+}
