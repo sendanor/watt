@@ -3062,7 +3062,7 @@
   (data (i32.const 52280) "i32\00i64\00f32\00f64\00\00")
   (data (i32.const 52300) "i32.const\00i64.const\00f32.const\00f64.const\00\00")
   (data (i32.const 52350) "local.get\00local.set\00local.tee\00\00")
-  (data (i32.const 52400) "return\00drop\00select\00unreachable\00nop\00then\00else\00if\00block\00loop\00result\00i32\00i64\00f32\00f64\00\00")
+  (data (i32.const 52400) "return\00drop\00select\00unreachable\00nop\00then\00else\00result\00i32\00i64\00f32\00f64\00\00")
   (data (i32.const 52500) "add\00sub\00mul\00eq\00ne\00\00")
   (data (i32.const 52540) "eqz\00clz\00ctz\00popcnt\00div_s\00div_u\00rem_s\00rem_u\00and\00or\00xor\00shl\00shr_s\00shr_u\00rotl\00rotr\00lt_s\00lt_u\00le_s\00le_u\00gt_s\00gt_u\00ge_s\00ge_u\00\00")
   (data (i32.const 52700) "abs\00neg\00ceil\00floor\00trunc\00nearest\00sqrt\00div\00min\00max\00copysign\00lt\00le\00gt\00ge\00\00")
@@ -3141,10 +3141,118 @@
         (br $more)))
     i32.const 1)
 
+  ;; A folded control form owns one label, including an unnamed one.
+  ;; The syntax record's comment word is dead after the index scan.
+  ;; Borrow it as a parent link while descending through nested bodies.
+  (global $copy_scope (mut i32) (i32.const 0))
+  (global $copy_regions (mut i32) (i32.const 8519680))
+  (data (i32.const 52800) "br\00br_if\00\00")
+  (data (i32.const 52820) "block\00loop\00if\00\00")
+  (data (i32.const 52840) "],\22blocks\22:[\00")
+  (data (i32.const 52860) "{\22span\22:\00")
+  (data (i32.const 52880) ",\22shape\22:[\22block\22\00")
+  (data (i32.const 52910) "],\22signature\22:[\22func\22\00")
+
+  ;; Return the optional label token without looking past an empty body.
+  (func $copy_label (param $scope i32) (result i32) (local $p i32)
+    (local.set $p (i32.add (local.get $scope) (i32.const 32)))
+    (if (i32.ge_u (local.get $p) (call $after (local.get $scope))) (then (return (i32.const 0))))
+    (select (local.get $p) (i32.const 0) (i32.eq (call $initial (local.get $p)) (i32.const 36))))
+
+  ;; Resolve names from the innermost scope. Numeric depths must refer to
+  ;; a recorded control form too. An escaping branch is not a candidate.
+  (func $copy_depth (param $operand i32) (result i32)
+    (local $scope i32) (local $depth i32) (local $target i32) (local $label i32)
+    (local.set $scope (global.get $copy_scope))
+    (local.set $target (i32.const -1))
+    (if (i32.ne (call $initial (local.get $operand)) (i32.const 36))
+      (then (local.set $target (call $index (local.get $operand)))))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $scope)))
+        (if (i32.eq (local.get $target) (local.get $depth)) (then (return (local.get $depth))))
+        (local.set $label (call $copy_label (local.get $scope)))
+        (if (local.get $label)
+          (then (if (call $same_name (local.get $label) (local.get $operand)) (then (return (local.get $depth))))))
+        (local.set $scope (i32.load offset=4 (local.get $scope)))
+        (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+        (br $more)))
+    i32.const -1)
+
+  ;; Record disjoint outer regions only. Nested branches can refer to an
+  ;; enclosing label. One 20-byte record per pair of syntax nodes fits
+  ;; the retired comment and symbol tables in pages 130 through 179.
+  (func $copy_fold (param $form i32) (result i32)
+    (local $head i32) (local $start i32) (local $values i32) (local $ok i32)
+    (local $outer i32) (local $record i32) (local $region i32) (local $p i32)
+    (local.set $head (call $next (local.get $form)))
+    (if (i32.ge_u (local.get $head) (call $after (local.get $form))) (then (return (i32.const 0))))
+    (local.set $start (global.get $write_at))
+    (local.set $values (global.get $copy_literals))
+    (call $put (i32.const 52260))
+    (if (call $copy_token (local.get $head) (i32.const 52820))
+      (then
+        (local.set $outer (global.get $copy_scope))
+        (local.set $record (i32.eqz (local.get $outer)))
+        (i32.store offset=4 (local.get $form) (local.get $outer))
+        (global.set $copy_scope (local.get $form))
+        (call $put (i32.const 55069))
+        (call $node_text (local.get $head))
+        (local.set $p (call $next (local.get $head)))
+        (if (call $copy_label (local.get $form)) (then (local.set $p (call $next (local.get $p)))))
+        (local.set $ok (call $copy_sequence (local.get $p) (call $after (local.get $form))))
+        (global.set $copy_scope (local.get $outer)))
+      (else
+        (local.set $ok (call $copy_sequence (local.get $head) (call $after (local.get $form))))))
+    (call $put (i32.const 52270))
+    (if (local.get $record)
+      (then
+        (local.set $region (global.get $copy_regions))
+        (i32.store (local.get $region) (local.get $form))
+        (i32.store offset=4 (local.get $region) (local.get $start))
+        (i32.store offset=8 (local.get $region) (i32.sub (global.get $write_at) (local.get $start)))
+        (i32.store offset=12 (local.get $region) (local.get $values))
+        (i32.store offset=16 (local.get $region) (global.get $copy_literals))
+        (global.set $copy_regions (i32.add (local.get $region) (i32.const 20)))))
+    local.get $ok)
+
+  ;; Emit only the literals belonging to this function or region.
+  (func $copy_values (param $start i32) (param $endp i32) (local $p i32)
+    (call $put (i32.const 52200))
+    (local.set $p (local.get $start))
+    (block $finish
+      (loop $values
+        (br_if $finish (i32.ge_u (local.get $p) (local.get $endp)))
+        (if (i32.ne (local.get $p) (local.get $start)) (then (call $put (i32.const 55069))))
+        (call $node_text (i32.load (local.get $p)))
+        (local.set $p (i32.add (local.get $p) (i32.const 4)))
+        (br $values))))
+
+  ;; Share the parent signature across all regions. Repeating a large
+  ;; signature for every small block would cause quadratic output growth.
+  (func $copy_blocks (param $signature i32) (param $body i32) (local $p i32) (local $form i32)
+    (call $put (i32.const 52910))
+    (call $raw (local.get $signature) (i32.sub (local.get $body) (local.get $signature)))
+    (call $put (i32.const 52840))
+    (local.set $p (i32.const 8519680))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (global.get $copy_regions)))
+        (if (i32.ne (local.get $p) (i32.const 8519680)) (then (call $put (i32.const 55069))))
+        (local.set $form (i32.load (local.get $p)))
+        (call $put (i32.const 52860))
+        (call $span (i32.load offset=8 (local.get $form)) (i32.load (local.get $form)) (call $width (local.get $form)))
+        (call $put (i32.const 52880))
+        (call $raw (i32.load offset=4 (local.get $p)) (i32.load offset=8 (local.get $p)))
+        (call $copy_values (i32.load offset=12 (local.get $p)) (i32.load offset=16 (local.get $p)))
+        (call $put (i32.const 52220))
+        (local.set $p (i32.add (local.get $p) (i32.const 20)))
+        (br $more))))
+
   ;; Preserve folded boundaries and operand order. A failure invalidates
   ;; the entire enclosing function, including any earlier valid prefix.
   (func $copy_sequence (param $p i32) (param $endp i32) (result i32)
-    (local $op i32) (local $i i32) (local $local_op i32)
+    (local $op i32) (local $i i32) (local $local_op i32) (local $branch i32)
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
@@ -3152,19 +3260,26 @@
         (local.set $p (call $after (local.get $op)))
         (if (i32.eq (call $initial (local.get $op)) (i32.const 40))
           (then
-            (call $put (i32.const 52260))
-            (if (i32.eqz (call $copy_sequence (call $next (local.get $op)) (local.get $p))) (then (return (i32.const 0))))
-            (call $put (i32.const 52270))
+            (if (i32.eqz (call $copy_fold (local.get $op))) (then (return (i32.const 0))))
             (br $more)))
         (call $put (i32.const 55069))
         (call $node_text (local.get $op))
         (local.set $local_op (call $copy_token (local.get $op) (i32.const 52350)))
-        (if (i32.eqz (i32.or (local.get $local_op) (call $copy_token (local.get $op) (i32.const 52300))))
+        (local.set $branch (call $copy_token (local.get $op) (i32.const 52800)))
+        (if (i32.eqz (i32.or (i32.or (local.get $branch) (local.get $local_op)) (call $copy_token (local.get $op) (i32.const 52300))))
           (then
             (br_if $more (call $copy_scalar (local.get $op)))
             (return (i32.const 0))))
         (if (i32.ge_u (local.get $p) (local.get $endp)) (then (return (i32.const 0))))
         (if (i32.eq (call $initial (local.get $p)) (i32.const 40)) (then (return (i32.const 0))))
+        (if (local.get $branch)
+          (then
+            (local.set $i (call $copy_depth (local.get $p)))
+            (if (i32.eq (local.get $i) (i32.const -1)) (then (return (i32.const 0))))
+            (call $put (i32.const 55069))
+            (call $number (local.get $i))
+            (local.set $p (call $next (local.get $p)))
+            (br $more)))
         (if (local.get $local_op)
           (then
             (local.set $i (call $copy_binding (local.get $p)))
@@ -3184,6 +3299,8 @@
   ;; Omit exports and inline cases. Keep byte spans in the original file.
   (func $copy_function (param $f i32) (param $ordinal i32) (result i32)
     (local $p i32) (local $endp i32) (local $body i32) (local $start i32)
+    (local $signature i32)
+    (global.set $copy_regions (i32.const 8519680))
     (global.set $copy_count (i32.const 0))
     (global.set $copy_literals (global.get $blocks))
     (local.set $p (i32.add (local.get $f) (i32.const 32)))
@@ -3200,6 +3317,7 @@
     (call $put (i32.const 52160))
     (call $span (i32.load offset=8 (local.get $f)) (i32.load (local.get $f)) (call $width (local.get $f)))
     (call $put (i32.const 52180))
+    (local.set $signature (global.get $write_at))
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
@@ -3211,27 +3329,21 @@
             (then
               (if (i32.eqz (call $copy_declare (local.get $p))) (then (return (i32.const 0))))
               (br $skip)))
+          (if (i32.eqz (local.get $body)) (then (local.set $body (global.get $write_at))))
           (local.set $start (local.get $p))
           (loop $run
             (local.set $p (call $after (local.get $p)))
             (if (i32.lt_u (local.get $p) (local.get $endp))
               (then (br_if $run (i32.eqz (call $form (local.get $p) (i32.const 4230)))))))
           (if (i32.eqz (call $copy_sequence (local.get $start) (local.get $p))) (then (return (i32.const 0))))
-          (local.set $body (i32.const 1))
           (br $more))
         (local.set $p (call $after (local.get $p)))
         (br $more)))
-    (call $put (i32.const 52200))
-    (local.set $p (global.get $blocks))
-    (block $finish
-      (loop $values
-        (br_if $finish (i32.ge_u (local.get $p) (global.get $copy_literals)))
-        (if (i32.ne (local.get $p) (global.get $blocks)) (then (call $put (i32.const 55069))))
-        (call $node_text (i32.load (local.get $p)))
-        (local.set $p (i32.add (local.get $p) (i32.const 4)))
-        (br $values)))
+    (if (i32.eqz (local.get $body)) (then (return (i32.const 0))))
+    (call $copy_values (global.get $blocks) (global.get $copy_literals))
+    (call $copy_blocks (local.get $signature) (local.get $body))
     (call $put (i32.const 52220))
-    local.get $body)
+    i32.const 1)
 
   ;; Publish only complete candidates. Count skipped definitions explicitly.
   (func $copy_entries (local $f i32) (local $saved i32) (local $ordinal i32) (local $skipped i32)

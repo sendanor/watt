@@ -4674,3 +4674,22 @@ test("the bundled WATT index preserves scalar binding identity across files", as
   for (const row of rows) assert.deepEqual(row.shape, rows[0].shape);
   assert.deepEqual(rows.map(row => row.values), [["3"], ["3"], ["3"], ["5"]]);
 });
+
+test("duplicate regions distinguish shadowed labels and preserve literal boundaries", () => {
+  const input = `(module
+    (func $a (block $x (loop $x (br $x))))
+    (func $b (block (loop (br 0x0_0))))
+    (func $c (block (loop (br 1))))
+    (func $d (block (br $missing)))
+    (func $e i32.const 2 drop (block i32.const 3 drop) (block i32.const 3 drop)))`;
+  const { output } = executeWasi(modules.source,
+    ["source.wasm", "index-entry", "input", "duplicates", ""], { input }, "", null, { outputs: [] });
+  const { functions, skipped } = JSON.parse(output);
+  assert.equal(skipped, 1);
+  const [a, b, c, e] = functions;
+  assert.equal(a.blocks.length, 1);
+  assert.deepEqual(a.blocks[0].shape, b.blocks[0].shape);
+  assert.notDeepEqual(a.blocks[0].shape, c.blocks[0].shape);
+  assert.deepEqual(e.blocks.map(block => block.values), [["3"], ["3"]]);
+  assert.notEqual(e.blocks[0].span.start, e.blocks[1].span.start);
+});

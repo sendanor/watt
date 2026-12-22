@@ -1664,6 +1664,38 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(rows[0]["values"], serde_json::json!(["5"]));
             assert_eq!(rows[1]["values"], serde_json::json!(["7"]));
             assert_eq!(rows[3]["values"], serde_json::json!(["2", "3", "1"]));
+            let branches = r#"(module
+              (func $named (param $v i32)
+                (block $x (loop $x (br_if $x (local.get $v)))))
+              (func $inner (param i32) (block (loop (br_if 0x0_0 (local.get 0)))))
+              (func $outer (param i32) (block $x (loop $y (br_if $x (local.get 0)))))
+              (func $numeric (param i32) (block (loop (br_if 1 (local.get 0)))))
+              (func $siblings i32.const 6 drop (block (br 0)) (block (br 0))
+                (if (i32.const 3) (then nop)) i32.const 7 drop)
+              (func $empty (block))
+              (func $unknown (block (br $absent)))
+              (func $escaping (block (br 1)))
+              (func $stale (block $x nop) (br $x))
+              (func $broken (block (br 0x)))
+              (func $missing (block (br_if)))
+              (func $unsupported (block (call $f)))
+              (func $after (block (br 0))))"#;
+            fs::write(&file, branches)?;
+            let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+            let entries: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(entries["skipped"], 6, "{entries}");
+            let rows = entries["functions"].as_array().unwrap();
+            assert_eq!(rows.len(), 7);
+            assert_eq!(rows[0]["shape"], rows[1]["shape"]);
+            assert_eq!(rows[2]["shape"], rows[3]["shape"]);
+            assert_ne!(rows[0]["shape"], rows[2]["shape"]);
+            assert_eq!(rows[0]["blocks"].as_array().unwrap().len(), 1);
+            let regions = rows[4]["blocks"].as_array().unwrap();
+            assert_eq!(regions.len(), 3);
+            assert_eq!(regions[0]["shape"], regions[1]["shape"]);
+            assert_ne!(regions[0]["span"], regions[1]["span"]);
+            assert_eq!(regions[2]["values"], serde_json::json!(["3"]));
+            assert_eq!(rows[6]["blocks"][0]["shape"], regions[0]["shape"]);
             fs::write(&file, "(module)")?;
             let list = String::from_utf8(run(&["index-entry", "example", "list", ""], "", 0)?)?;
             let pin = list.split_whitespace().last().unwrap();

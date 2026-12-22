@@ -201,3 +201,42 @@ test('WATT scalar keys agree with native groups and original byte spans', t => {
         assert.equal(new Set(rows.map(row => JSON.stringify(row.values))).size, kind === 'exact' ? 1 : 2);
     }
 });
+
+test('WATTLE and native comparison preserve outer regions and relative branch targets', t => {
+    const {resolve} = require('node:path');
+    const files = {...blocks,
+        'labels.watt': moduleOf(`(func $shadow (param $v i32) (block $x (loop $x (br_if $x (local.get $v)))))
+          (func $inner (param i32) (block (loop (br_if 0x0_0 (local.get 0)))))
+          (func $outer (param i32) (block (loop (br_if 1 (local.get 0)))))
+          (func $siblings (block (br 0)) (block (br 0)))`)};
+    const p = project(t, files);
+    for (const name of ['shell', 'source'])
+        p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap', name + '.watt'), '-o', name + '.wasm');
+    const paths = Object.keys(files);
+    p.cli('disk', 'create', 'dev', 'shell.wasm', 'source.wasm', ...paths);
+    const before = p.read('dev');
+    const {groups} = analyze(p, files);
+    const regions = [];
+    for (const path of paths) {
+        const pin = require('node:crypto').createHash('sha256').update(files[path]).digest('hex');
+        const index = JSON.parse(p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--',
+            'exec', 'source.wasm', 'index-entry', path, 'duplicates', pin));
+        assert.equal(index.skipped, 0);
+        for (const {symbol, signature, blocks} of index.functions) {
+            for (const {shape, values, span} of blocks)
+                regions.push({path, symbol, span, key: JSON.stringify([signature, shape, values])});
+        }
+    }
+    assert.equal(regions.length, 7);
+    const exact = groups.filter(g => g.unit === 'block' && g.kind === 'exact');
+    assert.equal(exact.length, 3);
+    for (const region of regions) {
+        const id = o => [o.path, o.symbol, o.span.start, o.span.end];
+        const peers = regions.filter(other => other.key === region.key);
+        const native = exact.find(g => g.occurrences.some(o =>
+            o.path === region.path && o.start === region.span.start));
+        if (peers.length === 1) assert.equal(native, undefined);
+        else assert.deepEqual(native.occurrences.map(o => [o.path, o.symbol, o.start, o.end]), peers.map(id));
+    }
+    assert.deepEqual(p.read('dev'), before);
+});

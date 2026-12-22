@@ -305,15 +305,22 @@ The private `index-entry FILE duplicates PIN` mode returns a JSON object with
 the original `symbol` (or zero-based `#N`), a half-open UTF-8 byte `span`
 with one-based line and column, a `shape` array and a `values` array.
 Shape strings preserve scalar declarations, folded parentheses and operation
-order. Numbers in the shape identify parameter and local slots. Each scalar
+order. Numbers after local operations identify parameter and local slots. Each scalar
 constant instruction consumes one raw spelling in `values`, in order.
 Compare both arrays for an exact match and just the shape for a possible
 parameterization. The index omits comments, exports and inline tests.
 A missing binding or unsupported operation discards the entire function.
-The mode does not load dependencies or validate the program. It currently
-handles scalar arithmetic and local bindings. Module-dependent references,
-named types and branch targets require further resolution before comparison.
+Each function shares its `signature` across its `blocks` array. Every outer
+folded `block`, `loop` or `if` has its own `span`, `shape` and `values`.
+Compare the signature as well as the region shape. A nested region remains
+inside its enclosing region because a branch may target an outer label.
+Numbers after `br` and `br_if` are relative depths. A named target resolves
+to the nearest enclosing definition. An unresolved target or a depth past
+the outermost region excludes the function.
 
+The mode does not load dependencies or validate the program. It currently
+handles scalar arithmetic, local bindings and folded control flow.
+Module-dependent references and named types require further resolution.
 
 Mode 3 with `library` runs `library.wasm` with the compact UTF-8 output of `watt library export` on stdin. The guest accepts up to 4 MiB of canonical catalog data. It searches paths and code using ASCII and the case pairs in the current catalog. Quote a search containing spaces. For `install`, fd 3 accepts only exclusive creation of listed paths with write rights. The host checks for conflicts and publishes one transaction. Other commands have no file access. The argument `--disk /home` names the existing mount. Use the native CLI to select a different disk.
 
