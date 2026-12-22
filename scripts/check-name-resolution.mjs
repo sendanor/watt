@@ -97,7 +97,8 @@ function exercise(kind, count, uses) {
 // Only the spelling of references varies between the five test builds.
 const mixedSum = 2_027_006
 
-function mixedProgram(namedCalls, namedGlobals, withTest = true) {
+function mixedProgram(namedCalls, namedGlobals, options = {}) {
+  const { withTest = true, before, after, segments = 960 } = options
   const test = `(test (args) (expect ${mixedSum}))`
   const functions = Array.from({ length: 1200 }, (_, i) => "$step" + String(i).padStart(4, "0"))
   const fields = Array.from({ length: 344 }, (_, i) => "$field" + i)
@@ -108,6 +109,7 @@ function mixedProgram(namedCalls, namedGlobals, withTest = true) {
     ...fields.map((name, i) => `(global ${name} (mut i32) (i32.const ${i}))`),
     ...functions.map((name, i) =>
       `(func ${name} (param i32) (result i32) local.get 0 i32.const ${i} i32.add)`),
+    ...(before ? [before] : []),
     '(func $probe (export "probe") (result i32)',
     withTest ? test : " ".repeat(test.length),
     "i32.const 0",
@@ -127,9 +129,10 @@ function mixedProgram(namedCalls, namedGlobals, withTest = true) {
     lines.push(`i32.const ${i} i32.const 1 i32.store8 offset=4096`)
   }
   lines.push(")")
-  for (let i = 0; i < 960; i++) {
+  for (let i = 0; i < segments; i++) {
     lines.push(`(data (i32.const ${8192 + i * 64}) "${"a".repeat(64)}")`)
   }
+  if (after) lines.push(after)
   return lines.join("\n") + "\n)\n"
 }
 
@@ -143,7 +146,7 @@ function exerciseMixed() {
     ["globals", mixedProgram(false, true)],
     ["calls", mixedProgram(true, false)],
     ["named", named],
-    ["no-test", mixedProgram(true, true, false)],
+    ["no-test", mixedProgram(true, true, { withTest: false })],
   ]) {
     writeFileSync(join(work, "case.watt"), text)
     run("disk", "put", "qa.disk", "case.watt", "case.watt")
@@ -155,6 +158,56 @@ function exerciseMixed() {
   }
 }
 
+// TODO: Avoid scanning the whole prefix again for source positions when
+// the last inline tests are near the end of a large entry module.
+function exerciseLocations() {
+  const tests = Array.from({ length: 47 }, (_, i) => `(test (args ${i}) (expect ${i}))`)
+  const block = tests.join("\n")
+  const blank = block.replace(/[^\n]/g, " ")
+  let reference
+  let size
+  for (const target of ["early", "later"]) {
+    // Swap tests with equal-sized whitespace. Keep instructions, data,
+    // declared functions and the line count identical in both modules.
+    const identity = name =>
+      `(func $${name} (export "${name}") (param i32) (result i32)\n` +
+      (target === name ? block : blank) + "\nlocal.get 0)"
+    const text = mixedProgram(true, true, {
+      withTest: false, before: identity("early"), after: identity("later"), segments: 1280,
+    })
+    size ??= Buffer.byteLength(text)
+    assert.equal(Buffer.byteLength(text), size)
+    writeFileSync(join(work, "case.watt"), text)
+    run("disk", "put", "qa.disk", "case.watt", "case.watt")
+    for (const guest of [false, true]) {
+      const label = `locations/${target}/${guest ? "WATTLE" : "CLI"}`
+      const bytes = compile(label, guest, `locations-${target}.wasm`, reference, mixedSum)
+      reference ??= bytes
+    }
+    // A build that skips test metadata must not mask a broken --cases path.
+    const label = `locations/${target}/cases`
+    try {
+      run("run", "--wasi", "--root", ".", "compiler.wasm", "--", "test", "--emit-wasm",
+          "case.watt", "-o", "suite.wasm", "--module", "module.wasm", "--cases", "cases.json")
+      assert(readFileSync(join(work, "module.wasm")).equals(reference))
+      const cases = JSON.parse(readFileSync(join(work, "cases.json"), "utf8"))
+      assert.equal(cases.length, tests.length)
+      // The generated text is ASCII, so string indices are byte offsets.
+      let start = text.indexOf(block)
+      const firstLine = text.slice(0, start).split("\n").length
+      for (const [i, test] of tests.entries()) {
+        assert.equal(cases[i].target, target)
+        assert.deepEqual(cases[i].span, { line: firstLine + i, column: 1, start, end: start + test.length })
+        start += test.length + 1
+      }
+      console.log("PASS", label, cases.length, "source spans")
+    } catch (error) {
+      failures.push(label)
+      console.error("FAIL", label, error.message)
+    }
+  }
+}
+
 try {
   prepare()
   for (const kind of ["func", "global"]) {
@@ -162,6 +215,7 @@ try {
     exercise(kind, 1024, 24000)
   }
   exerciseMixed()
+  exerciseLocations()
   if (failures.length) {
     console.error("Failed cases:", failures.join(", "))
     process.exitCode = 1
