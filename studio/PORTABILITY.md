@@ -140,3 +140,13 @@ These are planned features. Use standalone fixtures across the CLI, WATTLE and S
 - [ ] Give the remaining compiler arena checks resource-specific diagnostics with demand, limit and units. Attach reliable source locations where available.
 - [ ] Keep name lookup within the existing execution budget for 24,000 calls or global reads across 1,024 definitions. Compare the first and last names with their numeric indices in the CLI and WATTLE. Check identical bytes for the same target, result 7, duplicate rejection, shadowing and module isolation.
 - [ ] Report both outcomes of each conditional separately from line coverage. Export machine-readable file, line and branch identifiers for external test hosts. Demonstrate a one-line conditional with full line coverage and an untested return edge. Verify independent tests catch a deleted guard and changed bounds.
+
+### Compile-time readability proposals
+
+These are design proposals from application development. Require identical production bytes and instruction order to handwritten WAT. Add no runtime memory, helpers or initialization. Use independent fixtures and keep source positions through expansion.
+
+- [ ] Resolve a named typed literal in folded and flat constant instructions. Reject missing, duplicate and mistyped names. Do not evaluate expressions or introduce globals.
+- [ ] Resolve a record field directly in a load or store offset immediate. Preserve alignment, effective-address overflow and traps. Compare the encoded memory argument to the numeric form.
+- [ ] Check declared record size, field positions and widths at compile time. Reject unknown fields and mismatches with the source line and expected and actual layout. Never reposition fields to satisfy an assertion.
+- [ ] Show parameter names and documented units at call sites, unambiguous record fields for offsets and expanded WAT. For an incompatible argument identify the call, argument, expected type and actual type.
+- [ ] Support style review and documentation tasks on unfinished source units with unresolved references. Keep normal compilation diagnostics intact.
