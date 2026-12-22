@@ -38,7 +38,7 @@ fn file_adapter_fails_closed_without_memory_or_mount() -> Result<()> {
             Command {
                 ai: None,
                 wasi: wasmtime_wasi::WasiCtxBuilder::new().build_p1(),
-                limits: limits(),
+                limits: limits().unwrap(),
                 mount: mounted.then(|| Mount::new(Disk::new(std::path::Path::new("unused")))),
             },
         );
@@ -57,7 +57,7 @@ fn timed_store(engine: &Engine) -> Store<Command> {
         Command {
             ai: None,
             wasi: wasmtime_wasi::WasiCtxBuilder::new().build_p1(),
-            limits: limits(),
+            limits: limits().unwrap(),
             mount: None,
         },
     )

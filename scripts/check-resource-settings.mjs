@@ -9,6 +9,12 @@ import { join, resolve } from "node:path"
 const root = resolve(import.meta.dirname, "..")
 const watt = resolve(process.env.WATT || join(root, "target/debug/watt"))
 const work = mkdtempSync(join(tmpdir(), "watt-settings-"))
+for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+  process.once(signal, () => {
+    rmSync(work, { recursive: true, force: true })
+    process.kill(process.pid, signal)
+  })
+}
 const env = { ...process.env }
 for (const key of ["WATT_COMMAND_FUEL", "WATT_COMMAND_TIMEOUT_MS", "WATT_COMPILER_FUEL", "WATT_COMPILER_TIMEOUT_MS"]) {
   delete env[key]

@@ -217,7 +217,7 @@ fn scalar(bytes: &[u8], args: &[String]) -> Result<()> {
 }
 
 fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
-    let mut store = super::store(module.engine())?;
+    let mut store = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
     let instance = wasmtime::Instance::new(&mut store, module, &[])?;
     let function = instance
         .get_func(&mut store, &args[0])

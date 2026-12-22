@@ -51,37 +51,54 @@ pub(crate) fn engine() -> Result<Engine> {
     cache::engine(false)
 }
 
-pub(crate) fn limits() -> StoreLimits {
+pub(crate) fn limits() -> Result<StoreLimits> {
     execution_limits(2)
 }
 
 // A measured invocation adds a trusted WATT driver to the two guest
 // instances. Other execution grants retain their original limit.
-// TODO: Take memory and table allowances from host settings. Validate
-// them against the guest's declared minima before allocating a store.
-pub(crate) fn execution_limits(instances: usize) -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(16 * 1024 * 1024)
-        .table_elements(10_000)
+// Wasmtime checks declared minima at instantiation and each subsequent
+// grow against the same limiter, including memories without an export.
+pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
+    let bytes = allowance("WATT_MEMORY_BYTES", 16 * 1024 * 1024)?;
+    ensure!(
+        bytes <= 1u64 << 32,
+        "WATT_MEMORY_BYTES exceeds the Wasm32 address space"
+    );
+    let elements = allowance("WATT_TABLE_ELEMENTS", 10_000)?;
+    Ok(StoreLimitsBuilder::new()
+        .memory_size(
+            usize::try_from(bytes).context("WATT_MEMORY_BYTES exceeds the host address space")?,
+        )
+        .table_elements(
+            u32::try_from(elements)
+                .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?,
+        )
         .instances(instances)
         .memories(2)
         .tables(2)
-        .build()
+        .build())
 }
 
 pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
-    let mut store = Store::new(engine, limits());
+    let mut store = Store::new(engine, limits()?);
     store.limiter(|limits| limits);
-    // TODO: Expose the pure export and test budget separately so a larger
-    // compiler allowance does not silently increase the cost of each test.
     store.set_fuel(1_000_000)?;
+    Ok(store)
+}
+
+// Keep user exports and individual suite cases independent from compiler,
+// editor and profiling budgets even when they share the same engine.
+fn pure_store(engine: &Engine, key: &str) -> Result<Store<StoreLimits>> {
+    let mut store = store(engine)?;
+    store.set_fuel(allowance(key, 1_000_000)?)?;
     Ok(store)
 }
 
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let engine = engine()?;
     let module = load(&engine, bytes)?;
-    let mut store = store(&engine)?;
+    let mut store = pure_store(&engine, "WATT_RUN_FUEL")?;
     let instance = Instance::new(&mut store, &module, &[])?;
     let function = instance.get_typed_func::<(), i32>(&mut store, name)?;
     function.call(&mut store, ()).context("execution failed")
@@ -162,7 +179,7 @@ pub fn measure(
             if let Some(case) = cases.iter().find(|case| case.export == name) {
                 // The portable suite returns a boolean. Reproduce the actual
                 // value in a fresh pure instance, outside coverage accounting.
-                let mut store = store(&engine)?;
+                let mut store = pure_store(&engine, "WATT_TEST_FUEL")?;
                 let instance = Instance::new(&mut store, &target, &[])?;
                 run.failures.push(case.failure(&mut store, instance)?);
             }
@@ -212,7 +229,7 @@ fn execute_cases(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
-        let mut store = store(engine)?;
+        let mut store = pure_store(engine, "WATT_TEST_FUEL")?;
         let instance =
             Instance::new(&mut store, target, &[]).context("target instantiation failed")?;
         let bindings = suite
@@ -572,7 +589,7 @@ fn execute(
         Command {
             ai: grant,
             wasi: builder.build_p1(),
-            limits: limits(),
+            limits: limits()?,
             mount,
         },
     );

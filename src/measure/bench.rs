@@ -181,7 +181,7 @@ impl Workload {
         let compile = start.elapsed().as_nanos() as u64;
         let wrapper = Module::from_binary(&engine, &bench)?;
         let mut store =
-            wasmtime::Store::new(&engine, host::execution_limits(if guest { 3 } else { 2 }));
+            wasmtime::Store::new(&engine, host::execution_limits(if guest { 3 } else { 2 })?);
         store.limiter(|limits| limits);
         store.set_fuel(1_000_000)?;
         let driver = if guest {

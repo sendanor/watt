@@ -418,6 +418,61 @@ fn command_and_compiler_budgets_are_host_owned() {
         assert_eq!(out.status.code(), Some(expected), "{args:?}: {log}");
         log.into_owned()
     };
+    p.put(
+        "limits.wat",
+        r#"(module (memory 2) (table 3 funcref)
+      (func (export "main") (result i32) (memory.grow (i32.const 1))))"#,
+    );
+    let scalar = ["run", "limits.wat"];
+    for (key, value) in [
+        ("WATT_MEMORY_BYTES", "4294967297"),
+        ("WATT_TABLE_ELEMENTS", "4294967296"),
+        ("WATT_RUN_FUEL", "0"),
+    ] {
+        assert!(invoke(&scalar, &[(key, value)], 2).contains(key));
+    }
+    assert!(invoke(&scalar, &[("WATT_MEMORY_BYTES", "131071")], 2).contains("memory"));
+    assert!(invoke(&scalar, &[("WATT_TABLE_ELEMENTS", "2")], 2).contains("table"));
+    invoke(
+        &scalar,
+        &[
+            ("WATT_MEMORY_BYTES", "131072"),
+            ("WATT_TABLE_ELEMENTS", "3"),
+        ],
+        0,
+    );
+    for (bytes, result) in [("131072", "-1\n"), ("196608", "2\n")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(scalar)
+            .env("WATT_MEMORY_BYTES", bytes)
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, result.as_bytes());
+    }
+    p.put(
+        "wide.wat",
+        r#"(module (memory 257) (table 10001 funcref)
+      (func (export "main") (result i32) memory.size))"#,
+    );
+    let wide = ["run", "wide.wat"];
+    invoke(&wide, &[], 2);
+    invoke(
+        &wide,
+        &[
+            ("WATT_MEMORY_BYTES", "16842752"),
+            ("WATT_TABLE_ELEMENTS", "10001"),
+        ],
+        0,
+    );
+    let run = ["run", "case.watt", "--invoke", "probe"];
+    let tests = ["test", "case.watt"];
+    let low_run = [("WATT_RUN_FUEL", "1")];
+    let low_test = [("WATT_TEST_FUEL", "1")];
+    assert!(invoke(&run, &low_run, 2).contains("fuel"));
+    assert!(invoke(&tests, &low_test, 2).contains("fuel"));
+    invoke(&run, &low_test, 0);
+    invoke(&tests, &low_run, 0);
     let build = ["build", "case.watt", "-o", "case.wasm"];
     let command = [
         "run",

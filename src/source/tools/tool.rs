@@ -111,7 +111,7 @@ pub(super) fn run(bytes: &[u8], view: &Snapshot, text: &str) -> Result<Patch> {
     let mut store = Store::new(
         &engine,
         State {
-            limits: host::limits(),
+            limits: host::limits()?,
             text: text.into(),
             snapshot: view.clone(),
             handles: vec![],

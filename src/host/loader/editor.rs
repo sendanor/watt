@@ -102,7 +102,7 @@ pub(super) fn propose(text: &[u8], source: &[u8], path: &str, code: &[u8]) -> Re
         code,
         scope,
         &snapshot,
-        crate::host::limits(),
+        crate::host::limits()?,
     )
 }
 
@@ -129,7 +129,7 @@ fn oversized_field_table_aborts_before_editor_instantiation() -> Result<()> {
             text: vec![],
         },
         &snapshot,
-        crate::host::limits(),
+        crate::host::limits()?,
     )
     .unwrap_err();
     assert_eq!(

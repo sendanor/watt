@@ -308,7 +308,7 @@ For an automatic measurement, modes 2 and 6 accept `SUITE TARGET COMPILER cover 
 
 With `--coverage`, the shell launches `cover SRC -o COPY` before the suite runner. It reserves a scratch name distinct from the suite, production and compiler paths. Only the original program, suite and optional compilation report can persist. The measurement appears in terminal output.
 
-Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory is limited to 16 MiB per memory and tables to 10,000 elements.
+Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory defaults to 16 MiB per memory and tables to 10,000 elements.
 
 ### Configure host command budgets
 
@@ -320,6 +320,12 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_COMMAND_TIMEOUT_MS` | 30000, with the AI allowance described above when granted | Elapsed time per command in milliseconds |
 | `WATT_COMPILER_FUEL` | Inherits command fuel | Typed CLI compilation and compiler invocations inside WATTLE |
 | `WATT_COMPILER_TIMEOUT_MS` | Inherits the command timeout | The same compiler invocations |
+| `WATT_MEMORY_BYTES` | 16777216 | Per Wasmtime memory, including growth. Wasm32 permits at most 4294967296 bytes |
+| `WATT_TABLE_ELEMENTS` | 10000 | Per Wasmtime table, including growth. Maximum 4294967295 |
+| `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
+| `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
+
+A module whose minimum memory or table size exceeds the configured allowance cannot start. A later guest growth request beyond the allowance fails with the normal Wasm growth result.
 
 For example, `WATT_COMPILER_FUEL=750000000 watt build main.watt -o main.wasm` grants the typed compiler more instructions. A nested compiler runs inside a shell with its own deadline. Set the command timeout as well if a long-running shell needs more time. Pure exports and individual test invocations keep their separate execution limits. Zero, signs, whitespace and values outside the unsigned 64-bit range are errors. No value disables metering.
 

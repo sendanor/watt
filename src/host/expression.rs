@@ -1,6 +1,6 @@
 //! One import-free numeric call. The native and guest REPLs supply their
 //! own compiled modules. Nothing in the store survives a line.
-use super::{engine, load, store, validate};
+use super::{engine, load, pure_store, validate};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -45,7 +45,7 @@ pub(crate) fn run(wasm: &[u8], check_only: bool) -> Result<Value> {
     if check_only {
         return Ok(json!({"kind":"type","type":ty}));
     }
-    let mut store = store(&engine)?;
+    let mut store = pure_store(&engine, "WATT_RUN_FUEL")?;
     let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
     let f = instance
         .get_func(&mut store, "main")
