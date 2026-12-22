@@ -4172,6 +4172,29 @@ fn shared_lsp_session_is_ephemeral() {
     assert_eq!(session(&p, &["lsp"], &wire, 0), expected);
     assert_eq!(with_input(&p, &["lsp"], &wire, 0), expected);
 
+    // Exercise the original bytes. Serializing a JSON value first would
+    // erase duplicate keys and escaped field names before the guest sees them.
+    let raw = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let unusual = [
+        r#"{"method":"exit","m\u0065thod":"textDocument/didOpen","params":{"textDocument":{"uri":"a","text":"(module (func $picked))","version":1}}}"#,
+        r#"{"id":"\ud834\udd1e","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"b"}},"params":{"textDoc\u0075ment":{"uri":"a"}},"extra":[true,-1.2e+3,{"method":"exit"}]}"#,
+        r#"{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"a"},"textDocument":{}}}"#,
+    ].map(raw).concat();
+    let replies = parse(session(&p, &["lsp"], &unusual, 0));
+    assert_eq!(replies, parse(with_input(&p, &["lsp"], &unusual, 0)));
+    assert_eq!(replies[1]["id"], "𝄞");
+    assert_eq!(replies[1]["result"][0]["name"], "picked");
+    assert_eq!(replies[2]["error"]["message"], "document not open");
+    for invalid in [
+        r#"{"ignored":"\ud800"}"#,
+        r#"{"ignored":[1,]}"#,
+        r#"{"ignored":01}"#,
+    ] {
+        let wire = raw(invalid);
+        session(&p, &["lsp"], &wire, 2);
+        with_input(&p, &["lsp"], &wire, 2);
+    }
+
     // A bad entry after the first page must not consume the version.
     // Retry the same version with a valid final replacement.
     let mut wire = frame(&serde_json::json!({"method":"textDocument/didOpen",

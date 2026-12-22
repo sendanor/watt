@@ -2037,6 +2037,66 @@ fn editor_source_lines() -> Result<()> {
         let mut store = Store::new(&engine, ());
         let driver = wasmtime::Instance::new(&mut store, &module, &[])?;
         let mem = driver.get_memory(&mut store, "memory").unwrap();
+        if case == "success" {
+            let decode = driver.get_typed_func::<u32, i32>(&mut store, "decode")?;
+            assert!(decode.call(&mut store, 8388609).is_err());
+            for (raw, expected) in [
+                (" \t\r\n{} ", -2),
+                (
+                    r#"{"id":-0.1E+3,"ignored":[true,false,null,12e-1,{},[],{"s":"\/\\\" \b\f\n\r\t"}]}"#,
+                    -2,
+                ),
+                (r#"{"params":{"contentChanges":[]}}"#, 0),
+                (
+                    r#"{"params":{"contentChanges":[{"range":null,"text":"\ud834\uDD1E"},{"te\u0078t":"λ"}]}}"#,
+                    2,
+                ),
+                (
+                    r#"{"params":{"contentChanges":[{"range":{},"text":"a"},{"text":"b"}]}}"#,
+                    -1,
+                ),
+                (r#"{"params":{"contentChanges":[null]}}"#, -1),
+                (
+                    r#"{"params":{"contentChanges":[{"text":"a"}]},"params":{"position":{},"textDocument":{}}}"#,
+                    -2,
+                ),
+                (
+                    r#"{"\u00ff":0,"i\u0064":1,"id\u0000":2,"params":{"patch":{"id":3},"select":"x"}}"#,
+                    -2,
+                ),
+            ] {
+                mem.write(&mut store, 196608, raw.as_bytes())?;
+                assert_eq!(
+                    decode.call(&mut store, raw.len() as u32)?,
+                    expected,
+                    "{raw}"
+                );
+            }
+            let bytes = mem.data(&store);
+            let start = u32::from_le_bytes(bytes[12000..12004].try_into()?) as usize;
+            assert_eq!(bytes[start], b'1');
+            assert_eq!(&bytes[12008..12064], &[0; 56]);
+            for raw in [
+                "",
+                "[",
+                "01",
+                "1e",
+                "-.",
+                "[true,]",
+                "{\"a\":2,}",
+                "null false",
+                "truX",
+                r#""\q""#,
+                r#""\u123k""#,
+                r#""\ud800\u0041""#,
+                r#""\udfff""#,
+                "\"\n\"",
+                &format!("{}{}", "[".repeat(128), "]".repeat(128)),
+            ] {
+                mem.write(&mut store, 196608, raw.as_bytes())?;
+                assert!(decode.call(&mut store, raw.len() as u32).is_err(), "{raw}");
+            }
+        }
         let define = driver.get_typed_func::<(u32, u32), ()>(&mut store, "define")?;
         let find = driver.get_typed_func::<u32, u32>(&mut store, "find")?;
         let read = driver.get_typed_func::<(u32, u32), u32>(&mut store, "read")?;

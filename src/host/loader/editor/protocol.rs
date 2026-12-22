@@ -14,10 +14,10 @@ const HEADER_LIMIT: usize = 8192;
 fn read_frame(
     input: &mut impl BufRead,
     mut header: impl FnMut(&[u8]) -> Result<i32>,
-) -> Result<Option<Value>> {
+) -> Result<Option<usize>> {
     let mut remaining = HEADER_LIMIT;
     let mut line = Vec::new();
-    let size = loop {
+    loop {
         line.clear();
         let n = input
             .by_ref()
@@ -34,18 +34,46 @@ fn read_frame(
         remaining -= n;
         match header(&line)? {
             0 => continue,
-            size if (1..=LIMIT as i32).contains(&size) => break size as usize,
+            size if (1..=LIMIT as i32).contains(&size) => return Ok(Some(size as usize)),
             _ => return Err(fault("invalid LSP header")),
         }
-    };
-    let mut bytes = vec![0; size];
-    input
-        .read_exact(&mut bytes)
-        .ok()
-        .ok_or(fault("incomplete LSP message"))?;
-    serde_json::from_slice(&bytes)
-        .ok()
-        .ok_or(fault("invalid JSON-RPC message"))
+    }
+}
+
+// Decode only the retained wire values. The guest has already traversed
+// nested objects and validated every entry of the change array. Reject
+// offsets outside the current frame, including stale data from a prior call.
+fn projected(memory: &[u8], size: usize) -> Result<[Value; 10]> {
+    let mut fields = std::array::from_fn(|_| Value::Null);
+    for (index, field) in fields.iter_mut().enumerate() {
+        let record = 12000 + index * 8;
+        let start = u32::from_le_bytes(memory[record..record + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(memory[record + 4..record + 8].try_into().unwrap()) as usize;
+        if start == 0 && len == 0 {
+            continue;
+        }
+        let bytes = start
+            .checked_sub(3 * WINDOW)
+            .and_then(|offset| memory[3 * WINDOW..3 * WINDOW + size].get(offset..))
+            .and_then(|tail| tail.get(..len))
+            .ok_or(fault("invalid editor field range"))?;
+        *field = serde_json::from_slice(bytes)
+            .ok()
+            .ok_or(fault("invalid editor field"))?;
+    }
+    Ok(fields)
+}
+
+#[test]
+fn editor_projection_cannot_read_stale_bytes() {
+    let mut memory = vec![0; 3 * WINDOW + 2];
+    memory[3 * WINDOW..].copy_from_slice(b"42");
+    memory[12000..12004].copy_from_slice(&(3u32 * WINDOW as u32).to_le_bytes());
+    memory[12004..12008].copy_from_slice(&2u32.to_le_bytes());
+    assert!(projected(&memory, 1).is_err());
+    assert_eq!(projected(&memory, 2).unwrap()[0], 42);
+    memory[12000..12004].fill(0);
+    assert!(projected(&memory, 2).is_err());
 }
 
 // A private source tool can return arbitrary bytes. Only recognized
@@ -463,21 +491,15 @@ pub(super) fn serve(
     let close = instance.get_typed_func::<u32, ()>(&mut store, "close")?;
     let request =
         instance.get_typed_func::<(u32, u32, u32, i64, i32), i32>(&mut store, "request")?;
-    let change = instance.get_typed_func::<(u32, u32), i32>(&mut store, "change")?;
-    // The guest owns the projection. Keep the table local so subsequent
-    // calls can borrow the guest memory for staging without aliasing it.
-    let mut schema = [0; 512];
-    memory.read(&store, 11008, &mut schema)?;
-    let paths = std::str::from_utf8(&schema)
-        .ok()
-        .ok_or(fault("invalid editor schema"))?;
-    let mut fields = paths.split_terminator('\0');
-    let paths: [&str; 12] = std::array::from_fn(|_| fields.next().unwrap_or_default());
-    paths
-        .iter()
-        .all(|path| path.starts_with('/'))
-        .then_some(())
-        .ok_or(fault("missing editor pointer"))?;
+    // A separate import-free instance keeps even a full 8 MiB frame
+    // disjoint from the document arena. Its scan budget is per session.
+    let mut parser = new_store(engine)?;
+    parser.set_fuel(1_000_000_000)?;
+    let decoder = instantiate(&Linker::new(engine), &mut parser, driver)?;
+    let input_memory = decoder
+        .get_memory(&mut parser, "memory")
+        .ok_or(fault("missing decoder memory"))?;
+    let decode = decoder.get_typed_func::<u32, i32>(&mut parser, "decode")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
     let item =
@@ -546,42 +568,40 @@ pub(super) fn serve(
             let bytes = memory.data(&*store);
             Ok(Some(bytes[body_range(bytes, slot)?].to_vec()))
         };
-    while let Some(req) = read_frame(&mut input, |line| {
+    while let Some(size) = read_frame(&mut input, |line| {
         memory.write(&mut store, WINDOW, line)?;
         header.call(&mut store, line.len() as u32)
     })? {
-        let field = |key: usize| req.pointer(paths[key]).unwrap_or(&Value::Null);
+        let bytes = input_memory
+            .data_mut(&mut parser)
+            .get_mut(3 * WINDOW..3 * WINDOW + size)
+            .ok_or(fault("missing editor input arena"))?;
+        input
+            .read_exact(bytes)
+            .ok()
+            .ok_or(fault("incomplete LSP message"))?;
+        std::str::from_utf8(bytes)
+            .ok()
+            .ok_or(fault("invalid JSON-RPC encoding"))?;
+        let selected = decode.call(&mut parser, size as u32)?;
+        let values = projected(input_memory.data(&parser), size)?;
+        let field = |key: usize| &values[key];
         let id = field(0);
         let method = field(1).as_str();
         let uri = field(2).as_str().unwrap_or_default();
         let slot = find(&mut store, uri)?;
         let version = field(3).as_i64();
         let open = field(4).as_str();
-        let changes = field(5).as_array();
         let line = field(6).as_u64();
         let column = field(7).as_u64();
         let flags = u32::from(!id.is_null())
             | (u32::from(version.is_some()) << 1)
             | (u32::from(open.is_some()) << 2)
-            | (u32::from(changes.is_some()) << 3)
+            | (u32::from(selected != -2) << 3)
             | (u32::from(line.is_some()) << 4)
             | (u32::from(column.is_some()) << 5)
             | (u32::from(method.is_none()) << 6);
         let method = method.unwrap_or_default();
-        let mut selected = 0;
-        if let Some(list) = changes {
-            for (page, chunk) in list.chunks(WINDOW).enumerate() {
-                let shapes = &mut memory.data_mut(&mut store)[WINDOW..WINDOW + chunk.len()];
-                for (shape, entry) in shapes.iter_mut().zip(chunk) {
-                    *shape = u8::from(!entry[&paths[10][1..]].is_null())
-                        | (u8::from(entry[&paths[11][1..]].is_string()) << 1);
-                }
-                selected = change.call(&mut store, ((page * WINDOW) as u32, chunk.len() as u32))?;
-                if selected < 0 {
-                    break;
-                }
-            }
-        }
         (method.len() <= 65536)
             .then_some(())
             .ok_or(fault("oversized method"))?;
@@ -610,14 +630,8 @@ pub(super) fn serve(
                     }
                     "[]".to_owned()
                 } else {
-                    let text = if op == 4 {
-                        open
-                    } else {
-                        changes
-                            .and_then(|list| list.get(selected.wrapping_sub(1) as usize))
-                            .and_then(|entry| entry[&paths[11][1..]].as_str())
-                    }
-                    .ok_or(fault("missing text"))?;
+                    let text = if op == 4 { open } else { field(5).as_str() }
+                        .ok_or(fault("missing text"))?;
                     let update = (
                         slot,
                         uri.len() as u32,

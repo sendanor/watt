@@ -158,7 +158,7 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     (
       await post({
         action: "install",
-        entries: [["too.watt", "x".repeat(792 * 1024)]],
+        entries: [["too.watt", "x".repeat(798 * 1024)]],
       })
     ).error,
     "Request too large.",
@@ -3711,7 +3711,7 @@ test("query selects a unique folded operand by export, sign and position", async
 
 test("compiled tools and workspace bytes have independent limits and commit together", async () => {
   const owner = "profile-limits";
-  const chunk = "ä".repeat(131 * 1024);
+  const chunk = "ä".repeat(132 * 1024);
   const files = { "first.watt": chunk, "second.watt": chunk, "third.watt": chunk };
   const toolset = { compiler: "a".repeat(159 * 1024) };
   const save = (disk) => commit(env.DB, owner, disk);
@@ -4338,6 +4338,18 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);
+  const rawFrame = body => "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
+  const unusual = parse(await cmd([
+    String.raw`{"method":"exit","m\u0065thod":"textDocument/didOpen","params":{"textDocument":{"uri":"a","text":"(module (func $picked))","version":1}}}`,
+    String.raw`{"id":"\ud834\udd1e","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"b"}},"params":{"textDoc\u0075ment":{"uri":"a"}},"extra":[true,-1.2e+3,{"method":"exit"}]}`,
+    String.raw`{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"a"},"textDocument":{}}}`,
+  ].map(rawFrame).join("")));
+  assert.equal(unusual[1].id, "𝄞");
+  assert.equal(unusual[1].result[0].name, "picked");
+  assert.equal(unusual[2].error.message, "document not open");
+  for (const bad of [String.raw`{"ignored":"\ud800"}`, '{"ignored":[1,]}', '{"ignored":01}']) {
+    assert.ok((await cmd(rawFrame(bad))).error);
+  }
   const key = "untitled:".padEnd(65535, "x") + "λ";
   const wide = parse(await cmd([
     {method:"textDocument/didOpen", params:{textDocument:{uri:key, version:1, text:"(module (func $retained))"}}},

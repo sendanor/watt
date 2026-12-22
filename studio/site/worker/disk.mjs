@@ -32,7 +32,7 @@ function check(ok, message) {
 }
 // Fit the full public catalog while keeping the serialized disk below
 // 1 MiB even with 64 KiB of extra artifacts and a 160 KiB toolset.
-export const maxDiskBytes = 792 * 1024;
+export const maxDiskBytes = 798 * 1024;
 // Leave editing room for the bundled source tool. The workspace and
 // request limits still apply independently to the serialized data.
 export const maxSourceBytes = 320 * 1024;

@@ -438,12 +438,231 @@
     (global.set $used (local.get $next))
     local.get $slot)
 
-  ;; JSON pointers in ABI order. The first ten select message fields.
-  ;; The final pair selects fields relative to each change object.
-  (data (i32.const 11008)
-    "/id\00/method\00/params/textDocument/uri\00/params/textDocument/version\00"
-    "/params/textDocument/text\00/params/contentChanges\00/params/position/line\00"
-    "/params/position/character\00/params/patch\00/params/select\00/range\00/text\00")
+  ;; The decoder runs in a separate instance. Input is validated UTF-8 at
+  ;; 196608. Retain raw start/length pairs at 12000 for ID, method, URI,
+  ;; version, open text, final replacement, line, character, patch and
+  ;; selector. Slots 10 and 11 are local to the current change object.
+  (export "decode" (func $decode))
+  (global $p (mut i32) (i32.const 0))
+  (global $limit (mut i32) (i32.const 0))
+  (global $batch (mut i32) (i32.const -2))
+
+  ;; Fixed 20-byte rows contain parent, destination and key byte count.
+  ;; Containers 12..16 denote root, params, document, position and edit.
+  ;; Context 17 discards an entire subtree while still checking syntax.
+  (data (i32.const 11008) "\10\0b\04text")
+  (data (i32.const 11028) "\10\0a\05range")
+  (data (i32.const 11048) "\0c\00\02id")
+  (data (i32.const 11068) "\0c\01\06method")
+  (data (i32.const 11088) "\0c\0d\06params")
+  (data (i32.const 11108) "\0d\0e\0ctextDocument")
+  (data (i32.const 11128) "\0d\05\0econtentChanges")
+  (data (i32.const 11148) "\0d\0f\08position")
+  (data (i32.const 11168) "\0d\08\05patch")
+  (data (i32.const 11188) "\0d\09\06select")
+  (data (i32.const 11208) "\0e\02\03uri")
+  (data (i32.const 11228) "\0e\03\07version")
+  (data (i32.const 11248) "\0e\04\04text")
+  (data (i32.const 11268) "\0f\06\04line")
+  (data (i32.const 11288) "\0f\07\09character")
+
+  ;; Return zero at EOF. Raw zero bytes are illegal in a JSON string.
+  (func $peek (result i32)
+    (if (i32.ge_u (global.get $p) (global.get $limit)) (then (return (i32.const 0))))
+    (i32.load8_u (global.get $p)))
+
+  ;; Consume a token byte only when it matches.
+  (func $eat (param $c i32) (result i32)
+    (if (i32.ne (call $peek) (local.get $c)) (then (return (i32.const 0))))
+    (global.set $p (i32.add (global.get $p) (i32.const 1)))
+    i32.const 1)
+
+  ;; JSON whitespace is restricted to four ASCII characters.
+  (func $ws (local $c i32)
+    (loop $more
+      (local.set $c (call $peek))
+      (if (i32.or (call $space (local.get $c))
+          (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))))
+        (then
+          (global.set $p (i32.add (global.get $p) (i32.const 1)))
+          (br $more)))))
+
+  ;; Read exactly one escaped UTF-16 word.
+  (func $hex_word (result i32) (local $n i32) (local $v i32) (local $d i32)
+    (loop $more
+      (local.set $d (i32.sub (call $peek) (i32.const 48)))
+      (if (i32.gt_u (local.get $d) (i32.const 9))
+        (then
+          (local.set $d (i32.sub (i32.or (call $peek) (i32.const 32)) (i32.const 97)))
+          (call $require (i32.lt_u (local.get $d) (i32.const 6)))
+          (local.set $d (i32.add (local.get $d) (i32.const 10)))))
+      (global.set $p (i32.add (global.get $p) (i32.const 1)))
+      (local.set $v (i32.add (i32.shl (local.get $v) (i32.const 4)) (local.get $d)))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $more (i32.lt_u (local.get $n) (i32.const 4))))
+    local.get $v)
+
+  ;; Only ASCII letters can match a field. Other valid escapes return
+  ;; zero so they cannot alias a recognized name, even after truncation.
+  (data (i32.const 11320) "\22\5c/bfnrt")
+  ;; Validate escapes even when the field will be discarded.
+  (func $escaped_key (result i32) (local $c i32) (local $i i32)
+    (if (call $eat (i32.const 117))
+      (then
+        (local.set $c (call $hex_word))
+        (if (i32.lt_u (local.get $c) (i32.const 128)) (then (return (local.get $c))))
+        (if (i32.lt_u (i32.sub (local.get $c) (i32.const 55296)) (i32.const 2048))
+          (then
+            (call $require (i32.lt_u (local.get $c) (i32.const 56320)))
+            (call $require (call $eat (i32.const 92)))
+            (call $require (call $eat (i32.const 117)))
+            (call $require (i32.lt_u (i32.sub (call $hex_word) (i32.const 56320)) (i32.const 1024)))))
+        (return (i32.const 0))))
+    (loop $more
+      (if (call $eat (i32.load8_u offset=11320 (local.get $i))) (then (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $more (i32.lt_u (local.get $i) (i32.const 8))))
+    unreachable)
+
+  ;; Copy only a bounded key prefix. Data strings stay in the input.
+  (func $quoted (param $parent i32) (result i32) (local $n i32) (local $c i32) (local $row i32)
+    (call $require (call $eat (i32.const 34)))
+    (block $end
+      (loop $more
+        (local.set $c (call $peek))
+        (call $require (i32.ge_u (local.get $c) (i32.const 32)))
+        (global.set $p (i32.add (global.get $p) (i32.const 1)))
+        (br_if $end (i32.eq (local.get $c) (i32.const 34)))
+        (if (i32.eq (local.get $c) (i32.const 92)) (then (local.set $c (call $escaped_key))))
+        (if (i32.lt_u (local.get $n) (i32.const 16))
+          (then (i32.store8 offset=65536 (local.get $n) (local.get $c))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (br $more)))
+    (if (i32.ge_u (local.get $parent) (i32.const 17)) (then (return (i32.const 17))))
+    (local.set $row (i32.const 11008))
+    (loop $keys
+      (if (i32.and (i32.eq (i32.load8_u (local.get $row)) (local.get $parent))
+          (i32.eq (i32.load8_u offset=2 (local.get $row)) (local.get $n)))
+        (then
+          (if (call $staged_equal (i32.add (local.get $row) (i32.const 3)) (local.get $n))
+            (then (return (i32.load8_u offset=1 (local.get $row)))))))
+      (local.set $row (i32.add (local.get $row) (i32.const 20)))
+      (br_if $keys (i32.lt_u (local.get $row) (i32.const 11308))))
+    i32.const 17)
+
+  ;; A fraction and an exponent each require at least one digit.
+  (func $digits (local $start i32)
+    (local.set $start (global.get $p))
+    (loop $more
+      (if (i32.lt_u (i32.sub (call $peek) (i32.const 48)) (i32.const 10))
+        (then
+          (global.set $p (i32.add (global.get $p) (i32.const 1)))
+          (br $more))))
+    (call $require (i32.ne (local.get $start) (global.get $p))))
+
+  ;; Keywords and numbers are checked even in ignored extension fields.
+  (data (i32.const 11340) "null\00true\00false\00")
+  ;; A leading zero consumes the entire integer part.
+  (func $atom (local $word i32)
+    (if (i32.eq (call $peek) (i32.const 110)) (then (local.set $word (i32.const 11340))))
+    (if (i32.eq (call $peek) (i32.const 116)) (then (local.set $word (i32.const 11345))))
+    (if (i32.eq (call $peek) (i32.const 102)) (then (local.set $word (i32.const 11350))))
+    (if (local.get $word)
+      (then
+        (loop $letters
+          (call $require (call $eat (i32.load8_u (local.get $word))))
+          (local.set $word (i32.add (local.get $word) (i32.const 1)))
+          (br_if $letters (i32.load8_u (local.get $word))))
+        (return)))
+    (drop (call $eat (i32.const 45)))
+    (if (i32.eqz (call $eat (i32.const 48))) (then (call $digits)))
+    (if (call $eat (i32.const 46)) (then (call $digits)))
+    (if (i32.eq (i32.or (call $peek) (i32.const 32)) (i32.const 101))
+      (then
+        (global.set $p (i32.add (global.get $p) (i32.const 1)))
+        (if (i32.eqz (call $eat (i32.const 43))) (then (drop (call $eat (i32.const 45)))))
+        (call $digits))))
+
+  ;; Last member wins, including a replacement of an entire parent.
+  ;; Clear the corresponding child slots before inspecting its new type.
+  (func $member (param $k i32) (param $depth i32) (local $start i32) (local $slot i32)
+    (if (i32.eq (local.get $k) (i32.const 13))
+      (then (memory.fill (i32.const 12016) (i32.const 0) (i32.const 80))))
+    (if (i32.eq (local.get $k) (i32.const 14))
+      (then (memory.fill (i32.const 12016) (i32.const 0) (i32.const 24))))
+    (if (i32.eq (local.get $k) (i32.const 15))
+      (then (memory.fill (i32.const 12048) (i32.const 0) (i32.const 16))))
+    (if (i32.or (i32.eq (local.get $k) (i32.const 13)) (i32.eq (local.get $k) (i32.const 5)))
+      (then
+        (global.set $batch (i32.const -2))
+        (i64.store (i32.const 12040) (i64.const 0))))
+    (call $ws)
+    (local.set $start (global.get $p))
+    (block $done
+      (if (call $eat (i32.const 123))
+        (then (call $object (local.get $k) (local.get $depth)) (br $done)))
+      (if (call $eat (i32.const 91))
+        (then (call $array (local.get $k) (local.get $depth)) (br $done)))
+      (if (i32.eq (call $peek) (i32.const 34))
+        (then (drop (call $quoted (i32.const 17))) (br $done)))
+      (call $atom))
+    (if (i32.and (i32.lt_u (local.get $k) (i32.const 12)) (i32.ne (local.get $k) (i32.const 5)))
+      (then
+        (local.set $slot (i32.shl (local.get $k) (i32.const 3)))
+        (i32.store offset=12000 (local.get $slot) (local.get $start))
+        (i32.store offset=12004 (local.get $slot) (i32.sub (global.get $p) (local.get $start))))))
+
+  ;; Depth counts enclosing containers. Match the reference limit.
+  (func $object (param $parent i32) (param $depth i32) (local $key i32)
+    (call $require (i32.lt_u (local.get $depth) (i32.const 127)))
+    (call $ws)
+    (if (call $eat (i32.const 125)) (then (return)))
+    (loop $more
+      (call $ws)
+      (local.set $key (call $quoted (local.get $parent)))
+      (call $ws)
+      (call $require (call $eat (i32.const 58)))
+      (call $member (local.get $key) (i32.add (local.get $depth) (i32.const 1)))
+      (call $ws)
+      (br_if $more (call $eat (i32.const 44))))
+    (call $require (call $eat (i32.const 125))))
+
+  ;; Keep only the winning change. Once a range or missing text rejects
+  ;; a batch, later entries still have to be syntactically valid JSON.
+  (func $array (param $parent i32) (param $depth i32) (local $edits i32) (local $range_ptr i32)
+    (call $require (i32.lt_u (local.get $depth) (i32.const 127)))
+    (local.set $edits (i32.eq (local.get $parent) (i32.const 5)))
+    (if (local.get $edits) (then (global.set $batch (i32.const 0))))
+    (call $ws)
+    (if (call $eat (i32.const 93)) (then (return)))
+    (loop $more
+      (if (local.get $edits) (then (memory.fill (i32.const 12080) (i32.const 0) (i32.const 16))))
+      (call $member (select (i32.const 16) (i32.const 17) (local.get $edits)) (i32.add (local.get $depth) (i32.const 1)))
+      (if (i32.and (local.get $edits) (i32.ge_s (global.get $batch) (i32.const 0)))
+        (then
+          (local.set $range_ptr (i32.load (i32.const 12080)))
+          (i32.store8 (i32.const 65536)
+            (i32.or
+              (i32.and (i32.ne (local.get $range_ptr) (i32.const 0))
+                (i32.ne (i32.load8_u (local.get $range_ptr)) (i32.const 110)))
+              (i32.shl (i32.eq (i32.load8_u (i32.load (i32.const 12088))) (i32.const 34)) (i32.const 1))))
+          (global.set $batch (call $change (global.get $batch) (i32.const 1)))
+          (i64.store (i32.const 12040) (i64.load (i32.const 12088)))))
+      (call $ws)
+      (br_if $more (call $eat (i32.const 44))))
+    (call $require (call $eat (i32.const 93))))
+
+  ;; Reject malformed frames before the session can observe any fields.
+  (func $decode (param $size i32) (result i32)
+    (call $require (i32.le_u (local.get $size) (i32.const 8388608)))
+    (global.set $p (i32.const 196608))
+    (global.set $limit (i32.add (global.get $p) (local.get $size)))
+    (global.set $batch (i32.const -2))
+    (memory.fill (i32.const 12000) (i32.const 0) (i32.const 96))
+    (call $member (i32.const 12) (i32.const 0))
+    (call $ws)
+    (call $require (i32.eq (global.get $p) (global.get $limit)))
+    global.get $batch)
 
   ;; Negative request statuses -2 through -13 index 32-byte records.
   (data (i32.const 11520) "Server shut down\00")

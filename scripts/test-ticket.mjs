@@ -60,6 +60,13 @@ for (const guest of [left, right]) {
   const reply = JSON.parse(fragments[0] + '"closed"' + fragments[1] + "7" + fragments[2]);
   assert.deepEqual(reply, { id: 7, jsonrpc: "2.0", error: { code: -32600, message: "closed" } });
 }
+const parser = editor(first);
+const arena = Buffer.from(parser.memory.buffer);
+const body = String.raw`{"params":{"contentChanges":[{"text":"old"},{"te\u0078t":"λ"}]}}`;
+assert.equal(parser.decode(arena.write(body, 196608)), 2);
+const startText = arena.readUInt32LE(12040);
+assert.equal(JSON.parse(arena.toString("utf8", startText, startText + arena.readUInt32LE(12044))), "λ");
+assert.throws(() => parser.decode(arena.write('{"x":[1,]}', 196608)), WebAssembly.RuntimeError);
 // A full first page cannot hide a malformed edit in the following page.
 leftBytes.fill(2, 65536, 131072);
 assert.equal(left.change(0, 65536), 65536);
