@@ -2023,9 +2023,23 @@ fn editor_source_lines() -> Result<()> {
         let release = driver.get_typed_func::<u32, ()>(&mut store, "release")?;
         let finish = driver.get_typed_func::<(), u32>(&mut store, "finish")?;
         let cursor = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
-        mem.write(&mut store, 196608, "x\n🎵λ\n".as_bytes())?;
+        let reserve = driver.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "reserve")?;
+        let close = driver.get_typed_func::<u32, ()>(&mut store, "close")?;
+        let first = reserve.call(&mut store, (0, 3, 5, 1))? as u32;
+        let empty = reserve.call(&mut store, (0, 3, 0, 1))? as u32;
+        let active = reserve.call(&mut store, (0, 2, 9, 1))? as u32;
+        mem.write(&mut store, 196613, "x\n🎵λ\n".as_bytes())?;
+        assert_eq!(reserve.call(&mut store, (active, 2, 9, 2))?, active as i32);
+        assert_eq!(reserve.call(&mut store, (first, 3, 8388608, 2))?, -2);
+        assert_eq!(reserve.call(&mut store, (0, 0, u32::MAX, 1))?, -2);
+        assert_eq!(reserve.call(&mut store, (first, 3, 2, 2))?, first as i32);
+        assert_eq!(&mem.data(&store)[196608..196617], "x\n🎵λ\n".as_bytes());
+        close.call(&mut store, empty)?;
+        close.call(&mut store, first)?;
+        assert!(close.call(&mut store, empty).is_err());
+        assert!(close.call(&mut store, active + 1).is_err());
         for (line, col, expected) in [(0, 0, 1), (1, 1, 3), (1, 2, 7), (1, 9, 9), (3, 0, 10)] {
-            assert_eq!(cursor.call(&mut store, (9, line, col))?, expected);
+            assert_eq!(cursor.call(&mut store, (active, line, col))?, expected);
         }
         let header = driver.get_typed_func::<u32, i32>(&mut store, "header")?;
         assert_eq!(header.call(&mut store, 8193)?, -1);
@@ -2073,26 +2087,41 @@ fn editor_source_lines() -> Result<()> {
         ] {
             assert_eq!(preview.call(&mut store, flags)?, expected);
         }
-        let route = driver.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
-        for (method, flags, expected) in [
-            ("initialize", 1, 1),
-            ("initialized", 0, 0),
-            ("unknown", 1, -5),
-            ("exit", 0, -1),
-            ("textDocument/didOpen", 4, 4),
-            ("textDocument/didChange", 7, -3),
-            ("textDocument/didClose", 0, 6),
-            ("watt/query", 3, 8),
-            ("unknown", 3, -6),
-            ("shutdown", 1, 2),
-            ("initialize", 1, -2),
-            ("exit", 0, 3),
+        let route = driver.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
+        for (method, flags, slot, expected) in [
+            ("initialize", 1, 0, 1),
+            ("initialized", 0, 0, 0),
+            ("unknown", 1, 0, -5),
+            ("exit", 0, 0, -1),
+            ("textDocument/didOpen", 2, 0, 4),
+            ("textDocument/didOpen", 5, 0, -4),
+            ("textDocument/didChange", 5, active, -3),
+            ("textDocument/didChange", 5, 0, -3),
+            ("textDocument/didClose", 0, 0, 6),
+            ("watt/query", 1, active, 8),
+            ("unknown", 1, active, -6),
+            ("shutdown", 1, 0, 2),
+            ("initialize", 1, 0, -2),
+            ("exit", 0, 0, 3),
         ] {
             mem.write(&mut store, 65536, method.as_bytes())?;
             assert_eq!(
-                route.call(&mut store, (method.len() as u32, flags, 2, 1))?,
+                route.call(&mut store, (method.len() as u32, flags, slot, 2))?,
                 expected
             );
+        }
+        close.call(&mut store, active)?;
+        assert!(cursor.call(&mut store, (active, 0, 0)).is_err());
+        if case == "space" {
+            let full = reserve.call(&mut store, (0, 1, 8388607, i64::MAX))? as u32;
+            assert_eq!(reserve.call(&mut store, (0, 1, 0, 1))?, -2);
+            close.call(&mut store, full)?;
+            for _ in 0..256 {
+                assert!(reserve.call(&mut store, (0, 1, 0, 1))? > 0);
+            }
+            assert_eq!(reserve.call(&mut store, (0, 1, 0, 1))?, -1);
+            close.call(&mut store, full)?;
+            assert_eq!(reserve.call(&mut store, (0, 1, 0, 1))?, full as i32);
         }
         let id = 65536;
         let value = 131072;

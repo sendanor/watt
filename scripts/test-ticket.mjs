@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const [, , ticket, first, second] = process.argv;
@@ -41,6 +42,30 @@ function connect(tree) {
     },
   };
 }
+
+// Exercise the C3-built editor from each WATTLE disk. A matching numeric
+// handle must never grant a view of another instance's document.
+function editor(tree) {
+  const wasm = readFileSync(tree + "/target/ticket/files/editor.wasm");
+  return new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports;
+}
+const left = editor(first);
+const right = editor(second);
+const leftBytes = Buffer.from(left.memory.buffer);
+const rightBytes = Buffer.from(right.memory.buffer);
+const prefix = left.reserve(0, 3, 5, 1n);
+const peer = right.reserve(0, 3, 5, 1n);
+assert.equal(prefix, peer);
+const doc = left.reserve(0, 4, 4, 2n);
+leftBytes.write("keep", leftBytes.readUInt32LE(doc));
+rightBytes.write("other", rightBytes.readUInt32LE(peer));
+assert.equal(left.reserve(prefix, 3, 8388608, 3n), -2);
+left.close(prefix);
+const start = leftBytes.readUInt32LE(doc);
+assert.equal(leftBytes.toString("utf8", start, start + 4), "keep");
+assert.equal(rightBytes.toString("utf8", start, start + 5), "other");
+assert.throws(() => left.close(prefix), WebAssembly.RuntimeError);
+console.log("PASS isolated WATTLE editor records and compaction");
 
 const a = connect(first);
 const b = connect(second);

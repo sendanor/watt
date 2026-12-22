@@ -100,7 +100,60 @@ fn reject_invalid_preparation_and_bound_diagnostic_arguments() {
     assert_eq!(message(" ok\n"), "ok");
 }
 
-type Documents = BTreeMap<String, (i64, String)>;
+// Only URI keys survive between host calls. The trusted editor supplies
+// stable record addresses. Borrow body ranges anew after every mutation.
+#[derive(Clone, Copy)]
+struct Documents<'a> {
+    index: &'a BTreeMap<String, u32>,
+    bytes: &'a [u8],
+}
+
+fn reserved(handle: i32) -> Result<u32> {
+    match handle {
+        -1 => Err(fault("too many open documents")),
+        -2 => Err(fault("LSP document limit")),
+        handle => Ok(handle as u32),
+    }
+}
+
+#[test]
+fn document_records_bound_text_to_the_editor_arena() {
+    assert!(reserved(-1).is_err());
+    assert!(reserved(-2).is_err());
+    let slot = reserved(16384).unwrap();
+    assert!(document(&[0; 8], slot).is_err());
+    assert!(document(&[], u32::MAX).is_err());
+    let mut bytes = vec![0; 196609];
+    assert!(document(&bytes, slot).is_err());
+    bytes[16384..16388].copy_from_slice(&196608_u32.to_le_bytes());
+    bytes[16388..16392].copy_from_slice(&2_u32.to_le_bytes());
+    assert!(document(&bytes, slot).is_err());
+    bytes[16388] = 1;
+    bytes[196608] = 255;
+    assert!(document(&bytes, slot).is_err());
+    bytes[196608] = b'x';
+    assert_eq!(document(&bytes, slot).unwrap(), "x");
+}
+
+fn body_range(bytes: &[u8], slot: u32) -> Result<std::ops::Range<usize>> {
+    let record = bytes
+        .get(slot as usize..)
+        .and_then(|b| b.get(..8))
+        .ok_or(fault("missing document record"))?;
+    let start = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(record[4..].try_into().unwrap()) as usize;
+    (start >= 196608 && start <= bytes.len() && size <= bytes.len() - start)
+        .then_some(())
+        .ok_or(fault("invalid document range"))?;
+    Ok(start..start + size)
+}
+
+fn document(bytes: &[u8], slot: u32) -> Result<&str> {
+    std::str::from_utf8(&bytes[body_range(bytes, slot)?])
+        .ok()
+        .ok_or(fault("invalid document text"))
+}
+
 const HOME: &str = "file:///home/";
 
 // Use one spelling per open source. Never decode a URI into a host path.
@@ -161,7 +214,7 @@ impl Scope {
 
     // Only the compiler sees expanded bytes. Ask WATT to map any error
     // back to the original document before producing the query snapshot.
-    fn validate(&mut self, docs: Option<&Documents>) -> Result<(&'static str, String)> {
+    fn validate(&mut self, docs: Option<Documents<'_>>) -> Result<(&'static str, String)> {
         let verb = if docs.is_some() {
             "query-input"
         } else {
@@ -199,8 +252,13 @@ impl Scope {
                 if files.contains_key(&path) {
                     continue;
                 }
-                let open = docs.and_then(|documents| documents.get(&format!("{HOME}{path}")));
-                let Some(text) = open.map(|(_, text)| text.as_bytes()).or_else(|| {
+                let open = docs
+                    .and_then(|docs| {
+                        let slot = docs.index.get(&format!("{HOME}{path}"))?;
+                        Some(document(docs.bytes, *slot))
+                    })
+                    .transpose()?;
+                let Some(text) = open.map(str::as_bytes).or_else(|| {
                     self.saved
                         .get(path.as_bytes())
                         .filter(|_| backed)
@@ -274,7 +332,7 @@ impl Scope {
         &mut self,
         text: &str,
         patch: &Value,
-        docs: Option<&Documents>,
+        docs: Option<Documents<'_>>,
     ) -> Result<(Value, bool)> {
         self.text = text.as_bytes().to_vec();
         let bytes = patch.to_string();
@@ -305,7 +363,7 @@ fn snapshot(
     scope: &mut Scope,
     text: &str,
     selector: Option<&str>,
-    docs: Option<&Documents>,
+    docs: Option<Documents<'_>>,
 ) -> Result<Value> {
     scope.text = text.as_bytes().to_vec();
     let (verb, detail) = scope.validate(docs)?;
@@ -328,7 +386,12 @@ fn snapshot(
         .ok_or(fault("incomplete source snapshot"))
 }
 
-fn diagnostics(scope: &mut Scope, uri: &str, text: &str, docs: Option<&Documents>) -> Vec<Value> {
+fn diagnostics(
+    scope: &mut Scope,
+    uri: &str,
+    text: &str,
+    docs: Option<Documents<'_>>,
+) -> Vec<Value> {
     let Ok(view) = snapshot(scope, text, None, docs) else {
         return vec![
             json!({"code":"INVALID_SOURCE","severity":1,"message":scope.source_error(text, "Invalid source"),"range":range(text,&Value::Null)}),
@@ -403,10 +466,12 @@ pub(super) fn serve(
         .ok_or(fault("missing LSP memory"))?;
     let header = instance.get_typed_func::<u32, i32>(&mut store, "header")?;
     let reply = instance.get_typed_func::<u32, u32>(&mut store, "reply")?;
-    let route = instance.get_typed_func::<(u32, u32, i64, i64), i32>(&mut store, "route")?;
+    let reserve = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "reserve")?;
+    let close = instance.get_typed_func::<u32, ()>(&mut store, "close")?;
+    let route = instance.get_typed_func::<(u32, u32, u32, i64), i32>(&mut store, "route")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
-    let mut docs = BTreeMap::<String, (i64, String)>::new();
+    let mut index = BTreeMap::<String, u32>::new();
     while let Some(req) = read_frame(&mut input, |line| {
         memory.write(&mut store, WINDOW, line)?;
         header.call(&mut store, line.len() as u32)
@@ -416,7 +481,7 @@ pub(super) fn serve(
         let doc = &params["textDocument"];
         let uri = doc["uri"].as_str().unwrap_or_default();
         let id = &req["id"];
-        let old = docs.get(uri);
+        let slot = index.get(uri).copied().unwrap_or_default();
         let version = doc["version"].as_i64();
         let changes = params["contentChanges"].as_array();
         let replacement = changes
@@ -426,14 +491,10 @@ pub(super) fn serve(
             })
             .and_then(|list| list.last())
             .and_then(|item| item["text"].as_str());
-        let full = if method == "textDocument/didOpen" {
-            doc["text"].as_str()
-        } else {
-            replacement
-        };
+        let open = doc["text"].as_str();
         let flags = u32::from(!id.is_null())
-            | (u32::from(old.is_some()) << 1)
-            | (u32::from(version.is_some() && full.is_some()) << 2);
+            | (u32::from(version.is_some() && open.is_some()) << 1)
+            | (u32::from(version.is_some() && replacement.is_some()) << 2);
         (method.len() <= 65536)
             .then_some(())
             .ok_or(fault("oversized method"))?;
@@ -441,7 +502,7 @@ pub(super) fn serve(
         let fields = (
             method.len() as u32,
             flags,
-            old.map_or(0, |v| v.0),
+            slot,
             version.unwrap_or_default(),
         );
         let path = source_path(uri);
@@ -462,33 +523,49 @@ pub(super) fn serve(
             2 => result(Value::Null),
             4..=6 => {
                 let items = if op == 6 {
-                    docs.remove(uri);
+                    if let Some(handle) = index.remove(uri) {
+                        close.call(&mut store, handle)?;
+                    }
                     vec![]
                 } else {
-                    let text = full.ok_or(fault("missing text"))?;
-                    let used: usize = docs
-                        .iter()
-                        .map(|(key, (_, value))| key.len() + value.len())
-                        .sum();
-                    (docs.len() < 256 || old.is_some())
-                        .then_some(())
-                        .ok_or(fault("too many open documents"))?;
-                    (used - old.map_or(0, |v| uri.len() + v.1.len()) + uri.len() + text.len()
-                        <= LIMIT)
-                        .then_some(())
-                        .ok_or(fault("LSP document limit"))?;
-                    docs.insert(
-                        uri.to_owned(),
-                        (version.unwrap_or_default(), text.to_owned()),
+                    let text =
+                        if op == 4 { open } else { replacement }.ok_or(fault("missing text"))?;
+                    let update = (
+                        slot,
+                        uri.len() as u32,
+                        text.len() as u32,
+                        version.unwrap_or_default(),
                     );
-                    diagnostics(&mut scope, uri, text, path.map(|_| &docs))
+                    let handle = reserved(reserve.call(&mut store, update)?)?;
+                    let body = body_range(memory.data(&store), handle)?;
+                    (body.len() == text.len())
+                        .then_some(())
+                        .ok_or(fault("invalid document size"))?;
+                    memory.write(&mut store, body.start, text.as_bytes())?;
+                    index.insert(uri.to_owned(), handle);
+                    diagnostics(
+                        &mut scope,
+                        uri,
+                        text,
+                        path.map(|_| Documents {
+                            index: &index,
+                            bytes: memory.data(&store),
+                        }),
+                    )
                 };
                 json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":items}})
             }
             11 => {
-                let text = &old.ok_or(fault("missing document"))?.1;
+                let text = document(memory.data(&store), slot)?;
                 let patch = &params["patch"];
-                let proposal = scope.preview(text, patch, path.map(|_| &docs));
+                let proposal = scope.preview(
+                    text,
+                    patch,
+                    path.map(|_| Documents {
+                        index: &index,
+                        bytes: memory.data(&store),
+                    }),
+                );
                 let stale = proposal.is_err() && scope.stale_patch(text, patch);
                 let compiled = proposal.as_ref().is_ok_and(|(_, valid)| *valid);
                 let flags = (
@@ -504,17 +581,16 @@ pub(super) fn serve(
                 }
             }
             10 => {
-                let text = &old.ok_or(fault("missing document"))?.1;
                 let pos = &params["position"];
                 match (pos["line"].as_u64(), pos["character"].as_u64()) {
                     (Some(line), Some(col)) => {
-                        memory.write(&mut store, 196608, text.as_bytes())?;
                         let coords = (
-                            text.len() as u32,
+                            slot,
                             u32::try_from(line).unwrap_or(u32::MAX),
                             u32::try_from(col).unwrap_or(u32::MAX),
                         );
                         let offset = cursor.call(&mut store, coords)?;
+                        let text = document(memory.data(&store), slot)?;
                         match hover(&mut scope, text, offset) {
                             Ok(value) => result(value),
                             Err(_) => error(-32602, scope.source_error(text, "invalid source")),
@@ -525,7 +601,7 @@ pub(super) fn serve(
                 }
             }
             7..=9 => {
-                let text = &old.ok_or(fault("missing document"))?.1;
+                let text = document(memory.data(&store), slot)?;
                 if op == 9 {
                     scope.text = text.as_bytes().to_vec();
                     match scope.source("fmt", None) {
@@ -540,7 +616,15 @@ pub(super) fn serve(
                     } else {
                         None
                     };
-                    match snapshot(&mut scope, text, selector, path.map(|_| &docs)) {
+                    match snapshot(
+                        &mut scope,
+                        text,
+                        selector,
+                        path.map(|_| Documents {
+                            index: &index,
+                            bytes: memory.data(&store),
+                        }),
+                    ) {
                         Err(_) => error(-32602, scope.source_error(text, "invalid selector")),
                         Ok(mut view) if op == 8 => {
                             if selector.is_none() {

@@ -4022,6 +4022,21 @@ fn shared_lsp_session_is_ephemeral() {
             serde_json::json!({ "line": line, "character": character })
         );
     }
+    for i in [55, 57] {
+        assert_eq!(out[i]["error"]["message"], "stale document version");
+    }
+    assert_eq!(out[59]["error"]["message"], "expected a full document");
+    assert_eq!(out[58]["result"][0]["name"], "two");
+    assert_eq!(out[60]["result"], out[58]["result"]);
+    assert_eq!(out[61]["params"]["diagnostics"], serde_json::json!([]));
+    assert!(out[63]["result"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("(i32.const 3)"));
+    assert_eq!(
+        out[64]["result"]["revision"],
+        out[63]["result"]["diff"]["revision"]
+    );
     let import = &out[36]["result"]["diagnostics"][0];
     assert_eq!(import["file"], "file:///home/src/main.watt");
     assert_eq!(

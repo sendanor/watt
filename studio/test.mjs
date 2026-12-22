@@ -4308,6 +4308,13 @@ test("lsp replays framed messages without persisting documents", async () => {
     assert.equal(diagnostic.message, message);
     assert.deepEqual(diagnostic.range.start, {line, character});
   }
+  for (const i of [55, 57]) assert.equal(replies[i].error.message, "stale document version");
+  assert.equal(replies[59].error.message, "expected a full document");
+  assert.equal(replies[58].result[0].name, "two");
+  assert.deepEqual(replies[60].result, replies[58].result);
+  assert.deepEqual(replies[61].params.diagnostics, []);
+  assert.match(replies[63].result.text, /i32.const 3/);
+  assert.equal(replies[64].result.revision, replies[63].result.diff.revision);
   const [problem] = replies[36].result.diagnostics;
   assert.equal(problem.file, "file:///home/src/main.watt");
   assert.equal(problem.message, "lib/math.watt: duplicate macro near byte 35");
