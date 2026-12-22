@@ -1289,11 +1289,39 @@
     (i32.store (local.get $p) (local.get $t))
     (i32.store offset=4 (local.get $p) (local.get $type))
     (i32.add (local.get $count) (i32.const 1)))
+  ;; Each unique namespace gets 4096 index hints in unused symbol space
+  ;; at 4040000..4072768. Never cache a token pointer across module changes.
+  (func $lookup-index (param $base i32) (param $count i32) (param $t i32) (result i32)
+    (local $p i32) (local $endp i32) (local $hash i32) (local $hint i32) (local $i i32)
+    ;; Labels can shadow earlier declarations. Keep reverse search for them
+    ;; and leave duplicate detection in $bind independent of this fast path.
+    (if (i32.and (i32.ne (local.get $base) (i32.const 7550000)) (i32.ne (local.get $base) (i32.const 3178496)))
+      (then (return (call $find (local.get $base) (local.get $count) (local.get $t)))))
+    (local.set $p (i32.load (local.get $t)))
+    (local.set $endp (i32.add (local.get $p) (call $size (local.get $t))))
+    (loop $bytes
+      (local.set $hash (i32.add (i32.mul (local.get $hash) (i32.const 31)) (i32.load8_u (local.get $p))))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $bytes (i32.lt_u (local.get $p) (local.get $endp))))
+    (local.set $hint (i32.add
+        (select (i32.const 4040000) (i32.const 4056384) (i32.eq (local.get $base) (i32.const 7550000)))
+        (i32.mul (i32.and (local.get $hash) (i32.const 4095)) (i32.const 4))))
+    ;; Check the current declaration even on a hit. Collisions, reused slots
+    ;; and restricted import prefixes must behave exactly like a cold lookup.
+    (local.set $i (i32.load (local.get $hint)))
+    (if (i32.lt_u (local.get $i) (local.get $count))
+      (then
+        (if (call $matches (i32.load (call $slot (local.get $base) (local.get $i))) (local.get $t))
+          (then (return (local.get $i))))))
+    (local.set $i (call $find (local.get $base) (local.get $count) (local.get $t)))
+    (i32.store (local.get $hint) (local.get $i))
+    local.get $i)
+
   ;; Resolve an identifier or check a numeric index against its namespace.
   (func $resolve (param $base i32) (param $count i32) (param $t i32) (result i32) (local $i i32)
     (if (call $id (local.get $t))
       (then
-        (local.set $i (call $find (local.get $base) (local.get $count) (local.get $t)))
+        (local.set $i (call $lookup-index (local.get $base) (local.get $count) (local.get $t)))
         (if (i32.eq (local.get $base) (i32.const 3244032))
           (then (local.set $i (i32.sub (i32.sub (local.get $count) (i32.const 1)) (local.get $i))))))
       (else (local.set $i (call $nat (local.get $t)))))
