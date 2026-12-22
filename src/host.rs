@@ -593,7 +593,7 @@ fn execute(
             if role == Role::Record {
                 mount.capture = Some(Vec::new());
                 if args.first().is_some_and(|arg| arg == "explain") {
-                    // The private record includes two seven-digit line numbers,
+                    // The private record includes two ten-digit line numbers,
                     // a dash and LF. A grant is a ceiling, never a reservation.
                     mount.allow_record(explain_limit()?);
                 }

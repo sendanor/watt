@@ -69,7 +69,7 @@ impl Mount {
     pub(crate) fn allow_record(&mut self, prompt_bytes: u32) {
         self.output_left = self
             .output_left
-            .max((prompt_bytes as usize).saturating_add(16));
+            .max((prompt_bytes as usize).saturating_add(22));
     }
 
     pub(crate) fn disconnect_input(&mut self) {

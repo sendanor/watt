@@ -5302,12 +5302,12 @@ fn explain_grows_within_the_host_memory_grant() {
     p.cli(&["disk", "create", "dev"], 0);
     command(&p, "source", include_str!("../bootstrap/source.watt"));
     p.put("question", "");
-    let input = format!("x{}", "\t".repeat(2_100_000));
+    let input = format!("x{}", "\t".repeat(2_400_000));
     p.put("input", &input);
     let select = |memory: &str| {
         Command::new(env!("CARGO_BIN_EXE_watt"))
             .current_dir(&p.0)
-            .env("WATT_EXPLAIN_BYTES", "13000000")
+            .env("WATT_EXPLAIN_BYTES", "15000000")
             .env("WATT_MEMORY_BYTES", memory)
             .env("WATT_COMMAND_FUEL", "4000000000")
             .env("WATT_COMMAND_TIMEOUT_MS", "60000")
@@ -5341,4 +5341,53 @@ fn explain_grows_within_the_host_memory_grant() {
     assert!(frame.starts_with("1-1\n"));
     let data: serde_json::Value = serde_json::from_str(&frame[frame.find('{').unwrap()..]).unwrap();
     assert!(data["snippet"] == input);
+}
+
+#[test]
+fn explain_selects_across_pages_beyond_four_mib_on_disk() {
+    let p = workspace("explain-window", false);
+    // Split a UTF-8 scalar at the 65th page boundary. Neither adjacent
+    // line belongs to the prompt, even though both share a read window.
+    let prefix = "p".repeat(65 * 65536 - 3);
+    p.put("seed", &format!("{prefix}\nxλ\r\nprivate"));
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_DISK_FILE_BYTES", "5000000")
+            .env("WATT_COMMAND_TIMEOUT_MS", "60000")
+            .env("WATT_EXPLAIN_BYTES", "512")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["disk", "put", "dev", "large.watt", "seed"]);
+    let before = p.read("dev");
+    let prompt = run(&[
+        "run",
+        "--shell",
+        "--disk",
+        "dev",
+        "--allow-ai",
+        "echo",
+        "--ai-command",
+        "explain",
+        "shell.wasm",
+        "--",
+        "explain",
+        "large.watt",
+        "--lines",
+        "2",
+    ]);
+    let data: serde_json::Value =
+        serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap();
+    assert_eq!(data["snippet"], "xλ\r");
+    assert_eq!(data["first"], 2);
+    assert!(!prompt.contains("private"));
+    assert_eq!(p.read("dev"), before);
 }

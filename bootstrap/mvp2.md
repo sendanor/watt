@@ -156,7 +156,7 @@ The same grant applies to `doc` and `lint` validation. With [`--external FILE`](
 
 For `explain`, the host sets the mutable i32 export `watt_explain_bytes` before `_start`. The selector counts the encoded prompt without its line range header. The host checks it again before sending. Neither the grant nor the selected text changes the permissions of child commands.
 
-The selector borrows the unused space after the question and grows memory in 64 KiB pages as it escapes the selection. A large grant alone allocates nothing. Each raw input still fits in its own 4 MiB read buffer. Increase `WATT_MEMORY_BYTES` for encoded output that cannot fit in the initial 16 MiB memory. The host allows room for the line range in the private record. The shell and unrelated commands keep their own output budgets.
+The selector reads the question and saved file through a 64 KiB window. It retains only the question and selected lines. A range stops at the LF after its last line, so later bytes do not count against the prompt. It joins split UTF-8 sequences before validation. Retained text and the encoded record share one growing memory. A large grant alone allocates nothing. Increase `WATT_MEMORY_BYTES` for encoded output that cannot fit in the initial 16 MiB memory. The host allows room for the line range in the private record. The shell and unrelated commands keep their own output budgets.
 
 The source tool exports the mutable i32 global `watt_lint_diagnostics`. Set it before `_start` to supply the [lint display budget](source-tools.md#limit-lint-output). Older custom binaries retain their own behavior. The shell can combine `--style`, `--strict` and `--json`.
 

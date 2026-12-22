@@ -4847,7 +4847,7 @@ test("explain checks reply bytes before trimming and never prints rejected text"
 });
 
 test("the selector grows past 16 MiB only for encoded output and refreshes WASI views", () => {
-  const input = "x" + "\t".repeat(2100000);
+  const input = "x" + "\t".repeat(2400000);
   const select = bytes => executeWasi(
     hostPolicy(modules, { WATT_EXPLAIN_BYTES: String(bytes) }).source,
     ["source.wasm", "explain", "input", "", "question"],
@@ -4857,9 +4857,31 @@ test("the selector grows past 16 MiB only for encoded output and refreshes WASI 
   assert(frame.startsWith("1-1\n"));
   const prompt = frame.slice(4);
   const size = Buffer.byteLength(prompt);
-  assert(size > (16 << 20) - 4325376);
+  assert(size + input.length > (16 << 20));
   const data = JSON.parse(prompt.slice(prompt.indexOf("{")));
   assert.equal(data.question, "Why?");
   assert(data.snippet === input);
   assert.throws(() => select(size - 1), new RegExp(`need at least ${size} bytes, allowed ${size - 1} bytes`));
+});
+
+test("explain reads just the requested lines across UTF-8 and CRLF boundaries", () => {
+  const select = (input, range, question = "", limit = 512) => {
+    const { output } = executeWasi(
+      hostPolicy(modules, { WATT_EXPLAIN_BYTES: String(limit) }).source,
+      ["source.wasm", "explain", "input", range, "question"],
+      { input, question }, "",
+    );
+    return JSON.parse(output.slice(output.indexOf("{")));
+  };
+  const page = 65536;
+  const tail = "private".repeat(700000);
+  assert.deepEqual(select("x\n" + tail, "1"), { question: "", first: 1, snippet: "x" });
+  const prefix = "p".repeat(65 * page - 3);
+  assert.deepEqual(select(prefix + "\nxλ\r\nend\nprivate", "2-3", "Why?"),
+    { question: "Why?", first: 2, snippet: "xλ\r\nend" });
+  assert.equal(select("p".repeat(page - 3) + "\nx\r\nend", "2").snippet, "x\r");
+  assert.equal(select("\n".repeat(4194305) + "last", "4194306").snippet, "last");
+  assert.throws(() => select("x", "4294967296"), /Invalid source line/);
+  assert.throws(() => select("x", "", tail), /question: WATT_EXPLAIN_BYTES.*allowed 512 bytes/);
+  assert.throws(() => select(tail, ""), /source: WATT_EXPLAIN_BYTES.*allowed 512 bytes/);
 });

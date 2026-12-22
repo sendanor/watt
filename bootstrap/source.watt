@@ -1795,20 +1795,22 @@
 
   (global $write_limit (mut i32) (i32.const 16777216))
 
-  ;; Only explain owns the entire tail of memory. Two input slices of
-  ;; at most 4 MiB each expand at most sixfold, so page math fits i32.
-  ;; Check the actual encoded size before growing or publishing anything.
-  (func $reserve_prompt (param $end_at i32) (local $pages i32)
-    (call $check_prompt (i32.sub (local.get $end_at) (global.get $prompt_start)))
+  ;; Explain owns the tail of memory. Keep the rounded byte limit
+  ;; representable in wasm32, including when a fragment crosses a page.
+  (func $grow_excerpt (param $end_at i32) (local $pages i32)
+    (call $reject (i32.gt_u (local.get $end_at) (i32.const 0xffff0000)) (i32.const 58470))
     (if (i32.le_u (local.get $end_at) (global.get $write_limit)) (then (return)))
     (local.set $pages (i32.shr_u (i32.add (i32.sub (local.get $end_at) (global.get $write_limit)) (i32.const 65535)) (i32.const 16)))
-    (call $reject (i32.eq (memory.grow (local.get $pages)) (i32.const -1)) (i32.const 58470))
+    (if (i32.eq (memory.grow (local.get $pages)) (i32.const -1)) (then (call $explain_error (local.get $end_at) (global.get $write_limit) (i32.const 1))))
     (global.set $write_limit (i32.add (global.get $write_limit) (i32.shl (local.get $pages) (i32.const 16)))))
 
   ;; Append a trusted fragment or a run of ordinary UTF-8 bytes.
   (func $raw (param $p i32) (param $n i32)
     (if (global.get $prompt_start)
-      (then (call $reserve_prompt (i32.add (global.get $write_at) (local.get $n)))))
+      (then
+        (call $reject (i32.gt_u (local.get $n) (i32.sub (i32.const -1) (global.get $write_at))) (i32.const 58470))
+        (call $check_prompt (i32.add (i32.sub (global.get $write_at) (global.get $prompt_start)) (local.get $n)))
+        (call $grow_excerpt (i32.add (global.get $write_at) (local.get $n)))))
     (call $reject (i32.gt_u (local.get $n) (i32.sub (global.get $write_limit) (global.get $write_at))) (i32.const 4450))
     (memory.copy (global.get $write_at) (local.get $p) (local.get $n))
     (global.set $write_at (i32.add (global.get $write_at) (local.get $n))))
@@ -4003,18 +4005,28 @@
   (data (i32.const 58442) " bytes, allowed \00")
   (data (i32.const 58460) " bytes.\0a\00")
   (data (i32.const 58470) "Explain needs more memory.\0a\00")
+  (data (i32.const 57850) "question: \00")
+  (data (i32.const 57870) "source: \00")
+  (data (i32.const 57890) "Explain needs more memory. WATT_MEMORY_BYTES: need at least \00")
+  (data (i32.const 57960) " bytes, available \00")
+  (global $reading_question (mut i32) (i32.const 1))
   (global $explain_limit (export "watt_explain_bytes") (mut i32) (i32.const 8192))
   (global $prompt_start (mut i32) (i32.const 0))
 
   ;; Raw slices provide lower bounds before quoting. Emit counts alone,
   ;; never the partially assembled prompt or its range header.
-  (func $check_prompt (param $size i32) (local $p i32)
-    (if (i32.le_u (local.get $size) (global.get $explain_limit)) (then (return)))
-    (call $print (i32.const 2) (i32.const 58120))
+  (func $check_prompt (param $size i32)
+    (if (i32.gt_u (local.get $size) (global.get $explain_limit))
+      (then (call $explain_error (local.get $size) (global.get $explain_limit) (i32.const 0)))))
+
+  ;; A failed grow reveals current capacity, not the host's exact ceiling.
+  (func $explain_error (param $size i32) (param $limit i32) (param $memory i32) (local $p i32)
+    (call $print (i32.const 2) (select (i32.const 57850) (i32.const 57870) (global.get $reading_question)))
+    (call $print (i32.const 2) (select (i32.const 57890) (i32.const 58120) (local.get $memory)))
     (local.set $p (call $digits (local.get $size)))
     (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 128) (local.get $p)))
-    (call $print (i32.const 2) (i32.const 58442))
-    (local.set $p (call $digits (global.get $explain_limit)))
+    (call $print (i32.const 2) (select (i32.const 57960) (i32.const 58442) (local.get $memory)))
+    (local.set $p (call $digits (local.get $limit)))
     (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 128) (local.get $p)))
     (call $print (i32.const 2) (i32.const 58460))
     (call $exit (i32.const 2)))
@@ -4024,8 +4036,7 @@
   (data (i32.const 58420) ",\22snippet\22:\00")
   (data (i32.const 58440) "}\00")
 
-  ;; At most 4 MiB of text plus the final empty line. Check each
-  ;; digit before the next multiplication to prevent wraparound.
+  ;; Check the next digit before multiplying a wasm32 line number.
   ;; @returns {i32} A positive decimal line number without leading zeroes.
   (func $line_number (result i32) (local $n i32) (local $digit i32)
     (call $reject (i32.eq (call $peek) (i32.const 48)) (i32.const 58010))
@@ -4033,18 +4044,72 @@
       (loop $more
         (local.set $digit (i32.sub (call $peek) (i32.const 48)))
         (br_if $done (i32.gt_u (local.get $digit) (i32.const 9)))
+        (call $reject (i32.gt_u (local.get $n) (i32.div_u (i32.sub (i32.const -1) (local.get $digit)) (i32.const 10))) (i32.const 58010))
         (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (local.get $digit)))
-        (call $reject (i32.gt_u (local.get $n) (i32.const 4194305)) (i32.const 58010))
         (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
         (br $more)))
     (call $reject (i32.eqz (local.get $n)) (i32.const 58010))
     local.get $n)
 
-  ;; Stop at the LF after the requested last line, excluding that LF.
-  ;; A trailing LF starts one more line, as in the MCP text snapshot.
-  (func $excerpt (param $range i32) (param $question_size i32)
-    (local $first i32) (local $last i32) (local $line_at i32) (local $start i32)
-    (local $p i32)
+  ;; Page one is the read window. Starting on page two, retain only
+  ;; the question and selected lines. Check UTF-8 after joining fragments
+  ;; because a scalar, a CRLF or a line can span multiple reads.
+  (global $selection i32 (i32.const 131072))
+
+  ;; Retain a selected window slice after checking its raw lower bound.
+  (func $keep_fragment (param $from i32) (param $until i32) (local $n i32)
+    (local.set $n (i32.sub (local.get $until) (local.get $from)))
+    (call $check_prompt (i32.add (i32.sub (global.get $end) (global.get $selection)) (local.get $n)))
+    ;; Leave space for the line header and whitespace lookahead.
+    (call $reject (i32.gt_u (global.get $end) (i32.sub (i32.const 0xffff0000) (i32.add (local.get $n) (i32.const 22)))) (i32.const 58470))
+    (call $grow_excerpt (i32.add (i32.add (global.get $end) (local.get $n)) (i32.const 22)))
+    (memory.copy (global.get $end) (local.get $from) (local.get $n))
+    (global.set $end (i32.add (global.get $end) (local.get $n))))
+
+  ;; A zero first line selects the entire question without line counting.
+  ;; For a range, stop before its final LF. A trailing LF starts a new line.
+  ;; @returns {i32} The last selected line.
+  (func $read_selection (param $first i32) (param $last i32) (result i32)
+    (local $fd i32) (local $line_at i32) (local $start i32)
+    (local $p i32) (local $until i32) (local $n i32)
+    (local.set $fd (call $file (i32.const 0) (i64.const 2)))
+    (local.set $line_at (i32.const 1))
+    (block $done
+      (loop $read_next
+        (i32.store (i32.const 64) (global.get $input))
+        (i32.store (i32.const 68) (i32.const 65536))
+        (call $reject (call $read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)) (i32.const 4400))
+        (local.set $n (i32.load (i32.const 72)))
+        (br_if $done (i32.eqz (local.get $n)))
+        (local.set $start (global.get $input))
+        (local.set $until (i32.add (local.get $start) (local.get $n)))
+        (if (local.get $first)
+          (then
+            (local.set $p (local.get $start))
+            (block $next
+              (loop $scan
+                (br_if $next (i32.ge_u (local.get $p) (local.get $until)))
+                (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))
+                  (then
+                    (if (i32.eq (local.get $line_at) (local.get $last))
+                      (then (call $keep_fragment (local.get $start) (local.get $p)) (br $done)))
+                    (local.set $line_at (i32.add (local.get $line_at) (i32.const 1)))
+                    (call $reject (i32.eqz (local.get $line_at)) (i32.const 58010))
+                    (if (i32.eq (local.get $line_at) (local.get $first))
+                      (then (local.set $start (i32.add (local.get $p) (i32.const 1)))))))
+                (local.set $p (i32.add (local.get $p) (i32.const 1)))
+                (br $scan)))))
+        (if (i32.ge_u (local.get $line_at) (local.get $first))
+          (then (call $keep_fragment (local.get $start) (local.get $until))))
+        (br $read_next)))
+    (call $reject (call $close (local.get $fd)) (i32.const 4400))
+    (call $reject (i32.lt_u (local.get $line_at) (local.get $last)) (i32.const 58010))
+    local.get $line_at)
+
+  ;; Assemble the entire private record before publishing any bytes.
+  (func $excerpt (param $range i32) (param $start i32)
+    (local $first i32) (local $last i32) (local $line_at i32)
+    (local $p i32) (local $frame i32)
     (local.set $first (i32.const 1))
     (global.set $cursor (local.get $range))
     (if (call $peek)
@@ -4056,22 +4121,10 @@
             (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
             (local.set $last (call $line_number))))
         (call $reject (i32.or (call $peek) (i32.lt_u (local.get $last) (local.get $first))) (i32.const 58010))))
-    (local.set $line_at (i32.const 1))
-    (local.set $p (global.get $input))
-    (local.set $start (local.get $p))
-    (block $done
-      (loop $more
-        (br_if $done (i32.ge_u (local.get $p) (global.get $end)))
-        (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))
-          (then
-            (br_if $done (i32.eq (local.get $line_at) (local.get $last)))
-            (local.set $line_at (i32.add (local.get $line_at) (i32.const 1)))
-            (if (i32.eq (local.get $line_at) (local.get $first))
-              (then (local.set $start (i32.add (local.get $p) (i32.const 1)))))))
-        (local.set $p (i32.add (local.get $p) (i32.const 1)))
-        (br $more)))
-    (call $reject (i32.lt_u (local.get $line_at) (local.get $last)) (i32.const 58010))
-    (call $check_prompt (i32.sub (local.get $p) (local.get $start)))
+    (local.set $line_at (call $read_selection (local.get $first) (local.get $last)))
+    (local.set $p (global.get $end))
+    (global.set $write_at (local.get $p))
+    (local.set $frame (global.get $write_at))
     (call $utf8 (local.get $start) (local.get $p))
     (call $reject (i32.eq (call $skip_space (local.get $start) (local.get $p)) (local.get $p)) (i32.const 58090))
     (call $number (local.get $first))
@@ -4080,31 +4133,25 @@
     (call $put (i32.const 4902))
     (global.set $prompt_start (global.get $write_at))
     (call $put (i32.const 58170))
-    (call $string (global.get $output) (local.get $question_size))
+    (global.set $reading_question (i32.const 1))
+    (call $string (global.get $selection) (i32.sub (local.get $start) (global.get $selection)))
+    (global.set $reading_question (i32.const 0))
     (call $put (i32.const 58400))
     (call $number (local.get $first))
     (call $put (i32.const 58420))
     (call $string (local.get $start) (i32.sub (local.get $p) (local.get $start)))
-    (call $put (i32.const 58440)))
-
-  ;; Borrow the unused formatting arena for the question. Keeping it
-  ;; outside argv allows the full prompt budget and embedded newlines.
-  (func $explain (local $size i32) (local $frame i32)
-    (global.set $path (i32.load (i32.const 272)))
-    (call $load)
-    (local.set $size (i32.sub (global.get $end) (global.get $input)))
-    (call $check_prompt (local.get $size))
-    (call $utf8 (global.get $input) (global.get $end))
-    (memory.copy (global.get $output) (global.get $input) (local.get $size))
-    (global.set $end (global.get $input))
-    (global.set $path (i32.load (i32.const 264)))
-    (call $load)
-    ;; This path never builds syntax tables. Reuse everything after the
-    ;; saved question, then grow only if the encoded request needs it.
-    (global.set $write_at (i32.add (global.get $output) (local.get $size)))
-    (local.set $frame (global.get $write_at))
-    (call $excerpt (i32.load (i32.const 268)) (local.get $size))
+    (call $put (i32.const 58440))
     (call $send (i32.const 1) (local.get $frame) (i32.sub (global.get $write_at) (local.get $frame))))
+
+  ;; Read the question separately so newlines and quotes never enter argv.
+  (func $explain
+    (global.set $end (global.get $selection))
+    (global.set $path (i32.load (i32.const 272)))
+    (drop (call $read_selection (i32.const 0) (i32.const 0)))
+    (call $utf8 (global.get $selection) (global.get $end))
+    (global.set $reading_question (i32.const 0))
+    (global.set $path (i32.load (i32.const 264)))
+    (call $excerpt (i32.load (i32.const 268)) (global.get $end)))
 
   ;; The host runs the bundled indexer on each explicitly selected file.
   ;; The private two-line records arrive in selection order. The task is

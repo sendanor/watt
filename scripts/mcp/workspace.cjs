@@ -144,7 +144,7 @@ async function call(session, name, args, signal) {
             argv.push(option, value);
         }
         await fs.writeFile(join(inspection, path), text);
-        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv], command === 'explain' ? {limit, maxBuffer:Math.max(8 << 20, limit + 16)} : {});
+        return cli(['run','--wasi','--root',inspection,inspector,'--',...argv], command === 'explain' ? {limit, maxBuffer:Math.max(8 << 20, limit + 22)} : {});
     }
     try {
         await fs.mkdir(root);
