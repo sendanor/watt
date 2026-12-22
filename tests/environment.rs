@@ -5394,3 +5394,66 @@ fn explain_selects_across_pages_beyond_four_mib_on_disk() {
     assert!(!prompt.contains("private"));
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shared_lsp_rejects_private_markup_and_continues() {
+    let p = workspace("lsp-private-hover", false);
+    let mut wire = String::new();
+    for body in [
+        r#"{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:x","text":"(module)","version":1}}}"#,
+        r#"{"id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:x"},"position":{"line":0,"character":0}}}"#,
+        r#"{"id":2,"method":"shutdown"}"#,
+        r#"{"method":"exit"}"#,
+    ] {
+        wire.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    }
+    for (reply, valid) in [
+        // Substitute a single invalid UTF-8 byte in the WAT data segment.
+        (r#"{"contents":{"value":"!","kind":"plaintext"}}"#, false),
+        (r#"{"contents":{"value":"λ","kind":"plaintext"}}"#, true),
+        (
+            r#"{"contents":{"value":"private","kind":"markdown"}}"#,
+            false,
+        ),
+        (
+            r#"{"contents":{"kind":"markdown","kind":"plaintext","value":"private"}}"#,
+            false,
+        ),
+    ] {
+        let quoted = reply.replace('"', "\\22").replace('!', "\\ff");
+        command(
+            &p,
+            "source",
+            &format!(
+                r#"(module
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 16) "{quoted}")
+          (func (export "_start")
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const {}))
+            (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
+                reply.len()
+            ),
+        );
+        let before = p.read("dev");
+        let out = session(&p, &["lsp"], &wire, 0);
+        assert!(
+            out.contains(r#"{"id":2,"jsonrpc":"2.0","result":null}"#),
+            "{out}"
+        );
+        assert!(!out.contains("private"), "{out}");
+        if valid {
+            assert!(
+                out.contains(r#""contents":{"kind":"plaintext","value":"λ"}"#),
+                "{out}"
+            );
+        } else {
+            assert!(
+                out.contains(r#""error":{"code":-32602,"message":"invalid source"}"#),
+                "{out}"
+            );
+        }
+        assert_eq!(p.read("dev"), before);
+    }
+}

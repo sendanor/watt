@@ -454,46 +454,6 @@ fn editor_item_slots_are_isolated_from_values() {
     assert!(append_item(&mut " ".repeat(LIMIT - 1), b"{}", &[]).is_err());
 }
 
-// A private source module may supply text, never active editor markup.
-fn hover(scope: &mut Scope, text: &str, offset: u32) -> Result<Value> {
-    scope.text = text.as_bytes().to_vec();
-    let data = scope.source("query", Some(("--hover-text", &offset.to_string())))?;
-    checked_hover(&data)
-}
-
-fn checked_hover(data: &[u8]) -> Result<Value> {
-    let value: Value = serde_json::from_slice(data)
-        .ok()
-        .ok_or(fault("invalid hover result"))?;
-    let content = &value["contents"];
-    (value.is_null()
-        || (value.as_object().is_some_and(|obj| obj.len() == 1)
-            && content.as_object().is_some_and(|obj| obj.len() == 2)
-            && content["kind"] == "plaintext"
-            && content["value"].is_string()))
-    .then_some(value)
-    .ok_or(fault("invalid hover result"))
-}
-
-#[test]
-fn private_hover_accepts_only_plaintext_or_null() {
-    for invalid in [
-        "bad",
-        "[]",
-        "{}",
-        r#"{"contents":"rich"}"#,
-        r#"{"contents":{"kind":"markdown","value":"link"}}"#,
-        r#"{"contents":{"kind":"plaintext","value":false}}"#,
-        r#"{"contents":{"kind":"plaintext","value":"x","extra":0}}"#,
-        r#"{"contents":{"kind":"plaintext","value":"x"},"range":{}}"#,
-    ] {
-        assert!(checked_hover(invalid.as_bytes()).is_err());
-    }
-    assert!(checked_hover(b"null").unwrap().is_null());
-    let plain = json!({"contents":{"kind":"plaintext","value":"λ"}});
-    assert_eq!(checked_hover(plain.to_string().as_bytes()).unwrap(), plain);
-}
-
 pub(super) fn serve(
     engine: &Engine,
     driver: &[u8],
@@ -523,6 +483,7 @@ pub(super) fn serve(
         .get_memory(&mut parser, "memory")
         .ok_or(fault("missing decoder memory"))?;
     let decode = decoder.get_typed_func::<u32, i32>(&mut parser, "decode")?;
+    let hover = decoder.get_typed_func::<u32, i32>(&mut parser, "hover")?;
     let preview = instance.get_typed_func::<(u32, u32, u32), i32>(&mut store, "preview")?;
     let cursor = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "cursor")?;
     let item =
@@ -626,7 +587,7 @@ pub(super) fn serve(
         let fields = (method.len() as u32, flags, slot, frame.version, selected);
         let path = source_path(uri);
         scope.path = path.unwrap_or("buffer.watt").to_owned();
-        let op = request.call(&mut store, fields)?;
+        let mut op = request.call(&mut store, fields)?;
         let result = |value: Value| (false, id.to_string(), value.to_string());
         let error = |message: &str| (true, id.to_string(), json!(message).to_string());
         let (failed, key, payload) = match op {
@@ -702,7 +663,30 @@ pub(super) fn serve(
                 );
                 let offset = cursor.call(&mut store, coords)?;
                 let text = document(memory.data(&store), slot)?;
-                match hover(&mut scope, text, offset) {
+                // The request is consumed. Reuse its isolated decoder arena,
+                // never the document store, for untrusted source tool output.
+                scope.text = text.as_bytes().to_vec();
+                let checked = scope
+                    .source("query", Some(("--hover-text", &offset.to_string())))
+                    .and_then(|bytes| {
+                        let invalid = || fault("invalid hover result");
+                        (bytes.len() <= LIMIT && std::str::from_utf8(&bytes).is_ok())
+                            .then_some(())
+                            .ok_or_else(invalid)?;
+                        input_memory.write(&mut parser, 3 * WINDOW, &bytes)?;
+                        let n = hover.call(&mut parser, bytes.len() as u32)?;
+                        if n == -1 {
+                            op = 0;
+                            return Ok(Value::Null);
+                        }
+                        let data = &input_memory.data(&parser)[3 * WINDOW..];
+                        let value = data
+                            .get(..n as usize)
+                            .and_then(|v| std::str::from_utf8(v).ok())
+                            .ok_or_else(invalid)?;
+                        Ok(json!(value))
+                    });
+                match checked {
                     Ok(value) => result(value),
                     Err(_) => error(scope.source_error(text, "invalid source")),
                 }

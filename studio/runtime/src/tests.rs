@@ -641,11 +641,11 @@ fn language_server_replays_an_isolated_transcript() {
         let s = v.to_string();
         format!("Content-Length: {}\r\n\r\n{s}", s.len())
     };
-    let replay = |driver: &[u8], input: &str| {
+    let replay = |driver: &[u8], source: &[u8], input: &str| {
         let mut data = vec![];
         for bytes in [
             driver,
-            source.as_slice(),
+            source,
             compiler.as_slice(),
             input.as_bytes(),
             b"src/main.watt",
@@ -665,8 +665,31 @@ fn language_server_replays_an_isolated_transcript() {
             .replace("(global.set $point_byte (local.get $at))", "unreachable"),
     )
     .unwrap();
-    assert!(replay(&broken, &(frame(&requests[0]) + &frame(&requests[3]))) < 0);
-    let run = |input: &str| replay(&driver, input);
+    assert!(
+        replay(
+            &broken,
+            &source,
+            &(frame(&requests[0]) + &frame(&requests[3]))
+        ) < 0
+    );
+    // A replacement source module cannot enable active markup. A bad
+    // hover is local to this request and must leave the session usable.
+    let at = requests.iter().position(|v| v["id"] == 12).unwrap();
+    let shutdown = requests.iter().find(|v| v["method"] == "shutdown").unwrap();
+    let probe = frame(&requests[at - 1]) + &frame(&requests[at]) + &frame(shutdown);
+    for kind in ["markdown", r"plaintex\ff"] {
+        let private = wat::parse_str(
+            include_str!("../../../bootstrap/source.watt").replace("plaintext", kind),
+        )
+        .unwrap();
+        assert!(replay(&driver, &private, &probe) > 8);
+        let response = INPUT.with_borrow(Clone::clone);
+        let wire = String::from_utf8_lossy(&response);
+        assert!(wire.contains("invalid source"), "{wire}");
+        assert!(!wire.contains("markdown"));
+        assert!(wire.contains(r#"{"id":10,"jsonrpc":"2.0","result":null}"#));
+    }
+    let run = |input: &str| replay(&driver, &source, input);
     let extended = format!("X:{}\n{}", "a".repeat(8192), frame(&requests[2]));
     editor::set_lsp_limits(65536, 1);
     assert!(run(&extended) < 0);

@@ -2455,6 +2455,45 @@ fn editor_source_lines() -> Result<()> {
         let driver = wasmtime::Instance::new(&mut store, &module, &[])?;
         let mem = driver.get_memory(&mut store, "memory").unwrap();
         if case == "success" {
+            // Validate private tool replies in the same decoder that will
+            // receive the next request, even after rejected payloads.
+            let hover = driver.get_typed_func::<u32, i32>(&mut store, "hover")?;
+            assert!(hover.call(&mut store, 8388609).is_err());
+            for raw in [
+                "bad",
+                "null true",
+                "[]",
+                "{}",
+                r#"{"contents":"rich"}"#,
+                r#"{"contents":{"kind":"markdown","value":"link"}}"#,
+                r#"{"contents":{"kind":"plaintext","value":false}}"#,
+                r#"{"contents":{"kind":"plaintext","value":"x","extra":0}}"#,
+                r#"{"contents":{"kind":"plaintext","value":"x"},"range":{}}"#,
+                r#"{"contents":{"kind":"plaintext","k\u0069nd":"plaintext"}}"#,
+                r#"{"contents":{"value":"x","value":"y"}}"#,
+                r#"{"contents":{"kind":"plaintext","value":"\ud800"}}"#,
+                r#"{"contents":{"kind":"plaintext","value":"x"}} {}"#,
+            ] {
+                mem.write(&mut store, 196608, raw.as_bytes())?;
+                assert!(hover.call(&mut store, raw.len() as u32).is_err(), "{raw}");
+            }
+            mem.write(&mut store, 196608, b" null\n")?;
+            assert_eq!(hover.call(&mut store, 6)?, -1);
+            for (raw, expected) in [
+                (r#"{"contents":{"kind":"plaintext","value":""}}"#, ""),
+                (
+                    r#" { "cont\u0065nts" : {"value":"λ\u0000\ud834\udd1e\n","kind":"plain\u0074ext"} } "#,
+                    "λ\0𝄞\n",
+                ),
+            ] {
+                mem.write(&mut store, 196608, raw.as_bytes())?;
+                let n = hover.call(&mut store, raw.len() as u32)?;
+                assert_eq!(n as usize, expected.len());
+                assert_eq!(
+                    &mem.data(&store)[196608..196608 + n as usize],
+                    expected.as_bytes()
+                );
+            }
             let decode = driver.get_typed_func::<u32, i32>(&mut store, "decode")?;
             assert!(decode.call(&mut store, 8388609).is_err());
             for (raw, expected) in [
@@ -2701,6 +2740,7 @@ fn editor_source_lines() -> Result<()> {
             (6, 0, "[]", "params"),
             (7, 0, "[]", "result"),
             (-2, 1, "\"shutdown\"", "error"),
+            (10, 0, "\"λ\"", "result"),
             (10, 1, "\"missing line\"", "error"),
         ] {
             let start = envelope.call(&mut store, (op, failed))? as usize;
