@@ -152,7 +152,7 @@ impl Mount {
                 },
                 (1, WRITE) => match &mut self.capture {
                     Some(bytes) => bytes.write(buf),
-                    None => crate::output::Stdout.write(buf),
+                    None => crate::output::deliver(io::stdout().write(buf), buf.len()),
                 },
                 (2, WRITE) => match &mut self.diagnostics {
                     Some(bytes) => bytes.write(buf),
