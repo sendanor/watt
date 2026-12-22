@@ -290,3 +290,47 @@ test('the public WATTLE lint command groups files deterministically without writ
     }
     assert.deepEqual(p.read('dev'), before);
 });
+
+test('same-owner writes retain order, target and width in both public reports', t => {
+    // All variants share the same memory and globals. A file identity alone
+    // cannot distinguish their effects. Observe each with fresh initial state.
+    const set = '(global.set $value (local.get $x))';
+    const store = '(i32.store (i32.const 0) (global.get $value))';
+    const variants = {
+        write: [set, store],
+        indexed: ['(global.set 0 (local.get 0))', '(i32.store (i32.const 0) (global.get 0))'],
+        reordered: [store, set],
+        retargeted: [set.replace('$value', '$other'), store],
+        narrow: [set, store.replace('i32.store', 'i32.store8')],
+    };
+    const source = `(module
+        (memory (export "memory") 1)
+        (global $value (export "value") (mut i32) (i32.const 7))
+        (global $other (export "other") (mut i32) (i32.const 0))
+        ${Object.entries(variants).map(([name, body]) =>
+            `(func $${name} (export "${name}") (param $x i32) ${body.join(' ')})`).join('\n')})`;
+    const files = {'effects.wat': source, 'empty.wat': '(module)'};
+    const p = project(t, files);
+    p.cli('build', 'effects.wat', '-o', 'effects.wasm');
+    const module = new WebAssembly.Module(p.read('effects.wasm'));
+    const observe = name => {
+        const {exports} = new WebAssembly.Instance(module);
+        exports[name](0x1234);
+        return [exports.value.value, exports.other.value, new DataView(exports.memory.buffer).getUint32(0, true)];
+    };
+    assert.deepEqual(observe('write'), [0x1234, 0, 0x1234]);
+    assert.deepEqual(observe('indexed'), observe('write'));
+    assert.deepEqual(observe('reordered'), [0x1234, 0, 7]);
+    assert.deepEqual(observe('retargeted'), [7, 0x1234, 7]);
+    assert.deepEqual(observe('narrow'), [0x1234, 0, 0x34]);
+    const expected = analyze(p, files);
+    assert.deepEqual(expected.groups.map(g => [g.kind, g.unit, members(g)]),
+        [['exact', 'function', ['effects.wat:indexed', 'effects.wat:write']]]);
+    const {resolve} = require('node:path');
+    for (const name of ['shell', 'source'])
+        p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap', name + '.watt'), '-o', name + '.wasm');
+    p.cli('disk', 'create', 'dev', 'shell.wasm', 'source.wasm', ...Object.keys(files));
+    const actual = p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--',
+        'lint', '--duplicates', ...Object.keys(files), '--json');
+    assert.deepEqual(JSON.parse(actual), expected);
+});
