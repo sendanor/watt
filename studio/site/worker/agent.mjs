@@ -50,7 +50,9 @@ export async function author(db, owner, body, modules, send, model, reserve) {
     const limit = modules.source.explainLimit ?? 8192;
     requireInput(size > 0 && size <= limit, `WATT_EXPLAIN_BYTES: need ${size} bytes, allowed ${limit} bytes.`);
     const answer = await send(selection.prompt);
-    requireInput(new TextEncoder().encode(answer).length <= 32768, "AI response too large.");
+    const received = new TextEncoder().encode(answer).length;
+    const allowed = modules.explainReplyBytes ?? 32768;
+    requireInput(received <= allowed, `WATT_EXPLAIN_REPLY_BYTES: received ${received} bytes, allowed ${allowed} bytes.`);
     const explanation = answer.trim();
     const report = { path, revision: String(revision), lines: selection.lines, explanation };
     return { output: body.json === true ? JSON.stringify(report) : explanation };

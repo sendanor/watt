@@ -398,6 +398,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_TABLE_ELEMENTS` | 10000 | Per Wasmtime table, including growth. Maximum 4294967295 |
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
+| `WATT_EXPLAIN_REPLY_BYTES` | 32768 | Built-in explanation reply bytes before display, 1 to 9,007,199,254,740,991 (largest safe integer shared with Studio). Transport limits still apply. |
 | `WATT_EXPLAIN_BYTES` | 8192 | Encoded explanation prompt bytes, 1 to 4,194,288. The 4 MiB output arena reserves 16 bytes for the line range. |
 | `WATT_LINT_DIAGNOSTICS` | 100 | Warnings displayed by lint. Positive unsigned 32-bit grant |
 | `WATT_TEST_CASES` | 1024 | Cases per suite during compilation and execution. Positive unsigned 32-bit grant. The test table grows within available memory |

@@ -166,8 +166,20 @@ impl Grant {
             ensure!(port.is_empty(), "--mcp-port requires --allow-ai mcp");
             prompt
         };
+        // Built-in explanations use host strings, not the guest ask buffer.
+        let allowed = super::allowance("WATT_EXPLAIN_REPLY_BYTES", 32768)?;
+        ensure!(
+            allowed <= (1 << 53) - 1,
+            "WATT_EXPLAIN_REPLY_BYTES exceeds the exact JavaScript integer range"
+        );
         ensure!(self.reserve(), "AI request budget exhausted");
-        self.send(input)
+        let reply = request(&self.provider, input, "explain")?;
+        let received = reply.len() as u64;
+        ensure!(
+            received <= allowed,
+            "WATT_EXPLAIN_REPLY_BYTES: received {received} bytes, allowed {allowed} bytes."
+        );
+        Ok(String::from_utf8(reply)?)
     }
 
     pub(super) fn preview(

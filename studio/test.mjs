@@ -4829,3 +4829,19 @@ test("explain grants use encoded bytes and remain scoped to one request", async 
   assert.deepEqual(sent, [sent[0], sent[0]]);
   assert.throws(() => hostPolicy(modules, { WATT_EXPLAIN_BYTES: "4194289" }), /WATT_EXPLAIN_BYTES/);
 });
+
+test("explain checks reply bytes before trimming and never prints rejected text", async () => {
+  const owner = "explain-reply";
+  const path = "demo.watt";
+  await post({ action: "write_source", path, source: "(module)", revision: 0 }, owner);
+  const reply = "λ".repeat(16384);
+  const explain = (limit, text) => author(env.DB, owner, {
+    action: "explain", path, revision: 1,
+  }, hostPolicy(modules, { WATT_EXPLAIN_REPLY_BYTES: limit }), async () => text);
+  assert.equal((await explain(undefined, reply)).output, reply);
+  await assert.rejects(explain(undefined, reply + " "), {
+    message: "WATT_EXPLAIN_REPLY_BYTES: received 32769 bytes, allowed 32768 bytes.",
+  });
+  assert.equal((await explain("32769", reply + "!")).output, reply + "!");
+  assert.throws(() => hostPolicy(modules, { WATT_EXPLAIN_REPLY_BYTES: "0" }), /WATT_EXPLAIN_REPLY_BYTES/);
+});

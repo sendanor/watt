@@ -38,7 +38,13 @@ pub(super) fn run(mount: &Mount, grant: Option<&Grant>, args: &[String]) -> Resu
         .context("missing range")?;
     let selection =
         serde_json::json!({"path":path,"revision":revision,"lines":lines,"question":question});
-    let explanation = grant.explain(port, prompt, &selection)?;
+    let explanation = match grant.explain(port, prompt, &selection) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("explain: {error}");
+            return Ok(2);
+        }
+    };
     if format == "json" {
         println!(
             "{}",

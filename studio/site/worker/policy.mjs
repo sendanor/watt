@@ -15,6 +15,7 @@ export function hostPolicy(modules, env) {
   const body = allowance(env, "WATT_LSP_BODY_BYTES", 8388608, 8388608);
   return {
     ...modules,
+    explainReplyBytes: allowance(env, "WATT_EXPLAIN_REPLY_BYTES", 32768, Number.MAX_SAFE_INTEGER),
     compiler: { module: modules.compiler, caseLimit },
     source: { module: modules.source, lintLimit, explainLimit },
     runtime: { module: modules.runtime, caseLimit, lintLimit, header, body },
