@@ -562,6 +562,32 @@ fn compiler_source_lines() -> Result<()> {
         2,
         Host::Normal,
     )?;
+    // Shift the first newline through every byte lane. A multibyte
+    // comment on the case line counts as scalars, while spans use bytes.
+    for pad in 0..8 {
+        let prefix = format!(
+            "(module{}\n(func (export \"id\") (result i32) (;ä🙂;) ",
+            " ".repeat(pad)
+        );
+        let case = "(test (args) (expect 7))";
+        let args = [&tests[..], &["--cases", "positions.json"]].concat();
+        run(
+            &format!("{prefix}{case} i32.const 7))"),
+            &args,
+            0,
+            Host::Normal,
+        )?;
+        let rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("positions.json"))?)?;
+        let span = &rows[0]["span"];
+        assert_eq!(span["line"], 2);
+        assert_eq!(
+            span["column"],
+            prefix.lines().last().unwrap().chars().count() + 1
+        );
+        assert_eq!(span["start"], prefix.len());
+        assert_eq!(span["end"], prefix.len() + case.len());
+    }
     let report_source = include_str!("../examples/compat/report.watt");
     for (flag, name, status) in [
         ("--bad", "out.json", 2),

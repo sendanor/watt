@@ -2783,7 +2783,7 @@
           (else
             (if (call $form (local.get $p) (i32.const 5260))
               (then
-                (local.set $tested (i32.const 1))
+                (if (i32.eqz (local.get $tested)) (then (local.set $tested (local.get $p))))
                 (if (global.get $owner)
                   (then
                     ;; Library tests are checked but only entry tests get a suite.
@@ -2794,8 +2794,14 @@
                 (call $require (i32.lt_u (local.get $p) (call $size (local.get $t))) (local.get $p))))))
         (local.set $p (call $next (local.get $p)))
         (br $decls)))
+    ;; Save the first inline test and the end of the declaration prefix.
+    ;; The 4096 token ranges at 4072768..4105535 borrow the parsed tree.
+    ;; Never walk a validated instruction body again during extraction.
+    (local.set $mark (call $slot (i32.const 4072768) (local.get $i)))
+    (i32.store (local.get $mark) (local.get $tested))
+    (i32.store offset=4 (local.get $mark) (local.get $p))
     (if (i32.eqz (global.get $owner))
-      (then (global.set $cases (i32.add (global.get $cases) (local.get $tested)))))
+      (then (global.set $cases (i32.add (global.get $cases) (i32.ne (local.get $tested) (i32.const 0))))))
     (call $require (i32.eq (local.get $argc) (i32.load8_u (call $signature (local.get $i)))) (local.get $t))
     (call $item (i32.const 10))
     (local.set $mark (call $reserve (i32.const 5)))
@@ -3400,8 +3406,11 @@
   ;; Collect the inline cases belonging to a function.
   (func $tests (param $index i32)
     (local $p i32) (local $name i32) (local $sig i32) (local $ordinal i32)
+    (local $range i32)
+    (local.set $range (call $slot (i32.const 4072768) (local.get $index)))
+    (local.set $p (i32.load (local.get $range)))
+    (if (i32.eqz (local.get $p)) (then (return)))
     (local.set $sig (call $signature (local.get $index)))
-    (local.set $p (call $after-name (call $first (call $function (local.get $index)))))
     (local.set $name (i32.load (call $slot (i32.const 3145728) (local.get $index))))
     (loop $more
       (if (call $form (local.get $p) (i32.const 5260))
@@ -3419,7 +3428,7 @@
           (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
           (call $case (local.get $p) (local.get $sig) (local.get $index) (local.get $name) (local.get $ordinal))))
       (local.set $p (call $next (local.get $p)))
-      (br_if $more (call $kind (local.get $p)))))
+      (br_if $more (i32.ne (local.get $p) (i32.load offset=4 (local.get $range))))))
 
   ;; Construct a separate suite without adding tests to production code.
   (func $extract (local $i i32)
@@ -4065,6 +4074,7 @@
   ;; Count Unicode scalars for columns and bytes for the half-open span.
   ;; A specialization can refer back to a test in an earlier template.
   (func $json-span (param $t i32) (local $start i32) (local $c i32)
+    (local $word i64) (local $diff i64)
     (local.set $start (i32.sub (i32.load (local.get $t)) (i32.load offset=12 (global.get $source))))
     (if (global.get $extra)
       (then
@@ -4078,6 +4088,19 @@
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (global.get $report-pos) (local.get $start)))
+        ;; Eight ASCII bytes without LF advance exactly eight columns.
+        ;; XOR makes each LF a zero byte. Subtracting one per byte sets
+        ;; its high bit. Any non-ASCII input takes the scalar path too.
+        (if (i32.ge_u (i32.sub (local.get $start) (global.get $report-pos)) (i32.const 8))
+          (then
+            (local.set $word (i64.load offset=12648448 (global.get $report-pos)))
+            (local.set $diff (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
+            (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
+                  (i64.or (local.get $word) (i64.sub (local.get $diff) (i64.const 0x0101010101010101)))))
+              (then
+                (global.set $report-pos (i32.add (global.get $report-pos) (i32.const 8)))
+                (global.set $report-column (i32.add (global.get $report-column) (i32.const 8)))
+                (br $next)))))
         (local.set $c (i32.load8_u offset=12648448 (global.get $report-pos)))
         (if (i32.eq (local.get $c) (i32.const 10))
           (then
