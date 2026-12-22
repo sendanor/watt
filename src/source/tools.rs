@@ -485,10 +485,11 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if source_only {
         ensure!(
             external.is_none()
-                && ((style && format == "markdown") || (command == "doc" && format == "tasks")),
+                && ((style && matches!(format.as_str(), "markdown" | "json"))
+                    || (command == "doc" && format == "tasks")),
             "use --source-only with lint --style or doc --format tasks on one file"
         );
-        return host::inspect_source(file, &text, strict, style);
+        return host::inspect_source(file, &text, strict, style, format == "json");
     }
     let tree = Tree::parse(&text)?;
     let check = |src: &str| -> Result<()> {
@@ -552,11 +553,11 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         "doc" | "lint" => {
             if style {
                 ensure!(
-                    format == "markdown" && external.is_none(),
-                    "style checks use local text diagnostics"
+                    matches!(format.as_str(), "markdown" | "json") && external.is_none(),
+                    "style checks use local text or JSON diagnostics"
                 );
                 check(&text)?;
-                return host::inspect_source(file, &text, strict, true);
+                return host::inspect_source(file, &text, strict, true, format == "json");
             }
             let mut view = tree.analyze(file)?;
             if let Some(p) = external {

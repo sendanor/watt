@@ -26,7 +26,17 @@ Both commands read one file with the WATT source tool. They do not compile the p
 
 In either shell, `lint --strict FILE` runs the last two checks and validates [parameter and return tags](#read-a-function). Options also work after the file. Omitting `FILE` selects the editor buffer after saving, or `main.watt` in a local shell. Diagnostics use one-based line and column numbers. A UTF-8 character counts as one column.
 
-The WATT checker reports up to 100 findings per file. Its index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. For external comments use `lint FILE --external STUB`. Neither pass runs your tests or measures coverage.
+### Limit lint output
+
+By default, lint displays 100 warnings per command. The checker continues counting findings after reaching the display limit. Text output ends with a summary when warnings were omitted. The host can set `WATT_LINT_DIAGNOSTICS` to a positive unsigned 32-bit count. Output buffers and execution budgets still apply. The limit does not suppress compiler errors or change the exit status.
+
+```sh
+WATT_LINT_DIAGNOSTICS=200 watt lint main.watt --style --source-only --json
+```
+
+`lint --style --json` returns a `diagnostics` array and the exact `omitted` count, including zero. Style findings point at the function's opening parenthesis. Regular `lint --json` keeps the source snapshot and adds `omitted` only when the list is incomplete. Add `--strict` to return status 1 on warnings while keeping the report. The setting does not change `doc` or `query` output.
+
+The WATT checker's index holds 196,608 lists and atoms and up to 32,768 locals per function. It reuses the formatter's output buffer. Formatting alone skips indexing. The comment index supports up to 65,536 comment spans and 32,768 functions. For external comments use `lint FILE --external STUB`. Neither pass runs your tests or measures coverage.
 
 For a second opinion in a configured Studio session, use `explain main.watt --question "Review the public contracts, memory ownership and missing boundary cases. Cite lines and suggest tests."` This sends the selected source to the configured provider. Review the advice locally. The offline checks never trigger a model call.
 

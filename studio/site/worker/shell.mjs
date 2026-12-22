@@ -653,7 +653,7 @@ export async function shell(env, owner, body, modules) {
           // A strict report is complete even when warnings fail the command.
           // Wasmi prefixes the guest log with its exit message. Keep the
           // report on the failed, read-only path and discard any writes.
-          const start = error.message.indexOf('{"revision":');
+          const start = error.message.search(/\{"(?:revision|diagnostics)":/);
           if (start < 0 || outputs.length || !args.includes("--strict")) throw error;
           const output = error.message.slice(start).trim();
           const report = JSON.parse(output);

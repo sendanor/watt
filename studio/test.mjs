@@ -3738,7 +3738,7 @@ test("source snapshots preserve fields, revision, types and locations across ter
     "query --symbol missing",
     "query --symbol a --symbol b",
     "query --format tasks",
-    "lint --style --json",
+    "lint --style --json --json",
     "doc --json --json",
   ])
     assert((await cmd(raw)).error, raw);
@@ -4530,4 +4530,32 @@ test("merged reports keep both original source spans under a maximal case grant"
     ["main.watt", 2, 3, Buffer.from(files["main.watt"]).indexOf("(test $a")],
     ["extra.watt", 4, 5, Buffer.from(files["extra.watt"]).indexOf("(test $id")],
   ]);
+});
+
+test("lint counts omitted diagnostics and isolates the next session", async () => {
+  const owner = "lint-counts", path = "many.watt";
+  const source = "(module\n" + Array.from({length: 60}, (_, i) =>
+    `  (func (export "f${i}") (result i32) i32.const 0)`).join("\n") + ")";
+  assert.equal((await post({ action: "write_source", path, source, revision: 0 }, owner)).revision, 1);
+  const run = options => post({action: "shell", raw: "lint many.watt --style --source-only " + options, revision: 1}, owner);
+  const text = await run("");
+  assert.match(text.output, /Omitted 20 of 120 diagnostics/);
+  try {
+    env.WATT_LINT_DIAGNOSTICS = "1";
+    const limited = await run("--strict --json");
+    assert.equal(limited.passed, false, limited.error);
+    const report = JSON.parse(limited.output);
+    assert.equal(report.diagnostics.length, 1);
+    assert.equal(report.diagnostics[0].code, "MISSING_DOC");
+    assert.equal(report.diagnostics[0].span.column, 3);
+    assert.equal(report.omitted, 119);
+    env.WATT_LINT_DIAGNOSTICS = "120";
+    const full = JSON.parse((await run("--format json")).output);
+    assert.equal(full.diagnostics.length, 120);
+    assert.equal(full.omitted, 0);
+  } finally {
+    delete env.WATT_LINT_DIAGNOSTICS;
+  }
+  assert.equal(JSON.parse((await run("--json")).output).omitted, 20);
+  assert.throws(() => hostPolicy(modules, {WATT_LINT_DIAGNOSTICS:"0"}), /WATT_LINT_DIAGNOSTICS/);
 });

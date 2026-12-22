@@ -15,7 +15,14 @@ pub extern "C" fn set_test_cases(limit: usize) {
     TEST_CASES.set(limit);
 }
 
+#[no_mangle]
+pub extern "C" fn set_lint_limit(limit: u32) {
+    assert!(limit > 0);
+    LINT_LIMIT.set(limit);
+}
+
 thread_local! {
+    static LINT_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(100) };
     static TEST_CASES: std::cell::Cell<usize> = const { std::cell::Cell::new(1024) };
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OUTPUT: RefCell<String> = const { RefCell::new(String::new()) };

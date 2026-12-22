@@ -194,3 +194,7 @@ Set the Worker environment variable `WATT_TEST_CASES` to a positive unsigned 32-
 ## Editor input budgets
 
 Use the Worker environment settings [WATT_LSP_HEADER_BYTES and WATT_LSP_BODY_BYTES](../bootstrap/source-tools.md#portable-language-server) to bound each incoming editor frame. The Worker initializes each new runtime with `set_lsp_limits(header, body)` before running the transcript. A request cannot override these settings.
+
+## Lint output
+
+The Worker reads `WATT_LINT_DIAGNOSTICS` once per request. The default is 100. Bundled tools and compatible private source tools receive this positive unsigned 32-bit limit in a fresh instance. Try `lint main.watt --style --json` for [structured diagnostics](../bootstrap/source-tools.md#limit-lint-output) and a count of omitted warnings.

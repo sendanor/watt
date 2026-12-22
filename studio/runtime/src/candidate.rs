@@ -512,6 +512,15 @@ pub(super) fn execute(
             )?;
         }
     }
+    if role == 2 {
+        if let Some(setting) = instance.get_global(&store, "watt_lint_diagnostics") {
+            require(
+                setting
+                    .set(&mut store, wasmi::Val::I32(super::LINT_LIMIT.get() as i32))
+                    .is_ok(),
+            )?;
+        }
+    }
     let start = instance.get_typed_func::<(), ()>(&store, "_start")?;
     let mut status = 0;
     // A failed nested compiler still consumes the session allowance.

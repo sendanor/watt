@@ -100,7 +100,7 @@ Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to see t
 
 Run `index` in either shell to list saved sources and their SHA-256 digests. For a [checked index](bootstrap/agent.md#index-saved-sources), name the files and every imported source. Try `index main.watt math.watt --json`. The report includes full source text, symbols and test rules. It stays local to the workspace and needs no model key.
 
-Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests.
+Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests. Add `--json` for source locations and the number of omitted warnings. [Adjust the display limit](bootstrap/source-tools.md#limit-lint-output) to see more than 100 warnings.
 
 ## Copy a working example
 

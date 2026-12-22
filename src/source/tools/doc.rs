@@ -189,8 +189,35 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
 }
 
 pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
+    // Bound warning display only. Always keep a compiler error visible
+    // and compute strict status from the complete analysis in the caller.
+    let limit = if lint {
+        host::lint_limit()? as usize
+    } else {
+        usize::MAX
+    };
+    let mut shown = 0;
+    let visible: Vec<_> = view
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            if d.code == "INVALID_SOURCE" {
+                return true;
+            }
+            shown += 1;
+            shown <= limit
+        })
+        .collect();
+    let omitted = view.diagnostics.len() - visible.len();
     if format == "json" {
-        println!("{}", serde_json::to_string(view)?);
+        if omitted != 0 {
+            let mut report = serde_json::to_value(view)?;
+            report["diagnostics"] = serde_json::to_value(visible)?;
+            report["omitted"] = omitted.into();
+            println!("{report}");
+        } else {
+            println!("{}", serde_json::to_string(view)?);
+        }
         return Ok(());
     }
     ensure!(
@@ -223,11 +250,14 @@ pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
             }
         }
     }
-    for d in &view.diagnostics {
+    for d in visible {
         eprintln!("{}:{} {} {}", d.file, d.span, d.code, d.message);
         if let Some((file, span)) = &d.related {
             eprintln!("  also at {file}:{span}");
         }
+    }
+    if omitted != 0 {
+        eprintln!("Omitted {omitted} of {shown} diagnostics (WATT_LINT_DIAGNOSTICS={limit})");
     }
     Ok(())
 }

@@ -200,6 +200,22 @@ fn private_tools_use_only_the_supplied_snapshot() {
             .windows(8)
             .any(|s| s == b"(module)")
     );
+    let args = ["source", "lint", "main.watt", "--style", "--json"];
+    let legacy = source.replace("(export \"watt_lint_diagnostics\")", "");
+    assert!(tool(&legacy, 2, &args, &[], "", &files).is_ok());
+    set_lint_limit(1);
+    let response = tool(
+        source,
+        2,
+        &args,
+        &[],
+        "",
+        &[("main.watt", "(module (func) (func))")],
+    );
+    set_lint_limit(100);
+    assert!(String::from_utf8_lossy(&response.unwrap()).contains(r#""omitted":1"#));
+    let invalid = r#"(module (global (export "watt_lint_diagnostics") i32 (i32.const 0)) (func (export "_start")))"#;
+    assert!(tool(invalid, 2, &args, &[], "", &files).is_err());
     assert!(tool(tools, 1, &["tools", "ls"], &[], "", &files)
         .unwrap()
         .windows(9)

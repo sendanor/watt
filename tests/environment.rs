@@ -814,7 +814,7 @@ fn shared_formatter_and_style_checks_keep_edits_transactional() {
     assert!(p
         .cli(&["lint", "./main.watt", "--style"], 0)
         .contains("NO_INLINE_TEST"));
-    p.cli(&["lint", "main.watt", "--style", "--json"], 2);
+    p.cli(&["lint", "main.watt", "--style", "--json"], 0);
     let expected = p.cli(&["fmt", "main.watt"], 0);
     assert_eq!(shell(&p, &["fmt"], 0), expected);
     shell(&p, &["fmt", "main.watt", "--check"], 1);
@@ -2026,7 +2026,7 @@ fn shared_source_snapshots_match_native_fields_revisions_and_diagnostics() {
         vec!["query", "sample.watt", "--symbol", "a", "--symbol", "f"],
         vec!["query", "sample.watt", "--format", "markdown"],
         vec!["doc", "sample.watt", "--json", "--json"],
-        vec!["lint", "sample.watt", "--style", "--json"],
+        vec!["lint", "sample.watt", "--style", "--json", "--json"],
     ] {
         shell(&p, &args, 2);
     }
@@ -4819,6 +4819,74 @@ fn lsp_host_frame_budgets() {
         assert!(run(head.len(), request.len() - 1, &head, 2).contains("WATT_LSP_BODY_BYTES"));
         for (h, b) in [(0, 1), (65537, 1), (1, 8388609)] {
             assert!(run(h, b, "", 2).contains("WATT_LSP_"));
+        }
+    }
+}
+
+#[test]
+fn lint_reports_omissions_and_respects_the_host_budget() {
+    let p = workspace("lint-budget", false);
+    let source = format!(
+        "(module\n{})",
+        (0..60)
+            .map(|i| format!("  (func (export \"f{i}\") (result i32) i32.const 0)\n"))
+            .collect::<String>()
+    );
+    p.put("many.watt", &source);
+    put(&p, "many.watt", &source);
+    let ordinary = format!("(module {})", "(func (local $a i32))".repeat(4));
+    p.put("ordinary.watt", &ordinary);
+    put(&p, "ordinary.watt", &ordinary);
+    for guest in [false, true] {
+        let run = |options: &[&str], limit: &str, status: i32| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+            cmd.current_dir(&p.0).env("WATT_LINT_DIAGNOSTICS", limit);
+            if guest {
+                cmd.args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"]);
+            }
+            let out = cmd.arg("lint").args(options).output().unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(status),
+                "{guest} {options:?}: {log}"
+            );
+            format!("{}{log}", String::from_utf8(out.stdout).unwrap())
+        };
+        let text = run(&["many.watt", "--style", "--source-only"], "100", 0);
+        assert_eq!(text.matches("MISSING_DOC").count(), 50);
+        assert!(
+            text.ends_with("Omitted 20 of 120 diagnostics (WATT_LINT_DIAGNOSTICS=100)\n"),
+            "{text}"
+        );
+        for limit in [1, 100, 120, 121] {
+            let json = run(
+                &[
+                    "many.watt",
+                    "--style",
+                    "--source-only",
+                    "--json",
+                    "--strict",
+                ],
+                &limit.to_string(),
+                1,
+            );
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let diagnostics = report["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), limit.min(120));
+            assert_eq!(report["omitted"], 120 - limit.min(120));
+            assert_eq!(diagnostics[0]["span"]["column"], 3);
+            assert_eq!(diagnostics[0]["code"], "MISSING_DOC");
+        }
+        let ordinary = run(&["ordinary.watt", "--strict"], "2", 1);
+        assert!(ordinary.contains("Omitted 2 of 4 diagnostics"));
+        let json = run(&["ordinary.watt", "--json"], "2", 0);
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(report["diagnostics"].as_array().unwrap().len(), 2);
+        assert_eq!(report["omitted"], 2);
+        for bad in ["0", "-1", "4294967296"] {
+            let log = run(&["many.watt", "--style", "--source-only"], bad, 2);
+            assert!(log.contains("WATT_LINT_DIAGNOSTICS") && !log.contains("backtrace"));
         }
     }
 }

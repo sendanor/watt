@@ -174,9 +174,51 @@
     (local.set $p (call $digits (local.get $number)))
     (call $send (i32.const 1) (local.get $p) (i32.sub (i32.const 128) (local.get $p))))
 
-  ;; Start a diagnostic and stop after the first hundred findings.
+  ;; The host sets this unsigned grant before _start. Charge only actual
+  ;; findings, including those buffered from a supplemental source.
+  (global $lint-limit (export "watt_lint_diagnostics") (mut i32) (i32.const 100))
+  (global $shown (mut i32) (i32.const 0))
+  (global $omitted (mut i32) (i32.const 0))
+  (data (i32.const 63600) "{\22diagnostics\22:[\00")
+  (data (i32.const 63630) "],\22omitted\22:\00")
+  (data (i32.const 63650) "}\0a\00")
+  (data (i32.const 63660) " diagnostics (WATT_LINT_DIAGNOSTICS=\00")
+  (data (i32.const 63710) "Omitted \00 of \00")
+  (data (i32.const 63730) ")\0a\00")
+  (data (i32.const 63740) "MISSING_DOC\00")
+  (data (i32.const 63760) "NO_INLINE_TEST\00")
+
+  ;; Documentation and editor snapshots have their own output arenas.
+  ;; Keep their contents independent of the lint display policy.
+  (func $omit (result i32)
+    (if (global.get $doc) (then (return (i32.const 0))))
+    (if (i32.ge_u (global.get $shown) (global.get $lint-limit))
+      (then
+        (global.set $omitted (i32.add (global.get $omitted) (i32.const 1)))
+        (return (i32.const 1))))
+    (global.set $shown (i32.add (global.get $shown) (i32.const 1)))
+    i32.const 0)
+
+  ;; A summary is metadata, never a synthetic source warning.
+  (func $omission-text
+    (if (global.get $omitted)
+      (then
+        (call $literal (i32.const 63710))
+        (call $decimal (global.get $omitted))
+        (call $literal (i32.const 63719))
+        (call $decimal (i32.add (global.get $omitted) (global.get $shown)))
+        (call $literal (i32.const 63660))
+        (call $decimal (global.get $lint-limit))
+        (call $literal (i32.const 63730)))))
+
+  ;; Close the last array in a truncated snapshot or a style report.
+  (func $omission-json
+    (call $put (i32.const 63630))
+    (call $number (global.get $omitted))
+    (call $put (i32.const 63650)))
+
+  ;; Start a text diagnostic after reserving a complete finding.
   (func $warn (param $number i32) (param $message i32)
-    (if (i32.ge_u (global.get $warnings) (i32.const 100)) (then (return)))
     (global.set $warnings (i32.add (global.get $warnings) (i32.const 1)))
     (call $print (i32.const 1) (global.get $path))
     (call $print (i32.const 1) (i32.const 4900))
@@ -214,7 +256,7 @@
 
   ;; Report a lint finding at a syntax node.
   (func $finding (param $node i32) (param $message i32)
-    (if (i32.ge_u (global.get $warnings) (i32.const 100)) (then (return)))
+    (if (call $omit) (then (return)))
     (if (global.get $json) (then (call $lint_json (local.get $node) (local.get $message)) (return)))
     (call $warn (i32.load offset=8 (local.get $node)) (i32.const 4900))
     (call $column (i32.load (local.get $node)))
@@ -445,6 +487,18 @@
         (if (i32.or (call $word (local.get $start) (i32.const 4230)) (call $word (local.get $start) (i32.const 4240)))
           (then (global.set $tested (i32.const 1)))))))
 
+  ;; Both style renderers refer to the opening parenthesis of the function.
+  (func $style-warning (param $line i32) (param $message i32) (param $code i32)
+    (local $text i32)
+    (if (call $omit) (then (return)))
+    (if (i32.eqz (global.get $json))
+      (then (call $warn (local.get $line) (local.get $message)) (return)))
+    (call $diagnostic (local.get $code))
+    ;; Skip the text prefix and omit the terminal newline.
+    (local.set $text (i32.add (local.get $message) (i32.add (call $length (local.get $code)) (i32.const 3))))
+    (call $escaped (local.get $text) (i32.sub (call $length (local.get $text)) (i32.const 1)))
+    (call $diagnostic_end (local.get $line) (i32.load (i32.load offset=12 (global.get $frame))) (i32.const 1)))
+
   ;; Check the declaration when its closing parenthesis is reached.
   (func $finish (local $at i32)
     (if (i32.and (global.get $style) (i32.eqz (global.get $imported)))
@@ -452,9 +506,9 @@
         (local.set $at (i32.load offset=4 (global.get $frame)))
         (if (i32.eqz (i32.or (i32.load offset=8 (global.get $frame))
               (i32.and (global.get $generic) (i32.load (i32.const 8232)))))
-          (then (call $warn (local.get $at) (i32.const 4600))))
+          (then (call $style-warning (local.get $at) (i32.const 4600) (i32.const 63740))))
         (if (i32.and (global.get $returns) (i32.and (global.get $exported) (i32.eqz (global.get $tested))))
-          (then (call $warn (local.get $at) (i32.const 4700))))))
+          (then (call $style-warning (local.get $at) (i32.const 4700) (i32.const 63760))))))
     (global.set $function (i32.const 0)))
 
   ;; Lint reuses the formatter's output arena. Each 16-byte record holds
@@ -1167,8 +1221,10 @@
       (then
         (if (i32.eq (global.get $ty) (global.get $ty_end)) (then (return)))
         (if (call $spells (local.get $param) (i32.const 0) (global.get $ty) (global.get $ty_end)) (then (return)))
+        (if (call $omit) (then (return)))
         (call $doc_warning (local.get $name) (i32.const 5500)))
       (else
+        (if (call $omit) (then (return)))
         (call $doc_warning (local.get $name) (i32.const 5430))
         (if (i32.eqz (global.get $json))
           (then (call $title) (call $literal (i32.const 5460))))))
@@ -1187,6 +1243,7 @@
         (if (i32.eq (local.get $n) (i32.sub (local.get $end) (i32.const 10747904)))
           (then
             (if (call $equal (global.get $ty) (i32.const 10747904) (local.get $n)) (then (return)))))))
+    (if (call $omit) (then (return)))
     (call $doc_warning (local.get $p) (i32.const 5550))
     (if (global.get $json) (then (return)))
     (call $title)
@@ -1266,7 +1323,6 @@
     (local $key i32) (local $param i32) (local $returns i32) (local $value i32) (local $name_end i32)
     (if (i32.or (global.get $style) (i32.eq (global.get $pass) (i32.const 2)))
       (then (call $task (local.get $start) (local.get $end)) (return)))
-    (if (i32.ge_u (global.get $warnings) (i32.const 100)) (then (return)))
     (local.set $key (call $until (local.get $start) (local.get $end) (i32.const 0)))
     (local.set $param (call $matches (local.get $start) (local.get $key) (i32.const 5300)))
     (local.set $returns (i32.or (call $matches (local.get $start) (local.get $key) (i32.const 5307))
@@ -2655,7 +2711,9 @@
       (then
         (if (global.get $fields) (then (call $put (i32.const 55069))))
         (call $copy_part (global.get $ext_tasks) (global.get $ext_tail))))
-    (call $put (i32.const 55682))
+    (if (global.get $omitted)
+      (then (call $omission-json))
+      (else (call $put (i32.const 55682))))
     (call $send (i32.const 1) (global.get $report_start) (i32.sub (global.get $write_at) (global.get $report_start))))
 
   ;; Review works on the parsed source alone. Offsets into the syntax
@@ -3378,6 +3436,7 @@
   ;; Preserve both original locations, even for two different aliases of
   ;; the same function in the external file.
   (func $conflict (param $p i32) (param $old i32)
+    (if (call $omit) (then (return)))
     (global.set $symbol (i32.load offset=20 (local.get $p)))
     (if (global.get $text_merge)
       (then
@@ -4854,8 +4913,8 @@
                   (local.set $strict (i32.const 1))))))
           (br $options))))
     (global.set $json (i32.or (global.get $query) (global.get $json)))
-    (call $reject (i32.and (global.get $style) (i32.or (global.get $json)
-          (i32.or (global.get $doc) (global.get $tasks)))) (i32.const 4300))
+    (call $reject (i32.and (global.get $style) (i32.or (global.get $doc) (global.get $tasks))) (i32.const 4300))
+    (call $reject (i32.eqz (global.get $lint-limit)) (i32.const 4300))
     (if (global.get $external)
       (then
         (call $reject (global.get $style) (i32.const 4300))
@@ -4866,7 +4925,8 @@
           (then
             (global.set $json (i32.const 0))
             (call $documentation)
-            (if (i32.eqz (global.get $doc)) (then (call $lint))))
+            (if (i32.eqz (global.get $doc)) (then (call $lint)))
+            (call $omission-text))
           (else (call $snapshot)))
         (if (i32.and (local.get $strict) (i32.ne (global.get $warnings) (i32.const 0))) (then (call $exit (i32.const 1))))
         (return)))
@@ -4875,6 +4935,7 @@
         (call $read_source (i32.const 0))
         (call $utf8 (global.get $input) (global.get $end)))
       (else (call $load)))
+    (if (i32.and (global.get $style) (global.get $json)) (then (call $put (i32.const 63600))))
     (call $scan)
     (if (global.get $format) (then (call $formatted (local.get $mode)) (return)))
     (global.set $aliases (i32.or (call $child (global.get $output) (i32.const 5120))
@@ -4892,10 +4953,14 @@
           (then (call $map_failure)))))
     (if (global.get $raw_source) (then (call $text (global.get $input) (global.get $end)) (return)))
     (if (global.get $json)
-      (then (call $snapshot))
+      (then
+        (if (global.get $style)
+          (then (call $lint) (call $omission-json) (call $flush))
+          (else (call $snapshot))))
       (else
         (if (i32.eqz (global.get $style)) (then (call $documentation)))
-        (if (i32.eqz (global.get $doc)) (then (call $lint)))))
+        (if (i32.eqz (global.get $doc)) (then (call $lint)))
+        (call $omission-text)))
     (if (i32.and (local.get $strict) (i32.ne (global.get $warnings) (i32.const 0))) (then (call $exit (i32.const 1))))))
 
 ;; @copyright 2026 Sendanor <info@sendanor.fi>

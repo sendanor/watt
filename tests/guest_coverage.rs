@@ -1149,6 +1149,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 0,
             )?;
             run(&["lint", "--style", "--source-only", "--strict"], "", 0)?;
+            run(&["lint", "--style", "--strict", "--json"], "", 0)?;
+            run(&["lint", "--json", "--json"], "", 2)?;
             run(&["lint", "--source-only"], "", 2)?;
             run(&["doc", "--source-only", "--root", "."], "", 2)?;
             run(&["doc", "--source-only", "--source-only"], "", 2)?;
@@ -1968,12 +1970,9 @@ i32.add))"#
                 &file,
                 format!("(module\n{}(func))", ";; @param missing\n".repeat(101)),
             )?;
-            assert_eq!(
-                String::from_utf8(run(&["lint", "example"], "", 0)?)?
-                    .lines()
-                    .count(),
-                100
-            );
+            let text = String::from_utf8(run(&["lint", "example"], "", 0)?)?;
+            assert_eq!(text.matches("UNKNOWN_DOC_PARAM").count(), 100);
+            assert!(text.ends_with("Omitted 1 of 101 diagnostics (WATT_LINT_DIAGNOSTICS=100)\n"));
             let locals = r#"(module
   (type $T (func (param i32 i32)))
   (func $a (type $T) (local i32 i32)
@@ -2017,12 +2016,9 @@ i32.add))"#
                 &file,
                 format!("(module (func {}))", "(local $a i32) ".repeat(101)),
             )?;
-            assert_eq!(
-                String::from_utf8(run(&["lint", "example"], "", 0)?)?
-                    .lines()
-                    .count(),
-                100
-            );
+            let text = String::from_utf8(run(&["lint", "example"], "", 0)?)?;
+            assert_eq!(text.matches("UNUSED_LOCAL").count(), 100);
+            assert!(text.ends_with("Omitted 1 of 101 diagnostics (WATT_LINT_DIAGNOSTICS=100)\n"));
             for args in [
                 vec!["fmt"],
                 vec![
@@ -2063,7 +2059,19 @@ i32.add))"#
             assert_eq!(String::from_utf8(style)?.matches("MISSING_DOC").count(), 1);
             fs::write(&file, format!("(module {})", "(func)".repeat(101)))?;
             let report = run(&["lint", "example", "--style"], "", 0)?;
-            assert_eq!(String::from_utf8(report)?.lines().count(), 100);
+            let text = String::from_utf8(report)?;
+            assert_eq!(text.matches("MISSING_DOC").count(), 100);
+            assert!(text.contains("Omitted 1 of 101 diagnostics"));
+            let report = run(&["lint", "example", "--style", "--json", "--strict"], "", 1)?;
+            let json: serde_json::Value = serde_json::from_slice(&report)?;
+            assert_eq!(json["omitted"], 1);
+            fs::write(
+                &file,
+                format!("(module {})", "(func (local $a i32))".repeat(101)),
+            )?;
+            let report = run(&["lint", "example", "--json"], "", 0)?;
+            let json: serde_json::Value = serde_json::from_slice(&report)?;
+            assert_eq!(json["omitted"], 1);
             fs::write(
                 &file,
                 format!("(module (func {} \nend))", "loop ".repeat(260)),

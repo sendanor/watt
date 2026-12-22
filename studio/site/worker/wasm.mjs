@@ -139,6 +139,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
     }
   }
   const instance = new WebAssembly.Instance(module.module ?? module, imports);
+  if (module.lintLimit) instance.exports.watt_lint_diagnostics.value = module.lintLimit;
   if (module.caseLimit) instance.exports.watt_test_cases.value = module.caseLimit;
   try {
     instance.exports._start();

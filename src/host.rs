@@ -313,7 +313,7 @@ fn bundled_compiler() -> Result<Vec<u8>> {
 
 // The source tool sees only this snapshot. No host paths or provider
 // grants are available, and no guest writes are published.
-pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Result<u8> {
+pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool, json: bool) -> Result<u8> {
     let mut disk = Disk::new(Path::new(""))?;
     let path = "source.wasm";
     disk.insert(path, bundled_source()?)?;
@@ -324,13 +324,13 @@ pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Resu
     };
     disk.insert(name, text.as_bytes().to_vec())?;
     let mut args = if style {
-        // TODO: Let the host configure source.watt's diagnostic limit and
-        // report omissions. With 60 undocumented exports lacking tests,
-        // the checker silently prints 100 of 120 warnings.
         vec!["lint".into(), name.into(), "--style".into()]
     } else {
         vec!["doc".into(), name.into(), "--format".into(), "tasks".into()]
     };
+    if json {
+        args.push("--json".into());
+    }
     if strict {
         args.push("--strict".into());
     }
@@ -443,6 +443,11 @@ pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
         .with_context(|| format!("{key} must be a positive decimal integer"))
 }
 
+pub(crate) fn lint_limit() -> Result<u32> {
+    u32::try_from(allowance("WATT_LINT_DIAGNOSTICS", 100)?)
+        .context("WATT_LINT_DIAGNOSTICS exceeds the unsigned 32-bit diagnostic count")
+}
+
 /// The editor transfers one header page and decodes into an eight MiB arena.
 pub(crate) fn lsp_limits() -> Result<(usize, usize)> {
     let header = allowance("WATT_LSP_HEADER_BYTES", 8192)?;
@@ -507,6 +512,7 @@ fn execute(
     // host configuration is not a trap in the child or its caller.
     if role == Role::Shell {
         suite::case_limit()?;
+        lint_limit()?;
     }
     let (fuel, timeout) = command_budget(compiler, grant.as_ref())?;
     let engine = cache::engine(true)?;
@@ -682,6 +688,11 @@ fn execute(
             && matches!(ty.content(), wasmtime::ValType::I32)
         {
             setting.set(&mut store, wasmtime::Val::I32(suite::case_limit()? as i32))?;
+        }
+    }
+    if args.first().is_some_and(|arg| arg == "lint") {
+        if let Some(setting) = instance.get_global(&mut store, "watt_lint_diagnostics") {
+            setting.set(&mut store, wasmtime::Val::I32(lint_limit()? as i32))?;
         }
     }
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
