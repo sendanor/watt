@@ -1253,6 +1253,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 assert_eq!(span["start"], start, "{view}");
                 assert_eq!(span["end"], end, "{view}");
             }
+            let unknown = format!("unknown operator\nexample{marker}6");
+            let report = run(&["checked-query", "example", &unknown], "", 0)?;
+            let view: serde_json::Value = serde_json::from_slice(&report)?;
+            assert_eq!(
+                view["diagnostics"][0]["message"],
+                "unknown operator or unexpected token near byte 6"
+            );
             run(&["checked-query", "example", "error"], "", 0)?;
             run(&["checked-query", "example", &"x".repeat(90)], "", 0)?;
             fs::write(
@@ -1269,6 +1276,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 let view: serde_json::Value = serde_json::from_slice(&report)?;
                 assert_eq!(view["diagnostics"][0]["span"]["start"], offset);
             }
+            let rejected = run(&["rejected-query", "example", failed], "", 0)?;
+            let rejected: serde_json::Value = serde_json::from_slice(&rejected)?;
+            assert_eq!(rejected["diagnostics"][0]["span"]["start"], 8);
+            assert_eq!(rejected["diagnostics"][0]["message"], "lib.watt: bad macro");
             let linked = run(&["expand", "example"], "", 0)?;
             assert!(linked.starts_with(b"D[\"lib.watt\"]\n{"));
             let macros = include_str!("expand-macro.wat.txt");

@@ -46,6 +46,7 @@
   (data (i32.const 4480) "compiler: invalid or unsupported source near byte \00")
   (data (i32.const 4544) "compiler: capacity exceeded\0a\00")
   (data (i32.const 4592) "compiler: no exported tests\0a\00")
+  (data (i32.const 4720) "unknown operator\0a\00")
   (data (i32.const 4700) ": \00")
   (data (i32.const 4640) "compiler: refusing to overwrite input\0a\00")
 
@@ -1127,7 +1128,11 @@
   (func $opcode (param $t i32) (result i32) (local $p i32) (local $name i32)
     (local.set $p (i32.const 8192))
     (loop $more
-      (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 255)) (then (call $bad (local.get $t))))
+      (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 255))
+        (then
+          ;; Preserve the location trailer understood by older source tools.
+          (call $send (i32.const 2) (i32.const 4720) (call $len (i32.const 4720)))
+          (call $bad (local.get $t))))
       (local.set $name (i32.add (local.get $p) (i32.const 1)))
       (if (i32.eqz (call $is (local.get $t) (local.get $name)))
         (then

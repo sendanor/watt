@@ -76,7 +76,17 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
                     Some((path, text.as_str()))
                 })
                 .collect();
-            compiler::editor_snapshot(&path, Path::new("."), Some(text), Some(&buffers))?;
+            compiler::editor_snapshot(&path, Path::new("."), Some(text), Some(&buffers)).map_err(
+                |error| {
+                    if let Some(detail) = error.downcast_ref::<compiler::EditorImport>() {
+                        return anyhow::Error::new(expand::Located(
+                            expand::offset(&error),
+                            detail.to_string(),
+                        ));
+                    }
+                    error
+                },
+            )?;
             return Ok(());
         }
     }
@@ -89,7 +99,18 @@ fn inspect(uri: &str, text: &str, documents: &Documents) -> Result<Snapshot> {
     let mut view = tree.analyze(uri)?;
     match check(uri, text, documents) {
         Ok(()) => view.lint(&tree),
-        Err(e) => view.compile_error(text, &e),
+        Err(e) => {
+            view.compile_error(text, &e);
+            // The parser's snippet may show a generated helper. Report the
+            // original byte position and retain the related definition.
+            if let Some(parser) = e.downcast_ref::<wast::Error>() {
+                let reason = parser.message();
+                if reason == "unknown operator or unexpected token" {
+                    let diagnostic = view.diagnostics.last_mut().unwrap();
+                    diagnostic.message = format!("{reason} near byte {}", diagnostic.span.start);
+                }
+            }
+        }
     }
     Ok(view)
 }

@@ -514,6 +514,11 @@ pub(super) fn execute(
             status = u8::try_from(code).map_err(|_| Error::new("Invalid WASI exit status"))?;
         } else if error.i32_exit_status() != Some(0) {
             let text = String::from_utf8_lossy(&store.data().log);
+            // The compiler's exit status signals failure. Keep the diagnostic
+            // intact for source mapping, but never disguise traps as exits.
+            if role == 0 && error.i32_exit_status().is_some() && !text.trim().is_empty() {
+                return Err(Error::new(text.trim().to_owned()));
+            }
             return Err(Error::new(format!("{error} {text}")));
         }
     }

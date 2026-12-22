@@ -86,7 +86,7 @@ In either shell, use `query FILE` to inspect symbols, signatures, exports, tests
 
 ### Inspect an unsaved buffer
 
-In Studio, edit a file and run `query` or `query --symbol NAME`. The report revision identifies the editor text. The disk revision and saved file stay unchanged. Querying another file reads its saved contents and leaves the editor alone. The Studio limit is 256 KiB per source, subject to the request size limit.
+In Studio, edit a file and run `query` or `query --symbol NAME`. The report revision identifies the editor text. The disk revision and saved file stay unchanged. Querying another file reads its saved contents and leaves the editor alone. The Studio limit is 320 KiB per source, subject to the request size limit.
 
 With the native CLI or the virtual shell, pipe UTF-8 text to `query --stdin`. The file argument labels the report. Try the second command with a development disk containing `watt.wasm`, `compiler.wasm` and `source.wasm`.
 
@@ -208,6 +208,8 @@ Only canonical `file:///home/` URIs ending in `.wat` or `.watt` participate. Use
 Send `watt/patch` with `params.textDocument.uri` and a `params.patch` object containing the revision and edits from a field patch. The server compiles the candidate and returns `{text, diff}`. On `STALE_REVISION` (error code `-32602`), repeat `watt/query` and rebuild the edits against the current text. A rejected plan returns `patch rejected`. A planned edit that fails compilation returns `invalid or unsupported WAT`. Both use error code `-32602`. The preview changes neither the buffer nor the disk. Send the accepted text in a new `textDocument/didChange` notification with a higher version.
 
 Send `textDocument/hover` with a zero-based line and UTF-16 character position. The WATT source tool resolves the operand of `call`, `return_call` or `ref.func` by identifier or function index. Other positions inside a function show the enclosing declaration. A missing target or a position outside any declaration returns `null`.
+
+An unknown instruction in a macro highlights the original call and links to the definition. Import failures highlight the entry document's failing `import-source` form, even when a nested dependency failed. The message names the workspace-relative dependency. The query diagnostic's `file` is the editor URI.
 
 When a macro name is defined twice, the diagnostic points to the second identifier. Its message gives the UTF-8 byte offset. Use the UTF-16 range supplied by the language server to highlight the error in an editor.
 

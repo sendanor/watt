@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync as read } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
@@ -231,7 +232,7 @@ test("MCP and editor share one revisioned disk per user", async () => {
     (
       await tool("write_source", {
         path,
-        source: "x".repeat(262145),
+        source: "x".repeat(327681),
         revision: 4,
       })
     ).isError,
@@ -3127,9 +3128,9 @@ test("source size is measured in UTF-8 bytes before a workspace write", async ()
   const user = "source-limit";
   const write = (source, revision) =>
     post({ action: "write_source", path: "big.watt", source, revision }, user);
-  const source = "ä".repeat(131072);
+  const source = "ä".repeat(163840);
   assert.equal((await write(source, 0)).revision, 1);
-  assert.match((await write(source + "!", 1)).error, /256 KiB/);
+  assert.match((await write(source + "!", 1)).error, /320 KiB/);
   assert.equal((await post({ action: "workspace" }, user)).revision, 1);
 });
 
@@ -3601,7 +3602,7 @@ test("query reads one unsaved editor buffer without publishing it", async () => 
   assert.equal((await cmd("query --format source", { stdin: draft })).output, draft);
   assert.equal((await cmd("query --format source /home/other.watt")).output, files["other.watt"]);
   assert.equal((await cmd("query --stdin --format source new.watt", { stdin: draft })).output, draft);
-  for (const stdin of ["", "(module", "a\0b", "x".repeat(262145)]) {
+  for (const stdin of ["", "(module", "a\0b", "x".repeat(327681)]) {
     assert.ok((await cmd("query", { stdin })).error);
   }
   assert.ok((await cmd("query", { revision: 0, stdin: draft })).error);
@@ -4293,6 +4294,24 @@ test("lsp replays framed messages without persisting documents", async () => {
   assert.deepEqual(replies[44].params.diagnostics.map(item => item.code).sort(),
     ["REDUNDANT_ADD_ZERO", "UNUSED_LOCAL"]);
   assert.deepEqual(replies[45].params.diagnostics, []);
+  for (const [i, message, line, character] of [
+    [27, "unknown operator or unexpected token near byte 43", 0, 43],
+    [29, "unknown operator or unexpected token near byte 61", 0, 61],
+    [42, "invalid workspace import path", 0, 8],
+    [43, "import cycle: cycle.watt", 0, 8],
+    [46, "source unavailable: missing.watt", 2, 2],
+    [47, "import cycle: cycle.watt", 0, 8],
+    [48, "invalid workspace import path", 0, 8],
+    [49, "invalid workspace import path", 0, 8],
+  ]) {
+    const [diagnostic] = replies[i].params.diagnostics;
+    assert.equal(diagnostic.message, message);
+    assert.deepEqual(diagnostic.range.start, {line, character});
+  }
+  const [problem] = replies[36].result.diagnostics;
+  assert.equal(problem.file, "file:///home/src/main.watt");
+  assert.equal(problem.message, "lib/math.watt: duplicate macro near byte 35");
+  assert.equal(problem.span.start, 10);
   assert.equal(replies.at(-1).error.code, -32600);
   assert.match((await cmd(frame(requests[2]))).output, /document not open/);
   assert.ok((await cmd(frame(requests.at(-1)))).error);
@@ -4304,6 +4323,32 @@ test("lsp replays framed messages without persisting documents", async () => {
   const saved = await snapshot(env.DB, owner);
   const linked = parse(await cmd(requests.map(frame).join(""), 2));
   assert.equal(linked[36].result.diagnostics[0].code, "INVALID_SOURCE");
+  // Replay the same saved workspace in the native reference. Only editor
+  // URIs change. Never normalize messages, offsets or generated identifiers.
+  const root = mkdtempSync(resolve(tmpdir(), "studio-lsp-"));
+  try {
+    const prefix = pathToFileURL(root + "/").href;
+    const input = structuredClone(requests);
+    for (const request of input) {
+      const doc = request.params?.textDocument;
+      if (!doc?.uri.startsWith("file:///home/")) continue;
+      const name = doc.uri.slice("file:///home/".length);
+      assert.ok(name.split("/").every(part => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part)));
+      doc.uri = prefix + name;
+      if (doc.text !== undefined) {
+        const path = resolve(root, name);
+        mkdirSync(dirname(path), {recursive: true});
+        writeFileSync(path, doc.text);
+      }
+    }
+    const wire = execFileSync(resolve(process.env.WATT || "target/debug/watt"), ["lsp"], {
+      cwd: root, input: input.map(frame).join(""), encoding: "utf8",
+    });
+    const native = parse({output: wire});
+    assert.deepEqual(linked, JSON.parse(JSON.stringify(native).replaceAll(prefix, "file:///home/")));
+  } finally {
+    rmSync(root, {recursive: true, force: true});
+  }
   assert.deepEqual(linked[38].result.diagnostics, []);
   assert.deepEqual(await snapshot(env.DB, owner), saved);
 });

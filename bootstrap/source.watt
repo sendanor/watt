@@ -1657,6 +1657,9 @@
   (global $failure (mut i32) (i32.const 0))
   (data (i32.const 60420) "checked-query\00")
   (data (i32.const 60440) "INVALID_SOURCE\00")
+  (global $unknown_operator (mut i32) (i32.const 0))
+  (data (i32.const 63100) "unknown operator\0a\00")
+  (data (i32.const 63130) "unknown operator or unexpected token near byte \00")
   (data (i32.const 60460) ": compiler: invalid or unsupported source near byte \00")
   (global $query (mut i32) (i32.const 0))
   (global $filter (mut i32) (i32.const 0))
@@ -2426,6 +2429,7 @@
     (call $put (i32.const 56120)))
 
   (data (i32.const 62200) "\0avia import-source #\00")
+  (global $import_message_size (mut i32) (i32.const 0))
   (global $failed_import (mut i32) (i32.const 0))
 
   ;; The host follows the dependency list in source order. Resolve its
@@ -2462,12 +2466,17 @@
         (local.set $scale (i32.mul (local.get $scale) (i32.const 10)))
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
         (br $digits)))
-    (if (global.get $rejected_input) (then (return (local.get $value))))
     (local.set $size (call $length (i32.const 62200)))
     (if (i32.ge_u (i32.sub (local.get $p) (global.get $failure)) (local.get $size))
       (then
         (if (call $equal (i32.sub (local.get $p) (local.get $size)) (i32.const 62200) (local.get $size))
-          (then (return (call $import_position (local.get $value)))))))
+          (then
+            ;; Dependency preparation can fail before the compiler runs.
+            ;; The suffix names an edge, never a byte offset. Keep this
+            ;; private routing data out of the rendered diagnostic.
+            (global.set $import_message_size (i32.sub (i32.sub (local.get $p) (local.get $size)) (global.get $failure)))
+            (return (call $import_position (local.get $value)))))))
+    (if (global.get $rejected_input) (then (return (local.get $value))))
     (local.set $size (call $length (i32.const 60460)))
     (local.set $p (i32.sub (local.get $p) (local.get $size)))
     (if (i32.lt_s (local.get $p) (global.get $failure)) (then (return (i32.const 0))))
@@ -2482,6 +2491,11 @@
         (if (i32.and (i32.ne (local.get $digit) (i32.const 32)) (i32.ne (local.get $digit) (i32.const 10)))
           (then (return (i32.const 0))))))
     (if (i32.eqz (call $equal (local.get $p) (global.get $path) (local.get $size))) (then (return (i32.const 0))))
+    ;; Only classify a direct error on this file. For a linked failure
+    ;; the entry offset refers to an import, not the bad instruction.
+    (local.set $size (call $length (i32.const 63100)))
+    (if (i32.eq (i32.sub (local.get $p) (global.get $failure)) (local.get $size))
+      (then (global.set $unknown_operator (call $equal (global.get $failure) (i32.const 63100) (local.get $size)))))
     (local.get $value))
 
   ;; Input has already passed UTF-8 validation. Never read beyond EOF.
@@ -2516,7 +2530,12 @@
           (br_if $next (call $continuation (local.get $q))))))
     (global.set $related_definition (global.get $mapped_definition))
     (call $diagnostic (i32.const 60440))
-    (call $escaped (global.get $failure) (local.get $n))
+    (if (global.get $import_message_size) (then (local.set $n (global.get $import_message_size))))
+    (if (global.get $unknown_operator)
+      (then
+        (call $put (i32.const 63130))
+        (call $number (i32.sub (local.get $p) (global.get $input))))
+      (else (call $escaped (global.get $failure) (local.get $n))))
     (call $diagnostic_end (local.get $line) (local.get $p) (i32.sub (local.get $q) (local.get $p))))
 
   ;; Build the shared doc, lint, query and REPL snapshot. Hash only the

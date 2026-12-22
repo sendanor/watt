@@ -185,9 +185,13 @@ pub(crate) fn editor_snapshot(
             .map_err(|e| expansion.annotate(e))
             .context(source::Typed)?,
         result => {
-            let (_, wasm) = result
-                .map_err(|e| expansion.annotate(e))
-                .with_context(|| entry.display().to_string())?;
+            let result = result.map_err(|e| expansion.annotate(e));
+            // LSP responses already identify the document by URI.
+            let (_, wasm) = if buffers.is_some() {
+                result?
+            } else {
+                result.with_context(|| entry.display().to_string())?
+            };
             validate(&wasm)?;
             Build {
                 code_sha256: format!("{:x}", linker.code_hash.finalize()),
@@ -313,20 +317,69 @@ fn input(
     }
 }
 
+// Keep editor diagnostics independent of absolute paths and OS messages.
+// The normal linker still carries its detailed chain for command-line builds.
+#[derive(Debug)]
+pub(crate) struct EditorImport(String);
+
+impl std::fmt::Display for EditorImport {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
 impl Linker<'_> {
+    // Resolve only within the configured workspace. Check traversal before
+    // probing the filesystem, then verify the canonical path for symlinks.
+    fn editor_path(&self, parent: &Path, module: &str) -> Result<PathBuf> {
+        let invalid = || anyhow::Error::msg(EditorImport("invalid workspace import path".into()));
+        let mut relative = parent.strip_prefix(&self.root)?.to_owned();
+        for part in module.split('/') {
+            match part {
+                "." => continue,
+                ".." if relative.pop() => continue,
+                "" | ".." => return Err(invalid()),
+                name if name.contains([':', '\\']) => return Err(invalid()),
+                name => relative.push(name),
+            }
+        }
+        let missing = || {
+            anyhow::Error::msg(EditorImport(format!(
+                "source unavailable: {}",
+                relative.display()
+            )))
+        };
+        let file = parent.join(module).canonicalize().map_err(|_| missing())?;
+        if !file.starts_with(&self.root) {
+            return Err(invalid());
+        }
+        if !file.is_file() {
+            return Err(missing());
+        }
+        Ok(file)
+    }
+
     fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
-        ensure!(
-            Path::new(module).is_relative() && !module.contains([':', '\\']),
-            "expected a relative local source path"
-        );
-        let file = path
-            .parent()
-            .context("missing parent")?
-            .join(module)
-            .canonicalize()?;
-        ensure!(file.starts_with(&self.root), "source escapes workspace");
-        ensure!(file.is_file(), "source is not a regular file");
+        let parent = path.parent().context("missing parent")?;
+        let file = if self.buffers.is_some() {
+            self.editor_path(parent, module)?
+        } else {
+            ensure!(
+                Path::new(module).is_relative() && !module.contains([':', '\\']),
+                "expected a relative local source path"
+            );
+            let file = parent.join(module).canonicalize()?;
+            ensure!(file.starts_with(&self.root), "source escapes workspace");
+            ensure!(file.is_file(), "source is not a regular file");
+            file
+        };
         if self.stack.contains(&file) {
+            if self.buffers.is_some() {
+                let name = file.strip_prefix(&self.root)?.display();
+                return Err(anyhow::Error::msg(EditorImport(format!(
+                    "import cycle: {name}"
+                ))));
+            }
             let chain = self
                 .stack
                 .iter()
@@ -338,7 +391,19 @@ impl Linker<'_> {
         if !self.libraries.contains_key(&file) {
             ensure!(self.stack.len() < 64, "source import depth exceeds 64");
             self.stack.push(file.clone());
-            let (exports, _) = self.compile(&file, false, None)?;
+            let result = self.compile(&file, false, None);
+            let (exports, _) = if self.buffers.is_some() {
+                let name = file.strip_prefix(&self.root)?.display();
+                result.map_err(|error| {
+                    if error.is::<EditorImport>() {
+                        return error;
+                    }
+                    let message = format!("{name}: {}", error.root_cause());
+                    error.context(EditorImport(message))
+                })?
+            } else {
+                result?
+            };
             self.stack.pop();
             self.libraries.insert(file.clone(), exports);
         }

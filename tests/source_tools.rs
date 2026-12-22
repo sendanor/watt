@@ -390,6 +390,41 @@ fn lsp(p: &Project, messages: Vec<Value>) -> Vec<Value> {
 }
 
 #[test]
+fn editor_imports_keep_host_paths_out_of_diagnostics() {
+    let p = Project::new("editor-imports");
+    let other = Project::new("editor-outside");
+    p.put("main.watt", MAIN);
+    p.put("folder.watt/inside.watt", MAIN);
+    p.put("lib.watt", "(module (func (export \"existing\")))");
+    other.put("outside.watt", MAIN);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(other.0.join("outside.watt"), p.0.join("link.watt")).unwrap();
+    let uri = format!("file://{}", p.0.join("main.watt").display());
+    for (name, reason) in [
+        ("./folder.watt", "source unavailable: folder.watt"),
+        ("./lib.watt", "missing function export"),
+        ("../outside.watt", "invalid workspace import path"),
+        ("bad:name.watt", "invalid workspace import path"),
+        #[cfg(unix)]
+        ("link.watt", "invalid workspace import path"),
+    ] {
+        let text = format!(r#"(module (import-source "{name}" "missing" (func $f)))"#);
+        let replies = lsp(
+            &p,
+            vec![json!({"method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":uri,"text":text,"version":1}
+            }})],
+        );
+        let diagnostic = &replies[0]["params"]["diagnostics"][0];
+        let message = diagnostic["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains(p.0.to_str().unwrap()), "{message}");
+        assert!(!message.contains(other.0.to_str().unwrap()), "{message}");
+        assert_eq!(diagnostic["range"]["start"]["character"], 8);
+    }
+}
+
+#[test]
 fn editor_uses_unsaved_text_and_utf16_locations() {
     let p = Project::new("editor");
     p.put("a.watt", MAIN);

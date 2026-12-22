@@ -185,10 +185,20 @@ impl Scope {
         let mut queue = std::collections::VecDeque::from([(self.path.clone(), edges, None)]);
         while let Some((parent, names, origin)) = queue.pop_front() {
             for (i, name) in names.iter().enumerate() {
-                let Some(path) = relative(&parent, name) else {
-                    continue;
+                let via = origin.unwrap_or(i + 1);
+                let reject = |reason: &str| {
+                    (
+                        "rejected-query",
+                        format!("{reason}\nvia import-source #{via}"),
+                    )
                 };
-                if path == self.path || files.contains_key(&path) {
+                let Some(path) = relative(&parent, name) else {
+                    return Ok(reject("invalid workspace import path"));
+                };
+                if path == self.path || path == parent {
+                    return Ok(reject(&format!("import cycle: {path}")));
+                }
+                if files.contains_key(&path) {
                     continue;
                 }
                 let open = docs.and_then(|documents| documents.get(&format!("{HOME}{path}")));
@@ -198,12 +208,11 @@ impl Scope {
                         .filter(|_| backed)
                         .map(Vec::as_slice)
                 }) else {
-                    continue;
+                    return Ok(reject(&format!("source unavailable: {path}")));
                 };
                 (files.len() < 63)
                     .then_some(())
                     .ok_or(fault("query source limit exceeded"))?;
-                let via = origin.unwrap_or(i + 1);
                 // Only expose this dependency to its preparation pass.
                 let entry = std::mem::replace(&mut self.path, path.clone());
                 let original = std::mem::replace(&mut self.text, text.to_vec());
@@ -533,6 +542,16 @@ pub(super) fn serve(
                         Ok(mut view) if op == 8 => {
                             if selector.is_none() {
                                 view["file"] = json!(uri);
+                            }
+                            // The disk path is an internal lookup key. The editor
+                            // identifies the entry by its original URI.
+                            let items = view["diagnostics"]
+                                .as_array_mut()
+                                .ok_or(fault("missing diagnostics"))?;
+                            for item in items {
+                                if item["file"] == scope.path {
+                                    item["file"] = json!(uri);
+                                }
                             }
                             result(view)
                         }

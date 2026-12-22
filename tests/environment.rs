@@ -3988,29 +3988,47 @@ fn shared_lsp_session_is_ephemeral() {
         })
         .collect::<Vec<_>>();
     assert_eq!(out.len(), native.len(), "{out:?}");
-    // Compare new responses by default. Keep the known differences narrow
-    // so a wording difference cannot hide a changed range or error code.
+    // The diskless overlay cannot reopen a closed dependency. Compare the
+    // complete saved session below, including that response.
     for (i, (actual, expected)) in out.iter().zip(&native).enumerate() {
-        let mut expected = expected.clone();
-        let pointer = match i {
-            27 | 29 => "/params/diagnostics/0/message",
-            // Linkers still describe import failures differently.
-            42 | 43 => "/params/diagnostics",
-            // After close the native session falls back to the saved
-            // library. Compare that reply with the saved disk run below.
-            36 | 38 => "/result/diagnostics",
-            _ => {
-                assert_eq!(actual, &expected, "reply {i}");
-                continue;
-            }
-        };
-        let value = actual.pointer(pointer).unwrap();
-        if pointer.ends_with("/message") {
-            assert!(value.as_str().is_some_and(|s| !s.is_empty()));
+        if i != 38 {
+            assert_eq!(actual, expected, "reply {i}");
         }
-        *expected.pointer_mut(pointer).unwrap() = value.clone();
-        assert_eq!(actual, &expected, "reply {i}");
     }
+    for (i, message, line, character) in [
+        (
+            27,
+            "unknown operator or unexpected token near byte 43",
+            0,
+            43,
+        ),
+        (
+            29,
+            "unknown operator or unexpected token near byte 61",
+            0,
+            61,
+        ),
+        (42, "invalid workspace import path", 0, 8),
+        (43, "import cycle: cycle.watt", 0, 8),
+        (46, "source unavailable: missing.watt", 2, 2),
+        (47, "import cycle: cycle.watt", 0, 8),
+        (48, "invalid workspace import path", 0, 8),
+        (49, "invalid workspace import path", 0, 8),
+    ] {
+        let diagnostic = &out[i]["params"]["diagnostics"][0];
+        assert_eq!(diagnostic["message"], message, "reply {i}");
+        assert_eq!(
+            diagnostic["range"]["start"],
+            serde_json::json!({ "line": line, "character": character })
+        );
+    }
+    let import = &out[36]["result"]["diagnostics"][0];
+    assert_eq!(import["file"], "file:///home/src/main.watt");
+    assert_eq!(
+        import["message"],
+        "lib/math.watt: duplicate macro near byte 35"
+    );
+    assert_eq!(import["span"]["start"], 10);
     for i in [32, 37, 39, 40] {
         assert_eq!(out[i]["params"]["diagnostics"], serde_json::json!([]));
     }
@@ -4106,7 +4124,10 @@ fn shared_lsp_session_is_ephemeral() {
         linked[36]["result"]["diagnostics"][0]["code"],
         "INVALID_SOURCE"
     );
-    assert_eq!(linked[38], native[38]);
+    for (i, (actual, expected)) in linked.iter().zip(&native).enumerate() {
+        assert_eq!(actual, expected, "saved reply {i}");
+    }
+    assert_eq!(linked.len(), native.len());
     assert_eq!(linked[38]["result"]["diagnostics"], serde_json::json!([]));
     assert_eq!(p.read("dev"), saved);
 

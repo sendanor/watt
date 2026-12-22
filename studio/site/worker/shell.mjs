@@ -663,7 +663,7 @@ export async function shell(env, owner, body, modules) {
         result.output = run.output;
         if (run.writes.has(path)) {
           const bytes = run.writes.get(path);
-          requireInput(bytes.length <= maxSourceBytes, "Formatted source exceeds 256 KiB.");
+          requireInput(bytes.length <= maxSourceBytes, `Formatted source exceeds ${maxSourceBytes / 1024} KiB.`);
           files[path] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
           validateText(files[path]);
           result.open = path;

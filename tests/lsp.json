@@ -46,6 +46,12 @@
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/cycle.watt","text":"(module (import-source \"cycle.watt\" \"next\" (func $f (param i32) (result i32))) (export \"next\" (func $f)))","version":1}}},
   {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:lint","text":"(module (func (result i32) (local $unused i32) (block (result i32) i32.const 5 i32.const 0 i32.add)))","version":1}}},
   {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:lint","version":2},"contentChanges":[{"text":"(module (func (result i32) i32.const 5))"}]}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/second.watt","text":"(module\n  (import-source \"library.watt\" \"inc\" (func $a (param i32) (result i32)))\n  (import-source \"missing.watt\" \"no\" (func $b)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/nested.watt","text":"(module (import-source \"cycle.watt\" \"next\" (func $n)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/absolute.watt","text":"(module (import-source \"/foreign.watt\" \"f\" (func $f)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///home/device.watt","text":"(module (import-source \"C:unsafe.watt\" \"f\" (func $f)))","version":1}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:selection","text":"(module\n  ;; Keep this comment and the following spacing.\n  (func (export \"main\") (result i32)\n    (i32.add (i32.const 1) (i32.const 2))))\n\n;; @copyright 2026 Sendanor <info@sendanor.fi>\n;; @license MIT\n","version":1}}},
+  {"id":39,"method":"watt/query","params":{"textDocument":{"uri":"untitled:selection"},"select":"(select (export \"main\") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))"}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

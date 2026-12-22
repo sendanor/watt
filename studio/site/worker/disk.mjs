@@ -31,11 +31,13 @@ function check(ok, message) {
   if (!ok) throw new DiskError(message);
 }
 export const maxDiskBytes = 768 * 1024;
-export const maxSourceBytes = 256 * 1024;
+// Leave editing room for the bundled source tool. The workspace and
+// request limits still apply independently to the serialized data.
+export const maxSourceBytes = 320 * 1024;
 export function validateText(source) {
   check(
     typeof source === "string" && !source.includes("\0") && new TextEncoder().encode(source).length <= maxSourceBytes,
-    "Use up to 256 KiB of text.",
+    `Use up to ${maxSourceBytes / 1024} KiB of text.`,
   );
 }
 export function pathOf(path, dir = false) {
