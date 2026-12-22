@@ -608,12 +608,31 @@ fn execute(
     }
     // Bound the wall clock by the host allowance, never by guest arguments.
     let _cancel = deadline(&mut store, timeout)?;
-    let instance = linker.instantiate(&mut store, &module)?;
+    // Translate the trap at the store that exhausted its own allowance.
+    // The outer shell sees an ordinary diagnostic, so its larger grant
+    // cannot replace the nested compiler's setting or amount.
+    let budget_error = |error: anyhow::Error| {
+        if matches!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(wasmtime::Trap::OutOfFuel)
+        ) {
+            let key = if compiler {
+                "WATT_COMPILER_FUEL"
+            } else {
+                "WATT_COMMAND_FUEL"
+            };
+            anyhow::anyhow!(
+                "all fuel consumed by WebAssembly (fuel limit {fuel}, set {key} on the host)"
+            )
+        } else {
+            error
+        }
+    };
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(budget_error)?;
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-    // TODO(QA): Report the active fuel allowance and the host setting for the
-    // exhausted store. A nested compiler uses WATT_COMPILER_FUEL even when
-    // the outer shell and a direct WASI invocation use WATT_COMMAND_FUEL.
-    let status = match start.call(&mut store, ()) {
+    let status = match start.call(&mut store, ()).map_err(budget_error) {
         Ok(()) => 0,
         Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),
         Err(error) => match error.downcast_ref::<I32Exit>() {

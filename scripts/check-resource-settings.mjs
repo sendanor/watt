@@ -75,7 +75,7 @@ function checkCompilers() {
   const readDisk = () => run(["disk", "cat", "qa.disk", "result.wasm"])
   for (const flags of [[], ["--compiler", "other.wasm"]]) {
     const args = [...shell, ...flags, ...guestBuild]
-    run(args, low, fuel)
+    run(args, low, /fuel limit 1, set WATT_COMPILER_FUEL/)
     assert.deepEqual(readDisk(), previous)
     run(args, { WATT_COMPILER_FUEL: "500000000" })
     assert.deepEqual(readDisk(), next)

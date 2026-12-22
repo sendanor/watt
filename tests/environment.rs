@@ -500,7 +500,12 @@ fn command_and_compiler_budgets_are_host_owned() {
     p.put("case.wasm", "original");
     let low = [("WATT_COMPILER_FUEL", "1")];
     for args in [&build[..], &["test", "case.watt"], &nested] {
-        assert!(invoke(args, &low, 2).contains("fuel"));
+        let error = invoke(args, &low, 2);
+        assert!(
+            error.contains("fuel limit 1, set WATT_COMPILER_FUEL"),
+            "{error}"
+        );
+        assert!(!error.contains("WATT_COMMAND_FUEL"), "{error}");
     }
     assert_eq!(p.read("case.wasm"), b"original");
     for (key, value) in [
@@ -518,7 +523,12 @@ fn command_and_compiler_budgets_are_host_owned() {
         ("WATT_COMPILER_FUEL", "700000000"),
         ("WATT_COMPILER_TIMEOUT_MS", "60000"),
     ];
-    assert!(invoke(&command, &overrides, 2).contains("fuel"));
+    let error = invoke(&command, &overrides, 2);
+    assert!(
+        error.contains("fuel limit 1, set WATT_COMMAND_FUEL"),
+        "{error}"
+    );
+    assert!(!error.contains("WATT_COMPILER_FUEL"), "{error}");
     invoke(&build, &overrides, 0);
     let expected = p.read("case.wasm");
     invoke(&command, &low, 0);

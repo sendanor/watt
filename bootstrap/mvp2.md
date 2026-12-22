@@ -327,6 +327,8 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 
 A module whose minimum memory or table size exceeds the configured allowance cannot start. A later guest growth request beyond the allowance fails with the normal Wasm growth result.
 
+On fuel exhaustion, the diagnostic gives the exhausted store's effective limit and the host setting that controls it. A compiler launched inside WATTLE reports `WATT_COMPILER_FUEL` even if it inherited its limit from `WATT_COMMAND_FUEL`. Running the same file directly with `run --wasi` uses the command setting.
+
 For example, `WATT_COMPILER_FUEL=750000000 watt build main.watt -o main.wasm` grants the typed compiler more instructions. A nested compiler runs inside a shell with its own deadline. Set the command timeout as well if a long-running shell needs more time. Pure exports and individual test invocations keep their separate execution limits. Zero, signs, whitespace and values outside the unsigned 64-bit range are errors. No value disables metering.
 
 
