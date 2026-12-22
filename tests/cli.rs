@@ -1040,8 +1040,8 @@ fn typed_production_build_still_checks_case_identity() {
 #[test]
 fn typed_build_propagates_resource_limits_without_truncating_output() {
     let p = Project::new("types-limits");
-    // Long common prefixes make duplicate-name checks expensive enough to
-    // exhaust command fuel while the file remains inside the source quota.
+    // The full namespace fits after the lookup optimization. Exercise a
+    // real fuel failure explicitly instead of depending on a slow compiler.
     let mut source = String::from("(module (alias $I i32)");
     for i in 0..4096 {
         source.push_str(&format!("(func $function{i:04})"));
@@ -1049,9 +1049,26 @@ fn typed_build_propagates_resource_limits_without_truncating_output() {
     source.push(')');
     p.put("large.watt", &source);
     p.put("keep.wasm", "original");
-    let log = p.cli(&["build", "large.watt", "-o", "keep.wasm"], 2);
+    let build = |fuel: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["build", "large.watt", "-o", "keep.wasm"])
+            .env("WATT_COMPILER_FUEL", fuel)
+            .output()
+            .unwrap()
+    };
+    let failed = build("1000000");
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(2), "{log}");
     assert!(log.contains("fuel"), "{log}");
     assert_eq!(p.read("keep.wasm"), b"original");
+    let accepted = build("500000000");
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(p.read("keep.wasm").starts_with(b"\0asm"));
 }
 
 #[test]
