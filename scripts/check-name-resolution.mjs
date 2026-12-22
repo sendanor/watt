@@ -305,6 +305,59 @@ function exerciseNamedCases() {
   console.log("PASS named cases, exhausted fuel and first excess case preserve previous outputs")
 }
 
+// Keep the source small enough to isolate the export table from fuel limits.
+function exerciseCaseGrant() {
+  const limit = 4096
+  const settings = { WATT_TEST_CASES: String(limit) }
+  const test = i => `(test $t${i} (args ${i}) (expect ${i}))`
+  const header = ";; @copyright 2026 Sendanor <info@sendanor.fi>\n;; @license MIT\n" +
+    '(module (distinct $T i32) (func $id (export "id") (param i32) (result i32)\n'
+  const prefix = header + Array.from({ length: limit }, (_, i) => test(i)).join("\n") + "\n"
+  const load = body => {
+    writeFileSync(join(work, "grant.watt"), prefix + body + "))\n")
+    run("disk", "put", "qa.disk", "grant.watt", "grant.watt")
+  }
+  const cli = ["build", "grant.watt", "-o", "grant.wasm"]
+  const emit = ["test", "--emit-wasm", "grant.watt", "-o", "checks.wasm"]
+  const direct = ["run", "--wasi", "--root", ".", "compiler.wasm", "--", ...emit,
+    "--module", "target.wasm", "--cases", "checks.json"]
+  const guest = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", ...emit]
+  const read = path => readFileSync(join(work, path))
+  const diskSuite = () => run("disk", "cat", "qa.disk", "checks.wasm")
+  load("local.get 0")
+  for (const args of [cli, direct, guest]) invoke(args, settings)
+  const production = read("grant.wasm")
+  const suite = read("checks.wasm")
+  const metadata = read("checks.json")
+  assert.deepEqual(read("target.wasm"), production)
+  assert.deepEqual(diskSuite(), suite)
+  const target = new WebAssembly.Instance(new WebAssembly.Module(production)).exports
+  const checks = new WebAssembly.Instance(new WebAssembly.Module(suite), { target }).exports
+  const cases = JSON.parse(metadata)
+  assert.equal(cases.length, limit)
+  assert.equal(Object.keys(checks).length, limit)
+  for (const [i, entry] of cases.entries()) {
+    const id = "test_id@t" + i
+    assert.equal(entry.id, id)
+    assert.equal(entry.export, id)
+    assert.equal(checks[id](), 1, id)
+  }
+
+  // A changed result makes any accidental replacement observable.
+  load(test(limit) + "\ni32.const 0")
+  for (const args of [cli, direct, guest]) {
+    const error = invoke(args, settings, 2)
+    assert.ok(error.includes("grant.watt"), error)
+    assert.ok(error.includes(`4097 cases (limit 4096) near byte ${Buffer.byteLength(prefix)}`), error)
+  }
+  assert.deepEqual(read("grant.wasm"), production)
+  assert.deepEqual(read("target.wasm"), production)
+  assert.deepEqual(read("checks.wasm"), suite)
+  assert.deepEqual(read("checks.json"), metadata)
+  assert.deepEqual(diskSuite(), suite)
+  console.log("PASS configured case limit, 4096 named tests and first excess case on all three paths")
+}
+
 try {
   prepare()
   for (const kind of ["func", "global"]) {
@@ -314,6 +367,7 @@ try {
   exerciseMixed()
   exerciseLocations()
   exerciseNamedCases()
+  exerciseCaseGrant()
   if (failures.length) {
     console.error("Failed cases:", failures.join(", "))
     process.exitCode = 1

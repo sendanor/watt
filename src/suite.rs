@@ -1,6 +1,9 @@
 pub mod command;
 pub mod generate;
 // A suite exports one function per test. The compiler has 4096 name slots.
+// TODO: Allow larger host grants by growing the compiler's export table
+// within its memory budget. Keep the runner and Studio in sync and reject
+// an undersized table before replacing any artifacts.
 pub fn case_limit() -> Result<usize> {
     let n = crate::host::allowance("WATT_TEST_CASES", 1024)?;
     ensure!(
