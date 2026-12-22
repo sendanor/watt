@@ -87,6 +87,10 @@
   {"id":57,"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:coordinates","version":3},"contentChanges":[{"text":true},{"text":"("}]}},
   {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:coordinates","version":3},"contentChanges":[{"text":"("},{"range":null,"text":"(module (func $winner))"}]}},
   {"id":58,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:coordinates"}}},
+  {"method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:axis","text":"(module (distinct $X i32) (distinct $Y i32) (func $axis (param $X $Y))\r\n(func (;🛰;) (call $axis (wrap $X (i32.const 1)) (wrap $X (i32.const 2)))))","version":1}}},
+  {"id":59,"method":"watt/query","params":{"textDocument":{"uri":"untitled:axis"}}},
+  {"method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:axis","version":2},"contentChanges":[{"text":"(module (distinct $X i32) (distinct $Y i32) (func $axis (param $X $Y))\r\n(func (;🛰;) (call $axis (wrap $X (i32.const 1)) (wrap $Y (i32.const 2)))))"}]}},
+  {"method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:axis"}}},
   {"id":10,"method":"shutdown"},
   {"id":11,"method":"initialize"},
   {"method":"exit"}

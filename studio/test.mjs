@@ -4383,11 +4383,14 @@ test("lsp replays framed messages without persisting documents", async () => {
     [47, "import cycle: cycle.watt", 0, 8],
     [48, "invalid workspace import path", 0, 8],
     [49, "invalid workspace import path", 0, 8],
+    [87, "TYPE_MISMATCH: buffer.watt: compiler: $axis argument 2 expected $Y, got $X near byte 124", 1, 50],
   ]) {
     const [diagnostic] = replies[i].params.diagnostics;
     assert.equal(diagnostic.message, message);
     assert.deepEqual(diagnostic.range.start, {line, character});
   }
+  assert.equal(replies[88].result.diagnostics[0].span.start, 124);
+  assert.deepEqual(replies[89].params.diagnostics, []);
   for (const i of [55, 57]) assert.equal(replies[i].error.message, "stale document version");
   assert.equal(replies[59].error.message, "expected a full document");
   assert.equal(replies[58].result[0].name, "two");

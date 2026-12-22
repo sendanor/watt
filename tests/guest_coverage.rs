@@ -1405,12 +1405,29 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert!(String::from_utf8_lossy(&filled).contains("@returns {i32} Triple"));
             fs::write(&file, ";; λ\n(module)")?;
             for message in [
+                "TYPE_MISMATCH: example: compiler: $axis argument 2 expected $Y, got $X near byte 6",
+                "example: compiler: unknown function $f near byte 6",
+                "example: compiler: unknown global $g near byte 6",
+                "example: compiler: test requires an exported function $f near byte 6",
+                "example: WATT_TEST_CASES: test limit, need at least 2 cases (limit 1) near byte 6",
                 "example: compiler: read needs at least 983040 source bytes (limit 983039) near byte 6",
                 "example: compiler: scan needs at least 131070 tokens (limit 131069) near byte 6",
             ] {
                 let report = run(&["checked-query", "example", message], "", 0)?;
                 let view: serde_json::Value = serde_json::from_slice(&report)?;
                 assert_eq!(view["diagnostics"][0]["span"]["start"], 6);
+            }
+            for message in [
+                "other example: compiler: unknown function $x near byte 6",
+                "TYPE_MISMATCH: other: compiler: example: compiler: error near byte 6",
+                "example: compiler: unknown function $x near byte 6\nother: compiler: error near byte 9",
+                "example: unrelated near byte 6",
+                "example: compiler: unrelated 6",
+                "X near byte 6",
+            ] {
+                let report = run(&["checked-query", "example", message], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                assert_eq!(view["diagnostics"][0]["span"]["start"], 0, "{message}");
             }
             let marker = ": compiler: invalid or unsupported source near byte ";
             run(&["checked-query", "example"], "", 2)?;

@@ -4596,6 +4596,7 @@ fn shared_lsp_session_is_ephemeral() {
         (47, "import cycle: cycle.watt", 0, 8),
         (48, "invalid workspace import path", 0, 8),
         (49, "invalid workspace import path", 0, 8),
+        (87, "TYPE_MISMATCH: buffer.watt: compiler: $axis argument 2 expected $Y, got $X near byte 124", 1, 50),
     ] {
         let diagnostic = &out[i]["params"]["diagnostics"][0];
         assert_eq!(diagnostic["message"], message, "reply {i}");
@@ -4604,6 +4605,8 @@ fn shared_lsp_session_is_ephemeral() {
             serde_json::json!({ "line": line, "character": character })
         );
     }
+    assert_eq!(out[88]["result"]["diagnostics"][0]["span"]["start"], 124);
+    assert_eq!(out[89]["params"]["diagnostics"], serde_json::json!([]));
     for i in [55, 57] {
         assert_eq!(out[i]["error"]["message"], "stale document version");
     }

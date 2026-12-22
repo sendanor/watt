@@ -243,7 +243,9 @@ Send `textDocument/hover` with a zero-based line and UTF-16 character position. 
 
 An unknown instruction in a macro highlights the original call and links to the definition. Import failures highlight the entry document's failing `import-source` form, even when a nested dependency failed. The message names the workspace-relative dependency. The query diagnostic's `file` is the editor URI.
 
-When a macro name is defined twice, the diagnostic points to the second identifier. Its message gives the UTF-8 byte offset. Use the UTF-16 range supplied by the language server to highlight the error in an editor.
+For a direct call with a mismatched argument, the editor highlights the instruction that produced the value. The message names the argument and both types. The byte offset in `watt/query` counts UTF-8 bytes from the start of the document. Use the zero-based UTF-16 range from `textDocument/publishDiagnostics` for the editor selection, especially after non-ASCII text.
+
+When a macro name is defined twice, the diagnostic points to the second identifier.
 
 ### Native language server
 
