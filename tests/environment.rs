@@ -4890,3 +4890,96 @@ fn lint_reports_omissions_and_respects_the_host_budget() {
         }
     }
 }
+
+#[test]
+fn lint_budget_preserves_external_report_order() {
+    let p = workspace("external-budget", false);
+    for (file, description, bad, body) in [
+        ("impl.watt", "First", "wrong1", "local.get $x"),
+        ("stub.watt", "Second", "wrong2", ""),
+    ] {
+        let src = format!(
+            "(module $sample\n  ;; {description}\n  ;; @param {bad} Unknown parameter.\n  (func $id (param $x i32) (result i32) {body}))"
+        );
+        p.put(file, &src);
+        put(&p, file, &src);
+    }
+    let run = |guest: bool, limit: usize, json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .env("WATT_LINT_DIAGNOSTICS", limit.to_string());
+        if guest {
+            cmd.args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"]);
+        }
+        cmd.args(["lint", "impl.watt", "--external", "stub.watt", "--strict"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        let log = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        log
+    };
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    let full = parse(&run(false, 3, true));
+    let diagnostics = full["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(diagnostics[0]["file"], "impl.watt");
+    assert_eq!(diagnostics[1]["code"], "DOC_CONFLICT");
+    assert_eq!(diagnostics[2]["file"], "stub.watt");
+    assert_eq!(parse(&run(true, 3, true)), full);
+    for limit in [1, 2] {
+        let expected = run(false, limit, false);
+        assert!(expected.contains("wrong1") && !expected.contains("wrong2"));
+        assert_eq!(expected.contains("DOC_CONFLICT"), limit == 2);
+        for guest in [false, true] {
+            let report = parse(&run(guest, limit, true));
+            assert_eq!(report["omitted"], 3 - limit);
+            assert_eq!(
+                report["diagnostics"].as_array().unwrap(),
+                &diagnostics[..limit]
+            );
+        }
+        assert_eq!(run(true, limit, false), expected);
+    }
+}
+
+#[test]
+fn lint_grant_only_applies_to_a_mutable_i32_export() {
+    let p = Project::new("lint-global");
+    for (ty, initial, check) in [
+        (
+            "(mut i32)",
+            "i32.const 5",
+            "global.get $n i32.const 13 i32.ne",
+        ),
+        ("i32", "i32.const 5", "global.get $n i32.const 5 i32.ne"),
+        (
+            "(mut i64)",
+            "i64.const 7",
+            "global.get $n i64.const 7 i64.ne",
+        ),
+    ] {
+        p.put(
+            "cmd.wat",
+            &format!(
+                r#"(module
+            (memory (export "memory") 1)
+            (global $n (export "watt_lint_diagnostics") {ty} ({initial}))
+            (func (export "_start") {check} if unreachable end))"#
+            ),
+        );
+        p.cli(&["build", "cmd.wat", "-o", "cmd.wasm"], 0);
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_LINT_DIAGNOSTICS", "13")
+            .args(["run", "--wasi", "cmd.wasm", "--", "lint"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{ty}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

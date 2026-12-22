@@ -691,6 +691,8 @@ fn execute(
         }
     }
     if args.first().is_some_and(|arg| arg == "lint") {
+        // TODO: Check for a mutable i32 as for watt_test_cases. A plain WASI
+        // command may accept "lint" and export an unrelated immutable or i64 global.
         if let Some(setting) = instance.get_global(&mut store, "watt_lint_diagnostics") {
             setting.set(&mut store, wasmtime::Val::I32(lint_limit()? as i32))?;
         }

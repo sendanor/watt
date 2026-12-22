@@ -189,6 +189,8 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
 }
 
 pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
+    // TODO: Match this order in source.watt. Charging the external stub
+    // while buffering it can hide an earlier implementation diagnostic.
     // Bound warning display only. Always keep a compiler error visible
     // and compute strict status from the complete analysis in the caller.
     let limit = if lint {
