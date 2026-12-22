@@ -158,7 +158,7 @@ Run `index` to list saved files and digests below the current directory. Use `in
 
 ## Build and host a copy
 
-Start with a registered ChatGPT Sites Vinext Worker checkout at `target/sites/watt-studio` and install the starter dependencies there. Keep its identity helpers and deployment metadata in the private checkout. The [staging script](stage.mjs) overlays this directory's app, Worker and D1 migrations. Use a dedicated checkout because staging replaces files.
+Start with a registered ChatGPT Sites Vinext Worker checkout at `target/sites/watt-studio` and install the starter dependencies there. Keep its identity helpers and deployment metadata in the private checkout. The [staging script](stage.mjs) overlays this directory's app, Worker and D1 migrations. Use a dedicated checkout because staging replaces files. Staging and tests use the executable selected by `WATT` when set. Select a build from the same revision as the bundled sources so the compiler and library agree.
 
 From the WATT repository root, use Node.js 24 and the pinned Rust toolchain with the Wasm target, Clippy, rustfmt and LLVM tools.
 

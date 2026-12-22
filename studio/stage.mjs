@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 if (process.argv.length !== 3) throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT");
 const site = resolve(process.argv[2]);
+const watt = process.env.WATT ? resolve(process.env.WATT) : join(root, "target/debug/watt");
 const manifest = join(site, ".openai/hosting.json");
 const settings = JSON.parse(readFileSync(manifest));
 if (!settings.project_id || settings.static) throw Error("Select a registered Worker checkout");
@@ -21,7 +22,7 @@ for (const [source, name] of [
   ["bootstrap/compiler.watt", "compiler"],
   ["examples/ask.watt", "ask"],
 ]) {
-  execFileSync(join(root, "target/debug/watt"), [
+  execFileSync(watt, [
     "build",
     join(root, source),
     "-o",
@@ -35,7 +36,7 @@ cpSync(
 // The CLI manifest is the only source of public library entries.
 writeFileSync(
   join(site, "public/library.json"),
-  execFileSync(join(root, "target/debug/watt"), ["library", "export"]),
+  execFileSync(watt, ["library", "export"]),
 );
 // Keep the exact byte order and escaping consumed by the WATT guest.
 const catalog = readFileSync(join(site, "public/library.json"), "utf8").trimEnd();

@@ -4792,3 +4792,20 @@ test("duplicate analysis shares only linked functions from the selected snapshot
     [["exact", ["a.watt", "b.watt"]], ["parameterizable", ["leaf.watt", "lib.watt"]]]);
   assert.deepEqual(await act("workspace"), before);
 });
+
+test("private inline tests point to the test and name only the enclosing function", () => {
+  const path = "src/main.watt";
+  const source = '(module\r\n;; µs\r\n(func $rise (result i32) (test $one (args) (expect 1)) i32.const 1))';
+  for (const [text, name] of [[source, " $rise"], [source.replace("$rise ", ""), ""]]) {
+    const offset = Buffer.byteLength(text.slice(0, text.indexOf("(test")));
+    const diagnostic = path + ": compiler: test requires an exported function" + name + " near byte " + offset;
+    assert.throws(() => compile(modules.compiler, { [path]: text }, path),
+      error => error.message.includes(diagnostic) && !error.message.includes("$one"));
+  }
+  const main = '(module (import-source "lib.watt" "value" (func $get (result i32))))';
+  const lib = source.slice(0, -1) + ' (func (export "value") (result i32) i32.const 2))';
+  assert.throws(() => compile(modules.compiler, { [path]: main, "src/lib.watt": lib }, path),
+    /lib\.watt: compiler: test requires an exported function \$rise near byte \d+\n.*main\.watt: compiler:/);
+  const exported = source.slice(0, -1) + ' (export "rise" (func $rise)))';
+  assert(WebAssembly.validate(compile(modules.compiler, { [path]: exported }, path)));
+});
