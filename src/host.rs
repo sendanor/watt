@@ -500,6 +500,11 @@ fn execute(
     // A standalone WASI file with the same name is still a plain command.
     let compiler =
         role == Role::Checker || (role == Role::Child && path == Path::new("compiler.wasm"));
+    // Check the inherited suite setting before the shell starts. Invalid
+    // host configuration is not a trap in the child or its caller.
+    if role == Role::Shell {
+        suite::case_limit()?;
+    }
     let (fuel, timeout) = command_budget(compiler, grant.as_ref())?;
     let engine = cache::engine(true)?;
     let name = path

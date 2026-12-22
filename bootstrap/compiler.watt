@@ -2815,6 +2815,7 @@
           (else
             (if (call $form (local.get $p) (i32.const 5260))
               (then
+                (if (i32.eqz (global.get $owner)) (then (global.set $inline-count (i32.add (global.get $inline-count) (i32.const 1)))))
                 (if (i32.eqz (local.get $tested)) (then (local.set $tested (local.get $p))))
                 (if (global.get $owner)
                   (then
@@ -3160,15 +3161,25 @@
   (data (i32.const 7990) "compiler: WATT_TEST_CASES must be positive near byte \00")
   (data (i32.const 8060) "compiler: test ID table exceeds available memory near byte \00")
 
-  ;; Allocate before report spill. A case needs at least eight 16-byte
-  ;; tokens including its args and expect lists. Bound a large host grant
-  ;; by the scanned input, or by the entire token arena if a second file
-  ;; is still to be linked. Each page holds 512 slots at half occupancy.
-  (func $case-table (local $pages i32) (local $bound i32)
+  (global $inline-count (mut i32) (i32.const 0))
+  (global $pending-tests (mut i32) (i32.const 0))
+  (global $pending-members (mut i32) (i32.const 0))
+
+  ;; Count inline declarations during body validation. External cases
+  ;; are siblings, so skip their arguments and all unrelated tokens.
+  ;; The host grant bounds demand but never forces a larger allocation.
+  (func $case-table (local $pages i32) (local $bound i32) (local $p i32)
     (call $policy-check (global.get $case-limit) (i32.const 7990))
-    (local.set $bound (i32.shr_u
-        (i32.sub (select (i32.const 3145728) (global.get $free) (global.get $extra)) (i32.const 1048576))
-        (i32.const 7)))
+    (local.set $bound (global.get $inline-count))
+    (local.set $p (i32.or (global.get $standalone) (global.get $pending-tests)))
+    (if (local.get $p)
+      (then
+        (loop $count-tests
+          (if (call $kind (local.get $p))
+            (then
+              (local.set $bound (i32.add (local.get $bound) (i32.const 1)))
+              (local.set $p (call $next (local.get $p)))
+              (br $count-tests))))))
     (if (i32.gt_u (local.get $bound) (global.get $case-limit))
       (then (local.set $bound (global.get $case-limit))))
     (if (i32.le_u (local.get $bound) (i32.const 1024))
@@ -3421,7 +3432,7 @@
   ;; A standalone suite owns the function table. Each slot contains the
   ;; original identifier and the number of cases emitted for that target.
   (func $suite-interface (param $root i32) (param $suite-form i32)
-    (local $id i32) (local $p i32) (local $name i32) (local $sig i32)
+    (local $id i32) (local $p i32) (local $name i32)
     (local.set $id (call $first (local.get $root)))
     (call $suite-name (local.get $id))
     (if (global.get $checking)
@@ -3435,10 +3446,19 @@
     (local.set $name (call $one (local.get $p)))
     (call $suite-name (local.get $name))
     (call $require (call $matches (local.get $id) (local.get $name)) (local.get $name))
+    (if (global.get $merging)
+      (then
+        ;; Keep production signatures live until the inline cases have
+        ;; been emitted. Both pointers borrow the scanned external tree.
+        (global.set $pending-tests (call $next (local.get $p)))
+        (global.set $pending-members (call $next (local.get $id)))
+        (return)))
     (global.set $standalone (call $next (local.get $p)))
-    ;; An interface may only add required bindings to an inline suite.
-    (call $require (i32.or (global.get $inline-imports) (call $kind (global.get $standalone))) (local.get $suite-form))
-    (local.set $p (call $next (local.get $id)))
+    (call $require (call $kind (global.get $standalone)) (local.get $suite-form))
+    (call $suite-members (call $next (local.get $id))))
+
+  ;; Bind the interface only after its function table becomes available.
+  (func $suite-members (param $p i32) (local $name i32) (local $sig i32)
     (if (i32.eqz (call $kind (local.get $p))) (then (return)))
     (loop $members
       (call $require (call $form (local.get $p) (i32.const 5020)) (local.get $p))
@@ -3533,8 +3553,16 @@
       (br_if $more (i32.ne (local.get $p) (i32.load offset=4 (local.get $range))))))
 
   ;; Construct a separate suite without adding tests to production code.
-  (func $extract (local $i i32)
+  (func $extract (local $i i32) (local $entry i32) (local $external i32)
     (local.set $i (global.get $entry-index))
+    (if (global.get $extra)
+      (then
+        (local.set $entry (global.get $source))
+        (global.set $merging (i32.const 1))
+        (local.set $external (call $link (global.get $extra) (i32.const 0)))
+        (call $require (global.get $pending-tests) (i32.const 0))
+        (global.set $merging (i32.const 0))
+        (global.set $source (local.get $entry))))
     (call $reset)
     (call $case-table)
     (if (global.get $report)
@@ -3571,8 +3599,10 @@
         (global.set $report-pos (i32.const 0))
         (global.set $report-line (i32.const 1))
         (global.set $report-column (i32.const 1))
-        (drop (call $link (global.get $extra) (i32.const 0)))
-        (call $require (global.get $standalone) (i32.const 0))
+        (global.set $source (local.get $external))
+        (global.set $standalone (global.get $pending-tests))
+        (call $require (i32.or (global.get $inline-imports) (call $kind (global.get $standalone))) (global.get $standalone))
+        (call $suite-members (global.get $pending-members))
         (call $suite-tests))))
 
   ;; The 7..8 MiB gap above the data section holds the module registry,
@@ -3878,7 +3908,9 @@
     (global.set $row (i32.const 1))
     (call $utf8 (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)) (i32.const 0))
     (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (local.get $via)))
-      (then (memory.copy (i32.const 12648448) (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)))))
+      ;; Mirror original source addresses at +12 MiB. Both files need
+      ;; their unmodified bytes for spans after the scanner decodes strings.
+      (then (memory.copy (i32.add (i32.const 12582912) (global.get $cursor)) (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)))))
     (global.set $file-minimum (i32.const 0))
     (local.set $root (call $scan (i32.const 0)))
     (if (call $form (local.get $root) (i32.const 6100))
@@ -4178,7 +4210,8 @@
   ;; Count Unicode scalars for columns and bytes for the half-open span.
   ;; A specialization can refer back to a test in an earlier template.
   (func $json-span (param $t i32) (local $start i32) (local $c i32)
-    (local $word i64) (local $diff i64)
+    (local $word i64) (local $diff i64) (local $origin i32)
+    (local.set $origin (i32.load offset=12 (global.get $source)))
     (local.set $start (i32.sub (i32.load (local.get $t)) (i32.load offset=12 (global.get $source))))
     (if (global.get $extra)
       (then
@@ -4197,7 +4230,7 @@
         ;; its high bit. Any non-ASCII input takes the scalar path too.
         (if (i32.ge_u (i32.sub (local.get $start) (global.get $report-pos)) (i32.const 8))
           (then
-            (local.set $word (i64.load offset=12648448 (global.get $report-pos)))
+            (local.set $word (i64.load offset=12582912 (i32.add (local.get $origin) (global.get $report-pos))))
             (local.set $diff (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
             (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
                   (i64.or (local.get $word) (i64.sub (local.get $diff) (i64.const 0x0101010101010101)))))
@@ -4205,7 +4238,7 @@
                 (global.set $report-pos (i32.add (global.get $report-pos) (i32.const 8)))
                 (global.set $report-column (i32.add (global.get $report-column) (i32.const 8)))
                 (br $next)))))
-        (local.set $c (i32.load8_u offset=12648448 (global.get $report-pos)))
+        (local.set $c (i32.load8_u offset=12582912 (i32.add (local.get $origin) (global.get $report-pos))))
         (if (i32.eq (local.get $c) (i32.const 10))
           (then
             (global.set $report-line (i32.add (global.get $report-line) (i32.const 1)))
