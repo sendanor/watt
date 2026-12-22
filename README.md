@@ -76,6 +76,8 @@ watt lint main.watt --style
 watt test main.watt
 ```
 
+Still writing a module that calls missing functions? Use `watt lint main.watt --style --source-only` or `watt doc main.watt --format tasks --source-only` to review that file in isolation. Run `watt check main.watt` to validate the complete program.
+
 Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a validated edit. Read a function’s comments with `doc main.watt` or list outstanding tasks with `doc main.watt --format tasks`. In Studio, omit the filename to use the open file.
 
 Use `query main.watt --symbol square` to inspect the function’s signature, tests and source locations as JSON. In Studio, `query` reads your unsaved editor text without saving it. The query checks macros and pipelines in the selected file and follows its `import-source` declarations, including nested imports. Symbols and locations refer to your original text. If a library fails during expansion or compilation, follow the highlighted import and check the library location in the message. For an error in a generated helper, look for `INVALID_SOURCE` at the call and `related` at the definition. Use `query --root src src/main.watt` to limit imports to `src`. Save a new file once before querying its imports. From a local terminal, try `printf '(module $draft)' | watt query draft.watt --stdin`. Try `repl :doc (module (func $price (result i32) i32.const 5))` to inspect a draft without saving it. See [source queries](bootstrap/source-tools.md#preview-a-precise-change) for selecting a single operand.

@@ -1060,6 +1060,15 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["run", "--invoke", "f", "x", "-4"], "", 0)?;
             run(&["build", "--help"], "", 0)?;
             run(&["doc", "--format", "tasks", "file", "--strict"], "", 0)?;
+            run(
+                &["doc", "--source-only", "--format", "tasks", "file"],
+                "",
+                0,
+            )?;
+            run(&["lint", "--style", "--source-only", "--strict"], "", 0)?;
+            run(&["lint", "--source-only"], "", 2)?;
+            run(&["doc", "--source-only", "--root", "."], "", 2)?;
+            run(&["doc", "--source-only", "--source-only"], "", 2)?;
             run(&["doc", "--format"], "", 2)?;
             run(&["doc", "--format", "tasks", "--format", "tasks"], "", 2)?;
             run(

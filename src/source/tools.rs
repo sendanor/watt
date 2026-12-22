@@ -413,6 +413,11 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         ensure!(args.is_empty(), "unexpected session arguments");
         return server::session(command);
     }
+    let source_only = matches!(command, "doc" | "lint") && flag(&mut args, "--source-only");
+    ensure!(
+        !source_only || !args.iter().any(|arg| arg == "--root"),
+        "source-only checks do not resolve imports"
+    );
     let root = option(&mut args, "--root")?.unwrap_or_else(|| ".".into());
     let root = Path::new(&root);
     let mut format = String::new();
@@ -477,6 +482,14 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
         }
     };
+    if source_only {
+        ensure!(
+            external.is_none()
+                && ((style && format == "markdown") || (command == "doc" && format == "tasks")),
+            "use --source-only with lint --style or doc --format tasks on one file"
+        );
+        return host::inspect_source(file, &text, strict, style);
+    }
     let tree = Tree::parse(&text)?;
     let check = |src: &str| -> Result<()> {
         if super::spec::is_suite(src)? {
@@ -543,7 +556,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                     "style checks use local text diagnostics"
                 );
                 check(&text)?;
-                return host::style(file, &text, strict);
+                return host::inspect_source(file, &text, strict, true);
             }
             let mut view = tree.analyze(file)?;
             if let Some(p) = external {

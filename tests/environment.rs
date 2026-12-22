@@ -402,6 +402,60 @@ fn cli_scalar_invocation_checks_argument_types() {
 }
 
 #[test]
+fn shared_unlinked_source_review() {
+    let p = workspace("unlinked-source", false);
+    let source = "(module\n  ;; TODO Finish integration\n  (func (export \"probe\") (result i32) call $missing))\n";
+    p.put("unit.watt", source);
+    put(&p, "unit.watt", source);
+    let style = ["lint", "unit.watt", "--style", "--source-only", "--strict"];
+    let tasks = ["doc", "--source-only", "unit.watt", "--format", "tasks"];
+    for (args, code, marker) in [
+        (style, 1, "NO_INLINE_TEST"),
+        (tasks, 0, "TODO Finish integration"),
+    ] {
+        let native = p.cli(&args, code);
+        assert!(
+            native.contains(marker) && !native.contains("INVALID_SOURCE"),
+            "{native}"
+        );
+        assert_eq!(shell(&p, &args, code), native);
+    }
+    for args in [
+        &["lint", "unit.watt", "--style"][..],
+        &["lint", "unit.watt", "--source-only"],
+        &[
+            "doc",
+            "unit.watt",
+            "--source-only",
+            "--format",
+            "tasks",
+            "--external",
+            "unit.watt",
+        ],
+        &[
+            "lint",
+            "unit.watt",
+            "--style",
+            "--source-only",
+            "--root",
+            ".",
+        ],
+        &[
+            "lint",
+            "unit.watt",
+            "--style",
+            "--source-only",
+            "--source-only",
+        ],
+        &["check", "unit.watt"],
+    ] {
+        p.cli(args, 2);
+        shell(&p, args, 2);
+    }
+    assert_eq!(shell(&p, &["cat", "unit.watt"], 0), source);
+}
+
+#[test]
 fn shared_formatter_and_style_checks_keep_edits_transactional() {
     let p = workspace("source-tools", false);
     let code = "(module\n(func $main (export \"main\") (result i32)\n;; (test (args) (expect 1))\ni32.const 1))\n";

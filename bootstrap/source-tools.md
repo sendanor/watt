@@ -6,6 +6,19 @@ Use the local CLI after [building C0](seed.md#build-c0). Commands below run from
 
 Run `watt lint FILE --style` for text diagnostics. Add `--strict` to fail on a finding. This mode works offline with the same WATT checker in the native CLI, the virtual shell and Studio. The native CLI accepts the file outside the virtual disk and passes an isolated copy to the checker.
 
+### Review a file before linking
+
+When a unit still refers to missing functions or imports, run these commands in the native CLI, WATTLE or Studio.
+
+```sh
+watt lint main.watt --style --source-only
+watt doc main.watt --format tasks --source-only
+```
+
+Both commands read one file with the WATT source tool. They do not compile the program, load dependencies or save edits. The input must still be readable by the source parser. Combine either command with `--strict` to fail on warnings. Omit `--source-only` for normal compiler diagnostics. The isolated mode rejects `--external` and `--root`.
+
+### Style findings
+
 - `MISSING_DOC` asks for a comment immediately above a function. Describe the behavior, units, ownership or failure conditions that a caller needs to know.
 - `NO_INLINE_TEST` flags a function with an inline export or a generic function that declares a result and lacks an inline test or property. Check separate suites before adding a duplicate test. Standalone export declarations and external suites are outside this rule.
 - `UNUSED_LOCAL` points to a named local without a `local.get`, `local.set` or `local.tee` reference in its function. The checker counts decimal and hexadecimal indices after all parameters and preceding unnamed locals. Type aliases and generic type parameters can start an unnamed group.

@@ -2639,6 +2639,21 @@ test("profile agents explain unfinished excerpts, test drafts, preserve files an
     assert((await rpc("tools/call", { name, arguments: {} }, user)).error);
 });
 
+test("source-only review needs no implementation or publication", async () => {
+  const user = "unlinked";
+  const source = '(module\n  ;; TODO Finish integration\n  (func (export "probe") (result i32) call $missing))\n';
+  const cmd = raw => post({ action: "shell", raw, revision: 1 }, user);
+  assert.equal((await post({ action: "write_source", path: "unit.watt", revision: 0, source }, user)).revision, 1);
+  assert.match((await cmd("lint unit.watt --style --source-only")).output, /NO_INLINE_TEST/);
+  assert.match((await cmd("lint --source-only unit.watt --strict --style")).error, /NO_INLINE_TEST/);
+  assert.match((await cmd("doc unit.watt --format tasks --source-only")).output, /TODO Finish integration/);
+  for (const raw of ["lint unit.watt --style", "lint unit.watt --source-only", "doc --source-only unit.watt", "check unit.watt"])
+    assert((await cmd(raw)).error, raw);
+  const after = await post({ action: "workspace" }, user);
+  assert.equal(after.revision, 1);
+  assert.equal(after.files["unit.watt"], source);
+});
+
 test("WATT source tools preview and validate edits before publishing", async () => {
   const user = "cli-source";
   const path = "src/demo.watt";

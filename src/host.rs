@@ -293,9 +293,9 @@ fn bundled_compiler() -> Result<Vec<u8>> {
     SEED.as_ref().cloned().map_err(anyhow::Error::msg)
 }
 
-// The style checker sees only this snapshot. No host paths or provider
+// The source tool sees only this snapshot. No host paths or provider
 // grants are available, and no guest writes are published.
-pub fn style(file: &str, text: &str, strict: bool) -> Result<u8> {
+pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Result<u8> {
     let mut disk = Disk::new(Path::new(""));
     let path = "source.wasm";
     disk.insert(path, bundled_source()?)?;
@@ -305,7 +305,11 @@ pub fn style(file: &str, text: &str, strict: bool) -> Result<u8> {
         "input.watt"
     };
     disk.insert(name, text.as_bytes().to_vec())?;
-    let mut args = vec!["lint".into(), name.into(), "--style".into()];
+    let mut args = if style {
+        vec!["lint".into(), name.into(), "--style".into()]
+    } else {
+        vec!["doc".into(), name.into(), "--format".into(), "tasks".into()]
+    };
     if strict {
         args.push("--strict".into());
     }
