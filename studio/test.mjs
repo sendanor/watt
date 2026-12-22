@@ -4693,3 +4693,26 @@ test("duplicate regions distinguish shadowed labels and preserve literal boundar
   assert.deepEqual(e.blocks.map(block => block.values), [["3"], ["3"]]);
   assert.notEqual(e.blocks[0].span.start, e.blocks[1].span.start);
 });
+
+test("the compiler names missing functions and globals in the original file", () => {
+  const path = "src/main.watt";
+  for (const [instruction, kind] of [
+    ["call $absent", "function"],
+    ["(call $id (call $absent))", "function"],
+    ["global.get $absent", "global"],
+  ]) {
+    const source = `(module ;; λ
+      (distinct $Tick i32)
+      (func $id (param i32) (result i32) local.get 0)
+      (func $sample (result i32) ${instruction}))`;
+    const at = Buffer.byteLength(source.slice(0, source.indexOf("$absent")));
+    assert.throws(() => compile(modules.compiler, { [path]: source }, path), error =>
+      error.message.includes(path + ": compiler: unknown " + kind + " $absent near byte " + at));
+  }
+  const bad = "(module (func call 1))";
+  assert.throws(() => compile(modules.compiler, { [path]: bad }, path), /invalid or unsupported/);
+  const dependency = '(module (func (export "value") (result i32) call $missing))';
+  const main = '(module (import-source "lib.watt" "value" (func $v (result i32))))';
+  assert.throws(() => compile(modules.compiler, { [path]: main, "src/lib.watt": dependency }, path),
+    /lib\.watt: compiler: unknown function \$missing near byte \d+\n.*main\.watt: compiler:/);
+});
