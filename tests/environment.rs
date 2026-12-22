@@ -582,6 +582,128 @@ fn shared_unlinked_source_review() {
 }
 
 #[test]
+fn shared_style_distinguishes_tasks_from_documentation() {
+    let p = workspace("task-docs", true);
+    // The generic keeps both builds on the same compiler. Its documentation
+    // can attach to the wrapper, so check the nested function's line too.
+    let source = r#"(module
+  ;; TODO: Document the identity.
+  (generic $id (param $T scalar)
+    (func $id (param $x $T) (result $T)
+      (test (args 42) (expect 42))
+      local.get $x))
+  (specialize $id32 $id i32)
+  (export "id32" (func $id32))
+  ;; TODO: Document this function.
+  (func $a (result i32) i32.const 1)
+  ;; @todo Name the units.
+  (func $b (result i32) i32.const 2)
+  ;; FIXME Check overflow.
+  (func $c (result i32) i32.const 3)
+  ;; @fixme: Verify the bound.
+  (func $d (result i32) i32.const 4)
+  ;;
+  (func $empty (result i32) i32.const 5)
+  ;;<space>
+  (func $space (result i32) i32.const 6)
+  (; ;)
+  (func $blank (result i32) i32.const 7)
+  (; TODO: Name the rate. ;)
+  (func $block (result i32) i32.const 8)
+  ;; Return the item limit.
+  ;; TODO Add a test.
+  (func $mixed (result i32) i32.const 9)
+  ;; @todo Add a test.
+  ;; Return the row count.
+  (func $reverse (result i32) i32.const 10)
+  ;; Return the column count.
+  ;;
+  (func $tail (result i32) i32.const 11)
+  ;; TODOs are counted once per line.
+  (func $prefix (result i32) i32.const 12)
+  ;; Count every FIXME in the report.
+  (func $middle (result i32) i32.const 13)
+  ;; This description is detached.
+
+  (func $detached (result i32) i32.const 14)
+  (func $none (result i32) i32.const 15)
+  ;; FIXME: Use a domain type.
+  ;; @todo Document this.
+  (func $multiple (result i32) i32.const 16)
+  (; Return the retry limit.
+     @fixme Verify the limit.
+  ;)
+  (func $block_mixed (result i32) i32.const 17)
+)
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+"#
+    .replace("<space>", " \t ");
+    let tasks = "unit.watt:2:6 TODO Document the identity.
+unit.watt:9:6 TODO Document this function.
+unit.watt:11:6 TODO Name the units.
+unit.watt:13:6 FIXME Check overflow.
+unit.watt:15:6 FIXME Verify the bound.
+unit.watt:23:6 TODO Name the rate.
+unit.watt:26:6 TODO Add a test.
+unit.watt:28:6 TODO Add a test.
+unit.watt:42:6 FIXME Use a domain type.
+unit.watt:43:6 TODO Document this.
+unit.watt:46:6 FIXME Verify the limit.
+";
+    let mut missing = Vec::new();
+    for (ending, code) in [
+        ("lf", source.clone()),
+        ("crlf", source.replace('\n', "\r\n")),
+    ] {
+        p.put("unit.watt", &code);
+        put(&p, "unit.watt", &code);
+        let wasm = format!("{ending}.wasm");
+        p.cli(&["build", "unit.watt", "-o", &wasm], 0);
+        shell(&p, &["build", "unit.watt", &wasm], 0);
+        let doc = ["doc", "unit.watt", "--format", "tasks", "--source-only"];
+        assert_eq!(p.cli(&doc, 0), tasks);
+        assert_eq!(shell(&p, &doc, 0), tasks);
+        let lint = ["lint", "unit.watt", "--style", "--source-only", "--strict"];
+        let report = p.cli(&lint, 1);
+        assert_eq!(shell(&p, &lint, 1), report);
+        let rows: Vec<usize> = report
+            .lines()
+            .map(|line| {
+                let (row, _) = line
+                    .strip_prefix("unit.watt:")
+                    .unwrap()
+                    .split_once(": MISSING_DOC ")
+                    .unwrap();
+                row.parse().unwrap()
+            })
+            .collect();
+        missing.push(rows);
+        assert_eq!(p.read("unit.watt"), code.as_bytes());
+        assert_eq!(p.read("dev/files/unit.watt"), code.as_bytes());
+        assert_eq!(p.read(&wasm), p.read(&format!("dev/files/{wasm}")));
+    }
+    assert_eq!(p.read("lf.wasm"), p.read("crlf.wasm"));
+    // Supply descriptions without deleting the tasks. Strict linked lint
+    // must accept the result and no comment edit may change production bytes.
+    let documented = source
+        .replace("  (generic", "  ;; Return the input unchanged.\n  (generic")
+        .replace("\n  (func", "\n  ;; Return the item count.\n  (func");
+    p.put("unit.watt", &documented);
+    put(&p, "unit.watt", &documented);
+    let lint = ["lint", "unit.watt", "--style", "--strict"];
+    assert_eq!(p.cli(&lint, 0), "");
+    assert_eq!(shell(&p, &lint, 0), "");
+    p.cli(&["build", "unit.watt", "-o", "documented.wasm"], 0);
+    shell(&p, &["build", "unit.watt", "documented.wasm"], 0);
+    assert_eq!(p.read("lf.wasm"), p.read("documented.wasm"));
+    assert_eq!(p.read("lf.wasm"), p.read("dev/files/documented.wasm"));
+    let expected = [4, 10, 12, 14, 16, 18, 20, 22, 24, 40, 41, 44];
+    assert_eq!(missing, [expected, expected], "LF and CRLF, respectively");
+}
+
+#[test]
 fn shared_formatter_and_style_checks_keep_edits_transactional() {
     let p = workspace("source-tools", false);
     let code = "(module\n(func $main (export \"main\") (result i32)\n;; (test (args) (expect 1))\ni32.const 1))\n";

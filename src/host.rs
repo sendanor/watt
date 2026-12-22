@@ -316,6 +316,9 @@ fn bundled_compiler() -> Result<Vec<u8>> {
 
 // The source tool sees only this snapshot. No host paths or provider
 // grants are available, and no guest writes are published.
+// TODO(QA): In bootstrap/source.watt's $visit, check the whole adjacent comment
+// group for non-task content. A trailing CR, whitespace or TODO alone hides
+// MISSING_DOC today. Keep task extraction independent of the style check.
 pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool) -> Result<u8> {
     let mut disk = Disk::new(Path::new(""));
     let path = "source.wasm";
