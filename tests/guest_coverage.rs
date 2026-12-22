@@ -588,6 +588,32 @@ fn compiler_source_lines() -> Result<()> {
         assert_eq!(span["start"], prefix.len());
         assert_eq!(span["end"], prefix.len() + case.len());
     }
+    // Cross multiple pages after the report moves. Check the digest
+    // placeholder was relocated too, without overwriting coverage probes.
+    let mut wide = String::from(r#"(module (func (export "id") (param i32) (result i32)"#);
+    for id in 0..800 {
+        wide.push_str(&format!(
+            "(test ${id}_{} (args 1) (expect 1))",
+            "x".repeat(145)
+        ));
+    }
+    wide.push_str(" local.get 0))");
+    run(&wide, &with_report, 0, Host::Normal)?;
+    let raw = fs::read(dir.0.join("numbers.json"))?;
+    assert!(raw.len() > 5 * PAGE);
+    let wide_report: serde_json::Value = serde_json::from_slice(&raw)?;
+    assert_eq!(wide_report["tests"].as_array().unwrap().len(), 800);
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        wide_report["suite_sha256"],
+        format!("{:x}", Sha256::digest(fs::read(&output)?))
+    );
+    // A data section still owns exactly its own arena.
+    let full = format!(
+        r#"(module (memory 6) (data (i32.const 0) "{}"))"#,
+        "x".repeat(262144)
+    );
+    run(&full, &build, 2, Host::Normal)?;
     let report_source = include_str!("../examples/compat/report.watt");
     for (flag, name, status) in [
         ("--bad", "out.json", 2),

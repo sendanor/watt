@@ -1175,12 +1175,38 @@
   ;; Read the next write address in the selected section.
   (func $pos (result i32)
     (i32.load (call $descriptor (global.get $section))))
+  (global $report-base (mut i32) (i32.const 0))
+  (global $report-origin (mut i32) (i32.const 0))
+  (data (i32.const 7800) "compiler: test report exceeds available memory near byte \00")
+  ;; Test metadata starts in the retired table section. Move it once,
+  ;; including the digest placeholder, when a report needs more space.
+  ;; Start after all initial pages, including any coverage counters.
+  (func $extend-report (param $p i32) (param $n i32) (result i32)
+    (local $used i32) (local $pages i32)
+    (if (i32.or (i32.ne (global.get $section) (i32.const 4)) (i32.eqz (global.get $report-base)))
+      (then (call $fail (i32.const 4544))))
+    (local.set $used (i32.sub (local.get $p) (global.get $report-base)))
+    (local.set $pages (i32.add (i32.shr_u (global.get $report-origin) (i32.const 16))
+        (i32.shr_u (i32.add (i32.add (local.get $used) (local.get $n)) (i32.const 65535)) (i32.const 16))))
+    (if (i32.gt_u (local.get $pages) (memory.size))
+      (then
+        (call $policy-check (i32.ne (memory.grow (i32.sub (local.get $pages) (memory.size))) (i32.const -1))
+          (i32.const 7800))))
+    (if (i32.ne (global.get $report-base) (global.get $report-origin))
+      (then
+        (memory.copy (global.get $report-origin) (global.get $report-base) (local.get $used))
+        (if (global.get $suite-hash)
+          (then (global.set $suite-hash (i32.add (global.get $report-origin) (i32.sub (global.get $suite-hash) (global.get $report-base))))))
+        (global.set $report-base (global.get $report-origin))))
+    (i32.add (global.get $report-base) (local.get $used)))
+
   ;; Check capacity and advance the section cursor by n bytes.
   (func $reserve (param $n i32) (result i32) (local $p i32) (local $max i32)
     (local.set $p (call $pos))
     (local.set $max (i32.const 262144))
     (if (i32.eqz (global.get $section)) (then (local.set $max (i32.const 4194304))))
-    (call $limit (i32.sub (i32.add (local.get $p) (local.get $n)) (call $base (global.get $section))) (local.get $max))
+    (if (i32.gt_u (i32.sub (i32.add (local.get $p) (local.get $n)) (call $base (global.get $section))) (local.get $max))
+      (then (local.set $p (call $extend-report (local.get $p) (local.get $n)))))
     (i32.store (call $descriptor (global.get $section)) (i32.add (local.get $p) (local.get $n)))
     local.get $p)
   ;; Append the low byte of a value to the selected section.
@@ -3442,6 +3468,8 @@
     (call $reset)
     (if (global.get $report)
       (then
+        (global.set $report-origin (i32.shl (memory.size) (i32.const 16)))
+        (global.set $report-base (call $base (i32.const 4)))
         (call $select (i32.const 4))
         (if (global.get $cases-only)
           (then (call $byte (i32.const 91)))
@@ -4303,7 +4331,7 @@
         (call $publish (global.get $production) (i32.const 8388608) (i32.sub (global.get $binary) (i32.const 8388608)))))
     (call $publish (local.get $dst) (global.get $binary) (local.get $size))
     (if (global.get $report)
-      (then (call $publish (global.get $report) (call $base (i32.const 4)) (i32.sub (call $pos) (call $base (i32.const 4)))))))
+      (then (call $publish (global.get $report) (global.get $report-base) (i32.sub (call $pos) (global.get $report-base))))))
 )
 
 ;; @copyright 2026 Sendanor <info@sendanor.fi>

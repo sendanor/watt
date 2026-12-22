@@ -759,6 +759,92 @@ fn warm_shell_reloads_bytes_and_never_reuses_mutable_state() {
 }
 
 #[test]
+fn typed_case_metadata_survives_a_wider_column_number() {
+    use std::fmt::Write as _;
+    let p = workspace("case-column", true);
+    // The first 183 labels have one extra character. This puts the original
+    // compact --cases array exactly at 256 KiB. Moving nine spaces across
+    // the first test adds one digit to its column without moving later tests.
+    let mut source = String::from(
+        ";; @copyright 2026 Sendanor <info@sendanor.fi>\n;; @license MIT\n\
+         (module (distinct $T i32)\n  (func $later (export \"later\") (param i32) (result i32)\n",
+    );
+    let start = source.len();
+    for i in 0..1024 {
+        let tag = if i < 183 { "n" } else { "" };
+        let pad = if i == 0 { "         " } else { "" };
+        writeln!(
+            source,
+            "(test $returns_zero_when_identity_receives_0_{tag}{i:04} (args 0) (expect 0)){pad}"
+        )
+        .unwrap();
+    }
+    source.push_str("    local.get 0))\n");
+    let mut shifted = source.replacen("         \n", "\n", 1);
+    shifted.insert_str(start, "         ");
+    assert_eq!(source.len(), 73_060);
+    assert_eq!(source.len(), shifted.len());
+
+    let mut reference = None;
+    for (column, text) in [(1, &source), (10, &shifted)] {
+        p.put("case.watt", text);
+        put(&p, "case.watt", text);
+        shell(&p, &["build", "case.watt", "module.wasm"], 0);
+        let emit = ["test", "--emit-wasm", "case.watt", "-o", "suite.wasm"];
+        shell(&p, &emit, 0);
+        let guest = (
+            p.read("dev/files/module.wasm"),
+            p.read("dev/files/suite.wasm"),
+        );
+        assert_eq!(&guest, reference.get_or_insert_with(|| guest.clone()));
+        p.cli(&["build", "case.watt", "-o", "module.wasm"], 0);
+        assert_eq!(p.read("module.wasm"), guest.0);
+        p.cli(&["check", "case.watt"], 0);
+        p.cli(&[&emit[..], &["--report", "cases.json"]].concat(), 0);
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        let cases = report["tests"].as_array().unwrap();
+        assert_eq!(cases.len(), 1024);
+        assert_eq!(cases[0]["span"]["column"], column);
+        assert_eq!(cases[0]["span"]["start"], start + column - 1);
+        assert_eq!(cases[1023]["span"]["start"], 72_971);
+        assert_eq!(
+            cases[1023]["id"],
+            "test_later@returns_zero_when_identity_receives_0_1023"
+        );
+    }
+    // With only the original compiler pages, the exact fit still works.
+    // The wider report must fail before publication, without a Wasm trap.
+    for (text, success) in [(&source, true), (&shifted, false)] {
+        p.put("case.watt", text);
+        let result = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_MEMORY_BYTES", (210 * 65536).to_string())
+            .args(["build", "case.watt", "-o", "module.wasm"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if success { 0 } else { 2 }),
+            "{error}"
+        );
+        if !success {
+            assert!(
+                error.contains("test report exceeds available memory"),
+                "{error}"
+            );
+            assert!(!error.contains("backtrace"), "{error}");
+        }
+        assert_eq!(p.read("module.wasm"), reference.as_ref().unwrap().0);
+    }
+    // A build must still reject duplicate labels even when it needs no report.
+    p.put("case.watt", &shifted.replacen("_1023 ", "_1022 ", 1));
+    let error = p.cli(&["build", "case.watt", "-o", "module.wasm"], 2);
+    assert!(error.contains("duplicate case"), "{error}");
+    assert_eq!(p.read("module.wasm"), reference.unwrap().0);
+}
+
+#[test]
 fn shell_tests_compile_once_and_export_the_same_reusable_suite() {
     let p = workspace("paired", true);
     let files = p.0.join("dev/files");
