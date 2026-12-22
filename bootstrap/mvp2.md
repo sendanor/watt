@@ -308,11 +308,11 @@ For an automatic measurement, modes 2 and 6 accept `SUITE TARGET COMPILER cover 
 
 With `--coverage`, the shell launches `cover SRC -o COPY` before the suite runner. It reserves a scratch name distinct from the suite, production and compiler paths. Only the original program, suite and optional compilation report can persist. The measurement appears in terminal output.
 
-Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites have up to 1,024 exports with names up to 512 bytes. Pure targets receive no disk or loader. Memory defaults to 16 MiB per memory and tables to 10,000 elements.
+Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites default to a limit of 1,024 test exports. Each name can use up to 512 bytes. Pure targets receive no disk or loader. Memory defaults to 16 MiB per memory and tables to 10,000 elements.
 
 ### Configure host command budgets
 
-Set positive decimal integers in the environment of the native WATT process. Guests do not receive these settings. A project file, shell argument or MCP request cannot change them.
+Set positive decimal integers in the environment of the native WATT process. Guests do not receive the host environment. A command that exports a mutable i32 global named `watt_test_cases` receives the case limit in that global before `_start`. Older compilers without this export keep their own limit. A project file, shell argument or MCP request cannot change them.
 
 | Host setting | Default | Scope |
 | --- | --- | --- |
@@ -324,6 +324,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_TABLE_ELEMENTS` | 10000 | Per Wasmtime table, including growth. Maximum 4294967295 |
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
+| `WATT_TEST_CASES` | 1024 | Cases per suite during compilation and execution. The compiler export table supports 1 to 4096 cases |
 
 A module whose minimum memory or table size exceeds the configured allowance cannot start. A later guest growth request beyond the allowance fails with the normal Wasm growth result.
 

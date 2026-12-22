@@ -35,7 +35,7 @@ src=examples/square/square.watt
 "$watt" test target/suite.wasm --target examples/square/bad.wat  # intentional failure, exit 1
 ```
 
-C0 rejects suites with more than 1,024 cases or a test export longer than 512 UTF-8 bytes before writing artifacts. It checks output paths against the entry and imported sources. On Unix it also rejects existing output files with multiple hard links.
+C0 accepts up to 1,024 cases by default. Set [`WATT_TEST_CASES`](mvp2.md#configure-host-command-budgets) to a value from 1 to 4,096 when building or running a suite. C0 rejects suites above the configured limit or with a test export longer than 512 UTF-8 bytes before writing artifacts. It checks output paths against the entry and imported sources. On Unix it also rejects existing output files with multiple hard links.
 
 The suite imports `target.square` and exports `test_square`. A test returns 1 for equality and 0 for inequality. The CLI exits 0 on success, 1 on failed expectations and 2 on invalid input, setup errors or traps. Missing and incompatible bindings have separate diagnostics.
 
