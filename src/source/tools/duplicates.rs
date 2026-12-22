@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 struct Location {
+    // TODO(QA): Distinguish same-line blocks by byte range or columns
+    // before inserting occurrences into a set.
     path: String,
     start_line: usize,
     end_line: usize,
@@ -95,6 +97,8 @@ impl<'a> Function<'a> {
     // Conservatively skip nominal and inherited signatures until their
     // declaration origin can be proven. Equal spelling is insufficient.
     fn declare(&mut self, form: &Form<'a>) -> Option<()> {
+        // TODO(QA): Resolve type names before treating the first identifier
+        // as a binding. (param $Id i32) can declare two unnamed parameters.
         let mut types = &form.children[1..];
         if let Some(name) = types.first().filter(|n| n.text.starts_with('$')) {
             if types.len() != 2 || self.locals.insert(name.text, self.count).is_some() {
@@ -152,6 +156,8 @@ impl<'a> Function<'a> {
             }
             let op = node.text;
             out.push(Atom::Token(op.into()));
+            // TODO(QA): Parse local indices and branch depths as WAT unsigned
+            // integers, including hexadecimal forms and digit separators.
             match op {
                 "local.get" | "local.set" | "local.tee" => {
                     let operand = iter.next()?.text;
@@ -253,6 +259,8 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
         flag(&mut args, "--json") && args.len() >= 2 && args.iter().all(|s| !s.starts_with('-')),
         "expected lint --duplicates FILE FILE... --json"
     );
+    // TODO(QA): Check input identity as well as spelling so a.watt and
+    // ./a.watt cannot be reported as two occurrences of one function.
     args.sort();
     ensure!(
         !args.windows(2).any(|p| p[0] == p[1]),
