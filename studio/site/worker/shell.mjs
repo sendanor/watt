@@ -1,12 +1,12 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
 import { candidate, evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
-import { editablePath, snapshot, projectSources, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
+import { editablePath, snapshot, loadTools, loadSources, loadArtifacts, projectSources, commit, diskToken, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { openMount, readMount, replaceEntries } from "./mount.mjs";
 import { benchmark } from "./benchmark.mjs";
-import { allowed, digest as diskDigest } from "./access.mjs";
+import { allowed } from "./access.mjs";
 
 const utf8 = new TextEncoder();
 function requireInput(ok, message) {
@@ -40,35 +40,14 @@ export async function shell(env, owner, body, modules) {
   // replacement still goes through the normal capability checks below.
   const argv = current ? ["watt.wasm", "--editor", "/home/" + current] : ["watt.wasm"];
   if (current) editablePath(current);
-  let plan, project = false;
-  const disk = await snapshot(env.DB, owner, head => {
-    if (head.parts.tools) return;
-    try {
-      plan = dispatch(modules, null, argv, raw + "\n");
-    } catch (error) {
-      throw new DiskError(error.message.slice(0, 600));
-    }
-    const [mode, command] = plan.calls[0] ?? [];
-    if (mode === 0 && command[0] === "tools.wasm" && plan.calls.length === 1) {
-      if (["list", "ls"].includes(command[1])) return [];
-      if (["cat", "cp"].includes(command[1]) && Object.hasOwn(head.parts, "s/" + resolvePath(head, cwd, command[2])))
-        return [resolvePath(head, cwd, command[2])];
-    }
-    if ((mode === 0 || mode === 4) && command[0] === "compiler.wasm" &&
-        plan.calls.every(([kind, args]) => (kind & 3) !== 0 || args[0] === "compiler.wasm") &&
-        ["build", "test", "check", "target"].includes(command[1])) {
-      project = true;
-      // Temporary outputs stay in pending. Only explicitly named existing
-      // binaries (for example --target) can supply an input to these calls.
-      if (plan.calls.every(([kind, args]) => kind === 4 || kind === 0 ||
-          ((kind & 3) !== 0 && !args.some(arg => arg.endsWith(".wasm") &&
-            Object.hasOwn(head.parts, "a/" + resolvePath(head, cwd, arg)))))) return [];
-      return "project";
-    }
-  });
-  const { revision, files, directories, toolset } = disk;
+  const disk = await snapshot(env.DB, owner, []);
+  const { revision, files, directories } = disk;
   requireInput(revision === body.revision, "Disk changed. Reload before running.");
   requireInput(cwd === "" || directories.includes(cwd), "Directory not found.");
+  await loadTools(disk, ["shell"]);
+  const { toolset } = disk;
+  // A null placeholder reserves a name but never crosses a guest ABI.
+  const loaded = entries => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== null));
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
@@ -83,26 +62,20 @@ export async function shell(env, owner, body, modules) {
     return pending.get(path) ?? decode(artifacts[path]);
   };
 
-  // The persisted revision changes on every commit. Bind the initial
-  // source set too, including the default files at revision zero.
-  function token() {
-    return diskDigest(JSON.stringify([revision, Object.keys(files).sort().map(path => [path, files[path]])]));
-  }
-
   async function transfer(args) {
     requireInput((args.length === 5 || args.length === 6) && !body.dirty, "Save edits before copying files.");
     const [, op, from, dest, pin, selector] = args;
     const root = selector === undefined ? "" : resolvePath(disk, cwd, selector, true);
     requireInput(selector === undefined || root, "Select a disk under /home.");
-    const view = root ? await openMount(disk, root) : null;
-    const current = view?.revision ?? await token();
+    const target = root ? dest.replace(/^\/home\//, "") : resolve(dest);
+    const view = root ? await openMount(disk, root, false, name => name === target) : null;
+    const current = view?.revision ?? await diskToken(disk);
     requireInput(!pin || pin === current, "Stale or invalid disk revision.");
     const source = resolve(from);
     const artifact = Object.hasOwn(artifacts, source);
     const entries = artifact ? artifacts : files;
     pathOf(source, artifact);
     requireInput(Object.hasOwn(entries, source), "Source file not found.");
-    const target = view ? dest.replace(/^\/home\//, "") : resolve(dest);
     const image = view?.tail !== undefined;
     const to = view && !image ? root + "/files/" + target : target;
     if (!image) {
@@ -110,6 +83,7 @@ export async function shell(env, owner, body, modules) {
       requireInput(!artifact || to.endsWith(source.slice(source.lastIndexOf("."))), "Keep the artifact extension.");
       requireInput(!directories.includes(to) && !Object.hasOwn(artifact ? files : artifacts, to), "Destination conflict.");
     }
+    await (artifact ? loadArtifacts : loadSources)(disk, view ? [source] : [source, to]);
     const bytes = artifact ? decode(entries[source]) : utf8.encode(entries[source]);
     const old = view ? view.files[target] : Object.hasOwn(entries, to)
       ? (artifact ? decode(entries[to]) : utf8.encode(entries[to])) : undefined;
@@ -125,7 +99,7 @@ export async function shell(env, owner, body, modules) {
     requireInput(copy?.length === bytes.length && copy.every((v, i) => v === bytes[i]), "Disk copy changed the source bytes.");
     if (image) {
       const sealed = encode(await replaceEntries(view, [[target, copy]]));
-      encodeDisk({ ...disk, artifacts: { ...artifacts, [root]: sealed } });
+      await commit(env.DB, owner, disk, { ...disk, artifacts: { ...artifacts, [root]: sealed } });
       if (op === "put" && !same) {
         artifacts[root] = sealed;
         result.download = { path: root, wasm: sealed };
@@ -137,7 +111,7 @@ export async function shell(env, owner, body, modules) {
     parents(to, { ...files, ...artifacts }, dirs);
     const next = { ...disk, directories: dirs, [artifact ? "artifacts" : "files"]: { ...entries, [to]: entries[source] } };
     if (op === "preview") {
-      encodeDisk(next);
+      await commit(env.DB, owner, disk, next);
       return;
     }
     if (!same) {
@@ -152,6 +126,8 @@ export async function shell(env, owner, body, modules) {
   async function createDisk(args) {
     requireInput(!body.dirty, "Save edits before creating a disk.");
     const [target, ...sources] = args.slice(2).map(name => pathOf(resolvePath(disk, cwd, name, true), true));
+    await loadSources(disk, sources);
+    await loadArtifacts(disk, sources);
     const workspace = { ...files, ...artifacts };
     const tree = args[1] === "tree";
     requireInput(tree || !/\.(wat|watt|wasm|json|pb)$/.test(target), "Use a disk image name such as demo.wdisk.");
@@ -210,7 +186,8 @@ export async function shell(env, owner, body, modules) {
     if (op === "put" || op === "preview") return transfer(args);
     let names = [];
     if (op === "snapshot") {
-      names = [await token(), ...Object.keys(files).sort()];
+      await loadSources(disk, Object.keys(files));
+      names = [await diskToken(disk), ...Object.keys(files).sort()];
     } else if (op === "list") {
       names = [...Object.keys(files), ...Object.keys(artifacts)].sort();
     } else if (op === "ls") {
@@ -229,10 +206,14 @@ export async function shell(env, owner, body, modules) {
       pathOf(to);
       requireInput(!directories.includes(to) && !Object.hasOwn(files, to), "Destination exists.");
     }
+    if (op === "cat" || op === "cp") {
+      await loadSources(disk, [source]);
+      if (op === "cat") await loadArtifacts(disk, [source]);
+    }
     const input =
       op === "cat" && (source?.endsWith(".json") || source?.endsWith("/.watt-disk")) && Object.hasOwn(artifacts, source)
         ? { [source]: new TextDecoder().decode(decode(artifacts[source])) }
-        : files;
+        : loaded(files);
     const run = tool(modules, toolset, "tools", args, input, op === "cp" ? [to] : [], names);
     result.output = run.output;
     if (op === "cp") {
@@ -246,7 +227,7 @@ export async function shell(env, owner, body, modules) {
 
   // The granted snapshot has already been filtered by owner and root.
   // Never grant the expander a second file or publish its temporary writes.
-  function prepareImports(imports, entry, edges) {
+  async function prepareImports(imports, entry, edges) {
     const seen = new Set([entry]);
     const queue = [[entry, edges]];
     for (const [file, names, origin] of queue) {
@@ -263,6 +244,10 @@ export async function shell(env, owner, body, modules) {
         if (!Object.hasOwn(imports, path) || seen.has(path)) continue;
         seen.add(path);
         requireInput(seen.size <= 64, "Query source limit exceeded.");
+        if (imports[path] === null) {
+          await loadSources(disk, [path]);
+          imports[path] = files[path];
+        }
         const input = { [path]: imports[path] };
         const args = ["source.wasm", "dependency-input", path];
         const record = queryRecord(tool(modules, toolset, "source", args, input, []).output);
@@ -282,7 +267,7 @@ export async function shell(env, owner, body, modules) {
     requireInput(src !== out, "Choose a separate output for the source.");
     // Keep workspace-relative names for imports and diagnostics. Filter
     // before either the bundled or a user-selected compiler gets the files.
-    let sources = project ? Object.fromEntries(Object.entries(files).filter(([, value]) => value !== null)) : files;
+    let sources = loaded(files);
     if (args[1] === "build" && args[5] === "--root") {
       const root = resolvePath(disk, cwd, args[6], true);
       requireInput(!root || directories.includes(root), "Source directory not found.");
@@ -336,6 +321,7 @@ export async function shell(env, owner, body, modules) {
     requireInput(!mounted || root || selector === "/home" || folder, "Select a disk under /home.");
     const view = mounted ? await openMount(disk, root, folder) : null;
     const path = mode === 10 ? args[0].replace(/^\/home\//, "") : resolve(args[0]);
+    if (mode !== 10) await loadArtifacts(disk, [path]);
     const code = mode === 10 ? view.files[path] : binary(path);
     requireInput(path.endsWith(".wasm") && code, "WASI command not found.");
     const argv = [path.split("/").pop(), ...args.slice(1)];
@@ -378,21 +364,11 @@ export async function shell(env, owner, body, modules) {
   // reserve compute quota before starting any child or publishing changes.
 
   try {
-    if (toolset || project) {
+    if (toolset) {
       requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
       compute = true;
     }
-    const { output, calls } = plan ?? dispatch(modules, toolset, argv, raw + "\n");
-    if (project) {
-      const roots = [];
-      for (const [mode, args] of calls) {
-        if ((mode & 3) !== 0) continue;
-        roots.push(resolve(args[args[1] === "test" ? 3 : 2]));
-        const suite = args.indexOf("--suite");
-        if (suite >= 0) roots.push(resolve(args[suite + 1]));
-      }
-      await projectSources(disk, modules, roots);
-    }
+    const { output, calls } = dispatch(modules, toolset, argv, raw + "\n");
     result.output = output;
     if (output.startsWith('{"kind":"diagnostic"')) result.passed = false;
     for (const [mode, args] of calls) {
@@ -401,6 +377,8 @@ export async function shell(env, owner, body, modules) {
         const [op, name] = args;
         if (op === "lsp") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          await loadSources(disk, Object.keys(files).filter(path => /\.watt?$/.test(path)));
+          await loadTools(disk, ["source", "compiler"]);
           const source = toolset ? decode(toolset.source) : modules.sourceBytes;
           const input = body.stdin ?? "";
           requireInput(typeof input === "string", "Use a framed LSP transcript.");
@@ -413,7 +391,8 @@ export async function shell(env, owner, body, modules) {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           const root = resolvePath(disk, cwd, name, true);
           requireInput(root || name === "/home", "Select a disk under /home.");
-          const view = await openMount(disk, root);
+          const selected = args.slice(2, op === "disk-test" ? 4 : 3).map(path => path.replace(/^\/home\//, ""));
+          const view = await openMount(disk, root, false, path => selected.includes(path));
           const module = path => {
             const file = path.replace(/^\/home\//, "");
             requireInput(file.endsWith(".wasm") && Object.hasOwn(view.files, file), "Module not found on selected disk.");
@@ -465,8 +444,9 @@ export async function shell(env, owner, body, modules) {
             requireInput(!folder || directories.includes(folder), "Directory not found.");
             const input = resolve(source);
             requireInput(!folder || input.endsWith(".wasm") || input.startsWith(folder + "/"), "Source outside profile root.");
-            const sources = folder ? Object.fromEntries(Object.entries(files).filter(([key]) =>
-              key.startsWith(folder + "/"))) : files;
+            await loadArtifacts(disk, [input, ...(program ? [resolve(program)] : [])]);
+            if (!program && !input.endsWith(".wasm")) await loadTools(disk, ["compiler"]);
+            const sources = input.endsWith(".wasm") ? {} : await projectSources(disk, modules, [input], folder);
             const { bytes, locations } = input.endsWith(".wasm")
               ? { bytes: binary(input), locations: new Map() }
               : readLocations(modules.measure, compileWith(modules, toolset,
@@ -514,11 +494,12 @@ export async function shell(env, owner, body, modules) {
         }
         if (op === "index") {
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
-          return { ...result, output: indexSources(modules, disk, cwd, args) };
+          return { ...result, output: await indexSources(modules, disk, cwd, args) };
         }
         if (op === "library" && args.length > 1) {
           requireInput(!body.dirty || name !== "install", "Save edits before importing files.");
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
+          await loadTools(disk, ["library"]);
           const { output, writes } = libraryCommand(modules, toolset, ["library.wasm", ...args.slice(1)]);
           result.output = output;
           if (!writes.size) return result;
@@ -532,6 +513,7 @@ export async function shell(env, owner, body, modules) {
         continue;
       }
       if (mode === 0 && args[0] === "tools.wasm") {
+        await loadTools(disk, ["tools"]);
         await tools(args);
         continue;
       }
@@ -559,9 +541,16 @@ export async function shell(env, owner, body, modules) {
           : resolve;
         const path = pathOf(localPath(args[2]));
         args[2] = path;
+        await loadTools(disk, ["source"]);
+        if (["inspect", "inspect2", "expand", "staged", "patch", "tool"].includes(args[1]))
+          await loadTools(disk, ["compiler"]);
+        if (!view && !(query && body.dirty && path === current)) await loadSources(disk, [path]);
         if (args[1] === "doc" || args[1] === "lint") {
           const external = args.indexOf("--external", 3);
-          if (external !== -1) args[external + 1] = pathOf(resolve(args[external + 1]));
+          if (external !== -1) {
+            args[external + 1] = pathOf(resolve(args[external + 1]));
+            await loadSources(disk, [args[external + 1]]);
+          }
         }
         // Only a formatter followed by a validation build can write.
         // Direct exec gets a read-only snapshot.
@@ -571,6 +560,7 @@ export async function shell(env, owner, body, modules) {
           if (args[1] === "patch" || args[1] === "tool") {
             const editing = args[1] === "tool";
             const input = localPath(args[3]);
+            if (!view) await (editing ? loadArtifacts : loadSources)(disk, [input]);
             // Nested disks supply only source data and the requested editor.
             // Keep the compiler and patch engine pinned to the owner toolset.
             const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -599,9 +589,9 @@ export async function shell(env, owner, body, modules) {
               ["source.wasm", "query-input", path], { [path]: text }, []).output);
             requireInput(!prepared || prepared.startsWith("T"), "Invalid patch expansion.");
             const imports = Object.fromEntries(Object.entries(sources).filter(([key]) => /\.watt?$/.test(key)));
-            prepareImports(imports, path, edges);
+            await prepareImports(imports, path, edges);
             compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
-              { ...imports, [path]: prepared ? prepared.slice(1) : text }, ["out.wasm"]);
+              { ...loaded(imports), [path]: prepared ? prepared.slice(1) : text }, ["out.wasm"]);
             result.output = record.slice(split + 1);
             if (args[4] === "--write") {
               if (view) {
@@ -627,9 +617,9 @@ export async function shell(env, owner, body, modules) {
             const imports = Object.fromEntries(Object.entries(files)
               .filter(([key]) => !root || key.startsWith(root + "/")));
             try {
-              prepareImports(imports, path, edges);
+              await prepareImports(imports, path, edges);
               compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
-                { ...imports, [path]: text }, ["out.wasm"]);
+                { ...loaded(imports), [path]: text }, ["out.wasm"]);
             } catch (error) {
               const argsWithError = [...args.slice(0, 3), compilerMessage(error)];
               const detail = tool(modules, toolset, "source", argsWithError, { [path]: files[path] }, []);
@@ -670,9 +660,9 @@ export async function shell(env, owner, body, modules) {
                 requireInput(!prepared || prepared.startsWith("T"), "Invalid query preparation record.");
                 const code = prepared ? prepared.slice(1) : sources[path];
                 try {
-                  prepareImports(imports, path, edges);
+                  await prepareImports(imports, path, edges);
                   compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
-                    { ...imports, [path]: code }, ["out.wasm"]);
+                    { ...loaded(imports), [path]: code }, ["out.wasm"]);
                 } catch (error) {
                   detail = compilerMessage(error);
                   if (prepared) verb = "mapped-query";
@@ -684,7 +674,7 @@ export async function shell(env, owner, body, modules) {
               run = tool(modules, toolset, "source", args, sources, [], [], input);
             }
           } else {
-            run = tool(modules, toolset, "source", args, files, outputs);
+            run = tool(modules, toolset, "source", args, loaded(files), outputs);
           }
         } catch (error) {
           // A strict report is complete even when warnings fail the command.
@@ -713,9 +703,23 @@ export async function shell(env, owner, body, modules) {
         const path = mode & 8 ? resolve(args[0]) : null;
         requireInput(path || args[0] === "compiler.wasm", "Use --compiler FILE.wasm for a local compiler.");
         if (path) requireInput(Object.hasOwn(artifacts, path), "Compiler not found.");
+        const root = args[1] === "build" && args[5] === "--root" ? resolvePath(disk, cwd, args[6], true) : "";
+        requireInput(!root || directories.includes(root), "Directory not found.");
+        const roots = [resolve(args[["test", "bench"].includes(args[1]) ? 3 : 2])];
+        const suite = args.indexOf("--suite");
+        if (suite >= 0) roots.push(resolve(args[suite + 1]));
+        await projectSources(disk, modules, roots, root);
+        if (path) await loadArtifacts(disk, [path]);
+        else await loadTools(disk, ["compiler"]);
         compiler(args, (mode & 4) !== 0, path);
       } else {
         const path = resolve(args[0]);
+        const inputs = [path];
+        if (kind === 2) {
+          inputs.push(resolve(args[1]));
+          if (args[2]) inputs.push(resolve(args[2]));
+        }
+        await loadArtifacts(disk, inputs.filter(name => !pending.has(name)));
         if (kind === 2) {
           delete result.download;
           // The trusted shell supplies the exact optional compiler grant.

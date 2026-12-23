@@ -1,3 +1,4 @@
+import { digest } from "./access.mjs";
 import { compile, executeWasi, invoke } from "./wasm.mjs";
 import { build, buildTools, cover } from "./toolset.mjs";
 import { parent, resolvePath } from "./paths.mjs";
@@ -65,17 +66,18 @@ export function parents(path, files, directories) {
 // saved revision, keep one base64 string and direct references to it.
 // Bound the total bytes restored by references independently of file count.
 const maxRepeatedBytes = 128 * 1024;
-function storedArtifacts(artifacts) {
+function storedArtifacts(hashes, lengths) {
   const first = new Map();
-  const stored = { ...artifacts };
+  const stored = { ...hashes };
   let left = maxRepeatedBytes;
-  for (const [path, bytes] of Object.entries(artifacts)) {
+  for (const [path, hash] of Object.entries(hashes)) {
     if (!path.endsWith(".wasm")) continue;
-    const original = first.get(bytes);
-    if (!original) first.set(bytes, path);
-    else if (bytes.length > original.length + 16 && bytes.length <= left) {
+    const original = first.get(hash);
+    const length = lengths.get(hash) - 2; // JSON quotes around base64
+    if (!original) first.set(hash, path);
+    else if (length > original.length + 16 && length <= left) {
       stored[path] = { copyOf: original };
-      left -= bytes.length;
+      left -= length;
     }
   }
   return stored;
@@ -110,6 +112,47 @@ export async function loadSources(disk, names) {
   for (const name of missing) disk.files[name] = state.loaded.get("s/" + name);
 }
 
+const roles = ["compiler", "source", "shell", "tools", "library"];
+
+export async function loadArtifacts(disk, names) {
+  const state = states.get(disk);
+  if (!state) return;
+  const missing = names.filter(name => disk.artifacts[name] === null);
+  const backing = name => "a/" + (state.head.copies?.[name] ?? name);
+  await readParts(state, missing.map(backing));
+  for (const name of missing) {
+    const key = backing(name);
+    let bytes = JSON.parse(state.loaded.get(key));
+    if (typeof bytes !== "string") {
+      const original = "a/" + bytes.copyOf;
+      await readParts(state, [original]);
+      bytes = JSON.parse(state.loaded.get(original));
+    }
+    check(typeof bytes === "string", "Invalid stored Wasm copy.");
+    disk.artifacts[name] = bytes;
+  }
+}
+
+export async function loadTools(disk, names) {
+  const state = states.get(disk);
+  if (!state?.partial || !state.head.profile) return;
+  const { head } = state;
+  if (head.parts.tools) {
+    await readParts(state, ["tools"]);
+    disk.toolset ??= JSON.parse(state.loaded.get("tools"));
+  } else {
+    disk.toolset ??= { ...head.pin };
+    const keys = names.map(name => "t/" + name).filter(key => head.parts[key]);
+    await readParts(state, keys);
+    for (const key of keys) disk.toolset[key.slice(2)] = JSON.parse(state.loaded.get(key));
+  }
+  if (names.includes("compiler") && disk.toolset.compilerArtifact) {
+    const path = disk.toolset.compilerArtifact;
+    await loadArtifacts(disk, [path]);
+    disk.toolset.compiler = disk.artifacts[path];
+  }
+}
+
 // A browser refresh needs names, the selected editor buffer and a public
 // toolset label. A download fetches one owner-local artifact, including at
 // most one copy reference, without returning any pinned tool bytes.
@@ -125,16 +168,8 @@ export async function workspace(db, owner, focus) {
 export async function download(db, owner, { path, revision }) {
   const disk = await snapshot(db, owner, []);
   check(revision === disk.revision && Object.hasOwn(disk.artifacts ?? {}, path), "Artifact unavailable.");
-  const state = states.get(disk);
-  if (!state) return { bytes: disk.artifacts[path] };
-  const read = async key => {
-    await readParts(state, [key]);
-    return JSON.parse(state.loaded.get(key));
-  };
-  const value = await read("a/" + path);
-  const bytes = typeof value === "string" ? value : await read("a/" + value.copyOf);
-  check(typeof bytes === "string", "Invalid stored Wasm copy.");
-  return { bytes };
+  await loadArtifacts(disk, [path]);
+  return { bytes: disk.artifacts[path] };
 }
 
 export async function snapshot(db, owner, selection) {
@@ -144,12 +179,14 @@ export async function snapshot(db, owner, selection) {
   let state;
   if (data.layout === 2) {
     const head = data;
-    if (typeof selection === "function") selection = selection(head);
+    // A legal disk name can also be a property of Object.prototype.
+    if (head.copies) Object.setPrototypeOf(head.copies, null);
     state = { db, owner, head, loaded: new Map(), partial: Array.isArray(selection) };
     const keys = Object.keys(head.parts);
     const files = Object.fromEntries(keys.filter(k => k.startsWith("s/")).map(k => [k.slice(2), null]));
     const artifacts = Object.fromEntries(keys.filter(k => k.startsWith("a/")).map(k => [k.slice(2), null]));
     data = { files, directories: head.directories, artifacts };
+    if (head.pin && !state.partial) data.toolset = { ...head.pin };
     if (state.partial) {
       const disk = { revision: row.revision, ...data };
       states.set(disk, state);
@@ -160,6 +197,7 @@ export async function snapshot(db, owner, selection) {
     for (const [key, body] of state.loaded) {
       if (key.startsWith("s/")) files[key.slice(2)] = body;
       else if (key.startsWith("a/")) artifacts[key.slice(2)] = JSON.parse(body);
+      else if (key.startsWith("t/")) data.toolset[key.slice(2)] = JSON.parse(body);
       else data.toolset = JSON.parse(body);
     }
   }
@@ -198,31 +236,94 @@ export async function snapshot(db, owner, selection) {
   return { revision: row.revision, files: data, directories };
 }
 
-export function encodeDisk({ files, directories, artifacts = {}, toolset }, owner = "") {
-  const dirs = new Set(directories);
-  for (const name of Object.keys(artifacts))
-    check(!dirs.has(name) && !Object.hasOwn(files, name), "An artifact blocks this directory or file.");
-  // Self-hosting often produces byte-identical compiler artifacts. Store
-  // a single local reference for the pinned copy, never a cross-disk link.
-  if (toolset) {
-    const path = Object.keys(artifacts).find((key) => key.endsWith(".wasm") && artifacts[key] === toolset.compiler);
-    if (path) toolset = { ...toolset, compiler: undefined, compilerArtifact: path };
+// A committed stamp covers all owner-local changes, including erase and
+// recreation. Keep the original token until a legacy manifest is saved.
+export async function diskToken(disk) {
+  const state = states.get(disk);
+  if (state?.head.hashes) return digest(JSON.stringify([state.owner, disk.revision, state.head.stamp]));
+  const names = Object.keys(disk.files).sort();
+  await loadSources(disk, names);
+  return digest(JSON.stringify([disk.revision, names.map(path => [path, disk.files[path]])]));
+}
+
+// Plan copy references from owner-local fingerprints. Only a promoted
+// alias or detached pinned compiler needs the previous backing bytes.
+async function packParts(disk, state, parts, put) {
+  const prior = state?.partial ? state.head : null;
+  const artifacts = disk.artifacts ?? {};
+  const hashes = Object.create(null), copies = Object.create(null);
+  const oldKey = name => "a/" + (prior.copies[name] ?? name);
+  const lengths = new Map(), payloads = new Map();
+  for (const [name, value] of Object.entries(artifacts)) {
+    if (value === null) {
+      hashes[name] = prior.hashes[name];
+      lengths.set(hashes[name], prior.parts[oldKey(name)]);
+    } else {
+      const hash = hashes[name] = await digest(value);
+      lengths.set(hash, size(value));
+      payloads.set(hash, value);
+    }
   }
-  const data = JSON.stringify({ files, directories, artifacts: storedArtifacts(artifacts), toolset });
-  const encoder = new TextEncoder();
-  // SQLite record header plus an eight-byte revision. The owner and
-  // workspace are UTF-8 strings and both count against the same row.
-  const bytes = encoder.encode(data).length + encoder.encode(owner).length + 16;
-  check(bytes <= maxDiskBytes, `Disk limit exceeded. This revision needs ${bytes} of ${maxDiskBytes} bytes.`);
-  return data;
+  const layout = storedArtifacts(hashes, lengths);
+  for (const [name, value] of Object.entries(layout)) {
+    const key = "a/" + name;
+    if (typeof value !== "string") {
+      copies[name] = value.copyOf;
+      if (prior?.copies[name] === value.copyOf) parts[key] = prior.parts[key];
+      else put(key, JSON.stringify(value), size(value));
+    } else if (prior?.hashes[name] === value && !prior.copies[name]) {
+      parts[key] = prior.parts[key];
+    } else {
+      if (!payloads.has(value)) {
+        const original = oldKey(name);
+        await readParts(state, [original]);
+        payloads.set(value, JSON.parse(state.loaded.get(original)));
+      }
+      put(key, JSON.stringify(payloads.get(value)), lengths.get(value));
+    }
+  }
+
+  // Keep the capabilities in the manifest and the executable bytes in
+  // separate rows. Repoint a compiler alias before removing its backing.
+  const pinned = state?.replaceTools ? null : prior;
+  const tools = pinned ? pinned.pin : disk.toolset;
+  let pin, compilerHash;
+  if (tools) {
+    pin = { ...tools };
+    delete pin.compilerArtifact;
+    compilerHash = pinned ? pinned.compilerHash : await digest(tools.compiler);
+    const match = Object.keys(hashes).find(name => name.endsWith(".wasm") && hashes[name] === compilerHash);
+    if (match) pin.compilerArtifact = match;
+    for (const role of roles) {
+      const key = "t/" + role;
+      delete pin[role];
+      if (role === "compiler" && match) continue;
+      if (pinned?.parts[key]) parts[key] = pinned.parts[key];
+      else if (pinned && role === "compiler") {
+        const original = oldKey(tools.compilerArtifact);
+        await readParts(state, [original]);
+        put(key, state.loaded.get(original), prior.parts[original]);
+      } else if (tools[role]) put(key, JSON.stringify(tools[role]), size(tools[role]));
+    }
+  }
+
+  // Charge exactly the equivalent single-row JSON, including separators.
+  let extra = size({ files: {}, directories: [], artifacts: {}, toolset: pin }) - 4;
+  let count = 0;
+  for (const name of Object.keys(artifacts))
+    extra += (count++ ? 1 : 0) + size(name) + 1 + parts["a/" + name];
+  for (const role of roles) if (parts["t/" + role])
+    extra += size(role) + 2 + parts["t/" + role];
+  return { hashes, copies, pin, compilerHash, extra };
 }
 
 // D1 batches are transactional. A fresh stamp guards every mutation after
 // the compare-and-swap, so even a losing writer at the same revision cannot
 // touch the winner's rows. Keep legacy rows intact until the first save.
-export async function commit(db, owner, disk) {
+export async function commit(db, owner, original, preview) {
+  const disk = preview ?? original;
   const { revision, directories } = disk;
-  const state = states.get(disk);
+  const state = states.get(original);
   check(!state || (state.db === db && state.owner === owner), stale);
   // A complete replacement may come from a caller with only a numeric
   // revision. Pin its current manifest before constructing the batch.
@@ -241,41 +342,24 @@ export async function commit(db, owner, disk) {
     if (text === null) parts[key] = old.parts[key];
     else put(key, text, size(text));
   }
-  // Most shell builds append a fresh output. Only replacements and
-  // possible equal-size copies need the existing artifact reference graph.
-  const outputs = state?.partial
-    ? Object.entries(disk.artifacts).filter(([, value]) => value !== null) : [];
-  if (outputs.length) {
-    const sizes = new Set(Object.keys(old.parts).filter(k => k.startsWith("a/")).map(k => old.parts[k]));
-    if (outputs.some(([path, value]) => Object.hasOwn(old.parts, "a/" + path) || sizes.has(size(value)))) {
-      const prior = await snapshot(db, owner, "project");
-      check(states.get(prior)?.head.stamp === old.stamp, stale);
-      Object.assign(prior.artifacts, Object.fromEntries(outputs));
-      prior.files = disk.files;
-      prior.directories = directories;
-      return commit(db, owner, prior);
-    }
+  // The original split-row format lacked artifact fingerprints. Upgrade
+  // its non-source rows once on save, keeping unloaded sources untouched.
+  if (state?.partial && !old.hashes) {
+    const prior = await snapshot(db, owner, "project");
+    check(states.get(prior)?.head.stamp === old.stamp, stale);
+    for (const name of Object.keys(prior.artifacts))
+      if (!Object.hasOwn(disk.artifacts, name)) delete prior.artifacts[name];
+    for (const [name, value] of Object.entries(disk.artifacts))
+      if (value !== null) prior.artifacts[name] = value;
+    prior.files = disk.files;
+    prior.directories = directories;
+    if (state.replaceTools) prior.toolset = disk.toolset;
+    const result = await commit(db, owner, prior, preview && prior);
+    if (!preview) states.set(original, { ...states.get(prior), partial: true });
+    return result;
   }
-  // Source-only edits keep the previous serialized toolset and artifacts.
-  // Compute the exact original quota charge without fetching their bytes.
-  let extra;
-  if (state?.partial) {
-    for (const key of Object.keys(old.parts)) if (!key.startsWith("s/")) parts[key] = old.parts[key];
-    extra = old.extra;
-    let count = Object.keys(disk.artifacts).length - outputs.length;
-    for (const [path, value] of outputs) {
-      const bytes = size(value);
-      put("a/" + path, JSON.stringify(value), bytes);
-      extra += (count++ ? 1 : 0) + size(path) + 1 + bytes;
-    }
-  } else {
-    const packed = JSON.parse(encodeDisk(disk, owner));
-    for (const [name, value] of Object.entries(packed.artifacts)) {
-      put("a/" + name, JSON.stringify(value), size(value));
-    }
-    if (packed.toolset) put("tools", JSON.stringify(packed.toolset), size(packed.toolset));
-    extra = size(packed) - size(packed.files) - size(directories);
-  }
+  const metadata = await packParts(disk, state, parts, put);
+  const { extra } = metadata;
   for (const dir of [...directories, ...Object.keys(disk.files)])
     check(!Object.hasOwn(disk.artifacts ?? {}, dir), "An artifact blocks this directory or file.");
   const names = Object.keys(disk.files);
@@ -283,9 +367,10 @@ export async function commit(db, owner, disk) {
   for (const path of names) bytes += size(path) + 1 + parts["s/" + path];
   bytes += new TextEncoder().encode(owner).length + 16;
   check(bytes <= maxDiskBytes, `Disk limit exceeded. This revision needs ${bytes} of ${maxDiskBytes} bytes.`);
+  if (preview) return;
   const stamp = crypto.randomUUID();
-  const profile = state?.partial ? old.profile : disk.toolset && {folder: disk.toolset.folder, revision: disk.toolset.revision};
-  const head = JSON.stringify({ layout: 2, stamp, directories, parts, extra, profile });
+  const profile = metadata.pin && {folder: metadata.pin.folder, revision: metadata.pin.revision};
+  const head = JSON.stringify({ layout: 2, stamp, directories, parts, ...metadata, profile });
   const update = revision === 0
     ? db.prepare("INSERT OR IGNORE INTO disks(owner,revision,files) VALUES(?,1,?)").bind(owner, head)
     : db.prepare("UPDATE disks SET files=?, revision=revision+1 WHERE owner=? AND revision=? AND json_extract(files,'$.stamp') IS ?")
@@ -303,15 +388,17 @@ export async function commit(db, owner, disk) {
   const loaded = new Map(state?.loaded);
   for (const key of removed) loaded.delete(key);
   for (const [key, body] of Object.entries(changed)) loaded.set(key, body);
-  states.set(disk, { db, owner, head: JSON.parse(head), loaded, partial: state?.partial });
+  states.set(disk, { db, owner, head: { ...JSON.parse(head), copies: metadata.copies }, loaded, partial: state?.partial });
   return { revision: revision + 1 };
 }
 
 // Resolve imports with the bundled WATT parser, never by matching comments
 // or strings. Pin every frontier to the manifest used for the entry.
-export async function projectSources(disk, modules, roots) {
+export async function projectSources(disk, modules, roots, root = "") {
   const sources = Object.create(null);
   let pending = roots;
+  const inside = path => !root || path.startsWith(root + "/");
+  check(roots.every(inside), "Source outside build root.");
   while (pending.length) {
     await loadSources(disk, pending);
     const next = new Set();
@@ -323,7 +410,9 @@ export async function projectSources(disk, modules, roots) {
           { [path]: text }, "", null, { outputs: [] });
         if (!output.startsWith("D")) continue;
         for (const edge of JSON.parse(output.slice(1, output.indexOf("\n")))) {
-          if (!edge.startsWith("/")) next.add(resolvePath(disk, parent(path), edge, true));
+          if (edge.startsWith("/")) continue;
+          const dependency = resolvePath(disk, parent(path), edge, true);
+          if (inside(dependency)) next.add(dependency);
         }
       } catch {
         // The compiler provides the authoritative diagnostic for malformed input.
@@ -335,20 +424,20 @@ export async function projectSources(disk, modules, roots) {
 }
 
 export async function operate(env, owner, name, args, modules) {
-  const project = ["build", "check", "test", "run"].includes(name) && args.compiler === undefined;
-  const selection = name === "delete_source" ? head => Object.hasOwn(head.parts, "a/" + args.path) ? "project" : []
-    : ["list_files", "write_source", "mkdir", "rmdir", "install"].includes(name) ? []
-    : ["read_source", "review", "query", "move_source", "copy_source"].includes(name) ? [editablePath(args.path)]
-    : project ? head => head.parts.tools ? undefined : [] : undefined;
+  const selection = ["read_source", "review", "query", "move_source", "copy_source"].includes(name)
+    ? [editablePath(args.path)] : [];
   const disk = await snapshot(env.DB, owner, selection);
   const { revision, files, directories, artifacts = {} } = disk;
   if (name === "set_toolset") {
     check(revision === args.revision, "Disk changed. Reload before switching tools.");
+    const state = states.get(disk);
+    if (state) state.replaceTools = true;
     if (args.folder === null) delete disk.toolset;
     else {
       const folder = pathOf(args.folder, true);
       try {
-        disk.toolset = buildTools(modules, files, folder, revision);
+        const paths = roles.map(role => folder + "/" + role + ".watt");
+        disk.toolset = buildTools(modules, await projectSources(disk, modules, paths), folder, revision);
       } catch (e) {
         throw new DiskError(e.message.slice(0, 600));
       }
@@ -463,10 +552,12 @@ export async function operate(env, owner, name, args, modules) {
   try {
     // A one-shot MCP experiment is compiled from source by the bundled
     // compiler. It cannot change the active toolset or persist a binary.
-    const override =
-      args.compiler === undefined ? undefined : compile(modules.compiler, files, pathOf(args.compiler));
+    const program = args.compiler === undefined ? undefined : pathOf(args.compiler);
+    const override = program
+      ? compile(modules.compiler, await projectSources(disk, modules, [program]), program) : undefined;
     const external = name === "test" && args.suite !== undefined ? pathOf(args.suite) : undefined;
-    const inputs = project && !disk.toolset ? await projectSources(disk, modules, [path, external].filter(Boolean)) : files;
+    if (!program) await loadTools(disk, ["compiler"]);
+    const inputs = await projectSources(disk, modules, [path, external].filter(Boolean));
     const { binary, suite } = build(modules, disk.toolset, inputs, path, name === "test", override, external);
     if (name === "check") return { output: "OK · " + binary.length + " bytes", passed: true };
     if (name === "build")

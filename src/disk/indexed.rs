@@ -243,7 +243,7 @@ fn image_version(file: &File, sum: Hash) -> Result<Hash> {
     Ok(hash.finalize().into())
 }
 
-pub(super) fn publish(disk: &Disk, generation: u64) -> Result<Hash> {
+pub(super) fn publish(disk: &Disk, generation: u64) -> Result<(Hash, u64)> {
     let path = &disk.path;
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -254,9 +254,10 @@ pub(super) fn publish(disk: &Disk, generation: u64) -> Result<Hash> {
     }
     let mut file = options.create_new(generation == 0).open(path)?;
     file.try_lock().context("indexed disk busy")?;
-    if generation == 0 {
+    let previous = if generation == 0 {
         file.write_all(MAGIC)?;
         file.set_len(START)?;
+        None
     } else {
         ensure!(
             path.symlink_metadata()?.is_file(),
@@ -269,7 +270,13 @@ pub(super) fn publish(disk: &Disk, generation: u64) -> Result<Hash> {
                 && current.image_version == disk.image_version,
             "disk changed during execution"
         );
-    }
+        // Compare only after checking the locked generation. A stale
+        // writer must fail even when its proposed output is unchanged.
+        if current.original == Some(revision(disk)) {
+            return Ok((current.image_version.unwrap(), generation));
+        }
+        Some(current)
+    };
     let mut files = Vec::new();
     file.seek(SeekFrom::End(0))?;
     for (name, data) in &disk.files {
@@ -282,6 +289,14 @@ pub(super) fn publish(disk: &Disk, generation: u64) -> Result<Hash> {
                 size: u32::try_from(bytes.len())?,
                 blocks: blocks(bytes),
             };
+            // A batch may also contain unchanged compiler outputs.
+            // Reuse their immutable extents in the new manifest.
+            if let Some(Payload::Indexed(old)) = previous.as_ref().and_then(|d| d.files.get(name)) {
+                if old.record.size == record.size && old.record.blocks == record.blocks {
+                    files.push((name.clone(), old.record.clone()));
+                    continue;
+                }
+            }
             file.write_all(bytes)?;
             record
         };
@@ -307,5 +322,5 @@ pub(super) fn publish(disk: &Disk, generation: u64) -> Result<Hash> {
     file.seek(SeekFrom::Start(PAGE * (1 + generation % 2)))?;
     file.write_all(&page)?;
     file.sync_all()?;
-    image_version(&file, sum.into())
+    Ok((image_version(&file, sum.into())?, next))
 }

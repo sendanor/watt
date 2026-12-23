@@ -1,5 +1,6 @@
 // A disposable storage view. Never load a tool or inherit a grant from it.
 import { digest, hex } from "./access.mjs";
+import { loadSources, loadArtifacts } from "./disk.mjs";
 import { decode } from "./toolset.mjs";
 
 const utf8 = new TextEncoder();
@@ -79,26 +80,32 @@ async function unpack(bytes) {
   return { files, directories, parents, tail, revision: hex(await sha(sum)) };
 }
 
-export async function openMount(disk, root, folder = false) {
+export async function openMount(disk, root, folder = false, include = () => true) {
   const artifacts = disk.artifacts ?? {};
   let files, revision, directories;
   if (!folder && Object.hasOwn(artifacts, root)) {
+    await loadArtifacts(disk, [root]);
     return unpack(decode(artifacts[root]));
   } else {
     const base = folder ? root : root + "/files";
     if (root) {
       if (!folder) {
         const marker = root + "/.watt-disk";
+        await loadArtifacts(disk, [marker]);
         check(Object.hasOwn(artifacts, marker) && text.decode(decode(artifacts[marker])) === "WATT files 1\n");
       }
       check(disk.directories.includes(base));
     }
     const prefix = root ? base + "/" : "";
     directories = new Set(disk.directories.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)));
+    const selected = path => path.startsWith(prefix) && include(path.slice(prefix.length));
+    await loadSources(disk, Object.keys(disk.files).filter(selected));
+    await loadArtifacts(disk, Object.keys(artifacts).filter(selected));
     files = Object.create(null);
     for (const [path, value] of Object.entries({ ...disk.files, ...artifacts })) {
       if (path.startsWith(prefix))
-        files[path.slice(prefix.length)] = Object.hasOwn(disk.files, path) ? utf8.encode(value) : decode(value);
+        files[path.slice(prefix.length)] = !selected(path) ? null :
+          Object.hasOwn(disk.files, path) ? utf8.encode(value) : decode(value);
     }
     // A directory shares the owner's optimistic commit boundary.
     revision = await digest(JSON.stringify([disk.revision, root]));
@@ -140,7 +147,8 @@ export async function replaceEntries(view, changes) {
 }
 
 export async function readMount(disk, root, op, operand) {
-  const { files, revision } = await openMount(disk, root);
+  const { files, revision } = await openMount(disk, root, false, name =>
+    op === "cat" ? name === operand.replace(/^\/home\//, "") : op === "snapshot" && /\.watt?$/.test(name));
   if (op === "cat") {
     const path = operand.replace(/^\/home\//, "");
     check(valid(path) && Object.hasOwn(files, path));

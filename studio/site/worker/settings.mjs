@@ -1,7 +1,7 @@
 import { executeWasi } from "./wasm.mjs";
 import { digest } from "./access.mjs";
 import { parent, resolvePath } from "./paths.mjs";
-import { DiskError } from "./disk.mjs";
+import { DiskError, loadSources } from "./disk.mjs";
 
 const encoder = new TextEncoder();
 const encode = (data) => btoa(String.fromCharCode(...new Uint8Array(data)));
@@ -112,6 +112,7 @@ export async function reviewSelection(secret, owner, settings, body, disk, modul
         typeof path === "string" && /\.watt?$/.test(path) && Object.hasOwn(disk.files, path)))
     throw new DiskError("Select distinct saved WATT sources on the current disk.");
   const key = await decrypt(secret, owner, settings);
+  await loadSources(disk, paths);
   const sources = paths.map(path => [path, disk.files[path]]);
   const files = [], analysis = [], omitted = ["Only selected files. No execution or history."];
   let instructions;

@@ -1,10 +1,10 @@
 // Only the trusted shell plan selects files. A profile may change its
 // report, but cannot add an import, open another disk or publish artifacts.
 import { directory } from "./paths.mjs";
-import { pathOf } from "./disk.mjs";
+import { pathOf, loadSources, loadTools } from "./disk.mjs";
 import { compiler, tool } from "./toolset.mjs";
 
-export function indexSources(modules, disk, cwd, [, mode, root, selection]) {
+export async function indexSources(modules, disk, cwd, [, mode, root, selection]) {
   const snapshot = disk.toolset?.index ? disk.toolset : null;
   const dir = directory(disk, cwd, root);
   const prefix = dir ? dir + "/" : "";
@@ -23,6 +23,8 @@ export function indexSources(modules, disk, cwd, [, mode, root, selection]) {
   }
   // The entire disk already fits the native 1 MiB source budget. Keep
   // imports relative to the selected root, without implicit dependencies.
+  await loadSources(disk, Array.from(pins.keys(), file => prefix + file));
+  if (snapshot) await loadTools(disk, ["source", "compiler"]);
   const files = Object.create(null);
   for (const file of pins.keys()) {
     if (!Object.hasOwn(disk.files, prefix + file)) throw Error("File not found.");

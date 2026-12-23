@@ -1,5 +1,5 @@
 // Studio sends only the named inputs, never a disk snapshot, to the provider.
-import { commit, DiskError, pathOf, snapshot } from "./disk.mjs";
+import { commit, DiskError, pathOf, snapshot, loadSources, loadArtifacts } from "./disk.mjs";
 import { ask, compile, invoke, executeWasi } from "./wasm.mjs";
 import { digest } from "./access.mjs";
 import { parent } from "./paths.mjs";
@@ -29,7 +29,7 @@ function excerpt(modules, input, question, lines) {
 // TODO(portability): Add evidence, model-directed edits and workload comparisons to WATT previews.
 // Keep network permission on the host and refuse writes from model output.
 export async function author(db, owner, body, modules, send, model, reserve) {
-  const disk = await snapshot(db, owner, body.action === "explain" ? [body.path] : undefined);
+  const disk = await snapshot(db, owner, []);
   const { files, revision, directories } = disk;
   const { action, path, question = "", lines, suite, use = [] } = body;
   requireInput(revision === body.revision, "Disk changed. Reload before sending source.");
@@ -43,6 +43,7 @@ export async function author(db, owner, body, modules, send, model, reserve) {
   };
   if (action === "explain") {
     requireInput(!use.length && suite === undefined, "Explain accepts a single source.");
+    await loadSources(disk, [path]);
     const selection = excerpt(modules, read(path), question, lines);
     // The WATT selector already produced a complete single-line request.
     // Avoid truncating it through the interactive ask command's line buffer.
@@ -70,22 +71,23 @@ export async function author(db, owner, body, modules, send, model, reserve) {
   const sourceTool = (args, input) =>
     executeWasi(modules.source, ["source.wasm", ...args], input, "", null, { outputs: [] }).output;
   let parts = "";
-  const select = (name, pin = "") => {
+  const select = async (name, pin = "") => {
     pathOf(name);
     requireInput(!Object.hasOwn(inputs, name), "Repeated source file.");
+    await loadSources(disk, [name]);
     const text = read(name);
     inputs[name] = text;
     parts += sourceTool(["index-entry", name, "json", pin], { [name]: text });
     requireInput(parts.length <= 8192, "Agent input exceeds 8 KiB. Select fewer files.");
   };
-  if (optimize) select(path);
+  if (optimize) await select(path);
   for (const spec of use) {
     requireInput(typeof spec === "string", "Invalid library path.");
     const [name, pin, ...extra] = spec.split("@");
     requireInput(!extra.length && pin !== "" && !pin?.includes("\0"), "PIN_MISMATCH");
-    select(name, pin);
+    await select(name, pin);
   }
-  if (suite !== undefined) select(suite);
+  if (suite !== undefined) await select(suite);
   const prompt = sourceTool(["author", "parts", action, path, suite ?? "", "task"], { parts, task: question });
   // Compile the immutable checks before charging for the request.
   const original = optimize ? build(modules, null, inputs, path, true) : null;
@@ -104,6 +106,7 @@ export async function author(db, owner, body, modules, send, model, reserve) {
       (!parent(session) || directories.includes(parent(session))), "Choose an existing folder and a .json session file.");
     const artifacts = (disk.artifacts ??= {});
     requireInput(Object.hasOwn(artifacts, session) === resume, "Choose a new session or use --resume with an existing file.");
+    if (resume) await loadArtifacts(disk, [session]);
     if (resume) state = new TextDecoder("utf-8", { fatal: true }).decode(decode(artifacts[session]));
   }
   async function save(next) {

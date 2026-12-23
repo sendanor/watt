@@ -624,8 +624,9 @@ impl Disk {
         );
         self.insert(name, data.to_vec())?;
         if let Some(generation) = self.indexed {
-            self.image_version = Some(indexed::publish(self, generation)?);
-            self.indexed = Some(generation + 1);
+            let (version, committed) = indexed::publish(self, generation)?;
+            self.image_version = Some(version);
+            self.indexed = Some(committed);
             self.original = Some(indexed::revision(self));
         } else if self.directory {
             directory::publish(self)?;

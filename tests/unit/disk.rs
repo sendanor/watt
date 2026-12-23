@@ -88,6 +88,17 @@ fn selective_reads_and_publication_have_bounded_payload_io() -> Result<()> {
         parent.publish()?;
         assert_eq!(Disk::open(&path)?.get("mount/data")?, digest.as_slice());
         if indexed {
+            let mut active = Disk::open(&path)?;
+            let mut stale = active.clone();
+            let size = fs::metadata(&path)?.len();
+            active.checkpoint("main.watt", b"(module)\n")?;
+            assert_eq!(fs::metadata(&path)?.len(), size);
+            active.insert("cold.bin", vec![42; 1 << 20])?;
+            active.insert("new", vec![1])?;
+            active.publish()?;
+            assert!(fs::metadata(&path)?.len() < size + 65536);
+            stale.insert("main.watt", b"(module)\n".to_vec())?;
+            assert!(stale.publish().is_err());
             fs::remove_file(path)?;
         } else {
             fs::remove_dir_all(path)?;

@@ -223,7 +223,7 @@ async function browser(body, env, owner, modules, audience) {
     };
     if (action === "architecture") {
       if (!(await allowed(db, owner, "compute"))) throw new DiskError("Compute limit reached.");
-      return reviewSelection(env.WATT_SETTINGS_KEY, owner, settings, body, await snapshot(db, owner), modules, reserve);
+      return reviewSelection(env.WATT_SETTINGS_KEY, owner, settings, body, await snapshot(db, owner, []), modules, reserve);
     }
     if (action === "generate" || action === "optimize")
       return author(db, owner, body, modules, (text) =>

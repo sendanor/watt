@@ -2,7 +2,7 @@ import { runtimeExports } from "./policy.mjs";
 // Only the two bundled modules run directly in the Worker. Targets,
 // harnesses and private compilers stay inside fresh Wasmi interpreters.
 import { compiler, decode } from "./toolset.mjs";
-import { pathOf } from "./disk.mjs";
+import { pathOf, loadTools, loadArtifacts, projectSources } from "./disk.mjs";
 
 const utf8 = new TextEncoder();
 const hex = n => n.toString(16).padStart(2, "0");
@@ -227,6 +227,7 @@ export async function benchmark(modules, disk, args, resolve, binary) {
     const file = pathOf(resolve(name), true);
     if (path === file || !file.endsWith(".json") || !Object.hasOwn(disk.artifacts, file))
       throw Error("Choose an existing JSON report and a separate output.");
+    await loadArtifacts(disk, [file]);
     return saved(modules, meter, disk.artifacts[file]);
   }
   if (recheck) {
@@ -237,10 +238,15 @@ export async function benchmark(modules, disk, args, resolve, binary) {
     return finish(result, path, format);
   }
   const old = baseline ? await read(baseline) : null;
+  const inputs = [source, impl, suite, previous].filter(Boolean).map(resolve);
+  const binaries = inputs.filter(name => name.endsWith(".wasm"));
+  if (program) binaries.push(resolve(program));
+  await loadArtifacts(disk, binaries);
   const override = program ? binary(resolve(program)) : undefined;
   const snapshot = disk.toolset?.bench ? disk.toolset : null;
-  const files = folder ? Object.fromEntries(Object.entries(disk.files).filter(([name]) =>
-    name.startsWith(folder + "/"))) : disk.files;
+  const roots = inputs.filter(name => !name.endsWith(".wasm"));
+  if (roots.length && snapshot && !program) await loadTools(disk, ["compiler"]);
+  const files = await projectSources(disk, modules, roots, folder);
   function artifact(input, bench) {
     const name = resolve(input);
     if (name.endsWith(".wasm") && !(bench && suite)) return binary(name);

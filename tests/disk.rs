@@ -817,6 +817,12 @@ fn shell_links_and_tests_on_independent_versioned_mounts() {
             "app.wasm",
         ];
         p.cli(&shell, 0);
+        if mode == "--indexed" {
+            let before = p.read(name);
+            p.cli(&shell, 0);
+            assert_eq!(p.read(name).len(), before.len());
+            assert!(p.read(name) == before);
+        }
         shell.pop();
         shell[6] = "test";
         assert!(p.cli(&shell, 0).contains("PASS test_main"));
@@ -849,4 +855,40 @@ fn shell_links_and_tests_on_independent_versioned_mounts() {
         p.cli(&["disk", "cat", "image", "lib/math.watt"], 0),
         include_str!("../examples/link/lib/math.watt")
     );
+}
+
+#[test]
+fn unchanged_indexed_put_preserves_generation_and_checks_revision() {
+    let p = Project::new("indexed-noop");
+    p.put(
+        "value.watt",
+        &format!("(module){}", " ".repeat((1 << 20) - 8)),
+    );
+    p.cli(&["disk", "create", "--indexed", "img", "value.watt"], 0);
+    let initial = p.read("img");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&p.cli(&["disk", "snapshot", "img", "--paths"], 0)).unwrap();
+    let revision = snapshot["revision"].as_str().unwrap();
+    let put = [
+        "disk",
+        "put",
+        "img",
+        "value.watt",
+        "value.watt",
+        "--revision",
+        revision,
+    ];
+    for _ in 0..3 {
+        p.cli(&put, 0);
+        assert_eq!(p.read("img").len(), initial.len());
+        assert!(p.read("img") == initial);
+    }
+    p.put("other", "x");
+    p.cli(&["disk", "put", "img", "other", "other"], 0);
+    let changed = p.read("img");
+    p.cli(&put, 2);
+    assert!(p.read("img") == changed);
+    assert!(p
+        .cli(&["disk", "cat", "img", "value.watt"], 0)
+        .starts_with("(module)"));
 }
