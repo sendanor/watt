@@ -5128,3 +5128,119 @@ test("original split rows upgrade on the next save and preserve aliases and tool
   assert.equal(current.toolset.shell, shellBytes);
   assert.equal(current.files["main.watt"], "(module)");
 });
+
+test("source grants reject entries before loading rows or asking for buffers", async () => {
+  const { shell } = await import("./site/worker/shell.mjs");
+  const owner = "early-root";
+  const files = JSON.parse(read("tests/query-imports.json", "utf8"));
+  files["src/pipeline.watt"] = read("examples/source/pipeline.watt", "utf8");
+  files["cold.watt"] = "(module)" + " ".repeat(524288 - 8);
+  files["src2/other.watt"] = "(module)";
+  await commit(env.DB, owner, { revision:0, files, directories:["src", "src/lib", "src2"] });
+  const reads = [];
+  const DB = countedDatabase(reads);
+  const cmd = (raw, options = {}) => shell({DB}, owner, {raw, revision:1, ...options}, modules);
+  const rows = raw => {
+    const data = reads.splice(0);
+    if (process.env.WATT_IO_TRACE) console.log(raw, data);
+    return data.map(([name]) => name);
+  };
+  const rejected = [];
+  for (const verb of ["query", "expand", "expand --unfused"]) {
+    for (const input of ["--root src cold.watt", "--root missing cold.watt", "--root src src2/other.watt",
+      "--root ./src src/../cold.watt", "--root src/lib/.. ./cold.watt"]) {
+      const raw = verb + " " + input;
+      await assert.rejects(cmd(raw), /outside|directory/i);
+      rejected.push(...rows(raw));
+    }
+  }
+  assert.deepEqual(rejected, []);
+  await assert.rejects(cmd("query --root src cold.watt", {current:"cold.watt", dirty:true}), /outside/i);
+  assert.deepEqual(reads, []);
+  const path = "src/main.watt";
+  const deps = ["s/src/lib/bridge.watt", "s/src/pipeline.watt"];
+  for (const raw of ["query --root src/lib/.. src/./main.watt", "expand --root ./src src/main.watt --unfused"]) {
+    assert.equal((await cmd(raw)).passed, true);
+    assert.deepEqual(rows(raw), ["s/" + path, ...deps]);
+  }
+  const opts = { current:path, dirty:true, cwd:"src" };
+  const raw = "query --root . main.watt";
+  assert.deepEqual(await cmd(raw, opts), {buffer:true});
+  const reply = await cmd(raw, {...opts, stdin:files[path] + "\n"});
+  assert.deepEqual(JSON.parse(reply.output).diagnostics, []);
+  assert.deepEqual(rows(raw), deps);
+  const stream = "query --stdin --root src " + path;
+  const streamed = await cmd(stream, {stdin:files[path]});
+  assert.deepEqual(JSON.parse(streamed.output).diagnostics, []);
+  assert.deepEqual(rows(stream), deps);
+});
+
+test("directory editor reads only mounted operands and reachable imports", async () => {
+  const { shell } = await import("./site/worker/shell.mjs");
+  const owner = "mounted-io";
+  const source = read("examples/source/main.wat", "utf8");
+  const editor = read("examples/source/edit.watt", "utf8");
+  const program = encode(compile(modules.compiler, { "edit.watt": editor }, "edit.watt"));
+  const prefix = "tree/files/";
+  const marker = "tree/.watt-disk";
+  const files = {
+    "main.wat": "(broken parent)",
+    [prefix + "main.wat"]: source,
+    [prefix + "cold.watt"]: "(module)" + " ".repeat(524288 - 8),
+  };
+  const artifacts = {
+    [marker]: encode(new TextEncoder().encode("WATT files 1\n")),
+    [prefix + "edit.wasm"]: program,
+    [prefix + "unrelated.wasm"]: "A".repeat(262144),
+    "edit.wasm": "invalid",
+  };
+  await commit(env.DB, owner, { revision:0, files, directories:["tree", "tree/files"], artifacts });
+  const reads = [];
+  const DB = countedDatabase(reads);
+  let revision = 1;
+  const cmd = raw => shell({DB}, owner, {raw, revision}, modules);
+  function rows(raw) {
+    const data = reads.splice(0);
+    if (process.env.WATT_IO_TRACE) console.log(raw, data, data.reduce((n, [, bytes]) => n + bytes, 0));
+    return data.map(([name]) => name).sort();
+  }
+  const expected = ["a/" + marker, "s/" + prefix + "main.wat", "a/" + prefix + "edit.wasm"];
+  const edit = "tool --disk tree edit.wasm main.wat";
+  for (const raw of [edit, edit + " --write"]) {
+    const reply = await cmd(raw);
+    assert.equal(reply.revision, raw === edit ? 1 : 2);
+    revision = reply.revision;
+    assert.deepEqual(rows(raw), [...expected].sort());
+  }
+  const saved = await snapshot(env.DB, owner);
+  assert.equal(saved.files[prefix + "main.wat"], source.replace("const 2", "const 3"));
+  assert.equal(saved.files["main.wat"], files["main.wat"]);
+  for (const operands of ["edit.wasm ../main.wat", "../edit.wasm main.wat", "missing.wasm main.wat",
+    "edit.wasm missing.wat", "edit.wasm /outside/main.wat"]) {
+    await assert.rejects(cmd("tool --disk tree " + operands));
+    assert.deepEqual(rows(operands), ["a/" + marker]);
+  }
+  saved.directories.push(prefix + "lib", prefix + "app", "lib");
+  saved.files[prefix + "app/main.wat"] = source.replace("(module", '(module (import-source "../lib/bridge.watt" "value" (func $get (result i32)))');
+  saved.files[prefix + "lib/bridge.watt"] = '(module (import-source "leaf.watt" "one" (func $one (result i32))) (func (export "value") (result i32) call $one))';
+  saved.files[prefix + "lib/leaf.watt"] = '(module (func (export "one") (result i32) i32.const 1))';
+  saved.files["lib/leaf.watt"] = "(invalid parent)";
+  saved.artifacts[prefix + "alias.wasm"] = program;
+  revision = (await commit(env.DB, owner, saved)).revision;
+  assert.deepEqual(storedDisk(owner).artifacts[prefix + "alias.wasm"], {copyOf:prefix + "edit.wasm"});
+  const nested = "tool --disk tree ./alias.wasm /home/app/main.wat";
+  for (const raw of [nested, nested + " --write"]) {
+    const reply = await cmd(raw);
+    assert.equal(reply.revision, raw === nested ? 3 : 4);
+    revision = reply.revision;
+    assert.deepEqual(rows(raw), ["a/" + marker, "a/" + prefix + "edit.wasm",
+      ...["app/main.wat", "lib/bridge.watt", "lib/leaf.watt"].map(name => "s/" + prefix + name)].sort());
+  }
+  const after = await snapshot(env.DB, owner);
+  assert.match(after.files[prefix + "app/main.wat"], /const 3/);
+  after.files[prefix + "app/main.wat"] = saved.files[prefix + "app/main.wat"].replace("../lib/bridge.watt", "../../lib/leaf.watt");
+  revision = (await commit(env.DB, owner, after)).revision;
+  await assert.rejects(cmd(nested + " --write"));
+  assert.deepEqual(rows("escaped import"), ["a/" + marker, "a/" + prefix + "edit.wasm", "s/" + prefix + "app/main.wat"].sort());
+  assert.equal((await snapshot(env.DB, owner)).revision, revision);
+});

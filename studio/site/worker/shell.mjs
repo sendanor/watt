@@ -4,7 +4,7 @@ import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode
 import { editablePath, snapshot, loadTools, loadSources, loadArtifacts, projectSources, commit, diskToken, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
-import { openMount, readMount, replaceEntries } from "./mount.mjs";
+import { openMount, readMount, readMounted, replaceEntries } from "./mount.mjs";
 import { benchmark } from "./benchmark.mjs";
 import { allowed } from "./access.mjs";
 
@@ -225,9 +225,11 @@ export async function shell(env, owner, body, modules) {
     }
   }
 
-  // The granted snapshot has already been filtered by owner and root.
-  // Never grant the expander a second file or publish its temporary writes.
-  async function prepareImports(imports, entry, edges) {
+  const sourceDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  // Resolve each edge in its own mount and grant one input at a time.
+  // A missing mounted source must never fall back to the parent disk.
+  async function prepareImports(imports, entry, edges, view) {
+    const scope = view ? { directories: [...view.directories] } : disk;
     const seen = new Set([entry]);
     const queue = [[entry, edges]];
     for (const [file, names, origin] of queue) {
@@ -236,7 +238,7 @@ export async function shell(env, owner, body, modules) {
         if (name.startsWith("/") || !/\.watt?$/.test(name)) continue;
         let path;
         try {
-          path = resolvePath(disk, parent(file), name, true);
+          path = resolvePath(scope, parent(file), name, true);
         } catch {
           // Leave malformed and missing imports to the compiler.
           continue;
@@ -245,8 +247,11 @@ export async function shell(env, owner, body, modules) {
         seen.add(path);
         requireInput(seen.size <= 64, "Query source limit exceeded.");
         if (imports[path] === null) {
-          await loadSources(disk, [path]);
-          imports[path] = files[path];
+          if (view) imports[path] = sourceDecoder.decode(await readMounted(disk, view, path));
+          else {
+            await loadSources(disk, [path]);
+            imports[path] = files[path];
+          }
         }
         const input = { [path]: imports[path] };
         const args = ["source.wasm", "dependency-input", path];
@@ -520,8 +525,19 @@ export async function shell(env, owner, body, modules) {
       // A single read-only WATT query can inspect an editor snapshot.
       // Request text only after checking the trusted launch sequence.
       const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect", "inspect2"].includes(args[1]);
+      // Resolve the entry and root before asking for editor text or
+      // materializing any source. Both expansion modes share this grant.
+      let sourceRoot = "", entry;
+      if (mode === 0 && args[0] === "source.wasm" &&
+          ["inspect", "inspect2", "expand", "staged"].includes(args[1])) {
+        sourceRoot = args[3] ? resolvePath(disk, cwd, args[3], true) : "";
+        requireInput(!sourceRoot || directories.includes(sourceRoot), "Source directory not found.");
+        entry = pathOf(resolvePath(disk, cwd, args[2], true));
+        requireInput(!sourceRoot || entry.startsWith(sourceRoot + "/"),
+          query ? "Source outside query root." : "Source outside requested root.");
+      }
       if (body.dirty && !query) return { save: true };
-      if (query && body.dirty && resolve(args[2]) === current && body.stdin === undefined)
+      if (query && body.dirty && (entry ?? resolve(args[2])) === current && body.stdin === undefined)
         return { buffer: true };
       if (!compute) {
         requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
@@ -535,16 +551,22 @@ export async function shell(env, owner, body, modules) {
         const named = args[1] === "tool" && args.length === 7;
         const root = named ? resolvePath(disk, cwd, args[6], true) : "";
         requireInput(!named || root, "Select a named disk.");
-        const view = named ? await openMount(disk, root) : null;
+        const view = named ? await openMount(disk, root, false, () => false) : null;
         const localPath = view
           ? name => resolvePath({ directories: [...view.directories] }, "", name, true)
           : resolve;
-        const path = pathOf(localPath(args[2]));
+        const path = entry ?? pathOf(localPath(args[2]));
+        const operand = view ? localPath(args[3]) : undefined;
+        if (view) {
+          requireInput(operand.endsWith(".wasm") && Object.hasOwn(view.files, operand), "Editor not found.");
+          requireInput(Object.hasOwn(view.files, path), "Source not found.");
+        }
         args[2] = path;
         await loadTools(disk, ["source"]);
         if (["inspect", "inspect2", "expand", "staged", "patch", "tool"].includes(args[1]))
           await loadTools(disk, ["compiler"]);
-        if (!view && !(query && body.dirty && path === current)) await loadSources(disk, [path]);
+        const buffer = query && ((body.dirty && path === current) || (entry && args[4] && body.stdin !== undefined));
+        if (!view && !buffer) await loadSources(disk, [path]);
         if (args[1] === "doc" || args[1] === "lint") {
           const external = args.indexOf("--external", 3);
           if (external !== -1) {
@@ -559,21 +581,22 @@ export async function shell(env, owner, body, modules) {
         try {
           if (args[1] === "patch" || args[1] === "tool") {
             const editing = args[1] === "tool";
-            const input = localPath(args[3]);
+            const input = operand ?? localPath(args[3]);
             if (!view) await (editing ? loadArtifacts : loadSources)(disk, [input]);
             // Nested disks supply only source data and the requested editor.
             // Keep the compiler and patch engine pinned to the owner toolset.
-            const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-            const sources = view ? Object.fromEntries(Object.entries(view.files)
-              .filter(([name]) => /\.watt?$/.test(name))
-              .map(([name, data]) => [name, decoder.decode(data)])) : files;
+            const sources = view ? Object.create(null) : files;
+            if (view) {
+              for (const name of Object.keys(view.files)) if (/\.watt?$/.test(name)) sources[name] = null;
+              sources[path] = sourceDecoder.decode(await readMounted(disk, view, path));
+            }
             const request = editing ? "proposal.patch.json" : editablePath(input);
             requireInput(request !== path && Object.hasOwn(sources, path) && (editing || Object.hasOwn(files, request)),
               "Choose a saved source and a separate patch file.");
             let changes = files[request];
             if (editing) {
               const queryBytes = toolset ? decode(toolset.source) : modules.sourceBytes;
-              const program = view ? view.files[input] : binary(input);
+              const program = view ? await readMounted(disk, view, input) : binary(input);
               requireInput(input.endsWith(".wasm") && program, "Editor not found.");
               changes = candidate(modules.runtime, program, [queryBytes, path, sources[path]], {}, [], 7, modules.editorBytes).output;
             }
@@ -589,7 +612,7 @@ export async function shell(env, owner, body, modules) {
               ["source.wasm", "query-input", path], { [path]: text }, []).output);
             requireInput(!prepared || prepared.startsWith("T"), "Invalid patch expansion.");
             const imports = Object.fromEntries(Object.entries(sources).filter(([key]) => /\.watt?$/.test(key)));
-            await prepareImports(imports, path, edges);
+            await prepareImports(imports, path, edges, view);
             compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
               { ...loaded(imports), [path]: prepared ? prepared.slice(1) : text }, ["out.wasm"]);
             result.output = record.slice(split + 1);
@@ -605,17 +628,14 @@ export async function shell(env, owner, body, modules) {
             continue;
           }
           if (args[1] === "expand" || args[1] === "staged") {
-            const [, , , scope, format] = args;
-            const root = scope ? resolvePath(disk, cwd, scope, true) : "";
-            requireInput(!root || directories.includes(root), "Source directory not found.");
-            requireInput(!root || path.startsWith(root + "/"), "Source outside requested root.");
+            const format = args[4];
             requireInput(Object.hasOwn(files, path), "Source not found.");
             const record = tool(modules, toolset, "source", args.slice(0, 3), { [path]: files[path] }, []);
             const { edges, body: report } = queryRecord(record.output);
             const { text } = JSON.parse(report);
             validateText(text);
             const imports = Object.fromEntries(Object.entries(files)
-              .filter(([key]) => !root || key.startsWith(root + "/")));
+              .filter(([key]) => !sourceRoot || key.startsWith(sourceRoot + "/")));
             try {
               await prepareImports(imports, path, edges);
               compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
@@ -637,15 +657,12 @@ export async function shell(env, owner, body, modules) {
             const sources = body.dirty && path === current ? { [path]: input }
               : saved ? { [path]: files[path] } : {};
             if (args[1] === "inspect" || args[1] === "inspect2") {
-              const [, , , scope, stream, ...flags] = args;
-              const root = scope ? resolvePath(disk, cwd, scope, true) : "";
-              requireInput(!root || directories.includes(root), "Source directory not found.");
-              requireInput(!root || path.startsWith(root + "/"), "Source outside query root.");
+              const [, , , , stream, ...flags] = args;
               if (stream) sources[path] = input;
               requireInput(Object.hasOwn(sources, path), "Source not found.");
               // A new buffer has no workspace, even under an existing root.
               const imports = !saved ? {} : Object.fromEntries(Object.entries(files)
-                .filter(([key]) => !root || key.startsWith(root + "/")));
+                .filter(([key]) => !sourceRoot || key.startsWith(sourceRoot + "/")));
               // Only the compiler sees expanded code. The second source
               // invocation always uses the original revision and symbols.
               const prepare = saved ? "query-input" : "isolated-input";

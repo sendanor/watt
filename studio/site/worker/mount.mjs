@@ -82,7 +82,7 @@ async function unpack(bytes) {
 
 export async function openMount(disk, root, folder = false, include = () => true) {
   const artifacts = disk.artifacts ?? {};
-  let files, revision, directories;
+  let files, revision, directories, prefix;
   if (!folder && Object.hasOwn(artifacts, root)) {
     await loadArtifacts(disk, [root]);
     return unpack(decode(artifacts[root]));
@@ -96,7 +96,7 @@ export async function openMount(disk, root, folder = false, include = () => true
       }
       check(disk.directories.includes(base));
     }
-    const prefix = root ? base + "/" : "";
+    prefix = root ? base + "/" : "";
     directories = new Set(disk.directories.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)));
     const selected = path => path.startsWith(prefix) && include(path.slice(prefix.length));
     await loadSources(disk, Object.keys(disk.files).filter(selected));
@@ -110,7 +110,24 @@ export async function openMount(disk, root, folder = false, include = () => true
     // A directory shares the owner's optimistic commit boundary.
     revision = await digest(JSON.stringify([disk.revision, root]));
   }
-  return { files, revision, directories };
+  return { files, revision, directories, prefix };
+}
+
+// A directory view reserves all names but may defer their payloads. Only
+// join a name already in the mount. Images already hold verified bytes.
+export async function readMounted(disk, view, name) {
+  check(Object.hasOwn(view.files, name));
+  if (view.files[name] === null) {
+    const path = view.prefix + name;
+    if (Object.hasOwn(disk.files, path)) {
+      await loadSources(disk, [path]);
+      view.files[name] = utf8.encode(disk.files[path]);
+    } else {
+      await loadArtifacts(disk, [path]);
+      view.files[name] = decode(disk.artifacts[path]);
+    }
+  }
+  return view.files[name];
 }
 
 // Rewrite only the ordered file table. Preserve empty folders and the
