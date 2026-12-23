@@ -244,9 +244,10 @@ git -C sources status --short
 | `files/` | Guest `/home`. Each file contains its ordinary bytes. |
 | `.watt-disk` | Version marker and advisory lock. Track it in Git. |
 | `.gitignore`, `.gitattributes` | Ignore staging, allow tracking Wasm and preserve exact bytes. Review content before committing. |
+| `.watt-revision` | Optional 64-byte binding between the published metadata and its staged token. Ignore it in existing Git disks. |
 | `.watt-stage/` | Temporary numbered files and a JSON publication plan. Keep this out of Git. |
 
-The file tree is authoritative. WATT scans it when opening the disk and reconstructs its revision from sorted names and bytes. A fresh checkout needs no database, cache or import step. External additions, edits and deletions between commands are visible on the next open. WATT keeps only a bounded working copy in memory and replaces only changed files.
+The file tree is authoritative. On Unix, opening a disk checks names, types, sizes, device and inode numbers and nanosecond modification and change times. It reads no file contents unless a journal needs recovery. WATT repeats the metadata walk at publication to detect external changes anywhere in the checkout and enforce whole-disk quotas. This costs time proportional to the entry count. Use a local filesystem with reliable change times. Hosts without Unix change times still read and hash the tree. A directory token is local to the checkout. Reopen old previews after upgrading or moving the tree. A fresh checkout needs no database, cache or import step. External additions, edits and deletions between commands are visible on the next open. A WASI read transfers at most 64 KiB. Each uncached read rechecks the descriptor version before and after the transfer. Host requests for a complete file can share its immutable bytes across snapshots. Writes detach the edited file. Tokens for pending shell changes bind to the published tree via a disposable metadata file. Loss of that binding can invalidate a preview.
 
 Use a trusted local Linux filesystem with case-sensitive paths, file locks and atomic rename. Keep the disk root and its parent under your control. Stop WATT before external edits, Git operations or backups. Guest paths cannot address the Git directory, marker or staging area. Components are limited to 255 bytes. Symbolic links, hard links and Git control names such as `.git` and `.gitattributes` are rejected in the file tree. File permissions and timestamps are outside the virtual format. Empty directories persist on the checkout. Git does not track empty directories, so they disappear on a fresh clone.
 
@@ -256,11 +257,27 @@ WATT takes an exclusive marker lock during snapshot reads and publication. It re
 
 In the shared shell, `disk snapshot` selects the current mount. Its `files` array includes only `.wat` and `.watt` files. Treat the output as private. On a local disk the revision matches the native snapshot, including earlier changes in the same shell transaction. Studio snapshots use saved files and a SHA-256 token over the saved revision number and ordered source pairs. Tokens are local to the backing store. Save editor changes before requesting a snapshot. A snapshot omits binary artifacts and cannot restore a whole disk.
 
-The [sandbox MCP server](mcp.md) uses either disk format. `watt disk snapshot DISK` returns JSON containing a revision and a sorted array of UTF-8 WAT and WATT path and text pairs. All files contribute to the revision. Use `watt disk put DISK GUEST_PATH HOST_FILE --revision SHA256` to reject changes since a snapshot. The existing publication check still runs. This adds no files to either disk format.
+The [sandbox MCP server](mcp.md) uses either disk format. `watt disk snapshot DISK` returns JSON containing a revision and a sorted array of UTF-8 WAT and WATT path and text pairs. All files contribute to the revision. Use `watt disk put DISK GUEST_PATH HOST_FILE --revision SHA256` to reject changes since a snapshot. The existing publication check still runs. Use `--paths` for names alone or `--select FILE...` for a subset. Missing files are omitted. Use `--project FILE...` to include source imports, or `--preview FILE HOST_FILE` for the saved entry with dependencies of a proposed replacement. These native snapshot options retain the whole-disk revision. An unfiltered snapshot is an explicit full source export.
+
+## Indexed images
+
+Use the native host to create or migrate a disk for repeated work.
+
+```sh
+watt disk create --indexed active.wdisk examples/hello.wat
+watt disk migrate active.wdisk compact.wdisk
+watt disk snapshot compact.wdisk --select hello.wat
+```
+
+Migration accepts a folder or an image and requires a new destination. It reads all live files once. Verify the destination before switching agents. Keep the original as a backup. A version 2 image is a top-level native mount. Use version 1 for portable nested images and older tools.
+
+The nine-byte magic is `WATTDISK` and byte 2. Two 88-byte head records start at offsets 4096 and 8192. Each contains little-endian u64 generation, manifest offset and length, a SHA-256 manifest digest and a SHA-256 digest of the first 56 bytes. After offset 12288 the host appends changed file data and a JSON manifest of names, extents, SHA-256 digests per 64 KiB block and explicit directories. It syncs the data before switching the alternate head. Open selects the highest intact generation. A torn head leaves the previous generation available. A corrupt selected manifest fails closed. Block contents are checked on access. Listing does not certify every block. Checksums detect corruption, not malicious replacements.
+
+Readers keep an open file descriptor for their immutable extents. A writer locks the file, checks the starting generation and manifest identity, and appends its changes. Never edit or replace the underlying file during a command. Logical disk quotas apply to the live manifest. The file retains obsolete bytes and can grow beyond those quotas. Migrate into a fresh image to reclaim space or before sharing. Protect old copies as private data.
 
 ## Binary images
 
-The image is a deterministic sorted snapshot. `disk put` creates or replaces one path. `disk list` and `disk cat` read the image without extracting it. Publishing writes a new sibling ending in `.writing`, checks the starting digest, syncs the file and renames it over the image. A killed writer can leave a reservation. Confirm the writer has stopped before removing it.
+The default version 1 image is a deterministic sorted snapshot. `disk put` creates or replaces one path. `disk list` and `disk cat` read the image without extracting it. Publishing writes a new sibling ending in `.writing`, checks the starting digest, syncs the file and renames it over the image. A killed writer can leave a reservation. Confirm the writer has stopped before removing it.
 
 | Field | Encoding |
 | --- | --- |

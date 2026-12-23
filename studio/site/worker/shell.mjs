@@ -1,7 +1,7 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
 import { candidate, evaluate, invoke } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
-import { editablePath, snapshot, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
+import { editablePath, snapshot, projectSources, commit, encodeDisk, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { openMount, readMount, replaceEntries } from "./mount.mjs";
@@ -36,11 +36,39 @@ export async function shell(env, owner, body, modules) {
     typeof raw === "string" && !/[\r\n\0]/.test(raw) && utf8.encode(raw).length < 3584,
     "Enter one command of up to 3583 bytes.",
   );
-  const disk = await snapshot(env.DB, owner);
+  // Use only the bundled WATT launch plan for I/O selection. A pinned
+  // replacement still goes through the normal capability checks below.
+  const argv = current ? ["watt.wasm", "--editor", "/home/" + current] : ["watt.wasm"];
+  if (current) editablePath(current);
+  let plan, project = false;
+  const disk = await snapshot(env.DB, owner, head => {
+    if (head.parts.tools) return;
+    try {
+      plan = dispatch(modules, null, argv, raw + "\n");
+    } catch (error) {
+      throw new DiskError(error.message.slice(0, 600));
+    }
+    const [mode, command] = plan.calls[0] ?? [];
+    if (mode === 0 && command[0] === "tools.wasm" && plan.calls.length === 1) {
+      if (["list", "ls"].includes(command[1])) return [];
+      if (["cat", "cp"].includes(command[1]) && Object.hasOwn(head.parts, "s/" + resolvePath(head, cwd, command[2])))
+        return [resolvePath(head, cwd, command[2])];
+    }
+    if ((mode === 0 || mode === 4) && command[0] === "compiler.wasm" &&
+        plan.calls.every(([kind, args]) => (kind & 3) !== 0 || args[0] === "compiler.wasm") &&
+        ["build", "test", "check", "target"].includes(command[1])) {
+      project = true;
+      // Temporary outputs stay in pending. Only explicitly named existing
+      // binaries (for example --target) can supply an input to these calls.
+      if (plan.calls.every(([kind, args]) => kind === 4 || kind === 0 ||
+          ((kind & 3) !== 0 && !args.some(arg => arg.endsWith(".wasm") &&
+            Object.hasOwn(head.parts, "a/" + resolvePath(head, cwd, arg)))))) return [];
+      return "project";
+    }
+  });
   const { revision, files, directories, toolset } = disk;
   requireInput(revision === body.revision, "Disk changed. Reload before running.");
   requireInput(cwd === "" || directories.includes(cwd), "Directory not found.");
-  if (current) editablePath(current);
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
@@ -254,14 +282,14 @@ export async function shell(env, owner, body, modules) {
     requireInput(src !== out, "Choose a separate output for the source.");
     // Keep workspace-relative names for imports and diagnostics. Filter
     // before either the bundled or a user-selected compiler gets the files.
-    let sources = files;
+    let sources = project ? Object.fromEntries(Object.entries(files).filter(([, value]) => value !== null)) : files;
     if (args[1] === "build" && args[5] === "--root") {
       const root = resolvePath(disk, cwd, args[6], true);
       requireInput(!root || directories.includes(root), "Source directory not found.");
       if (root) {
         const prefix = root + "/";
         requireInput(src.startsWith(prefix), "Source outside build root.");
-        sources = Object.fromEntries(Object.entries(files).filter(([key]) => key.startsWith(prefix)));
+        sources = Object.fromEntries(Object.entries(sources).filter(([key]) => key.startsWith(prefix)));
       }
       args.length = 5;
     }
@@ -350,12 +378,21 @@ export async function shell(env, owner, body, modules) {
   // reserve compute quota before starting any child or publishing changes.
 
   try {
-    const args = current ? ["watt.wasm", "--editor", "/home/" + current] : ["watt.wasm"];
-    if (toolset) {
+    if (toolset || project) {
       requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
       compute = true;
     }
-    const { output, calls } = dispatch(modules, toolset, args, raw + "\n");
+    const { output, calls } = plan ?? dispatch(modules, toolset, argv, raw + "\n");
+    if (project) {
+      const roots = [];
+      for (const [mode, args] of calls) {
+        if ((mode & 3) !== 0) continue;
+        roots.push(resolve(args[args[1] === "test" ? 3 : 2]));
+        const suite = args.indexOf("--suite");
+        if (suite >= 0) roots.push(resolve(args[suite + 1]));
+      }
+      await projectSources(disk, modules, roots);
+    }
     result.output = output;
     if (output.startsWith('{"kind":"diagnostic"')) result.passed = false;
     for (const [mode, args] of calls) {

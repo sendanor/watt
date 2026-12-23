@@ -1,7 +1,7 @@
 import { hostPolicy } from "./policy.mjs";
 import { shell } from "./shell.mjs";
 import { author } from "./agent.mjs";
-import { DiskError, maxDiskBytes, operate, snapshot } from "./disk.mjs";
+import { DiskError, maxDiskBytes, operate, snapshot, workspace, download } from "./disk.mjs";
 import { reviewSelection, seal, requestText, listModels, changeModel } from "./settings.mjs";
 import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
 import { dispatch } from "./toolset.mjs";
@@ -125,8 +125,10 @@ async function browser(body, env, owner, modules, audience) {
   const db = env.DB;
   const { action } = body;
   if (action === "shell") return shell(env, owner, body, modules);
+  if (action === "download") return download(db, owner, body);
   if (action === "workspace") {
-    const { revision, files, directories, artifacts = {}, toolset } = await snapshot(db, owner);
+    const { revision, files, directories, artifacts = {}, toolset } = typeof body.focus === "string"
+      ? await workspace(db, owner, body.focus) : await snapshot(db, owner);
     const row = await db.prepare("SELECT model FROM credentials WHERE owner=?").bind(owner).first();
     return {
       revision,
@@ -150,7 +152,7 @@ async function browser(body, env, owner, modules, audience) {
   if (action === "erase") {
     if (body.confirm !== "ERASE") throw new DiskError("Confirm erasure.");
     await db.batch(
-      ["disks", "credentials", "connections", "grants"].map((table) =>
+      ["disk_parts", "disks", "credentials", "connections", "grants"].map((table) =>
         db.prepare("DELETE FROM " + table + " WHERE owner=?").bind(owner),
       ),
     );

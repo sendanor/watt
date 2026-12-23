@@ -507,3 +507,48 @@ test('explain enforces the configured UTF-8 prompt budget before charging a call
     const invalid=await open('4294967296');
     assert.match(await invalid.call('explain',{path:lib},true),/WATT_EXPLAIN_BYTES/);
 });
+
+test('single-source reads leave unrelated payloads cold', async t => {
+    const {disk, cli} = project(t, true);
+    const file = name => join(disk, 'files', name);
+    fs.writeFileSync(file('main.watt'), '(module)\n');
+    const unrelated = ['cold.bin', 'cold.watt'];
+    for (const name of unrelated) {
+        fs.writeFileSync(file(name), '(module)' + ' '.repeat((1 << 20) - 8));
+        fs.utimesSync(file(name), 1, 2);
+    }
+    fs.utimesSync(file('main.watt'), 1, 2);
+    const {call} = await stdio(t, disk);
+    assert.ok((await call('list_files', {})).paths.includes('cold.watt'));
+    for (let i = 0; i < 2; i++) {
+        assert.equal((await call('read_source', {path:'main.watt'})).text, '(module)\n');
+    }
+    cli('put', disk, 'other.watt', file('main.watt'));
+    // Only use access times where the positive control proves reads update them.
+    if (fs.statSync(file('main.watt')).atimeMs > 1000) {
+        for (const name of unrelated) assert.equal(fs.statSync(file(name)).atimeMs, 1000, name);
+    }
+});
+
+test('independent indexed MCP clients never read unrelated blocks', async t => {
+    const {disk, tmp, cli} = project(t, true);
+    const cold = join(disk, 'files', 'unused.watt');
+    fs.writeFileSync(cold, '(module)' + ' '.repeat(1 << 20));
+    const mounts = ['first', 'second'].map(part => join(tmp, part));
+    for (const [i, mount] of mounts.entries()) {
+        fs.writeFileSync(join(disk, 'files', 'main.watt'), '(module)\n' + ' '.repeat(i));
+        cli('migrate', disk, mount);
+        // Unreadable unrelated content must not prevent a bounded read.
+        const image = fs.readFileSync(mount);
+        const offset = image.indexOf('(module)          ');
+        assert.ok(offset > 0);
+        image[offset] ^= 1;
+        fs.writeFileSync(mount, image);
+    }
+    const clients = await Promise.all(mounts.map(mount => stdio(t, mount)));
+    for (let i = 0; i < 2; i++) {
+        const responses = await Promise.all(clients.map(c => c.call('read_source', {path:'main.watt'})));
+        assert.deepEqual(responses.map(r => r.text), ['(module)\n', '(module)\n ']);
+    }
+    await clients[0].call('read_source', {path:'unused.watt'}, true);
+});

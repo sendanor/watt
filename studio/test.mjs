@@ -52,13 +52,37 @@ db.exec(
     "utf8",
   ),
 );
+db.exec(read(new URL("./site/drizzle/0003_disk_parts.sql", import.meta.url), "utf8"));
+
+// Inspect the stored representation before expanding copy references.
+function storedDisk(owner) {
+  const head = JSON.parse(db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files);
+  if (head.layout !== 2) return head;
+  const disk = { files: {}, artifacts: {}, directories: head.directories };
+  for (const {path, body} of db.prepare("SELECT path,body FROM disk_parts WHERE owner=?").all(owner)) {
+    if (path === "tools") disk.toolset = JSON.parse(body);
+    else if (path.startsWith("a/")) disk.artifacts[path.slice(2)] = JSON.parse(body);
+    else disk.files[path.slice(2)] = body;
+  }
+  return disk;
+}
 // Give each case its own quota window. Calls within a case still use the
 // normal per-owner and site-wide reservations in the test database.
 beforeEach(() => db.exec("DELETE FROM limits"));
 const env = {
   WATT_SETTINGS_KEY: "01".repeat(32),
   DB: {
-    batch: async (statements) => statements.map((stmt) => stmt.run()),
+    async batch(statements) {
+      db.exec("BEGIN");
+      try {
+        const results = statements.map(stmt => stmt.run());
+        db.exec("COMMIT");
+        return results;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     prepare(sql) {
       const stmt = db.prepare(sql);
       return {
@@ -1735,7 +1759,7 @@ test("WATT benchmark harnesses match across inline, independent and private buil
   assert.equal((await cmd("bench square.watt --suite square-bench.watt --emit-wasm -o local.wasm", 6)).download.wasm,
     first.download.wasm);
   // A pre-bench profile must use the bundled plan and compiler together.
-  const stored = JSON.parse(db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files);
+  const stored = storedDisk(owner);
   delete stored.toolset.bench;
   stored.toolset.shell = stored.toolset.tools;
   stored.toolset.compiler = stored.toolset.tools;
@@ -3303,7 +3327,7 @@ test("a profile toolset and an MCP compiler override measure the same starter so
   assert.equal(JSON.parse(query.output).symbols[0].name, "square");
   // Reload a profile saved before query preparation. Its source tool
   // deliberately rejects the new verb, so a call to it would fail.
-  const stored = JSON.parse(db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files);
+  const stored = storedDisk(owner);
   const legacy = structuredClone(stored);
   delete legacy.toolset.lowering;
   for (const [name, verb, old] of [["shell", "inspect2", "inspect"], ["source", "query-input", "old-input"]]) {
@@ -3562,13 +3586,9 @@ test("a pinned compiler survives deleting and overwriting identical artifacts", 
     6,
   );
   const stored = () =>
-    JSON.parse(
-      db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
-    ).toolset;
+    storedDisk(owner).toolset;
   const saved = () =>
-    JSON.parse(
-      db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
-    ).artifacts;
+    storedDisk(owner).artifacts;
   assert.deepEqual(saved()["self.wasm"], { copyOf: "next.wasm" });
   const bytes = saved()["next.wasm"];
   assert.equal((await local("workspace")).artifacts["self.wasm"], bytes);
@@ -3795,7 +3815,7 @@ test("query selects a unique folded operand by export, sign and position", async
   assert.equal((await post({ action: "workspace" }, owner)).revision, 1);
 });
 
-test("tools, artifacts and sources share one atomic D1 row", async () => {
+test("tools, artifacts and sources share one atomic disk quota", async () => {
   const owner = "profile-limits";
   const files = { "first.watt": "ä".repeat(750000) };
   const toolset = { compiler: "a".repeat(170000) };
@@ -3826,9 +3846,7 @@ test("Wasm copies have one bounded owner-local backing and independent writes", 
     artifacts,
   });
   const stored = () =>
-    JSON.parse(
-      db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files,
-    );
+    storedDisk(owner);
   const saved = stored();
   assert.deepEqual(saved.artifacts["b.wasm"], { copyOf: "a.wasm" });
   assert.deepEqual(saved.artifacts["c.wasm"], { copyOf: "a.wasm" });
@@ -4907,4 +4925,105 @@ test("direct calls diagnose the producing operand in folded and stack syntax", (
   assert.deepEqual(build("i32.const 1 wrap $X i32.const 2 wrap $Y call $axis"),
     build("(call $axis (wrap $X (i32.const 1)) (wrap $Y (i32.const 2)))"));
   assert(WebAssembly.validate(build("unreachable call $axis")));
+});
+
+test("versioned payloads load only requested sources and reject stale batches", async () => {
+  const owner = "lazy-workspace";
+  const main = "src/main.watt", lib = "lib/math.watt";
+  const files = {
+    [main]: read("examples/link/" + main, "utf8"),
+    [lib]: read("examples/link/" + lib, "utf8"),
+    "main.watt": "(module)\n",
+    "cold.watt": "(module)" + " ".repeat(1 << 20),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: ["lib", "src"], files, artifacts: { "cold.wasm": "A".repeat(262144) } });
+  const reads = [];
+  const DB = {
+    ...env.DB,
+    prepare(sql) {
+      const prepared = env.DB.prepare(sql);
+      return { bind(...args) {
+        const statement = prepared.bind(...args);
+        return { ...statement, all() {
+          const result = statement.all();
+          for (const row of result.results) if (row.body !== undefined) reads.push([row.path, Buffer.byteLength(row.body)]);
+          return result;
+        }};
+      }};
+    },
+  };
+  const run = (name, args) => operate({ DB }, owner, name, args, modules);
+  assert.equal((await run("list_files", {})).paths.length, 4);
+  assert.deepEqual(reads, []);
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await run("read_source", {path:"main.watt"})).source, "(module)\n");
+    assert.deepEqual(reads.splice(0), [["s/main.watt", 9]]);
+  }
+  assert.equal((await run("test", {path:main})).passed, true);
+  assert.deepEqual(reads.splice(0).map(([name]) => name), ["s/" + main, "s/" + lib]);
+  const { shell } = await import("./site/worker/shell.mjs");
+  const cmd = raw => shell({DB}, owner, {raw, revision:1}, modules);
+  assert.match((await cmd("ls")).output, /cold.watt/);
+  assert.deepEqual(reads, []);
+  assert.equal((await cmd("cat main.watt")).output, "(module)\n");
+  assert.deepEqual(reads.splice(0), [["s/main.watt", 9]]);
+  assert.match((await cmd("test " + main)).output, /PASS/);
+  assert.deepEqual(reads.splice(0).map(([name]) => name), ["s/" + main, "s/" + lib]);
+  const stale = await snapshot(DB, owner, []);
+  assert.equal((await run("write_source", {path:"other.watt", revision:1, source:"(module)"})).revision, 2);
+  assert.deepEqual(reads, []);
+  stale.files["other.watt"] = "stale";
+  await assert.rejects(commit(DB, owner, stale), /Disk changed/);
+  assert.equal((await run("read_source", {path:"other.watt"})).source, "(module)");
+  assert.equal((await snapshot(DB, owner)).files["cold.watt"], files["cold.watt"]);
+  await assert.rejects(commit(DB, "wrong-owner", stale), /Disk changed/);
+  reads.length = 0;
+  const built = await shell({DB}, owner, {raw: "build " + main + " result.wasm", revision:2}, modules);
+  assert.equal(built.revision, 3);
+  assert.deepEqual(reads.splice(0).map(([name]) => name), ["s/" + main, "s/" + lib]);
+  const saved = await snapshot(DB, owner);
+  assert.equal(saved.artifacts["cold.wasm"].length, 262144);
+  assert.ok(saved.artifacts["result.wasm"].length > 0);
+  assert.equal((await run("delete_source", {path:"other.watt", revision:3})).revision, 4);
+});
+
+test("focused workspace and artifact downloads stay on one owner and revision", async () => {
+  const owner = "focused";
+  const bytes = "A".repeat(100);
+  await commit(env.DB, owner, {
+    revision: 0, directories: [], files: {"first.watt":"a","next.watt":"b"},
+    artifacts: {"a.wasm":bytes,"b.wasm":bytes},
+  });
+  const first = await post({action:"workspace", focus:"absent.watt"}, owner);
+  assert.deepEqual(first.files, {"first.watt":"a","next.watt":null});
+  assert.equal(first.artifacts["a.wasm"], null);
+  const request = {action:"download", path:"b.wasm", revision:1};
+  assert.equal((await post(request,owner)).bytes, bytes);
+  assert.equal((await post({...request,path:"a.wasm"},owner)).bytes,bytes);
+  assert.ok((await post(request,owner+"2")).error);
+  assert.ok((await post({...request,revision:0},owner)).error);
+  assert.equal((await post({action:"workspace", focus:"main.watt"},owner+"2")).revision,0);
+  db.prepare("INSERT INTO disks(owner,revision,files) VALUES(?,1,?)").run(owner+"3",
+    JSON.stringify({files:{},directories:[],artifacts:{"b.wasm":bytes}}));
+  assert.equal((await post(request, owner+"3")).bytes,bytes);
+});
+
+test("a failed first save retains legacy data and the next save migrates atomically", async () => {
+  const owner = "legacy-retry";
+  const original = JSON.stringify({ files: { "main.watt": "(module)" }, directories: [] });
+  db.prepare("INSERT INTO disks VALUES(?,1,?)").run(owner, original);
+  const disk = await snapshot(env.DB, owner, []);
+  disk.files["bad.watt"] = '(module (import-source "../outside.watt" "f" (func $f)))';
+  db.exec(`CREATE TRIGGER reject_part BEFORE INSERT ON disk_parts
+    WHEN NEW.path='s/bad.watt' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  try {
+    await assert.rejects(commit(env.DB, owner, disk), /disk full/);
+  } finally {
+    db.exec("DROP TRIGGER reject_part");
+  }
+  assert.equal(db.prepare("SELECT files FROM disks WHERE owner=?").get(owner).files, original);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM disk_parts WHERE owner=?").get(owner).n, 0);
+  assert.equal((await commit(env.DB, owner, disk)).revision, 2);
+  assert.deepEqual(storedDisk(owner).files, disk.files);
+  await assert.rejects(operate(env, owner, "build", {path:"bad.watt"}, modules));
 });

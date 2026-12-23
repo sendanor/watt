@@ -36,8 +36,8 @@ type Disk = {
   toolset: { folder: string; revision: number } | null;
   connections: Connection[];
   directories: string[];
-  files: Record<string, string>;
-  artifacts: Record<string, string>;
+  files: Record<string, string | null>;
+  artifacts: Record<string, string | null>;
   revision: number;
   model: string | null;
   ready: boolean;
@@ -164,7 +164,7 @@ export default function Studio({
       editor.current.scrollTop = editor.current.scrollLeft = 0;
   }
   async function reload(file?: string) {
-    const next: Disk = await request<Disk>("workspace");
+    const next: Disk = await request<Disk>("workspace", { focus: file ?? "" });
     setDisk(next);
     if (cwd && !next.directories.includes(cwd)) setCwd("");
     select(
@@ -267,7 +267,7 @@ export default function Studio({
       if (reply.cwd !== undefined) setCwd(reply.cwd);
       if (reply.revision !== disk.revision) {
         if (dirty && !reply.download) {
-          const next = await request<Disk>("workspace");
+          const next = await request<Disk>("workspace", { focus: path });
           if (next.revision !== reply.revision)
             throw Error("Disk changed. Reload before saving.");
           setDisk(next);
@@ -380,7 +380,10 @@ export default function Studio({
             : to;
       }
     }
-    if (verb === "open") return select(args[0]);
+    if (verb === "open") {
+      if (!Object.hasOwn(disk.files, args[0])) throw Error("File not found.");
+      return reload(args[0]);
+    }
     if (verb === "new") {
       if (Object.hasOwn(disk.files, args[0]))
         throw Error("File already exists.");
@@ -533,7 +536,7 @@ export default function Studio({
                   if (f !== path)
                     void task(async () => {
                       await save();
-                      select(f);
+                      await reload(f);
                     });
                   else setMenu(false);
                 }}
@@ -551,7 +554,10 @@ export default function Studio({
                 key={f}
                 title={"Download " + f}
                 disabled={busy}
-                onClick={() => download(f, disk.artifacts[f])}
+                onClick={() => void task(async () => {
+                  const { bytes } = await request<{ bytes: string }>("download", { path: f, revision: disk.revision });
+                  download(f, bytes);
+                })}
               >
                 <Download />
                 <span>{f.split("/").pop()}</span>

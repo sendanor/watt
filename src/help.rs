@@ -101,17 +101,19 @@ const TOPICS: &[Topic] = &[
         "SOURCE|MODULE.wasm [--invoke NAME] [--iterations N] [--pprof FILE]\n               [--no-sampling] [--report FILE] [--json] [--root DIR]",
         "Runs main once by default. --no-sampling keeps instruction counters.", "examples/measure/profile.watt --pprof target/profile.pb"),
     ("disk", "Manage an image or a directory-backed workspace.", "COMMAND [ARGS...]",
-        "create     Initialize a new disk\nlist       Show paths under /home\ncat        Read a file as bytes\nput        Preview or save a file\nsnapshot   Read source and the disk revision as JSON\n\nHost quotas: WATT_DISK_FILES, WATT_DISK_DIRECTORIES,\nWATT_DISK_FILE_BYTES and WATT_DISK_BYTES.\nUse watt disk COMMAND --help for details.", "list my-disk"),
-    ("disk create", "Initialize a new disk.", "[--dir] DISK [HOST_FILE...]",
-        "The default is an image. --dir stores ordinary files under DISK/files/.\nFiles are imported by basename. Choose a new disk path.", "--dir my-disk examples/hello.wat"),
+        "create     Initialize a new disk\nmigrate    Copy into a fresh indexed image\nlist       Show paths under /home\ncat        Read a file as bytes\nput        Preview or save a file\nsnapshot   Read source and the disk revision as JSON\n\nHost quotas: WATT_DISK_FILES, WATT_DISK_DIRECTORIES,\nWATT_DISK_FILE_BYTES and WATT_DISK_BYTES.\nUse watt disk COMMAND --help for details.", "list my-disk"),
+    ("disk migrate", "Copy a disk into a new indexed image.", "SOURCE DEST",
+        "Keep the original disk unchanged. Also compacts an indexed image.", "my-disk next.wdisk"),
+    ("disk create", "Initialize a new disk.", "[--dir | --indexed] DISK [HOST_FILE...]",
+        "The default is a portable image. --indexed enables range reads.\n--dir stores ordinary files under DISK/files/.\nFiles are imported by basename. Choose a new disk path.", "--dir my-disk examples/hello.wat"),
     ("disk list", "List guest paths in name order.", "DISK [--json]",
         "Default output is one /home path per line. --json returns a string array.", "my-disk --json"),
     ("disk cat", "Write the exact guest file bytes to stdout.", "DISK GUEST_PATH",
         "Use a path from watt disk list. No newline is added.", "my-disk /home/hello.wat"),
     ("disk put", "Copy one host file to the disk.", "DISK GUEST_PATH HOST_FILE [--revision SHA256] [--dry-run]",
         "By default this creates or replaces the file. --dry-run checks the copy\nwithout publishing it. Use --revision to reject an outdated disk.", "my-disk /home/hello.wat examples/hello.wat --dry-run"),
-    ("disk snapshot", "Read the disk revision and UTF-8 source files.", "DISK",
-        "JSON includes revision and sorted [path, text] pairs for WAT and WATT.", "my-disk"),
+    ("disk snapshot", "Read the disk revision and UTF-8 source files.", "DISK [--paths | --select SOURCE... | --project SOURCE... | --preview SOURCE HOST_FILE]",
+        "JSON includes revision and sorted [path, text] pairs for WAT and WATT.\n--paths lists names only. --select reads named sources. --project follows imports.\n--preview reads the old entry and follows imports from the host draft.", "my-disk"),
     ("explain", "Ask the configured MCP server to explain raw code.",
         "DISK_PATH [--lines N-M] [--question TEXT]\n               [--mcp-port PORT] [--json]",
         "Uses WATT_MCP_PORT and WATT_MCP_TOKEN on loopback. The server needs\n--allow-ai. Use a relative disk path. Lines are inclusive, starting at 1.\nDefault is the entire file. No validation, compilation or writes.", "src/main.watt --lines 2-5 --question \"How does this work?\""),
@@ -175,7 +177,7 @@ pub fn show(args: &[String]) -> Result<bool> {
     }
     let Some((name, description, usage, notes, example)) = topic(&path) else {
         let expected = if name == "disk" {
-            "expected disk create, list, cat, put or snapshot"
+            "expected disk create, migrate, list, cat, put or snapshot"
         } else {
             "unknown command"
         };

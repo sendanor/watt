@@ -29,7 +29,7 @@ function excerpt(modules, input, question, lines) {
 // TODO(portability): Add evidence, model-directed edits and workload comparisons to WATT previews.
 // Keep network permission on the host and refuse writes from model output.
 export async function author(db, owner, body, modules, send, model, reserve) {
-  const disk = await snapshot(db, owner);
+  const disk = await snapshot(db, owner, body.action === "explain" ? [body.path] : undefined);
   const { files, revision, directories } = disk;
   const { action, path, question = "", lines, suite, use = [] } = body;
   requireInput(revision === body.revision, "Disk changed. Reload before sending source.");

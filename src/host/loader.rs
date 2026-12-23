@@ -427,7 +427,7 @@ fn mounted_copy(parent: &mut Disk, root: &str, source: &str, args: &[String]) ->
     let mut next = parent.clone();
     if parent.exists(root) {
         disk.insert(target, bytes.to_vec())?;
-        next.insert(root, disk.encode())?;
+        next.insert(root, disk.encode()?)?;
     } else {
         next.insert(&format!("{root}/files/{target}"), bytes.to_vec())?;
     }
@@ -770,13 +770,10 @@ fn check_prepared(
     bytes: Vec<u8>,
     edges: Vec<String>,
 ) -> Result<String> {
-    let mut copy = Disk::new(std::path::Path::new(""))?;
-    if let Some(disk) = sources {
-        for name in disk.sources(prefix) {
-            let path = format!("{prefix}{name}");
-            copy.insert(&path, disk.get(&path)?.to_vec())?;
-        }
-    }
+    let mut copy = match sources {
+        Some(disk) => disk.source_view(prefix)?,
+        None => Disk::new(std::path::Path::new(""))?,
+    };
     copy.insert(path, bytes)?;
     let source = mount.disk.get("source.wasm")?;
     if let Some(detail) = prepare_imports(&mut copy, source, path, edges)? {

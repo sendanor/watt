@@ -32,3 +32,66 @@ fn full_directory_allows_replacement_only() -> Result<()> {
     assert_eq!(disk.get("0")?, &[42]);
     Ok(())
 }
+
+#[test]
+fn selective_reads_and_publication_have_bounded_payload_io() -> Result<()> {
+    for indexed in [true, false] {
+        if !indexed && !cfg!(unix) {
+            continue;
+        }
+        let path =
+            std::env::temp_dir().join(format!("watt-range-{}-{indexed}", std::process::id()));
+        let mut disk = Disk::new(&path)?;
+        disk.directory = !indexed;
+        disk.indexed = indexed.then_some(0);
+        disk.insert("main.watt", b"(module)\n".to_vec())?;
+        disk.insert("cold.watt", vec![32; 1 << 20])?;
+        disk.insert("cold.bin", vec![42; 1 << 20])?;
+        disk.publish()?;
+        PAYLOAD_BYTES.set(0);
+        let mut left = Disk::open(&path)?;
+        let mut right = Disk::open(&path)?;
+        assert_eq!(left.revision()?, right.revision()?);
+        assert_eq!(left.entries("").len(), 3);
+        assert_eq!(left.sources("").len(), 2);
+        assert_eq!(PAYLOAD_BYTES.get(), 0);
+        assert_eq!(left.get("main.watt")?, b"(module)\n");
+        assert_eq!(left.clone().get("main.watt")?, b"(module)\n");
+        assert_eq!(PAYLOAD_BYTES.get(), 9);
+        left.insert("output", vec![1])?;
+        left.publish()?;
+        assert!(PAYLOAD_BYTES.get() <= 10);
+        right.insert("stale", vec![2])?;
+        assert!(right.publish().is_err());
+        let disk = Disk::open(&path)?;
+        assert!(!disk.exists("stale"));
+        PAYLOAD_BYTES.set(0);
+        let mut bytes = [0; 11];
+        assert_eq!(disk.read_at("cold.bin", 900_000, &mut bytes)?, 11);
+        assert_eq!(bytes, [42; 11]);
+        assert_eq!(disk.read_at("cold.bin", 1 << 20, &mut bytes)?, 0);
+        assert_eq!(PAYLOAD_BYTES.get(), if indexed { 65536 } else { 11 });
+        assert_eq!(disk.read_at("cold.bin", 900_011, &mut bytes)?, 11);
+        assert_eq!(PAYLOAD_BYTES.get(), if indexed { 65536 } else { 22 });
+        assert_eq!(disk.read_at("cold.bin", 65530, &mut bytes)?, 11);
+        assert_eq!(bytes, [42; 11]);
+        assert_eq!(PAYLOAD_BYTES.get(), if indexed { 3 * 65536 } else { 33 });
+        drop(disk);
+        let mut parent = Disk::open(&path)?;
+        parent.insert("mount/data", vec![7; 32])?;
+        parent.publish()?;
+        let mut parent = Disk::open(&path)?;
+        let mut child = parent.subtree("mount")?;
+        let digest = Sha256::digest([7; 32]);
+        child.insert("data", digest.to_vec())?;
+        parent.commit_subtree("mount", child)?;
+        parent.publish()?;
+        assert_eq!(Disk::open(&path)?.get("mount/data")?, digest.as_slice());
+        if indexed {
+            fs::remove_file(path)?;
+        } else {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
+}

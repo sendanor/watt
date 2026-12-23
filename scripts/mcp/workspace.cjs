@@ -148,9 +148,19 @@ async function call(session, name, args, signal) {
     }
     try {
         await fs.mkdir(root);
-        const snapshot = await cli(['disk', 'snapshot', disk], {maxBuffer: 100 << 20});
+        // Select under one disk revision. A draft can add imports absent
+        // from the saved source. Only the server chooses its host path.
+        const draft = join(temp, 'draft');
+        if (name === 'preview_edit') await fs.writeFile(draft, args.text);
+        const selection = name === 'list_files' || name === 'apply_edit' ? ['--paths']
+            : name === 'architecture' ? ['--select', ...args.paths]
+            : name === 'preview_edit' ? ['--preview', args.path, draft]
+            : ['build','test','run'].includes(name)
+                ? ['--project', ...[args.path, args.compiler, args.suite].filter(Boolean)]
+                : ['--select', args.path];
+        const snapshot = await cli(['disk', 'snapshot', disk, ...selection], {maxBuffer: 100 << 20});
         if (snapshot.exitStatus) throw new ToolError('Cannot open workspace.');
-        const {revision, files} = JSON.parse(snapshot.stdout);
+        const {revision, files, paths} = JSON.parse(snapshot.stdout);
         const entries = new Map(files);
         if (name === 'architecture') {
             if (args.diskRevision !== undefined && args.diskRevision !== revision) throw new ToolError('Stale disk revision.');
@@ -175,7 +185,7 @@ async function call(session, name, args, signal) {
             }, signal);
             return args.diskRevision === undefined ? report : {...report, diskRevision:revision};
         }
-        if (name === 'list_files') return {revision, paths: [...entries.keys()]};
+        if (name === 'list_files') return {revision, paths};
         if (name === 'apply_edit') {
             const edit = session.edit;
             if (edit?.preview !== args.preview) throw new ToolError('Unknown preview.');

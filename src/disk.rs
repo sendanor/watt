@@ -2,12 +2,18 @@
 //! Only the host adapters see native paths.
 
 mod directory;
+mod indexed;
+mod payload;
 use anyhow::{bail, ensure, Context, Result};
+use payload::Payload;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+thread_local! { static PAYLOAD_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 const MAGIC: &[u8] = b"WATTDISK\x01";
 const MAX_FILES: usize = 1024;
@@ -103,7 +109,9 @@ pub struct Disk {
     path: PathBuf,
     original: Option<[u8; 32]>,
     directory: bool,
-    files: BTreeMap<String, Vec<u8>>,
+    indexed: Option<u64>,
+    image_version: Option<[u8; 32]>,
+    files: BTreeMap<String, Payload>,
     dirs: BTreeSet<String>,
     used: usize,
     dirty: bool,
@@ -139,6 +147,25 @@ fn u32_field(input: &mut &[u8]) -> Result<usize> {
     Ok(u32::from_le_bytes(take(input, 4)?.try_into()?) as usize)
 }
 
+fn dependency(entry: &str, path: &str) -> Option<String> {
+    if path.starts_with('/') || !(path.ends_with(".wat") || path.ends_with(".watt")) {
+        return None;
+    }
+    let mut parts = entry.split('/').collect::<Vec<_>>();
+    parts.pop();
+    for part in path.split('/') {
+        match part {
+            "." | "" => (),
+            ".." => {
+                parts.pop()?;
+            }
+            leaf => parts.push(leaf),
+        }
+    }
+    let name = parts.join("/");
+    valid(&name).then_some(name)
+}
+
 impl Disk {
     pub(crate) fn new(path: &Path) -> Result<Self> {
         Ok(Self {
@@ -146,6 +173,8 @@ impl Disk {
             path: path.into(),
             original: None,
             directory: false,
+            indexed: None,
+            image_version: None,
             files: BTreeMap::new(),
             dirs: BTreeSet::new(),
             used: 0,
@@ -156,6 +185,15 @@ impl Disk {
     pub fn open(path: &Path) -> Result<Self> {
         if path.is_dir() {
             return directory::open(path);
+        }
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        ensure!(file.metadata()?.is_file(), "expected a regular file");
+        let mut magic = [0; 9];
+        if file.read_exact(&mut magic).is_ok()
+            && &magic == indexed::MAGIC
+            && file.metadata()?.len() >= indexed::START
+        {
+            return indexed::open(path, file);
         }
         Self::from_image(path, &read_limited(path, Quotas::load()?.image)?)
     }
@@ -182,7 +220,7 @@ impl Disk {
         disk.directory = true;
         for (path, data) in &self.files {
             if let Some(name) = path.strip_prefix(&prefix) {
-                disk.insert(name, data.clone())?;
+                disk.attach(name, data.clone())?;
                 for (i, _) in name.match_indices('/') {
                     disk.dirs.insert(name[..i].into());
                 }
@@ -200,7 +238,7 @@ impl Disk {
     // Publish only the final byte changes after all quota checks succeed.
     pub(crate) fn commit_scoped(&mut self, root: &str, child: Self) -> Result<()> {
         if self.exists(root) {
-            let bytes = child.encode();
+            let bytes = child.encode()?;
             if self.get(root)? != bytes {
                 self.insert(root, bytes)?;
             }
@@ -214,8 +252,10 @@ impl Disk {
         let mut next = self.clone();
         for (name, data) in child.files {
             let target = format!("{base}/{name}");
-            if self.get(&target).ok() != Some(data.as_slice()) {
-                next.insert(&target, data)?;
+            if self.files.get(&target).map(Payload::version) != Some(data.version()) {
+                // Only edited bytes cross a mount boundary. Never transfer
+                // a backing image offset from an independent disk.
+                next.insert(&target, data.bytes()?.to_vec())?;
             }
         }
         *self = next;
@@ -285,9 +325,13 @@ impl Disk {
     pub(crate) fn revision(&self) -> Result<String> {
         // A shell may have unsaved edits. Identify exactly the bytes
         // selected for the request, even before the batch is published.
-        let digest = if self.dirty {
+        let digest = if self.dirty && self.indexed.is_some() {
+            indexed::revision(self)
+        } else if self.dirty && self.directory {
+            directory::revision(self)
+        } else if self.dirty {
             *self
-                .encode()
+                .encode()?
                 .last_chunk::<32>()
                 .context("missing disk digest")?
         } else {
@@ -300,8 +344,15 @@ impl Disk {
         let name = relative(name)?;
         self.files
             .get(name)
-            .map(Vec::as_slice)
-            .with_context(|| format!("missing disk file /home/{name}"))
+            .with_context(|| format!("missing disk file /home/{name}"))?
+            .bytes()
+    }
+
+    pub(crate) fn read_at(&self, name: &str, offset: usize, buffer: &mut [u8]) -> Result<usize> {
+        self.files
+            .get(relative(name)?)
+            .context("missing open file")?
+            .read(offset, buffer)
     }
 
     pub fn accepts(&self, name: &str) -> bool {
@@ -310,13 +361,18 @@ impl Disk {
 
     // A user-built compiler receives source text and its own executable.
     // Keep stale artifacts, unrelated files and publication metadata out.
-    pub(crate) fn compiler_snapshot(&self, program: &str, prefix: &str) -> Result<Self> {
+    pub(crate) fn source_view(&self, prefix: &str) -> Result<Self> {
         let mut copy = Self::new(Path::new(""))?;
         for (name, bytes) in &self.files {
             if name.starts_with(prefix) && (name.ends_with(".watt") || name.ends_with(".wat")) {
-                copy.insert(name, bytes.clone())?;
+                copy.attach(name, bytes.clone())?;
             }
         }
+        Ok(copy)
+    }
+
+    pub(crate) fn compiler_snapshot(&self, program: &str, prefix: &str) -> Result<Self> {
+        let mut copy = self.source_view(prefix)?;
         copy.insert(program, self.get(program)?.to_vec())?;
         Ok(copy)
     }
@@ -340,8 +396,36 @@ impl Disk {
         let mut files = vec![];
         for (name, data) in &self.files {
             if name.ends_with(".watt") || name.ends_with(".wat") {
-                files.push((name.as_str(), std::str::from_utf8(data)?));
+                files.push((name.as_str(), std::str::from_utf8(data.bytes()?)?));
             }
+        }
+        Ok(files)
+    }
+
+    // Project dependencies use virtual paths only. The compiler remains
+    // responsible for diagnostics on missing, escaping or malformed imports.
+    fn select_sources(&self, roots: &[String], project: bool) -> Result<BTreeMap<String, &str>> {
+        let mut files = BTreeMap::new();
+        let mut pending = roots.to_vec();
+        while let Some(name) = pending.pop() {
+            ensure!(
+                valid(&name) && (name.ends_with(".watt") || name.ends_with(".wat")),
+                "invalid source selection"
+            );
+            if files.contains_key(&name) || !self.exists(&name) {
+                continue;
+            }
+            let text = std::str::from_utf8(self.get(&name)?)?;
+            if project {
+                if let Ok((imports, _)) = crate::source::dependencies(text) {
+                    for path in imports {
+                        if let Some(dep) = dependency(&name, &path) {
+                            pending.push(dep);
+                        }
+                    }
+                }
+            }
+            files.insert(name, text);
         }
         Ok(files)
     }
@@ -431,6 +515,7 @@ impl Disk {
         let mut dirs: BTreeSet<_> = self.dirs.iter().map(String::as_str).collect();
         for path in self.files.keys().chain(self.dirs.iter()) {
             for (end, _) in path.match_indices('/') {
+                ensure!(!self.exists(&path[..end]), "file blocks directory");
                 dirs.insert(&path[..end]);
                 self.quotas.check_dirs(dirs.len())?;
             }
@@ -470,6 +555,10 @@ impl Disk {
     }
 
     pub fn insert(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+        self.attach(name, Payload::Owned(std::sync::Arc::new(data)))
+    }
+
+    fn attach(&mut self, name: &str, data: Payload) -> Result<()> {
         ensure!(
             self.accepts(name) && !self.conflicts(name),
             "invalid or conflicting disk path {name:?}"
@@ -477,7 +566,7 @@ impl Disk {
         let old = self.files.get(name);
         self.quotas
             .check_files(self.files.len() + usize::from(old.is_none()))?;
-        let used = (self.used - old.map_or(0, Vec::len)).saturating_add(data.len());
+        let used = (self.used - old.map_or(0, Payload::len)).saturating_add(data.len());
         self.quotas.check_bytes(data.len(), used)?;
         self.used = used;
         self.files.insert(name.into(), data);
@@ -494,6 +583,7 @@ impl Disk {
         let growth = end.saturating_sub(bytes.len());
         self.quotas
             .check_bytes(end, self.used.saturating_add(growth))?;
+        let bytes = bytes.edit()?;
         self.used += growth;
         bytes.resize(bytes.len() + growth, 0);
         bytes[offset..end].copy_from_slice(data);
@@ -501,7 +591,7 @@ impl Disk {
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.used + self.files.len() * 24 + 45);
         bytes.extend(MAGIC);
         bytes.extend((self.files.len() as u32).to_le_bytes());
@@ -509,7 +599,7 @@ impl Disk {
             bytes.extend((name.len() as u16).to_le_bytes());
             bytes.extend((data.len() as u32).to_le_bytes());
             bytes.extend(name.as_bytes());
-            bytes.extend(data);
+            bytes.extend(data.bytes()?);
         }
         if !self.dirs.is_empty() {
             bytes.extend(b"DIRS");
@@ -520,7 +610,7 @@ impl Disk {
             }
         }
         bytes.extend(Sha256::digest(&bytes));
-        bytes
+        Ok(bytes)
     }
 
     // A provider call cannot roll back with the shell. Commit its session
@@ -533,8 +623,17 @@ impl Disk {
             "save pending disk edits before starting a session"
         );
         self.insert(name, data.to_vec())?;
-        self.clone().publish()?;
-        self.original = self.encode().last_chunk::<32>().copied();
+        if let Some(generation) = self.indexed {
+            self.image_version = Some(indexed::publish(self, generation)?);
+            self.indexed = Some(generation + 1);
+            self.original = Some(indexed::revision(self));
+        } else if self.directory {
+            directory::publish(self)?;
+            self.original = Some(directory::revision(self));
+        } else {
+            self.clone().publish()?;
+            self.original = self.encode()?.last_chunk::<32>().copied();
+        }
         self.dirty = false;
         Ok(())
     }
@@ -544,10 +643,13 @@ impl Disk {
             return Ok(());
         }
         self.check_parents()?;
+        if let Some(generation) = self.indexed {
+            return indexed::publish(&self, generation).map(drop);
+        }
         if self.directory {
             return directory::publish(&self);
         }
-        let bytes = self.encode();
+        let bytes = self.encode()?;
         // One exclusive sibling doubles as the writer lock. Recheck the
         // snapshot while holding it so a slow command cannot lose an update.
         let mut temp = self.path.as_os_str().to_owned();
@@ -603,14 +705,26 @@ impl Disk {
 // TODO(portability): Expose full disk administration to WATT through scoped virtual mounts instead of native paths.
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
+        [op, source, dest] if op == "migrate" => {
+            let from = Disk::open(Path::new(source))?;
+            let mut disk = Disk::new(Path::new(dest))?;
+            disk.indexed = Some(0);
+            for name in from.files.keys() {
+                disk.insert(name, from.get(name)?.to_vec())?;
+            }
+            disk.dirs = from.dirs.clone();
+            disk.publish()
+        }
         [op, rest @ ..] if op == "create" => {
             let directory = rest.first().is_some_and(|s| s == "--dir");
-            let (path, files) = rest[usize::from(directory)..]
+            let indexed = rest.first().is_some_and(|s| s == "--indexed");
+            let (path, files) = rest[usize::from(directory || indexed)..]
                 .split_first()
                 .context("missing disk path")?;
             ensure!(!path.starts_with("--"), "unknown disk option {path}");
             let mut disk = Disk::new(Path::new(path))?;
             disk.directory = directory;
+            disk.indexed = indexed.then_some(0);
             for file in files {
                 let name = Path::new(file)
                     .file_name()
@@ -620,6 +734,37 @@ pub fn cli(args: &[String]) -> Result<()> {
                 disk.insert(name, disk.quotas.read_file(Path::new(file))?)?;
             }
             disk.publish()
+        }
+        [op, path, mode, roots @ ..] if op == "snapshot" => {
+            let disk = Disk::open(Path::new(path))?;
+            let revision = disk.revision()?;
+            let result = match mode.as_str() {
+                "--paths" if roots.is_empty() => {
+                    serde_json::json!({"revision":revision,"paths":disk.sources("")})
+                }
+                "--preview" if roots.len() == 2 => {
+                    let text = String::from_utf8(disk.quotas.read_file(Path::new(&roots[1]))?)?;
+                    let mut files = disk.select_sources(&roots[..1], false)?;
+                    if let Ok((imports, _)) = crate::source::dependencies(&text) {
+                        let names = imports
+                            .iter()
+                            .filter_map(|path| dependency(&roots[0], path))
+                            .collect::<Vec<_>>();
+                        files.extend(disk.select_sources(&names, true)?);
+                    }
+                    let files = files.into_iter().collect::<Vec<_>>();
+                    serde_json::json!({"revision":revision,"files":files})
+                }
+                "--select" | "--project" if !roots.is_empty() => {
+                    let files = disk
+                        .select_sources(roots, mode == "--project")?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    serde_json::json!({"revision":revision,"files":files})
+                }
+                _ => bail!("expected --paths, --select SOURCE... or --project SOURCE..."),
+            };
+            serde_json::to_writer(crate::output::Stdout, &result).context("write disk snapshot")
         }
         [op, path] if op == "snapshot" => {
             let disk = Disk::open(Path::new(path))?;
@@ -652,10 +797,10 @@ pub fn cli(args: &[String]) -> Result<()> {
             let old = disk.files.get(name);
             let action = match old {
                 None => "Create",
-                Some(bytes) if bytes == &data => "Unchanged",
+                Some(bytes) if bytes.bytes()? == data => "Unchanged",
                 Some(_) => "Replace",
             };
-            let before = old.map_or(0, Vec::len);
+            let before = old.map_or(0, Payload::len);
             let after = data.len();
             disk.insert(name, data)?;
             if preview {
@@ -685,7 +830,9 @@ pub fn cli(args: &[String]) -> Result<()> {
             crate::output::Stdout.write_all(Disk::open(Path::new(path))?.get(name)?)?;
             Ok(())
         }
-        _ => bail!("expected disk create, put, list, snapshot or cat (see watt disk --help)"),
+        _ => bail!(
+            "expected disk create, migrate, put, list, snapshot or cat (see watt disk --help)"
+        ),
     }
 }
 

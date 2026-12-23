@@ -184,9 +184,7 @@ impl Mount {
             self.disk.write(&h.name, h.offset, buf).map_err(|_| NOSPC)?;
             buf.len()
         } else {
-            let bytes = self.disk.get(&h.name).map_err(|_| BADF)?;
-            let mut remaining = bytes.get(h.offset..).unwrap_or_default();
-            remaining.read(buf).map_err(|_| IO)?
+            self.disk.read_at(&h.name, h.offset, buf).map_err(|_| IO)?
         };
         h.offset += n;
         Ok(n)

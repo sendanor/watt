@@ -1,7 +1,7 @@
 //! A checkout is authoritative. Only an unfinished batch needs a journal.
 //! The dedicated root and its parent must be trusted local directories.
 //! Never run Git or another external writer during a WATT operation.
-use super::{read_limited, Disk};
+use super::{read_limited, Disk, Payload};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,7 +24,10 @@ pub(super) fn allowed(name: &str) -> bool {
 }
 
 fn regular(path: &Path) -> Result<()> {
-    let meta = path.symlink_metadata()?;
+    regular_metadata(path, &path.symlink_metadata()?)
+}
+
+fn regular_metadata(path: &Path, meta: &fs::Metadata) -> Result<()> {
     ensure!(meta.is_file(), "expected plain file {}", path.display());
     #[cfg(unix)]
     {
@@ -69,6 +72,48 @@ fn lock(root: &Path) -> Result<File> {
     Ok(file)
 }
 
+// A descriptor version must also detect same-size writes with restored mtime.
+// On hosts without Unix change times keep the full content check.
+#[cfg(unix)]
+fn stamp(meta: &fs::Metadata) -> [u8; 32] {
+    use std::os::unix::fs::MetadataExt;
+    let mut h = Sha256::new();
+    for field in [
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.ctime() as u64,
+        meta.ctime_nsec() as u64,
+        meta.mtime() as u64,
+        meta.mtime_nsec() as u64,
+    ] {
+        h.update(field.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+pub(super) fn version(file: &File) -> Result<[u8; 32]> {
+    #[cfg(unix)]
+    return Ok(stamp(&file.metadata()?));
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        anyhow::bail!("unsupported local descriptor")
+    }
+}
+
+pub(super) fn checked_file(root: &Path, name: &str) -> Result<File> {
+    directory(root)?;
+    let base = root.join("files");
+    directory(&base)?;
+    for (end, _) in name.match_indices('/') {
+        directory(&base.join(&name[..end]))?;
+    }
+    let path = base.join(name);
+    regular(&path)?;
+    File::open(path).map_err(Into::into)
+}
+
 fn scan(root: &Path) -> Result<Disk> {
     let mut disk = Disk::new(root)?;
     disk.directory = true;
@@ -86,13 +131,26 @@ fn scan(root: &Path) -> Result<Disk> {
                 .strip_prefix(&base)?
                 .to_str()
                 .context("non-UTF-8 disk path")?;
+            #[cfg(windows)]
+            let normalized = name.replace('\\', "/");
+            #[cfg(windows)]
+            let name = normalized.as_str();
             ensure!(disk.accepts(name), "invalid directory disk path {name:?}");
-            if path.symlink_metadata()?.is_dir() {
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir() {
                 disk.quotas.check_dirs(disk.dirs.len() + 1)?;
                 disk.dirs.insert(name.to_owned());
                 dirs.push(path);
             } else {
-                regular(&path)?;
+                regular_metadata(&path, &meta)?;
+                #[cfg(unix)]
+                {
+                    disk.attach(
+                        name,
+                        Payload::local(root, name, usize::try_from(meta.len())?, stamp(&meta)),
+                    )?;
+                }
+                #[cfg(not(unix))]
                 disk.insert(name, disk.quotas.read_file(&path)?)?;
             }
         }
@@ -114,9 +172,29 @@ fn hash(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-fn revision(disk: &Disk) -> [u8; 32] {
-    // Reuse the canonical image digest. The image never goes to disk.
-    *disk.encode().last_chunk::<32>().unwrap()
+// A staged file has no final inode yet. Bind the preview token to the
+// resulting metadata after publication. A missing binding (old checkout,
+// external edit or crash) invalidates the preview conservatively.
+const BINDING: &str = ".watt-revision";
+pub(super) fn revision(disk: &Disk) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"WATT directory revision 2");
+    let mut dirs = disk.dirs.clone();
+    for (name, data) in &disk.files {
+        for (i, _) in name.match_indices('/') {
+            dirs.insert(name[..i].into());
+        }
+        h.update([1]);
+        h.update(name.as_bytes());
+        h.update([0]);
+        h.update(data.version());
+    }
+    for dir in dirs {
+        h.update([2]);
+        h.update(dir.as_bytes());
+        h.update([0]);
+    }
+    h.finalize().into()
 }
 
 // A pending plan commits the batch. Verify the entire set before resuming
@@ -163,7 +241,11 @@ fn recover(disk: &mut Disk) -> Result<()> {
                 }
                 continue;
             }
-            let current = disk.files.get(name).map(|v| hash(v));
+            let current = disk
+                .files
+                .get(name)
+                .map(|v| v.bytes().map(hash))
+                .transpose()?;
             if current == Some(change.after) {
                 continue;
             }
@@ -214,7 +296,23 @@ fn recover(disk: &mut Disk) -> Result<()> {
 fn snapshot(root: &Path) -> Result<Disk> {
     let mut disk = scan(root)?;
     recover(&mut disk).context("cannot finish directory disk publication")?;
-    disk.original = Some(revision(&disk));
+    if disk.dirty && disk.files.values().any(|f| matches!(f, Payload::Owned(_))) {
+        #[cfg(unix)]
+        {
+            disk = scan(root)?;
+        }
+    }
+    let raw = revision(&disk);
+    let mut token = raw;
+    let binding = root.join(BINDING);
+    if binding.try_exists()? {
+        regular(&binding)?;
+        let bytes = read_limited(&binding, 64)?;
+        if bytes.len() == 64 && bytes[..32] == raw {
+            token.copy_from_slice(&bytes[32..]);
+        }
+    }
+    disk.original = Some(token);
     disk.dirty = false;
     Ok(disk)
 }
@@ -228,7 +326,10 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
     let root = &disk.path;
     if disk.original.is_none() {
         fs::create_dir(root).context("directory disk needs a new path")?;
-        write_new(&root.join(".gitignore"), b"/.watt-stage/\n!/files/**\n")?;
+        write_new(
+            &root.join(".gitignore"),
+            b"/.watt-stage/\n/.watt-revision\n!/files/**\n",
+        )?;
         write_new(&root.join(".gitattributes"), b"files/** -text\n")?;
         write_new(&root.join(".watt-disk"), MARKER)?;
     }
@@ -241,7 +342,9 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
     let mut changed: Vec<_> = disk
         .files
         .iter()
-        .filter(|(name, bytes)| current.files.get(*name) != Some(*bytes))
+        .filter(|(name, bytes)| {
+            current.files.get(*name).map(Payload::version) != Some(bytes.version())
+        })
         .collect();
     if changed.is_empty() && disk.dirs == current.dirs {
         return Ok(());
@@ -250,7 +353,7 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
     changed.sort_by_key(|(name, bytes)| {
         bytes
             .len()
-            .saturating_sub(current.files.get(*name).map_or(0, Vec::len))
+            .saturating_sub(current.files.get(*name).map_or(0, Payload::len))
     });
     let stage = root.join(STAGE);
     fs::create_dir(&stage)?;
@@ -260,10 +363,15 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
             !root.join("files").join(name).is_dir(),
             "directory at file path {name}"
         );
+        let data = data.bytes()?;
         write_new(&stage.join(i.to_string()), data)?;
         changes.push(Change {
             name: name.clone(),
-            before: current.files.get(name).map(|v| hash(v)),
+            before: current
+                .files
+                .get(name)
+                .map(|v| v.bytes().map(hash))
+                .transpose()?,
             after: hash(data),
             directory: None,
         });
@@ -288,5 +396,20 @@ pub(super) fn publish(disk: &Disk) -> Result<()> {
     fs::rename(plan, stage.join("pending"))?;
     sync(&stage)?;
     sync(root)?;
-    recover(&mut current).context("publication pending, reopen the directory disk to recover")
+    let token = revision(disk);
+    recover(&mut current).context("publication pending, reopen the directory disk to recover")?;
+    #[cfg(unix)]
+    for (name, data) in &mut current.files {
+        if matches!(data, Payload::Owned(_)) {
+            let meta = root.join("files").join(name).symlink_metadata()?;
+            *data = Payload::local(root, name, data.len(), stamp(&meta));
+        }
+    }
+    let raw = revision(&current);
+    fs::create_dir(&stage)?;
+    let temp = stage.join("plan");
+    write_new(&temp, &[raw, token].concat())?;
+    fs::rename(temp, root.join(BINDING))?;
+    fs::remove_dir(stage)?;
+    sync(root)
 }

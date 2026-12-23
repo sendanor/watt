@@ -30,13 +30,7 @@ fn artifact(disk: &Disk, compiler: &str, path: &str, bench: bool, suite: &str) -
 // Filtering the source snapshot confines even an alternative compiler to
 // the requested tree. Keep virtual names intact for relative imports.
 fn scoped(disk: &Disk, compiler: &str, prefix: &str) -> Result<Disk> {
-    let mut copy = Disk::new(std::path::Path::new(""))?;
-    for file in disk.sources(prefix) {
-        let path = format!("{prefix}{file}");
-        copy.insert(&path, disk.get(&path)?.to_vec())?;
-    }
-    copy.insert(compiler, disk.get(compiler)?.to_vec())?;
-    Ok(copy)
+    disk.compiler_snapshot(compiler, prefix)
 }
 
 pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {

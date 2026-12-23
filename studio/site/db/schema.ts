@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, primaryKey, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const disks = sqliteTable("disks", {
   owner: text("owner").primaryKey(),
@@ -40,3 +40,10 @@ export const clients = sqliteTable("clients", {
   id: text("id").primaryKey(),
   redirect: text("redirect").notNull(),
 });
+
+// A manifest in disks selects the committed revision for this owner.
+export const diskParts = sqliteTable("disk_parts", {
+  owner: text("owner").notNull(),
+  path: text("path").notNull(),
+  body: text("body").notNull(),
+}, (table) => [primaryKey({ columns: [table.owner, table.path] })]);

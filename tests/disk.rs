@@ -711,3 +711,142 @@ fn disk_wasi_total_grant_checks_growth_after_truncation() {
         }
     }
 }
+
+#[test]
+fn indexed_migration_keeps_the_original_and_reads_only_verified_blocks() {
+    let p = Project::new("indexed-migration");
+    p.put("main.watt", "(module)\n");
+    p.put("cold.watt", &format!("(module){}", " ".repeat(1 << 20)));
+    p.cli(&["disk", "create", "legacy", "cold.watt", "main.watt"], 0);
+    let original = p.read("legacy");
+    p.cli(&["disk", "migrate", "legacy", "active"], 0);
+    p.cli(&["disk", "migrate", "legacy", "active"], 2);
+    assert_eq!(p.read("legacy"), original);
+    let mut image = p.read("active");
+    let cold = image
+        .windows(20)
+        .position(|w| w == b"(module)            ")
+        .unwrap();
+    image[cold] ^= 1;
+    fs::write(p.0.join("active"), image).unwrap();
+    p.cli(&["disk", "snapshot", "active", "--paths"], 0);
+    let selected = p.cli(&["disk", "snapshot", "active", "--select", "main.watt"], 0);
+    assert!(!selected.contains("cold.watt"));
+    assert_eq!(
+        p.cli(&["disk", "cat", "active", "main.watt"], 0),
+        "(module)\n"
+    );
+    assert!(p
+        .cli(&["disk", "cat", "active", "cold.watt"], 2)
+        .contains("checksum"));
+    p.cli(&["disk", "snapshot", "active"], 2);
+    p.cli(
+        &["disk", "snapshot", "active", "--select", "../secret.watt"],
+        2,
+    );
+    p.cli(&["disk", "snapshot", "active", "--project"], 2);
+    p.cli(&["disk", "create", "--indexed", "other", "main.watt"], 0);
+    p.cli(&["disk", "put", "other", "next.watt", "main.watt"], 0);
+    let mut other = p.read("other");
+    // Simulate a torn second head page. Only the first commit is visible.
+    other[8192] ^= 1;
+    fs::write(p.0.join("other"), other).unwrap();
+    assert_eq!(p.cli(&["disk", "list", "other"], 0), "/home/main.watt\n");
+}
+
+#[test]
+fn shell_links_and_tests_on_independent_versioned_mounts() {
+    let p = Project::new("shell-ranges");
+    for (name, code) in [
+        ("shell", include_str!("../bootstrap/shell.watt")),
+        ("compiler", include_str!("../bootstrap/compiler.watt")),
+        ("tools", include_str!("../bootstrap/tools.watt")),
+    ] {
+        let path = format!("{name}.watt");
+        p.put(&path, code);
+        p.cli(&["build", &path, "-o", &format!("{name}.wasm")], 0);
+    }
+    p.put("main.watt", include_str!("../examples/link/src/main.watt"));
+    p.put("math.watt", include_str!("../examples/link/lib/math.watt"));
+    p.put("cold.watt", &format!("(module){}", " ".repeat(1 << 20)));
+    for (mode, name) in [("--dir", "folder"), ("--indexed", "image")] {
+        p.cli(
+            &[
+                "disk",
+                "create",
+                mode,
+                name,
+                "shell.wasm",
+                "compiler.wasm",
+                "tools.wasm",
+                "cold.watt",
+            ],
+            0,
+        );
+        p.cli(&["disk", "put", name, "src/main.watt", "main.watt"], 0);
+        p.cli(&["disk", "put", name, "lib/math.watt", "math.watt"], 0);
+        // Force an observable failure if the guest touches an unrelated
+        // image block. For folders use a known read as an atime control.
+        let files = p.0.join(name).join("files");
+        let accessed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        if mode == "--indexed" {
+            let mut image = p.read(name);
+            let at = image
+                .windows(20)
+                .position(|w| w == b"(module)            ")
+                .unwrap();
+            image[at] ^= 1;
+            fs::write(p.0.join(name), image).unwrap();
+        } else if cfg!(unix) {
+            for path in ["cold.watt", "src/main.watt"] {
+                fs::File::open(files.join(path))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_accessed(accessed))
+                    .unwrap();
+            }
+        }
+        let mut shell = vec![
+            "run",
+            "--shell",
+            "--disk",
+            name,
+            "shell.wasm",
+            "--",
+            "build",
+            "src/main.watt",
+            "app.wasm",
+        ];
+        p.cli(&shell, 0);
+        shell.pop();
+        shell[6] = "test";
+        assert!(p.cli(&shell, 0).contains("PASS test_main"));
+        assert_eq!(p.cli(&["run", "--disk", name, "app.wasm"], 0), "8\n");
+        if mode == "--dir" && cfg!(unix) {
+            let atime = |path| fs::metadata(files.join(path)).unwrap().accessed().unwrap();
+            if atime("src/main.watt") > accessed {
+                assert_eq!(atime("cold.watt"), accessed);
+            }
+        }
+    }
+    p.put("bad", "(module)");
+    p.cli(&["disk", "put", "folder", "lib/math.watt", "bad"], 0);
+    p.cli(
+        &[
+            "run",
+            "--shell",
+            "--disk",
+            "folder",
+            "shell.wasm",
+            "--",
+            "build",
+            "src/main.watt",
+            "app.wasm",
+        ],
+        2,
+    );
+    assert_eq!(p.cli(&["run", "--disk", "folder", "app.wasm"], 0), "8\n");
+    assert_eq!(
+        p.cli(&["disk", "cat", "image", "lib/math.watt"], 0),
+        include_str!("../examples/link/lib/math.watt")
+    );
+}
