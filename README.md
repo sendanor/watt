@@ -65,7 +65,7 @@ Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke sq
 
 For larger workspaces, adjust the [disk budgets](bootstrap/mvp2.md#disk-budgets) in your host shell before opening the disk.
 
-For parallel work, give each agent a separate Git folder disk or [indexed image](bootstrap/mvp2.md#indexed-images). Use `watt disk migrate old.wdisk new.wdisk` to copy a portable image into an indexed one. The original stays intact.
+Run `scripts/wattle.sh issue-123 ../watt-123` to [create or reopen a worktree and start its WATTLE shell](docs/develop-toolchain.md#open-a-wattle-shell-in-a-git-worktree). For parallel work, give each agent a separate Git folder disk or [indexed image](bootstrap/mvp2.md#indexed-images). Use `watt disk migrate old.wdisk new.wdisk` to copy a portable image into an indexed one. The original stays intact.
 
 To [develop the compiler in WATTLE](docs/develop-toolchain.md), try `watt --compiler next.wasm test main.watt` or activate a private toolset in Studio Settings. For parallel development, [create a separate Git worktree, WATTLE disk and MCP connection per ticket](docs/develop-toolchain.md#compare-two-tickets).
 

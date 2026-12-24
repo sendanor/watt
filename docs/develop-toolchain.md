@@ -33,6 +33,24 @@ cmp my-disk/files/next.wasm my-disk/files/rebuilt.wasm
 
 A successful comparison establishes a fixed point on this input. It cannot establish that a modified compiler is correct. Keep independent tests and repeat them with a trusted toolchain.
 
+## Open a WATTLE shell in a Git worktree
+
+From the project checkout, give the launcher a ticket name and a worktree path. Build the host with `cargo build --locked` in the WATT checkout first, or set `WATT` to an existing host executable.
+
+```sh
+scripts/wattle.sh issue-123 ../watt-123
+scripts/wattle.sh issue-123 ../watt-123 -- test square.watt
+```
+
+The launcher creates `codex/issue-123` from the current commit if the branch is new. Subsequent runs reuse the same worktree and workspace, including any saved edits. For a project that tracks the [directory layout](../bootstrap/mvp2.md#git-and-ordinary-files), call the launcher from that project with the path to the script in your WATT checkout. The worktree needs `.watt-disk` and `files/watt.wasm`. The latter can be tracked or supplied by the host. WATTLE edits under `/home` appear under `files/` in Git. For the ordinary WATT source checkout, the launcher uses the private workspace at `target/ticket`, which it initializes with Python 3 and the checked-out toolchain sources. Use `scripts/ticket.sh review ../watt-123` to compare edits in that workspace with the checkout.
+
+With `OPENAI_API_KEY` and `WATT_MODEL` set in the host environment and Node.js 24 on its PATH, add an explicit grant before the guest command.
+
+```sh
+scripts/wattle.sh issue-123 ../watt-123 --allow-ai openai --ai-command explain -- \
+  explain square.watt --lines 2-5 --question "How does square work?"
+```
+
 ## Assign one disk to each ticket
 
 Start from a trusted checkout. Build the host and create a worktree for an unused ticket name. The script starts at the current commit. Commit any changes you want the agent to see first.
