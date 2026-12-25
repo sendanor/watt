@@ -355,6 +355,9 @@ async function mcp(host,port,name,args) {
     try {
         await send({jsonrpc:'2.0',method:'notifications/initialized'});
         const {data}=await send({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}});
+        if (data.id===2 && data.error?.code===-32800) {
+            throw new Error('MCP tool was cancelled or reached its deadline.');
+        }
         assert(data.id===2 && data.result && !data.result.isError,'MCP tool failed');
         return data.result.structuredContent;
     } finally {

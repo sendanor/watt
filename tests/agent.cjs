@@ -304,6 +304,33 @@ test('explain uses only the configured MCP tool without reading local code', asy
     assert.equal(await main(args,{...host,fetch:async()=>{throw new Error('Offline');}}),2);
 });
 
+test('a cancelled MCP tool reports its deadline without forwarding remote text', async () => {
+    const out = [];
+    let closed = false;
+    const host = {
+        env: {WATT_MCP_PORT:'7878', WATT_MCP_TOKEN:mcp},
+        log: text => out.push(text),
+        error: text => out.push(text),
+        fetch: async (_url, request) => {
+            if (request.method === 'DELETE') {
+                closed = true;
+                return new Response(null, {status:204});
+            }
+            const {method, id} = JSON.parse(request.body);
+            if (method === 'initialize') {
+                return Response.json({result:{protocolVersion:'2025-11-25'}},
+                    {headers:{'Mcp-Session-Id':'session'}});
+            }
+            if (method === 'notifications/initialized') return new Response(null, {status:202});
+            return Response.json({id,error:{code:-32800,message:'Private server text '+mcp}});
+        },
+    };
+    assert.equal(await main([watt,'explain','main.watt'], host), 2);
+    assert.equal(out[0], 'MCP tool was cancelled or reached its deadline.');
+    assert(!out.join('\n').includes(mcp));
+    assert.equal(closed, true);
+});
+
 test('explicit providers, isolated endpoints and pinned resume settings',async t=>{
     const p=project(t);
     const args=[...generation,'--provider','openai','--model','test-model','--json'];
