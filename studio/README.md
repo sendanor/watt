@@ -78,7 +78,8 @@ in the Assistant. Repeat for other files. Review the attachment list before
 sending. The assistant can read only the files on that list for the current
 message. A disk change requires you to attach the files again. The deployment
 setting `WATT_STUDIO_ASSISTANT_READS` controls the attachment limit (two by
-default). Each provider request also uses the shared Studio AI quota. Review any
+default). The attachment count reserves one provider request for the final
+reply. Each provider request uses the shared Studio AI quota. Review any
 suggested changes and apply them in the editor when ready.
 
 Drafts stay with their conversations while the Studio tab is open. Successful
@@ -86,6 +87,24 @@ messages and replies are saved to your profile. Tool responses are available
 during the current turn. A reply can quote a file and those quotes become part
 of the conversation. Delete a conversation from its menu, or use **Erase my
 workspace** to remove all conversations along with your files and settings.
+
+Deployment operators can tune the shared AI request quotas with
+`WATT_STUDIO_AI_USER_PER_MINUTE` (3), `WATT_STUDIO_AI_SITE_PER_MINUTE` (30),
+`WATT_STUDIO_AI_USER_PER_DAY` (25) and `WATT_STUDIO_AI_SITE_PER_DAY` (300).
+To raise the attachment count, allow at least one more request than the
+attachment limit in each quota. Earlier requests in the same window may still
+consume the available quota.
+
+| Assistant deployment setting | Default |
+| --- | ---: |
+| `WATT_STUDIO_ASSISTANT_THREADS` per profile | 32 |
+| `WATT_STUDIO_ASSISTANT_MESSAGE_BYTES` | 8,000 |
+| `WATT_STUDIO_ASSISTANT_SOURCE_BYTES` per file | 16,000 |
+| `WATT_STUDIO_ASSISTANT_REPLY_BYTES` for visible text | 16,000 |
+| `WATT_STUDIO_ASSISTANT_HISTORY_BYTES` per conversation | 64,000 |
+| `WATT_STUDIO_ASSISTANT_CONTEXT_BYTES` during tool calls | 128,000 |
+| `WATT_STUDIO_ASSISTANT_OUTPUT_TOKENS` per provider request | 2,048 |
+| `WATT_STUDIO_ASSISTANT_RESPONSE_BYTES` per provider request | 1,048,576 |
 
 ## Use your own toolset
 

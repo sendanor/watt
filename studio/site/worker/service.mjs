@@ -221,7 +221,7 @@ async function browser(body, env, owner, modules, audience) {
     if (!settings || (action === "ask" && (typeof body.question !== "string" || !body.question.trim())))
       throw new DiskError("Configure OpenAI and enter a question.");
     const reserve = async () => {
-      if (!(await allowed(db, owner, "ai"))) throw new DiskError("AI command limit reached. Try later.");
+      if (!(await allowed(db, owner, "ai", Date.now(), env))) throw new DiskError("AI command limit reached. Try later.");
     };
     if (action === "architecture") {
       if (!(await allowed(db, owner, "compute"))) throw new DiskError("Compute limit reached.");

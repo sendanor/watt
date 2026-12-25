@@ -30,7 +30,7 @@ function provider(t, respond) {
   return calls;
 }
 
-export function assistantQA({ post, rpc }) {
+export function assistantQA({ post, rpc, env }) {
   const act = (user, action, fields = {}) => post({ action, ...fields }, user);
   async function configure(t, user) {
     // All Studio tests share one in-memory database. Remove our synthetic
@@ -203,4 +203,35 @@ export function assistantQA({ post, rpc }) {
     assert.equal(reopened.revision, before.revision);
     assert.deepEqual(reopened.messages, before.messages);
   });
+  test("assistant QA: deployment quotas allow three reads and still count every request", async t => {
+    const user = "assistant-qa-quotas", id = crypto.randomUUID();
+    await configure(t, user);
+    env.WATT_STUDIO_ASSISTANT_READS = "3";
+    env.WATT_STUDIO_AI_USER_PER_MINUTE = "4";
+    env.WATT_STUDIO_ASSISTANT_OUTPUT_TOKENS = "4096";
+    t.after(() => {
+      delete env.WATT_STUDIO_ASSISTANT_READS;
+      delete env.WATT_STUDIO_AI_USER_PER_MINUTE;
+      delete env.WATT_STUDIO_ASSISTANT_OUTPUT_TOKENS;
+    });
+    const extra = "chosen.watt";
+    const { revision } = await act(user, "write_source", { path: extra, source: "(module)", revision: 0 });
+    const files = ["main.watt", "add.watt", extra];
+    const calls = provider(t, n => n <= files.length ? [
+      { type: "reasoning", encrypted_content: "reasoning-fixture-" + n },
+      { ...readFile(files[n - 1]), call_id: "read-fixture-" + n },
+    ] : [reply("Read all three.")]);
+    assert.equal((await act(user, "assistant_list")).readLimit, 3);
+    const result = await send(user, id, "Read these files.", { files, diskRevision: revision });
+    assert.equal(result.revision, 1, result.error);
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls[0].body.include, ["reasoning.encrypted_content"]);
+    assert.equal(calls[0].body.max_output_tokens, 4096);
+    assert.equal(calls[3].body.input.at(-3).encrypted_content, "reasoning-fixture-3");
+    assert.doesNotMatch(JSON.stringify(result), /reasoning-fixture|read-fixture/);
+    const exhausted = await send(user, id, "One more.", { revision: 1 });
+    assert.match(exhausted.error, /AI command limit/);
+    assert.equal(calls.length, 4);
+  });
+
 }

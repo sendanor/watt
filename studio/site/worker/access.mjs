@@ -20,11 +20,28 @@ async function reserve(db, bucket, period, limit, now) {
     .run();
   return result.meta.changes === 1;
 }
-export async function allowed(db, owner, kind, now = Date.now()) {
+export function integerSetting(env, name, fallback, minimum = 0) {
+  const value = env[name] ?? String(fallback);
+  const number = Number(value);
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(number) || number < minimum)
+    throw Error(name + " must be an integer of at least " + minimum + ".");
+  return number;
+}
+
+export function aiPolicy(env) {
+  return [
+    integerSetting(env, "WATT_STUDIO_AI_USER_PER_MINUTE", 3, 1),
+    integerSetting(env, "WATT_STUDIO_AI_SITE_PER_MINUTE", 30, 1),
+    integerSetting(env, "WATT_STUDIO_AI_USER_PER_DAY", 25, 1),
+    integerSetting(env, "WATT_STUDIO_AI_SITE_PER_DAY", 300, 1),
+  ];
+}
+
+export async function allowed(db, owner, kind, now = Date.now(), env = {}) {
   const identity = await digest("limits:" + owner);
   const policy =
     kind === "ai"
-      ? [3, 30, 25, 300]
+      ? aiPolicy(env)
       : kind === "catalog"
         ? [6, 60, 60, 600]
         : kind === "compute"

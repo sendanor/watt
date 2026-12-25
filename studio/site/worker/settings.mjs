@@ -44,7 +44,7 @@ async function decrypt(secret, owner, { model, envelope }) {
 }
 
 // Both endpoints use a fixed host, refuse redirects and bound response size.
-async function readReply(reply) {
+async function readReply(reply, maxBytes = 1048576) {
   if (!reply.ok) throw Error("Provider rejected request");
   const reader = reply.body.getReader();
   const decoder = new TextDecoder();
@@ -54,7 +54,7 @@ async function readReply(reply) {
     const { done, value } = await reader.read();
     if (done) break;
     bytes += value.byteLength;
-    if (bytes > 1048576) {
+    if (bytes > maxBytes) {
       await reader.cancel();
       throw Error("Oversized reply");
     }
@@ -147,11 +147,11 @@ export async function reviewSelection(secret, owner, settings, body, disk, modul
 
 // Responses function calls and their outputs are replayed within one
 // assistant turn. The caller persists only the visible two-message exchange.
-export async function requestAssistant(secret, owner, settings, request, signal, send = fetch) {
+export async function requestAssistant(secret, owner, settings, request, signal, limits, send = fetch) {
   const key = await decrypt(secret, owner, settings);
   const body = JSON.stringify({
     ...request, model: settings.model, store: false,
-    include: ["reasoning.encrypted_content"], max_output_tokens: 2048,
+    include: ["reasoning.encrypted_content"], max_output_tokens: limits.tokens,
   });
   if (body.includes(key)) throw new DiskError("Remove credentials from the assistant input.");
   try {
@@ -161,7 +161,7 @@ export async function requestAssistant(secret, owner, settings, request, signal,
       signal,
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
       body,
-    }));
+    }), limits.wire);
     if (JSON.stringify(result).includes(key)) throw Error("Provider returned credential");
     return result;
   } catch {
