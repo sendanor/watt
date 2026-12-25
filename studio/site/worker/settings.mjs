@@ -144,3 +144,27 @@ export async function reviewSelection(secret, owner, settings, body, disk, modul
   }
   return { output: JSON.stringify(preview) };
 }
+
+// Responses function calls and their outputs are replayed within one
+// assistant turn. The caller persists only the visible two-message exchange.
+export async function requestAssistant(secret, owner, settings, request, signal, send = fetch) {
+  const key = await decrypt(secret, owner, settings);
+  const body = JSON.stringify({
+    ...request, model: settings.model, store: false,
+    include: ["reasoning.encrypted_content"], max_output_tokens: 2048,
+  });
+  if (body.includes(key)) throw new DiskError("Remove credentials from the assistant input.");
+  try {
+    const result = await readReply(await send("https://api.openai.com/v1/responses", {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+      body,
+    }));
+    if (JSON.stringify(result).includes(key)) throw Error("Provider returned credential");
+    return result;
+  } catch {
+    throw new DiskError("Cannot complete the OpenAI request. Check your model and key, then try again.");
+  }
+}

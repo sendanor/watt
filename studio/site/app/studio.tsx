@@ -2,6 +2,7 @@
 import { absolute, parent, resolvePath } from "../worker/paths.mjs";
 import { agentArgs } from "../worker/terminal.mjs";
 import { catalog, Library, type Organization } from "./library";
+import Assistant from "./assistant";
 import Privacy from "./privacy";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -63,6 +64,7 @@ async function send<T = unknown>(
   if (!response.ok) throw Error(data.error);
   return data;
 }
+
 
 function highlight(source: string) {
   // Keep the full compiler editable without tens of thousands of spans.
@@ -429,6 +431,8 @@ export default function Studio({
           WATT <span>Studio</span>
         </strong>
         <span className="spacer" />
+        <Assistant key={profile} request={request} model={disk.model} path={path} dirty={dirty}
+          diskRevision={disk.revision} settings={() => show("settings")} />
         <button
           className="quiet"
           title="Source library"
@@ -978,7 +982,7 @@ export default function Studio({
               onClick={() => {
                 if (
                   prompt(
-                    "Delete all files, the API key and MCP connections for this account? Type ERASE to confirm.",
+                    "Delete all files, conversations, the API key and MCP connections for this account? Type ERASE to confirm.",
                   ) === "ERASE"
                 )
                   void task(async () => {

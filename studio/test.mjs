@@ -53,6 +53,7 @@ db.exec(
   ),
 );
 db.exec(read(new URL("./site/drizzle/0003_disk_parts.sql", import.meta.url), "utf8"));
+db.exec(read(new URL("./site/drizzle/0004_assistant_threads.sql", import.meta.url), "utf8"));
 
 // Inspect the stored representation before expanding copy references.
 function storedDisk(owner) {

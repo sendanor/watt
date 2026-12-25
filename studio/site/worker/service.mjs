@@ -1,6 +1,7 @@
 import { hostPolicy } from "./policy.mjs";
 import { shell } from "./shell.mjs";
 import { author } from "./agent.mjs";
+import { assistant, assistantActions } from "./assistant.mjs";
 import { DiskError, maxDiskBytes, operate, snapshot, workspace, download } from "./disk.mjs";
 import { reviewSelection, seal, requestText, listModels, changeModel } from "./settings.mjs";
 import { allowed, authenticate, issue, digest, grants } from "./access.mjs";
@@ -124,6 +125,7 @@ async function mcp(body, env, owner, modules, writable) {
 async function browser(body, env, owner, modules, audience) {
   const db = env.DB;
   const { action } = body;
+  if (assistantActions.includes(action)) return assistant(env, owner, body);
   if (action === "shell") return shell(env, owner, body, modules);
   if (action === "download") return download(db, owner, body);
   if (action === "workspace") {
@@ -152,7 +154,7 @@ async function browser(body, env, owner, modules, audience) {
   if (action === "erase") {
     if (body.confirm !== "ERASE") throw new DiskError("Confirm erasure.");
     await db.batch(
-      ["disk_parts", "disks", "credentials", "connections", "grants"].map((table) =>
+      ["disk_parts", "disks", "credentials", "connections", "grants", "assistant_threads"].map((table) =>
         db.prepare("DELETE FROM " + table + " WHERE owner=?").bind(owner),
       ),
     );

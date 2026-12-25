@@ -29,6 +29,13 @@
       "when": 1798057225111,
       "tag": "0003_disk_parts",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798228636891,
+      "tag": "0004_assistant_threads",
+      "breakpoints": true
     }
   ]
 }

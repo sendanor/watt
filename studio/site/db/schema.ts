@@ -47,3 +47,14 @@ export const diskParts = sqliteTable("disk_parts", {
   path: text("path").notNull(),
   body: text("body").notNull(),
 }, (table) => [primaryKey({ columns: [table.owner, table.path] })]);
+
+export const assistantThreads = sqliteTable("assistant_threads", {
+  owner: text("owner").notNull(),
+  id: text("id").notNull(),
+  title: text("title").notNull(),
+  revision: integer("revision").notNull(),
+  messages: text("messages").notNull(),
+  updated: integer("updated").notNull(),
+  attempt: text("attempt"),
+  expires: integer("expires"),
+}, (table) => [primaryKey({ columns: [table.owner, table.id] })]);

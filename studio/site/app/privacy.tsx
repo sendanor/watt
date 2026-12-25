@@ -24,11 +24,14 @@ export default function Privacy() {
         new key. For AI commands, the server decrypts your saved key to send
         your question, selected code or excerpt, explicit library and test
         inputs and selected model to OpenAI after confirmation. Requests can
-        incur API charges. We do not save AI messages in the workspace database.
-        Hosting and API providers may retain logs under their own policies.
+        incur API charges. The Assistant sends your conversation and any saved
+        files it reads from your selection for that message. Studio saves your
+        messages and the assistant’s visible replies in your profile. You can
+        delete conversations in the Assistant. Hosting and API providers may
+        retain logs under their own policies.
       </p>
       <p>
-        Files and settings remain until you remove them. Use Settings to
+        Files, conversations and settings remain until you remove them. Use Settings to
         withdraw consent by removing your key or to erase your workspace.
         Deleting a key here does not revoke it at OpenAI. Provider backups may
         outlive deletion. For access, correction, export, erasure or objections,

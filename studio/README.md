@@ -67,6 +67,26 @@ Run `doc` to read the open file’s documentation or `doc --format tasks` to lis
 
 Run `run --wasi COMMAND.wasm -- ARG` to execute a [WASI command](../bootstrap/mvp2.md#run-a-wasi-command) with standard streams only. Use `run --wasi --disk DISK COMMAND.wasm` to [grant one virtual disk](../bootstrap/mvp2.md#grant-one-disk). The command must be on that disk and may replace any of its files. The local host also supports `exec` for children that need the current disk. Studio runs bundled commands directly and custom tools inside a bounded interpreter. The editor, public catalog bytes and AI capabilities remain host services. The [portability checklist](PORTABILITY.md) records the remaining differences.
 
+## Assistant
+
+Save your OpenAI API key in **Settings** and choose a model that supports the
+Responses API and function calling. Open **Assistant** to start a conversation.
+OpenAI bills requests to your API account. A Studio API key is optional.
+
+To include a file, save it in the editor and select **Attach current saved file**
+in the Assistant. Repeat for other files. Review the attachment list before
+sending. The assistant can read only the files on that list for the current
+message. A disk change requires you to attach the files again. The deployment
+setting `WATT_STUDIO_ASSISTANT_READS` controls the attachment limit (two by
+default). Each provider request also uses the shared Studio AI quota. Review any
+suggested changes and apply them in the editor when ready.
+
+Drafts stay with their conversations while the Studio tab is open. Successful
+messages and replies are saved to your profile. Tool responses are available
+during the current turn. A reply can quote a file and those quotes become part
+of the conversation. Delete a conversation from its menu, or use **Erase my
+workspace** to remove all conversations along with your files and settings.
+
 ## Use your own toolset
 
 1. Select **Library → Copy WATT toolchain**. Edit and save the five sources under `watt/bootstrap`. [Try a compiler for one command](../docs/develop-toolchain.md) before changing the profile.

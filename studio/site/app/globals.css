@@ -642,3 +642,56 @@ dialog select option:checked {
   background: var(--active);
   color: var(--green);
 }
+
+.assistant-dialog {
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: min(52rem, calc(100dvh - 2rem));
+  overflow: auto;
+  font-size: 1rem;
+}
+.assistant-nav,
+.assistant-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .5rem;
+}
+.assistant-nav label {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.assistant-history {
+  max-height: 36vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: .5rem;
+  border-block: 1px solid currentColor;
+}
+.assistant-history article p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.assistant-compose textarea {
+  width: 100%;
+}
+.assistant-compose p,
+.assistant-model {
+  font-size: .875rem;
+}
+
+@media (max-width: 420px) {
+  header {
+    gap: 4px;
+    padding-inline: 4px;
+  }
+  header > button.quiet {
+    padding-inline: 5px;
+  }
+  header strong {
+    gap: 4px;
+    font-size: 15px;
+  }
+  header strong svg {
+    width: 24px;
+  }
+}
