@@ -132,7 +132,8 @@ impl Git<'_> {
     }
 
     fn show(&self, args: &[&str]) -> Result<()> {
-        crate::output::Stdout.write_all(&self.checked(args)?)?;
+        let bytes = self.checked(args)?;
+        crate::output::deliver(std::io::stdout().write_all(&bytes), ())?;
         Ok(())
     }
 

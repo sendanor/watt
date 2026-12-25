@@ -16,14 +16,38 @@ fn git(p: &Project, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn shell_command(project: &Project, disk: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_watt"));
+    command.current_dir(&project.0).args([
+        "run",
+        "--shell",
+        "--disk",
+        disk,
+        "--allow-git",
+        "watt.wasm",
+        "--",
+    ]);
+    command
+}
+
 #[test]
 fn shell_git_stages_and_commits_only_the_granted_worktree() {
     let p = Project::new("git-worktree");
     p.put("shell.watt", include_str!("../bootstrap/shell.watt"));
     p.put("main.watt", "(module)\n");
     p.cli(&["build", "shell.watt", "-o", "watt.wasm"], 0);
+    p.put("tools.watt", include_str!("../bootstrap/tools.watt"));
+    p.cli(&["build", "tools.watt", "-o", "tools.wasm"], 0);
     p.cli(
-        &["disk", "create", "--dir", "tree", "watt.wasm", "main.watt"],
+        &[
+            "disk",
+            "create",
+            "--dir",
+            "tree",
+            "watt.wasm",
+            "tools.wasm",
+            "main.watt",
+        ],
         0,
     );
     git(&p, &["init", "-q"]);
@@ -72,14 +96,70 @@ fn shell_git_stages_and_commits_only_the_granted_worktree() {
     assert!(status.contains("files/main.watt") && status.contains("files/-draft.watt"));
     assert!(!status.contains("host.txt"));
     assert!(shell(&["diff"], 0).contains("updated"));
+    #[cfg(unix)]
+    {
+        use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let output = shell_command(&p, "tree")
+            .args(["git", "diff"])
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty());
+    }
+    let mut session = shell_command(&p, "tree")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    session
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"cp main.watt pending.watt\ngit add pending.watt\n")
+        .unwrap();
+    let output = session.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Save pending shell edits"));
+    assert!(!p.0.join("tree/files/pending.watt").exists());
+    // An ordinary nested disk cannot use Git discovery to reach the parent.
+    p.cli(&["disk", "create", "--dir", "tree/nested", "watt.wasm"], 0);
+    assert!(p
+        .cli(
+            &[
+                "run",
+                "--shell",
+                "--disk",
+                "tree/nested",
+                "--allow-git",
+                "watt.wasm",
+                "--",
+                "git",
+                "status"
+            ],
+            2
+        )
+        .contains("root of its own worktree"));
+    assert!(p
+        .cli(&["run", "--disk", "tree", "--allow-git", "watt.wasm"], 2)
+        .contains("requires --shell"));
+    git(&p, &["init", "--bare", "-q", "../remote.git"]);
+    git(&p, &["remote", "add", "origin", "../remote.git"]);
     for denied in [
         &["add", "../host.txt"][..],
         &["add", "/etc/shadow"],
-        &["push"],
+        &["push", "origin", "HEAD"],
+        &["fetch", "origin"],
         &["diff", "--no-index"],
     ] {
         shell(denied, 2);
     }
+    assert!(git(&p, &["--git-dir=../remote.git", "for-each-ref"]).is_empty());
+    assert!(git(&p, &["for-each-ref", "refs/remotes"]).is_empty());
     shell(&["add", "main.watt", "-draft.watt", "removed.watt"], 0);
     let staged = shell(&["diff", "--cached"], 0);
     assert!(staged.contains("updated") && staged.contains("-draft.watt"));
