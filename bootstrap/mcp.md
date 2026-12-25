@@ -32,6 +32,15 @@ The last command waits for newline-delimited JSON-RPC on standard input. Normall
 
 For read-only access omit both flags. You can grant either flag independently. Choose a dedicated project disk with no secrets. A client with read access can send source to its own model provider. A client with write access can change tests and compiler source stored on the disk. Review changes before using modified programs elsewhere.
 
+## Use an API-key client
+
+An external agent such as Dot can call OpenAI with its own API project key and use WATT MCP for workspace tools. This works without a ChatGPT login or subscription. Set `OPENAI_API_KEY` and the model in the agent's configuration. Give the MCP server only the disk and the permissions the agent needs. The server-side `--allow-ai` flag is for tools that make their own model requests, such as `explain`.
+
+- For a local agent that supports stdio, use the configuration above.
+- For an agent that supports Streamable HTTP, start the server with `--disk my-disk --write --execute --http 8787`. Configure `WATT_MCP_TOKEN` on the server and give the client `http://127.0.0.1:8787/mcp` and that separate bearer token. See [the HTTP transport setup](#connect-over-streamable-http) for a client running on another host.
+
+The agent reads a file and its revision with `read_source`, runs `test`, and asks its model for an edit. It sends the proposed text and revision to `preview_edit`, checks the diff, and calls `apply_edit` with that preview ID when authorized. A second test verifies the change. The server executes the tools on its assigned disk. The agent's OpenAI key is only used on the client side and its MCP token is only used for the MCP connection.
+
 ## Reproduce a failure
 
 Try this on a disposable disk. The [scripted client](../tests/mcp.cjs) performs the same round trip with no model or terminal tool.

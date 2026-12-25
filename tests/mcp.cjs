@@ -279,6 +279,85 @@ test('Streamable HTTP authenticates every request and isolates sessions', async 
     assert.equal((await send(read,auth)).status,404);
 });
 
+test('an API-key client repairs and tests a project over HTTP without a ChatGPT session', async t => {
+    const {disk, cli} = project(t, true);
+    const original = fs.readFileSync('examples/link/' + lib, 'utf8');
+    const broken = original.replace('i32.add', 'i32.sub');
+    const draft = join(disk, 'files', lib);
+    fs.writeFileSync(draft, broken);
+
+    // The model credential belongs to the client. The MCP server gets a
+    // separate bearer token and has no model or ChatGPT configuration.
+    const child = configuredServer(t, {
+        OPENAI_API_KEY:'', WATT_OPENAI_API_KEY:'', WATT_MODEL:'',
+    }, disk, '--http', '0', '--write', '--execute', '--timeout', '30000');
+    const [banner] = await once(child.stderr,'data');
+    const url = banner.toString().trim().split(' ').at(-1);
+    const headers = {
+        authorization:'Bearer '+token,
+        accept:'application/json, text/event-stream',
+        'content-type':'application/json',
+    };
+    const start = await fetch(url,{method:'POST',headers,body:JSON.stringify(init)});
+    assert.equal(start.status,200);
+    headers['mcp-session-id'] = start.headers.get('mcp-session-id');
+    headers['mcp-protocol-version'] = version;
+    const post = msg => fetch(url,{method:'POST',headers,body:JSON.stringify(msg)});
+    assert.equal((await post(ready)).status,202);
+    let id = 0;
+    async function call(name, args, fails = false) {
+        const response = await post(tool(++id,name,args));
+        assert.equal(response.status,200);
+        const {result} = await response.json();
+        assert.equal(result.isError,fails);
+        return result.structuredContent;
+    }
+    const saved = await call('read_source',{path:lib});
+    assert.equal(saved.text,broken);
+    const failing = await call('test',{path:main},true);
+    assert.equal(failing.exitStatus,1);
+    assert.equal(failing.run.failures[0].actual,2);
+
+    const modelKey = 'synthetic-openai-key';
+    const requests = [];
+    const provider = require('node:http').createServer(async (req,res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        requests.push({path:req.url, auth:req.headers.authorization, body:JSON.parse(body)});
+        res.setHeader('content-type','application/json');
+        res.end(JSON.stringify({status:'completed',output:[{
+            type:'message',role:'assistant',content:[{type:'output_text',text:original}],
+        }]}));
+    });
+    provider.listen(0,'127.0.0.1');
+    t.after(() => provider.close());
+    await once(provider,'listening');
+    const endpoint = 'http://127.0.0.1:'+provider.address().port+'/v1/responses';
+    const response = await fetch(endpoint,{
+        method:'POST',
+        headers:{authorization:'Bearer '+modelKey,'content-type':'application/json'},
+        body:JSON.stringify({model:'fixture',input:JSON.stringify({
+            task:'Repair the library so the existing test passes.', source:saved.text,
+            failure:failing.run.failures[0],
+        }),store:false}),
+    });
+    const answer = await response.json();
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].path,'/v1/responses');
+    assert.equal(requests[0].auth,'Bearer '+modelKey);
+    assert.equal(JSON.stringify(requests).includes(token),false);
+    const text = answer.output[0].content[0].text;
+    const preview = await call('preview_edit',{path:lib,revision:saved.revision,text});
+    assert.match(preview.diff.added[0],/i32.add/);
+    assert.deepEqual(await call('read_source',{path:lib}),saved);
+    await call('apply_edit',{preview:preview.preview});
+    const passing = await call('test',{path:main});
+    assert.equal(passing.exitStatus,0);
+    assert.equal(passing.suite_sha256,failing.suite_sha256);
+    assert.equal(fs.readFileSync(draft,'utf8'),original);
+    assert.equal(cli('snapshot',disk).includes(modelKey),false);
+});
+
 test('startup refuses missing disk and missing HTTP secret', () => {
     const start = args => execFileSync(process.execPath,['scripts/mcp/server.cjs', ...args],{
         env:{...process.env,WATT_MCP_TOKEN:''},stdio:'pipe',
