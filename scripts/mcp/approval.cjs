@@ -16,7 +16,6 @@ async function architecture(config, entries, {paths, approve, diskRevision}, pre
         throw new Error('Architecture review unavailable.');
     const settings = ai.configuration(config.provider, env);
     const {provider, base, api, model} = settings;
-    if (!model || (!base && !settings.key)) throw new Error('Missing review destination.');
     const endpoint = (base ?? 'https://api.openai.com/v1').replace(/\/+$/, '')
         + (api === 'chat' ? '/chat/completions' : '/responses');
     const destination = {provider, endpoint, model};

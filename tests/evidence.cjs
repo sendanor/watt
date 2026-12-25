@@ -63,7 +63,8 @@ test('bind approval to server, selected snapshot, analysis, prompt and provider 
     await assert.rejects(run({approve:mounted.revision, diskRevision:"second"}), /Stale/);
     await assert.rejects(run({approve:mounted.revision}), /Stale/);
     await assert.rejects(run({}, {...config, permissions:new Set()}), /unavailable/);
-    await assert.rejects(run({}, config, {}), /destination/);
+    await assert.rejects(run({}, config, {}), /WATT_MODEL/);
+    await assert.rejects(run({}, config, {WATT_MODEL:'fixture'}), /OPENAI_API_KEY/);
     await assert.rejects(run({paths:paths.slice(1)}), /two modules/);
     for (const path of ['missing.watt', paths[0], 'private.watt'])
         await assert.rejects(run({paths:[...paths, path]}), /selection|Credential/);
