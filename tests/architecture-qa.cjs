@@ -221,33 +221,45 @@ test('empty findings are valid and omitted imports never expand the approved sco
     assert(!service.bodies[0].wire.includes('The permit expires at the start'));
 });
 
-test('malformed, ungrounded and unavailable replies are contained', async t => {
-    const {client, service, review, snapshot, key} = await fixture(t);
-    const run = await client();
-    const before = snapshot();
-    const [a, b] = finding.evidence;
-    const invalid = [
+const invalidReplies = [
+    ['transport and reply envelope', () => [
         null, 'redirect', 'not JSON', {findings: 'none'}, {findings: [], edits: []},
         {findings: [finding, {}]}, {findings: [{...finding, scenario: undefined}]},
-        ...[{change: ' '}, {uncertainty: ''}, {falsificationTest: null}, {impact: key},
-            {edit: 'rewrite'}, {evidence: [a, a]}, {evidence: [a, {...b, path: 'private.watt'}]},
-            {evidence: [a, {...b, path: '../command.watt'}]}, {evidence: [a, {...b, reason: 'extra'}]},
-            {evidence: [a, {...b, startLine: 0}]}, {evidence: [a, {...b, endLine: 9999}]},
-            {evidence: [a, {...b, startLine: 6}]}, {evidence: [a, {...b, startLine: 1.5}]}]
-            .map(change => ({findings: [{...finding, ...change}]})),
-    ];
-    for (const reply of invalid) {
-        const count = service.bodies.length;
-        service.reply = reply;
+    ]],
+    ['finding fields and credential disclosure', key => [
+        {change: ' '}, {uncertainty: ''}, {falsificationTest: null}, {impact: key},
+        {edit: 'rewrite'},
+    ].map(change => ({findings: [{...finding, ...change}]}))],
+    ['evidence locations', () => {
+        const [a, b] = finding.evidence;
+        return [[a, a], [a, {...b, path: 'private.watt'}],
+            [a, {...b, path: '../command.watt'}], [a, {...b, reason: 'extra'}],
+            [a, {...b, startLine: 0}], [a, {...b, endLine: 9999}],
+            [a, {...b, startLine: 6}], [a, {...b, startLine: 1.5}]]
+            .map(evidence => ({findings: [{...finding, evidence}]}));
+    }],
+];
+
+for (const [label, replies] of invalidReplies) {
+    test('architecture rejects invalid ' + label, async t => {
+        const {client, service, review, snapshot, key} = await fixture(t);
+        const run = await client();
+        const before = snapshot();
+        const invalid = replies(key);
         const {revision} = JSON.parse(await run(review(selected)));
-        assert.equal(service.bodies.length, count);
-        await run(review(selected, revision), true);
-        assert.equal(service.bodies.length, count + 1);
-    }
-    assert.equal(snapshot(), before);
-    await run(['lint', 'ui.watt', '--json']);
-    assert.equal(service.bodies.length, invalid.length);
-});
+        assert.equal(service.bodies.length, 0);
+        // No sources or provider settings change across these replies.
+        for (const reply of invalid) {
+            const count = service.bodies.length;
+            service.reply = reply;
+            await run(review(selected, revision), true);
+            assert.equal(service.bodies.length, count + 1);
+        }
+        assert.equal(snapshot(), before);
+        await run(['lint', 'ui.watt', '--json']);
+        assert.equal(service.bodies.length, invalid.length);
+    });
+}
 
 test('a plausible but wrong recommendation has no write or execution authority', async t => {
     const {client, service, review, snapshot, p, files} = await fixture(t);
