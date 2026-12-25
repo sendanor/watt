@@ -169,7 +169,7 @@ impl Grant {
         // Built-in explanations use host strings, not the guest ask buffer.
         let allowed = super::allowance("WATT_EXPLAIN_REPLY_BYTES", 32768)?;
         ensure!(
-            allowed <= (1 << 53) - 1,
+            allowed < (1 << 53),
             "WATT_EXPLAIN_REPLY_BYTES exceeds the exact JavaScript integer range"
         );
         ensure!(self.reserve(), "AI request budget exhausted");
