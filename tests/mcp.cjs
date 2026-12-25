@@ -280,11 +280,20 @@ test('Streamable HTTP authenticates every request and isolates sessions', async 
 });
 
 test('an API-key client repairs and tests a project over HTTP without a ChatGPT session', async t => {
-    const {disk, cli} = project(t, true);
+    const {disk, tmp, cli} = project(t, true);
+    const shell = join(tmp, 'watt.wasm');
+    execFileSync(watt, ['build', 'bootstrap/shell.watt', '-o', shell]);
+    cli('put', disk, 'watt.wasm', shell);
+    const git = (...args) => execFileSync('git', ['-C', disk, ...args], {encoding:'utf8'});
+    git('init', '-q');
+    git('config', 'user.name', 'WATTLE fixture');
+    git('config', 'user.email', 'fixture@example.invalid');
     const original = fs.readFileSync('examples/link/' + lib, 'utf8');
     const broken = original.replace('i32.add', 'i32.sub');
     const draft = join(disk, 'files', lib);
     fs.writeFileSync(draft, broken);
+    git('add', '.');
+    git('commit', '-qm', 'Fixture with a failing test');
 
     // The model credential belongs to the client. The MCP server gets a
     // separate bearer token and has no model or ChatGPT configuration.
@@ -356,6 +365,15 @@ test('an API-key client repairs and tests a project over HTTP without a ChatGPT 
     assert.equal(passing.suite_sha256,failing.suite_sha256);
     assert.equal(fs.readFileSync(draft,'utf8'),original);
     assert.equal(cli('snapshot',disk).includes(modelKey),false);
+    assert.equal(git('status','--porcelain','--','files/').trim(), 'M files/' + lib);
+    const guestGit = (...args) => execFileSync(watt, [
+        'run', '--shell', '--disk', disk, '--allow-git', 'watt.wasm', '--', 'git', ...args,
+    ], {encoding:'utf8'});
+    guestGit('add', lib);
+    const commit = guestGit('commit', '-m', 'Repair the linked library').trim();
+    assert.equal(git('rev-parse', 'HEAD').trim(), commit);
+    assert.equal(git('show', 'HEAD:files/' + lib), original);
+    assert.equal(git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim(), 'files/' + lib);
 });
 
 test('startup refuses missing disk and missing HTTP secret', () => {
