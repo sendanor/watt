@@ -631,3 +631,77 @@ test('independent indexed MCP clients never read unrelated blocks', async t => {
     }
     await clients[0].call('read_source', {path:'unused.watt'}, true);
 });
+
+test('OpenAI explanation uses the host model key and only the selected lines', async t => {
+    const {disk, tmp, cli} = project(t);
+    const file = join(tmp, 'excerpt.watt');
+    fs.writeFileSync(file, ';; omitted above\n(i32.const 314)\n;; omitted below\n');
+    cli('put', disk, 'excerpt.watt', file);
+    const original = cli('snapshot', disk);
+    const requests = [];
+    const provider = require('node:http').createServer(async (req, res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        requests.push({url:req.url, auth:req.headers.authorization, body:JSON.parse(body)});
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({status:'completed', output:[{
+            type:'message', role:'assistant', content:[{type:'output_text', text:'Pushes 314.'}],
+        }]}));
+    });
+    provider.listen(0, '127.0.0.1');
+    t.after(() => provider.close());
+    await once(provider, 'listening');
+    const settings = {
+        WATT_OPENAI_BASE_URL:'http://127.0.0.1:' + provider.address().port + '/v1',
+        WATT_OPENAI_API:'responses', WATT_MODEL:'fixture', OPENAI_API_KEY:'unused-default-key',
+        WATT_OPENAI_API_KEY:'local-model-key', HOME:tmp, CODEX_HOME:tmp,
+    };
+    const {call} = await client(configuredServer(t, settings, disk,
+        '--allow-ai', 'openai', '--ai-calls', '1', '--timeout', '30000'));
+    const args = {path:'excerpt.watt', lines:'2', question:'What is pushed?'};
+    assert.match(await call('explain', {...args, revision:'old'}, true), /Stale revision/);
+    assert.equal(requests.length, 0);
+    const answer = await call('explain', args);
+    assert.equal(answer.explanation, 'Pushes 314.');
+    assert.equal(requests.length, 1);
+    const [{url, auth, body}] = requests;
+    assert.equal(url, '/v1/responses');
+    assert.equal(auth, 'Bearer local-model-key');
+    assert.equal(body.model, 'fixture');
+    assert.equal(body.store, false);
+    assert.match(body.input, /i32.const 314/);
+    assert.match(body.input, /What is pushed/);
+    assert.doesNotMatch(body.input, /omitted above|omitted below/);
+    const payload = JSON.stringify({body, answer});
+    for (const secret of [token, settings.OPENAI_API_KEY, settings.WATT_OPENAI_API_KEY]) {
+        assert.ok(!payload.includes(secret));
+    }
+    assert.equal(cli('snapshot', disk), original);
+});
+
+for (const [field, overrides] of Object.entries({
+    WATT_MODEL: {WATT_MODEL:''},
+    OPENAI_API_KEY: {WATT_OPENAI_BASE_URL:undefined},
+    WATT_OPENAI_API: {WATT_OPENAI_API:'unsupported'},
+    WATT_OPENAI_BASE_URL: {WATT_OPENAI_BASE_URL:'not-a-url'},
+})) {
+    test('OpenAI explanation reports invalid ' + field + ' before charging a call', async t => {
+        const {disk, tmp} = project(t);
+        // Even a regression in the default endpoint check must stay offline.
+        const guard = join(tmp, 'offline.cjs');
+        const marker = join(tmp, 'attempt');
+        fs.writeFileSync(guard, "globalThis.fetch = () => { require('node:fs').writeFileSync(" +
+            JSON.stringify(marker) + ", 'called'); throw new Error('offline'); };");
+        const {call} = await client(configuredServer(t, {
+            NODE_OPTIONS:'--require=' + JSON.stringify(guard),
+            WATT_OPENAI_BASE_URL:'http://127.0.0.1:1/v1', WATT_OPENAI_API:'responses',
+            WATT_MODEL:'fixture', OPENAI_API_KEY:'', WATT_OPENAI_API_KEY:'', ...overrides,
+        }, disk, '--allow-ai', 'openai', '--ai-calls', '1', '--timeout', '30000'));
+        const errors = [];
+        for (let attempt = 0; attempt < 2; attempt++) {
+            errors.push(await call('explain', {path:lib}, true));
+        }
+        assert.equal(fs.existsSync(marker), false);
+        assert.ok(errors.every(error => error.includes(field)), JSON.stringify(errors));
+    });
+}
