@@ -128,6 +128,9 @@ const rpc = (method, params, user) =>
 const tool = async (name, args = {}, user) =>
   (await rpc("tools/call", { name, arguments: args }, user)).result;
 
+import { assistantQA } from "./assistant-qa.mjs";
+assistantQA({ post, rpc });
+
 test("require identity and same origin, keep MCP away from secrets and disk deletion", async () => {
   assert((await post({ action: "workspace" }, "")).error);
   assert(
