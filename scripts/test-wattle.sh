@@ -43,4 +43,10 @@ test ! -e files/edited.watt
 test ! -e "$tracked/target/ticket"
 "$launcher" second "$tracked" --allow-ai echo --ai-command explain --     explain edited.watt --lines 2-4 --question "How does square work?" > "$scratch/explain.json"
 grep -q 'How does square work?' "$scratch/explain.json"
-echo 'PASS worktree creation, shell reuse, Git-backed edits and AI grants'
+git -C "$tracked" config user.name Fixture
+git -C "$tracked" config user.email fixture@example.invalid
+"$launcher" second "$tracked" --allow-git -- git add edited.watt
+commit=$("$launcher" second "$tracked" --allow-git -- git commit -m 'Save the guest edit')
+test "$commit" = "$(git -C "$tracked" rev-parse HEAD)"
+test "$(git -C "$tracked" diff-tree --no-commit-id --name-only -r HEAD)" = files/edited.watt
+echo 'PASS worktree creation, shell reuse, AI grants and Git commit'
