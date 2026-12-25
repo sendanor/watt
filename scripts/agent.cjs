@@ -292,18 +292,7 @@ function selectProvider(o,env) {
         && !(o.openai && (o.provider || o.model)) && !(o.mock && o.model),
         'Choose --provider codex, --provider openai or --mock FILE');
     if (provider==='mock') return {provider};
-    let config;
-    try {
-        config=ai.configuration(provider,env);
-    } catch (error) {
-        if (error instanceof ai.LimitError) throw error;
-        throw new Error('Check WATT_OPENAI_BASE_URL and WATT_OPENAI_API');
-    }
-    config.model=o.model ?? o.openai ?? config.model;
-    if (provider==='openai') {
-        assert(config.model,'Set --model or WATT_MODEL');
-        assert(config.base!==undefined || config.key,'Set OPENAI_API_KEY');
-    }
+    const config=ai.configuration(provider,{...env,WATT_MODEL:o.model ?? o.openai ?? env.WATT_MODEL});
     if (config.model) protect(config.model,env);
     return config;
 }

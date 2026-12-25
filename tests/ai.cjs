@@ -176,6 +176,18 @@ test('OpenAI API selection is explicit and credentials stay with their endpoint'
     await assert.rejects(main({...config,api:'chat',prompt},{send:async()=>Response.json({choices:[{finish_reason:'length'}]})}));
 });
 
+test('OpenAI configuration requires a model and only the default endpoint requires a key', () => {
+    const {configuration, ConfigurationError} = require('../scripts/ai.cjs');
+    const reports = message => error => error instanceof ConfigurationError && error.message === message;
+    assert.throws(() => configuration('openai', {OPENAI_API_KEY:key, WATT_MODEL:' '}),
+        reports('Set WATT_MODEL for the OpenAI provider.'));
+    assert.throws(() => configuration('openai', {WATT_MODEL:'fixture', OPENAI_API_KEY:' '}),
+        reports('Set OPENAI_API_KEY for the default OpenAI endpoint.'));
+    assert.equal(configuration('openai', {
+        WATT_MODEL:'fixture', OPENAI_API_KEY:key, WATT_OPENAI_BASE_URL:'http://127.0.0.1:8000/v1',
+    }).key, undefined);
+});
+
 test('Codex authoring repairs failed checks and refuses missing usage or an overrun',async t=>{
     const {join,resolve}=require('node:path');
     const {main:agent}=require('../scripts/agent.cjs');
