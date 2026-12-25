@@ -274,20 +274,31 @@ fn execute_cases(
     Ok(results)
 }
 
+pub struct CommandGrants {
+    pub provider: Option<String>,
+    pub child: Option<String>,
+    pub requests: u8,
+    pub git: bool,
+}
+
 pub fn command(
     path: &std::path::Path,
     args: &[String],
     workspace: Workspace<'_>,
     shell: bool,
-    provider: Option<String>,
-    child: Option<String>,
-    requests: u8,
+    grants: CommandGrants,
 ) -> Result<u8> {
+    let CommandGrants {
+        provider,
+        child,
+        requests,
+        git,
+    } = grants;
     let role = if shell { Role::Shell } else { Role::Plain };
     let grant = provider
         .map(|p| ai::Grant::new(p, &workspace, shell, child, requests))
         .transpose()?;
-    let (status, mount) = execute(path, args, workspace, role, grant)?;
+    let (status, mount) = execute_command(path, args, workspace, role, grant, git)?;
     if status == 0 {
         if let Some(mount) = mount {
             mount.disk.publish()?;
@@ -508,6 +519,17 @@ fn execute(
     role: Role,
     grant: Option<ai::Grant>,
 ) -> Result<(u8, Option<Mount>)> {
+    execute_command(path, args, workspace, role, grant, false)
+}
+
+fn execute_command(
+    path: &Path,
+    args: &[String],
+    workspace: Workspace<'_>,
+    role: Role,
+    grant: Option<ai::Grant>,
+    git: bool,
+) -> Result<(u8, Option<Mount>)> {
     use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
     // The WATTLE loader resolves its built-in compiler at the disk root.
     // A standalone WASI file with the same name is still a plain command.
@@ -546,6 +568,7 @@ fn execute(
             };
             let module = load(&engine, bytes)?;
             let mut mount = Mount::new(disk);
+            mount.git = git;
             if role == Role::Child {
                 let dir = if name == "tools.wasm" && args.first().is_some_and(|s| s == "ls") {
                     args.get(1).map_or("", String::as_str)

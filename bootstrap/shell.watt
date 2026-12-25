@@ -90,7 +90,7 @@
   (data (i32.const 6190) "requires the native CLI\0a\00")
   ;; Double NUL terminates each command table. Host extensions never fall
   ;; through to exec. A host may refuse any capability it does not offer.
-  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00library\00generate\00optimize\00ask\00model\00models\00\00")
+  (data (i32.const 6300) "pwd\00cd\00mkdir\00rmdir\00new\00open\00rm\00mv\00clear\00library\00generate\00optimize\00ask\00model\00models\00git\00\00")
   (data (i32.const 6700) "source.wasm\00")
   (data (i32.const 6720) "fmt\00")
   (data (i32.const 6730) "lint\00")
@@ -626,6 +626,7 @@
     "verify\00\00"
     "bench\00 SOURCE [--root DIR] [--suite FILE] [--iterations N] [--samples N] [--seed N]\0a  watt bench SOURCE --baseline REPORT.json [--baseline-target FILE]\0a  watt bench --recheck REPORT.json --max-ns N\0a  watt bench SUITE --target MODULE [--max-ns N] [--report FILE.json] [--json]\0a  watt bench SOURCE [--suite FILE] --emit-wasm -o HARNESS.wasm\0a\0aRun warmed batches or save a harness. Timings require an advancing host clock. Recheck reads saved samples only.\0a\0aExample\0a  watt bench square.watt --emit-wasm -o cases.wasm\0a\00"
     "profile\00 SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a\0aCount instructions and memory growth by Wasm offset. Sample stacks when supported by the host.\0a\00"
+    "git\00 status | diff [--cached] | add FILE... | commit -m MESSAGE\0a\0aRequires --allow-git on a local directory worktree. Finish any pending shell edits before using Git.\0a\00"
     "\00")
 
   ;; Compare a possible typo with an ASCII command. Allow one missing,

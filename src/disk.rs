@@ -166,7 +166,18 @@ fn dependency(entry: &str, path: &str) -> Option<String> {
     valid(&name).then_some(name)
 }
 
+pub(crate) fn directory_file_name(path: &str) -> bool {
+    directory::allowed(path)
+}
+
 impl Disk {
+    pub(crate) fn with_current_directory<T>(
+        &self,
+        run: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        directory::with_current_directory(self, run)
+    }
+
     pub(crate) fn new(path: &Path) -> Result<Self> {
         Ok(Self {
             quotas: Quotas::load()?,

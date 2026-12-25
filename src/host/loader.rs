@@ -7,6 +7,7 @@ mod author;
 mod benchmark;
 mod editor;
 mod explain;
+mod git;
 mod index;
 
 const ABI: &str = "watt_host_v1";
@@ -929,6 +930,12 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         return candidate(mount, args, mode & 4 != 0, builtin);
     }
     if mode == 3 {
+        if args[0] == "git" {
+            return git::run(mount, &args[1..]).or_else(|error| {
+                eprintln!("git: {error}");
+                Ok(2)
+            });
+        }
         if args[0] == "profile" {
             return benchmark::profile(mount, &args);
         }

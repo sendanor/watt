@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-    printf '%s\n' 'Usage: scripts/wattle.sh TICKET WORKTREE [--allow-ai PROVIDER --ai-command COMMAND [--ai-requests N]] [-- GUEST_ARGS...]'
+    printf '%s\n' 'Usage: scripts/wattle.sh TICKET WORKTREE [--allow-git] [--allow-ai PROVIDER --ai-command COMMAND [--ai-requests N]] [-- GUEST_ARGS...]'
 }
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
@@ -29,6 +29,7 @@ options=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --) shift; break ;;
+        --allow-git) options+=("$1"); shift ;;
         --allow-ai|--ai-command|--ai-requests)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || bad_usage
             options+=("$1" "$2")

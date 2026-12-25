@@ -322,6 +322,21 @@ pub(super) fn open(root: &Path) -> Result<Disk> {
     snapshot(root)
 }
 
+pub(crate) fn with_current_directory<T>(
+    disk: &Disk,
+    run: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    ensure!(disk.directory, "Git requires a directory disk");
+    ensure!(!disk.dirty, "Save pending shell edits before running Git");
+    let _lock = lock(&disk.path)?;
+    let current = snapshot(&disk.path)?;
+    ensure!(
+        current.original == disk.original,
+        "disk changed during execution"
+    );
+    run(&disk.path)
+}
+
 pub(super) fn publish(disk: &Disk) -> Result<()> {
     let root = &disk.path;
     if disk.original.is_none() {

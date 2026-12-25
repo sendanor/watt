@@ -51,6 +51,20 @@ scripts/wattle.sh issue-123 ../watt-123 --allow-ai openai --ai-command explain -
   explain square.watt --lines 2-5 --question "How does square work?"
 ```
 
+## Use Git from WATTLE
+
+For a project whose worktree root is a WATTLE directory disk, pass `--allow-git` when opening its shell.
+
+```sh
+/path/to/watt/scripts/wattle.sh piper-fix ../piper-fix --allow-git
+```
+
+Inside the shell, use `git status`, `git diff` and `git diff --cached` to review changes. Use `git add piper.watt` to stage a saved file and `git commit -m "Fix the cockpit marker"` to commit the staged changes. Stage both names to record a rename. Finish an editing session before starting Git commands so they operate on the saved worktree. The Git output ceiling defaults to 8 MiB. Adjust `WATT_GIT_OUTPUT_BYTES` on the host.
+
+Set `user.name` and `user.email` in the project Git configuration before committing. The grant targets a trusted directory layout at the Git worktree root. The host checks saved disk revisions and supplies Git with a fixed set of commands. The Git client reads and stages only paths under `files/` and rejects a commit if the index contains changes outside that tree. It disables hooks, external diff, signing, network protocols and inherited Git credentials. Worktrees with configured filters require a separate host workflow. The private copy at `target/ticket` uses the review workflow below.
+
+The local commands cover the OpenAI API and MCP editing workflow through a local commit. Keep branch transfer on the trusted host for now. A future remote grant would need to pin the remote, branch and allowed operation before checkout or execution. Credentials would stay in a host-side transport, with tests against a local fixture.
+
 ## Assign one disk to each ticket
 
 Start from a trusted checkout. Build the host and create a worktree for an unused ticket name. The script starts at the current commit. Commit any changes you want the agent to see first.

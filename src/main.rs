@@ -184,6 +184,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut root = None;
     let mut wasi = false;
     let mut shell = false;
+    let mut git = false;
     let mut ai = None;
     let mut ai_command = None;
     let mut requests = None;
@@ -241,6 +242,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
             }
             "--root" => root = Some(PathBuf::from(value()?)),
             "--wasi" if command == "run" && !wasi => wasi = true,
+            "--allow-git" if command == "run" => git = true,
             "--allow-ai" if command == "run" && ai.is_none() => ai = Some(value()?),
             "--ai-requests" if command == "run" => {
                 let limit: u8 = value()?.parse().context("expected --ai-requests 1..32")?;
@@ -295,6 +297,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         image.is_none() || root.is_none(),
         "cannot combine --root and --disk"
     );
+    ensure!(!git || shell, "--allow-git requires --shell");
     if wasi {
         ensure!(
             invoke.is_none() && binary(&path),
@@ -310,9 +313,12 @@ fn cli(args: Vec<String>) -> Result<u8> {
             &guest_args,
             workspace,
             shell,
-            ai,
-            ai_command,
-            requests.unwrap_or(1),
+            host::CommandGrants {
+                provider: ai,
+                child: ai_command,
+                requests: requests.unwrap_or(1),
+                git,
+            },
         );
     }
     if let Some(image) = image {
