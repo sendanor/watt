@@ -1,7 +1,7 @@
 'use strict';
 
 const {call, tools, ToolError} = require('./workspace.cjs');
-const {LimitError} = require('../ai.cjs');
+const {ConfigurationError, LimitError} = require('../ai.cjs');
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const validId = id => typeof id === 'string' || Number.isSafeInteger(id);
 const error = (id, code, message) => ({jsonrpc: '2.0', id, error: {code, message}});
@@ -50,7 +50,7 @@ class Session {
         } catch (e) {
             if (controller.signal.aborted) return error(id, -32800, 'Cancelled or timed out');
             // Native errors may carry private paths or process details.
-            const text = e instanceof ToolError || e instanceof LimitError ? e.message : 'Workspace operation failed.';
+            const text = e instanceof ToolError || e instanceof ConfigurationError || e instanceof LimitError ? e.message : 'Workspace operation failed.';
             return ok({content: [{type: 'text', text}], isError: true});
         } finally {
             clearTimeout(timer);

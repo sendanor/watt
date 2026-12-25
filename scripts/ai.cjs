@@ -10,6 +10,7 @@ const {join} = require('node:path');
 // Only errors constructed here may be shown outside the adapter. Never
 // include the supplied value, a provider response or a transport exception.
 class LimitError extends Error {}
+class ConfigurationError extends Error {}
 
 function limits(env) {
     function setting(key, fallback, max = Number.MAX_SAFE_INTEGER) {
@@ -41,14 +42,22 @@ function configuration(provider, env) {
     if (provider !== 'openai') return {provider, model, policy:limits(env)};
     const base = env.WATT_OPENAI_BASE_URL;
     const api = env.WATT_OPENAI_API ?? 'responses';
-    assert(api === 'responses' || api === 'chat');
-    if (base !== undefined) {
-        const url = new URL(base);
-        assert(!url.username && !url.password && !url.search && !url.hash);
-        assert(url.protocol === 'https:' || (url.protocol === 'http:'
-            && ['127.0.0.1','[::1]','localhost'].includes(url.hostname)));
+    if (api !== 'responses' && api !== 'chat') {
+        throw new ConfigurationError('WATT_OPENAI_API must be responses or chat.');
     }
+    if (base !== undefined) {
+        const url = URL.parse(base);
+        if (!url || url.username || url.password || url.search || url.hash
+            || !(url.protocol === 'https:' || (url.protocol === 'http:'
+                && ['127.0.0.1','[::1]','localhost'].includes(url.hostname)))) {
+            throw new ConfigurationError('WATT_OPENAI_BASE_URL must be an HTTPS or loopback HTTP URL without credentials, query or fragment.');
+        }
+    }
+    if (!model?.trim()) throw new ConfigurationError('Set WATT_MODEL for the OpenAI provider.');
     const key = base === undefined ? env.OPENAI_API_KEY : env.WATT_OPENAI_API_KEY;
+    if (base === undefined && !key?.trim()) {
+        throw new ConfigurationError('Set OPENAI_API_KEY for the default OpenAI endpoint.');
+    }
     return {provider, model, base, api, key, policy:limits(env)};
 }
 
@@ -213,4 +222,4 @@ async function main(request, adapters) {
     return (await complete(request, adapters)).text;
 }
 
-module.exports = {main, complete, configuration, LimitError};
+module.exports = {main, complete, configuration, ConfigurationError, LimitError};
