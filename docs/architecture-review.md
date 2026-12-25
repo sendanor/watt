@@ -112,7 +112,9 @@ and a `falsificationTest`. Its `evidence` must reference at least two selected
 files by path and inclusive one-based line range. Invalid replies fail the
 request. The server checks the references. Evaluate the reasoning independently.
 An empty list is valid. Run `node tests/architecture-qa.cjs` to exercise the
-protocol with synthetic sources and a local recording provider.
+protocol with synthetic sources and a local recording provider. If the test host is
+slow, set `WATT_QA_ARCHITECTURE_TIMEOUT_MS=55000` to extend its per-tool
+deadline. The live server keeps its own timeout settings.
 
 ## Review from WATTLE or Studio
 
