@@ -32,7 +32,12 @@ function provider(t, respond) {
 
 export function assistantQA({ post, rpc }) {
   const act = (user, action, fields = {}) => post({ action, ...fields }, user);
-  async function configure(user) {
+  async function configure(t, user) {
+    // All Studio tests share one in-memory database. Remove our synthetic
+    // profile even on assertion failure before another suite inspects it.
+    t.after(async () => {
+      assert.equal((await act(user, "erase", { confirm: "ERASE" })).erased, true);
+    });
     const result = await act(user, "configure", { key, model, accepted: true });
     assert.equal(result.configured, true);
   }
@@ -42,7 +47,7 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: rejected credentials cannot become a conversation title", async t => {
     const user = "assistant-qa-input";
-    await configure(user);
+    await configure(t, user);
     const calls = provider(t, () => [reply("Unexpected")]);
     const id = crypto.randomUUID();
     const result = await send(user, id, "Check " + key);
@@ -56,7 +61,7 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: a rejected first turn leaves no empty thread or obsolete title", async t => {
     const user = "assistant-qa-retry";
-    await configure(user);
+    await configure(t, user);
     const calls = provider(t, n => n === 1
       ? Response.json({ error: "provider detail" }, { status: 429 })
       : [reply("Ready")]);
@@ -75,7 +80,7 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: tool access expires after the turn and raw source stays out of history", async t => {
     const user = "assistant-qa-tool", id = crypto.randomUUID();
-    await configure(user);
+    await configure(t, user);
     const path = "chosen.watt";
     const source = ";; Selected fixture 248\n(module)";
     const { revision } = await act(user, "write_source", { path, source, revision: 0 });
@@ -110,8 +115,8 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: two owners can independently use and erase the same thread ID", async t => {
     const id = crypto.randomUUID(), a = "assistant-qa-a", b = "assistant-qa-b";
-    await configure(a);
-    await configure(b);
+    await configure(t, a);
+    await configure(t, b);
     const calls = provider(t, n => [reply("Answer " + n)]);
     const first = await send(a, id, "Only Alice");
     assert.equal(first.revision, 1, first.error);
@@ -133,7 +138,7 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: a late answer cannot restore a deleted conversation", async t => {
     const user = "assistant-qa-late", id = crypto.randomUUID();
-    await configure(user);
+    await configure(t, user);
     let concurrent, deletion;
     const calls = provider(t, async n => {
       if (n === 2) {
@@ -156,7 +161,7 @@ export function assistantQA({ post, rpc }) {
   for (const change of ["forget", "write_source"]) {
     test("assistant QA: " + change + " during a tool call stops the next request", async t => {
       const user = "assistant-qa-" + change, id = crypto.randomUUID();
-      await configure(user);
+      await configure(t, user);
       const path = "chosen.watt";
       const { revision } = await act(user, "write_source", {
         path, source: "(module ;; original\n)", revision: 0,
@@ -176,7 +181,7 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: an unselected source is never sent when requested by the provider", async t => {
     const user = "assistant-qa-selection", id = crypto.randomUUID();
-    await configure(user);
+    await configure(t, user);
     const calls = provider(t, () => [readFile("add.watt")]);
     const result = await send(user, id, "Review", { files: ["main.watt"], diskRevision: 0 });
     assert.ok(result.error);
@@ -187,7 +192,7 @@ export function assistantQA({ post, rpc }) {
 
   test("assistant QA: malformed provider text cannot overwrite an existing conversation", async t => {
     const user = "assistant-qa-malformed", id = crypto.randomUUID();
-    await configure(user);
+    await configure(t, user);
     const calls = provider(t, n => [reply(n === 1 ? "Original answer" : { invalid: true })]);
     const before = await send(user, id, "Original question");
     assert.equal(before.revision, 1, before.error);
