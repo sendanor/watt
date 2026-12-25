@@ -89,6 +89,8 @@ async function explain(config, inspect, text, {lines, question = ''}, signal) {
     if (size > limit) throw new ToolError(`WATT_EXPLAIN_BYTES: need ${size} bytes, allowed ${limit} bytes.`);
     signal.throwIfAborted();
     if (config.calls <= 0) throw new ToolError('Explanation budget exhausted.');
+    // TODO(QA): Name invalid OpenAI settings without exposing their values.
+    // Validate the model and required key before spending an explanation call.
     const settings = ai.configuration(config.provider, process.env);
     config.calls--;
     const explanation = await ai.main({...settings, prompt, signal});
