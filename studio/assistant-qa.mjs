@@ -184,4 +184,18 @@ export function assistantQA({ post, rpc }) {
     assert.deepEqual(calls[0].body.tools[0].parameters.properties.path.enum, ["main.watt"]);
     assert.doesNotMatch(JSON.stringify(calls[0].body), /add.watt|i32.add/);
   });
+
+  test("assistant QA: malformed provider text cannot overwrite an existing conversation", async t => {
+    const user = "assistant-qa-malformed", id = crypto.randomUUID();
+    await configure(user);
+    const calls = provider(t, n => [reply(n === 1 ? "Original answer" : { invalid: true })]);
+    const before = await send(user, id, "Original question");
+    assert.equal(before.revision, 1, before.error);
+    const failed = await send(user, id, "Follow up", { revision: 1 });
+    assert.ok(failed.error);
+    assert.equal(calls.length, 2);
+    const reopened = await act(user, "assistant_open", { id });
+    assert.equal(reopened.revision, before.revision);
+    assert.deepEqual(reopened.messages, before.messages);
+  });
 }
