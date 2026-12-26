@@ -16,7 +16,7 @@ function run(args, input, status = 0) {
   const result = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, input, timeout: 60000 })
   if (result.error) throw result.error
   assert.equal(result.status, status, `${args.join(" ")}\n${result.stderr}`)
-  if (status !== 0) {
+  if (status === 2) {
     assert.ok(result.stderr.length)
     assert.equal(result.stdout.length, 0, "Rejected names must not leak a partial snapshot")
   }
@@ -45,8 +45,33 @@ const source = Buffer.from(lines.join("\r\n"))
 const missing = Buffer.from(source.toString().replace('$"speed"', '$"speed3"'))
 const expected = [["velocity", 5], ["distance", 7], ["control", 9], ["radius", 11]]
 const guest = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--"]
+// A type use supplies unnamed slots. Index zero is deliberately incompatible.
+const signatures = [
+  "(module",
+  "  (type $Other (func (param i64) (result i64)))",
+  '  (type $"Step" (func (param i32) (result i32)))',
+  "  (type $Plain (func (param i32) (result i32)))",
+  ...["$Step", '$"St\\65p"', '$"Plain"', "1"].flatMap((id, i) => [
+    "  ;; @returns {i32} Value.",
+    "  (func $step" + i + " (type " + id + ") (local.get 0))",
+  ]),
+  ")", "",
+].join("\r\n")
+
+function checkSignatures(report, incorrect) {
+  assert.equal(report.symbols.length, 4)
+  for (const symbol of report.symbols) {
+    assert.deepEqual(symbol.params, [["", "i32"]], symbol.name)
+    assert.deepEqual(symbol.results, ["i32"], symbol.name)
+  }
+  assert.deepEqual(report.diagnostics.map(d => d.code), incorrect ? ["DOC_RETURN_TYPE"] : [])
+  if (incorrect) assert.equal(report.diagnostics[0].span.line, 5)
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
+  "types.wat": signatures,
+  "wrong.wat": signatures.replace("{i32}", "{i64}"),
   "valid.wat": '(module (func (export "p\\c3\\a4")) (func (export "p\\00")) (memory 1) (data (i32.const 0) "\\ff"))',
   "invalid.wat": '(module (func (export "p\\ff")))',
   "partial.wat": '(module (func $f) (export "p\\c3" (func $f)))',
@@ -65,6 +90,15 @@ try {
   }
 
   const before = read("qa.disk")
+  const lint = file => ["lint", file, "--json", "--strict"]
+  const files = ["types.wat", "wrong.wat"]
+  for (const [i, file] of files.entries()) {
+    checkSignatures(JSON.parse(utf8.decode(run(lint(file), undefined, i))), i === 1)
+  }
+  const batch = files.map(file => lint(file).join(" ")).join("\n") + "\n"
+  const reports = utf8.decode(run([...guest, "--lint-batch"], batch, 1)).trimEnd().split("\n")
+  assert.equal(reports.length, 2)
+  reports.forEach((line, i) => checkSignatures(JSON.parse(line), i === 1))
   // Use one real shell session for all queries, including recovery after an invalid source.
   for (const file of ["invalid.wat", "partial.wat"]) {
     run(["query", file], undefined, 2)
