@@ -150,6 +150,7 @@ function check(read, route) {
       assert.equal(instance.exports.probe(), 7, route + " " + file)
       assert.deepEqual(bytes, control, route + " " + file)
     }
+    assert.ok(read(name + ".wat").includes("( ;; note ;)"), route + " joined a comment to '('")
   }
 }
 
@@ -179,9 +180,12 @@ try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   checkDocs()
   for (const [name, ending] of Object.entries(endings)) {
-    // If a line comment swallows the add, this module still validates but returns 5.
+    // Joining '(' and ';;' starts a block comment. The closing delimiter
+    // inside the line would expose a return of 9, still in valid WAT.
+    // If the second line comment swallows the add, the result is 5.
     writeFileSync(join(dir, name + ".wat"),
       '(module (func $probe (export "probe") (result i32)\n' +
+      '  ( ;; note ;) (return (i32.const 9)) (' + ending + '    nop)\n' +
       '  i32.const 5 ;; ää 🌍' + ending + '  i32.const 2 i32.add\n))\n')
   }
   writeFileSync(join(dir, blank), original)
