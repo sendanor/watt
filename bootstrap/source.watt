@@ -4990,7 +4990,8 @@
     (loop $blank
       (if (i32.eqz (call $continuation (local.get $p)))
         (then
-          (call $raw (select (local.get $p) (i32.const 5280) (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))) (i32.const 1))))
+          (call $raw (select (local.get $p) (i32.const 5280)
+              (call $newline_at (local.get $p) (i32.load8_u (local.get $p)))) (i32.const 1))))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
       (br_if $blank (i32.lt_u (local.get $p) (local.get $limit))))
     (call $origin (local.get $mark) (local.get $def) (local.get $def) (global.get $copied) (local.get $limit))

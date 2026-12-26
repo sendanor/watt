@@ -1,6 +1,6 @@
 //! Deterministic source transformations. A macro is lowered to a private
 //! function, giving it a fresh local namespace and Wasm's argument order.
-use super::{module, Form, Span};
+use super::{module, newline_at, Form, Span};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -238,8 +238,14 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
             definition: range,
             replacement: def
                 .text
-                .chars()
-                .map(|c| if c == '\n' { c } else { ' ' })
+                .char_indices()
+                .map(|(index, c)| {
+                    if newline_at(def.text.as_bytes(), index) {
+                        c
+                    } else {
+                        ' '
+                    }
+                })
                 .collect(),
         });
     }
