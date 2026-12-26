@@ -293,7 +293,8 @@ fn execute_cases(
         }
         ensure!(
             matches!(result, 0 | 1),
-            "invalid result from {name}: {result}"
+            "invalid result from {}: {result}",
+            crate::output::single_line(name)
         );
         results.push(result);
     }
