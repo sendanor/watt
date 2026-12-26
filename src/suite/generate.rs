@@ -11,7 +11,7 @@ fn next(state: &mut u64) -> u64 {
     bits ^ (bits >> 31)
 }
 
-fn inputs(p: &Property, index: u32, state: &mut u64) -> Vec<i64> {
+fn inputs(p: &Property, index: u64, state: &mut u64) -> Vec<i64> {
     p.ranges
         .iter()
         .map(|&(lo, hi)| {
@@ -45,14 +45,19 @@ pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> R
             "missing independent oracle for {}",
             property.name
         );
-        super::check_count(cases.len() + property.cases as usize)
-            .with_context(|| property.span.to_string())?;
+        let count = cases
+            .len()
+            .checked_add(property.cases as usize)
+            .with_context(|| format!("{}: test case count exceeds this platform", property.span))?;
+        super::check_count(count).with_context(|| property.span.to_string())?;
         let mut state = property.seed;
+        // A host may grant the full u32 case range. Its attempt budget is wider.
+        let budget = u64::from(property.cases) * 64 + 128;
         let mut attempts = 0;
         for index in 0..property.cases {
             let args = loop {
                 ensure!(
-                    attempts < property.cases * 64 + 128,
+                    attempts < budget,
                     "unsatisfiable constraints or generation budget exhausted"
                 );
                 let values = inputs(property, attempts, &mut state);
