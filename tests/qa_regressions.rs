@@ -1611,21 +1611,30 @@ fn inline_test_error_message_uses_original_columns_after_a_macro() {
     .join("\r\n");
     let byte = source.find("(test").unwrap();
     let column = source[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
-    let message = format!("3:{column}: expected 1 arguments");
-    p.put("entry.watt", &source);
-    let error = p.cli(&["check", "entry.watt"], 2);
-    assert!(error.contains(&message), "{error}");
-    let out = p.cli(&["query", "entry.watt", "--format", "json"], 0);
-    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
-    let diagnostic = &report["diagnostics"][0];
-    assert!(
-        diagnostic["message"].as_str().unwrap().contains(&message),
-        "{diagnostic}"
-    );
-    assert_eq!(
-        diagnostic["span"],
-        serde_json::json!({"line": 3, "column": column, "start": byte, "end": byte + 1})
-    );
+    for (input, message) in [
+        (source.clone(), "expected 1 arguments"),
+        (source.replace("(expect 1)", "(expect)"), "expected (test"),
+        (
+            source.replace("(expect 1)", "(expect (trap))"),
+            "expected a trap kind",
+        ),
+    ] {
+        let message = format!("3:{column}: {message}");
+        p.put("entry.watt", &input);
+        let error = p.cli(&["check", "entry.watt"], 2);
+        assert!(error.contains(&message), "{error}");
+        let out = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let diagnostic = &report["diagnostics"][0];
+        assert!(
+            diagnostic["message"].as_str().unwrap().contains(&message),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            diagnostic["span"],
+            serde_json::json!({"line": 3, "column": column, "start": byte, "end": byte + 1})
+        );
+    }
 }
 
 #[test]
