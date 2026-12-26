@@ -1432,3 +1432,66 @@ fn invalid_os_arguments_are_usage_errors() {
         assert_eq!(error.contains("watt check --help"), !prefix.is_empty());
     }
 }
+
+#[test]
+fn validate_library_case_identities_without_exporting_its_tests() {
+    let p = Project::new("library-case-identity");
+    p.put(
+        "app.watt",
+        r#"(module
+  (import-source "leaf.watt" "echo" (func $echo (param i32) (result i32)))
+  (func (export "main") (result i32)
+    (test $entry (args) (expect 41))
+    (call $echo (i32.const 41))))"#,
+    );
+    let library = |first: &str, second: &str| {
+        p.put(
+            "leaf.watt",
+            &format!(
+                r#"(module
+  (func (export "echo") (param i32) (result i32)
+    (test {first} (expect -1))
+    (test {second} (expect -1))
+    local.get 0))"#
+            ),
+        );
+    };
+    let emit = [
+        "test",
+        "app.watt",
+        "--emit-wasm",
+        "-o",
+        "cases.wasm",
+        "--report",
+        "cases.json",
+    ];
+    // Different names may cover the same input. Only the entry case travels.
+    library("$left (args -1)", "$Left (args 0xffff_ffff)");
+    p.cli(&["check", "app.watt"], 0);
+    p.cli(&emit, 0);
+    let suite = p.read("cases.wasm");
+    let report = p.read("cases.json");
+    let json: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let cases = json["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0]["id"], "test_main@entry");
+
+    for (first, second) in [
+        ("$left (args -1)", r#"$"l\65ft" (args 0)"#),
+        ("(args -1)", "(args 0xffff_ffff)"),
+    ] {
+        library(first, second);
+        for file in ["leaf.watt", "app.watt"] {
+            let error = p.cli(&["check", file], 2);
+            assert!(error.contains("duplicate case identity"), "{error}");
+        }
+        let error = p.cli(&emit, 2);
+        assert!(error.contains("duplicate case identity"), "{error}");
+        assert_eq!(p.read("cases.wasm"), suite);
+        assert_eq!(p.read("cases.json"), report);
+    }
+    library("$left (args -1)", "$right (args -1)");
+    p.cli(&emit, 0);
+    assert_eq!(p.read("cases.wasm"), suite);
+    assert_eq!(p.read("cases.json"), report);
+}
