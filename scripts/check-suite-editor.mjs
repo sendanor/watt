@@ -54,11 +54,27 @@ for (const [i, text] of versions.entries()) {
     : frame("textDocument/didChange", { textDocument, contentChanges: [{ text }] })
   input += frame("watt/query", { textDocument: doc }, i + 1)
 }
-input += frame("shutdown", {}, 5) + frame("exit")
+// A public export name does not bind calls. Both spellings refer to the
+// named function, including after an astral character in the editor line.
+const calls = { uri: "untitled:units.wat" }
+const line = '    (; 🌍 ;) (i32.add (call $inc (i32.const 3)) (call $"in\\63" (i32.const 5)))))'
+const text = [
+  "(module",
+  '  (func (export "inc") (param $seconds i32) (result i32) (i32.const 77))',
+  "  ;; Distance.",
+  '  (func $"inc" (param $metres i32) (result i32) (local.get $metres))',
+  '  (func (export "probe") (result i32)', line,
+].join("\r\n")
+input += frame("textDocument/didOpen", { textDocument: { ...calls, version: 1, text } })
+for (const [i, token] of ["$inc", '$"in\\63"'].entries()) {
+  const position = { line: 5, character: line.indexOf(token) + 1 }
+  input += frame("textDocument/hover", { textDocument: calls, position }, 5 + i)
+}
+input += frame("shutdown", {}, 7) + frame("exit")
 
 function verify(messages) {
   const published = messages.filter(m => m.method === "textDocument/publishDiagnostics")
-  assert.equal(published.length, versions.length)
+  assert.equal(published.length, versions.length + 1)
   for (const [i, text] of versions.entries()) {
     const report = messages.find(m => m.id === i + 1)?.result
     const update = published[i].params
@@ -88,7 +104,15 @@ function verify(messages) {
       end: { line: 5, character: prefix(end).length },
     })
   }
-  assert.equal(messages.find(m => m.id === 5)?.result, null)
+  assert.equal(published.at(-1).params.uri, calls.uri)
+  assert.deepEqual(published.at(-1).params.diagnostics, [])
+  for (const id of [5, 6]) {
+    const hover = messages.find(m => m.id === id)?.result?.contents.value
+    assert.match(hover, /metres/)
+    assert.match(hover, /Distance\./)
+    assert.doesNotMatch(hover, /seconds/)
+  }
+  assert.equal(messages.find(m => m.id === 7)?.result, null)
 }
 
 const work = mkdtempSync(join(tmpdir(), "watt-suite-editor-"))
