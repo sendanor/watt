@@ -150,7 +150,27 @@ function check(read, route) {
   }
 }
 
+// A space separates two physical line endings here. Dropping it would
+// attach a detached comment and turn a strict lint failure into a pass.
+const blank = "blank.watt"
+const original = "(module\n  ;; Detached 🌍\r \t \n  (func $missing (result i32) i32.const 5)\n" +
+  "  ;; Attached.\r\n  (func $present (result i32) i32.const 6)\n)\n"
+const formatted = original.replace("\r \t \n", "\r \n")
+
+function checkBlank(snapshot) {
+  const { symbols } = JSON.parse(snapshot)
+  assert.deepEqual(symbols.map(symbol => symbol.span.line), [4, 6])
+  assert.deepEqual(symbols.map(symbol => symbol.fields.filter(f => f.kind === "doc").map(f => f.value)),
+    [[], ["Attached."]])
+}
+
 try {
+  writeFileSync(join(dir, blank), original)
+  checkBlank(run(["query", blank]))
+  run(["fmt", blank, "--write"])
+  checkBlank(run(["query", blank]))
+  assert.equal(readFileSync(join(dir, blank), "utf8"), formatted)
+  run(["fmt", blank, "--check"])
   for (const ending of Object.values(endings)) checkNativeDiagnostics(ending, ending)
   checkNativeDiagnostics("\r\n", "\r")
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
@@ -161,8 +181,9 @@ try {
       '(module (func $probe (export "probe") (result i32)\n' +
       '  i32.const 5 ;; ää 🌍' + ending + '  i32.const 2 i32.add\n))\n')
   }
-  run(["disk", "create", "qa.disk", ...modules, ...names.map(n => n + ".wat")])
-  const commands = []
+  writeFileSync(join(dir, blank), original)
+  run(["disk", "create", "qa.disk", ...modules, blank, ...names.map(n => n + ".wat")])
+  const commands = ["fmt " + blank + " --write", "fmt " + blank + " --check", "query " + blank]
   for (const name of names) {
     const file = name + ".wat"
     run(["build", file, "-o", name + ".wasm"])
@@ -173,7 +194,9 @@ try {
       "fmt " + file + " --check", "build " + file + " " + name + "-formatted.wasm")
   }
   check(file => readFileSync(join(dir, file)), "native")
-  run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"], [...commands, "exit", ""].join("\n"))
+  const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"], [...commands, "exit", ""].join("\n"))
+  checkBlank(output.toString().split("\n")[0])
+  assert.equal(run(["disk", "cat", "qa.disk", blank]).toString(), formatted)
   check(file => run(["disk", "cat", "qa.disk", file]), "WATTLE")
   console.log("CR, CRLF and LF end line comments before and after formatting on both routes.")
 } finally {
