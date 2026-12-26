@@ -51,6 +51,15 @@ impl Reencode for Indices {
     }
 }
 
+// Compare the source inputs actually consumed by the two compilers.
+// Reopening a dependency to check timestamps could miss an atomic save.
+pub(crate) type CoverageRevision = [u8; 32];
+
+fn revision_field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
 #[derive(Default)]
 struct Linker<'a> {
     selected_only: bool,
@@ -61,6 +70,7 @@ struct Linker<'a> {
     libraries: BTreeMap<PathBuf, Exports>,
     checking_types: bool,
     probes: Option<source::coverage::Probes>,
+    coverage_revision: Option<Sha256>,
     code_hash: Sha256,
     benchmarks: Vec<crate::measure::Case>,
     locations: Option<crate::measure::Locations>,
@@ -77,17 +87,18 @@ struct Linker<'a> {
     tests: Vec<Case>,
 }
 
-pub fn instrument(
+pub(crate) fn instrument(
     entry: &Path,
     root: &Path,
     raw: &str,
     target: &[u8],
+    revision: CoverageRevision,
 ) -> Result<source::coverage::Instrumented> {
     let entry = entry.canonicalize()?;
     let root = root.canonicalize()?;
     ensure!(entry.starts_with(&root), "entry outside workspace");
     let expansion = source::expand::lower(raw, true)?;
-    match instrument_native(&entry, &root, raw, &expansion) {
+    match instrument_native(&entry, &root, raw, &expansion, revision) {
         Err(err) if err.is::<source::Typed>() => {
             // Use the same typed frontend for both builds, including when
             // only a dependency uses typed syntax. Never report expanded
@@ -96,11 +107,23 @@ pub fn instrument(
                 expansion.origins.is_empty(),
                 "typed coverage requires unexpanded source"
             );
-            let copy = typed(&entry, &root, (raw, &expansion), true, None)?;
+            let (copy, actual) = typed(&entry, &root, (raw, &expansion), true, None, true)?;
+            check_coverage_revision(actual, revision)?;
             source::coverage::Instrumented::guest(target, &copy.wasm)
         }
         result => result,
     }
+}
+
+fn check_coverage_revision(
+    actual: Option<CoverageRevision>,
+    expected: CoverageRevision,
+) -> Result<()> {
+    ensure!(
+        actual == Some(expected),
+        "sources changed between the production and coverage builds"
+    );
+    Ok(())
 }
 
 fn instrument_native(
@@ -108,6 +131,7 @@ fn instrument_native(
     root: &Path,
     raw: &str,
     expansion: &source::expand::Expansion,
+    revision: CoverageRevision,
 ) -> Result<source::coverage::Instrumented> {
     let source = source::parse(&expansion.text)?;
     let probes = source::coverage::Probes::plan(&source, raw, expansion)?;
@@ -117,10 +141,15 @@ fn instrument_native(
         root: root.to_owned(),
         stack: vec![entry.to_owned()],
         probes: Some(probes),
+        coverage_revision: Some(Sha256::new_with_prefix(b"seed")),
         entry_expansion: Some((raw, expansion)),
         ..Linker::default()
     };
     let (_, wasm) = linker.compile(entry, true, Some(&expansion.text))?;
+    check_coverage_revision(
+        linker.coverage_revision.map(|hash| hash.finalize().into()),
+        revision,
+    )?;
     validate(&wasm)?;
     Ok(source::coverage::Instrumented {
         wasm,
@@ -173,19 +202,39 @@ pub(crate) fn editor_snapshot(
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<Build> {
-    let (source, seed) = prepare_snapshot(entry, root, buffer, buffers)?;
-    let build = match seed {
-        Some(build) => build,
+    Ok(compile_snapshot(entry, root, buffer, buffers, false)?.0)
+}
+
+pub(crate) fn test_snapshot(
+    entry: &Path,
+    root: &Path,
+    text: &str,
+    track_coverage: bool,
+) -> Result<(Build, Option<CoverageRevision>)> {
+    compile_snapshot(entry, root, Some(text), None, track_coverage)
+}
+
+fn compile_snapshot(
+    entry: &Path,
+    root: &Path,
+    buffer: Option<&str>,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+    track_coverage: bool,
+) -> Result<(Build, Option<CoverageRevision>)> {
+    let (source, seed) = prepare_snapshot(entry, root, buffer, buffers, track_coverage)?;
+    let (build, revision) = match seed {
+        Some(build) => (build, source.coverage_revision),
         None => typed(
             &source.entry,
             &source.root,
             (&source.raw, &source.expansion),
             false,
             buffers,
+            track_coverage,
         )
         .map_err(|error| source.typed_error(error))?,
     };
-    source.finish(build)
+    Ok((source.finish(build)?, revision))
 }
 
 struct SourceSnapshot {
@@ -193,6 +242,7 @@ struct SourceSnapshot {
     root: PathBuf,
     raw: String,
     expansion: source::expand::Expansion,
+    coverage_revision: Option<CoverageRevision>,
 }
 
 impl SourceSnapshot {
@@ -256,7 +306,7 @@ pub(crate) fn build_artifact(
         cache.bypass("disabled");
         return Ok(build(entry, root)?.wasm);
     }
-    let (source, seed) = prepare_snapshot(entry, root, None, None)?;
+    let (source, seed) = prepare_snapshot(entry, root, None, None, false)?;
     if let Some(build) = seed {
         cache.bypass("seed compiler");
         return Ok(source.finish(build)?.wasm);
@@ -277,7 +327,7 @@ pub(crate) fn source_test_artifacts(
 ) -> Result<crate::suite::artifact::CompiledTests> {
     use crate::suite::artifact::CompiledTests;
 
-    let (source, seed) = prepare_snapshot(entry, root, Some(text), None)?;
+    let (source, seed) = prepare_snapshot(entry, root, Some(text), None, false)?;
     if let Some(build) = seed {
         cache.bypass("seed compiler");
         return CompiledTests::from_build(source.finish(build)?);
@@ -315,6 +365,7 @@ fn prepare_snapshot(
     root: &Path,
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
+    track_coverage: bool,
 ) -> Result<(SourceSnapshot, Option<Build>)> {
     let (entry, root) = scoped_entry(entry, root)?;
     let raw = match buffer {
@@ -326,6 +377,7 @@ fn prepare_snapshot(
     let mut linker = Linker {
         root: root.clone(),
         buffers,
+        coverage_revision: track_coverage.then(|| Sha256::new_with_prefix(b"seed")),
         entry_expansion: Some((&raw, &expansion)),
         ..Default::default()
     };
@@ -358,6 +410,7 @@ fn prepare_snapshot(
             root,
             raw,
             expansion,
+            coverage_revision: linker.coverage_revision.map(|hash| hash.finalize().into()),
         },
         seed,
     ))
@@ -403,14 +456,27 @@ fn typed(
     prepared: (&str, &source::expand::Expansion),
     coverage: bool,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
-) -> Result<Build> {
+    track_coverage: bool,
+) -> Result<(Build, Option<CoverageRevision>)> {
     let (disk, name, tests) = typed_disk(entry, root, Some(prepared), buffers)?;
+    let revision = if track_coverage {
+        let mut hash = Sha256::new_with_prefix(b"guest");
+        for path in disk.file_names() {
+            revision_field(&mut hash, path.as_bytes());
+            revision_field(&mut hash, disk.get(&path)?);
+        }
+        Some(hash.finalize().into())
+    } else {
+        None
+    };
     let command = if coverage {
         crate::host::TypedCommand::Cover
     } else {
         crate::host::TypedCommand::Build { tests }
     };
-    crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())
+    let build =
+        crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())?;
+    Ok((build, revision))
 }
 
 struct ImportSite {
@@ -685,14 +751,24 @@ impl Linker<'_> {
         entry: bool,
         buffer: Option<&str>,
     ) -> Result<(Exports, Vec<u8>)> {
-        let parse = || -> Result<_> {
+        let mut parse = || -> Result<_> {
+            if let Some(hash) = &mut self.coverage_revision {
+                revision_field(hash, path.as_os_str().as_encoded_bytes());
+            }
             if let Some(text) = buffer {
+                if let Some(hash) = &mut self.coverage_revision {
+                    let raw = self.entry_expansion.map_or(text, |(raw, _)| raw);
+                    revision_field(hash, raw.as_bytes());
+                }
                 let source = source::parse_with_location(text, |span| {
                     display_span(span, self.entry_expansion)
                 })?;
                 return Ok((source, None, None));
             }
             let raw = read_input(path, self.buffers)?;
+            if let Some(hash) = &mut self.coverage_revision {
+                revision_field(hash, raw.as_bytes());
+            }
             // Validate policy in every source module. Only the entry or
             // standalone suite contributes a coverage minimum to the run.
             source::spec::minimum(&raw)?;

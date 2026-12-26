@@ -89,13 +89,16 @@ impl Options {
                         source_cache.bypass("required coverage");
                     }
                 }
-                let build = compiler::snapshot(path, root, Some(&text))?;
+                let track_coverage = !self.emit
+                    && self.target.is_none()
+                    && (self.coverage || minimum.is_some() || external.is_some());
+                let (build, revision) = compiler::test_snapshot(path, root, &text, track_coverage)?;
                 rules = build.rules;
                 test_contracts = build.test_contracts;
                 tests = build.tests;
                 code = Some(build.code_sha256);
                 production = build.wasm;
-                source = Some((path, text));
+                source = Some((path, text, revision));
             }
         }
         if let Some(file) = external {
@@ -182,7 +185,9 @@ impl Options {
             } else {
                 let text = read_source(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);
-                let build = compiler::snapshot(target, root, Some(&text))?;
+                let track_coverage = !self.emit && (self.coverage || minimum.is_some());
+                let (build, revision) =
+                    compiler::test_snapshot(target, root, &text, track_coverage)?;
                 let case_targets: std::collections::BTreeSet<_> =
                     tests.iter().map(|case| case.target.as_str()).collect();
                 let additional = build.test_contracts.into_iter().filter(|(name, _)| {
@@ -203,7 +208,7 @@ impl Options {
                     }
                 }
                 code = Some(build.code_sha256);
-                source = Some((target, text));
+                source = Some((target, text, revision));
                 build.wasm
             };
         }
@@ -247,10 +252,11 @@ impl Options {
             write(&output, &bytes)?;
         } else {
             let copy = if self.coverage || minimum.is_some() {
-                let (file, text) =
+                let (file, text, revision) =
                     source.context("required coverage unavailable: provide source")?;
+                let revision = revision.context("coverage source revision unavailable")?;
                 Some(
-                    compiler::instrument(file, root, &text, &production)
+                    compiler::instrument(file, root, &text, &production, revision)
                         .context("coverage unavailable")?,
                 )
             } else {
