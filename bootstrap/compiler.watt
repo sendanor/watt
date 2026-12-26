@@ -617,16 +617,19 @@
   (func $row-slot (param $t i32) (result i32)
     (i32.add (i32.const 12386304) (i32.shr_u (local.get $t) (i32.const 2))))
 
+  ;; Count a CRLF pair at LF and a bare CR at its own byte.
+  (func $newline-at (param $at i32) (param $byte i32) (result i32)
+    (if (result i32) (i32.eq (local.get $byte) (i32.const 13))
+      (then (i32.ne (i32.load8_u offset=1 (local.get $at)) (i32.const 10)))
+      (else (i32.eq (local.get $byte) (i32.const 10)))))
+
   ;; Preserve the location before folded operands reverse emission order.
   (func $mark-row (param $p i32) (param $t i32) (local $c i32)
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (global.get $cursor)))
         (local.set $c (i32.load8_u (local.get $p)))
-        ;; CRLF contributes one row at LF. Bare CR contributes its own row.
-        (if (i32.or (i32.eq (local.get $c) (i32.const 10))
-            (i32.and (i32.eq (local.get $c) (i32.const 13))
-              (i32.ne (i32.load8_u offset=1 (local.get $p)) (i32.const 10))))
+        (if (call $newline-at (local.get $p) (local.get $c))
           (then
             (global.set $line-start (i32.add (local.get $p) (i32.const 1)))
             (global.set $row (i32.add (global.get $row) (i32.const 1)))))
@@ -4997,7 +5000,7 @@
   ;; Count Unicode scalars for columns and bytes for the half-open span.
   ;; A specialization can refer back to a test in an earlier template.
   (func $json-span (param $t i32) (local $start i32) (local $c i32)
-    (local $word i64) (local $diff i64) (local $origin i32)
+    (local $word i64) (local $lf i64) (local $cr i64) (local $origin i32) (local $at i32)
     (local.set $origin (i32.load offset=12 (global.get $source)))
     (local.set $start (i32.sub (i32.load (local.get $t)) (i32.load offset=12 (global.get $source))))
     (if (global.get $extra)
@@ -5012,21 +5015,25 @@
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (global.get $report-pos) (local.get $start)))
-        ;; Eight ASCII bytes without LF advance exactly eight columns.
-        ;; XOR makes each LF a zero byte. Subtracting one per byte sets
+        ;; Eight ASCII bytes without a line ending advance eight columns.
+        ;; XOR makes CR or LF a zero byte. Subtracting one per byte sets
         ;; its high bit. Any non-ASCII input takes the scalar path too.
         (if (i32.ge_u (i32.sub (local.get $start) (global.get $report-pos)) (i32.const 8))
           (then
             (local.set $word (i64.load offset=12582912 (i32.add (local.get $origin) (global.get $report-pos))))
-            (local.set $diff (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
+            (local.set $lf (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
+            (local.set $cr (i64.xor (local.get $word) (i64.const 0x0d0d0d0d0d0d0d0d)))
             (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
-                  (i64.or (local.get $word) (i64.sub (local.get $diff) (i64.const 0x0101010101010101)))))
+                  (i64.or (local.get $word)
+                    (i64.or (i64.sub (local.get $lf) (i64.const 0x0101010101010101))
+                      (i64.sub (local.get $cr) (i64.const 0x0101010101010101))))))
               (then
                 (global.set $report-pos (i32.add (global.get $report-pos) (i32.const 8)))
                 (global.set $report-column (i32.add (global.get $report-column) (i32.const 8)))
                 (br $next)))))
-        (local.set $c (i32.load8_u offset=12582912 (i32.add (local.get $origin) (global.get $report-pos))))
-        (if (i32.eq (local.get $c) (i32.const 10))
+        (local.set $at (i32.add (i32.const 12582912) (i32.add (local.get $origin) (global.get $report-pos))))
+        (local.set $c (i32.load8_u (local.get $at)))
+        (if (call $newline-at (local.get $at) (local.get $c))
           (then
             (global.set $report-line (i32.add (global.get $report-line) (i32.const 1)))
             (global.set $report-column (i32.const 1)))
