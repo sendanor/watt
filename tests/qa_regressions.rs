@@ -2855,3 +2855,83 @@ fn saved_suite_alone_can_require_coverage_of_a_source_target() {
         assert_eq!(p.cli(&args, code), implicit);
     }
 }
+
+#[test]
+fn comparing_a_source_suite_with_a_saved_target_keeps_case_changes() {
+    use serde_json::{json, Value};
+
+    let p = Project::new("compare-saved-target");
+    let requires = "(requires (i32.gt_s (local.get $x) (i32.const 0)))";
+    let interface = format!("(interface $Api (func $id (param $x i32) (result i32) {requires}))");
+    let checks = "(test-suite $Tests (target $Api) (test $id $small (args 3) (expect 3)))";
+    let api = format!("{}\n{checks}", interface.replace(requires, ""));
+    p.put("api.watt", &api);
+    p.put("guarded.watt", &format!("{interface}\n{checks}"));
+    p.put("wrong.watt", &api.replace("expect 3", "expect 8"));
+    p.put(
+        "id.watt",
+        &format!(
+            r#"(module
+      (func $id (export "id") (param $x i32) (result i32)
+        {requires}
+        (property $positive (seed 19) (cases 1) (range 1 4) (oracle (local.get $x)))
+        local.get $x))"#
+        ),
+    );
+    p.cli(&["build", "id.watt", "-o", "id.wasm"], 0);
+    let read = |file: &str| serde_json::from_slice::<Value>(&p.read(file)).unwrap();
+    p.cli(
+        &[
+            "test", "api.watt", "--impl", "id.watt", "--report", "src.json",
+        ],
+        0,
+    );
+    let original = read("src.json");
+    assert_eq!(
+        original["contracts"]["id"]["properties"][0]["name"],
+        "positive"
+    );
+
+    let compare = |suite: &str, target: &str, old: &str, file: &str, code| {
+        let args = [
+            "test",
+            suite,
+            "--impl",
+            target,
+            "--compare",
+            old,
+            "--report",
+            file,
+        ];
+        let log = p.cli(&args, code);
+        (read(file), log)
+    };
+    for (target, old, file) in [
+        ("id.wasm", "src.json", "saved.json"),
+        ("id.watt", "saved.json", "again.json"),
+    ] {
+        let (current, log) = compare("api.watt", target, old, file, 0);
+        for key in ["suite_sha256", "implementation_sha256", "tests", "run"] {
+            assert_eq!(current[key], original[key], "{key}");
+        }
+        assert_eq!(current["changes"], json!([]), "{log}");
+        assert!(
+            !log.contains("contract changed") && !log.contains("generator changed"),
+            "{log}"
+        );
+    }
+
+    // Both suite sources remain available, even across a target format change.
+    let (bad, _) = compare("wrong.watt", "id.wasm", "src.json", "bad.json", 1);
+    assert_eq!(
+        bad["changes"],
+        json!([
+            "suite changed",
+            "test_id@small: expectation changed from 3 to 8"
+        ])
+    );
+
+    // With the same binary target on both sides, an added interface rule is real.
+    let (_, log) = compare("guarded.watt", "id.wasm", "saved.json", "added.json", 0);
+    assert!(log.contains("id: contract changed from null to "), "{log}");
+}
