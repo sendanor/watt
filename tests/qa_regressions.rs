@@ -1369,3 +1369,49 @@ fn duplicate_case_names_point_to_the_second_original_case() {
         serde_json::json!({"line": 3, "column": column, "start": byte, "end": byte + 1})
     );
 }
+
+#[test]
+fn generation_attempt_budget_covers_the_full_case_count_range() {
+    let p = Project::new("generation-attempt-budget");
+    // All granted sizes hit division by zero on the first input. No large
+    // suite is generated, even when the requested count is u32::MAX.
+    let suite = |n: u32| {
+        format!(
+            "(interface $Api
+              (func $id (param $v i32) (result i32)
+                (property $first (seed 1) (cases {n}) (range 0 0)
+                  (oracle (i32.div_s (i32.const 5) (local.get $v))))))
+             (test-suite $Checks (target $Api))"
+        )
+    };
+    let args = ["test", "case.watt", "--emit-wasm", "-o", "suite.wasm"];
+    p.put("case.watt", &suite(1).replace("(range 0 0)", "(range 1 1)"));
+    p.cli(&args, 0);
+    let original = p.read("suite.wasm");
+    for (count, grant) in [
+        (1, 1),
+        (67_108_861, 67_108_861),
+        (67_108_862, 1024),
+        (67_108_862, 67_108_862),
+        (67_108_864, 67_108_864),
+        (u32::MAX, u32::MAX),
+    ] {
+        p.put("case.watt", &suite(count));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_TEST_CASES", grant.to_string())
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{count}: {err}");
+        assert!(out.stdout.is_empty());
+        if count > grant {
+            assert!(err.contains("test limit exceeded"), "{err}");
+        } else {
+            assert!(err.contains("predicate trapped"), "{err}");
+            assert!(err.contains("integer divide by zero"), "{err}");
+        }
+        assert_eq!(p.read("suite.wasm"), original);
+    }
+}
