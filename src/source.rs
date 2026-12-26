@@ -380,35 +380,36 @@ fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
 // digit separators and accepts a leading plus. Repair only matching atoms
 // in the private C0 assembly buffer. Let wast determine whether a token is
 // used by an instruction, and keep subsequent byte offsets unchanged.
-fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) {
+fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) -> bool {
     if !form.children.is_empty() {
+        let mut changed = false;
         for child in &form.children {
-            normalize_memory_immediates(child, wat);
+            changed |= normalize_memory_immediates(child, wat);
         }
-        return;
+        return changed;
     }
     let Some(value) = form
         .text
         .strip_prefix("offset=")
         .or_else(|| form.text.strip_prefix("align="))
     else {
-        return;
+        return false;
     };
     let hex = value.strip_prefix("0x");
     let digits = hex.unwrap_or(value);
     if !digits.starts_with('+') && !digits.contains('_') {
-        return;
+        return false;
     }
     let start = form.start + form.text.len() - value.len();
     let bytes = &mut wat[start..start + value.len()];
     if bytes != value.as_bytes() {
         // WATT declarations already blanked for C0 are not instructions.
-        return;
+        return false;
     }
     if digits.starts_with('+') {
         // Keep this a keyword so ignored annotations remain ignored.
         bytes[value.len() - digits.len()] = b'?';
-        return;
+        return true;
     }
     if !digits.split('_').all(|part| {
         !part.is_empty()
@@ -420,7 +421,7 @@ fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) {
                 }
             })
     }) {
-        return;
+        return false;
     }
     let mut end = 0;
     for byte in value.bytes().filter(|&byte| byte != b'_') {
@@ -428,6 +429,7 @@ fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) {
         end += 1;
     }
     bytes[end..].fill(b' ');
+    true
 }
 
 pub fn parse(source: &str) -> Result<Source> {
@@ -512,15 +514,26 @@ pub fn parse(source: &str) -> Result<Source> {
             _ => {}
         }
     }
+    let mut normalized = false;
     for field in &module.children {
         if field.head() == "func"
             && (field.text.contains("offset=") || field.text.contains("align="))
         {
-            normalize_memory_immediates(field, &mut wat);
+            normalized |= normalize_memory_immediates(field, &mut wat);
         }
     }
     let wat = String::from_utf8(wat)?;
-    let wasm = encode(&wat).context("invalid or unsupported WAT")?;
+    let wasm = encode(&wat)
+        .map_err(|error| {
+            if !normalized {
+                return error;
+            }
+            // The input ranges did not move. Render the original spelling.
+            let mut original = wast::Error::new(error.span(), error.message());
+            original.set_text(source);
+            original
+        })
+        .context("invalid or unsupported WAT")?;
     Ok(Source {
         benchmarks,
         rules,
@@ -532,10 +545,10 @@ pub fn parse(source: &str) -> Result<Source> {
     })
 }
 
-fn encode(text: &str) -> Result<Vec<u8>> {
+fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
     let buf = wast::parser::ParseBuffer::new(text)?;
     let mut module = wast::parser::parse::<wast::Wat>(&buf)?;
-    Ok(module.encode()?)
+    module.encode()
 }
 
 // Recover instruction positions only on validation failure. The binary

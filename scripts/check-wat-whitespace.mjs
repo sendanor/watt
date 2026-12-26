@@ -119,6 +119,8 @@ function checkNumericMemargs(compile, previous) {
     if (invalid.includes(attr)) {
       assert.equal(status, 2, label)
       assert.ok(stderr.length, label)
+      if (compile === native && attr.includes("+"))
+        assert.ok(stderr.includes(`(i32.store ${attr}`), label + "\n" + stderr)
       assert.deepEqual(bytes, previous, label)
     } else {
       assert.equal(status, 0, label + "\n" + stderr)
