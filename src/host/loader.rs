@@ -757,15 +757,11 @@ fn inspect(
         [b'E', diagnostic @ ..] => ("rejected-query", compiler_message(diagnostic)),
         [] | [b'T', ..] => {
             let code = prepared.strip_prefix(b"T").map_or(bytes, <[u8]>::to_vec);
-            let command = match flags.first().map(String::as_str) {
-                Some("doc" | "lint") => "build",
-                // A standalone suite is checkable, but it is not a
-                // production module. Query needs only the validation result.
-                _ => "check",
-            };
+            // All three reports can inspect a standalone suite. Only the
+            // validation result is used, including for a module body.
             let detail = check_prepared(
                 mount,
-                command,
+                "check",
                 &path,
                 &prefix,
                 (!isolated).then_some(&mount.disk),

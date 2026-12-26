@@ -3893,7 +3893,7 @@ test("local doc JSON retains a saved source report on type mismatch", async () =
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
-test("query validates standalone test suites in their check mode", async () => {
+test("query, doc and lint validate standalone test suites in check mode", async () => {
   const owner = "checked-suite-query";
   const suite = '(interface $Mission\n  (func $award (param $rescued i32) (result i32)))\n' +
     '(test-suite $Awards\n  (target $Mission)\n  ;; café\n  (test $award $earned (args 3) (expect 12)))\n';
@@ -3911,6 +3911,17 @@ test("query validates standalone test suites in their check mode", async () => {
   assert.equal(view.diagnostics[0].code, "INVALID_SOURCE");
   assert.equal(view.diagnostics[0].file, "wrong.watt");
   assert.equal(view.diagnostics[0].span.line, 6);
+  for (const verb of ["doc", "lint"]) {
+    const report = file => post({ action: "shell", raw: verb + " " + file + " --json", revision }, owner);
+    const valid = await report("suite.watt");
+    assert.equal(valid.passed, true, valid.output);
+    assert.deepEqual(JSON.parse(valid.output).diagnostics, []);
+    const rejected = await report("wrong.watt");
+    assert.equal(rejected.passed, false, rejected.output);
+    const issue = JSON.parse(rejected.output).diagnostics.find(d => d.code === "INVALID_SOURCE");
+    assert.equal(issue.file, "wrong.watt");
+    assert.equal(issue.span.line, 6);
+  }
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 

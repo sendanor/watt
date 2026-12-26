@@ -152,6 +152,26 @@ try {
   }
   assert.ok(read("qa.disk").equals(before), "query changed the saved disk")
 
+  // Reports check declarations without asking for a production module.
+  const reportsForSuite = ["doc", "lint"].map(verb => [verb, "src/case.watt", "--root", "src", "--json"])
+  const checked = invoke(shell, 0, reportsForSuite.map(args => args.join(" ") + "\n").join(""))
+    .stdout.toString().trim().split("\n").map(line => JSON.parse(line))
+  assert.equal(checked.length, reportsForSuite.length)
+  for (const [i, args] of reportsForSuite.entries()) {
+    const native = JSON.parse(invoke(args, 0).stdout)
+    assert.deepEqual(native.diagnostics, [])
+    assert.deepEqual(checked[i].diagnostics, [])
+    assert.deepEqual(checked[i].symbols, native.symbols)
+    const invalid = [args[0], "src/bad.watt", "--json"]
+    for (const prefix of [[], [...shell, "--"]]) {
+      const report = JSON.parse(invoke([...prefix, ...invalid], 1).stdout)
+      const issue = report.diagnostics.find(d => d.code === "INVALID_SOURCE")
+      assert.equal(issue.file, "src/bad.watt")
+      assert.equal(issue.span.line, 3)
+    }
+  }
+  assert.deepEqual(read("qa.disk"), before)
+
   // Standalone suites are checkable without being production build inputs.
   // The doc edit alone must not make an invalid test acceptable.
   const formatted = suite.replace(" (func $read", "\n  ;; @returns {i32} Reading.\n  (func $read")
