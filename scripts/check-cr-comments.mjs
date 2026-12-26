@@ -90,6 +90,8 @@ function checkDocs() {
   for (const [i, file] of files.entries()) {
     const text = [
       "(module", "  (; Count 🌍", "     TODO: first", "     (; TODO: hidden ;)",
+      // The ')' is content. The semicolon in '(;' cannot also open a closer.
+      "     (;)", "     TODO: nested", "     @param wrong Hidden", "     ;)",
       "     @fixme second", "  ;)",
       '  (func $counter (result i32) i32.const 7)', "  ;; Detached text.", "",
       '  (func $other (result i32) i32.const 8)',
@@ -103,14 +105,15 @@ function checkDocs() {
     }
     const tasks = [
       ["TODO", "first", span("TODO", 3), file],
-      ["FIXME", "second", span("@fixme", 5), file],
+      ["FIXME", "second", span("@fixme", 9), file],
     ]
     function verify(snapshot) {
       assert.deepEqual(snapshot.tasks, tasks, file)
+      assert.deepEqual(snapshot.diagnostics, [], file)
       const docs = snapshot.symbols.map(s => s.fields.filter(f => f.kind === "doc").map(f => f.value))
       assert.deepEqual(docs, [["Count 🌍", "TODO: first", "second"], []], file)
     }
-    const report = `${file}:3:6 TODO first\n${file}:5:6 FIXME second\n`
+    const report = `${file}:3:6 TODO first\n${file}:9:6 FIXME second\n`
     verify(JSON.parse(run(["query", file])))
     assert.equal(run(["doc", file, "--format", "tasks"]).toString(), report)
     const review = JSON.parse(run(["review", file]))
