@@ -72,6 +72,21 @@ pub(crate) fn single_line(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+// Compact JSON already escapes ASCII line breaks. Escape the remaining
+// controls and Unicode line separators with JSON's four-digit syntax.
+pub(crate) fn json_line(value: &serde_json::Value) -> String {
+    let json = value.to_string();
+    let mut line = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            line.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            line.push(ch);
+        }
+    }
+    line
+}
+
 pub(crate) fn command_error(error: &anyhow::Error, hint: Option<&str>) -> u8 {
     eprintln!("error: {error:#}");
     if let Some(command) = hint {

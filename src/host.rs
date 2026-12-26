@@ -231,7 +231,7 @@ pub fn measure(
         }
         if let Some((sample, args)) = meta.samples.get(name).filter(|_| result == 0) {
             let failure = serde_json::json!({"sample":sample,"args":args});
-            println!("counterexample {failure}");
+            println!("counterexample {}", crate::output::json_line(&failure));
             run.counterexamples.push(failure);
         }
     }
