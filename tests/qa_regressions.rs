@@ -357,6 +357,64 @@ fn check_scopes_standalone_sources_before_reading_them() {
 }
 
 #[test]
+fn test_scopes_source_inputs_even_without_an_existing_output() {
+    let p = Project::new("test-entry-scope");
+    let cases = "(interface $Api (func $id (param i32) (result i32)))
+        (test-suite $Checks (target $Api) (test $id (args 5) (expect 5)))";
+    p.put(
+        "src/id.watt",
+        r#"(module (func (export "id") (param i32) (result i32) local.get 0))"#,
+    );
+    p.put("src/cases.watt", cases);
+    p.put("src-copy/cases.watt", cases);
+    fs::write(p.0.join("src-copy/bad.watt"), [0xff]).unwrap();
+    let emit = |file: &str, status| {
+        p.cli(
+            &[
+                "test",
+                file,
+                "--root",
+                "src",
+                "--emit-wasm",
+                "-o",
+                "suite.wasm",
+            ],
+            status,
+        )
+    };
+    let run = |file: &str, target: &str, status| {
+        p.cli(&["test", file, "--root", "src", "--target", target], status)
+    };
+
+    emit("src-copy/cases.watt", 2);
+    assert!(!p.0.join("suite.wasm").exists());
+    p.put("suite.wasm", "original");
+    emit("src-copy/cases.watt", 2);
+    assert_eq!(p.read("suite.wasm"), b"original");
+    for err in [
+        run("src-copy/cases.watt", "src/id.watt", 2),
+        run("src-copy/bad.watt", "src/id.watt", 2),
+        run("src/cases.watt", "src-copy/bad.watt", 2),
+    ] {
+        assert!(!err.contains("UTF-8") && err.contains("workspace"), "{err}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../src-copy/cases.watt", p.0.join("src/alias.watt")).unwrap();
+        run("src/alias.watt", "src/id.watt", 2);
+    }
+
+    // Only the source paths are scoped. Reuse the two binaries from outside src.
+    run("src/cases.watt", "src/id.watt", 0);
+    emit("src/cases.watt", 0);
+    p.cli(
+        &["build", "src/id.watt", "--root", "src", "-o", "id.wasm"],
+        0,
+    );
+    assert!(run("suite.wasm", "id.wasm", 0).contains("PASS test_id"));
+}
+
+#[test]
 fn suite_limits_and_names_are_checked_before_writing() {
     let p = Project::new("runner-limits");
     let tests = (0..1025)
