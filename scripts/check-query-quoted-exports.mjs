@@ -212,9 +212,34 @@ function checkExternal(prefix, file, status) {
   }
 }
 
+// The parser already removed the identifier prefix from $$tax. Its second
+// dollar belongs to the name. An export named "$tax" is also a candidate.
+const plain = '(func $tax (export "plain") (result i32) i32.const 5)'
+const literal = '(func $$tax (export "literal") (result i32) i32.const 7)'
+const alias = plain.replace('"plain"', '"$tax"')
+const dollars = {
+  "tax-doc.wat": "(module $prices\r\n  ;; Amount for the literal dollar.\r\n  (func $$tax (result i32)))\r\n",
+  "tax-missing.wat": `(module $prices ${plain})`,
+  "tax-both.wat": `(module $prices ${plain} ${literal})`,
+  "tax-alias.wat": `(module $prices ${alias})`,
+  "tax-ambiguous.wat": `(module $prices ${alias} ${literal})`,
+}
+
+function checkDollar(prefix) {
+  const doc = file => [...prefix, "doc", file, "--external", "tax-doc.wat", "--json", "--strict"]
+  for (const file of ["tax-missing.wat", "tax-ambiguous.wat"]) run(doc(file), undefined, 2)
+  for (const [file, name] of [["tax-both.wat", "$tax"], ["tax-alias.wat", "tax"]]) {
+    const report = JSON.parse(utf8.decode(run(doc(file))))
+    const fields = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
+      .map(f => [s.name, f.file, f.value]))
+    assert.deepEqual(fields, [[name, "tax-doc.wat", "Amount for the literal dollar."]])
+  }
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
   ...copies,
+  ...dollars,
   "prices.wat": prices,
   "same-doc.wat": stub,
   "conflict.wat": conflicting,
@@ -249,6 +274,7 @@ try {
   }
   const before = read("qa.disk")
   for (const prefix of [[], guest]) {
+    checkDollar(prefix)
     checkExternal(prefix, "same-doc.wat", 0)
     checkExternal(prefix, "conflict.wat", 1)
   }
