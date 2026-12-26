@@ -117,8 +117,57 @@ function checkSpecializations() {
   evaluate(6)
 }
 
+// A numeric edit must never consume the comments inside a trap expectation.
+// Malformed drafts must also keep the index of the next literal argument.
+function checkTestLiterals() {
+  const input = "ratio.watt", draft = "argument.watt", disk = "literal.disk"
+  const guest = ["run", "--shell", "--disk", disk, "watt.wasm"]
+  const trap = "(trap\r\n      ;; @coverage lines >= 100%\r\n      integer-divide-by-zero)"
+  const text = [
+    "(module",
+    "  ;; Ratio in π.",
+    '  (func $ratio (export "ratio") (param i32 i32) (result i32)',
+    "    (test $zero (args 7 0) (expect " + trap + "))",
+    "    (test $ok (args 7 1) (expect 7))",
+    "    local.get 0 local.get 1 i32.div_s))",
+    "",
+  ].join("\r\n")
+  writeFileSync(join(cwd, input), text)
+  writeFileSync(join(cwd, draft), text.replace("args 7 0", "args (i32.const 7) 0"))
+  run(["disk", "create", disk, ...modules, input, draft])
+  const snapshots = [input, draft].map(name => JSON.parse(run(["query", name])))
+  const queries = run(guest, "query " + input + "\nquery " + draft + "\n")
+    .toString().trim().split("\n").map(line => JSON.parse(line))
+  assert.equal(queries.length, 2)
+  for (const [valid, invalid] of [snapshots, queries]) {
+    assert.deepEqual(valid.diagnostics, [])
+    assert.ok(invalid.diagnostics.some(d => d.code === "INVALID_SOURCE"))
+    const ids = result => result.symbols[0].fields.filter(f => f.kind === "test").map(f => f.id)
+    const expected = ["0/arg/0", "0/arg/1", "1/arg/0", "1/arg/1", "1/expect"].map(id => "ratio/test/" + id)
+    assert.deepEqual(ids(valid), expected)
+    assert.deepEqual(ids(invalid), expected.slice(1))
+  }
+  const revision = snapshots[0].revision
+  assert.equal(queries[0].revision, revision)
+  for (const [index, old, value, status] of [[0, trap, "0", 2], [1, "7", "0x7", 0]]) {
+    const patch = "case-" + index + ".json"
+    const edits = [{ id: "ratio/test/" + index + "/expect", old, value }]
+    writeFileSync(join(cwd, patch), JSON.stringify({ revision, edits }))
+    run(["disk", "put", disk, patch, patch])
+    const before = read(disk)
+    for (const prefix of [[], [...guest, "--"]]) {
+      run([...prefix, "patch", input, patch, "--write", "--json"], undefined, status)
+    }
+    if (status) assert.deepEqual(read(disk), before)
+    const expected = Buffer.from(status ? text : text.replace("expect 7", "expect 0x7"))
+    assert.deepEqual(read(input), expected)
+    assert.deepEqual(run(["disk", "cat", disk, input]), expected)
+  }
+}
+
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(cwd, name)))
+  checkTestLiterals()
   checkSpecializations()
   writeFileSync(join(cwd, file), src)
   // Both functions have a matching operand. Duplicate exports make the
