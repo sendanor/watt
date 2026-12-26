@@ -544,6 +544,13 @@ impl QueryOptions {
             }
             host::type_query::validate_name(name)?;
         }
+        ensure!(
+            options
+                .format
+                .as_deref()
+                .is_none_or(|value| matches!(value, "json" | "source")),
+            "unknown query format"
+        );
         Ok(options)
     }
 }
@@ -893,7 +900,6 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                 }
                 return Ok(0);
             }
-            ensure!(format == "json", "unknown query format");
             let mut view = tree.analyze(file)?;
             let checked = check(&text);
             let selected = symbol
