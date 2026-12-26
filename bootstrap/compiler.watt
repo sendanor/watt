@@ -664,6 +664,10 @@
   ;; Reserve every __watt[x...]_ namespace used by a decoded user export.
   ;; At most 4096 names can occupy the first 4097 choices.
   (func $probe-prefix (local $i i32) (local $t i32) (local $n i32) (local $p i32)
+    ;; Dependency checks finish before the first entry probe. Restore the
+    ;; borrowed part of the binary arena to its empty line-index state.
+    (if (global.get $library-origin)
+      (then (memory.fill (i32.const 8388608) (i32.const 0) (i32.const 2097152))))
     (block $done
       (loop $more
         (br_if $done (i32.eq (local.get $i) (call $count (i32.const 7))))
@@ -3607,9 +3611,10 @@
                 (if (global.get $owner)
                   (then
                     ;; Library tests are checked but only entry tests get a suite.
-                    (if (i32.eqz (i32.load (call $slot (i32.const 3145728) (local.get $i))))
+                    (local.set $a (i32.load (call $slot (i32.const 3145728) (local.get $i))))
+                    (if (i32.eqz (local.get $a))
                       (then (call $missing-test-export (local.get $i) (local.get $p))))
-                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0) (i32.const 0) (i32.const 0)))))
+                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0) (local.get $a) (i32.const 0)))))
               (else
                 (br_if $code (i32.eqz (call $form (local.get $p) (i32.const 5180))))
                 (call $require (i32.lt_u (local.get $p) (call $size (local.get $t))) (local.get $p))))))
@@ -3910,7 +3915,8 @@
       (then (return (call $integer (local.get $t) (i32.const 1) (i32.const 0)))))
     (i64.extend_i32_s (i32.wrap_i64 (call $integer (local.get $t) (i32.const 0) (i32.const 0)))))
 
-  ;; Section six is unused in test Wasm. Hash the length-prefixed target
+  ;; Section six is idle while validating function-only libraries, before
+  ;; entry globals are emitted, and unused in test Wasm. Hash the target
   ;; followed by little-endian i64 arguments into a 64-byte hex ID.
   (func $case-key (param $name i32) (param $sig i32) (param $a i32)
     (local $p i32) (local $i i32)
@@ -3943,8 +3949,12 @@
   ;; The host can set this scalar before _start. Independent WASI hosts
   ;; retain the original limit. The scalar counts cases as an unsigned i32.
   (global $case-limit (export "watt_test_cases") (mut i32) (i32.const 1024))
-  (global $case-base (mut i32) (i32.const 5505024))
-  (global $case-slots (mut i32) (i32.const 2048))
+  ;; Before assembly the first 2 MiB of the binary arena can hold every
+  ;; library identity. Each test needs at least ten of the 131072 tokens,
+  ;; so a 16384-slot table always has room, regardless of the suite grant.
+  (global $case-base (mut i32) (i32.const 8388608))
+  (global $case-slots (mut i32) (i32.const 16384))
+  (global $library-origin (mut i32) (i32.const 0))
   (data (i32.const 7900) "WATT_TEST_CASES: test limit, need at least \00")
   (data (i32.const 7950) " cases (limit \00")
   (data (i32.const 7970) ") near byte \00")
@@ -3973,7 +3983,10 @@
     (if (i32.gt_u (local.get $bound) (global.get $case-limit))
       (then (local.set $bound (global.get $case-limit))))
     (if (i32.le_u (local.get $bound) (i32.const 1024))
-      (then (memory.fill (global.get $case-base) (i32.const 0) (i32.const 262144)) (return)))
+      (then
+        (global.set $case-base (i32.const 5505024))
+        (global.set $case-slots (i32.const 2048))
+        (memory.fill (global.get $case-base) (i32.const 0) (i32.const 262144)) (return)))
     (local.set $pages (i32.shr_u (i32.add (local.get $bound) (i32.const 255)) (i32.const 8)))
     (global.set $case-slots (i32.shl (local.get $pages) (i32.const 9)))
     (global.set $case-base (i32.shl (memory.size) (i32.const 16)))
@@ -4026,9 +4039,14 @@
     (local.set $i (i32.load (i32.const 30400)))
     (loop $probe
       (local.set $p (call $case-slot (local.get $i)))
-      (if (i32.eqz (i32.load (local.get $p)))
+      ;; Type-only imports recycle module descriptors. The original source
+      ;; address still distinguishes each visit. The export view at +116
+      ;; is unused for libraries because their tests are never emitted.
+      (if (i32.or (i32.eqz (i32.load (local.get $p)))
+          (i32.and (i32.ne (global.get $owner) (i32.const 0)) (i32.ne (i32.load offset=116 (local.get $p)) (global.get $library-origin))))
         (then
           (i32.store (local.get $p) (global.get $source))
+          (if (global.get $owner) (then (i32.store offset=116 (local.get $p) (global.get $library-origin))))
           (i32.store offset=4 (local.get $p) (local.get $t))
           (i64.store offset=8 (local.get $p) (local.get $expected))
           (memory.copy (call $head (local.get $p)) (i32.const 5770000) (i32.const 64))
@@ -4045,7 +4063,7 @@
               (call $location (global.get $source) (local.get $t)
                 (select (i32.const 5850) (i32.const 5880) (local.get $i)))
               (call $location (i32.load (local.get $p)) (i32.load offset=4 (local.get $p)) (i32.const 5960))
-              (call $exit (i32.const 2)) unreachable))
+              (call $reject-tail)))
           (i32.store (local.get $p) (global.get $source))
           (i32.store offset=4 (local.get $p) (local.get $t))
           (return (i32.const 0))))
@@ -4124,7 +4142,6 @@
 
   ;; Write numeric bits using the constant opcode for the declared type.
   (func $test-value (param $v i64) (param $ty i32)
-    (if (global.get $owner) (then (return)))
     (call $byte (i32.sub (i32.const 192) (local.get $ty)))
     (if (i32.eq (local.get $ty) (i32.const 124))
       (then (i64.store (call $reserve (i32.const 8)) (local.get $v)) (return)))
@@ -4175,18 +4192,17 @@
     (global.set $trap (call $trap-kind (local.get $e)))
     (if (i32.eqz (global.get $trap))
       (then (local.set $expected (call $case-number (local.get $e) (local.get $ty)))))
-    (if (i32.eqz (global.get $owner))
-      (then
-        (call $case-key (local.get $name) (local.get $sig) (call $first (local.get $a)))
-        (if (i32.eqz (call $new-case (local.get $t) (local.get $expected)))
-          (then (return)))
-        (if (i32.ge_u (call $count (i32.const 7)) (global.get $case-limit))
-          (then (call $case-overflow (local.get $t))))
-        (call $test-name (local.get $name) (local.get $ordinal) (local.get $t) (local.get $sig))
-        (call $item (i32.const 3)) (call $uleb (i32.const 0))
-        (call $item (i32.const 10))
-        (local.set $mark (call $reserve (i32.const 5)))
-        (call $byte (i32.const 0))))
+    (if (global.get $owner) (then (global.set $library-origin (i32.load offset=12 (global.get $source)))))
+    (call $case-key (local.get $name) (local.get $sig) (call $first (local.get $a)))
+    (if (i32.eqz (call $new-case (local.get $t) (local.get $expected))) (then (return)))
+    (if (global.get $owner) (then (return)))
+    (if (i32.ge_u (call $count (i32.const 7)) (global.get $case-limit))
+      (then (call $case-overflow (local.get $t))))
+    (call $test-name (local.get $name) (local.get $ordinal) (local.get $t) (local.get $sig))
+    (call $item (i32.const 3)) (call $uleb (i32.const 0))
+    (call $item (i32.const 10))
+    (local.set $mark (call $reserve (i32.const 5)))
+    (call $byte (i32.const 0))
     (local.set $a (call $first (local.get $a)))
     (block $done
       (loop $more
@@ -4197,7 +4213,6 @@
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $more)))
     (call $finish (local.get $a))
-    (if (global.get $owner) (then (return)))
     (call $byte (i32.const 16)) (call $uleb (local.get $index))
     (call $compare-result (local.get $expected) (local.get $ty))
     (call $byte (i32.const 11))

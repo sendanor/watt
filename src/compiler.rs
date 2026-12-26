@@ -1125,6 +1125,10 @@ impl Linker<'_> {
                     }
                 }
             }
+        } else {
+            // Validate each library in isolation. Its cases are never
+            // emitted and do not consume the entry's test grant.
+            Case::normalize_identities(&mut cases, display)?;
         }
         let exports = exports
             .into_iter()

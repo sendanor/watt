@@ -291,7 +291,10 @@ impl Case {
         Self::normalize_identities(cases, display)
     }
 
-    fn normalize_identities(cases: &mut [Self], display: impl Fn(&Span) -> Span) -> Result<()> {
+    pub(crate) fn normalize_identities(
+        cases: &mut [Self],
+        display: impl Fn(&Span) -> Span,
+    ) -> Result<()> {
         let mut names = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
         for case in cases {

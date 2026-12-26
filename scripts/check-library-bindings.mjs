@@ -116,7 +116,60 @@ function specializedFields() {
   }
 }
 
+// A dependency's cases are checked in that file's own namespace. A type
+// import can load it again before the same file supplies executable code.
+function libraryCases() {
+  const component = tests => `(module (func (export "f") (param i32) (result i32)
+    ${tests}
+    local.get 0))`
+  const entry = `(module
+    (import-source "leaf.watt" "f" (type $F (func (param i32) (result i32))))
+    (import-source "leaf.watt" "f" (func $a (type $F)))
+    (import-source "other.watt" "f" (func $b (type $F)))
+    (global i32 (i32.const 5))
+    (func (export "f") (param i32) (result i32)
+      (test $zero (args 5) (expect 10))
+      (i32.add (call $a (local.get 0)) (call $b (global.get 0)))))`
+  const valid = component("(test $zero (args 0) (expect 0)) (test $Zero (args 0) (expect 0))")
+  put("app.watt", entry)
+  put("leaf.watt", valid)
+  put("other.watt", valid)
+  const args = ["test", "--emit-wasm", "app.watt", "-o", "checks.wasm", "--module", "app.wasm"]
+  invoke("library scopes", args, 0)
+  const read = name => readFileSync(join(root, name))
+  const load = (name, imports = {}) => new WebAssembly.Instance(new WebAssembly.Module(read(name)), imports).exports
+  const target = load("app.wasm")
+  const tests = load("checks.wasm", { target })
+  assert.deepEqual(Object.keys(tests), ["test_f@zero"])
+  assert.equal(tests["test_f@zero"](), 1)
+  invoke("clean probe table", ["cover", "app.watt", "-o", "covered.wasm"], 0)
+  assert.equal(load("covered.wasm").f(5), 10)
+  const original = read("app.wasm")
+  put("leaf.watt", component(""))
+  put("other.watt", component(""))
+  invoke("no library tests", ["build", "app.watt", "-o", "plain.wasm"], 0)
+  assert.deepEqual(original, read("plain.wasm"))
+  for (const [file, declarations] of [
+    ["leaf.watt", String.raw`(test $zero (args 0) (expect 0)) (test $"z\65ro" (args 1) (expect 1))`],
+    ["other.watt", "(test (args -1) (expect -1)) (test (args 0xffff_ffff) (expect -1))"],
+  ]) {
+    put("leaf.watt", valid)
+    put("other.watt", valid)
+    const text = component(declarations)
+    put(file, text)
+    const suite = read("checks.wasm")
+    invoke(file, args, 2)
+    const log = read("errors").toString()
+    assert.ok(log.includes(file + ": duplicate case at byte " + text.lastIndexOf("(test ")), log)
+    assert.ok(log.includes(file + ": previous case at byte " + text.indexOf("(test ")), log)
+    assert.ok(log.includes("near byte " + entry.indexOf('(import-source "' + file + '"')), log)
+    assert.deepEqual(original, read("app.wasm"))
+    assert.deepEqual(suite, read("checks.wasm"))
+  }
+}
+
 try {
+  libraryCases()
   specializedFields()
   put("leaf.watt", '(module (func (export "value") (result i32) i32.const 5))')
   compile("valid", library, probe, 0, "build")
