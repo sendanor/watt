@@ -51,6 +51,52 @@ function checkNativeDiagnostics(first, second) {
   }
 }
 
+// A nested example must not create tasks, and a blank line ends the
+// documentation of a declaration even when the file uses only CR.
+function checkDocs() {
+  const files = names.map(name => name + "-docs.wat")
+  const commands = []
+  const expected = []
+  for (const [i, file] of files.entries()) {
+    const text = [
+      "(module", "  (; Count 🌍", "     TODO: first", "     (; TODO: hidden ;)",
+      "     @fixme second", "  ;)",
+      '  (func $counter (result i32) i32.const 7)', "  ;; Detached text.", "",
+      '  (func $other (result i32) i32.const 8))', "",
+    ].join(endings[names[i]])
+    writeFileSync(join(dir, file), text)
+    const span = (token, line) => {
+      const start = Buffer.from(text).indexOf(token)
+      return { line, column: 6, start, end: start + token.length }
+    }
+    const tasks = [
+      ["TODO", "first", span("TODO", 3), file],
+      ["FIXME", "second", span("@fixme", 5), file],
+    ]
+    function verify(snapshot) {
+      assert.deepEqual(snapshot.tasks, tasks, file)
+      const docs = snapshot.symbols.map(s => s.fields.filter(f => f.kind === "doc").map(f => f.value))
+      assert.deepEqual(docs, [["Count 🌍", "TODO: first", "second"], []], file)
+    }
+    const report = `${file}:3:6 TODO first\n${file}:5:6 FIXME second\n`
+    verify(JSON.parse(run(["query", file])))
+    assert.equal(run(["doc", file, "--format", "tasks"]).toString(), report)
+    commands.push("query " + file, "doc " + file + " --format tasks")
+    expected.push({ verify, report })
+  }
+  run(["disk", "create", "docs.disk", ...modules, ...files])
+  const disk = join(dir, "docs.disk")
+  const before = readFileSync(disk)
+  const lines = run(["run", "--shell", "--disk", "docs.disk", "watt.wasm"],
+    [...commands, "exit", ""].join("\n")).toString().split("\n")
+  for (const { verify, report } of expected) {
+    verify(JSON.parse(lines.shift()))
+    assert.equal(lines.splice(0, 2).join("\n") + "\n", report)
+  }
+  assert.deepEqual(lines, [""])
+  assert.deepEqual(readFileSync(disk), before)
+}
+
 function check(read, route) {
   const control = read("lf.wasm")
   for (const name of names) {
@@ -69,6 +115,7 @@ try {
   for (const ending of Object.values(endings)) checkNativeDiagnostics(ending, ending)
   checkNativeDiagnostics("\r\n", "\r")
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
+  checkDocs()
   for (const [name, ending] of Object.entries(endings)) {
     // If a line comment swallows the add, this module still validates but returns 5.
     writeFileSync(join(dir, name + ".wat"),
