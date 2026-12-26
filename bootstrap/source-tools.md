@@ -111,6 +111,32 @@ Exit status is the highest individual result. It is 0 for success, 1 for a
 failed check and 2 for an input, usage or execution error. The WATTLE shell
 still runs individual lint commands with its usual stop-on-error behavior.
 
+## Show call parameter names
+
+The native CLI can label explicit arguments in direct named calls. Use
+`watt query FILE --parameter-hints` to add a `parameterHints` array to the
+JSON snapshot. Each item names the callee and parameter, gives the one-based
+argument number and includes the argument's half-open UTF-8 byte range
+(`start`, `end`). The order follows the source. With `--symbol NAME`,
+the report includes hints only inside the selected symbol.
+
+Clients that advertise LSP inlay hints can request
+`textDocument/inlayHint` from the native language server. Labels appear before
+their arguments in the requested range. Both query and the editor omit hints
+when the compiler rejects the source and keep the usual diagnostics.
+
+Use `watt fmt FILE --parameter-hints` for a formatting preview with comments
+such as `(; width: ;) (i32.const 640)`. The preview skips names with
+block-comment delimiters. Query and the language server can still display
+those names as text. Use the preview on its own, without `--write` or
+`--check`.
+
+Hints require a folded call with a numeric literal for every parameter.
+Unnamed slots keep their positions and receive no labels. An imported alias
+uses names declared on its local signature. Calls that draw arguments from
+the stack, use computed expressions or have unresolved bindings receive no
+hints.
+
 ## Preview a precise change
 
 ```sh

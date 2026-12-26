@@ -389,6 +389,209 @@ fn lsp(p: &Project, messages: Vec<Value>) -> Vec<Value> {
     result
 }
 
+// Map arguments by position even when
+// port and zone have the same value. Count the preceding emoji as two
+// UTF-16 units. Keep hints out of the source and production module.
+const ROUTE: &str = r#"(module
+  (func $route (param $origin i32) (param $port i32) (param $zone i32)
+    (param $grant i32) (param $fare i32) (param $mode i32) (result i32)
+    (local.get $port))
+  (func (export "main") (result i32)
+    (; 🛰 ;) (call $route (i32.const 5) (i32.const 2) (i32.const 2) (i32.const 1) (i32.const 3) (i32.const 0))))
+"#;
+const NAMES: [&str; 6] = ["origin", "port", "zone", "grant", "fare", "mode"];
+
+#[test]
+fn parameter_hints_preserve_source_and_wasm() {
+    let p = Project::new("hint-source");
+    p.put("main.watt", ROUTE);
+    p.cli(&["build", "main.watt", "-o", "before.wasm"], 0);
+    let query = parse(&p.cli(&["query", "main.watt", "--symbol", "route"], 0));
+    let params = NAMES.map(|name| [name, "i32"]);
+    assert_eq!(query["symbols"][0]["params"], json!(params));
+    let report = parse(&p.cli(&["query", "main.watt", "--parameter-hints"], 0));
+    let literal_offsets = ROUTE.match_indices("(i32.const");
+    let hints = report["parameterHints"].as_array().unwrap();
+    assert_eq!(hints.len(), NAMES.len());
+    for (((offset, _), name), hint) in literal_offsets.zip(NAMES).zip(hints) {
+        assert_eq!(hint["callee"], "route");
+        assert_eq!(hint["parameter"], name);
+        assert_eq!(hint["start"], offset);
+    }
+    let decorated = p.cli(&["fmt", "main.watt", "--parameter-hints"], 0);
+    for (name, value) in NAMES.into_iter().zip([5, 2, 2, 1, 3, 0]) {
+        assert!(decorated.contains(&format!("(; {name}: ;) (i32.const {value})")));
+    }
+    p.put("decorated.watt", &decorated);
+    assert_eq!(
+        p.cli(&["fmt", "decorated.watt", "--parameter-hints"], 0),
+        decorated
+    );
+    p.cli(&["build", "decorated.watt", "-o", "decorated.wasm"], 0);
+    assert_eq!(p.read("before.wasm"), p.read("decorated.wasm"));
+    p.cli(&["fmt", "main.watt", "--parameter-hints", "--write"], 2);
+    let preview = p.cli(&["fmt", "main.watt"], 0);
+    assert_eq!(p.read("main.watt"), ROUTE.as_bytes());
+    p.cli(&["fmt", "main.watt", "--write"], 0);
+    assert_eq!(p.read("main.watt"), preview.as_bytes());
+    p.cli(&["fmt", "main.watt", "--check"], 0);
+    p.cli(&["build", "main.watt", "-o", "after.wasm"], 0);
+    assert_eq!(p.read("before.wasm"), p.read("after.wasm"));
+}
+
+#[test]
+fn parameter_hints_follow_the_selected_symbol_scope() {
+    let p = Project::new("hint-symbol");
+    let source = r#"(module
+      (func $set (param $value i32))
+      (func $a (call $set (i32.const 1)))
+      (func $b (call $set (i32.const 2))))"#;
+    p.put("scope.watt", source);
+    let query = |symbol| {
+        parse(&p.cli(
+            &[
+                "query",
+                "scope.watt",
+                "--symbol",
+                symbol,
+                "--parameter-hints",
+            ],
+            0,
+        ))
+    };
+    for (symbol, literal) in [("a", "(i32.const 1)"), ("b", "(i32.const 2)")] {
+        let report = query(symbol);
+        assert_eq!(report["symbols"][0]["name"], symbol);
+        let hints = report["parameterHints"].as_array().unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["parameter"], "value");
+        assert_eq!(hints[0]["start"], source.find(literal).unwrap());
+    }
+    assert_eq!(query("set")["parameterHints"], json!([]));
+}
+
+#[test]
+fn parameter_hints_label_each_folded_call_argument() {
+    let p = Project::new("hint-editor");
+    p.put("main.watt", ROUTE);
+    let doc = json!({"uri":"untitled:route"});
+    let open = json!({"uri":doc["uri"],"version":1,"languageId":"watt","text":ROUTE});
+    let (line, call) = ROUTE
+        .lines()
+        .enumerate()
+        .find(|(_, s)| s.contains("(call"))
+        .unwrap();
+    let at = |i| json!({"line":line,"character":call[..i].encode_utf16().count()});
+    let range = json!({"start":at(0),"end":at(call.len())});
+    let positions: Vec<_> = call
+        .match_indices("(i32.const")
+        .map(|(i, _)| at(i))
+        .collect();
+    let partial = json!({"start":positions[1],"end":positions[3]});
+    let wrong = ROUTE.replace("i32.const 5", "f64.const 5");
+    let missing = ROUTE.replace("call $route", "call $unknown");
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":1,"params":{"capabilities":{"textDocument":{"inlayHint":{}}}}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":open}}),
+            json!({"method":"textDocument/inlayHint","id":2,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"textDocument/inlayHint","id":4,"params":{"textDocument":doc,"range":partial}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":doc["uri"],"version":2},
+              "contentChanges":[{"text":wrong}]}}),
+            json!({"method":"textDocument/inlayHint","id":5,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":doc["uri"],"version":3},
+              "contentChanges":[{"text":missing}]}}),
+            json!({"method":"textDocument/inlayHint","id":6,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":doc["uri"],"version":4},
+              "contentChanges":[{"text":"(module (func (export invalid)))"}]}}),
+            json!({"method":"textDocument/inlayHint","id":7,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":doc["uri"],"version":5},
+              "contentChanges":[{"text":"(module"}]}}),
+            json!({"method":"textDocument/inlayHint","id":8,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"shutdown","id":3}),
+            json!({"method":"exit"}),
+        ],
+    );
+    assert_eq!(p.read("main.watt"), ROUTE.as_bytes());
+    let reply = replies.iter().find(|r| r["id"] == 2).unwrap();
+    let hints = reply["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(hints.len(), NAMES.len());
+    for (((i, _), name), hint) in call.match_indices("(i32.const").zip(NAMES).zip(hints) {
+        assert_eq!(hint["position"], at(i));
+        assert_eq!(hint["label"], format!("{name}:"));
+    }
+    let reply = |id| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(reply(4)["result"], json!(&hints[1..3]));
+    for id in 5..=8 {
+        assert_eq!(reply(id)["result"], json!([]));
+    }
+    let provider = &replies[0]["result"]["capabilities"]["inlayHintProvider"];
+    assert!(provider == true || provider.is_object());
+}
+
+#[test]
+fn parameter_hints_use_the_local_alias_and_leave_unnamed_arguments_blank() {
+    let p = Project::new("hint-alias");
+    p.put(
+        "lib.watt",
+        r#"(module (func (export "lookup") (param $remote i32) (param i32 i32)))"#,
+    );
+    let entry = r#"(module
+      (import-source "lib.watt" "lookup" (func $lookup (param $local i32) (param i32) (param $last i32)))
+      (func (export "main") (call $lookup (i32.const 2) (i32.const 2) (i32.const 2))))"#;
+    p.put("main.watt", entry);
+    let hints = |file| parse(&p.cli(&["query", file, "--parameter-hints"], 0));
+    let report = hints("main.watt");
+    assert_eq!(report["diagnostics"], json!([]));
+    let result = report["parameterHints"].as_array().unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0]["parameter"], "local");
+    assert_eq!(result[0]["argument"], 1);
+    assert_eq!(result[1]["parameter"], "last");
+    assert_eq!(result[1]["argument"], 3);
+
+    for invalid in [
+        entry.replace("lib.watt", "missing.watt"),
+        entry.replace("call $lookup", "call $missing"),
+        entry.replace("(i32.const 2)", "(f32.const 2)"),
+        entry.replacen("(i32.const 2)", "", 1),
+    ] {
+        p.put("invalid.watt", &invalid);
+        let invalid = hints("invalid.watt");
+        assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
+        assert_eq!(invalid["parameterHints"], json!([]));
+    }
+
+    p.put(
+        "stack.watt",
+        r#"(module (func $take (param $a i32) (param $b i32))
+        (func (export "main") (nop) (i32.const 1) (call $take (i32.const 2))))"#,
+    );
+    let stack = hints("stack.watt");
+    assert_eq!(stack["diagnostics"], json!([]));
+    assert_eq!(stack["parameterHints"], json!([]));
+    assert_eq!(
+        p.cli(&["fmt", "stack.watt", "--parameter-hints"], 0),
+        p.cli(&["fmt", "stack.watt"], 0)
+    );
+
+    p.put(
+        "quoted.watt",
+        r#"(module (func $take (param $"x;)y" i32))
+          (func (export "main") (call $take (i32.const 1))))"#,
+    );
+    let quoted = hints("quoted.watt");
+    assert_eq!(quoted["parameterHints"][0]["parameter"], r#""x;)y""#);
+    assert_eq!(
+        p.cli(&["fmt", "quoted.watt", "--parameter-hints"], 0),
+        p.cli(&["fmt", "quoted.watt"], 0)
+    );
+}
+
 #[test]
 fn editor_imports_keep_host_paths_out_of_diagnostics() {
     let p = Project::new("editor-imports");
