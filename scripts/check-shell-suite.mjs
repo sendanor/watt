@@ -1,6 +1,7 @@
 // Run with the matching shell, source tool and compiler, in that order.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -150,6 +151,35 @@ try {
     assert.ok(!error.related)
   }
   assert.ok(read("qa.disk").equals(before), "query changed the saved disk")
+
+  // Standalone suites are checkable without being production build inputs.
+  // The doc edit alone must not make an invalid test acceptable.
+  const formatted = suite.replace(" (func $read", "\n  ;; @returns {i32} Reading.\n  (func $read")
+  const original = formatted.replace("\n", "   \n")
+  const invalid = original.replace("expect 7", "expect 7.5")
+  for (const [file, text, base] of [["edit", original, formatted], ["invalid", invalid, invalid]]) {
+    write(file + ".watt", text)
+    write(file + ".json", JSON.stringify({
+      revision: createHash("sha256").update(base).digest("hex"),
+      edits: [{ id: "read/doc/returns", old: "Reading.", value: "Sample." }],
+    }))
+    run(["disk", "put", "qa.disk", "src/" + file + ".watt", file + ".watt"])
+    run(["disk", "put", "qa.disk", file + ".json", file + ".json"])
+  }
+  const saved = file => invoke(["disk", "cat", "qa.disk", file], 0).stdout
+  run([...shell, "--", "fmt", "--root", "src", "src/edit.watt", "--write"])
+  assert.deepEqual(saved("src/edit.watt"), Buffer.from(formatted))
+  invoke([...shell, "--", "patch", "src/edit.watt", "edit.json", "--write"], 0)
+  assert.deepEqual(saved("src/edit.watt"), Buffer.from(formatted.replace("Reading.", "Sample.")))
+  assert.deepEqual(saved("out.wasm"), read("out.wasm"))
+  const after = read("qa.disk")
+  for (const command of [
+    ["fmt", "--root", "src", "src/invalid.watt", "--write"],
+    ["patch", "src/invalid.watt", "invalid.json", "--write"],
+  ]) {
+    assert.match(run([...shell, "--", ...command], 2), /invalid\.watt/)
+    assert.deepEqual(read("qa.disk"), after)
+  }
   console.log("WATTLE checks suites without publishing them or accepting them as builds.")
 } finally {
   rmSync(work, { recursive: true, force: true })
