@@ -2935,3 +2935,71 @@ fn comparing_a_source_suite_with_a_saved_target_keeps_case_changes() {
     let (_, log) = compare("guarded.watt", "id.wasm", "saved.json", "added.json", 0);
     assert!(log.contains("id: contract changed from null to "), "{log}");
 }
+
+#[test]
+fn explicit_source_root_precedes_standalone_suite_reads_and_writes() {
+    let p = Project::new("suite-edit-root");
+    let source = "(interface $Api\n  ;; @returns {i32} Value.\n  (func $id (param i32) (result i32)))   \n\
+                  (test-suite $Tests (target $Api)\n    (test $id $small (args 5) (expect 5)))   \n";
+    let inside = "src/cases.watt";
+    let outside = "src-extra/cases.watt";
+    p.put(inside, source);
+    p.put(outside, source);
+    let query: serde_json::Value = serde_json::from_str(&p.cli(&["query", inside], 0)).unwrap();
+    let edit = serde_json::json!({
+        "revision": query["revision"],
+        "edits": [{"id":"id/doc/returns", "old":"Value.", "value":"Copy."}]
+    });
+    p.put("edit.json", &edit.to_string());
+
+    // A standalone suite has no entry module to compile after parsing.
+    // Even preview and --check must honor the explicit source boundary.
+    for cmd in [
+        &["fmt", outside][..],
+        &["fmt", outside, "--check"],
+        &["fmt", outside, "--write"],
+        &["expand", outside],
+        &["patch", outside, "edit.json", "--write"],
+        &["tool", "missing.wasm", outside, "--write"],
+    ] {
+        let err = p.cli(&[cmd, &["--root", "src"]].concat(), 2);
+        assert!(err.contains("outside"), "{cmd:?}: {err}");
+        assert_eq!(p.read(outside), source.as_bytes());
+    }
+    for root in ["missing", inside] {
+        p.cli(&["fmt", "--root", root, inside, "--write"], 2);
+        assert_eq!(p.read(inside), source.as_bytes());
+    }
+    let bench = source
+        .replace("test-suite", "benchmark-suite")
+        .replace("test $id $small", r#"benchmark $id "small""#);
+    p.put("src-extra/bench.watt", &bench);
+    p.cli(
+        &["fmt", "--root", "src", "src-extra/bench.watt", "--write"],
+        2,
+    );
+    assert_eq!(p.read("src-extra/bench.watt"), bench.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("../src-extra", p.0.join("src/sub")).unwrap();
+        symlink("cases.watt", p.0.join("src/alias.watt")).unwrap();
+        for path in ["src/sub/cases.watt", "src/alias.watt"] {
+            p.cli(&["fmt", "--root", "src", path, "--write"], 2);
+        }
+        assert!(p.0.join("src/alias.watt").is_symlink());
+        assert_eq!(p.read(outside), source.as_bytes());
+        assert_eq!(p.read(inside), source.as_bytes());
+    }
+
+    p.cli(
+        &["patch", inside, "edit.json", "--root", "src", "--write"],
+        0,
+    );
+    assert_eq!(p.read(inside), source.replace("Value.", "Copy.").as_bytes());
+    let preview = p.cli(&["fmt", "--root", "src", inside], 0);
+    assert_ne!(p.read(inside), preview.as_bytes());
+    p.cli(&["fmt", "--root", "src", inside, "--write"], 0);
+    assert_eq!(p.read(inside), preview.as_bytes());
+    p.cli(&["fmt", "--check", inside, "--root", "src"], 0);
+}
