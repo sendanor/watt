@@ -651,8 +651,8 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
     Ok(status)
 }
 
-// TODO(portability): Match linked compiler diagnostics across hosts, including
-// the name of a missing dependency in WATTLE.
+// TODO(portability): Match compiler diagnostic locations for semantic errors
+// in linked libraries across hosts.
 // Port native parameter hints to guest queries, formatter previews and
 // bounded language-server sessions.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
