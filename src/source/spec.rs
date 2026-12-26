@@ -127,28 +127,33 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
     let mut functions = BTreeMap::new();
     let mut rules = contract::Rules::new();
     for func in &interface.children[2..] {
-        ensure!(func.head() == "func", "expected named function");
-        let name = identifier_key(func.identifier()).context("expected named function")?;
+        let located = |message| {
+            let span = func.span(text);
+            super::expand::Located(span.start, format!("{span}: {message}"))
+        };
+        ensure!(func.head() == "func", located("expected named function"));
+        let name = identifier_key(func.identifier())
+            .with_context(|| located("expected named function"))?;
         if let Some(rule) = contract::parse(text, func, Span::clone)? {
             rules.insert(name.to_string(), rule);
         }
+        let ty = signature(func).with_context(|| located("invalid interface signature"))?;
         ensure!(
-            functions
-                .insert(name.into_owned(), signature(func)?)
-                .is_none(),
-            "duplicate interface function"
+            functions.insert(name.into_owned(), ty).is_none(),
+            located("duplicate interface function")
         );
     }
     let mut tests = vec![];
     let mut counts = BTreeMap::new();
     for entry in &suite.children[3..] {
         let span = entry.span(text);
+        let invalid =
+            || super::expand::Located(span.start, format!("{span}: expected a named test target"));
         ensure!(
             entry.head() == "test" && !entry.identifier().is_empty(),
-            "{span}: expected a named test target"
+            invalid()
         );
-        let target = identifier_key(entry.identifier())
-            .with_context(|| format!("{span}: expected a named test target"))?;
+        let target = identifier_key(entry.identifier()).with_context(invalid)?;
         let (name, ty) = functions.get_key_value(target.as_ref()).ok_or_else(|| {
             super::expand::Located(
                 span.start,
