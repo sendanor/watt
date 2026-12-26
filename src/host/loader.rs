@@ -663,6 +663,24 @@ fn inspect(
         path.ends_with(".watt") || path.ends_with(".wat"),
         "expected WATT or WAT source"
     );
+    let mut flags = flags.to_vec();
+    let mut external = None;
+    let stub_index = flags
+        .first()
+        .filter(|command| command.as_str() == "doc")
+        .and_then(|_| flags.iter().position(|flag| flag == "--external"));
+    if let Some(index) = stub_index {
+        let stub = flags
+            .get_mut(index + 1)
+            .context("missing documentation path")?;
+        *stub = resolve(&mount.disk, &mount.cwd, stub)
+            .map_err(|error| Rejection(error.to_string().escape_default().to_string()))?;
+        let bytes = mount
+            .disk
+            .get(stub)
+            .map_err(|error| Rejection(error.to_string().escape_default().to_string()))?;
+        external = Some((stub.clone(), bytes));
+    }
     let bytes = if stream == "--stdin" {
         let mut bytes = Vec::new();
         std::io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
@@ -721,8 +739,13 @@ fn inspect(
         }
         _ => bail!("invalid query preparation record"),
     };
+    // The declaration file belongs to the report. It grants no imports to
+    // the compiler and never reaches the preparation pass.
+    if let Some((stub, bytes)) = external {
+        view.insert(&stub, bytes.to_vec())?;
+    }
     let mut request = vec![verb.into(), path, detail];
-    request.extend_from_slice(flags);
+    request.extend(flags);
     let workspace = Workspace::Scoped(view, source, None);
     let (status, _) = execute(
         "source.wasm".as_ref(),

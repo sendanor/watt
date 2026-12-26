@@ -1645,6 +1645,24 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_eq!(run(&bind, "", 0)?, br#"["f","f"]"#);
             let merge = ["doc", "example", "--external", "external", "--json"];
             run(&merge, "", 0)?;
+            let checked = run(
+                &[
+                    "checked-query",
+                    "example",
+                    "error",
+                    "doc",
+                    "--external",
+                    "external",
+                    "--json",
+                ],
+                "",
+                1,
+            )?;
+            let view: serde_json::Value = serde_json::from_slice(&checked)?;
+            assert_eq!(
+                view["diagnostics"].as_array().unwrap().last().unwrap()["code"],
+                "INVALID_SOURCE"
+            );
             run(&merge[..4], "", 0)?;
             run(
                 &["lint", "example", "--external", "external", "--style"],

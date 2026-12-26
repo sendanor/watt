@@ -4172,6 +4172,49 @@ fn shared_external_reports_match_native_merges() {
 }
 
 #[test]
+fn shared_external_doc_json_keeps_merged_fields_on_a_type_error() {
+    let p = workspace("external-doc-type-error", false);
+    let entry = "(module $sample\n (func $read (export \"read\") (result i32) (i64.const 1)))\n";
+    let stub = "(module $sample\n ;; Read a sample.\n ;; @todo Review limits.\n (func $read (result i32)))\n";
+    for (file, text) in [("src/main.watt", entry), ("docs/stub.watt", stub)] {
+        p.put(file, text);
+        put(&p, file, text);
+    }
+
+    let before = p.read("dev");
+    let report = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let args = [
+        "doc",
+        "--root",
+        "src",
+        "src/main.watt",
+        "--external",
+        "docs/stub.watt",
+        "--json",
+    ];
+    let native = report(&p.cli(&args, 1));
+    let guest = report(&shell(&p, &args, 1));
+    for field in ["file", "revision", "symbols", "tasks"] {
+        assert_eq!(native[field], guest[field], "{field}");
+    }
+    assert_eq!(guest["symbols"][0]["fields"][1]["file"], "docs/stub.watt");
+    assert_eq!(guest["tasks"][0][3], "docs/stub.watt");
+    assert_eq!(guest["diagnostics"][0]["code"], "INVALID_SOURCE");
+    assert_eq!(guest["diagnostics"][0]["file"], "src/main.watt");
+    assert_eq!(guest["diagnostics"][0]["span"]["line"], 2);
+    let aliases = [&args[..], &["--format", "json"]].concat();
+    assert_eq!(report(&shell(&p, &aliases, 1)), guest);
+
+    let mut missing = args;
+    missing[5] = "docs/missing.watt";
+    for error in [p.cli(&missing, 2), shell(&p, &missing, 2)] {
+        assert!(error.contains("docs/missing.watt"), "{error}");
+        assert!(!error.contains("INVALID_SOURCE"), "{error}");
+    }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn checked_query_rejects_an_invalid_explicit_root_before_reporting() {
     let p = workspace("checked-query-root", false);
     for (file, text) in [

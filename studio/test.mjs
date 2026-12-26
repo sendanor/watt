@@ -3803,6 +3803,30 @@ test("local doc JSON retains a saved source report on type mismatch", async () =
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
+test("external doc JSON retains declarations on implementation type mismatch", async () => {
+  const owner = "external-doc-json-type-error";
+  const path = "src/main.watt";
+  const stub = "docs/stub.watt";
+  const source = '(module $sample\n (func $read (export "read") (result i32) (i64.const 1)))\n';
+  const declaration = "(module $sample\n ;; Read a sample.\n ;; @todo Review limits.\n (func $read (result i32)))\n";
+  await post({ action: "write_source", path, source, revision: 0 }, owner);
+  const { revision } = await post({ action: "write_source", path: stub, source: declaration, revision: 1 }, owner);
+  const raw = "doc --root src --json src/main.watt --external docs/stub.watt";
+  const rejected = await post({ action: "shell", raw, revision }, owner);
+  assert.equal(rejected.passed, false, rejected.error);
+  const view = JSON.parse(rejected.output);
+  assert.equal(view.revision, await digest(source));
+  assert.equal(view.symbols[0].fields[1].file, stub);
+  assert.equal(view.tasks[0][3], stub);
+  assert.equal(view.diagnostics[0].code, "INVALID_SOURCE");
+  assert.equal(view.diagnostics[0].file, path);
+  assert.equal(view.diagnostics[0].span.line, 2);
+  const repeated = await post({ action: "shell", raw: raw + " --format json", revision }, owner);
+  assert.equal(repeated.passed, false, repeated.error);
+  assert.equal(repeated.output, rejected.output);
+  assert.equal((await snapshot(env.DB, owner)).revision, revision);
+});
+
 test("query selects a unique folded operand by export, sign and position", async () => {
   const owner = "operands";
   const path = "offset.watt";

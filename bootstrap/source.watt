@@ -5341,6 +5341,19 @@
         (br $more)))
     (global.set $failure_position (i32.add (local.get $pos) (local.get $delta))))
 
+  ;; Locate a compiler rejection after the implementation has been loaded.
+  ;; Use scratch space after the declaration records when rendering a stub.
+  ;; @param verb Internal checked report command.
+  (func $locate_failure (param $verb i32) (local $report i32)
+    (if (i32.eqz (global.get $failure)) (then (return)))
+    (global.set $failure_position (call $failure_offset (i32.add (global.get $failure) (call $length (global.get $failure)))))
+    (if (call $option (local.get $verb) (i32.const 62060))
+      (then
+        (local.set $report (global.get $report_start))
+        (global.set $report_start (global.get $write_at))
+        (call $map_failure)
+        (global.set $report_start (local.get $report)))))
+
   ;; First collect private declarations, then lower each function using
   ;; the complete name table. The original source remains read-only.
   (func $lower (local $p i32) (local $count i32) (local $close_at i32)
@@ -5961,6 +5974,10 @@
         (global.set $text_merge (i32.eqz (global.get $json)))
         (global.set $json (i32.const 1))
         (call $doc_bind (global.get $path) (global.get $external))
+        (if (global.get $failure)
+          (then
+            (call $locate_failure (i32.load (i32.const 260)))
+            (if (i32.load8_u (global.get $failure)) (then (local.set $strict (i32.const 1))))))
         (if (global.get $text_merge)
           (then
             (global.set $json (i32.const 0))
@@ -5988,9 +6005,7 @@
           (then (global.set $failure (i32.const 60520))))))
     (if (global.get $failure)
       (then
-        (global.set $failure_position (call $failure_offset (i32.add (global.get $failure) (call $length (global.get $failure)))))
-        (if (call $option (i32.load (i32.const 260)) (i32.const 62060))
-          (then (call $map_failure)))
+        (call $locate_failure (i32.load (i32.const 260)))
         (if (i32.and (i32.eqz (global.get $query)) (i32.ne (i32.load8_u (global.get $failure)) (i32.const 0)))
           (then (local.set $strict (i32.const 1))))))
     (if (global.get $raw_source) (then (call $text (global.get $input) (global.get $end)) (return)))

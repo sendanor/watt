@@ -525,7 +525,8 @@ export async function shell(env, owner, body, modules) {
       // A single read-only WATT query can inspect an editor snapshot.
       // Request text only after checking the trusted launch sequence.
       const inspection = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect", "inspect2"].includes(args[1]);
-      const query = inspection && !(args[1] === "inspect2" && args[5] === "doc");
+      const checkedDoc = args[1] === "inspect2" && args[5] === "doc";
+      const query = inspection && !checkedDoc;
       // Resolve the entry and root before asking for editor text or
       // materializing any source. Both expansion modes share this grant.
       let sourceRoot = "", entry;
@@ -568,11 +569,14 @@ export async function shell(env, owner, body, modules) {
           await loadTools(disk, ["compiler"]);
         const buffer = query && ((body.dirty && path === current) || (entry && args[4] && body.stdin !== undefined));
         if (!view && !buffer) await loadSources(disk, [path]);
-        if (args[1] === "doc" || args[1] === "lint") {
-          const external = args.indexOf("--external", 3);
+        let stub;
+        if (args[1] === "doc" || args[1] === "lint" || checkedDoc) {
+          const external = args.indexOf("--external", checkedDoc ? 6 : 3);
           if (external !== -1) {
-            args[external + 1] = pathOf(resolve(args[external + 1]));
-            await loadSources(disk, [args[external + 1]]);
+            stub = pathOf(resolve(args[external + 1]));
+            args[external + 1] = stub;
+            await loadSources(disk, [stub]);
+            if (checkedDoc) requireInput(Object.hasOwn(files, stub), "External documentation not found.");
           }
         }
         // Only a formatter followed by a validation build can write.
@@ -686,6 +690,7 @@ export async function shell(env, owner, body, modules) {
                   if (prepared) verb = "mapped-query";
                 }
               }
+              if (stub) sources[stub] = files[stub];
               run = tool(modules, toolset, "source", ["source.wasm", verb, path, detail, ...flags],
                 sources, []);
             } else {
