@@ -52,7 +52,7 @@ src=examples/source/docs.watt
 "$watt" lint "$src" --strict
 ```
 
-In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks use text output. Use [`--root DIR`](mvp2.md#limit-source-imports) to limit imports during validation. External comments still require the native CLI.
+In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks support text and JSON. Use [`--root DIR`](mvp2.md#limit-source-imports) to limit imports during validation. Use `--external STUB` to include external comments in regular documentation and lint reports.
 
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
@@ -149,6 +149,8 @@ cp examples/source/main.wat target/main.wat
 In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
 
 ### Inspect an unsaved buffer
+
+For a checked JSON query, an explicit `--root DIR` must name an existing directory containing the selected path. The parent of a new draft must exist. A scope error stops the query before it produces a snapshot. Compiler errors for sources inside the root still appear in the snapshot.
 
 In Studio, edit a file and run `query` or `query --symbol NAME`. The report revision identifies the editor text. The disk revision and saved file stay unchanged. Querying another file reads its saved contents and leaves the editor alone. The Studio limit is 320 KiB per source, subject to the request size limit.
 

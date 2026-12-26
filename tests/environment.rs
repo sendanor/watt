@@ -3961,6 +3961,89 @@ fn shared_external_reports_match_native_merges() {
 }
 
 #[test]
+fn checked_query_rejects_an_invalid_explicit_root_before_reporting() {
+    let p = workspace("checked-query-root", false);
+    for (file, text) in [
+        ("src/main.watt", "(module $inside)"),
+        ("src/broken.watt", "(module (func $kept bad.op))"),
+        (
+            "src-extra/main.watt",
+            "(module $outside (func $outside_symbol))",
+        ),
+    ] {
+        p.put(file, text);
+        put(&p, file, text);
+    }
+
+    let before = p.read("dev");
+    let input = ["query", "src/main.watt", "--root", "src/."];
+    assert_eq!(p.cli(&input, 0), shell(&p, &input, 0));
+    let draft = ["query", "src/draft.watt", "--stdin", "--root", "src"];
+    let text = "(module $draft)";
+    assert_eq!(
+        with_input(&p, &draft, text, 0),
+        session(&p, &draft, text, 0)
+    );
+    assert!(!p.0.join("src/draft.watt").exists());
+    let broken = ["query", "src/broken.watt", "--root", "src"];
+    for report in [p.cli(&broken, 0), shell(&p, &broken, 0)] {
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(report["symbols"][0]["name"], "kept");
+        assert_eq!(report["diagnostics"][0]["code"], "INVALID_SOURCE");
+    }
+
+    for (root, file, diagnostic) in [
+        (
+            "src",
+            "src-extra/main.watt",
+            "source outside requested root",
+        ),
+        ("missing", "src/main.watt", "source directory not found"),
+        (
+            "src/main.watt",
+            "src/main.watt",
+            "source directory not found",
+        ),
+    ] {
+        let args = ["query", file, "--root", root];
+        for error in [p.cli(&args, 2), shell(&p, &args, 2)] {
+            assert!(error.contains(diagnostic), "{error}");
+            assert!(!error.contains("outside_symbol"));
+        }
+    }
+    for (root, file) in [
+        ("missing", "draft.watt"),
+        ("src", "src/nonexistent/draft.watt"),
+        ("src/main.watt", "src/main.watt/draft.watt"),
+    ] {
+        let args = ["query", file, "--stdin", "--root", root];
+        for error in [with_input(&p, &args, "", 2), session(&p, &args, "", 2)] {
+            assert!(error.contains("directory not found"), "{error}");
+        }
+    }
+    let missing_file = ["query", "src/missing.watt", "--root", "src"];
+    assert!(p.cli(&missing_file, 2).contains("src/missing.watt"));
+    assert!(shell(&p, &missing_file, 2).contains("src/missing.watt"));
+    let raw = [
+        "query",
+        "src-extra/main.watt",
+        "--root",
+        "src",
+        "--format",
+        "source",
+    ];
+    assert_eq!(p.cli(&raw, 0), shell(&p, &raw, 0));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../src-extra/main.watt", p.0.join("src/alias.watt")).unwrap();
+        let error = p.cli(&["query", "src/alias.watt", "--root", "src"], 2);
+        assert!(error.contains("source outside requested root"), "{error}");
+        assert!(!error.contains("outside_symbol"));
+    }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn shared_query_reads_unsaved_text_without_publishing() {
     let p = workspace("draft-query", false);
     let saved = "(module $saved)";

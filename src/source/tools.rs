@@ -420,6 +420,29 @@ fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) ->
     Ok(())
 }
 
+// A checked query must authorize the entry before reading a saved file or
+// accepting an editor buffer. Resolve aliases and the parent of a new draft.
+fn scoped_query_path(path: &Path, root: &Path, stdin: bool) -> Result<std::path::PathBuf> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("source directory not found: {}", root.display()))?;
+    ensure!(root.is_dir(), "source directory not found");
+    let source = if stdin {
+        let draft = crate::destination(path)
+            .with_context(|| format!("source directory not found for {}", path.display()))?;
+        ensure!(
+            draft.parent().is_some_and(Path::is_dir),
+            "source directory not found"
+        );
+        draft
+    } else {
+        path.canonicalize()
+            .with_context(|| format!("resolve {}", path.display()))?
+    };
+    ensure!(source.starts_with(root), "source outside requested root");
+    Ok(source)
+}
+
 struct ReportOptions {
     root: String,
     format: String,
@@ -536,7 +559,9 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
     Ok(status)
 }
 
-// TODO(portability): Reimplement doc, lint, fmt, query, review, patch and expand as WATT commands over a shared source tree. Port the tool ABI and LSP transport to bounded guest handles.
+// TODO(portability): Reject out-of-root doc and lint input before reading it.
+// Match imported-source diagnostics and port native parameter hints to
+// guest queries, formatter previews and bounded language-server sessions.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if command == "lint" && args.first().is_some_and(|arg| arg == "--batch") {
         let separator = args
@@ -558,8 +583,8 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if matches!(command, "doc" | "lint") {
         return reports(command, args, None);
     }
-    let root = option(&mut args, "--root")?.unwrap_or_else(|| ".".into());
-    let root = Path::new(&root);
+    let root_option = option(&mut args, "--root")?;
+    let root = Path::new(root_option.as_deref().unwrap_or("."));
     let mut format = String::new();
     let mut write = false;
     let mut strict = false;
@@ -605,6 +630,10 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     );
     let file = &args[usize::from(command == "tool")];
     let path = Path::new(file);
+    let scoped_path = (command == "query" && format == "json" && root_option.is_some())
+        .then(|| scoped_query_path(path, root, stdin))
+        .transpose()?;
+    let path = scoped_path.as_deref().unwrap_or(path);
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
     let text = if stdin {
         use io::Read;
