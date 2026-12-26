@@ -1279,3 +1279,62 @@ fn report_comparison_keeps_each_change_on_one_line_and_preserves_case_ids() {
         )
     );
 }
+
+#[test]
+fn inline_test_errors_point_to_the_original_case() {
+    let p = Project::new("inline-case-position");
+    let source = concat!(
+        "(module ;; 🧪 €\r\n",
+        "  (func $id (export \"id\") (param $v i32) (result i32)\r\n",
+        "    (test $first (args 1) (expect 1))\r\n",
+        "    (; 🌊 ;) (test $check (args 3) (expect 3))\r\n",
+        "    (local.get $v)))\r\n",
+    );
+    let query =
+        || -> serde_json::Value { serde_json::from_str(&p.cli(&["query", "id.watt"], 0)).unwrap() };
+    let emit = ["test", "id.watt", "--emit-wasm", "-o", "suite.wasm"];
+    p.put("id.watt", source);
+    assert_eq!(query()["diagnostics"], serde_json::json!([]));
+    p.cli(&emit, 0);
+    let suite = p.read("suite.wasm");
+    for (from, to, reason) in [
+        ("(args 3)", "(args)", "expected 1 arguments"),
+        ("(args 3)", "(args xyz)", "invalid argument"),
+        ("(expect 3)", "(expect xyz)", "invalid expectation"),
+        (
+            "(expect 3)",
+            "(expect (trap bogus))",
+            "unsupported expected trap",
+        ),
+        ("(expect 3)", "(expect)", "expected (test"),
+        ("(export \"id\")", "", "test requires an exported function"),
+    ] {
+        let mut bad = source.replace(from, to);
+        // Keep the first line of test metadata out of the private function.
+        if to.is_empty() {
+            bad = bad.replace("(test $first (args 1) (expect 1))", "");
+        }
+        let start = bad.find("(test $check").unwrap();
+        p.put("id.watt", &bad);
+        let snapshot = query();
+        let problem = &snapshot["diagnostics"][0];
+        assert_eq!(problem["code"], "INVALID_SOURCE", "{problem}");
+        assert_eq!(problem["file"], "id.watt");
+        assert!(
+            problem["message"].as_str().unwrap().contains(reason),
+            "{problem}"
+        );
+        assert_eq!(
+            problem["span"],
+            serde_json::json!({"line": 4, "column": 13, "start": start, "end": start+1}),
+            "{problem}"
+        );
+        assert!(p.cli(&["check", "id.watt"], 2).contains(reason));
+        assert!(p.cli(&emit, 2).contains(reason));
+        assert_eq!(p.read("suite.wasm"), suite);
+    }
+    p.put("id.watt", source);
+    assert_eq!(query()["diagnostics"], serde_json::json!([]));
+    p.cli(&emit, 0);
+    assert_eq!(p.read("suite.wasm"), suite);
+}
