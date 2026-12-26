@@ -225,6 +225,7 @@ guest c3 build source.watt -o query-source.wasm
 WATT="$watt" TMPDIR="$work" node scripts/check-profile-output.mjs "$work/query-shell.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-query-quoted-exports.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-wat-whitespace.mjs "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 cp bootstrap/editor.watt "$work/"
