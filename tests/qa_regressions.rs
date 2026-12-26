@@ -2465,3 +2465,39 @@ fn suite_extraction_renders_binding_errors_on_one_line() {
         assert_eq!(p.read("out.json"), report);
     }
 }
+
+#[test]
+fn flat_block_parameters_do_not_change_contract_inputs() {
+    let p = Project::new("flat-contract-arity");
+    let source = r#"(module
+      (func $id (export "id") (param $v i32) (result i32)
+        (ensures (i32.eq (local.get $result) (local.get $v)))
+        (property $small (seed 19) (cases 2) (range 0 1) (oracle (local.get 0)))
+        (test $one (args 1) (expect 1))
+        local.get 0 (block (param i32) (result i32))))"#;
+    let flat = source.replace(
+        "(block (param i32) (result i32))",
+        "block (param i32) (result i32) end",
+    );
+    let check = |text: &str| {
+        p.put("id.watt", text);
+        let log = p.cli(&["test", "id.watt", "--report", "cases.json"], 0);
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        assert_eq!(report["contracts"]["id"]["arity"], 1);
+        assert_eq!(report["tests"].as_array().unwrap().len(), 3);
+        (
+            log,
+            report["suite_sha256"].clone(),
+            report["implementation_sha256"].clone(),
+        )
+    };
+    assert_eq!(check(source), check(&flat));
+    let before = p.read("cases.json");
+    p.put("id.watt", &flat.replace("(expect 1)", "(expect 2)"));
+    let error = p.cli(&["test", "id.watt", "--report", "cases.json"], 2);
+    assert!(
+        error.contains("expectation contradicts postcondition"),
+        "{error}"
+    );
+    assert_eq!(p.read("cases.json"), before);
+}

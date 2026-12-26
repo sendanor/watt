@@ -104,8 +104,8 @@ try {
   writeFileSync(join(dir, "stages.watt"), stages)
   writeFileSync(join(dir, "wrong.watt"), stages.replace('$"positive"', '$"Positive"'))
   files.push("stages.watt", "wrong.watt")
-  for (const flags of [[], ["--unfused"]]) {
-    const args = ["expand", "stages.watt", "--json", ...flags]
+  function checkPipeline(file, flags) {
+    const args = ["expand", file, "--json", ...flags]
     commands.push(args.join(" "))
     const report = JSON.parse(run(args))
     native.push(report)
@@ -113,7 +113,21 @@ try {
     run(["build", "expanded.watt", "-o", "stages.wasm"])
     const module = new WebAssembly.Module(readFileSync(join(dir, "stages.wasm")))
     assert.equal(new WebAssembly.Instance(module).exports.main(), 10)
+  }
+  for (const flags of [[], ["--unfused"]]) {
+    checkPipeline("stages.watt", flags)
     assert.match(run(["expand", "wrong.watt", "--json", ...flags], undefined, 2), /unknown pipeline stage/)
+  }
+
+  // A block result belongs to the stage body. Its signature is valid but
+  // this control flow still falls outside the fusion whitelist.
+  const square = "local.get 0 local.get 0 i32.mul"
+  const block = "block (result i32) " + square
+  for (const [file, body] of [["flat.watt", block + " end"], ["folded.watt", "(" + block + ")"]]) {
+    files.push(file)
+    writeFileSync(join(dir, file), stages.replace(square, body))
+    assert.match(run(["expand", file], undefined, 2), /UNSAFE_FUSION/)
+    checkPipeline(file, ["--unfused"])
   }
 
   // Resolve the entry call and both forward calls after decoding the IDs.
@@ -152,6 +166,8 @@ try {
     "expand", missing, "--json"], undefined, 2), /unknown function/)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", "wrong.watt", "--json"], undefined, 2), /Invalid i32 pipeline/)
+  assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
+    "expand", "flat.watt"], undefined, 2), /UNSAFE_FUSION/)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", "duplicate.watt", "--json"], undefined, 2), /duplicate macro/)
   assert.deepEqual(readFileSync(disk), before)
