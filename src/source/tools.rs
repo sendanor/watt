@@ -995,11 +995,15 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             let (next, diff) = edit::apply(&text, &view, patch)?;
             if let Some(mut disk) = disk {
                 disk.insert(file, next.clone().into_bytes())?;
-                let expanded = expand::lower(&next, true)?;
-                let (_, tests) = super::dependencies(&expanded.text)?;
-                let mut scratch = disk.clone();
-                scratch.insert(file, expanded.text.into_bytes())?;
-                host::typed(scratch, file, host::TypedCommand::Build { tests })?;
+                if super::spec::is_suite(&next)? {
+                    super::spec::check(&next, file)?;
+                } else {
+                    let expanded = expand::lower(&next, true)?;
+                    let (_, tests) = super::dependencies(&expanded.text)?;
+                    let mut scratch = disk.clone();
+                    scratch.insert(file, expanded.text.into_bytes())?;
+                    host::typed(scratch, file, host::TypedCommand::Build { tests })?;
+                }
                 if write {
                     disk.publish()?;
                 }
