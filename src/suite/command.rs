@@ -185,7 +185,10 @@ impl Options {
             } else {
                 let text = read_source(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);
-                let track_coverage = !self.emit && (self.coverage || minimum.is_some());
+                // A saved suite can still require coverage when the
+                // source target has no minimum of its own.
+                let track_coverage =
+                    !self.emit && (self.coverage || minimum.is_some() || binary(path));
                 let (build, revision) =
                     compiler::test_snapshot(target, root, &text, track_coverage)?;
                 let case_targets: std::collections::BTreeSet<_> =
