@@ -35,6 +35,7 @@ pub struct Command {
     ai: Option<ai::Grant>,
     wasi: preview1::WasiP1Ctx,
     limits: StoreLimits,
+    launches: Option<loader::LaunchBudget>,
     pub mount: Option<Mount>,
 }
 
@@ -535,12 +536,14 @@ fn execute_command(
     // A standalone WASI file with the same name is still a plain command.
     let compiler =
         role == Role::Checker || (role == Role::Child && path == Path::new("compiler.wasm"));
-    // Check the inherited suite setting before the shell starts. Invalid
-    // host configuration is not a trap in the child or its caller.
-    if role == Role::Shell {
+    // Validate host grants before the shell can execute any commands.
+    let launches = if role == Role::Shell {
         suite::case_limit()?;
         lint_limit()?;
-    }
+        Some(loader::LaunchBudget::from_host()?)
+    } else {
+        None
+    };
     let (fuel, timeout) = command_budget(compiler, grant.as_ref())?;
     let engine = cache::engine(true)?;
     let name = path
@@ -670,6 +673,7 @@ fn execute_command(
             ai: grant,
             wasi: builder.build_p1(),
             limits: limits()?,
+            launches,
             mount,
         },
     );

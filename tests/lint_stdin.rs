@@ -41,7 +41,23 @@ fn workspace(layout: &str) -> Project {
 }
 
 fn shell(p: &Project, args: &[&str], input: &str, expected: i32) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+    shell_with_budget(p, args, input, None, expected)
+}
+
+fn shell_with_budget(
+    p: &Project,
+    args: &[&str],
+    input: &str,
+    budget: Option<&str>,
+    expected: i32,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_watt"));
+    if let Some(budget) = budget {
+        command.env("WATT_SHELL_LAUNCHES", budget);
+    } else {
+        command.env_remove("WATT_SHELL_LAUNCHES");
+    }
+    let mut child = command
         .current_dir(&p.0)
         .args(["run", "--shell", "--disk", "dev", "watt.wasm", "--"])
         .args(args)
@@ -50,13 +66,17 @@ fn shell(p: &Project, args: &[&str], input: &str, expected: i32) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Err(error) = stdin.write_all(input.as_bytes()) {
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+        });
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        output
+    });
     assert_eq!(
         output.status.code(),
         Some(expected),
@@ -65,6 +85,86 @@ fn shell(p: &Project, args: &[&str], input: &str, expected: i32) -> Output {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+#[test]
+fn lint_stdin_bounds_child_launches_and_can_check_155_files() {
+    let p = workspace("--dir");
+    let paths = (1..=155)
+        .map(|i| format!("case-{i:03}.watt"))
+        .collect::<Vec<_>>();
+    for (index, path) in paths.iter().enumerate() {
+        let source = if index == 32 {
+            "(module (func $warning))"
+        } else {
+            "(module)"
+        };
+        p.put(&format!("dev/files/{path}"), source);
+    }
+    let before = p.cli(&["disk", "snapshot", "dev", "--paths"], 0);
+    let lines = paths
+        .iter()
+        .map(|path| format!("lint {path} --style --source-only --strict --json\n"))
+        .collect::<Vec<_>>();
+    let batch = ["--lint-batch"];
+    let first = shell(&p, &batch, &lines[..32].concat(), 0);
+    assert_eq!(String::from_utf8_lossy(&first.stdout).lines().count(), 32);
+    for args in [&batch[..], &[]] {
+        let exhausted = shell(&p, args, &lines[..33].concat(), 2);
+        assert_eq!(exhausted.stdout, first.stdout);
+        let error = String::from_utf8(exhausted.stderr).unwrap();
+        assert!(
+            error.contains("shell launch 33 exceeds limit 32"),
+            "{error}"
+        );
+        assert!(error.contains("WATT_SHELL_LAUNCHES"), "{error}");
+        assert!(!error.contains("backtrace"), "{error}");
+    }
+    let raised = shell_with_budget(&p, &batch, &lines[..33].concat(), Some("33"), 1);
+    assert_eq!(String::from_utf8_lossy(&raised.stdout).lines().count(), 33);
+    assert!(raised.stderr.is_empty());
+    let complete = shell_with_budget(&p, &batch, &lines.concat(), Some("155"), 1);
+    assert_eq!(
+        String::from_utf8_lossy(&complete.stdout).lines().count(),
+        155
+    );
+    let native = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(p.0.join("dev/files"))
+        .args([
+            "lint",
+            "--batch",
+            "--style",
+            "--source-only",
+            "--strict",
+            "--json",
+            "--",
+        ])
+        .args(&paths)
+        .output()
+        .unwrap();
+    assert_eq!(native.status.code(), complete.status.code());
+    assert_eq!(native.stdout, complete.stdout);
+    assert_eq!(native.stderr, complete.stderr);
+
+    // Both shell modes receive a fresh grant. Over-budget mutating sessions
+    // discard even successful earlier writes.
+    let write = "build clean.watt leaked.wasm\nbuild clean.watt skipped.wasm\n";
+    let rollback = shell_with_budget(&p, &[], write, Some("1"), 2);
+    assert!(String::from_utf8_lossy(&rollback.stderr).contains("shell launch 2 exceeds limit 1"));
+    assert!(!p.0.join("dev/files/leaked.wasm").exists());
+    assert!(!p.0.join("dev/files/skipped.wasm").exists());
+    let retry = shell_with_budget(&p, &batch, &lines[154], Some("1"), 0);
+    assert!(retry.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&retry.stdout).lines().count(), 1);
+    assert_eq!(p.cli(&["disk", "snapshot", "dev", "--paths"], 0), before);
+
+    for budget in ["0", "+1", "1 ", "4294967296"] {
+        let rejected = shell_with_budget(&p, &batch, &lines[0], Some(budget), 2);
+        let error = String::from_utf8(rejected.stderr).unwrap();
+        assert!(rejected.stdout.is_empty());
+        assert!(error.contains("WATT_SHELL_LAUNCHES"), "{error}");
+        assert!(!error.contains("backtrace"), "{error}");
+    }
 }
 
 #[test]

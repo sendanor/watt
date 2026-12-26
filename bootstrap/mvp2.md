@@ -413,6 +413,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | --- | --- | --- |
 | `WATT_COMMAND_FUEL` | 500000000 | Each Wasmtime command, including a direct `run --wasi` |
 | `WATT_COMMAND_TIMEOUT_MS` | 30000, with the AI allowance described above when granted | Elapsed time per command in milliseconds |
+| `WATT_SHELL_LAUNCHES` | 32 | WATTLE child launches per shell, as a positive unsigned 32-bit count |
 | `WATT_COMPILER_FUEL` | Inherits command fuel | Typed CLI compilation and compiler invocations inside WATTLE |
 | `WATT_COMPILER_TIMEOUT_MS` | Inherits the command timeout | The same compiler invocations |
 | `WATT_MEMORY_BYTES` | 16777216 | Per Wasmtime memory, including growth. Wasm32 permits at most 4294967296 bytes |
@@ -427,6 +428,8 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 A module whose minimum memory or table size exceeds the configured allowance cannot start. A later guest growth request beyond the allowance fails with the normal Wasm growth result.
 
 On fuel exhaustion, the diagnostic gives the exhausted store's effective limit and the host setting that controls it. A compiler launched inside WATTLE reports `WATT_COMPILER_FUEL` even if it inherited its limit from `WATT_COMMAND_FUEL`. Running the same file directly with `run --wasi` uses the command setting.
+
+The local WATTLE shell counts each request to its child loader, including unsuccessful launches. A single command can request multiple launches. Configure the count in the host environment before starting the shell. Exhaustion stops the session with status 2 and rolls back its disk changes. Earlier output may be visible. A new session starts with a fresh count.
 
 For example, `WATT_COMPILER_FUEL=750000000 watt build main.watt -o main.wasm` grants the typed compiler more instructions. A nested compiler runs inside a shell with its own deadline. Set the command timeout as well if a long-running shell needs more time. Pure exports and individual test invocations keep their separate execution limits. Zero, signs, whitespace and values outside the unsigned 64-bit range are errors. No value disables metering.
 

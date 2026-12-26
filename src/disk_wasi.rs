@@ -38,7 +38,6 @@ struct Handle {
 pub struct Mount {
     pub disk: Disk,
     pub(crate) git: bool,
-    pub launches: u32,
     pub cwd: String,
     pub scratch: Option<Disk>,
     pub listing: Vec<String>,
@@ -55,7 +54,6 @@ impl Mount {
         Self {
             disk,
             git: false,
-            launches: 0,
             cwd: String::new(),
             scratch: None,
             listing: Vec::new(),

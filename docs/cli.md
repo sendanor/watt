@@ -77,9 +77,17 @@ The shell prints the same results and diagnostics as running those commands
 separately. It continues after a child returns a failed check or input
 status. At EOF or `exit` it returns the highest status. Empty lines are
 allowed. Other commands, malformed shell syntax and host traps stop the
-session. The existing limit of 32 child launches per shell still applies.
-A lint that validates the source and renders a separate report can use
-more than one launch. Start another batch for a longer input list.
+session.
+
+The local host grants 32 child launches per shell by default. For example,
+prefix the host command with `WATT_SHELL_LAUNCHES=155` to check 155 files
+with one source-only lint per line. A lint that validates the source and
+renders a separate report can use more than one launch. The fuel and time
+limits still apply. Use smaller batches to stay within those limits.
+
+When the launch budget is exhausted, the shell stops with status 2. Earlier
+reports remain on stdout. Stderr identifies the first skipped launch and
+the host setting. Treat the results as partial if that diagnostic appears.
 
 The regular shell still stops on a failed command and discards disk changes
 from that session.

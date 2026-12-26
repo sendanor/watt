@@ -380,6 +380,37 @@ impl std::fmt::Display for Rejection {
 
 impl std::error::Error for Rejection {}
 
+const SHELL_LAUNCH_SETTING: &str = "WATT_SHELL_LAUNCHES";
+
+pub(super) struct LaunchBudget {
+    used: u32,
+    limit: u32,
+}
+
+impl LaunchBudget {
+    pub(super) fn from_host() -> Result<Self> {
+        let limit =
+            u32::try_from(super::allowance(SHELL_LAUNCH_SETTING, 32)?).with_context(|| {
+                format!("{SHELL_LAUNCH_SETTING} exceeds the unsigned 32-bit launch count")
+            })?;
+        Ok(Self { used: 0, limit })
+    }
+
+    fn charge(&mut self) -> Result<()> {
+        // Abort the shell even if a custom guest would ignore a nonzero
+        // child status. Earlier writes must not publish after exhaustion.
+        if self.used == self.limit {
+            let attempted = u64::from(self.used) + 1;
+            bail!(Rejection(format!(
+                "shell launch {attempted} exceeds limit {} (set {SHELL_LAUNCH_SETTING} on the host)",
+                self.limit
+            )));
+        }
+        self.used += 1;
+        Ok(())
+    }
+}
+
 fn compile_under(disk: &Disk, args: &[String], prefix: &str) -> Result<Disk> {
     let copy = disk.compiler_snapshot(&args[0], prefix)?;
     let program = args[0].as_ref();
@@ -809,11 +840,11 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let mut args = arguments(memory.data(&caller), argc, argv)?;
     let state = caller.data_mut();
     let mount = state.mount.as_mut().context("missing disk")?;
-    // TODO(QA): Make the per-shell launch budget host-configurable. The 33rd
-    // source-only lint currently traps after 32 valid reports. Report the
-    // attempted launch, active limit and setting without a Wasm backtrace.
-    ensure!(mount.launches < 32, "shell launch limit exceeded");
-    mount.launches += 1;
+    state
+        .launches
+        .as_mut()
+        .context("missing shell launch budget")?
+        .charge()?;
     // A standalone source suite may be the first temporary command.
     // Always use the current disk, even after another command's check.
     let mode = if matches!(mode, 20 | 28) {
