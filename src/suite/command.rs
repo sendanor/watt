@@ -56,6 +56,7 @@ impl Options {
         let mut source = None;
         let mut minimum = None;
         let mut external = self.external.as_deref();
+        let mut replacement = self.target.as_deref();
         let mut standalone_source = None;
         let mut interface = BTreeMap::new();
         let read_source = |file: &Path| -> Result<String> {
@@ -89,8 +90,22 @@ impl Options {
                         source_cache.bypass("required coverage");
                     }
                 }
+                // A source used in both roles must keep the same production
+                // bytes as its inline cases, even across an atomic save.
+                // Compare paths, not contents: two copies can link differently.
+                if let Some(target) = replacement.filter(|p| !binary(p)) {
+                    if path == target
+                        || path
+                            .canonicalize()
+                            .ok()
+                            .zip(target.canonicalize().ok())
+                            .is_some_and(|(entry, other)| entry == other)
+                    {
+                        replacement = None;
+                    }
+                }
                 let track_coverage = !self.emit
-                    && self.target.is_none()
+                    && replacement.is_none()
                     && (self.coverage || minimum.is_some() || external.is_some());
                 let (build, revision) = compiler::test_snapshot(path, root, &text, track_coverage)?;
                 rules = build.rules;
@@ -174,7 +189,7 @@ impl Options {
                 }
             }
         }
-        if let Some(target) = self.target.as_deref() {
+        if let Some(target) = replacement {
             source = None;
             code = None;
             production = if binary(target) {
