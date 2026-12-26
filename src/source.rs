@@ -177,12 +177,25 @@ impl<'a> Form<'a> {
         signature.context("missing function type")
     }
 
-    fn inline_from(&self, function: u32, span: Span, first: usize) -> Result<Inline> {
+    fn inline_from(
+        &self,
+        function: u32,
+        span: Span,
+        first: usize,
+        display: impl Fn(&Span) -> Span,
+    ) -> Result<Inline> {
+        let location = || display(&span);
         let mut items = &self.children[first..];
         let label = if items.first().is_some_and(|t| t.text.starts_with('$')) {
             let token = &items[0];
             let name = identifier_key(token.text)
-                .with_context(|| format!("{span}: invalid test name near byte {}", token.start))?
+                .with_context(|| {
+                    let name = display(&Span {
+                        start: token.start,
+                        ..span.clone()
+                    });
+                    format!("{}: invalid test name near byte {}", location(), name.start)
+                })?
                 .into_owned();
             items = &items[1..];
             Some(name)
@@ -190,15 +203,23 @@ impl<'a> Form<'a> {
             None
         };
         let [args, expect] = items else {
-            bail!("{span}: expected (test (args ...) (expect number)) or (expect (trap kind))");
+            bail!(
+                "{}: expected (test (args ...) (expect number)) or (expect (trap kind))",
+                location()
+            );
         };
         ensure!(
             args.head() == "args" && expect.head() == "expect" && expect.children.len() == 2,
-            "{span}: expected (test (args ...) (expect number)) or (expect (trap kind))"
+            "{}: expected (test (args ...) (expect number)) or (expect (trap kind))",
+            location()
         );
         let value = &expect.children[1];
         let trap = if value.head() == "trap" {
-            ensure!(value.children.len() == 2, "expected a trap kind");
+            ensure!(
+                value.children.len() == 2,
+                "{}: expected a trap kind",
+                location()
+            );
             Some(value.children[1].text.to_owned())
         } else {
             None
@@ -487,6 +508,10 @@ fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) -> bool {
 }
 
 pub fn parse(source: &str) -> Result<Source> {
+    parse_with_location(source, Span::clone)
+}
+
+pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span) -> Result<Source> {
     let module = module(source)?;
     if module.children.iter().any(|field| {
         matches!(
@@ -563,7 +588,7 @@ pub fn parse(source: &str) -> Result<Source> {
                     let start = span.start;
                     blank(&mut wat[start..span.end]);
                     let case = test
-                        .inline_from(function, span, 1)
+                        .inline_from(function, span, 1, &display)
                         .with_context(|| expand::Located(start, "invalid inline test".into()))?;
                     tests.push(case);
                 }

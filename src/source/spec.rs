@@ -145,7 +145,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         let ordinal = counts.entry(name).or_insert(0);
         let start = span.start;
         let mut case = entry
-            .inline_from(0, span, 2)
+            .inline_from(0, span, 2, Span::clone)
             .and_then(|test| Case::new(name, *ordinal, ty, test))
             .with_context(|| {
                 super::expand::Located(start, format!("invalid standalone test for ${name}"))

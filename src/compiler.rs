@@ -517,6 +517,13 @@ fn typed_import_path(file: &Path, root: &Path, path: &str) -> Result<PathBuf> {
     Ok(dep)
 }
 
+fn display_span(span: &Span, origin: Option<(&str, &source::expand::Expansion)>) -> Span {
+    origin.map_or_else(
+        || span.clone(),
+        |(raw, expansion)| Span::at(raw, expansion.original(span.start), 1),
+    )
+}
+
 fn read_input<'a>(
     path: &Path,
     buffers: Option<&BTreeMap<PathBuf, &'a str>>,
@@ -680,11 +687,16 @@ impl Linker<'_> {
     ) -> Result<(Exports, Vec<u8>)> {
         let parse = || -> Result<_> {
             if let Some(text) = buffer {
-                return Ok((source::parse(text)?, None, None));
+                let source = source::parse_with_location(text, |span| {
+                    display_span(span, self.entry_expansion)
+                })?;
+                return Ok((source, None, None));
             }
             let raw = read_input(path, self.buffers)?;
             let expansion = source::expand::lower(&raw, true)?;
-            let parsed = source::parse(&expansion.text)?;
+            let parsed = source::parse_with_location(&expansion.text, |span| {
+                display_span(span, Some((&raw, &expansion)))
+            })?;
             // Keep the original only if a source map can change positions
             // or profiling needs to record this module.
             if self.locations.is_some() || !expansion.origins.is_empty() {
@@ -847,12 +859,7 @@ impl Linker<'_> {
         } else {
             local_expansion
         };
-        let display = |span: &Span| {
-            location.map_or_else(
-                || span.clone(),
-                |(raw, expansion)| Span::at(raw, expansion.original(span.start), 1),
-            )
-        };
+        let display = |span: &Span| display_span(span, location);
         if let (Some(map), Some((raw, expanded))) = (&mut self.locations, local_expansion) {
             if entry {
                 source::spec::minimum(&raw)?;
