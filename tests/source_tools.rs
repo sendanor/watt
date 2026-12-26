@@ -1693,10 +1693,6 @@ fn standalone_member_errors_use_original_bytes_and_editor_columns() {
 #[cfg(unix)]
 #[test]
 fn raw_query_rejects_an_oversized_fifo_before_eof() {
-    use std::fs::OpenOptions;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
     const LIMIT: usize = 4 << 20;
     let p = Project::new("source-limit-fifo");
     let mut exact = String::from(";; π☀\r\n(module)\n");
@@ -1707,6 +1703,37 @@ fn raw_query_rejects_an_oversized_fifo_before_eof() {
         exact
     );
 
+    reject_oversized_fifo(&p, &["query", "stream.wat", "--format", "source"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn secondary_source_inputs_also_stop_before_fifo_eof() {
+    for command in ["doc", "lint"] {
+        let p = Project::new(&format!("external-limit-{command}"));
+        p.put(
+            "main.wat",
+            "(module $Q (func $id (param i32) (result i32) local.get 0))",
+        );
+        reject_oversized_fifo(
+            &p,
+            &[command, "main.wat", "--external", "stream.wat", "--json"],
+        );
+    }
+    let p = Project::new("duplicates-limit-fifo");
+    p.put("main.wat", "(module)");
+    reject_oversized_fifo(
+        &p,
+        &["lint", "--duplicates", "main.wat", "stream.wat", "--json"],
+    );
+}
+
+#[cfg(unix)]
+fn reject_oversized_fifo(p: &Project, args: &[&str]) {
+    use std::fs::OpenOptions;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     let path = p.0.join("stream.wat");
     assert!(Command::new("mkfifo")
         .arg(&path)
@@ -1715,7 +1742,7 @@ fn raw_query_rejects_an_oversized_fifo_before_eof() {
         .success());
     let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
         .current_dir(&p.0)
-        .args(["query", "stream.wat", "--format", "source"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1729,8 +1756,7 @@ fn raw_query_rejects_an_oversized_fifo_before_eof() {
             .write(true)
             .open(path)
             .and_then(|mut file| {
-                exact.push(' ');
-                file.write_all(exact.as_bytes())?;
+                file.write_all(&vec![b' '; (4 << 20) + 1])?;
                 Ok(file)
             });
         let _ = tx.send(result);
@@ -1738,14 +1764,14 @@ fn raw_query_rejects_an_oversized_fifo_before_eof() {
     let Ok(Ok(writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("query did not read the extra byte");
+        panic!("{args:?} did not read the extra byte");
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("query waited for EOF after the source limit");
+            panic!("{args:?} waited for EOF after the source limit");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
