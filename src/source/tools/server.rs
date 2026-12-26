@@ -94,13 +94,16 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
     compiler::isolated(&expanded.text)
 }
 
-fn inspect(uri: &str, text: &str, documents: &Documents) -> Result<Snapshot> {
-    let tree = Tree::parse(text)?;
-    let mut view = tree.analyze(uri)?;
-    match check(uri, text, documents) {
-        Ok(()) => view.lint(&tree),
+fn check_snapshot(
+    uri: &str,
+    tree: &Tree<'_>,
+    mut view: Snapshot,
+    documents: &Documents,
+) -> Snapshot {
+    match check(uri, tree.text, documents) {
+        Ok(()) => view.lint(tree),
         Err(e) => {
-            view.compile_error(text, &e);
+            view.compile_error(tree.text, &e);
             // The parser's snippet may show a generated helper. Report the
             // original byte position and retain the related definition.
             if let Some(parser) = e.downcast_ref::<wast::Error>() {
@@ -112,7 +115,7 @@ fn inspect(uri: &str, text: &str, documents: &Documents) -> Result<Snapshot> {
             }
         }
     }
-    Ok(view)
+    view
 }
 
 fn coordinates(src: &str, at: usize) -> (u64, u64) {
@@ -175,7 +178,11 @@ fn document_symbols(src: &str, symbols: &[Symbol]) -> Value {
 }
 
 fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
-    let diagnostics = match inspect(uri, text, documents) {
+    let checked = Tree::parse(text).and_then(|tree| {
+        tree.analyze(uri)
+            .map(|view| check_snapshot(uri, &tree, view, documents))
+    });
+    let diagnostics = match checked {
         Ok(view) => view
             .diagnostics
             .into_iter()
@@ -341,7 +348,8 @@ impl Editor {
                         })
                     }
                     "watt/query" => {
-                        let checked = inspect(uri, text, &self.documents)?;
+                        // Validate afresh, using the same snapshot that selectors read.
+                        let checked = check_snapshot(uri, &tree, view, &self.documents);
                         if let Some(q) = params["select"].as_str() {
                             if let Some(name) = crate::host::type_query::selector(q)? {
                                 let view = serde_json::to_value(checked)?;
