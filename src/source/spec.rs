@@ -116,7 +116,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
     for func in &interface.children[2..] {
         ensure!(func.head() == "func", "expected named function");
         let name = identifier_key(func.identifier()).context("expected named function")?;
-        if let Some(rule) = contract::parse(text, func)? {
+        if let Some(rule) = contract::parse(text, func, Span::clone)? {
             rules.insert(name.to_string(), rule);
         }
         ensure!(
@@ -155,7 +155,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         *ordinal += 1;
     }
     for (name, rule) in &rules {
-        crate::suite::generate::apply(name, &functions[name], rule, &mut tests)?;
+        crate::suite::generate::apply(name, &functions[name], rule, &mut tests, Span::clone)?;
     }
     for case in &mut tests {
         case.file = Some(file.to_owned());

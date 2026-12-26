@@ -569,7 +569,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                 function += u32::from(is_func);
             }
             "func" => {
-                if let Some(rule) = contract::parse(source, field)? {
+                if let Some(rule) = contract::parse(source, field, &display)? {
                     rules.insert(function, rule);
                     for clause in field
                         .children

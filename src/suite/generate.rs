@@ -29,7 +29,13 @@ fn inputs(p: &Property, index: u64, state: &mut u64) -> Vec<i64> {
         .collect()
 }
 
-pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> Result<()> {
+pub fn apply(
+    name: &str,
+    ty: &FuncType,
+    rule: &Rule,
+    cases: &mut Vec<Case>,
+    display: impl Fn(&Span) -> Span,
+) -> Result<()> {
     rule.check_type(ty)?;
     let mut pre = rule
         .contract
@@ -41,11 +47,11 @@ pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> R
         generate_cases(name, ty, rule, property, &mut pre, cases).with_context(|| {
             Located(
                 property.span.start,
-                format!("{}: property {:?}", property.span, property.name),
+                format!("{}: property {:?}", display(&property.span), property.name),
             )
         })?;
     }
-    validate(name, rule, cases)
+    validate_with_location(name, rule, cases, display)
 }
 
 fn generate_cases(
@@ -121,6 +127,25 @@ fn generate_cases(
 // Check the final set too. A precondition in an interface applies to inline
 // examples and a precondition on the implementation applies to external cases.
 pub fn validate(name: &str, rule: &Rule, cases: &[Case]) -> Result<()> {
+    validate_with_location(name, rule, cases, Span::clone)
+}
+
+fn validate_with_location(
+    name: &str,
+    rule: &Rule,
+    cases: &[Case],
+    display: impl Fn(&Span) -> Span,
+) -> Result<()> {
+    let located = |case: &Case, message| {
+        Located(
+            case.span.start,
+            format!(
+                "{}: {message} for {}",
+                display(&case.span),
+                crate::output::single_line(&case.id)
+            ),
+        )
+    };
     let mut pre = rule
         .contract
         .requires
@@ -135,12 +160,10 @@ pub fn validate(name: &str, rule: &Rule, cases: &[Case]) -> Result<()> {
         .transpose()?;
     for case in cases.iter().filter(|case| case.target == name) {
         if let Some(check) = &mut pre {
-            ensure!(
-                check.call(&case.args)? != 0,
-                "{}: PRECONDITION_FAILED for {}",
-                case.span,
-                case.id
-            );
+            let result = check
+                .call(&case.args)
+                .with_context(|| located(case, "precondition evaluation failed"))?;
+            ensure!(result != 0, located(case, "PRECONDITION_FAILED"));
         }
     }
     if let Some(check) = &mut post {
@@ -150,11 +173,12 @@ pub fn validate(name: &str, rule: &Rule, cases: &[Case]) -> Result<()> {
         {
             let mut values = case.args.clone();
             values.push(case.expect.context("missing expectation")?);
+            let result = check
+                .call(&values)
+                .with_context(|| located(case, "postcondition evaluation failed"))?;
             ensure!(
-                check.call(&values)? != 0,
-                "{}: expectation contradicts postcondition for {}",
-                case.span,
-                case.id
+                result != 0,
+                located(case, "expectation contradicts postcondition")
             );
         }
     }

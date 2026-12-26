@@ -941,7 +941,7 @@ impl Linker<'_> {
                 format!("{}: contract requires an exported function", rule.span)
             })?;
             let ty = signatures[index as usize];
-            crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases)?;
+            crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases, display)?;
             if let Some(pre) = &rule.contract.requires {
                 preconditions.insert(index, (rule.arity, pre.evaluator()?));
             }

@@ -227,7 +227,11 @@ pub(super) fn annotation(head: &str) -> bool {
     matches!(head, "requires" | "ensures" | "effects" | "property")
 }
 
-pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
+pub(super) fn parse(
+    text: &str,
+    func: &Form<'_>,
+    display: impl Fn(&Span) -> Span,
+) -> Result<Option<Rule>> {
     let mut annotations = func
         .children
         .iter()
@@ -300,7 +304,7 @@ pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
                     let span = item.span(text);
                     super::expand::Located(
                         span.start,
-                        format!("{span}: invalid property declaration"),
+                        format!("{}: invalid property declaration", display(&span)),
                     )
                 })?;
                 rule.properties.push(property);
