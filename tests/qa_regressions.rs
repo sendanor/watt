@@ -2564,6 +2564,59 @@ fn flat_block_parameters_do_not_change_contract_inputs() {
 }
 
 #[test]
+fn generated_counterexample_is_one_json_line_without_changing_the_sample() {
+    let p = Project::new("sample-lines");
+    p.put(
+        "bump.watt",
+        r#"(module (func (export "bump") (param $v i32) (result i32)
+          (property $"value\u{85}next\u{2028}sum\u{2029}\u{9f}λ\0a"
+            (seed 13) (cases 1) (range 7 7) (oracle (local.get $v)))
+          (i32.add (local.get $v) (i32.const 1))))"#,
+    );
+    p.cli(&["build", "bump.watt", "-o", "target.wasm"], 0);
+    p.cli(&["test", "bump.watt", "--emit-wasm", "-o", "suite.wasm"], 0);
+    let sample = serde_json::json!({
+        "args": [7],
+        "sample": {"index": 0, "seed": 13, "version": 1,
+                   "property": "value\u{85}next\u{2028}sum\u{2029}\u{9f}λ\n"}
+    });
+    for args in [
+        &["test", "bump.watt", "--report", "run.json"][..],
+        &[
+            "test",
+            "suite.wasm",
+            "--target",
+            "target.wasm",
+            "--report",
+            "run.json",
+        ],
+    ] {
+        let log = p.cli(args, 1);
+        let mut lines = log.lines();
+        assert!(lines.next().unwrap().starts_with("FAIL test_bump@"));
+        let text = lines
+            .next()
+            .unwrap()
+            .strip_prefix("counterexample ")
+            .unwrap();
+        assert!(lines.next().is_none(), "{log:?}");
+        // Rust's lines() alone does not split on NEL or Unicode separators.
+        assert!(!text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            sample
+        );
+        let report: serde_json::Value = serde_json::from_slice(&p.read("run.json")).unwrap();
+        assert_eq!(
+            report["run"]["counterexamples"],
+            serde_json::json!([sample])
+        );
+    }
+}
+
+#[test]
 fn merging_an_identical_example_preserves_the_generated_counterexample() {
     let p = Project::new("merged-sample");
     p.put(
