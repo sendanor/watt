@@ -1099,6 +1099,51 @@ fn typed_and_binary_profiles_share_watt_counters() {
 }
 
 #[test]
+fn profile_source_root_must_be_a_directory() {
+    let p = Project::new("profile-directory-root");
+    let entry = "pkg/entry.wat";
+    p.put(entry, include_str!("../examples/hello.wat"));
+    let profile = |root, status| {
+        p.cli(
+            &[
+                "profile",
+                entry,
+                "--no-sampling",
+                "--root",
+                root,
+                "--report",
+                "stats.json",
+                "--pprof",
+                "profile.pb",
+                "--json",
+            ],
+            status,
+        )
+    };
+    let report: Value = serde_json::from_str(&profile("pkg", 0)).unwrap();
+    assert_eq!(report["results"], json!([42]));
+    let file = report["sites"][0]["file"].as_str().unwrap();
+    assert_eq!(file.replace('\\', "/"), entry);
+    let saved = p.read("stats.json");
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), report);
+    let pprof = p.read("profile.pb");
+    assert!(!pprof.is_empty());
+
+    // Stripping the file itself as the root would erase the site path.
+    let reject = |root| {
+        assert!(profile(root, 2).contains("not a directory"));
+        assert_eq!(p.read("stats.json"), saved);
+        assert_eq!(p.read("profile.pb"), pprof);
+    };
+    reject(entry);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("entry.wat", p.0.join("pkg/link")).unwrap();
+        reject("pkg/link");
+    }
+}
+
+#[test]
 fn profile_paths_resolve_from_the_invocation_directory() {
     let p = Project::new("profile-source-paths");
     let entry = r#"(module
