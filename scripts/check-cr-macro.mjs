@@ -95,6 +95,27 @@ try {
   run(["build", missing, "-o", "probe.wasm"], undefined, 2)
   assert.deepEqual(readFileSync(join(dir, "probe.wasm")), prior)
 
+  // Stage references use the same WAT names as ordinary calls. Exercise
+  // both directions of the binding in the public example.
+  const stages = readFileSync(join(import.meta.dirname, "../examples/source/pipeline.watt"), "utf8")
+    .replace("(filter $positive)", '(filter $"positive")')
+    .replace("(map $square)", '(map $"squa\\72e")')
+    .replace("(func $add ", '(func $"add" ')
+  writeFileSync(join(dir, "stages.watt"), stages)
+  writeFileSync(join(dir, "wrong.watt"), stages.replace('$"positive"', '$"Positive"'))
+  files.push("stages.watt", "wrong.watt")
+  for (const flags of [[], ["--unfused"]]) {
+    const args = ["expand", "stages.watt", "--json", ...flags]
+    commands.push(args.join(" "))
+    const report = JSON.parse(run(args))
+    native.push(report)
+    writeFileSync(join(dir, "expanded.watt"), report.text)
+    run(["build", "expanded.watt", "-o", "stages.wasm"])
+    const module = new WebAssembly.Module(readFileSync(join(dir, "stages.wasm")))
+    assert.equal(new WebAssembly.Instance(module).exports.main(), 10)
+    assert.match(run(["expand", "wrong.watt", "--json", ...flags], undefined, 2), /unknown pipeline stage/)
+  }
+
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   run(["disk", "create", "qa.disk", ...modules, ...files])
   const disk = join(dir, "qa.disk")
@@ -104,8 +125,10 @@ try {
   assert.deepEqual(output.trimEnd().split("\n").map(line => JSON.parse(line)), native)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", missing, "--json"], undefined, 2), /unknown function/)
+  assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
+    "expand", "wrong.watt", "--json"], undefined, 2), /Invalid i32 pipeline/)
   assert.deepEqual(readFileSync(disk), before)
-  console.log("Macro erasure preserves following lines and C0 diagnostic locations.")
+  console.log("Macro locations, private helpers and pipeline stage bindings verified.")
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
