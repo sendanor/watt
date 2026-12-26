@@ -11,8 +11,8 @@ const modules = ["watt.wasm", "source.wasm", "compiler.wasm"]
 assert.equal(process.argv.length, 5, "Supply the shell, source and compiler modules")
 const dir = mkdtempSync(join(tmpdir(), "watt-quoted-exports-"))
 const read = file => readFileSync(join(dir, file))
-function run(args) {
-  const result = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, timeout: 60000 })
+function run(args, input) {
+  const result = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, input, timeout: 60000 })
   if (result.error) throw result.error
   assert.equal(result.status, 0, `${args.join(" ")}\n${result.stderr}`)
   return result.stdout
@@ -30,16 +30,21 @@ const lines = [
   '  (export "distance" (func $range))',
   "  ;; Independent calibration.",
   '  (func $speed2 (result i32) (i32.const 9))',
-  '  (export "control" (func $speed2)))',
+  '  (export "control" (func $speed2))',
+  "  ;; Measure the radius.",
+  '  (; yö 🚀 ;) (func $"säde" (result i32) (i32.const 11))',
+  '  (export "radius" (func $"s\\c3\\a4\\u{64}e")))',
   "",
 ]
 const source = Buffer.from(lines.join("\r\n"))
-const expected = [["velocity", 5], ["distance", 7], ["control", 9]]
+const missing = Buffer.from(source.toString().replace('$"speed"', '$"speed3"'))
+const expected = [["velocity", 5], ["distance", 7], ["control", 9], ["radius", 11]]
 const guest = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--"]
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   writeFileSync(join(dir, "names.wat"), source)
-  run(["disk", "create", "qa.disk", ...modules, "names.wat"])
+  writeFileSync(join(dir, "missing.wat"), missing)
+  run(["disk", "create", "qa.disk", ...modules, "names.wat", "missing.wat"])
   run(["build", "names.wat", "-o", "native.wasm"])
   run([...guest, "build", "names.wat", "guest.wasm"])
   for (const bytes of [read("native.wasm"), run(["disk", "cat", "qa.disk", "guest.wasm"])]) {
@@ -48,19 +53,32 @@ try {
   }
 
   const before = read("qa.disk")
-  for (const route of [[], guest]) {
-    const query = (...options) => JSON.parse(run([...route, "query", "names.wat", ...options]))
-    const snapshot = query()
+  // Use one real shell session for all queries, including recovery after an invalid source.
+  const commands = ["query names.wat", "query missing.wat", "query names.wat --symbol velocity",
+    "query names.wat --symbol distance"]
+  const native = commands.map(command => JSON.parse(run(command.split(" "))))
+  const output = run(guest.slice(0, -1), [...commands, "exit", ""].join("\n"))
+  const shared = output.toString().trimEnd().split("\n").map(line => JSON.parse(line))
+  for (const [snapshot, invalid, ...selected] of [native, shared]) {
     assert.deepEqual(snapshot.diagnostics, [])
     assert.deepEqual(snapshot.symbols.map(s => s.exports), expected.map(([name]) => [name]))
-    for (const [i, [name]] of expected.entries()) {
+    for (const i of expected.keys()) {
       const symbol = snapshot.symbols[i]
-      const { start, end } = symbol.span
-      assert.equal(source.subarray(start, end).toString(), lines[2 + 3 * i].trim())
-      if (i < 2) assert.deepEqual(query("--symbol", name).symbols, [symbol])
+      const line = 3 + 3 * i
+      const text = lines[line - 1]
+      const prefix = text.slice(0, text.indexOf("(func"))
+      const start = source.indexOf(text) + Buffer.byteLength(prefix)
+      const end = source.indexOf(text) + Buffer.byteLength(text)
+      assert.deepEqual(symbol.span, { line, column: [...prefix].length + 1, start, end })
+      if (i < 2) assert.deepEqual(selected[i].symbols, [symbol])
     }
+    assert.deepEqual(invalid.symbols[0].exports, [])
+    assert.deepEqual(invalid.diagnostics.map(d => d.code), ["INVALID_SOURCE"])
+    const start = missing.indexOf('$"speed3"')
+    assert.deepEqual(invalid.diagnostics[0].span, { line: 4, column: 28, start, end: start + 1 })
   }
   assert.deepEqual(read("names.wat"), source)
+  assert.deepEqual(read("missing.wat"), missing)
   assert.ok(read("qa.disk").equals(before), "query modified the disk")
   console.log("Both query routes resolve standalone exports across quoted identifier spellings.")
 } finally {
