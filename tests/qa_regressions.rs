@@ -1415,3 +1415,32 @@ fn generation_attempt_budget_covers_the_full_case_count_range() {
         assert_eq!(p.read("suite.wasm"), original);
     }
 }
+
+#[test]
+fn inline_test_error_message_uses_original_columns_after_a_macro() {
+    let p = Project::new("inline-test-macro-location");
+    let source = [
+        "(module ;; 🌍",
+        "  (macro $one (result i32) (i32.const 1))",
+        r#"  (func (result i32) ($one)) (func (export "id") (param i32) (result i32) (test (args) (expect 1))"#,
+        "    local.get 0))",
+    ]
+    .join("\r\n");
+    let byte = source.find("(test").unwrap();
+    let column = source[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
+    let message = format!("3:{column}: expected 1 arguments");
+    p.put("entry.watt", &source);
+    let error = p.cli(&["check", "entry.watt"], 2);
+    assert!(error.contains(&message), "{error}");
+    let out = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let diagnostic = &report["diagnostics"][0];
+    assert!(
+        diagnostic["message"].as_str().unwrap().contains(&message),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        diagnostic["span"],
+        serde_json::json!({"line": 3, "column": column, "start": byte, "end": byte + 1})
+    );
+}

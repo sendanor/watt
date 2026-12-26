@@ -111,14 +111,27 @@ pub struct Case {
 
 impl Case {
     pub fn new(name: &str, ordinal: usize, ty: &FuncType, test: Inline) -> Result<Self> {
+        Self::new_with_location(name, ordinal, ty, test, Span::clone)
+    }
+
+    pub(crate) fn new_with_location(
+        name: &str,
+        ordinal: usize,
+        ty: &FuncType,
+        test: Inline,
+        display: impl Fn(&Span) -> Span,
+    ) -> Result<Self> {
         let span = test.span;
+        let location = || display(&span);
         ensure!(
             ty.results().len() == 1,
-            "{span}: tests require exactly one result"
+            "{}: tests require exactly one result",
+            location(),
         );
         ensure!(
             ty.params().len() == test.args.len(),
-            "{span}: expected {} arguments",
+            "{}: expected {} arguments",
+            location(),
             ty.params().len()
         );
         let params = ty
@@ -126,22 +139,22 @@ impl Case {
             .iter()
             .map(Scalar::from_type)
             .collect::<Result<Vec<_>>>()
-            .with_context(|| span.to_string())?;
-        let result = Scalar::from_type(&ty.results()[0]).with_context(|| span.to_string())?;
+            .with_context(|| location().to_string())?;
+        let result = Scalar::from_type(&ty.results()[0]).with_context(|| location().to_string())?;
         let args = params
             .iter()
             .zip(&test.args)
             .map(|(ty, arg)| ty.literal(arg))
             .collect::<Result<Vec<_>>>()
-            .with_context(|| format!("{span}: invalid argument"))?;
+            .with_context(|| format!("{}: invalid argument", location()))?;
         let expect = if let Some(trap) = &test.trap {
-            expected_trap(trap).with_context(|| span.to_string())?;
+            expected_trap(trap).with_context(|| location().to_string())?;
             None
         } else {
             Some(
                 result
                     .literal(&test.expect)
-                    .with_context(|| format!("{span}: invalid expectation"))?,
+                    .with_context(|| format!("{}: invalid expectation", location()))?,
             )
         };
         // Reserve '#' for ordinals and '@' for explicit labels.

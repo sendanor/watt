@@ -832,6 +832,17 @@ impl Linker<'_> {
         };
 
         let local_expansion = original.as_deref().zip(expansion.as_ref());
+        let location = if entry {
+            self.entry_expansion.or(local_expansion)
+        } else {
+            local_expansion
+        };
+        let display = |span: &Span| {
+            location.map_or_else(
+                || span.clone(),
+                |(raw, expansion)| Span::at(raw, expansion.original(span.start), 1),
+            )
+        };
         if let (Some(map), Some((raw, expanded))) = (&mut self.locations, local_expansion) {
             if entry {
                 source::spec::minimum(&raw)?;
@@ -869,15 +880,19 @@ impl Linker<'_> {
                 .with_context(|| {
                     source::expand::Located(
                         test.span.start,
-                        format!("{}: test requires an exported function", test.span),
+                        format!(
+                            "{}: test requires an exported function",
+                            display(&test.span)
+                        ),
                     )
                 })?;
             let ordinal = counts.entry(name).or_insert(0);
             let ty = &types[signatures[test.function as usize] as usize];
             let start = test.span.start;
-            let case = Case::new(name, *ordinal, ty, test).with_context(|| {
-                source::expand::Located(start, format!("invalid inline test for {name:?}"))
-            })?;
+            let case =
+                Case::new_with_location(name, *ordinal, ty, test, display).with_context(|| {
+                    source::expand::Located(start, format!("invalid inline test for {name:?}"))
+                })?;
             cases.push(case);
             *ordinal += 1;
         }
@@ -949,15 +964,7 @@ impl Linker<'_> {
             source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
         {
             if let Some(at) = source::instruction_location(&source.wat, &source.wasm, offset) {
-                let location = if entry {
-                    self.entry_expansion.or(local_expansion)
-                } else {
-                    local_expansion
-                };
-                let span = location.map_or_else(
-                    || Span::at(&source.wat, at, 1),
-                    |(raw, expansion)| Span::at(raw, expansion.original(at), 1),
-                );
+                let span = display(&Span::at(&source.wat, at, 1));
                 // Keep the expanded byte for the existing query and editor map.
                 return Err(source::expand::Located(
                     at,
