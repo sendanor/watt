@@ -3856,7 +3856,7 @@
     (local.set $line (i32.load offset=8 (local.get $node)))
     (call $number (local.get $line))
     (loop $lines
-      (local.set $line (i32.add (local.get $line) (i32.eq (i32.load8_u (local.get $start)) (i32.const 10))))
+      (local.set $line (i32.add (local.get $line) (call $newline_at (local.get $start) (i32.load8_u (local.get $start)))))
       (local.set $start (i32.add (local.get $start) (i32.const 1)))
       (br_if $lines (i32.lt_u (local.get $start) (local.get $endp))))
     (call $put (i32.const 53890))

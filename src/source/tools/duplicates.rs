@@ -416,7 +416,12 @@ impl<'a> Function<'a> {
 }
 
 fn collect(tree: &Tree<'_>, path: &str, module: &Module<'_>, matches: &mut Matches) {
-    let lines: Vec<_> = tree.text.match_indices('\n').map(|(i, _)| i).collect();
+    let lines: Vec<_> = tree
+        .text
+        .match_indices(['\r', '\n'])
+        .filter(|&(i, _)| crate::source::newline_at(tree.text.as_bytes(), i))
+        .map(|(i, _)| i)
+        .collect();
     let line = |offset| 1 + lines.partition_point(|&i| i < offset);
     for (ordinal, f) in tree
         .root
