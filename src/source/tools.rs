@@ -912,6 +912,8 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                 return Ok(u8::from(next != text));
             }
             if write {
+                // Indentation can grow a valid input beyond the reader's limit.
+                ensure!(next.len() <= SOURCE_BYTES, "formatted source exceeds 4 MiB");
                 check(&next)?;
                 edit::save(requested_path, &text, &next)?;
             } else {
