@@ -5130,13 +5130,16 @@
 
   ;; Compare identifiers as tokens. Forward calls use the same table as
   ;; calls inside ordinary functions, including self-recursive references.
-  (func $macro_lookup (param $id i32) (result i32) (local $h i32)
+  (func $macro_lookup (param $id i32) (result i32) (local $h i32) (local $def i32)
     (local.set $h (i32.const 11665408))
     (loop $more
       (if (i32.lt_u (local.get $h) (global.get $helpers))
         (then
           (if (i32.eq (local.get $h) (global.get $pipe_base)) (then (return (i32.const 0))))
-          (if (call $same_name (local.get $id) (i32.add (i32.load (local.get $h)) (i32.const 32)))
+          (local.set $def (i32.add (i32.load (local.get $h)) (i32.const 32)))
+          (if (call $same_name (local.get $id) (local.get $def))
+            (then (return (local.get $h))))
+          (if (call $same_identifier (local.get $id) (local.get $def))
             (then (return (local.get $h))))
           (local.set $h (call $next (local.get $h)))
           (br $more))))

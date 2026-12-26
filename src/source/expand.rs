@@ -1,6 +1,6 @@
 //! Deterministic source transformations. A macro is lowered to a private
 //! function, giving it a fresh local namespace and Wasm's argument order.
-use super::{lex, newline_at, same_identifier, tree, Form, Span, TokenKind};
+use super::{identifier_key, lex, newline_at, same_identifier, tree, Form, Span, TokenKind};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -87,6 +87,17 @@ fn fresh(src: &str, quoted: &BTreeSet<Cow<'_, str>>, index: usize) -> String {
         name.push('_');
     }
     name
+}
+
+// Keep exact lookup for legacy names that lack a decoded WAT identifier.
+// Those raw spellings and decoded identifiers occupy distinct namespaces here.
+fn macro_identifier(raw: &str) -> Option<std::result::Result<Cow<'_, str>, &str>> {
+    let name = raw.strip_prefix('$')?;
+    Some(if name.starts_with('"') {
+        identifier_key(raw).ok_or(raw)
+    } else {
+        Ok(Cow::Borrowed(name))
+    })
 }
 
 fn pure(f: &Form<'_>) -> bool {
@@ -240,8 +251,9 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
             "expected a private macro"
         );
         let name = fresh(src, &quoted, helpers.len());
+        let binding = macro_identifier(id.text).context("expected a macro name")?;
         ensure!(
-            defs.insert(id.text, (name.clone(), def)).is_none(),
+            defs.insert(binding, (name.clone(), def)).is_none(),
             Located(id.start, format!("duplicate macro near byte {}", id.start))
         );
         let range = def.span(src);
@@ -275,7 +287,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         let mut calls = Vec::new();
         let shift = helper.len() as isize - definition.end as isize;
         while let Some(node) = stack.pop() {
-            if let Some((name, _)) = defs.get(node.head()) {
+            if let Some((name, _)) = macro_identifier(node.head()).and_then(|key| defs.get(&key)) {
                 let call = &node.children[0];
                 let start = call.start.saturating_add_signed(shift);
                 calls.push((start..start + call.text.len(), name));
@@ -314,7 +326,8 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 replacement: format!("(call {name})"),
             });
         } else {
-            if let Some((name, def)) = defs.get(node.head()) {
+            if let Some((name, def)) = macro_identifier(node.head()).and_then(|key| defs.get(&key))
+            {
                 changes.push(Change {
                     site: node.children[0].span(src),
                     definition: def.span(src),
