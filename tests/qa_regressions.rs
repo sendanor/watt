@@ -2467,6 +2467,67 @@ fn suite_extraction_renders_binding_errors_on_one_line() {
 }
 
 #[test]
+fn running_a_merged_suite_keeps_signature_mismatches_on_one_line() {
+    let p = Project::new("external-signature-line");
+    let args = [
+        "test",
+        "main.watt",
+        "--suite",
+        "suite.watt",
+        "--report",
+        "out.json",
+    ];
+    for (name, decoded, printed) in [
+        ("net", "net", "net"),
+        (
+            r"net\0aPASS forged (1)\0d\e2\80\a8Å",
+            "net\nPASS forged (1)\r\u{2028}Å",
+            r"net\nPASS forged (1)\r\u{2028}Å",
+        ),
+    ] {
+        p.put(
+            "main.watt",
+            &format!(
+                r#"(module (func (export "{name}") (result i32)
+          (test $in (args) (expect 1)) i32.const 1))"#
+            ),
+        );
+        let external = format!(
+            r#"(interface $API (func $"{name}" (result i32)))
+          (test-suite $T (target $API) (test $"{name}" $ext (args) (expect 1)))"#
+        );
+        p.put("suite.watt", &external);
+        let log = p.cli(&args, 0);
+        let passes = log
+            .lines()
+            .filter(|line| line.starts_with("PASS "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            passes,
+            [
+                format!("PASS test_{printed}@in (1)"),
+                format!("PASS test_{printed}@ext (1)")
+            ]
+        );
+        let bytes = p.read("out.json");
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for i in [0usize, 1] {
+            assert_eq!(report["tests"][i]["target"], decoded);
+        }
+
+        // The merge compares two source signatures before the runner binds imports.
+        p.put("suite.watt", &external.replace("result i32", "result i64"));
+        let err = p.cli(&args, 2);
+        assert_eq!(
+            err.lines().next().unwrap(),
+            format!("error: external signature mismatch for {printed}")
+        );
+        assert!(!err.lines().any(|line| line.starts_with("PASS ")), "{err}");
+        assert_eq!(p.read("out.json"), bytes);
+    }
+}
+
+#[test]
 fn flat_block_parameters_do_not_change_contract_inputs() {
     let p = Project::new("flat-contract-arity");
     let source = r#"(module
