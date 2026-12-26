@@ -873,29 +873,54 @@
     (global.set $comments (call $next (local.get $p)))
     (i32.store offset=12 (global.get $pending) (global.get $comments)))
 
-  ;; Decode a single hexadecimal digit in an exported WAT string.
-  (func $hex (param $c i32) (result i32)
+  ;; Return the value of a hexadecimal digit or -1.
+  (func $hex_value (param $c i32) (result i32)
     (if (i32.lt_u (i32.sub (local.get $c) (i32.const 48)) (i32.const 10))
       (then (return (i32.sub (local.get $c) (i32.const 48)))))
     (local.set $c (i32.sub (i32.or (local.get $c) (i32.const 32)) (i32.const 97)))
-    (call $reject (i32.ge_u (local.get $c) (i32.const 6)) (i32.const 4500))
-    (i32.add (local.get $c) (i32.const 10)))
+    (select (i32.add (local.get $c) (i32.const 10)) (i32.const -1) (i32.lt_u (local.get $c) (i32.const 6))))
 
-  ;; A Unicode escape always occupies more source bytes than its encoding.
-  (func $unicode (param $p i32) (result i32)
+  ;; Require a hexadecimal digit in the JSON reader.
+  (func $hex (param $c i32) (result i32)
+    (local.set $c (call $hex_value (local.get $c)))
+    (call $reject (i32.lt_s (local.get $c) (i32.const 0)) (i32.const 4500))
+    local.get $c)
+
+  ;; Consume a WAT Unicode escape starting at 'u'. Stay inside the token
+  ;; so a bad identifier can be ignored without discarding its snapshot.
+  (func $unicode_value (param $stop i32) (result i32)
     (local $cp i32) (local $c i32) (local $digit i32)
-    (drop (call $take))
-    (call $reject (i32.ne (call $take) (i32.const 123)) (i32.const 4500))
-    (block $done
-      (loop $hexes
-        (local.set $c (call $take))
-        (br_if $done (i32.eq (local.get $c) (i32.const 125)))
-        (if (i32.eq (local.get $c) (i32.const 95))
-          (then (call $reject (i32.eqz (local.get $digit)) (i32.const 4500)) (local.set $digit (i32.const 0)) (br $hexes)))
-        (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 4)) (call $hex (local.get $c))))
-        (call $reject (i32.gt_u (local.get $cp) (i32.const 0x10ffff)) (i32.const 4500))
-        (local.set $digit (i32.const 1)) (br $hexes)))
-    (call $reject (i32.eqz (local.get $digit)) (i32.const 4500))
+    (if (i32.ge_u (i32.add (global.get $cursor) (i32.const 1)) (local.get $stop))
+      (then (return (i32.const -1))))
+    (if (i32.ne (i32.load8_u offset=1 (global.get $cursor)) (i32.const 123))
+      (then (return (i32.const -1))))
+    (global.set $cursor (i32.add (global.get $cursor) (i32.const 2)))
+    (loop $hexes
+      (if (i32.ge_u (global.get $cursor) (local.get $stop))
+        (then (return (i32.const -1))))
+      (local.set $c (call $peek))
+      (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+      (if (i32.eq (local.get $c) (i32.const 125))
+        (then (return (select (local.get $cp) (i32.const -1)
+              (i32.and (local.get $digit)
+                (i32.ge_u (i32.sub (local.get $cp) (i32.const 0xd800)) (i32.const 2048)))))))
+      (if (i32.eq (local.get $c) (i32.const 95))
+        (then
+          (if (i32.eqz (local.get $digit)) (then (return (i32.const -1))))
+          (local.set $digit (i32.const 0))
+          (br $hexes)))
+      (local.set $c (call $hex_value (local.get $c)))
+      (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const -1))))
+      (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 4)) (local.get $c)))
+      (if (i32.gt_u (local.get $cp) (i32.const 0x10ffff)) (then (return (i32.const -1))))
+      (local.set $digit (i32.const 1))
+      (br $hexes))
+    unreachable)
+
+  ;; The review scanner diagnoses malformed Unicode escapes immediately.
+  (func $unicode (param $p i32) (result i32) (local $cp i32)
+    (local.set $cp (call $unicode_value (global.get $end)))
+    (call $reject (i32.lt_s (local.get $cp) (i32.const 0)) (i32.const 4500))
     (call $encode_scalar (local.get $p) (local.get $cp)))
 
   ;; Both WAT and JSON escape readers supply a checked code point.
@@ -914,36 +939,73 @@
     (i32.store8 (local.get $p) (i32.or (local.get $cp) (i32.shl (i32.const -1) (i32.sub (i32.const 7) (local.get $n)))))
     (i32.add (local.get $n) (i32.const 1)))
 
-  ;; Decode a named escape or a pair of hex digits into one byte.
-  (func $escape (result i32) (local $c i32)
-    (local.set $c (call $take))
+  ;; Decode a named escape or two hex digits without reading beyond the token.
+  (func $escape_value (param $stop i32) (result i32) (local $c i32) (local $lo i32)
+    (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then (return (i32.const -1))))
+    (local.set $c (call $peek))
+    (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
     (if (i32.eq (local.get $c) (i32.const 110)) (then (return (i32.const 10))))
     (if (i32.eq (local.get $c) (i32.const 114)) (then (return (i32.const 13))))
     (if (i32.eq (local.get $c) (i32.const 116)) (then (return (i32.const 9))))
     (if (i32.eq (local.get $c) (i32.const 39)) (then (return (local.get $c))))
     (if (i32.eq (local.get $c) (i32.const 34)) (then (return (local.get $c))))
     (if (i32.eq (local.get $c) (i32.const 92)) (then (return (local.get $c))))
-    (i32.add (i32.mul (call $hex (local.get $c)) (i32.const 16)) (call $hex (call $take))))
+    (local.set $c (call $hex_value (local.get $c)))
+    (if (i32.or (i32.lt_s (local.get $c) (i32.const 0)) (i32.ge_u (global.get $cursor) (local.get $stop)))
+      (then (return (i32.const -1))))
+    (local.set $lo (call $hex_value (call $peek)))
+    (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+    (select (i32.add (i32.shl (local.get $c) (i32.const 4)) (local.get $lo))
+      (i32.const -1) (i32.ge_s (local.get $lo) (i32.const 0))))
+
+  ;; The review scanner diagnoses malformed byte escapes immediately.
+  (func $escape (result i32) (local $c i32)
+    (local.set $c (call $escape_value (global.get $end)))
+    (call $reject (i32.lt_s (local.get $c) (i32.const 0)) (i32.const 4500))
+    local.get $c)
+
+  ;; Decode a complete WAT string into scratch space. An incomplete or
+  ;; malformed token returns -1 rather than stopping a checked query.
+  (func $decode_string (param $start i32) (param $stop i32) (param $out i32) (result i32)
+    (local $c i32) (local $size i32)
+    (if (i32.ge_u (local.get $start) (local.get $stop)) (then (return (i32.const -1))))
+    (if (i32.ne (i32.load8_u (local.get $start)) (i32.const 34)) (then (return (i32.const -1))))
+    (global.set $cursor (i32.add (local.get $start) (i32.const 1)))
+    (loop $more
+      (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then (return (i32.const -1))))
+      (local.set $c (call $peek))
+      (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+      (if (i32.eq (local.get $c) (i32.const 34))
+        (then (return (select (local.get $size) (i32.const -1)
+              (i32.eq (global.get $cursor) (local.get $stop))))))
+      (if (i32.or (i32.lt_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 127)))
+        (then (return (i32.const -1))))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then
+          (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then (return (i32.const -1))))
+          (if (i32.eq (call $peek) (i32.const 117))
+            (then
+              (local.set $c (call $unicode_value (local.get $stop)))
+              (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const -1))))
+              (local.set $size (i32.add (local.get $size)
+                  (call $encode_scalar (i32.add (local.get $out) (local.get $size)) (local.get $c))))
+              (br $more)))
+          (local.set $c (call $escape_value (local.get $stop)))
+          (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const -1))))))
+      (i32.store8 (i32.add (local.get $out) (local.get $size)) (local.get $c))
+      (local.set $size (i32.add (local.get $size) (i32.const 1)))
+      (br $more))
+    unreachable)
 
   ;; The syntax tree retains raw spellings. Decode an anonymous export
   ;; into the names arena so its source span and other consumers stay valid.
-  (func $export_name (param $str i32) (local $c i32)
-    (call $reject (i32.ne (call $initial (local.get $str)) (i32.const 34)) (i32.const 4500))
-    (call $reject (i32.gt_u (i32.add (global.get $names) (i32.load offset=4 (local.get $str))) (i32.const 10616832)) (i32.const 4450))
-    (global.set $cursor (i32.add (i32.load (local.get $str)) (i32.const 1)))
-    (loop $more
-      (local.set $c (call $take))
-      (if (i32.eq (local.get $c) (i32.const 34)) (then (return)))
-      (if (i32.eq (local.get $c) (i32.const 92))
-        (then
-          (if (i32.eq (call $peek) (i32.const 117))
-            (then
-              (global.set $names (i32.add (global.get $names) (call $unicode (global.get $names))))
-              (br $more)))
-          (local.set $c (call $escape))))
-      (i32.store8 (global.get $names) (local.get $c))
-      (global.set $names (i32.add (global.get $names) (i32.const 1)))
-      (br $more)))
+  (func $export_name (param $str i32) (local $p i32) (local $n i32)
+    (local.set $p (i32.load (local.get $str)))
+    (local.set $n (i32.load offset=4 (local.get $str)))
+    (call $reject (i32.gt_u (i32.add (global.get $names) (local.get $n)) (i32.const 10616832)) (i32.const 4450))
+    (local.set $n (call $decode_string (local.get $p) (i32.add (local.get $p) (local.get $n)) (global.get $names)))
+    (call $reject (i32.lt_s (local.get $n) (i32.const 0)) (i32.const 4500))
+    (global.set $names (i32.add (global.get $names) (local.get $n))))
 
   ;; A symbol stores its name slice, top form, function, display index,
   ;; first export and hash link. Reserve named functions before assigning
@@ -1911,7 +1973,73 @@
       (else (call $select_name (local.get $saved) (local.get $n))))
     (global.set $names (local.get $saved)))
 
-  ;; Match standalone exports by raw function identifier or Wasm index.
+  ;; Check an ASCII character in the unquoted WAT identifier alphabet.
+  (func $id_char (param $c i32) (result i32)
+    (if (i32.or (i32.lt_u (i32.sub (local.get $c) (i32.const 48)) (i32.const 10))
+        (i32.lt_u (i32.sub (i32.or (local.get $c) (i32.const 32)) (i32.const 97)) (i32.const 26)))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.le_u (i32.sub (local.get $c) (i32.const 35)) (i32.const 4))
+        (i32.le_u (i32.sub (local.get $c) (i32.const 60)) (i32.const 4)))
+      (then (return (i32.const 1))))
+    (if (i32.or (i32.le_u (i32.sub (local.get $c) (i32.const 42)) (i32.const 1))
+        (i32.or (i32.le_u (i32.sub (local.get $c) (i32.const 45)) (i32.const 2))
+          (i32.le_u (i32.sub (local.get $c) (i32.const 94)) (i32.const 2))))
+      (then (return (i32.const 1))))
+    (i32.or (i32.or (i32.eq (local.get $c) (i32.const 33)) (i32.eq (local.get $c) (i32.const 58)))
+      (i32.or (i32.eq (local.get $c) (i32.const 92))
+        (i32.or (i32.eq (local.get $c) (i32.const 124)) (i32.eq (local.get $c) (i32.const 126))))))
+
+  ;; Inspect the identifier without replacing its source token. Decode
+  ;; quoted bytes into the unused end of the names arena.
+  (func $identifier_bytes (param $id i32) (param $scratch i32) (result i32 i32)
+    (local $p i32) (local $endp i32) (local $n i32)
+    (local.set $p (i32.load (local.get $id)))
+    (local.set $n (i32.load offset=4 (local.get $id)))
+    (if (i32.or (i32.lt_u (local.get $n) (i32.const 2)) (i32.ne (i32.load8_u (local.get $p)) (i32.const 36)))
+      (then (return (i32.const 0) (i32.const 0))))
+    (local.set $endp (i32.add (local.get $p) (local.get $n)))
+    (local.set $p (i32.add (local.get $p) (i32.const 1)))
+    (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 34))
+      (then
+        (call $reject (i32.gt_u (i32.add (local.get $scratch) (i32.sub (local.get $endp) (local.get $p)))
+            (i32.const 10616832)) (i32.const 4450))
+        (local.set $n (call $decode_string (local.get $p) (local.get $endp) (local.get $scratch)))
+        (if (i32.le_s (local.get $n) (i32.const 0)) (then (return (i32.const 0) (i32.const 0))))
+        (if (i32.eqz (call $valid_utf8 (local.get $scratch) (i32.add (local.get $scratch) (local.get $n))))
+          (then (return (i32.const 0) (i32.const 0))))
+        (return (local.get $scratch) (local.get $n))))
+    (local.set $n (local.get $p))
+    (loop $plain
+      (if (i32.eqz (call $id_char (i32.load8_u (local.get $n))))
+        (then (return (i32.const 0) (i32.const 0))))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $plain (i32.lt_u (local.get $n) (local.get $endp))))
+    (local.get $p)
+    (i32.sub (local.get $endp) (local.get $p)))
+
+  ;; Compare decoded binding names while keeping the lexical spelling and
+  ;; original source positions in the symbol and field reports.
+  (func $same_identifier (param $a i32) (param $b i32) (result i32)
+    (local $saved i32) (local $p i32) (local $n i32) (local $q i32) (local $m i32)
+    (if (i32.or (i32.ne (call $initial (local.get $a)) (i32.const 36))
+        (i32.ne (call $initial (local.get $b)) (i32.const 36)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or (i32.eq (i32.load8_u offset=1 (i32.load (local.get $a))) (i32.const 34))
+          (i32.eq (i32.load8_u offset=1 (i32.load (local.get $b))) (i32.const 34))))
+      (then (return (call $same_name (local.get $a) (local.get $b)))))
+    (local.set $saved (global.get $cursor))
+    (call $identifier_bytes (local.get $a) (global.get $names))
+    local.set $n
+    local.set $p
+    (call $identifier_bytes (local.get $b) (i32.add (global.get $names)
+        (select (local.get $n) (i32.const 0) (i32.eq (local.get $p) (global.get $names)))))
+    local.set $m
+    local.set $q
+    (global.set $cursor (local.get $saved))
+    (if (i32.or (i32.eqz (local.get $n)) (i32.ne (local.get $n) (local.get $m))) (then (return (i32.const 0))))
+    (call $equal (local.get $p) (local.get $q) (local.get $n)))
+
+  ;; Match standalone exports by function identifier or Wasm index.
   (func $exports (param $f i32) (param $emit i32) (local $p i32) (local $ref i32) (local $id i32)
     (global.set $fields (i32.const 0))
     (local.set $p (call $next (local.get $f)))
@@ -1934,9 +2062,10 @@
         (local.set $id (i32.add (local.get $f) (i32.const 32)))
         (if (i32.eq (call $initial (local.get $ref)) (i32.const 36))
           (then
-            (if (i32.and (i32.lt_u (local.get $id) (call $after (local.get $f)))
-                (call $same_name (local.get $id) (local.get $ref)))
-              (then (call $json_export (i32.add (local.get $p) (i32.const 32)) (local.get $emit)))))
+            (if (i32.lt_u (local.get $id) (call $after (local.get $f)))
+              (then
+                (if (call $same_identifier (local.get $id) (local.get $ref))
+                  (then (call $json_export (i32.add (local.get $p) (i32.const 32)) (local.get $emit)))))))
           (else
             (if (i32.eq (call $index (local.get $ref)) (i32.load offset=16 (global.get $symbol)))
               (then (call $json_export (i32.add (local.get $p) (i32.const 32)) (local.get $emit))))))
@@ -2909,28 +3038,38 @@
     (call $reject (i32.ne (call $skip_space (i32.add (local.get $p) (i32.const 1)) (local.get $end)) (local.get $end)) (i32.const 57200))
     (global.set $minimum (local.get $n)))
 
-  ;; Test strings are raw syntax. An import path, by contrast, must
-  ;; decode to a UTF-8 string even when written with byte escapes.
-  (func $utf8 (param $p i32) (param $end i32) (local $c i32) (local $n i32) (local $b i32)
+  ;; Check UTF-8 after decoding byte escapes, without reporting an error
+  ;; when called for an unresolved identifier in a diagnostic snapshot.
+  (func $valid_utf8 (param $p i32) (param $end i32) (result i32) (local $c i32) (local $n i32) (local $b i32)
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
         (local.set $c (i32.load8_u (local.get $p)))
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br_if $more (i32.lt_u (local.get $c) (i32.const 128)))
-        (call $reject (i32.gt_u (i32.sub (local.get $c) (i32.const 194)) (i32.const 50)) (i32.const 4500))
+        (if (i32.gt_u (i32.sub (local.get $c) (i32.const 194)) (i32.const 50))
+          (then (return (i32.const 0))))
         (local.set $n (i32.add (i32.const 1) (i32.add (i32.ge_u (local.get $c) (i32.const 224)) (i32.ge_u (local.get $c) (i32.const 240)))))
-        (call $reject (i32.gt_u (i32.add (local.get $p) (local.get $n)) (local.get $end)) (i32.const 4500))
+        (if (i32.gt_u (i32.add (local.get $p) (local.get $n)) (local.get $end))
+          (then (return (i32.const 0))))
         (local.set $b (i32.load8_u (local.get $p)))
-        (call $reject (i32.or (i32.and (i32.eq (local.get $c) (i32.const 224)) (i32.lt_u (local.get $b) (i32.const 160)))
-            (i32.and (i32.eq (local.get $c) (i32.const 237)) (i32.ge_u (local.get $b) (i32.const 160)))) (i32.const 4500))
-        (call $reject (i32.or (i32.and (i32.eq (local.get $c) (i32.const 240)) (i32.lt_u (local.get $b) (i32.const 144)))
-            (i32.and (i32.eq (local.get $c) (i32.const 244)) (i32.ge_u (local.get $b) (i32.const 144)))) (i32.const 4500))
+        (if (i32.or (i32.and (i32.eq (local.get $c) (i32.const 224)) (i32.lt_u (local.get $b) (i32.const 160)))
+            (i32.and (i32.eq (local.get $c) (i32.const 237)) (i32.ge_u (local.get $b) (i32.const 160))))
+          (then (return (i32.const 0))))
+        (if (i32.or (i32.and (i32.eq (local.get $c) (i32.const 240)) (i32.lt_u (local.get $b) (i32.const 144)))
+            (i32.and (i32.eq (local.get $c) (i32.const 244)) (i32.ge_u (local.get $b) (i32.const 144))))
+          (then (return (i32.const 0))))
         (loop $tail
-          (call $reject (i32.ne (i32.and (i32.load8_u (local.get $p)) (i32.const 192)) (i32.const 128)) (i32.const 4500))
+          (if (i32.ne (i32.and (i32.load8_u (local.get $p)) (i32.const 192)) (i32.const 128))
+            (then (return (i32.const 0))))
           (local.set $p (i32.add (local.get $p) (i32.const 1)))
           (br_if $tail (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
-        (br $more))))
+        (br $more)))
+    i32.const 1)
+
+  ;; Source text and decoded import paths require valid UTF-8.
+  (func $utf8 (param $p i32) (param $end i32)
+    (call $reject (i32.eqz (call $valid_utf8 (local.get $p) (local.get $end))) (i32.const 4500)))
 
   ;; Decode just the import string. Never open or compile the dependency.
   (func $dependency (param $p i32) (local $saved i32) (local $id i32)

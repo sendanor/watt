@@ -225,15 +225,13 @@ impl<'a> Tree<'a> {
                         .string()?,
                 );
             }
-            // TODO(query): Match decoded identifiers here and in source.watt's
-            // $exports so that $speed and $"speed" bind the same export.
-            // Preserve the original spelling and spans for source edits.
             for alias in self.root.children.iter().filter(|f| f.head() == "export") {
                 if let [_, name, target] = alias.children.as_slice() {
                     if target.head() == "func"
                         && target.children.get(1).is_some_and(|id| {
                             index.is_some_and(|i| {
-                                id.text == func.identifier() || super::index(id.text) == Some(i)
+                                same_identifier(id.text, func.identifier())
+                                    || super::index(id.text) == Some(i)
                             })
                         })
                     {
@@ -315,6 +313,23 @@ impl<'a> Tree<'a> {
         doc::tasks(self, &mut view);
         Ok(view)
     }
+}
+
+// Compare the binding without losing the source spelling used for field IDs
+// and edits. The WAT lexer defines which escapes form an identifier.
+fn same_identifier(a: &str, b: &str) -> bool {
+    if !a.starts_with("$\"") && !b.starts_with("$\"") {
+        return a == b;
+    }
+    fn decode(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+        let mut end = 0;
+        let token = wast::lexer::Lexer::new(text).parse(&mut end).ok()??;
+        if token.kind != TokenKind::Id || end != text.len() {
+            return None;
+        }
+        token.id(text).ok()
+    }
+    decode(a).zip(decode(b)).is_some_and(|(a, b)| a == b)
 }
 
 impl Form<'_> {

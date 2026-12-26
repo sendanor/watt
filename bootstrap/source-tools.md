@@ -154,6 +154,11 @@ cp examples/source/main.wat target/main.wat
 
 In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
 
+A standalone function export resolves the identifier after WAT string
+escapes are decoded. For example, `(export "velocity" (func $"speed"))`
+belongs to `$speed`. The query still uses the original source for symbol
+spelling, field IDs and byte spans.
+
 ### Inspect a record layout
 
 Use `query FILE --type NAME` in the native CLI, WATTLE or Studio to inspect a
