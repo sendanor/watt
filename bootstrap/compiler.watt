@@ -1923,6 +1923,14 @@
     (call $finish (call $control (local.get $t) (i32.const 2) (call $next (local.get $p)) (i32.const 1)))
     (global.set $objects (i32.sub (global.get $objects) (i32.const 1))))
 
+  ;; A folded operand can branch or return before the operation runs.
+  ;; Emit the line hit after its operands, just as for a Wasm load or store.
+  ;; @returns {i32} Next flat instruction, or zero at the end of a folded form.
+  (func $typed-operands (param $t i32) (param $p i32) (param $folded i32) (result i32)
+    (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+    (call $probe (local.get $t))
+    local.get $p)
+
   ;; Emit a checked object address for a literal or dynamic offset.
   (func $address (param $t i32) (param $name i32) (param $dynamic i32) (param $p i32) (param $folded i32) (result i32)
     (local $i i32) (local $slot i32) (local $offset i32) (local $base i32) (local $max i32)
@@ -1942,7 +1950,7 @@
               (then
                 (local.set $offset (i32.wrap_i64 (call $integer (call $one (local.get $p)) (i32.const 0) (i32.const 0))))
                 (call $check (i32.le_u (local.get $offset) (local.get $max)) (i32.const 6460) (local.get $p))))))
-        (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+        (local.set $p (call $typed-operands (local.get $t) (local.get $p) (local.get $folded)))
         (call $pop (i32.const 127) (local.get $name))
         ;; Unsigned check before addition. The private scratch local
         ;; captures the offset once, even if its producer has side effects.
@@ -1955,6 +1963,7 @@
       (else
         (local.set $offset (call $nat (local.get $p)))
         (call $check (i32.le_u (local.get $offset) (local.get $max)) (i32.const 6460) (local.get $p))
+        (call $probe (local.get $t))
         (call $constant (local.get $t) (i32.add (local.get $base) (local.get $offset)))
         (local.set $p (call $next (local.get $p)))))
     (call $push (local.get $t) (i32.load offset=4 (call $slot (i32.const 13710000) (local.get $i))))
@@ -2123,16 +2132,22 @@
     (local.set $arg (call $next (local.get $t)))
     (local.set $p (call $next (local.get $arg)))
     (if (i32.ge_u (local.get $op) (i32.const 223))
-      (then (return (call $value-op (local.get $t) (call $value-index (local.get $arg)) (local.get $p) (local.get $op)))))
+      (then
+        (call $probe (local.get $t))
+        (return (call $value-op (local.get $t) (call $value-index (local.get $arg)) (local.get $p) (local.get $op)))))
     (if (i32.eq (local.get $op) (i32.const 220))
-      (then (call $require (local.get $folded) (local.get $t)) (call $object (local.get $t) (local.get $arg)) (return (i32.const 0))))
+      (then
+        (call $require (local.get $folded) (local.get $t))
+        (call $probe (local.get $t))
+        (call $object (local.get $t) (local.get $arg))
+        (return (i32.const 0))))
     (if (i32.ge_u (local.get $op) (i32.const 221))
       (then (return (call $address (local.get $t) (local.get $arg) (i32.eq (local.get $op) (i32.const 222)) (local.get $p) (local.get $folded)))))
     (if (i32.lt_u (local.get $op) (i32.const 214))
       (then
         (local.set $ty (call $type (local.get $arg)))
         (call $require (i32.lt_u (local.get $ty) (i32.const 124)) (local.get $arg))
-        (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+        (local.set $p (call $typed-operands (local.get $t) (local.get $p) (local.get $folded)))
         (if (i32.eq (local.get $op) (i32.const 212))
           (then (call $pop (call $rep (local.get $ty)) (local.get $t)) (call $push (local.get $t) (local.get $ty)))
           (else (call $pop (local.get $ty) (local.get $t)) (call $push (local.get $t) (call $rep (local.get $ty)))))
@@ -2145,9 +2160,10 @@
         (local.set $p (call $next (local.get $p)))))
     (if (i32.le_u (local.get $op) (i32.const 216))
       (then
+        (call $probe (local.get $t))
         (call $constant (local.get $t) (call $layout-value (local.get $op) (local.get $d) (local.get $f)))
         (call $push (local.get $t) (i32.const 127)) (return (local.get $p))))
-    (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
+    (local.set $p (call $typed-operands (local.get $t) (local.get $p) (local.get $folded)))
     (if (i32.eq (local.get $op) (i32.const 219))
       (then (call $pop (local.get $ty) (local.get $t)) (call $push (local.get $t) (i32.or (local.get $ty) (i32.const 128))))
       (else (call $access (local.get $ty) (local.get $f) (i32.eq (local.get $op) (i32.const 218)) (local.get $t))))
@@ -3038,7 +3054,6 @@
             (call $require (local.get $folded) (local.get $t))
             (call $function-assert (i32.sub (local.get $t) (i32.const 16)))
             (return (i32.const 0))))
-        (call $probe (local.get $t))
         (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
     ;; A source library cannot address the entry's imported state by index.
     (if (global.get $owner)

@@ -98,6 +98,32 @@ try {
   })
   assert.equal(reports[0].implementation_sha256, reports[1].implementation_sha256)
 
+  // Give the address, store and value separate lines. The early return
+  // skips the store, even though its first operand has already run.
+  for (const [file, body, missing] of [
+    ["store.watt", [
+      "      (record.set $Cell $value",
+      "        (object.at $p 0)",
+      "        (return (i32.const 7))) (i32.const 88)))",
+    ], [8]],
+    ["address.watt", [
+      "      (record.get $Cell $value",
+      "        (object.addr $p",
+      "          (return (i32.const 7))))))",
+    ], [8, 9]],
+  ]) {
+    writeFileSync(join(dir, file), moduleText([
+      "    (test (args) (expect 7))",
+      "    (with-object $p $Cell 0 4 (result i32)",
+      ...body,
+      ")",
+    ]))
+    run(["test", file, "--report", file + ".json"], 1)
+    const report = JSON.parse(read(file + ".json"))
+    assert.deepEqual(report.run.failures, [])
+    assert.deepEqual(report.run.coverage.missing, missing, file)
+  }
+
   run(["disk", "create", "qa.disk", ...modules, "both.wat", "typed.watt", "field.watt", "reached.watt"], 0)
   const before = read("qa.disk")
   // The ordinary shell stops at the first failure, so run the passing control first.
