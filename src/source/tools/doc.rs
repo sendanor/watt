@@ -190,7 +190,18 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
         ensure!(matches.next().is_none(), "ambiguous symbol");
         let name = &target.name;
         ensure!(
-            sym.params == target.params && sym.results == target.results,
+            sym.params.len() == target.params.len()
+                && sym
+                    .params
+                    .iter()
+                    .zip(&target.params)
+                    .all(|((a, ty), (b, actual))| {
+                        ty == actual
+                            && (a == b
+                                || ((a.starts_with('"') || b.starts_with('"'))
+                                    && same_identifier(&format!("${a}"), &format!("${b}"))))
+                    })
+                && sym.results == target.results,
             "external signature mismatch for {name}"
         );
         for mut field in sym.fields.into_iter().filter(|f| f.kind == "doc") {
