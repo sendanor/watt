@@ -49,6 +49,9 @@ impl Scope {
         for (path, data) in files {
             disk.insert(&path, data)?;
         }
+        // TODO(portability): Use the private compiler check mode for editor
+        // diagnostics on standalone suites. A production build rejects the
+        // interface before a test can be checked. See check-suite-editor.mjs.
         let args = [
             "build".into(),
             self.path.clone(),
