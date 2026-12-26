@@ -1,11 +1,21 @@
 //! Shared parsing of standalone suites and source acceptance policies.
-use super::{
-    contract, expand::Located, identifier_key, lex, same_identifier, Form, Span, TokenKind,
-};
+use super::{contract, identifier_key, lex, same_identifier, Form, Span, TokenKind};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use wasmparser::{FuncType, Parser, Payload};
+
+// Coverage comments are checked on the original text, before macro lowering.
+#[derive(Debug)]
+pub(super) struct CoverageError(pub Span, &'static str);
+
+impl std::error::Error for CoverageError {}
+
+impl std::fmt::Display for CoverageError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}: {}", self.0, self.1)
+    }
+}
 
 pub fn minimum(text: &str) -> Result<Option<u8>> {
     let mut value = None;
@@ -22,7 +32,7 @@ pub fn minimum(text: &str) -> Result<Option<u8>> {
                 continue;
             }
             let span = Span::at(text, t.offset, raw.len());
-            let located = |message| Located(span.start, format!("{span}: {message}"));
+            let located = |message| CoverageError(span.clone(), message);
             ensure!(
                 super::line_prefix(text, t.offset).1.trim().is_empty(),
                 located("coverage requires a standalone comment")

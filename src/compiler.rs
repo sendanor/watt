@@ -365,9 +365,9 @@ fn prepare_snapshot(
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
 pub fn isolated(raw: &str) -> Result<()> {
+    source::spec::minimum(raw)?;
     let expansion = source::expand::lower(raw, true)?;
     let text = &expansion.text;
-    source::spec::minimum(text)?;
     let (paths, cases) = source::dependencies(text)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
