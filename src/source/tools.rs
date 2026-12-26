@@ -7,7 +7,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
 use std::path::Path;
-use std::{fs, io};
+use std::{
+    fs,
+    io::{self, Read},
+};
 
 mod doc;
 mod duplicates;
@@ -16,6 +19,8 @@ mod hints;
 mod positions;
 mod server;
 mod tool;
+
+const SOURCE_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Serialize)]
 struct Diagnostic {
@@ -99,7 +104,7 @@ struct Tree<'a> {
 
 impl<'a> Tree<'a> {
     fn parse(text: &'a str) -> Result<Self> {
-        ensure!(text.len() <= 4 << 20, "source exceeds 4 MiB");
+        ensure!(text.len() <= SOURCE_BYTES, "source exceeds 4 MiB");
         let tokens = lex(text)?;
         let root = if super::spec::is_suite(text)? {
             let [interface, _] = super::spec::declarations(text)?;
@@ -588,6 +593,25 @@ struct ReportOptions {
     source_only: bool,
 }
 
+fn read_saved_source(path: &Path) -> Result<String> {
+    let read = || format!("read {}", path.display());
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .with_context(read)?
+        .take(SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(read)?;
+    ensure!(bytes.len() <= SOURCE_BYTES, "source exceeds 4 MiB");
+    String::from_utf8(bytes)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
+        .with_context(read)
+}
+
 impl ReportOptions {
     fn run(&self, file: &str) -> Result<u8> {
         let path = Path::new(file);
@@ -598,7 +622,7 @@ impl ReportOptions {
             .map(|_| scoped_source_path(path, root, false))
             .transpose()?;
         let path = scoped.as_deref().unwrap_or(path);
-        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let text = read_saved_source(path)?;
         let json = self.format == "json";
         if self.source_only {
             return host::inspect_source(file, &text, self.strict, self.style, json);
@@ -836,17 +860,18 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let path = scoped_path.as_deref().unwrap_or(path);
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
     let text = if stdin {
-        use io::Read;
         // Match the source guest's inclusive 4 MiB limit without reading
         // an unbounded editor stream or falling back to an older disk copy.
         let mut bytes = Vec::new();
-        io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 4_194_304, "query input exceeds 4 MiB");
+        io::stdin()
+            .take(SOURCE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= SOURCE_BYTES, "query input exceeds 4 MiB");
         String::from_utf8(bytes)?
     } else {
         match &disk {
             Some(d) => std::str::from_utf8(d.get(file)?)?.to_owned(),
-            None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+            None => read_saved_source(path)?,
         }
     };
     let tree = Tree::parse(&text)?;
