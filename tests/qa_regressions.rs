@@ -1864,3 +1864,71 @@ fn contract_diagnostics_select_the_failing_case_in_the_original_source() {
         "invalid generation count",
     );
 }
+
+#[test]
+fn reexported_contract_spans_stay_in_the_declaring_source() {
+    let p = Project::new("reexported-contract-origin");
+    let ensures = "(ensures (i32.eq (local.get $result) (local.get $v)))";
+    let property = "(property $same (seed 11) (cases 1) (range 7 9) (oracle (local.get $v)))";
+    let leaf = format!(
+        "(module\r\n  (macro $one (result i32) (i32.const 1))\r\n  (; 🌍 ;) (func (result i32) ($one)) (func $id (export \"a\") (export \"z\") (param $v i32) (result i32) {ensures} {property}($one) drop local.get $v))"
+    );
+    let span = |annotation: &str| {
+        let start = leaf.find(annotation).unwrap();
+        let column = leaf[..start].rsplit('\n').next().unwrap().chars().count() + 1;
+        serde_json::json!({"line": 3, "column": column, "start": start, "end": start + annotation.len()})
+    };
+    p.put("leaf.watt", &leaf);
+    p.put(
+        "relay.watt",
+        r#"(module
+          (import-source "leaf.watt" "z" (func $id (param i32) (result i32)))
+          (macro $unused (result i32) (i32.const 76543))
+          (func (result i32) ($unused))
+          (export "z" (func $id)))"#,
+    );
+    p.put(
+        "suite.watt",
+        "(interface $Api (func $z (param i32) (result i32)))
+         (test-suite $Checks (target $Api) (test $z (args 5) (expect 5)))",
+    );
+    let report =
+        || -> serde_json::Value { serde_json::from_slice(&p.read("report.json")).unwrap() };
+    p.cli(
+        &[
+            "test",
+            "leaf.watt",
+            "--emit-wasm",
+            "-o",
+            "suite.wasm",
+            "--report",
+            "report.json",
+        ],
+        0,
+    );
+    let inline = report();
+    assert_eq!(inline["contracts"]["a"]["span"], span(ensures));
+    assert_eq!(
+        inline["contracts"]["a"]["properties"][0]["span"],
+        span(property)
+    );
+    for target in ["leaf.watt", "relay.watt"] {
+        p.cli(
+            &[
+                "test",
+                "suite.watt",
+                "--target",
+                target,
+                "--report",
+                "report.json",
+            ],
+            0,
+        );
+        let external = report();
+        assert_eq!(external["contracts"]["z"]["span"], span(ensures));
+        assert_eq!(
+            external["contracts"]["z"]["properties"],
+            serde_json::json!([])
+        );
+    }
+}

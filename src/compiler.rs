@@ -929,7 +929,7 @@ impl Linker<'_> {
             }
         }
         let mut rules = BTreeMap::new();
-        for (index, rule) in source.rules {
+        for (index, mut rule) in source.rules {
             ensure!(
                 index >= import_count,
                 "cannot attach a contract to an imported function"
@@ -955,6 +955,20 @@ impl Linker<'_> {
                     + self.wrappers.len() as u32;
                 self.wrappers
                     .push((map.type_index(ty), rule.wrapper(original)?));
+            }
+            // Cases above still use expanded positions for diagnostics.
+            // Report rules in their declaring module, even when re-exported.
+            if let Some((raw, expansion)) = location.filter(|(_, e)| !e.origins.is_empty()) {
+                for span in std::iter::once(&mut rule.span).chain(
+                    rule.properties
+                        .iter_mut()
+                        .map(|property| &mut property.span),
+                ) {
+                    let start = expansion.original(span.start);
+                    // Map the closing parenthesis, not the next token.
+                    let end = expansion.original(span.end - 1) + 1;
+                    *span = Span::at(raw, start, end - start);
+                }
             }
             let test_rule = source::contract::Rule {
                 span: rule.span.clone(),
