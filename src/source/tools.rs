@@ -409,6 +409,49 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     Ok(Some(args.remove(i)))
 }
 
+// A selector may itself be named "--type". Inspect only option positions
+// before extracting the new option so the existing symbol query is unchanged.
+fn record_option(args: &mut Vec<String>) -> Result<Option<String>> {
+    let mut index = 0;
+    let mut selected = None;
+    while let Some(option) = args.get(index) {
+        let value = args.get(index + 1);
+        match option.as_str() {
+            "--type" => {
+                ensure!(selected.replace(index).is_none(), "repeated --type");
+                index += 2;
+            }
+            "--format" => {
+                ensure!(
+                    value.is_none_or(|value| value != "--type"),
+                    "missing value for --format"
+                );
+                index += 2;
+            }
+            "--root" | "--symbol" | "--select" => index += 2,
+            _ => index += 1,
+        }
+    }
+    let Some(index) = selected else {
+        return Ok(None);
+    };
+    // These options need adjacent operands. Do not let removing a
+    // different option shift an unrelated argument into the value slot.
+    for (i, arg) in args.iter().enumerate() {
+        if i == index || matches!(arg.as_str(), "--format" | "--root") {
+            ensure!(
+                args.get(i + 1)
+                    .is_some_and(|arg| !arg.is_empty() && !arg.starts_with('-')),
+                "missing value for {arg}"
+            );
+        }
+    }
+    let name = args.remove(index + 1);
+    args.remove(index);
+    host::type_query::validate_name(&name)?;
+    Ok(Some(name))
+}
+
 fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) -> Result<()> {
     if super::spec::is_suite(src)? {
         super::spec::check(src, file)?;
@@ -632,24 +675,11 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if matches!(command, "doc" | "lint") {
         return reports(command, args, None);
     }
-    let record = if command == "query" && args.iter().any(|arg| arg == "--type") {
-        // Check adjacent values before pulling options out of the vector.
-        for (i, arg) in args.iter().enumerate() {
-            if matches!(arg.as_str(), "--type" | "--format" | "--root") {
-                ensure!(
-                    args.get(i + 1)
-                        .is_some_and(|arg| !arg.is_empty() && !arg.starts_with('-')),
-                    "missing value for {arg}"
-                );
-            }
-        }
-        option(&mut args, "--type")?
+    let record = if command == "query" {
+        record_option(&mut args)?
     } else {
         None
     };
-    if let Some(name) = &record {
-        host::type_query::validate_name(name)?;
-    }
     let root_option = option(&mut args, "--root")?;
     let root = Path::new(root_option.as_deref().unwrap_or("."));
     let mut format = String::new();

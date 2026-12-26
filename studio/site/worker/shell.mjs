@@ -663,7 +663,10 @@ export async function shell(env, owner, body, modules) {
               : saved ? { [path]: files[path] } : {};
             if (args[1] === "inspect" || args[1] === "inspect2") {
               const [, , , , stream, ...flags] = args;
-              const typeIndex = flags.indexOf("--type");
+              // Only the JSON format can accompany a record selector.
+              // A symbol named "--type" remains an ordinary symbol query.
+              const typeIndex = flags[0] === "--type" ? 0
+                : flags[0] === "--format" && flags[1] === "json" && flags[2] === "--type" ? 2 : -1;
               const recordName = typeIndex < 0 ? null : flags.splice(typeIndex, 2)[1];
               if (stream) sources[path] = input;
               requireInput(Object.hasOwn(sources, path), "Source not found.");

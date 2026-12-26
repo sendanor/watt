@@ -4385,6 +4385,14 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
 
     p.put("coast.watt", &source);
     put(&p, "coast.watt", &source);
+    let legacy = "(module (func $--type (export \"probe\") (result i32) i32.const 5))";
+    p.put("symbol.watt", legacy);
+    put(&p, "symbol.watt", legacy);
+    let symbol = ["query", "symbol.watt", "--symbol", "--type"];
+    let host: Value = serde_json::from_str(&p.cli(&symbol, 0)).unwrap();
+    let guest: Value = serde_json::from_str(&shell(&p, &symbol, 0)).unwrap();
+    assert_eq!(host, guest);
+    assert_eq!(host["symbols"][0]["name"], "--type");
     let before = p.read("dev");
     let args = ["query", "coast.watt", "--type", "Coast"];
     let saved = p.cli(&args, 0);

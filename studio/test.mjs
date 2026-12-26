@@ -3843,10 +3843,13 @@ test("record queries use the current source revision and compiler layout", async
   const source = `(module
   ;; 12° 🛶
   (record $Coast (size 512) (field $bores (readonly i64) offset=472))
-  (func (export "size") (result i32) (sizeof $Coast)))
+  (func $--type (export "size") (result i32) (sizeof $Coast)))
 `;
   const { revision } = await post({ action: "write_source", path, source, revision: 0 }, owner);
   const before = await snapshot(env.DB, owner);
+  const legacy = await post({ action: "shell", raw: "query coast.watt --symbol --type", revision }, owner);
+  assert.equal(legacy.passed, true, legacy.error);
+  assert.equal(JSON.parse(legacy.output).symbols[0].name, "--type");
   const query = stdin => post({
     action: "shell", raw: "query coast.watt --type Coast --root .", revision, current: path,
     ...(stdin === undefined ? {} : { dirty: true, stdin }),

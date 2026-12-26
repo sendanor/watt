@@ -665,7 +665,16 @@ fn inspect(
         "expected WATT or WAT source"
     );
     let mut flags = flags.to_vec();
-    let record = if let Some(i) = flags.iter().position(|flag| flag == "--type") {
+    // The WATT shell allows only the optional JSON format alongside a
+    // record selector. A literal symbol name may also be "--type".
+    let record_option = match flags.as_slice() {
+        [key, ..] if key == "--type" => Some(0),
+        [format, json, key, ..] if format == "--format" && json == "json" && key == "--type" => {
+            Some(2)
+        }
+        _ => None,
+    };
+    let record = if let Some(i) = record_option {
         let name = flags.get(i + 1).context("missing record name")?.clone();
         super::type_query::validate_name(&name)?;
         flags.drain(i..=i + 1);
