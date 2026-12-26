@@ -84,6 +84,34 @@ try {
     run(["disk", "put", "qa.disk", file, file])
     run(["check", file], valid ? 0 : 2)
   }
+  // The compiler prints both byte offsets. Highlight the repeated case,
+  // even when a multibyte comment precedes it on the same line.
+  const repeated = [
+    ";; Ω 🌖",
+    "(module (distinct $T i32)",
+    '  (func $read (export "read") (param i32) (result i32)',
+    "    (test (args 7) (expect 7))",
+    "    (; α 🧭 ;) (test (args 7) (expect 7))",
+    "    local.get 0))",
+    "",
+  ].join("\r\n")
+  const repeatedSuite = [
+    ";; Ω 🌖",
+    "(interface $Meter (func $read (param i32) (result i32)))",
+    "(test-suite $Read (target $Meter)",
+    "    (test $read (args 7) (expect 7))",
+    "    (; α 🧭 ;) (test $read (args 7) (expect 7)))",
+    "",
+  ].join("\r\n")
+  const duplicateCases = [
+    ["typed.watt", repeated],
+    ["plain.watt", repeated.replace(" (distinct $T i32)", "")],
+    ["suite.watt", repeatedSuite],
+  ]
+  for (const [file, text] of duplicateCases) {
+    write(file, text)
+    run(["disk", "put", "qa.disk", file, file])
+  }
   const before = read("qa.disk")
   const checks = declarationCases.map(([file]) => "query " + file + "\n").join("")
   const responses = invoke(shell, 0, "check bindings.watt\ncheck empty.watt\n" + checks)
@@ -120,9 +148,26 @@ try {
     assert.ok(read("qa.disk").equals(before), command)
   }
   const queries = policyCases.map(([file]) => "query " + JSON.stringify(file) + "\n").join("")
-  const snapshots = invoke(shell, 0, queries + "query macro.watt\n").stdout
+  const duplicateQueries = duplicateCases.map(([file]) => "query " + file + "\n").join("")
+  const snapshots = invoke(shell, 0, queries + duplicateQueries + "query macro.watt\n").stdout
     .toString().trim().split("\n").map(line => JSON.parse(line))
-  assert.equal(snapshots.length, policyCases.length + 1)
+  assert.equal(snapshots.length, policyCases.length + duplicateCases.length + 1)
+  for (const [i, [file, text]] of duplicateCases.entries()) {
+    const bytes = Buffer.from(text)
+    const start = bytes.lastIndexOf("(test ")
+    const previous = bytes.indexOf("(test ")
+    const guest = snapshots[policyCases.length + i]
+    const native = JSON.parse(invoke(["query", file], 0).stdout)
+    for (const report of [guest, native]) {
+      const issue = report.diagnostics.find(d => d.code === "INVALID_SOURCE")
+      assert.equal(issue?.file, file)
+      assert.deepEqual(issue.span, { line: 5, column: 15, start, end: start + 1 }, file)
+      if (report === guest || file === "typed.watt") {
+        assert.ok(issue.message.includes("duplicate case at byte " + start), issue.message)
+        assert.ok(issue.message.includes("previous case at byte " + previous), issue.message)
+      }
+    }
+  }
   for (const [i, [file, , , reason]] of policyCases.entries()) {
     const guest = snapshots[i].diagnostics
     const native = JSON.parse(invoke(["query", file], 0).stdout).diagnostics
