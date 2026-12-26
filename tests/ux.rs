@@ -17,6 +17,64 @@ fn streams(p: &Project, args: &[&str], code: i32) -> (String, String) {
 }
 
 #[test]
+fn output_preflight_preserves_artifacts_and_suppresses_success_reports() {
+    let p = Project::new("ux-output-preflight");
+    std::fs::create_dir(p.0.join("reports")).unwrap();
+    let hello = include_str!("../examples/hello.wat");
+    let square = include_str!("../examples/square/square.watt");
+    p.put("hello.wat", hello);
+    p.put("square.watt", square);
+    let profile = [
+        "profile",
+        "hello.wat",
+        "--no-sampling",
+        "--pprof",
+        "counts.pb",
+    ];
+    let suite = ["test", "--emit-wasm", "square.watt", "-o", "suite.wasm"];
+    p.cli(&profile, 0);
+    p.cli(&suite, 0);
+    // Make a partial replacement distinguishable from the previous good file.
+    p.put("hello.wat", &hello.replace("42", "43"));
+    p.put("square.watt", &square.replace("expect 25", "expect 26"));
+    for (args, file) in [(profile, "counts.pb"), (suite, "suite.wasm")] {
+        let previous = p.read(file);
+        let mut args = args.to_vec();
+        args.extend(["--report", "reports"]);
+        let (out, err) = streams(&p, &args, 2);
+        assert!(out.is_empty() && err.contains("reports"), "{args:?}");
+        assert!(p.read(file) == previous, "replaced {file} on error");
+    }
+
+    p.put("id.watt", include_str!("../examples/proof/inline.watt"));
+    let prove = &["prove", "id.watt"][..];
+    let build = &[
+        "build",
+        "id.watt",
+        "--require-verified",
+        "--certificate",
+        "id.cert",
+    ][..];
+    for (command, output) in [(prove, "id.cert"), (build, "id.wasm")] {
+        let mut args = command.to_vec();
+        args.extend(["--report", "result.json", "--json"]);
+        let mut valid = args.clone();
+        valid.extend(["-o", output]);
+        let (out, _) = streams(&p, &valid, 0);
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(report["accepted"], true);
+        p.put("result.json", "{}");
+        for extra in [&[][..], &["-o", "reports"]] {
+            let mut invalid = args.clone();
+            invalid.extend_from_slice(extra);
+            let (out, err) = streams(&p, &invalid, 2);
+            assert!(out.is_empty() && !err.is_empty(), "{invalid:?}");
+            assert_eq!(p.read("result.json"), b"{}");
+        }
+    }
+}
+
+#[test]
 fn discovery_and_recovery_without_a_workspace() {
     let p = Project::new("ux-help");
     let (overview, err) = streams(&p, &[], 0);
