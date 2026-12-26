@@ -2107,3 +2107,51 @@ fn contract_parse_error_selects_the_offending_clause_or_reserved_name() {
         }
     }
 }
+
+#[test]
+fn imported_coverage_directives_are_validated_without_raising_the_entry_minimum() {
+    let p = Project::new("imported-minimum");
+    let leaf = "(module (func (export \"v\") (result i32) i32.const 5))";
+    let entry = r#"(module
+  (import-source "leaf.watt" "v" (func $dep (result i32)))
+  (func $unused (result i32)
+    i32.const 77)
+  (func (export "read") (result i32)
+    (test (args) (expect 5))
+    (call $dep)))"#;
+    p.put("entry.watt", entry);
+    let build = ["build", "entry.watt", "-o", "read.wasm"];
+    p.put("leaf.watt", leaf);
+    p.cli(&build, 0);
+    let production = p.read("read.wasm");
+
+    // The library requires full coverage when tested as an entry.
+    // Only one of the two executable entry lines runs here.
+    p.put(
+        "leaf.watt",
+        &format!(";; @coverage lines >= 100%\r\n{leaf}"),
+    );
+    p.cli(&build, 0);
+    assert_eq!(p.read("read.wasm"), production);
+    let log = p.cli(&["test", "entry.watt", "--coverage"], 0);
+    assert!(log.contains("PASS coverage 1/2 lines"), "{log}");
+
+    p.put("read.wasm", "prior output");
+    for (directive, reason) in [
+        (";; @coverage lines >= 101%", "invalid coverage minimum"),
+        (
+            ";; @coverage lines >= 30%\r\n;; @coverage lines >= 50%",
+            "duplicate coverage minimum",
+        ),
+    ] {
+        p.put("leaf.watt", &format!(";; π\r\n{directive}\r\n{leaf}"));
+        for args in [&["check", "entry.watt"][..], &build[..]] {
+            let error = p.cli(args, 2);
+            assert!(
+                error.contains("leaf.watt") && error.contains(reason),
+                "{error}"
+            );
+        }
+        assert_eq!(p.read("read.wasm"), b"prior output");
+    }
+}
