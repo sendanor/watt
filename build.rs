@@ -2,6 +2,9 @@ use std::{env, fs, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
+    // Relative input paths can look fresh after switching worktrees that
+    // share a Cargo target directory, even when their contents differ.
+    println!("cargo:rerun-if-env-changed=WATT_NATIVE_WORKTREE");
     // Both trusted bootstrap tools use plain WAT. Embed the seed
     // assembler's exact bytes so a new CLI process can use them immediately.
     for name in ["compiler", "source"] {

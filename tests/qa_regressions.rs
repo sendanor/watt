@@ -346,3 +346,70 @@ fn linked_error_names_the_right_source_and_utf8_byte() {
         "{err}"
     );
 }
+
+#[test]
+fn shared_cargo_target_refreshes_embedded_tools_on_worktree_switch() {
+    use std::fs::{File, FileTimes};
+    use std::process::Command;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let p = Project::new("cargo-shared-target");
+    let timestamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (checkout, marker) in [("older", "A"), ("newer", "B")] {
+        p.put(
+            &format!("{checkout}/Cargo.toml"),
+            "[package]\nname = \"watt-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nwat = { path = \"wat\" }\n",
+        );
+        p.put(
+            &format!("{checkout}/wat/Cargo.toml"),
+            "[package]\nname = \"wat\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        // Run the real WATT build script without compiling registry dependencies.
+        p.put(
+            &format!("{checkout}/wat/src/lib.rs"),
+            "pub fn parse_str(source: impl AsRef<str>) -> std::io::Result<Vec<u8>> { Ok(source.as_ref().as_bytes().to_vec()) }",
+        );
+        p.put(
+            &format!("{checkout}/.cargo/config.toml"),
+            include_str!("../.cargo/config.toml"),
+        );
+        p.put(&format!("{checkout}/build.rs"), include_str!("../build.rs"));
+        p.put(
+            &format!("{checkout}/src/main.rs"),
+            "fn main() { print!(\"{}{}\", include_str!(concat!(env!(\"OUT_DIR\"), \"/compiler.wasm\")), include_str!(concat!(env!(\"OUT_DIR\"), \"/source.wasm\"))); }",
+        );
+        for name in ["bootstrap/compiler.watt", "bootstrap/source.watt"] {
+            let path = format!("{checkout}/{name}");
+            p.put(&path, marker);
+            File::open(p.0.join(path))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(timestamp))
+                .unwrap();
+        }
+    }
+
+    let target = p.0.join("target");
+    for (checkout, expected) in [("newer", b"BB"), ("older", b"AA"), ("newer", b"BB")] {
+        let result = Command::new(env!("CARGO"))
+            .current_dir(p.0.join(checkout))
+            .args(["build", "--offline", "--quiet", "--target-dir"])
+            .arg(&target)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{checkout}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = Command::new(
+            target
+                .join("debug")
+                .join(format!("watt-fixture{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .output()
+        .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, expected, "{checkout}");
+    }
+}

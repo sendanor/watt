@@ -21,6 +21,12 @@ Use the fresh form for acceptance and measurements. Follow the
 [development cache settings](cli.md#use-caches-during-development) when
 using a separate Cargo target directory or overriding the cache location.
 
+When sharing a Cargo target directory, invoke Cargo from the desired
+worktree. Cargo uses that worktree's configuration to refresh WATT's
+embedded tools on a checkout switch while reusing compiled dependencies.
+A shared target directory exposes one output at each profile path. Copy
+the resulting executable if you need to keep both toolchains available.
+
 ## Try one compiler
 
 In [Studio](https://studio.wattlang.site/), select **Library → Copy WATT toolchain**. Open `watt/bootstrap/compiler.watt`, edit it and save. In the terminal, start at home.
