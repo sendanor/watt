@@ -1316,7 +1316,7 @@
         (global.set $scratch (i32.const 4))
         (local.set $status
           (call $source_status (global.get $compile-mode)
-            (call $compile_arguments (i32.const 4240) (local.get $file) (i32.const 6060))
+            (call $compile_arguments (i32.const 4310) (local.get $file) (i32.const 6060))
             (i32.const 6000)))
         (global.set $scratch (i32.const 0))
         (if (local.get $status) (then (return)))))
@@ -1330,7 +1330,7 @@
         (if (call $same (i32.load (i32.const 18412)) (i32.const 6740))
           (then
             (global.set $scratch (i32.const 4))
-            (call $build (local.get $file) (i32.const 6060)))))))
+            (call $compile (i32.const 4310) (local.get $file) (i32.const 6060)))))))
 
   (data (i32.const 18500) "index\00--json\00--claims\00--benchmark\00")
   (data (i32.const 18540) "text\00json\00list\00.\00")

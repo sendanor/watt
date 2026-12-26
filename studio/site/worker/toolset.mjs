@@ -92,13 +92,12 @@ export function dispatch(modules, snapshot, args, stdin) {
   const expected = snapshot.paired ? grants : legacyCalls(grants);
   const observed = JSON.stringify(plan.calls);
   if (observed === JSON.stringify(expected)) return plan;
-  // Older pinned shells used build for a source check. Match the entire
-  // former scratch request, then execute only the trusted check vector.
-  if (expected.length === 1 && (mode === 4 || mode === 12) && request[1] === "check") {
-    const [program, , ...operands] = request;
-    if (observed === JSON.stringify([[mode, [program, "build", ...operands]]]))
-      return { ...plan, calls: expected };
-  }
+  // Older pinned shells used build for source validation. Compare every
+  // launch with the former scratch plan and execute the trusted checks.
+  const former = expected.map(([mode, argv]) =>
+    (mode === 4 || mode === 12) && argv[1] === "check"
+      ? [mode, [argv[0], "build", ...argv.slice(2)]] : [mode, argv]);
+  if (observed === JSON.stringify(former)) return { ...plan, calls: expected };
   throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");
 }
 

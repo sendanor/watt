@@ -3941,24 +3941,72 @@ test("Studio source checks keep standalone suites inside the requested root", as
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
+test("Studio formats and patches valid standalone suites", async () => {
+  const owner = "validated-suite-edits";
+  const path = "src/cases.watt";
+  const source = `(interface $Api
+;; @returns {i32} Value.
+(func $id (param i32) (result i32)))
+(test-suite $Tests (target $Api)
+(test $id (args 5) (expect 5)))
+`;
+  let revision = 0;
+  for (const [file, text] of [
+    [path, source],
+    ["src/bad.watt", source.replace("(expect 5)", "(expect wrong)")],
+    ["src-copy/cases.watt", source],
+  ]) {
+    revision = (await post({ action: "write_source", path: file, source: text, revision }, owner)).revision;
+  }
+  const cmd = raw => post({ action: "shell", raw, revision }, owner);
+  const before = await snapshot(env.DB, owner);
+  for (const file of ["src/bad.watt", "src-copy/cases.watt"]) {
+    const rejected = await cmd("fmt --write --root src " + file);
+    assert.ok(rejected.error || rejected.passed === false, file);
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+  }
+  const preview = await cmd("fmt " + path);
+  assert.notEqual(preview.output, source);
+  const saved = await cmd("fmt --write --root src " + path);
+  assert.equal(saved.passed, true, saved.error);
+  assert.equal(saved.revision, ++revision);
+  assert.equal((await snapshot(env.DB, owner)).files[path], preview.output);
+  const formatted = await cmd("fmt --check " + path);
+  assert.equal(formatted.passed, true, formatted.error);
+  const view = JSON.parse((await cmd("query " + path)).output);
+  const request = "edit.patch.json";
+  const patch = JSON.stringify({ revision: view.revision, edits: [
+    { id: "id/doc/returns", old: "Value.", value: "Copy." },
+  ] });
+  revision = (await post({ action: "write_source", path: request, source: patch, revision }, owner)).revision;
+  const edited = await cmd("patch " + path + " " + request + " --write");
+  assert.equal(edited.passed, true, edited.error);
+  assert.equal(edited.revision, revision + 1);
+  assert.equal((await snapshot(env.DB, owner)).files[path], preview.output.replace("Value.", "Copy."));
+});
+
 test("pinned shells can request the previous scratch build for a source check", () => {
   const path = "shell.watt";
   const source = read(new URL("../bootstrap/shell.watt", import.meta.url), "utf8");
   const check = "(call $compile (local.get $command) (local.get $src) (i32.const 6060))";
   const previous = "(call $build (local.get $src) (i32.const 6060))";
-  assert.ok(source.includes(check));
+  const format = "(call $compile (i32.const 4310) (local.get $file) (i32.const 6060))";
+  const formerFormat = "(call $build (local.get $file) (i32.const 6060))";
+  assert.ok(source.includes(check) && source.includes(format));
   const pin = (body) => ({
     policy: true,
     paired: true,
-    shell: encode(compile(modules.compiler, { [path]: source.replace(check, body) }, path)),
+    shell: encode(compile(modules.compiler, { [path]: body }, path)),
   });
-  const legacy = pin(previous);
+  const legacy = pin(source.replace(check, previous).replace(format, formerFormat));
   const argv = ["watt.wasm"];
   for (const command of [
     "check area/module.watt",
     "check --root area area/module.watt",
     "--compiler candidate.wasm check area/module.watt",
     "build area/module.watt -o out.wasm",
+    "fmt --write --root area area/module.watt",
+    "--compiler candidate.wasm fmt --write area/module.watt",
   ]) {
     const raw = command + "\n";
     assert.deepEqual(
@@ -3966,7 +4014,7 @@ test("pinned shells can request the previous scratch build for a source check", 
       dispatch(modules, null, argv, raw).calls,
     );
   }
-  const differentInput = pin("(call $build (global.get $current) (i32.const 6060))");
+  const differentInput = pin(source.replace(check, "(call $build (global.get $current) (i32.const 6060))"));
   assert.throws(
     () => dispatch(modules, differentInput, argv, "check area/module.watt\n"),
     /Shell requests differ from trusted CLI/,

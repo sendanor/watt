@@ -297,7 +297,7 @@ Discard the entire session on any trap. Field and replacement storage each have 
 
 ## Format and connect an editor
 
-`watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. Flat `block`, `loop` and `if` bodies indent one level. The matching `else` and `end` align with the opener. See the [mixed flat and folded example](../examples/compat/multivalue.wat). `--check` returns 1 for a file that would change. `--write` validates and saves the result. A second pass produces identical bytes.
+`watt fmt FILE` prints a preview. It adjusts spacing and indentation while retaining line breaks, comment bodies, strings and instruction spelling. Flat `block`, `loop` and `if` bodies indent one level. The matching `else` and `end` align with the opener. See the [mixed flat and folded example](../examples/compat/multivalue.wat). `--check` returns 1 for a file that would change. `--write` validates and saves the result. It accepts modules and standalone test or benchmark suites. A second pass produces identical bytes.
 
 ### Portable language server
 

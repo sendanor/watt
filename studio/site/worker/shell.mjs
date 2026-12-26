@@ -623,7 +623,7 @@ export async function shell(env, owner, body, modules) {
             requireInput(!prepared || prepared.startsWith("T"), "Invalid patch expansion.");
             const imports = Object.fromEntries(Object.entries(sources).filter(([key]) => /\.watt?$/.test(key)));
             await prepareImports(imports, path, edges, view);
-            compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+            compileWith(modules, toolset, ["compiler.wasm", "check", path, "-o", "out.wasm"],
               { ...loaded(imports), [path]: prepared ? prepared.slice(1) : text }, ["out.wasm"]);
             result.output = record.slice(split + 1);
             if (args[4] === "--write") {

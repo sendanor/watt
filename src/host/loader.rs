@@ -585,7 +585,7 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         "invalid patch expansion"
     );
     let code = body.strip_prefix(b"T").unwrap_or(candidate.as_bytes());
-    let message = check_prepared(mount, "build", &path, "", Some(disk), code.to_vec(), edges)?;
+    let message = check_prepared(mount, "check", &path, "", Some(disk), code.to_vec(), edges)?;
     ensure!(message.is_empty(), "invalid patch: {message}");
     if args[4] == "--write" {
         if let Some((root, mut child)) = selected {
