@@ -1252,6 +1252,42 @@ fn nominal_identity_erases_to_a_plain_integer() {
 }
 
 #[test]
+fn specialized_names_do_not_capture_labels_fields_or_case_names() {
+    let p = Project::new("specialization-namespaces");
+    let source = r#"(module
+      (generic $pair (param $T scalar)
+        (record $pair (field $pair $T) (field $other i32)))
+      (specialize $Row $pair i32)
+      (generic $x (param $T scalar)
+        (func $x (param $n i32) (result i32)
+          (test $x (args 1) (expect 7))
+          (if (local.get $n) (then i32.const 0 call $x return))
+          (block $x
+            (block $y (br $"\78"))
+            (return (i32.const 5)))
+          (i32.add (i32.const 7) (offsetof $Row $pair))))
+      (specialize $y $x i32)
+      (specialize $again $x i32)
+      (export "visit" (func $y))
+      (export "visit2" (func $again)))"#;
+    p.put("visit.watt", source);
+    let log = p.cli(&["test", "visit.watt", "--report", "cases.json"], 0);
+    assert_eq!(log, "PASS test_visit@x (1)\n");
+    let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+    assert_eq!(report["tests"][0]["id"], "test_visit@x");
+
+    // The specialization name must not create another field in the record.
+    p.put(
+        "visit.watt",
+        &source.replace("offsetof $Row $pair", "offsetof $Row $Row"),
+    );
+    let saved = p.read("cases.json");
+    let error = p.cli(&["test", "visit.watt", "--report", "cases.json"], 2);
+    assert!(error.contains("UNKNOWN_FIELD"), "{error}");
+    assert_eq!(p.read("cases.json"), saved);
+}
+
+#[test]
 fn specialized_tests_survive_equivalent_template_spellings() {
     let p = Project::new("specialized-tests-by-name");
     p.put(

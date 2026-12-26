@@ -1077,6 +1077,7 @@
   (data (i32.const 5320) "then\00")
   (data (i32.const 5340) "else\00")
   (data (i32.const 5360) "offset=\00")
+  (data (i32.const 5380) "call\00")
 
   ;; Each instruction entry is one opcode followed by its NUL-terminated spelling.
   (data (i32.const 8192)
@@ -1755,6 +1756,7 @@
     (local $generic i32) (local $body i32) (local $args i32) (local $p i32) (local $a i32)
     (local $c i32) (local $id i32) (local $n i32) (local $i i32) (local $other i32)
     (local $copy i32) (local $endp i32) (local $delta i32) (local $token i32) (local $j i32)
+    (local $self i32)
     (local.set $generic (call $definition (call $named (call $members (local.get $t)))))
     (call $require (call $form (local.get $generic) (i32.const 6140)) (local.get $t))
     (i32.store offset=28 (local.get $d) (local.get $generic))
@@ -1824,7 +1826,12 @@
       (i32.store offset=8 (local.get $token) (i32.add (call $next (local.get $token)) (local.get $delta)))
       (if (call $id (local.get $token))
         (then
-          (local.set $j (call $find (i32.const 13709000) (i32.add (local.get $n) (i32.const 1)) (local.get $token)))
+          ;; The last binding names the template itself. Only its declaration
+          ;; and direct calls use that binding. In flat and folded code the
+          ;; call keyword is the token immediately before the callee.
+          (local.set $self (i32.or (i32.eq (local.get $token) (call $first (local.get $copy)))
+              (call $is (i32.sub (local.get $token) (i32.const 16)) (i32.const 5380))))
+          (local.set $j (call $find (i32.const 13709000) (i32.add (local.get $n) (local.get $self)) (local.get $token)))
           (if (i32.le_u (local.get $j) (local.get $n))
             (then
               (local.set $a (i32.load offset=4 (call $slot (i32.const 13709000) (local.get $j))))

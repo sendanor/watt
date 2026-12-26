@@ -55,6 +55,8 @@ For records, use `(implements $Point $A)` to check a concrete layout. Fields mat
 
 Use one named record or function with the template's name. Reserve the parameter identifiers for type substitution. A `scalar` argument must be a numeric type, alias or distinct scalar. A field interface constrains a record argument. An invalid argument fails with `UNSATISFIED_CONSTRAINT`.
 
+Specializing a function renames its declaration and its recursive calls. Field names keep their own bindings. For example, when specializing `$x` as `$y`, a `call $x` becomes `call $y` and `offsetof $T $x` still selects field `$x`.
+
 Each explicit request checks the concrete body. The compiler keys the result by template and canonical type arguments. Repeating a request through a scalar alias reuses the same layout or function. Distinct types have separate keys. Templates cannot generate further specialization requests.
 
 [generics.watt](../examples/types/generics.watt) builds two pair layouts and shares an integer function between two exports. [points.watt](../examples/types/points.watt) specializes one field read for two records. The same `$x` field uses `f64.load` at offsets 0 and 8.
