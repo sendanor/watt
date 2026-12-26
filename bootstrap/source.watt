@@ -3209,7 +3209,7 @@
     (call $reject (i32.ge_u (local.get $t) (call $after (local.get $s))) (i32.const 57260))
     (call $reject (i32.eqz (call $form (local.get $t) (i32.const 57120))) (i32.const 57260))
     (call $reject (i32.ne (call $after (local.get $t)) (i32.add (local.get $t) (i32.const 48))) (i32.const 57260))
-    (call $reject (i32.eqz (call $same_name (local.get $id) (i32.add (local.get $t) (i32.const 32)))) (i32.const 57260)))
+    (call $reject (i32.eqz (call $same_identifier (local.get $id) (i32.add (local.get $t) (i32.const 32)))) (i32.const 57260)))
 
   ;; Preserve the distinction between an explicit zero and no minimum.
   (global $minimum (mut i32) (i32.const -1))

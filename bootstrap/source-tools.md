@@ -413,7 +413,7 @@ C0 expands these forms automatically. To compile them directly with C3, pass the
 
 ## Review test changes
 
-Run `watt review FILE` in the native CLI, the virtual shell or Studio. The JSON report lists tests, properties, contract clauses, benchmarks, source dependencies and the required coverage percentage. The command parses one file without opening imports, compiling the program or running tests. It also accepts standalone test and benchmark suites.
+Run `watt review FILE` in the native CLI, the virtual shell or Studio. The JSON report lists tests, properties, contract clauses, benchmarks, source dependencies and the required coverage percentage. The command parses one file without opening imports, compiling the program or running tests. It also accepts standalone test and benchmark suites. Their targets resolve to the decoded names of their interfaces.
 
 Try this in the Studio terminal from `/home`.
 
