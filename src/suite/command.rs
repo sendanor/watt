@@ -77,9 +77,9 @@ impl Options {
                         source_cache.bypass("required coverage");
                     }
                 }
-                let build = compiler::snapshot(path, root, Some(&text))?;
+                let mut build = compiler::snapshot(path, root, Some(&text))?;
+                rules = build.take_test_rules();
                 tests = build.tests;
-                rules = build.rules;
                 code = Some(build.code_sha256);
                 production = build.wasm;
                 source = Some((path, text));
@@ -138,9 +138,9 @@ impl Options {
             } else {
                 let text = fs::read_to_string(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);
-                let build = compiler::snapshot(target, root, Some(&text))?;
-                for (name, rule) in &build.rules {
-                    if let Some(declared) = rules.get(name) {
+                let mut build = compiler::snapshot(target, root, Some(&text))?;
+                for (name, rule) in build.take_test_rules() {
+                    if let Some(declared) = rules.get(&name) {
                         ensure!(
                             declared.contract == rule.contract,
                             "conflicting contracts at {}:{} and {}:{}",
@@ -150,7 +150,7 @@ impl Options {
                             rule.span
                         );
                     } else {
-                        rules.insert(name.clone(), rule.clone());
+                        rules.insert(name, rule);
                     }
                 }
                 code = Some(build.code_sha256);

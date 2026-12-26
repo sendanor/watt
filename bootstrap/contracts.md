@@ -18,6 +18,8 @@ The last command intentionally exits 1. Inspect `run.counterexamples` in the rep
 
 A standalone file contains one named `interface` followed by one named `test-suite`. Its `target` must resolve to that interface. Every member must match a target export, including members without cases. Write `(test $inverse $middle (args 50) (expect 50))` in a suite or omit the target name inside the function. Use `--impl` to run a standalone suite alone. Use `--suite` on an implementation to combine it with inline cases. Identical cases run once. Conflicting declarations are errors.
 
+An implementation contract applies through every export of the function. Inline cases, generated cases, and implementation proof claims use the lexicographically first export as their target.
+
 ## State the contract
 
 See [signed division](../examples/contracts/divide.watt). Place annotations before the instructions of an exported function.

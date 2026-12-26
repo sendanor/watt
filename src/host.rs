@@ -522,6 +522,7 @@ pub(crate) fn typed_with_compiler(
         wasm,
         tests,
         rules: Default::default(),
+        contract_aliases: Default::default(),
     })
 }
 

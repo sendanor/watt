@@ -16,8 +16,30 @@ pub struct Build {
     pub benchmarks: Vec<crate::measure::Case>,
     pub code_sha256: String,
     pub rules: source::contract::Rules,
+    pub(crate) contract_aliases: BTreeMap<String, String>,
     pub wasm: Vec<u8>,
     pub tests: Vec<Case>,
+}
+
+impl Build {
+    pub(crate) fn take_test_rules(&mut self) -> source::contract::Rules {
+        let mut rules = std::mem::take(&mut self.rules);
+        // An external case can target any export of the guarded function.
+        // Generated cases and verification claims belong to the primary export.
+        for (alias, primary) in std::mem::take(&mut self.contract_aliases) {
+            let rule = &rules[&primary];
+            rules.insert(
+                alias,
+                source::contract::Rule {
+                    span: rule.span.clone(),
+                    arity: rule.arity,
+                    contract: rule.contract.clone(),
+                    properties: Vec::new(),
+                },
+            );
+        }
+        rules
+    }
 }
 
 pub fn validate(bytes: &[u8]) -> Result<()> {
@@ -64,6 +86,7 @@ struct Linker<'a> {
     locations: Option<crate::measure::Locations>,
     wrappers: Vec<(u32, enc::Function)>,
     rules: source::contract::Rules,
+    contract_aliases: BTreeMap<String, String>,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
@@ -323,6 +346,7 @@ fn prepare_snapshot(
             Some(Build {
                 code_sha256: format!("{:x}", linker.code_hash.finalize()),
                 rules: linker.rules,
+                contract_aliases: linker.contract_aliases,
                 benchmarks: linker.benchmarks,
                 wasm,
                 tests: linker.tests,
@@ -866,13 +890,12 @@ impl Linker<'_> {
                 index >= import_count,
                 "cannot attach a contract to an imported function"
             );
-            let name = exports
+            let mut aliases = exports
                 .iter()
-                .find(|(_, i)| **i == index)
-                .map(|(name, _)| *name)
-                .with_context(|| {
-                    format!("{}: contract requires an exported function", rule.span)
-                })?;
+                .filter_map(|(name, i)| (*i == index).then_some(*name));
+            let name = aliases.next().with_context(|| {
+                format!("{}: contract requires an exported function", rule.span)
+            })?;
             let ty = signatures[index as usize];
             crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases)?;
             if let Some(pre) = &rule.contract.requires {
@@ -888,6 +911,12 @@ impl Linker<'_> {
                     + self.wrappers.len() as u32;
                 self.wrappers
                     .push((map.type_index(ty), rule.wrapper(original)?));
+            }
+            if entry {
+                for alias in aliases {
+                    self.contract_aliases
+                        .insert(alias.to_owned(), name.to_owned());
+                }
             }
             rules.insert(name.to_owned(), rule);
         }
