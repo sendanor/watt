@@ -84,23 +84,24 @@ function mergedSuite(binary) {
 // operands have their own namespace even when they spell the same ID.
 function specializedFields() {
   let reference
-  for (const [name, id, field] of [
+  for (const [name, id, field, type = "$T"] of [
     ["control", "$visit", "$x"],
     ["same", "$x", "$x"],
     ["escaped", "$x", '$"\\78"'],
+    ["parameter", "$visit", '$"\\78"', "$x"],
   ]) {
     put("fields.watt", `(module
       (memory (export "memory") 1 1)
       (interface $Point (field $x i32))
       (record $Pair (field $x i32) (field $y i32))
-      (generic ${id} (param $T $Point)
+      (generic ${id} (param ${type} $Point)
         (func ${id} (param $again i32) (result i32) (local $old i32)
           (if (local.get $again)
             (then (return (i32.add (i32.const 100) (call ${id} (i32.const 0))))))
-          (with-object $p $T 0 8 (result i32)
-            (local.set $old (record.get $T ${field} (object.at $p 0)))
-            (record.set $T ${field} (object.at $p 0) (i32.const 77))
-            (i32.add (local.get $old) (offsetof $T ${field})))))
+          (with-object $p ${type} 0 8 (result i32)
+            (local.set $old (record.get ${type} ${field} (object.at $p 0)))
+            (record.set ${type} ${field} (object.at $p 0) (i32.const 77))
+            (i32.add (local.get $old) (offsetof ${type} ${field})))))
       (specialize $y ${id} $Pair)
       (export "visit" (func $y)))`)
     invoke(name, ["build", "fields.watt", "-o", name + ".wasm"], 0)

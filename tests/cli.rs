@@ -1288,6 +1288,38 @@ fn specialized_names_do_not_capture_labels_fields_or_case_names() {
 }
 
 #[test]
+fn type_alias_order_cannot_choose_a_specialized_field() {
+    let p = Project::new("specialization-field-type");
+    let body = r#"(module
+      (alias $A i32) (alias $B i32)
+      (record $R (field $T i32) (field $A i32) (field $B i32))
+      (generic $off (param $T scalar)
+        (func $off (param i32 $T) (result $T)
+          (test $T (args 0 0) (expect 0))
+          (block $T (block $A (br $T)) (return (i32.const 5)))
+          offsetof $R $"\54"))
+      (specialize $a $off $A)
+      (specialize $b $off $B)
+      (export "a" (func $a))
+      (export "b" (func $b))
+      (func (export "main") (result i32)
+        (i32.or (call $a (i32.const 1) (i32.const 2))
+                (call $b (i32.const 3) (i32.const 4)))))"#;
+    for (first, second) in [("$A", "$B"), ("$B", "$A"), ("i32", "$A")] {
+        let text = body
+            .replace("$off $A)", &format!("$off {first})"))
+            .replace("$b $off $B)", &format!("$b $off {second})"));
+        p.put("app.watt", &text);
+        assert_eq!(p.cli(&["test", "app.watt"], 0), "PASS test_a@T (1)\n");
+        assert_eq!(p.cli(&["run", "app.watt"], 0), "0\n");
+    }
+    // An alias spelling cannot supply a missing field by accident.
+    p.put("app.watt", &body.replace("(field $T i32)", ""));
+    let error = p.cli(&["check", "app.watt"], 2);
+    assert!(error.contains("UNKNOWN_FIELD"), "{error}");
+}
+
+#[test]
 fn specialized_tests_survive_equivalent_template_spellings() {
     let p = Project::new("specialized-tests-by-name");
     p.put(

@@ -1535,6 +1535,7 @@
   (data (i32.const 6180) "scalar\00")
   (data (i32.const 6200) "value\00")
   (data (i32.const 6220) "append\00")
+  (data (i32.const 6240) "with-object\00")
   (data (i32.const 6300) "TYPE_MISMATCH: \00")
   (data (i32.const 6340) "INTERFACE_MISMATCH: \00")
   (data (i32.const 6380) "READONLY_WRITE: \00")
@@ -1754,13 +1755,28 @@
       (local.set $f (call $next (local.get $f)))
       (br_if $methods (call $kind (local.get $f)))))
 
+  ;; A field, branch or case label is a separate binding, even when it
+  ;; spells a type parameter. Replacing it with an argument spelling would
+  ;; make the result depend on which equivalent alias filled the cache.
+  (func $type-operand (param $t i32) (param $vector-end i32) (result i32)
+    (local $p i32)
+    (if (i32.lt_u (local.get $t) (local.get $vector-end)) (then (return (i32.const 1))))
+    (local.set $p (i32.sub (local.get $t) (i32.const 16)))
+    ;; wrap through readonly take a type immediately after the opcode.
+    (if (i32.eq (call $kind (local.get $p)) (i32.const 1))
+      (then (return (call $range (call $opcode (local.get $p) (i32.const 1)) (i32.const 212) (i32.const 219)))))
+    ;; These forms have a binding name before the type.
+    (local.set $p (i32.sub (local.get $t) (i32.const 32)))
+    (i32.or (call $is (local.get $p) (i32.const 6060))
+      (i32.or (call $is (local.get $p) (i32.const 6200)) (call $is (local.get $p) (i32.const 6240)))))
+
   ;; Substitute in a private token copy. A template can only produce a
   ;; concrete record or function. No recursive expansion is possible.
   (func $instantiate (param $d i32) (param $t i32) (result i32)
     (local $generic i32) (local $body i32) (local $args i32) (local $p i32) (local $a i32)
     (local $c i32) (local $id i32) (local $n i32) (local $i i32) (local $other i32)
     (local $copy i32) (local $endp i32) (local $delta i32) (local $token i32) (local $j i32)
-    (local $self i32)
+    (local $self i32) (local $vector-end i32)
     (local.set $generic (call $definition (call $named (call $members (local.get $t)))))
     (call $require (call $form (local.get $generic) (i32.const 6140)) (local.get $t))
     (i32.store offset=28 (local.get $d) (local.get $generic))
@@ -1828,6 +1844,13 @@
     (local.set $token (local.get $copy))
     (loop $tokens
       (i32.store offset=8 (local.get $token) (i32.add (call $next (local.get $token)) (local.get $delta)))
+      ;; A parameter or local group can contain several unnamed types.
+      (if (call $list (local.get $token))
+        (then
+          (local.set $p (call $head (local.get $token)))
+          (if (i32.or (call $is (local.get $p) (i32.const 5160))
+              (i32.or (call $is (local.get $p) (i32.const 5180)) (call $is (local.get $p) (i32.const 5200))))
+            (then (local.set $vector-end (call $next (local.get $token)))))))
       (if (call $id (local.get $token))
         (then
           ;; The last binding names the template itself. Only its declaration
@@ -1836,11 +1859,13 @@
           (local.set $self (i32.or (i32.eq (local.get $token) (call $first (local.get $copy)))
               (call $is (i32.sub (local.get $token) (i32.const 16)) (i32.const 5380))))
           (local.set $j (call $find (i32.const 13709000) (i32.add (local.get $n) (local.get $self)) (local.get $token)))
-          (if (i32.le_u (local.get $j) (local.get $n))
-            (then
-              (local.set $a (i32.load offset=4 (call $slot (i32.const 13709000) (local.get $j))))
-              (i64.store (local.get $token) (i64.load (local.get $a)))
-              (i32.store offset=12 (local.get $token) (call $kind (local.get $a)))))))
+          (block $keep
+            (br_if $keep (i32.gt_u (local.get $j) (local.get $n)))
+            (if (i32.lt_u (local.get $j) (local.get $n))
+              (then (br_if $keep (i32.eqz (call $type-operand (local.get $token) (local.get $vector-end))))))
+            (local.set $a (i32.load offset=4 (call $slot (i32.const 13709000) (local.get $j))))
+            (i64.store (local.get $token) (i64.load (local.get $a)))
+            (i32.store offset=12 (local.get $token) (call $kind (local.get $a))))))
       (local.set $token (call $head (local.get $token)))
       (br_if $tokens (i32.lt_u (local.get $token) (local.get $endp))))
     (i32.store offset=8 (local.get $copy) (call $next (local.get $t)))
