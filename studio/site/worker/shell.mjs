@@ -524,7 +524,8 @@ export async function shell(env, owner, body, modules) {
       }
       // A single read-only WATT query can inspect an editor snapshot.
       // Request text only after checking the trusted launch sequence.
-      const query = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect", "inspect2"].includes(args[1]);
+      const inspection = calls.length === 1 && mode === 0 && args[0] === "source.wasm" && ["query", "inspect", "inspect2"].includes(args[1]);
+      const query = inspection && !(args[1] === "inspect2" && args[5] === "doc");
       // Resolve the entry and root before asking for editor text or
       // materializing any source. Both expansion modes share this grant.
       let sourceRoot = "", entry;
@@ -648,11 +649,11 @@ export async function shell(env, owner, body, modules) {
             result.output = format ? report : text;
             continue;
           }
-          if (query) {
-            // No other source, artifact or write grant reaches a private
-            // query tool. A missing file stays missing unless stdin is used.
+          if (inspection) {
+            // Only queries can use an editor buffer. Documentation reports
+            // still require a saved file and receive a read-only snapshot.
             const saved = Object.hasOwn(files, path);
-            const input = body.stdin ?? (saved ? files[path] : "");
+            const input = (query ? body.stdin : undefined) ?? (saved ? files[path] : "");
             validateText(input);
             const sources = body.dirty && path === current ? { [path]: input }
               : saved ? { [path]: files[path] } : {};
@@ -698,8 +699,8 @@ export async function shell(env, owner, body, modules) {
           // Wasmi prefixes the guest log with its exit message. Keep the
           // report on the failed, read-only path and discard any writes.
           const start = error.message.search(/\{"(?:revision|diagnostics)":/);
-          const checkedLint = args[1] === "inspect2" && args[5] === "lint";
-          if (start < 0 || outputs.length || !(checkedLint || args.includes("--strict"))) throw error;
+          const checkedReport = args[1] === "inspect2" && ["doc", "lint"].includes(args[5]);
+          if (start < 0 || outputs.length || !(checkedReport || args.includes("--strict"))) throw error;
           const output = error.message.slice(start).trim();
           const report = JSON.parse(output);
           if (!Array.isArray(report.diagnostics)) throw error;

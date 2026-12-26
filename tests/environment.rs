@@ -3944,6 +3944,63 @@ fn shared_reports_reject_entries_outside_an_explicit_root() {
 }
 
 #[test]
+fn shared_doc_json_keeps_the_snapshot_on_a_type_error() {
+    let p = workspace("doc-json-type-error", false);
+    let valid = "(module $sample\n (func $read (export \"read\") (result i32) (i32.const 1)))\n";
+    let invalid = valid.replace("i32.const", "i64.const");
+    for (file, text) in [("src/valid.watt", valid), ("src/invalid.watt", &invalid)] {
+        p.put(file, text);
+        put(&p, file, text);
+    }
+
+    let before = p.read("dev");
+    let report = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    for format in [&["--json"][..], &["--format", "json"][..]] {
+        let valid_args = [&["doc", "--root", "src", "src/valid.watt"][..], format].concat();
+        let expected = report(&p.cli(&valid_args, 0));
+        assert_eq!(report(&shell(&p, &valid_args, 0)), expected);
+        assert_eq!(expected["diagnostics"], serde_json::json!([]));
+
+        let invalid_args = [&["doc", "--root", "src", "src/invalid.watt"][..], format].concat();
+        let native = report(&p.cli(&invalid_args, 1));
+        let guest = report(&shell(&p, &invalid_args, 1));
+        for field in ["file", "revision", "symbols", "tasks"] {
+            assert_eq!(guest[field], native[field], "{field}");
+        }
+        assert_eq!(guest["symbols"][0]["name"], "read");
+        for view in [native, guest] {
+            let diagnostics = view["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["code"], "INVALID_SOURCE");
+            assert_eq!(diagnostics[0]["file"], "src/invalid.watt");
+            assert_eq!(diagnostics[0]["span"]["line"], 2);
+            assert!(diagnostics[0]["message"].is_string());
+        }
+    }
+    for flags in [
+        &["--stdin"][..],
+        &["--style"][..],
+        &["--symbol", "read"][..],
+    ] {
+        let invalid = [
+            &["doc", "--root", "src", "--json", "src/missing.watt"][..],
+            flags,
+        ]
+        .concat();
+        assert!(p.cli(&invalid, 2).contains("invalid watt doc arguments"));
+        let error = shell(&p, &invalid, 2);
+        assert!(error.contains("usage:"), "{error}");
+        assert!(!error.contains("missing.watt"), "{error}");
+    }
+    let missing = ["doc", "--root", "src", "--json", "src/missing.watt"];
+    assert!(p.cli(&missing, 2).contains("src/missing.watt"));
+    let error = shell(&p, &missing, 2);
+    assert!(error.contains("src/missing.watt"), "{error}");
+    assert!(!error.contains("command trapped"), "{error}");
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn guest_snapshots_preserve_external_alias_inputs() {
     let p = workspace("alias-inputs", false);
     let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();

@@ -961,11 +961,12 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             &args[4],
             &args[5..],
         );
-        // A rejected lint input is an ordinary command failure. Give the
-        // shell its status so a read-only lint batch can continue.
+        // A rejected report input is an ordinary command failure. Keep the
+        // diagnostic and give the shell its status so a lint batch can continue.
         return match result {
             Err(error)
-                if args.get(5).is_some_and(|verb| verb == "lint") && error.is::<Rejection>() =>
+                if matches!(args.get(5).map(String::as_str), Some("doc" | "lint"))
+                    && error.is::<Rejection>() =>
             {
                 Ok(crate::output::command_error(&error, Some("run")).into())
             }

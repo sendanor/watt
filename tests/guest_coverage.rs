@@ -1237,6 +1237,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["run", "--invoke", "f", "x", "-4"], "", 0)?;
             run(&["build", "--help"], "", 0)?;
             run(&["doc", "--format", "tasks", "file", "--strict"], "", 0)?;
+            run(&["doc", "file", "--json"], "", 0)?;
+            run(&["doc", "file", "--json", "--format", "json"], "", 2)?;
+            run(&["doc", "file", "--json", "--symbol", "f"], "", 2)?;
+            run(&["doc", "file", "--json", "--stdin"], "", 2)?;
             run(
                 &["doc", "--source-only", "--format", "tasks", "file"],
                 "",
@@ -1466,6 +1470,13 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "",
                 1,
             )?;
+            let report = run(
+                &["checked-query", "example", "error", "doc", "--json"],
+                "",
+                1,
+            )?;
+            let view: serde_json::Value = serde_json::from_slice(&report)?;
+            assert_eq!(view["diagnostics"][0]["code"], "INVALID_SOURCE");
             for (file, offset, start, end) in [
                 ("example", "4", 3, 5),
                 ("TYPE: example", "6", 6, 7),

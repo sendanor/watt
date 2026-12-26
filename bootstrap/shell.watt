@@ -1012,6 +1012,7 @@
   (data (i32.const 18464) "--source-only\00")
   (data (i32.const 18480) "--style\00tasks\00")
   (data (i32.const 18450) "--unfused\00")
+  (data (i32.const 18440) "--strict\00")
 
   (data (i32.const 18910) "patch\00tool\00lsp\00")
 
@@ -1116,9 +1117,10 @@
     (local $file i32) (local $arg i32) (local $n i32) (local $validate i32) (local $flags i32) (local $format i32) (local $bit i32)
     (local $query i32) (local $stream i32) (local $raw i32)
     (local $source-only i32) (local $style i32) (local $tasks i32) (local $json i32) (local $report i32)
-    (local $status i32)
+    (local $status i32) (local $doc i32) (local $doc-strict i32)
     (if (call $same (local.get $command) (i32.const 6730))
       (then (if (call $duplicate_command (local.get $count) (local.get $args)) (then (return)))))
+    (local.set $doc (call $same (local.get $command) (i32.const 6800)))
     (local.set $query (call $same (local.get $command) (i32.const 18260)))
     (local.set $validate (i32.eqz (i32.or (call $same (local.get $command) (i32.const 6720))
           (local.get $query))))
@@ -1173,6 +1175,8 @@
                   (local.set $bit (i32.const 16))))
               (if (local.get $bit)
                 (then
+                  (if (i32.and (local.get $doc) (i32.ne (i32.and (local.get $bit) (i32.const 14)) (i32.const 0)))
+                    (then (call $usage)))
                   (if (i32.or (i32.and (local.get $format) (local.get $bit))
                       (i32.or (i32.ge_u (local.get $n) (i32.const 10)) (i32.lt_u (local.get $count) (i32.const 2))))
                     (then (call $usage)))
@@ -1192,7 +1196,13 @@
                     (then
                       (if (local.get $json) (then (call $usage)))
                       (local.set $json (i32.const 1)))
-                    (else (local.set $flags (i32.add (local.get $flags) (i32.const 1)))))
+                    (else
+                      (if (local.get $doc)
+                        (then
+                          (if (i32.or (local.get $doc-strict)
+                              (i32.eqz (call $same (local.get $arg) (i32.const 18440)))) (then (call $usage)))
+                          (local.set $doc-strict (i32.const 1))))
+                      (local.set $flags (i32.add (local.get $flags) (i32.const 1)))))
                   (if (i32.gt_u (local.get $flags) (i32.const 2)) (then (call $usage))))))
             (else
               (if (local.get $file) (then (call $usage)))
@@ -1210,9 +1220,11 @@
               (i32.and (local.get $tasks) (call $same (local.get $command) (i32.const 6800)))))
           (then (call $usage)))
         (local.set $validate (i32.const 0))))
-    ;; A checked lint snapshot retains symbols on a compiler rejection.
+    (if (i32.and (i32.and (local.get $doc) (local.get $json)) (i32.and (local.get $format) (i32.const 1)))
+      (then (call $usage)))
+    ;; Checked documentation and lint snapshots retain symbols on a compiler rejection.
     ;; Keep the external two-file renderer and isolated style checks separate.
-    (if (i32.and (call $same (local.get $command) (i32.const 6730))
+    (if (i32.and (i32.or (local.get $doc) (call $same (local.get $command) (i32.const 6730)))
         (i32.and (i32.or (local.get $json) (local.get $report))
           (i32.eqz (i32.or (local.get $style) (i32.and (local.get $format) (i32.const 16))))))
       (then

@@ -56,6 +56,8 @@ In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --form
 
 An explicit `--root DIR` must be an existing directory containing the source file. A scope rejection returns status 2 before opening the file or emitting a report. A lint batch continues with later files and returns the highest status. Both commands take a saved source file. Use `query --stdin` to inspect a draft from standard input.
 
+A local `doc --json` report keeps the revision, symbols and documentation of a parseable source when compiler validation fails. It includes an `INVALID_SOURCE` diagnostic and returns status 1, with or without `--strict`. Compiler details can differ between hosts. Usage and file access errors return status 2 without a report.
+
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
 - `@param cents Price before doubling.` documents `$cents`. Add an optional type before the name, as in `@param {i32} cents`. An unknown name produces `UNKNOWN_DOC_PARAM` at that name. A mismatched type produces `DOC_PARAM_TYPE`.
