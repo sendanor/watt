@@ -66,6 +66,14 @@ fn typed(text: &str) -> (&str, &str) {
     }
 }
 
+fn parameter_key(name: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if name.starts_with('"') {
+        identifier_key(&format!("${name}")).map(|key| key.into_owned().into())
+    } else {
+        Some(std::borrow::Cow::Borrowed(name)).filter(|name| !name.is_empty())
+    }
+}
+
 pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut Snapshot) {
     let end = tree.tokens.partition_point(|t| t.offset < f.start);
     let mut start = end;
@@ -102,7 +110,16 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                     } else {
                         name.strip_prefix('$').unwrap_or(name)
                     };
-                    let param = sym.params.iter().find(|p| !id.is_empty() && p.0 == id);
+                    let param = sym
+                        .params
+                        .iter()
+                        .find(|p| !id.is_empty() && p.0 == id)
+                        .or_else(|| {
+                            let key = parameter_key(id)?;
+                            sym.params.iter().find(|(param, _)| {
+                                parameter_key(param).is_some_and(|param| param == key)
+                            })
+                        });
                     if param.is_none() {
                         view.warn(
                             "UNKNOWN_DOC_PARAM",

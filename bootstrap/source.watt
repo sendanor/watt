@@ -1269,8 +1269,22 @@
 
   ;; Match only explicit parameter names. A function can inherit a type
   ;; signature but never inherits the names used in that type declaration.
-  (func $parameter (param $name i32) (param $end i32) (result i32)
+  (func $parameter (param $name i32) (param $end i32) (param $decoded i32) (result i32)
     (local $f i32) (local $p i32) (local $id i32)
+    (local $tag i32) (local $n i32) (local $scratch i32) (local $saved i32) (local $bound i32) (local $m i32)
+    (local.set $tag (local.get $name))
+    (local.set $n (i32.sub (local.get $end) (local.get $name)))
+    (local.set $scratch (global.get $names))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (if (i32.and (local.get $decoded) (i32.eq (i32.load8_u (local.get $name)) (i32.const 34)))
+      (then
+        (local.set $saved (global.get $cursor))
+        (call $quoted_name_bytes (local.get $name) (local.get $end) (local.get $scratch))
+        local.set $n
+        local.set $tag
+        (global.set $cursor (local.get $saved))
+        (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+        (local.set $scratch (i32.add (local.get $scratch) (local.get $n)))))
     (local.set $f (i32.load offset=12 (global.get $symbol)))
     (local.set $p (call $next (local.get $f)))
     (block $done
@@ -1283,8 +1297,19 @@
           (br_if $skip (i32.ne (call $initial (local.get $id)) (i32.const 36)))
           (br_if $skip (i32.ge_u (call $after (local.get $id)) (call $after (local.get $p))))
           (br_if $skip (i32.ne (call $arity (local.get $p)) (i32.const 1)))
-          (if (call $spells (local.get $id) (i32.const 1) (local.get $name) (local.get $end))
-            (then (return (call $after (local.get $id))))))
+          (if (local.get $decoded)
+            (then
+              (local.set $saved (global.get $cursor))
+              (call $identifier_bytes (local.get $id) (local.get $scratch))
+              local.set $m
+              local.set $bound
+              (global.set $cursor (local.get $saved))
+              (br_if $skip (i32.ne (local.get $n) (local.get $m)))
+              (if (call $equal (local.get $tag) (local.get $bound) (local.get $n))
+                (then (return (call $after (local.get $id))))))
+            (else
+              (if (call $spells (local.get $id) (i32.const 1) (local.get $name) (local.get $end))
+                (then (return (call $after (local.get $id))))))))
         (local.set $p (call $after (local.get $p)))
         (br $more)))
     i32.const 0)
@@ -1343,16 +1368,18 @@
   (func $param_tag (param $name i32) (param $end i32)
     (local $id i32) (local $param i32)
     (local.set $id (local.get $name))
-    (local.set $param (call $parameter (local.get $name) (local.get $end)))
+    (local.set $param (call $parameter (local.get $name) (local.get $end) (i32.const 0)))
     (if (i32.and (i32.eqz (local.get $param)) (i32.eq (i32.load8_u (local.get $name)) (i32.const 36)))
       (then
         (local.set $id (i32.add (local.get $name) (i32.const 1)))
-        (local.set $param (call $parameter (local.get $id) (local.get $end)))))
+        (local.set $param (call $parameter (local.get $id) (local.get $end) (i32.const 0)))))
     (if (i32.eqz (global.get $pass))
       (then
         (call $literal (i32.const 5290))
         (call $text (local.get $id) (local.get $end))
         (return)))
+    (if (i32.eqz (local.get $param))
+      (then (local.set $param (call $parameter (local.get $id) (local.get $end) (i32.const 1)))))
     (if (local.get $param)
       (then
         (if (i32.eq (global.get $ty) (global.get $ty_end)) (then (return)))
@@ -2042,8 +2069,19 @@
       (i32.or (i32.eq (local.get $c) (i32.const 92))
         (i32.or (i32.eq (local.get $c) (i32.const 124)) (i32.eq (local.get $c) (i32.const 126))))))
 
-  ;; Inspect the identifier without replacing its source token. Decode
-  ;; quoted bytes into the unused end of the names arena.
+  ;; Decode a quoted identifier body into the unused end of the names arena.
+  (func $quoted_name_bytes (param $p i32) (param $endp i32) (param $scratch i32) (result i32 i32)
+    (local $n i32)
+    (call $reject (i32.gt_u (i32.add (local.get $scratch) (i32.sub (local.get $endp) (local.get $p)))
+        (i32.const 10616832)) (i32.const 4450))
+    (local.set $n (call $decode_string (local.get $p) (local.get $endp) (local.get $scratch)))
+    (if (i32.le_s (local.get $n) (i32.const 0)) (then (return (i32.const 0) (i32.const 0))))
+    (if (i32.eqz (call $valid_utf8 (local.get $scratch) (i32.add (local.get $scratch) (local.get $n))))
+      (then (return (i32.const 0) (i32.const 0))))
+    (local.get $scratch)
+    (local.get $n))
+
+  ;; Inspect the identifier without replacing its source token.
   (func $identifier_bytes (param $id i32) (param $scratch i32) (result i32 i32)
     (local $p i32) (local $endp i32) (local $n i32)
     (local.set $p (i32.load (local.get $id)))
@@ -2053,14 +2091,7 @@
     (local.set $endp (i32.add (local.get $p) (local.get $n)))
     (local.set $p (i32.add (local.get $p) (i32.const 1)))
     (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 34))
-      (then
-        (call $reject (i32.gt_u (i32.add (local.get $scratch) (i32.sub (local.get $endp) (local.get $p)))
-            (i32.const 10616832)) (i32.const 4450))
-        (local.set $n (call $decode_string (local.get $p) (local.get $endp) (local.get $scratch)))
-        (if (i32.le_s (local.get $n) (i32.const 0)) (then (return (i32.const 0) (i32.const 0))))
-        (if (i32.eqz (call $valid_utf8 (local.get $scratch) (i32.add (local.get $scratch) (local.get $n))))
-          (then (return (i32.const 0) (i32.const 0))))
-        (return (local.get $scratch) (local.get $n))))
+      (then (return (call $quoted_name_bytes (local.get $p) (local.get $endp) (local.get $scratch)))))
     (local.set $n (local.get $p))
     (loop $plain
       (if (i32.eqz (call $id_char (i32.load8_u (local.get $n))))
@@ -2351,7 +2382,7 @@
           (local.set $id (local.get $value))
           (local.set $stop (call $until (local.get $id) (local.get $end) (i32.const 0)))
           (if (i32.and (i32.eq (i32.load8_u (local.get $id)) (i32.const 36))
-              (i32.eqz (call $parameter (local.get $id) (local.get $stop))))
+              (i32.eqz (call $parameter (local.get $id) (local.get $stop) (i32.const 0))))
             (then (local.set $id (i32.add (local.get $id) (i32.const 1)))))
           (call $escaped (local.get $id) (i32.sub (local.get $stop) (local.get $id)))
           (local.set $value (call $skip_space (local.get $stop) (local.get $end)))
