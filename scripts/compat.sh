@@ -227,3 +227,4 @@ cp bootstrap/editor.watt "$work/"
 guest c3 build editor.watt -o query-editor.wasm
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-record-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" node scripts/check-query-layout-boundary.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
