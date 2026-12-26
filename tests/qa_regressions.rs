@@ -1237,3 +1237,45 @@ fn profile_source_lines_and_pprof_preserve_physical_rows_and_byte_columns() {
         assert_eq!(p.read("case.watt"), source.as_bytes());
     }
 }
+
+#[test]
+fn report_comparison_keeps_each_change_on_one_line_and_preserves_case_ids() {
+    let p = Project::new("compare-log");
+    let source = r#"(module
+        (func (export "id") (param i32) (result i32)
+          (test $"first\0aFAIL detail" (args 5) (expect 5))
+          local.get 0))"#;
+    p.put("id.watt", source);
+    p.cli(&["test", "id.watt", "--report", "before.json"], 0);
+    // Both runs pass. No part of a name may appear to be a new verdict.
+    p.put("id.watt", &source.replace("5)", "7)"));
+    let text = p.cli(
+        &[
+            "test",
+            "id.watt",
+            "--compare",
+            "before.json",
+            "--report",
+            "after.json",
+        ],
+        0,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&p.read("after.json")).unwrap();
+    let id = "test_id@first\nFAIL detail";
+    assert_eq!(report["tests"][0]["id"], id);
+    assert_eq!(
+        report["changes"],
+        serde_json::json!([
+            "suite changed",
+            format!("{id}: expectation changed from 5 to 7"),
+            format!("{id}: arguments changed")
+        ])
+    );
+    let printed = r"test_id@first\nFAIL detail";
+    assert_eq!(
+        text,
+        format!(
+            "suite changed\n{printed}: expectation changed from 5 to 7\n{printed}: arguments changed\nPASS {printed} (1)\n"
+        )
+    );
+}
