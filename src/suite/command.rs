@@ -74,6 +74,7 @@ impl Options {
                 "expected source for extraction"
             );
         } else {
+            let inline_target = crate::inline_target(path, replacement);
             let text = read_source(path)?;
             minimum = spec::minimum(&text)?;
             if spec::is_suite(&text)? {
@@ -96,22 +97,7 @@ impl Options {
                         source_cache.bypass("required coverage");
                     }
                 }
-                // A source used in both roles must keep the same production
-                // bytes as its inline cases, even across an atomic save.
-                // Compare paths, not contents: two copies can link differently.
-                if let Some(target) = replacement.filter(|p| !binary(p)) {
-                    // Path equality would also accept "file/" and "file/."
-                    // even though opening a regular file as a directory fails.
-                    if path.as_os_str() == target.as_os_str()
-                        || path
-                            .canonicalize()
-                            .ok()
-                            .zip(target.canonicalize().ok())
-                            .is_some_and(|(entry, other)| entry == other)
-                    {
-                        replacement = None;
-                    }
-                }
+                replacement = inline_target;
                 let track_coverage = !self.emit
                     && replacement.is_none()
                     && (self.coverage || minimum.is_some() || external.is_some());

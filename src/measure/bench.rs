@@ -528,16 +528,19 @@ pub(super) fn run(
     }
     let path = input.context("missing benchmark input")?;
     let mut built = None;
+    let mut replacement = o.target.as_deref();
     let cases = if let Some(suite) = &o.suite {
         ensure!(o.target.is_none(), "cannot combine --suite and --target");
         spec::benchmarks(&read_source(suite, &o.root)?)?
     } else if binary(path) {
         extract(path)?
     } else {
+        let inline_target = crate::inline_target(path, replacement);
         let text = read_source(path, &o.root)?;
         if spec::is_suite(&text)? {
             spec::benchmarks(&text)?
         } else {
+            replacement = inline_target;
             let clock = Instant::now();
             let build = workspace.snapshot(path, Some(&text))?;
             built = Some((build.wasm, Some(clock.elapsed().as_nanos() as u64)));
@@ -562,7 +565,7 @@ pub(super) fn run(
         write(out, &harness(&cases)?)?;
         return Ok(0);
     }
-    let (bytes, build) = if let Some(implementation) = &o.target {
+    let (bytes, build) = if let Some(implementation) = replacement {
         target(implementation, workspace)?
     } else if o.suite.is_some() {
         target(path, workspace)?

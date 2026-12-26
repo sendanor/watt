@@ -3366,6 +3366,75 @@ fn cli_with_open_input(
 
 #[cfg(unix)]
 #[test]
+fn saving_a_link_during_the_read_does_not_hide_a_separate_target() {
+    let p = Project::new("inline-target-alias");
+    let first = r#"(module (func (export "id") (param i32) (result i32)
+        (test (args 5) (expect 1))
+        (benchmark "fixture" (args 5) (expect 1)) i32.const 0))"#;
+    p.put("other.watt", &first.replace("i32.const 0", "i32.const 1"));
+    for verb in ["bench", "test"] {
+        p.put("input.watt", first);
+        std::os::unix::fs::symlink("other.watt", p.0.join("save.watt")).unwrap();
+        let out = cli_with_replaced_input(
+            &p,
+            &[verb, "input.watt", "--target", "other.watt"],
+            "input.watt",
+            first,
+            "save.watt",
+        );
+        assert!(out.status.success(), "{out:?}");
+        fs::remove_file(p.0.join("input.watt")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn benchmarking_a_source_against_itself_keeps_the_first_snapshot() {
+    let p = Project::new("bench-self-target");
+    let revision = |value| {
+        format!(
+            r#"(module (func (export "id") (param i32) (result i32)
+              (benchmark "fixture" (args 5) (expect {})) i32.const {value}))"#,
+            1 - value
+        )
+    };
+    for (value, target) in [(0, "input.watt"), (1, "./input.watt")] {
+        let first = revision(value);
+        let second = revision(1 - value);
+        p.put("input.watt", &first);
+        p.put("other.watt", &second);
+        let mut args = [
+            "bench",
+            "input.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+            "--json",
+            "--report",
+            "out.json",
+            "--target",
+            "other.watt",
+        ];
+        // Only a deliberately different implementation satisfies the fixture.
+        p.cli(&args, 0);
+        let prior = p.read("out.json");
+        let report: serde_json::Value = serde_json::from_slice(&prior).unwrap();
+        assert_eq!(report["runtime"][0]["result"], 1 - value);
+        *args.last_mut().unwrap() = target;
+        let error = p.cli(&args, 2);
+        assert!(error.contains("fixture: expected"), "{error}");
+        let out = cli_with_replaced_input(&p, &args, "input.watt", &first, "other.watt");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, error.as_bytes());
+        assert_eq!(p.read("out.json"), prior);
+        assert_eq!(p.read("input.watt"), second.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn testing_a_source_against_itself_keeps_the_first_snapshot() {
     let p = Project::new("source-self-target");
     let revision = |value| {

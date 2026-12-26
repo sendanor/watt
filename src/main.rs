@@ -99,6 +99,25 @@ fn binary(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "wasm")
 }
 
+// Resolve before reading inline cases. An atomic save can change what
+// the entry path points to before the original file reaches EOF.
+// Distinct source paths with identical text can link differently.
+fn inline_target<'a>(entry: &Path, target: Option<&'a Path>) -> Option<&'a Path> {
+    let target = target?;
+    if binary(target) {
+        return Some(target);
+    }
+    // Path equality alone also matches "file/" and "file/.", which
+    // cannot be opened when "file" is an ordinary source file.
+    let same = entry.as_os_str() == target.as_os_str()
+        || entry
+            .canonicalize()
+            .ok()
+            .zip(target.canonicalize().ok())
+            .is_some_and(|(entry, other)| entry == other);
+    (!same).then_some(target)
+}
+
 fn load(path: &Path, root: &Path) -> Result<Vec<u8>> {
     if binary(path) {
         read(path)

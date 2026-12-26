@@ -19,6 +19,8 @@ An inline case belongs to an exported `(i32) -> i32` function. Give each case a 
 
 ## Reuse one benchmark across implementations
 
+When an inline benchmark and its explicit `--target` name the same source file, the native CLI compiles it once. Saving a new version during the run cannot pair the old fixture with the new implementation. Use a separate target file to compare implementations.
+
 The [standalone suite](../examples/measure/square-bench.watt) binds the same cases to an interface. The commands below produce identical harnesses and run one of them against another implementation.
 
 ```sh
