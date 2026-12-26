@@ -288,6 +288,10 @@ impl Case {
                 ),
             ));
         }
+        Self::normalize_identities(cases, display)
+    }
+
+    fn normalize_identities(cases: &mut [Self], display: impl Fn(&Span) -> Span) -> Result<()> {
         let mut names = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
         for case in cases {
@@ -542,7 +546,9 @@ impl Report {
     }
 
     pub fn compare(&mut self, mut old: Self) -> Result<()> {
-        Case::normalize(&mut old.tests)?;
+        // Historical cases are metadata. Check their identities, but charge
+        // only the cases compiled or run now against WATT_TEST_CASES.
+        Case::normalize_identities(&mut old.tests, Span::clone)?;
         let changes = &mut self.changes;
         let binary_changed = self.implementation_sha256 != old.implementation_sha256;
         let code_changed = match (&old.code_sha256, &self.code_sha256) {
