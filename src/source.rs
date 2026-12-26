@@ -250,6 +250,17 @@ impl fmt::Display for Typed {
 }
 
 pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
+    collect_dependencies(source, |path, _| path)
+}
+
+pub(crate) fn dependency_sites(source: &str) -> Result<(Vec<(String, usize)>, bool)> {
+    collect_dependencies(source, |path, start| (path, start))
+}
+
+fn collect_dependencies<T>(
+    source: &str,
+    import: impl Fn(String, usize) -> T,
+) -> Result<(Vec<T>, bool)> {
     let mut paths = Vec::new();
     let mut tests = false;
     let module = module(source)?;
@@ -261,13 +272,14 @@ pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
         .collect::<std::collections::BTreeSet<_>>();
     for field in &module.children {
         if field.head() == "import-source" {
-            paths.push(
+            paths.push(import(
                 field
                     .children
                     .get(1)
                     .context("missing import path")?
                     .string()?,
-            );
+                field.start,
+            ));
         }
         let has_tests = |f: &Form<'_>| {
             f.head() == "func" && f.children.iter().any(|item| item.head() == "test")

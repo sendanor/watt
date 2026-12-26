@@ -4,6 +4,7 @@ use crate::source::{self, Span};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
@@ -90,7 +91,7 @@ pub fn instrument(
                 expansion.origins.is_empty(),
                 "typed coverage requires unexpanded source"
             );
-            let copy = typed(&entry, &root, Some(raw), true, None)?;
+            let copy = typed(&entry, &root, (raw, &expansion), true, None)?;
             source::coverage::Instrumented::guest(target, &copy.wasm)
         }
         result => result,
@@ -172,7 +173,7 @@ pub(crate) fn editor_snapshot(
         None => typed(
             &source.entry,
             &source.root,
-            Some(&source.expansion.text),
+            (&source.raw, &source.expansion),
             false,
             buffers,
         )
@@ -212,9 +213,13 @@ impl SourceSnapshot {
         eligible: impl Fn(&[u8]) -> bool,
         encode: impl FnOnce(Build) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
-        let (disk, name, tests) =
-            typed_disk(&self.entry, &self.root, Some(&self.expansion.text), None)
-                .map_err(|error| self.typed_error(error))?;
+        let (disk, name, tests) = typed_disk(
+            &self.entry,
+            &self.root,
+            Some((&self.raw, &self.expansion)),
+            None,
+        )
+        .map_err(|error| self.typed_error(error))?;
         let compiler = crate::host::bundled_compiler().map_err(|error| self.typed_error(error))?;
         let key = crate::build_cache::key(action, &self.raw, &disk, name, tests, &compiler)?;
         cache.record(&self.root, key, eligible, || {
@@ -367,11 +372,11 @@ pub fn isolated(text: &str) -> Result<()> {
 fn typed(
     entry: &Path,
     root: &Path,
-    buffer: Option<&str>,
+    prepared: (&str, &source::expand::Expansion),
     coverage: bool,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<Build> {
-    let (disk, name, tests) = typed_disk(entry, root, buffer, buffers)?;
+    let (disk, name, tests) = typed_disk(entry, root, Some(prepared), buffers)?;
     let command = if coverage {
         crate::host::TypedCommand::Cover
     } else {
@@ -380,17 +385,35 @@ fn typed(
     crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())
 }
 
+struct ImportSite {
+    importer: String,
+    span: Span,
+    entry_start: usize,
+}
+
+impl ImportSite {
+    fn locate(&self, error: anyhow::Error) -> anyhow::Error {
+        error.context(source::expand::Located(
+            self.entry_start,
+            format!(
+                "{}:{}: import-source (byte {})",
+                self.importer, self.span, self.span.start
+            ),
+        ))
+    }
+}
+
 // Collect exactly the same confined source graph for builds and profiling.
 fn typed_disk<'a>(
     entry: &'a Path,
     root: &Path,
-    buffer: Option<&str>,
+    prepared: Option<(&str, &source::expand::Expansion)>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<(crate::disk::Disk, &'a str, bool)> {
     let mut disk = crate::disk::Disk::new(Path::new(""))?;
-    let mut pending = vec![entry.to_path_buf()];
+    let mut pending: Vec<(PathBuf, Option<ImportSite>)> = vec![(entry.to_path_buf(), None)];
     let mut tests = false;
-    while let Some(file) = pending.pop() {
+    while let Some((file, site)) = pending.pop() {
         let name = file
             .strip_prefix(root)?
             .to_str()
@@ -398,37 +421,82 @@ fn typed_disk<'a>(
         if disk.exists(name) {
             continue;
         }
-        ensure!(
-            file.is_file() && file.canonicalize()? == file,
-            "expected a regular source inside the workspace: {name}"
-        );
-        let text = input(&file, buffer.filter(|_| file == entry), buffers)
-            .with_context(|| name.to_owned())?;
-        let (paths, cases) = source::dependencies(&text).with_context(|| name.to_owned())?;
-        tests |= file == entry && cases;
-        disk.insert(name, text.into_bytes())?;
-        for path in paths {
+        let locate = |error| match &site {
+            Some(site) => site.locate(error),
+            None => error,
+        };
+        let (raw, ready) = (|| {
             ensure!(
-                Path::new(&path).is_relative(),
-                "expected a relative local source path"
+                file.is_file() && file.canonicalize()? == file,
+                "expected a regular source inside the workspace: {name}"
             );
-            let mut dep = file.parent().context("missing parent")?.to_owned();
-            for component in Path::new(&path).components() {
-                if component == std::path::Component::ParentDir {
-                    ensure!(dep != root, "source escapes workspace");
-                    dep.pop();
-                } else {
-                    dep.push(component);
-                }
+            if let Some((raw, expanded)) = prepared.filter(|_| file == entry) {
+                return Ok((Cow::Borrowed(raw), Some(expanded)));
             }
-            pending.push(dep);
+            Ok((
+                read_input(&file, buffers).with_context(|| name.to_owned())?,
+                None,
+            ))
+        })()
+        .map_err(locate)?;
+        let lowered = ready
+            .is_none()
+            .then(|| source::expand::lower(&raw, true))
+            .transpose()
+            .with_context(|| name.to_owned())
+            .map_err(locate)?;
+        let expanded = ready.or(lowered.as_ref()).expect("source is lowered");
+        let (paths, cases) = source::dependency_sites(&expanded.text)
+            .with_context(|| name.to_owned())
+            .map_err(locate)?;
+        tests |= file == entry && cases;
+        for (path, start) in paths {
+            let edge = ImportSite {
+                importer: name.into(),
+                span: Span::at(&raw, expanded.original(start), 1),
+                // Nested errors appear at the first import in the entry
+                // document. The message identifies the actual failing edge.
+                entry_start: site.as_ref().map_or(start, |parent| parent.entry_start),
+            };
+            let dep = typed_import_path(&file, root, &path).map_err(|error| edge.locate(error))?;
+            pending.push((dep, Some(edge)));
         }
+        let bytes = match lowered {
+            Some(expanded) => expanded.text.into_bytes(),
+            None => expanded.text.as_bytes().to_vec(),
+        };
+        disk.insert(name, bytes)?;
     }
     let name = entry
         .strip_prefix(root)?
         .to_str()
         .context("non-UTF-8 path")?;
     Ok((disk, name, tests))
+}
+
+fn typed_import_path(file: &Path, root: &Path, path: &str) -> Result<PathBuf> {
+    let path = Path::new(path);
+    ensure!(path.is_relative(), "expected a relative local source path");
+    let mut dep = file.parent().context("missing parent")?.to_owned();
+    for component in path.components() {
+        if component == std::path::Component::ParentDir {
+            ensure!(dep != root, "source escapes workspace");
+            dep.pop();
+        } else {
+            dep.push(component);
+        }
+    }
+    Ok(dep)
+}
+
+fn read_input<'a>(
+    path: &Path,
+    buffers: Option<&BTreeMap<PathBuf, &'a str>>,
+) -> Result<Cow<'a, str>> {
+    match buffers.and_then(|open| open.get(path)) {
+        Some(text) => Ok(Cow::Borrowed(text)),
+        None => Ok(Cow::Owned(fs::read_to_string(path)?)),
+    }
 }
 
 fn input(
@@ -438,17 +506,7 @@ fn input(
 ) -> Result<String> {
     match buffer {
         Some(text) => Ok(text.to_owned()),
-        None => {
-            let saved;
-            let source = match buffers.and_then(|open| open.get(path)) {
-                Some(text) => *text,
-                None => {
-                    saved = fs::read_to_string(path)?;
-                    &saved
-                }
-            };
-            Ok(source::expand::lower(source, true)?.text)
-        }
+        None => Ok(source::expand::lower(&read_input(path, buffers)?, true)?.text),
     }
 }
 

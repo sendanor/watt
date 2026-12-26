@@ -651,6 +651,25 @@ fn typed_import_diagnostics_track_the_entry_edge() {
     for part in ["middle.watt", "4:13", "gone.watt"] {
         assert!(error.contains(part), "{error}");
     }
+    // Lowering a macro before the import moves the compiler's input bytes.
+    // The projected entry span and the child location must use saved source.
+    let prefix = "  (macro $unused (result i32) (; 🌙 ;) (i32.const 5))\r\n";
+    let expanded_middle = middle.replacen("(module\r\n", &format!("(module\r\n{prefix}"), 1);
+    let expanded_outer = outer.replacen("(module\r\n", &format!("(module\r\n{prefix}"), 1);
+    p.put("middle.watt", &expanded_middle);
+    p.put("outer.watt", &expanded_outer);
+    let query = parse(&p.cli(&["query", "outer.watt", "--format", "json"], 0));
+    let issue = &query["diagnostics"][0];
+    let at = expanded_outer.find("(import-source").unwrap();
+    assert_eq!(
+        issue["span"],
+        json!({"start": at, "end": at+1, "line": 4, "column": 3})
+    );
+    let child_at = expanded_middle.rfind("(import-source").unwrap();
+    assert!(issue["message"].as_str().unwrap().contains(&format!(
+        "middle.watt:5:13: import-source (byte {child_at})"
+    )));
+
     p.put("gone.watt", leaf);
     assert_eq!(p.cli(&["run", "outer.watt"], 0), "10\n");
 }
