@@ -4038,13 +4038,17 @@ fn shared_query_reads_unsaved_text_without_publishing() {
     let source = include_str!("../bootstrap/source.watt");
     for (old, replacement) in [
         (
-            "(then (call $snapshot))",
-            "(then unreachable (call $snapshot))",
+            "(func $snapshot (local $id i32)",
+            "(func $snapshot (local $id i32) unreachable",
         ),
         ("(call $query_input)", "(call $literal (i32.const 60600))"),
     ] {
-        let custom = source.replace(old, replacement);
-        assert_ne!(custom, source);
+        assert_eq!(
+            source.matches(old).count(),
+            1,
+            "expected one mutation site: {old}"
+        );
+        let custom = source.replacen(old, replacement, 1);
         command(&p, "source", &custom);
         let before = p.read("dev");
         shell(&p, &["query", "main.watt"], 2);
