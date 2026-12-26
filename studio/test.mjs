@@ -2215,9 +2215,13 @@ test("WATT rechecks report samples and guards benchmark comparisons", async t =>
   ]) assert((await cmd(raw)).error, raw);
   assert.deepEqual(await snapshot(env.DB, owner), before);
 
-  const inspect = text => benchmark(modules, { artifacts: { "old.json": encode(new TextEncoder().encode(text)) } },
-    ["bench", "", "", "", "", "1000", "7", "42", "1100", "json", "", "", "", "old.json", ""],
+  const inspect = (text, limit = "1100") => benchmark(modules, { artifacts: { "old.json": encode(new TextEncoder().encode(text)) } },
+    ["bench", "", "", "", "", "1000", "7", "42", limit, "json", "", "", "", "old.json", ""],
     x => x, () => { throw Error("Recheck must never load a module."); });
+  const large = first.output.replace('"samples_ns_per_op":[1000', '"samples_ns_per_op":[9007199254740992');
+  assert.notEqual(large, first.output);
+  assert.equal((await inspect(large, "9007199254740992")).passed, false);
+  assert.equal((await inspect(large, "9007199254740993")).passed, true);
   for (const [pattern, replacement] of [
     [/"seed":\d+/, '"seed":-1'], [/"seed":\d+/, '"seed":"42"'],
     [/"samples":3/, '"samples":0'], [/"iterations":1000/, '"iterations":999'],

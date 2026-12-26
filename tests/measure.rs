@@ -284,6 +284,57 @@ fn workload_and_criteria_have_independent_history() {
 }
 
 #[test]
+fn recheck_preserves_integer_nanosecond_limits_above_f64_precision() {
+    let p = project("bench-precise-limit");
+    let mut history = json_run(
+        &p,
+        &[
+            "bench",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+        ],
+    );
+    p.put("shell.watt", include_str!("../bootstrap/shell.watt"));
+    p.cli(&["build", "shell.watt", "-o", "watt.wasm"], 0);
+    p.cli(&["disk", "create", "dev", "watt.wasm"], 0);
+    let shell = ["run", "--shell", "--disk", "dev", "watt.wasm", "--"];
+    let base = 1u64 << 53;
+    for (sample, limit, passed) in [
+        (base as f64, base + 1, true),
+        (base as f64, base, false),
+        (0.999, 1, true),
+        (1.001, 1, false),
+        (u64::MAX as f64, u64::MAX, false),
+    ] {
+        for case in history["runtime"].as_array_mut().unwrap() {
+            case["samples_ns_per_op"] = json!([sample]);
+        }
+        p.put("old.json", &history.to_string());
+        p.cli(&["disk", "put", "dev", "old.json", "old.json"], 0);
+        for prefix in [&[][..], shell.as_slice()] {
+            let value = limit.to_string();
+            let mut args = prefix.to_vec();
+            args.extend([
+                "bench",
+                "--recheck",
+                "old.json",
+                "--max-ns",
+                &value,
+                "--json",
+            ]);
+            let output = p.cli(&args, i32::from(!passed));
+            let report: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(report["passed"], passed);
+            assert_eq!(report["max_ns"], limit);
+            assert_eq!(report["runtime"][0]["samples_ns_per_op"], json!([sample]));
+        }
+    }
+}
+
+#[test]
 fn recheck_never_publishes_an_unreadable_throughput() {
     let p = Project::new("bench-finite-recheck");
     p.put(

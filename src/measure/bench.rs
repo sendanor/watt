@@ -333,10 +333,13 @@ impl Report {
     }
 
     fn evaluate(&mut self) {
+        // For positive samples and an integer limit, floor(n) < limit iff n < limit.
+        // Casting the limit to f64 instead can lose a nanosecond above 2^53.
+        // Saturation at u64::MAX still fails every possible strict upper bound.
         self.passed = self.max_ns.is_none_or(|limit| {
             self.runtime
                 .iter()
-                .all(|t| t.samples_ns_per_op.iter().all(|&n| n < limit as f64))
+                .all(|t| t.samples_ns_per_op.iter().all(|&n| (n as u64) < limit))
         });
     }
 

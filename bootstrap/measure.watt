@@ -201,13 +201,16 @@
     (f64.div (f64.const 1000000000) (call $median)))
 
   ;; All samples must be measurable and strictly below the threshold.
+  ;; Truncate the positive sample to compare with the exact integer limit.
+  ;; Rounding the limit to f64 loses precision above 2^53. A saturated
+  ;; sample cannot pass any unsigned limit.
   ;; @param limit Unsigned nanosecond limit, ignored when checking the clock.
   ;; @param enforce One to check the threshold as well as the clock.
   ;; @returns {i32} One on success.
   (func $passes (param $limit i64) (param $enforce i32) (result i32)
     (i32.and (global.get $timed)
       (i32.or (i32.eqz (local.get $enforce))
-        (f64.lt (global.get $largest) (f64.convert_i64_u (local.get $limit))))))
+        (i64.lt_u (i64.trunc_sat_f64_u (global.get $largest)) (local.get $limit)))))
 
   (data (i32.const 4001500) "\0bwatt.map.v1")
   ;; Decode the compiler's final custom section in a separate instance.
