@@ -1,9 +1,10 @@
 //! Offline structural comparison. Never resolve a path outside the selection.
-use super::{flag, Form, Tree};
+use super::{flag, identifier_key, Form, Tree};
 use crate::source::index;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -257,7 +258,7 @@ fn access(op: &str) -> bool {
 
 #[derive(Default)]
 struct Function<'a> {
-    locals: BTreeMap<&'a str, usize>,
+    locals: BTreeMap<Cow<'a, str>, usize>,
     count: usize,
     signature: Vec<Atom>,
     labels: Vec<Option<&'a str>>,
@@ -269,7 +270,8 @@ impl<'a> Function<'a> {
     fn declare(&mut self, module: &Module<'_>, form: &Form<'a>, named: bool) -> Option<()> {
         let mut types = &form.children[1..];
         if named {
-            if self.locals.insert(types[0].text, self.count).is_some() {
+            let name = identifier_key(types[0].text)?;
+            if self.locals.insert(name, self.count).is_some() {
                 return None;
             }
             types = &types[1..];
@@ -326,7 +328,7 @@ impl<'a> Function<'a> {
                 "local.get" | "local.set" | "local.tee" => {
                     let operand = iter.next()?.text;
                     let index = if operand.starts_with('$') {
-                        *self.locals.get(operand)?
+                        *self.locals.get(identifier_key(operand)?.as_ref())?
                     } else {
                         index(operand)?
                     };
