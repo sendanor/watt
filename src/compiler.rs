@@ -512,17 +512,6 @@ fn read_input<'a>(
     }
 }
 
-fn input(
-    path: &Path,
-    buffer: Option<&str>,
-    buffers: Option<&BTreeMap<PathBuf, &str>>,
-) -> Result<String> {
-    match buffer {
-        Some(text) => Ok(text.to_owned()),
-        None => Ok(source::expand::lower(&read_input(path, buffers)?, true)?.text),
-    }
-}
-
 // Keep editor diagnostics independent of absolute paths and OS messages.
 // The normal linker still carries its detailed chain for command-line builds.
 #[derive(Debug)]
@@ -674,25 +663,25 @@ impl Linker<'_> {
         entry: bool,
         buffer: Option<&str>,
     ) -> Result<(Exports, Vec<u8>)> {
-        let original = if self.locations.is_some() {
-            Some(fs::read_to_string(path)?)
-        } else {
-            None
+        let parse = || -> Result<_> {
+            if let Some(text) = buffer {
+                return Ok((source::parse(text)?, None, None));
+            }
+            let raw = read_input(path, self.buffers)?;
+            let expansion = source::expand::lower(&raw, true)?;
+            let parsed = source::parse(&expansion.text)?;
+            // Keep the original only if a source map can change positions
+            // or profiling needs to record this module.
+            if self.locations.is_some() || !expansion.origins.is_empty() {
+                Ok((parsed, Some(raw), Some(expansion)))
+            } else {
+                Ok((parsed, None, None))
+            }
         };
-        let expansion = original
-            .as_deref()
-            .map(|text| source::expand::lower(text, true))
-            .transpose()?;
-        let parsed = input(
-            path,
-            expansion.as_ref().map(|x| x.text.as_str()).or(buffer),
-            self.buffers,
-        )
-        .and_then(|input| source::parse(&input));
-        let source = if entry {
-            parsed?
+        let (source, original, expansion) = if entry {
+            parse()?
         } else {
-            parsed.with_context(|| {
+            parse().with_context(|| {
                 path.strip_prefix(&self.root)
                     .unwrap_or(path)
                     .display()

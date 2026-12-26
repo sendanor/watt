@@ -992,7 +992,7 @@ fn literal_precondition_message_uses_original_columns_after_a_macro() {
         "  (func $id (export \"id\") (param $v i32) (result i32)",
         "    (requires (i32.gt_s (local.get $v) (i32.const 0)))",
         "    local.get $v)",
-        "  (func (result i32) (; 🌍 ;) (i32.add ($one) (call $id (i32.const 0)))))",
+        "  (func (export \"probe\") (result i32) (; 🌍 ;) (i32.add ($one) (call $id (i32.const 0)))))",
     ]
     .join("\r\n");
     let byte = source.find("call ").unwrap();
@@ -1012,6 +1012,13 @@ fn literal_precondition_message_uses_original_columns_after_a_macro() {
         diagnostic["span"],
         serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
     );
+    p.put(
+        "root.watt",
+        "(module (import-source \"entry.watt\" \"probe\" (func (result i32))))",
+    );
+    let error = p.cli(&["check", "root.watt"], 2);
+    assert!(error.contains("import-source \"entry.watt\""), "{error}");
+    assert!(error.contains(&message), "{error}");
 }
 
 #[test]
