@@ -67,6 +67,33 @@ function checkStrings(compile, previous, left, right, inspect) {
   assert.deepEqual(readFileSync(output), previous)
 }
 
+// A dollar sign needs at least one idchar. The same bytes that are
+// reserved in a bare name can be part of a quoted UTF-8 identifier.
+function checkIdentifiers(compile, previous) {
+  const punctuation = "$a!#$%&'*+-./:<=>?@\\^_\x60|~"
+  const valid = ["$id", "$$", punctuation, '$"säde"', '$"s\\c3\\a4de"',
+    '$"a,b"', '$"a[b]"', '$"a{b}"', '$"a\\7fb"']
+  const invalid = ["$", "$säde", "$a,b", "$a[b]", "$a{b}", "$a\x7fb"]
+  for (const id of [...valid, ...invalid]) {
+    const bad = invalid.includes(id)
+    const text = "(module (func " + id + " (result i32) i32.const 7)" +
+      ' (func (export "probe") (result i32) call ' + id + "))"
+    writeFileSync(join(dir, "probe.wat"), text)
+    writeFileSync(output, previous)
+    const { status, stderr } = compile()
+    const label = compile.name + " " + JSON.stringify(id)
+    assert.equal(status, bad ? 2 : 0, label + "\n" + stderr)
+    const bytes = readFileSync(output)
+    if (bad) {
+      assert.ok(stderr.length, label)
+      assert.deepEqual(bytes, previous, label)
+    } else {
+      assert.notDeepEqual(bytes, previous, label)
+      assert.equal(new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.probe(), 7, label)
+    }
+  }
+}
+
 try {
   for (const compile of [native, guest]) {
     let good
@@ -99,6 +126,7 @@ try {
     checkStrings(compile, good, '(module (import "env"', '"tick" (func (result i32))))', mod => {
       assert.deepEqual(WebAssembly.Module.imports(mod), [{ module: "env", name: "tick", kind: "function" }])
     })
+    checkIdentifiers(compile, good)
   }
   console.log("Native WAT and the guest compiler reject invalid separators and preserve prior Wasm.")
 } finally {
