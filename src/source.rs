@@ -601,11 +601,8 @@ fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
 // reader visits folded and flat operations in the encoder's order. The
 // implicit final end has no token, so use the function declaration.
 impl Source {
-    pub fn location(&self, error: &anyhow::Error) -> Option<usize> {
+    pub fn instruction_location(&self, offset: usize) -> Option<usize> {
         use wast::core::{FuncKind, ModuleField, ModuleKind};
-        let offset = error
-            .downcast_ref::<wasmparser::BinaryReaderError>()?
-            .offset();
         let mut buf = wast::parser::ParseBuffer::new(&self.wat).ok()?;
         buf.track_instr_spans(true);
         let module = wast::parser::parse::<wast::Wat>(&buf).ok()?;

@@ -136,9 +136,12 @@ pub fn check(bytes: &[u8], limits: &Limits) -> Result<()> {
 
 // Consecutive constants supply known call operands. At any other stack
 // operation forget them and rely on the generated guard for dynamic calls.
-pub fn literal_calls(bytes: &[u8], pre: &mut BTreeMap<u32, (usize, Evaluator)>) -> Result<()> {
+pub fn rejected_literal_call(
+    bytes: &[u8],
+    pre: &mut BTreeMap<u32, (usize, Evaluator)>,
+) -> Result<Option<usize>> {
     if pre.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut literals = vec![];
     for item in Parser::new(0).parse_all(bytes) {
@@ -152,11 +155,10 @@ pub fn literal_calls(bytes: &[u8], pre: &mut BTreeMap<u32, (usize, Evaluator)>) 
                     }
                     Operator::Call { function_index } => {
                         if let Some((count, check)) = pre.get_mut(&function_index) {
-                            if literals.len() >= *count {
-                                ensure!(
-                                    check.call(&literals[literals.len() - *count..])? != 0,
-                                    "PRECONDITION_FAILED at call offset {offset}"
-                                );
+                            if literals.len() >= *count
+                                && check.call(&literals[literals.len() - *count..])? == 0
+                            {
+                                return Ok(Some(offset));
                             }
                         }
                     }
@@ -166,5 +168,5 @@ pub fn literal_calls(bytes: &[u8], pre: &mut BTreeMap<u32, (usize, Evaluator)>) 
             }
         }
     }
-    Ok(())
+    Ok(None)
 }

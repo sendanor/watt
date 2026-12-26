@@ -690,7 +690,10 @@ impl Linker<'_> {
             })?
         };
         if let Err(e) = validate(&source.wasm) {
-            let at = source.location(&e).unwrap_or_default();
+            let at = e
+                .downcast_ref::<wasmparser::BinaryReaderError>()
+                .and_then(|error| source.instruction_location(error.offset()))
+                .unwrap_or_default();
             return Err(e.context(source::expand::Located(at, format!("near byte {at}"))));
         }
         // Check type-only dependencies in a separate linker. Nothing emitted
@@ -918,7 +921,19 @@ impl Linker<'_> {
             }
             rules.insert(name.to_owned(), rule);
         }
-        source::effects::literal_calls(&source.wasm, &mut preconditions)?;
+        if let Some(offset) =
+            source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
+        {
+            if let Some(at) = source.instruction_location(offset) {
+                let span = Span::at(&source.wat, at, 1);
+                return Err(source::expand::Located(
+                    at,
+                    format!("{span}: PRECONDITION_FAILED at call"),
+                )
+                .into());
+            }
+            bail!("PRECONDITION_FAILED at call offset {offset}");
+        }
         if entry {
             self.tests = cases;
             for (&name, &index) in &exports {

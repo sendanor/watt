@@ -840,3 +840,39 @@ fn saved_suite_checks_effects_only_for_bound_aliases() {
         "{error}"
     );
 }
+
+#[test]
+fn literal_precondition_diagnostic_identifies_the_call_instruction() {
+    let p = Project::new("literal-contract-location");
+    for instructions in ["(call $id (i32.const VALUE))", "i32.const VALUE call $id"] {
+        let template = [
+            "(module",
+            "  (func $id (export \"id\") (param $v i32) (result i32)",
+            "    (requires (i32.gt_s (local.get $v) (i32.const 0)))",
+            "    local.get $v)",
+            "  (func (export \"probe\") (result i32)",
+            &format!("    (; 🌍 ;) {instructions}))"),
+        ]
+        .join("\r\n");
+        let build = ["build", "entry.watt", "-o", "value.wasm"];
+        p.put("entry.watt", &template.replace("VALUE", "5"));
+        p.cli(&build, 0);
+        let previous = p.read("value.wasm");
+        let bad = template.replace("VALUE", "0");
+        let byte = bad.find("call ").unwrap();
+        let column = bad[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
+        p.put("entry.watt", &bad);
+        let stderr = p.cli(&build, 2);
+        assert!(
+            stderr.contains(&format!("6:{column}: PRECONDITION_FAILED")),
+            "{stderr}"
+        );
+        assert_eq!(p.read("value.wasm"), previous);
+        let json = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            report["diagnostics"][0]["span"],
+            serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
+        );
+    }
+}
