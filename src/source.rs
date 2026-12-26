@@ -600,43 +600,40 @@ fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
 // Recover instruction positions only on validation failure. The binary
 // reader visits folded and flat operations in the encoder's order. The
 // implicit final end has no token, so use the function declaration.
-impl Source {
-    pub fn instruction_location(&self, offset: usize) -> Option<usize> {
-        use wast::core::{FuncKind, ModuleField, ModuleKind};
-        let mut buf = wast::parser::ParseBuffer::new(&self.wat).ok()?;
-        buf.track_instr_spans(true);
-        let module = wast::parser::parse::<wast::Wat>(&buf).ok()?;
-        if let wast::Wat::Module(wast::core::Module {
-            kind: ModuleKind::Text(fields),
-            ..
-        }) = module
-        {
-            let mut bodies =
-                wasmparser::Parser::new(0)
-                    .parse_all(&self.wasm)
-                    .filter_map(|p| match p {
-                        Ok(wasmparser::Payload::CodeSectionEntry(b)) => Some(b),
-                        _ => None,
-                    });
-            for field in fields {
-                if let ModuleField::Func(wast::core::Func {
-                    span,
-                    kind: FuncKind::Inline { expression, .. },
-                    ..
-                }) = field
-                {
-                    let body = bodies.next()?;
-                    if body.range().contains(&offset) {
-                        let ops = body.get_operators_reader().ok()?.into_iter_with_offsets();
-                        let token = ops
-                            .enumerate()
-                            .find(|(_, op)| op.as_ref().is_ok_and(|(_, pos)| *pos == offset))
-                            .and_then(|(i, _)| expression.instr_spans.as_ref()?.get(i));
-                        return Some(token.copied().unwrap_or(span).offset());
-                    }
+pub fn instruction_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
+    use wast::core::{FuncKind, ModuleField, ModuleKind};
+    let mut buf = wast::parser::ParseBuffer::new(wat).ok()?;
+    buf.track_instr_spans(true);
+    let module = wast::parser::parse::<wast::Wat>(&buf).ok()?;
+    if let wast::Wat::Module(wast::core::Module {
+        kind: ModuleKind::Text(fields),
+        ..
+    }) = module
+    {
+        let mut bodies = wasmparser::Parser::new(0)
+            .parse_all(wasm)
+            .filter_map(|p| match p {
+                Ok(wasmparser::Payload::CodeSectionEntry(b)) => Some(b),
+                _ => None,
+            });
+        for field in fields {
+            if let ModuleField::Func(wast::core::Func {
+                span,
+                kind: FuncKind::Inline { expression, .. },
+                ..
+            }) = field
+            {
+                let body = bodies.next()?;
+                if body.range().contains(&offset) {
+                    let ops = body.get_operators_reader().ok()?.into_iter_with_offsets();
+                    let token = ops
+                        .enumerate()
+                        .find(|(_, op)| op.as_ref().is_ok_and(|(_, pos)| *pos == offset))
+                        .and_then(|(i, _)| expression.instr_spans.as_ref()?.get(i));
+                    return Some(token.copied().unwrap_or(span).offset());
                 }
             }
         }
-        None
     }
+    None
 }

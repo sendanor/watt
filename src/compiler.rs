@@ -692,7 +692,9 @@ impl Linker<'_> {
         if let Err(e) = validate(&source.wasm) {
             let at = e
                 .downcast_ref::<wasmparser::BinaryReaderError>()
-                .and_then(|error| source.instruction_location(error.offset()))
+                .and_then(|error| {
+                    source::instruction_location(&source.wat, &source.wasm, error.offset())
+                })
                 .unwrap_or_default();
             return Err(e.context(source::expand::Located(at, format!("near byte {at}"))));
         }
@@ -924,7 +926,7 @@ impl Linker<'_> {
         if let Some(offset) =
             source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
         {
-            if let Some(at) = source.instruction_location(offset) {
+            if let Some(at) = source::instruction_location(&source.wat, &source.wasm, offset) {
                 let span = Span::at(&source.wat, at, 1);
                 return Err(source::expand::Located(
                     at,
