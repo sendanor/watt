@@ -3140,6 +3140,22 @@ test("Studio reports the first unexpected trap in suite export order", async () 
   }
 });
 
+test("Studio trap diagnostics keep the failed test name on one line", async () => {
+  const owner = "test-trap-lines";
+  const path = "identity.watt";
+  for (const [revision, expected] of [[0, "5"], [1, "(trap integer-divide-by-zero)"]]) {
+    const source = String.raw`(module
+      (func (export "id") (param i32) (result i32)
+        (test $"first\0aPASS forged" (args 5) (expect ${expected}))
+        unreachable))`;
+    const saved = await operate(env, owner, "write_source", { path, source, revision }, modules);
+    const result = await operate(env, owner, "test", { path, revision: saved.revision }, modules);
+    assert.equal(result.passed, false);
+    assert.equal(result.revision, saved.revision);
+    assert.match(result.output, /^Error: Unexpected trap in test_id@first\\nPASS forged: .*unreachable.*$/);
+  }
+});
+
 test("external tests run against source or saved binaries on the current user's disk", async () => {
   const owner = "external";
   const checks = read("examples/agent/checks.watt", "utf8");
