@@ -165,8 +165,52 @@ function checkTestLiterals() {
   }
 }
 
+// A policy consumes its historical description number. Saved edits to the
+// surrounding prose must still address the exact same bytes.
+function checkPolicyFields() {
+  const file = "policy.watt", disk = "policy.disk"
+  const guest = ["run", "--shell", "--disk", disk, "watt.wasm", "--"]
+  const policy = "@coverage lines >= 100%"
+  const text = [
+    "(module",
+    "  ;; " + policy,
+    "  ;; Read the π score.",
+    "  ;; @coverageX is prose.",
+    "  (; @coverage in a block. ;)",
+    "  ;; * @coverage after a star.",
+    '  (func $score (export "score") (result i32) i32.const 5))',
+    "",
+  ].join("\r\n")
+  writeFileSync(join(cwd, file), text)
+  run(["disk", "create", disk, ...modules, file])
+  const reports = [[], guest].map(prefix => JSON.parse(run([...prefix, "query", file])))
+  const { revision } = reports[0]
+  for (const report of reports) {
+    assert.equal(report.revision, revision)
+    assert.deepEqual(report.diagnostics, [])
+    const docs = report.symbols[0].fields.filter(f => f.kind === "doc")
+    assert.deepEqual(docs.map(f => f.id), [1, 2, 3, 4].map(n => "score/doc/description/" + n))
+    assert.deepEqual(docs.map(f => f.value), [
+      "Read the π score.", "@coverageX is prose.", "@coverage in a block.", "@coverage after a star.",
+    ])
+  }
+  for (const [ordinal, old, status] of [[0, policy, 2], [1, "Read the π score.", 0]]) {
+    const patch = "description.json"
+    const edits = [{ id: "score/doc/description/" + ordinal, old, value: "Count points." }]
+    writeFileSync(join(cwd, patch), JSON.stringify({ revision, edits }))
+    run(["disk", "put", disk, patch, patch])
+    const before = read(disk)
+    for (const prefix of [[], guest]) run([...prefix, "patch", file, patch, "--write", "--json"], undefined, status)
+    if (status) assert.deepEqual(read(disk), before)
+    const expected = Buffer.from(status ? text : text.replace(old, edits[0].value))
+    assert.deepEqual(read(file), expected)
+    assert.deepEqual(run(["disk", "cat", disk, file]), expected)
+  }
+}
+
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(cwd, name)))
+  checkPolicyFields()
   checkTestLiterals()
   checkSpecializations()
   writeFileSync(join(cwd, file), src)

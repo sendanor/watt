@@ -348,10 +348,7 @@ impl<'a> Tree<'a> {
                         .extend(f.children[1..].iter().map(|n| n.text.to_owned()));
                 }
             }
-            doc::bind(self, top, &mut symbol, &mut view);
-            if top.head() == "generic" {
-                doc::bind(self, func, &mut symbol, &mut view);
-            }
+            doc::bind(self, top, func, &mut symbol, &mut view);
             edit::fields(self, func, &mut symbol);
             view.symbols.push(symbol);
         }

@@ -1719,6 +1719,15 @@
         (if (i32.eqz (local.get $hidden))
           (then
             (local.set $start (call $skip_space (local.get $start) (local.get $last)))
+            ;; Reserve the former description ID without exposing a policy
+            ;; as editable prose. A leading star or a block makes it prose.
+            (if (i32.and (i32.eqz (local.get $block)) (i32.eq (i32.load8_u (local.get $start)) (i32.const 64)))
+              (then
+                (if (call $matches (local.get $start) (call $until (local.get $start) (local.get $last) (i32.const 0)) (i32.const 57170))
+                  (then
+                    (if (i32.and (global.get $json) (i32.eqz (global.get $pass)))
+                      (then (i32.store (i32.const 53200) (i32.add (i32.load (i32.const 53200)) (i32.const 1)))))
+                    (return)))))
             (loop $stars
               (if (i32.eq (i32.load8_u (local.get $start)) (i32.const 42))
                 (then (local.set $start (i32.add (local.get $start) (i32.const 1))) (br $stars))))

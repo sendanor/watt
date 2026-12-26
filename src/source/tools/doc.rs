@@ -91,7 +91,7 @@ fn parameter_name(value: &str) -> &str {
     value.split_whitespace().next().unwrap_or("")
 }
 
-pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut Snapshot) {
+fn adjacent<'a>(tree: &'a Tree<'_>, f: &Form<'_>) -> &'a [Token] {
     let end = tree.tokens.partition_point(|t| t.offset < f.start);
     let mut start = end;
     while start > 0 {
@@ -109,8 +109,32 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
         }
         start -= 1;
     }
-    for t in &tree.tokens[start..end] {
+    &tree.tokens[start..end]
+}
+
+pub(super) fn bind(
+    tree: &Tree<'_>,
+    top: &Form<'_>,
+    func: &Form<'_>,
+    sym: &mut Symbol,
+    view: &mut Snapshot,
+) {
+    let inner = if top.head() == "generic" {
+        adjacent(tree, func)
+    } else {
+        &[]
+    };
+    let mut description = 0;
+    for t in adjacent(tree, top).iter().chain(inner) {
         if t.kind == TokenKind::Whitespace {
+            continue;
+        }
+        // A directive used to occupy a description ID. Reserve that ID
+        // across the wrapper and its function so saved edits stay aligned.
+        if t.kind == TokenKind::LineComment
+            && t.src(tree.text)[2..].split_whitespace().next() == Some("@coverage")
+        {
+            description += 1;
             continue;
         }
         for (pos, line) in lines(tree, t) {
@@ -164,15 +188,13 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                 "@example" | "@since" | "@deprecated" | "@internal" | "@see" | "@todo"
                 | "@fixme" => {}
                 _ => {
-                    field = "description".into();
+                    field = format!("description/{description}");
+                    description += 1;
                     value = line;
                     ty = "";
                 }
             }
-            if matches!(
-                field.as_str(),
-                "description" | "example" | "todo" | "fixme" | "see"
-            ) {
+            if matches!(field.as_str(), "example" | "todo" | "fixme" | "see") {
                 let prefix = format!("{}/doc/{field}/", sym.name);
                 let n = sym
                     .fields
