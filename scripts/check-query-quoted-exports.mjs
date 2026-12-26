@@ -59,6 +59,34 @@ const signatures = [
   ")", "",
 ].join("\r\n")
 
+// A scalar type starts a group of unnamed slots. An ordinary function type
+// and a near match to a scalar name must still allow a named parameter.
+const scalarSlots = [
+  "(module",
+  "  (type $Age (func (param i32)))",
+  "  (alias $Count i32)",
+  '  (distinct $"T\\69me" i32)',
+  '  (func $a (export "a") (param $"Co\\75nt" i32) (result i32) local.get 1)',
+  '  (func $b (export "b") (param $Time i32) (result i32) local.get 1)',
+  '  (func $c (export "c") (param $"Age" i32) (result i32) local.get 0)',
+  '  (func $d (export "d") (param $Timers i32) (result i32) local.get 0))',
+  "",
+].join("\r\n")
+
+function checkScalarSlots(report, exports) {
+  assert.deepEqual(report.diagnostics, [])
+  assert.deepEqual(report.symbols.map(s => [s.name, s.params]), [
+    ["a", [["", '$"Co\\75nt"'], ["", "i32"]]],
+    ["b", [["", "$Time"], ["", "i32"]]],
+    ["c", [['"Age"', "i32"]]],
+    ["d", [["Timers", "i32"]]],
+  ])
+  for (const { name, params } of report.symbols) {
+    assert.equal(exports[name].length, params.length)
+    assert.equal(exports[name](42, 71), params.length === 2 ? 71 : 42)
+  }
+}
+
 // A type-only import takes a type index in declaration order, but adds no function.
 const importedTypes = [
   "(module",
@@ -386,6 +414,7 @@ const byteCases = {
   "locals.wat": locals,
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
   "types.wat": signatures,
+  "slots.watt": scalarSlots,
   "copy.watt": '(module (func (export "identity") (param i32) (result i32) local.get 0))',
   "imported.watt": importedTypes,
   "controls.wat": controlsSource,
@@ -429,6 +458,8 @@ try {
     assert.equal(probes[name](1), one, name)
   }
   const before = read("qa.disk")
+  run(["build", "slots.watt", "-o", "slots.wasm"])
+  const slots = new WebAssembly.Instance(new WebAssembly.Module(read("slots.wasm"))).exports
   for (const prefix of [[], guest]) {
     checkDeclaration(prefix)
     checkDollar(prefix)
@@ -475,12 +506,14 @@ try {
     run([...guest, "query", file], undefined, 2)
   }
   const commands = ["query valid.wat", "query names.wat", "query missing.wat", "query imported.watt",
+    "query slots.watt",
     "query names.wat --symbol velocity",
     "query names.wat --symbol distance"]
   const native = commands.map(command => JSON.parse(utf8.decode(run(command.split(" ")))))
   const output = run(guest.slice(0, -1), [...commands, "exit", ""].join("\n"))
   const shared = utf8.decode(output).trimEnd().split("\n").map(line => JSON.parse(line))
-  for (const [valid, snapshot, invalid, imported, ...selected] of [native, shared]) {
+  for (const [valid, snapshot, invalid, imported, scalarReport, ...selected] of [native, shared]) {
+    checkScalarSlots(scalarReport, slots)
     checkImportedTypes(imported)
     assert.deepEqual(valid.diagnostics, [])
     assert.deepEqual(valid.symbols.map(s => [s.name, ...s.exports]), [["pä", "pä"], ["p\0", "p\0"]])
