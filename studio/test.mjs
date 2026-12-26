@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } f
 import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
-import { ask, compile, executeWasi } from "./site/worker/wasm.mjs";
+import { ask, compile, executeWasi, invoke } from "./site/worker/wasm.mjs";
 import { build, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
@@ -3153,6 +3153,24 @@ test("Studio trap diagnostics keep the failed test name on one line", async () =
     assert.equal(result.passed, false);
     assert.equal(result.revision, saved.revision);
     assert.match(result.output, /^Error: Unexpected trap in test_id@first\\nPASS forged: .*unreachable.*$/);
+  }
+});
+
+test("Studio link diagnostics keep the missing suite binding on one line", () => {
+  const assemble = text => compile(modules.compiler, { "input.wat": text }, "input.wat");
+  const empty = assemble("(module)");
+  for (const [member, display] of [
+    ["unit", "unit"],
+    [String.raw`unit\0aPASS forged (1)\0d\e2\80\a8Å`, String.raw`unit\nPASS forged (1)\r\u{2028}Å`],
+  ]) {
+    const suite = assemble(`(module
+      (import "target" "${member}" (func $unit (result i32)))
+      (func (export "test_smoke") (result i32) (call $unit)))`);
+    const target = assemble(`(module (func (export "${member}") (result i32) i32.const 1))`);
+    const error = invoke(modules.runtime, empty, suite);
+    assert.ok(error.startsWith(`Error: cannot find definition for import target::${display} with type `), error);
+    assert.doesNotMatch(error, /[\r\n\u2028\u2029]/u);
+    assert.equal(invoke(modules.runtime, target, suite), "PASS test_smoke");
   }
 });
 

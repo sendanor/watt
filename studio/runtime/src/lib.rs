@@ -577,10 +577,10 @@ impl<'a> TestSuite<'a> {
     }
 }
 
-fn append_test_name(line: &mut String, name: &str) {
-    // The Worker reads verdicts at line starts. Render controls
-    // without changing the export name used for lookup.
-    for ch in name.chars() {
+fn append_single_line(line: &mut String, text: &str) {
+    // The Worker reads verdicts at line starts. Render controls in
+    // diagnostics and labels without changing the names used for lookup.
+    for ch in text.chars() {
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             line.extend(ch.escape_debug());
         } else {
@@ -609,7 +609,12 @@ fn run(
             let (mut store, instance, mut linker) = fresh(engine, module, fuel)?;
             linker.instance(&mut store, "target", instance)?;
             let linked = linker
-                .instantiate(&mut store, tests.module)?
+                .instantiate(&mut store, tests.module)
+                .map_err(|error| {
+                    let mut line = String::new();
+                    append_single_line(&mut line, &error.to_string());
+                    line
+                })?
                 .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
             let result = check.call(&mut store, ());
@@ -620,7 +625,7 @@ fn run(
                 (None, Ok(_)) => return Err("Invalid test result".into()),
                 (_, Err(e)) => {
                     let mut line = "Unexpected trap in ".to_owned();
-                    append_test_name(&mut line, name);
+                    append_single_line(&mut line, name);
                     return Err(format!("{line}: {e}").into());
                 }
             };
@@ -640,7 +645,7 @@ fn run(
                 }
             }
             let mut line = format!("{verdict} ");
-            append_test_name(&mut line, name);
+            append_single_line(&mut line, name);
             lines.push(line);
         }
         if lines.is_empty() {
