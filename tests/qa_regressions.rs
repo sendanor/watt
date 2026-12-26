@@ -2501,3 +2501,76 @@ fn flat_block_parameters_do_not_change_contract_inputs() {
     );
     assert_eq!(p.read("cases.json"), before);
 }
+
+#[test]
+fn comparing_saved_suites_does_not_invent_test_or_contract_changes() {
+    let p = Project::new("saved-report-compare");
+    let source = include_str!("../examples/contracts/divide.watt");
+    p.put("divide.watt", source);
+    p.cli(&["build", "divide.watt", "-o", "divide.wasm"], 0);
+    p.cli(
+        &[
+            "test",
+            "divide.watt",
+            "--emit-wasm",
+            "-o",
+            "suite.wasm",
+            "--report",
+            "source.json",
+        ],
+        0,
+    );
+    let read = |file: &str| serde_json::from_slice::<serde_json::Value>(&p.read(file)).unwrap();
+    let original = read("source.json");
+    assert_eq!(original["tests"].as_array().unwrap().len(), 2);
+    assert!(original["contracts"]["divide"].is_object());
+
+    // A saved suite still runs both cases but cannot reconstruct source declarations.
+    for (input, old, file) in [
+        (
+            &["suite.wasm", "--target", "divide.wasm"][..],
+            "source.json",
+            "saved.json",
+        ),
+        (&["divide.watt"][..], "saved.json", "back.json"),
+        (
+            &["suite.wasm", "--target", "divide.watt"][..],
+            "source.json",
+            "linked.json",
+        ),
+    ] {
+        let log = p.cli(
+            &[&["test"][..], input, &["--compare", old, "--report", file]].concat(),
+            0,
+        );
+        let current = read(file);
+        for key in ["suite_sha256", "implementation_sha256"] {
+            assert_eq!(current[key], original[key]);
+        }
+        assert_eq!(current["changes"], serde_json::json!([]), "{log}");
+        assert_eq!(log.lines().filter(|l| l.starts_with("PASS ")).count(), 2);
+        for note in [": added", ": removed", "contract changed"] {
+            assert!(!log.contains(note), "{log}");
+        }
+    }
+
+    let less = source
+        .lines()
+        .filter(|line| !line.contains("(test $negative "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    p.put("one.watt", &less);
+    for (old, expected) in [
+        (
+            "source.json",
+            serde_json::json!(["suite changed", "test_divide@negative: removed"]),
+        ),
+        ("saved.json", serde_json::json!(["suite changed"])),
+    ] {
+        p.cli(
+            &["test", "one.watt", "--compare", old, "--report", "one.json"],
+            0,
+        );
+        assert_eq!(read("one.json")["changes"], expected);
+    }
+}
