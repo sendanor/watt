@@ -988,6 +988,52 @@ fn typed_import_diagnostics_track_the_entry_edge() {
 }
 
 #[test]
+fn unsupported_source_import_points_to_its_declaration() {
+    let p = Project::new("unsupported-import-member");
+    p.put(
+        "leaf.watt",
+        r#"(module (func (export "n") (result i32) i32.const 5))"#,
+    );
+    let prefix = ";; 🕊\r\n(module\r\n  (; mö 🌊 ;) ";
+    let source = format!(r#"{prefix}(import-source "leaf.watt" "n" (global $n i32)))"#);
+    let good = source.replace("(global $n i32)", "(func $n (result i32))");
+    p.put("entry.watt", &source);
+    let query = parse(&p.cli(&["query", "entry.watt"], 0));
+    let issue = &query["diagnostics"][0];
+    let start = prefix.len();
+    let span = json!({"start":start,"end":start+1,"line":3,"column":14});
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert!(issue["message"]
+        .as_str()
+        .unwrap()
+        .contains("3:14: import-source supports only functions"));
+    assert_eq!(issue["span"], span);
+
+    let uri = format!("file://{}", p.0.join("entry.watt").display());
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":0}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":source,"version":1}}}),
+            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":uri}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}}),
+            json!({"method":"shutdown","id":2}),
+            json!({"method":"exit"}),
+        ],
+    );
+    // The wave occupies two UTF-16 code units and one scalar column.
+    assert_eq!(
+        replies[1]["params"]["diagnostics"][0]["range"],
+        json!({
+            "start":{"line":2,"character":14},"end":{"line":2,"character":15}
+        })
+    );
+    assert_eq!(replies[2]["result"]["diagnostics"][0]["span"], span);
+    assert_eq!(replies[3]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("entry.watt"), source.as_bytes());
+}
+
+#[test]
 fn editor_imports_keep_host_paths_out_of_diagnostics() {
     let p = Project::new("editor-imports");
     let other = Project::new("editor-outside");
