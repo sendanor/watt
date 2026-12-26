@@ -880,11 +880,17 @@ impl Linker<'_> {
                 .0;
             case.bind(name, &types[signatures[index as usize] as usize])
                 .with_context(|| located("invalid inline benchmark"))?;
-            benchmarks.push(case);
+            benchmarks.push((span, case));
         }
-        crate::measure::validate(&benchmarks)?;
+        crate::measure::validate_cases(
+            benchmarks.iter().map(|(_, case)| case),
+            |index, message| {
+                let span = &benchmarks[index].0;
+                source::expand::Located(span.start, format!("{}: {message}", display(span))).into()
+            },
+        )?;
         if entry {
-            self.benchmarks = benchmarks;
+            self.benchmarks = benchmarks.into_iter().map(|(_, case)| case).collect();
         }
         let mut cases = Vec::new();
         let mut counts = BTreeMap::new();

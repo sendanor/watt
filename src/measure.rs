@@ -40,17 +40,31 @@ impl Case {
 }
 
 pub fn validate(cases: &[Case]) -> Result<()> {
-    ensure!(cases.len() <= 32, "too many benchmarks");
+    validate_cases(cases.iter(), |_, message| anyhow::Error::msg(message))
+}
+
+pub(crate) fn validate_cases<'a>(
+    cases: impl ExactSizeIterator<Item = &'a Case>,
+    located: impl Fn(usize, &'static str) -> anyhow::Error,
+) -> Result<()> {
+    const LIMIT: usize = 32;
+    ensure!(cases.len() <= LIMIT, located(LIMIT, "too many benchmarks"));
     let mut names = BTreeSet::new();
-    for case in cases {
+    for (index, case) in cases.enumerate() {
         ensure!(
             !case.name.is_empty()
                 && case.name.len() <= 128
                 && !case.name.chars().any(char::is_control),
-            "invalid benchmark name"
+            located(index, "invalid benchmark name")
         );
-        ensure!(names.insert(&case.name), "duplicate benchmark name");
-        ensure!(case.range[0] <= case.range[1], "reversed benchmark range");
+        ensure!(
+            names.insert(&case.name),
+            located(index, "duplicate benchmark name")
+        );
+        ensure!(
+            case.range[0] <= case.range[1],
+            located(index, "reversed benchmark range")
+        );
     }
     Ok(())
 }

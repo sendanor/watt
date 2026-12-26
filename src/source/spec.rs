@@ -340,7 +340,10 @@ fn benchmark_cases(
         cases.push(case);
     }
     ensure!(!cases.is_empty(), "empty benchmark suite");
-    crate::measure::validate(&cases)?;
+    crate::measure::validate_cases(cases.iter(), |index, message| {
+        let span = suite.children[3 + index].span(text);
+        super::expand::Located(span.start, format!("{span}: {message}")).into()
+    })?;
     Ok(cases)
 }
 
