@@ -305,3 +305,87 @@ fn lint_batch_preserves_single_file_reports_and_status() {
         assert!(streams(&p, args, 2).0.is_empty());
     }
 }
+
+#[test]
+fn lint_batch_checks_saved_suites_and_continues_after_style_validation() {
+    let p = Project::new("lint-batch-inputs");
+    p.put(
+        "cases.watt",
+        include_str!("../examples/contracts/percentage-tests.watt"),
+    );
+    p.put("clean.watt", "(module)");
+    p.put("wrong.watt", "(module (func (result i32) (f64.const 1)))");
+    let (reports, err) = streams(
+        &p,
+        &[
+            "lint",
+            "--batch",
+            "--json",
+            "--",
+            "cases.watt",
+            "clean.watt",
+        ],
+        0,
+    );
+    assert!(err.is_empty());
+    let files: Vec<_> = reports
+        .lines()
+        .map(|report| serde_json::from_str::<serde_json::Value>(report).unwrap()["file"].clone())
+        .collect();
+    assert_eq!(files, ["cases.watt", "clean.watt"]);
+
+    let (out, err) = streams(
+        &p,
+        &[
+            "lint",
+            "--batch",
+            "--style",
+            "--json",
+            "--",
+            "wrong.watt",
+            "clean.watt",
+        ],
+        2,
+    );
+    assert_eq!(
+        err,
+        streams(&p, &["lint", "--style", "--json", "wrong.watt"], 2).1
+    );
+    assert_eq!(
+        out,
+        streams(&p, &["lint", "--style", "--json", "clean.watt"], 0).0
+    );
+}
+
+#[test]
+fn report_source_modes_keep_independent_inputs() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let p = Project::new("report-source-modes");
+    p.put(
+        "tasks.watt",
+        "(module\n  ;; TODO verify boundary values\n  (func $f))",
+    );
+    let (tasks, err) = streams(
+        &p,
+        &["doc", "--format", "tasks", "--source-only", "tasks.watt"],
+        0,
+    );
+    assert!(err.is_empty() && tasks.contains("verify boundary values"));
+
+    let mut query = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(["query", "unsaved.watt", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    query.stdin.take().unwrap().write_all(b"(module)").unwrap();
+    let output = query.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["file"], "unsaved.watt");
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    assert!(!p.0.join("unsaved.watt").exists());
+}
