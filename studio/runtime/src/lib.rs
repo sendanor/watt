@@ -577,6 +577,18 @@ impl<'a> TestSuite<'a> {
     }
 }
 
+fn append_test_name(line: &mut String, name: &str) {
+    // The Worker reads verdicts at line starts. Render controls
+    // without changing the export name used for lookup.
+    for ch in name.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            line.extend(ch.escape_debug());
+        } else {
+            line.push(ch);
+        }
+    }
+}
+
 fn run(
     engine: &Engine,
     module: &Module,
@@ -606,7 +618,11 @@ fn run(
                 (Some(_), Ok(_)) | (None, Ok(0)) => "FAIL",
                 (None, Ok(1)) => "PASS",
                 (None, Ok(_)) => return Err("Invalid test result".into()),
-                (_, Err(e)) => return Err(format!("Unexpected trap in {name}: {e}").into()),
+                (_, Err(e)) => {
+                    let mut line = "Unexpected trap in ".to_owned();
+                    append_test_name(&mut line, name);
+                    return Err(format!("{line}: {e}").into());
+                }
             };
             // Host-side global reads also consume the bounded case budget.
             fuel = store
@@ -623,16 +639,8 @@ fn run(
                     _ => return Err("Invalid line probe".into()),
                 }
             }
-            // The Worker reads verdicts at line starts. Render controls
-            // without changing the export name used for lookup.
             let mut line = format!("{verdict} ");
-            for ch in name.chars() {
-                if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                    line.extend(ch.escape_debug());
-                } else {
-                    line.push(ch);
-                }
-            }
+            append_test_name(&mut line, name);
             lines.push(line);
         }
         if lines.is_empty() {
