@@ -175,9 +175,49 @@ function checkCopies(report) {
   assert.deepEqual(members("block"), blocks.sort())
 }
 
+// These parameters occupy different slots. A tag naming $cost literally
+// refers to $$cost here, while the escaped spelling below denotes $cost.
+const prices = [
+  "(module $prices",
+  "  ;; Price in € 🌍.",
+  "  ;; @param {i32} cost Euros.",
+  "  ;; @param {i64} $cost Literal.",
+  '  (func $pay (export "price") (param $cost i32) (param $$cost i64) (result i32) local.get 0))',
+  "",
+].join("\r\n")
+const stub = [
+  "(module $prices",
+  '  ;; @param {i32} $"co\\73t" Euros.',
+  '  ;; @param {i64} $"$cost" Literal.',
+  "  (func $price (param $cost i32) (param $$cost i64) (result i32)))",
+  "",
+].join("\r\n")
+const conflicting = stub.replace("Euros.", "Cents.")
+
+function checkExternal(prefix, file, status) {
+  const args = [...prefix, "doc", "prices.wat", "--external", file, "--json", "--strict"]
+  const report = JSON.parse(utf8.decode(run(args, undefined, status)))
+  const fields = report.symbols[0].fields.filter(f => f.id.includes("/doc/param/"))
+  assert.deepEqual(fields.map(f => [f.id, f.value, f.ty]), [
+    ["pay/doc/param/cost", "Euros.", "i32"], ["pay/doc/param/$cost", "Literal.", "i64"],
+  ])
+  assert.deepEqual(report.diagnostics.map(d => d.code), status ? ["DOC_CONFLICT"] : [])
+  if (status) {
+    const original = Buffer.from(prices).indexOf("Euros.")
+    const next = Buffer.from(conflicting).indexOf("Cents.")
+    const [diagnostic] = report.diagnostics
+    assert.equal(diagnostic.file, file)
+    assert.deepEqual(diagnostic.span, { line: 2, column: 29, start: next, end: next + 6 })
+    assert.deepEqual(diagnostic.related, ["prices.wat", { line: 3, column: 24, start: original, end: original + 6 }])
+  }
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
   ...copies,
+  "prices.wat": prices,
+  "same-doc.wat": stub,
+  "conflict.wat": conflicting,
   "params.wat": documented,
   "incorrect.wat": incorrect,
   "locals.wat": locals,
@@ -208,6 +248,10 @@ try {
     assert.equal(probes[name](1), one, name)
   }
   const before = read("qa.disk")
+  for (const prefix of [[], guest]) {
+    checkExternal(prefix, "same-doc.wat", 0)
+    checkExternal(prefix, "conflict.wat", 1)
+  }
   const duplicates = ["lint", "--duplicates", ...Object.keys(copies), "--json"]
   for (const prefix of [[], guest]) checkCopies(JSON.parse(utf8.decode(run([...prefix, ...duplicates]))))
   const lint = file => ["lint", file, "--json", "--strict"]
