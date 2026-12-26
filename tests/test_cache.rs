@@ -492,3 +492,72 @@ fn target_only_coverage_minimum_precedes_saved_verdicts() {
     fs::write(p.0.join("target.wasm"), production).unwrap();
     assert_eq!(expect(run(&[]), 0, "test cache: hit"), pass);
 }
+
+#[test]
+fn duplicate_samples_cannot_replace_the_reported_counterexample() {
+    use wasm_encoder::{CustomSection, Section};
+
+    let p = Project::new("reported-sample");
+    let store = Project::new("reported-sample-store");
+    let suite = wat::parse_str(
+        r#"(module
+        (import "target" "inverse" (func $inverse (param i32) (result i32)))
+        (func (export "test_inverse@inverse_value-0") (result i32)
+            (i32.eq (call $inverse (i32.const 0)) (i32.const 100))))"#,
+    )
+    .unwrap();
+    // Only the custom section changes. The executable passes 0 every time.
+    let set = |samples: &str| {
+        let data =
+            format!(r#"{{"effects":{{}},"traps":{{}},"samples":{{{samples}}},"minimum":null}}"#);
+        let mut bytes = suite.clone();
+        CustomSection {
+            name: "watt.tests.v1".into(),
+            data: data.as_bytes().into(),
+        }
+        .append_to(&mut bytes);
+        fs::write(p.0.join("suite.wasm"), bytes).unwrap();
+    };
+    let valid = r#""test_inverse@inverse_value-0":[{"seed":42,"index":0,"version":1,"property":"inverse_value"},[0]]"#;
+    let other = valid.replace("42", "123").replace("[0]", "[67]");
+    let report = || {
+        test(&p, &store)
+            .args(["--report", "out.json"])
+            .output()
+            .unwrap()
+    };
+    wasm(
+        &p,
+        "target.wasm",
+        include_str!("../examples/contracts/faulty.watt"),
+    );
+    set(valid);
+    let fail = report();
+    assert_eq!(fail.status.code(), Some(1));
+    let saved = p.read("out.json");
+    let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let first = &value["run"]["counterexamples"][0];
+    assert_eq!(first["sample"]["seed"], 42);
+    assert_eq!(first["args"], serde_json::json!([0]));
+    for samples in [
+        format!("{other},{valid}"),
+        format!("{valid},{other}"),
+        format!("{valid},{}", other.replace("test_", r"t\u0065st_")),
+    ] {
+        set(&samples);
+        assert!(expect(report(), 2, "duplicate suite metadata key").is_empty());
+        assert_eq!(p.read("out.json"), saved);
+    }
+    wasm(
+        &p,
+        "target.wasm",
+        include_str!("../examples/contracts/percentage.watt"),
+    );
+    let run = || test(&p, &store).output().unwrap();
+    assert!(expect(run(), 2, "duplicate suite metadata key").is_empty());
+    set(valid);
+    assert_eq!(
+        expect(run(), 0, "test cache: miss"),
+        b"PASS test_inverse@inverse_value-0 (1)\n"
+    );
+}
