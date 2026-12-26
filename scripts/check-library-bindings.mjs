@@ -21,16 +21,13 @@ const probe = `(module
   (export "second" (func 1))
   (export "third" (func $third)))`
 
-function compile(name, source, entry, status, command = "bound") {
-  put("lib.watt", source)
-  put("probe.watt", entry)
-  const output = name + ".wasm"
+function invoke(name, args, status) {
   const log = join(root, "errors")
   const stderr = openSync(log, "w")
   let actual
   try {
     const wasi = new WASI({
-      version: "preview1", args: ["compiler", command, "probe.watt", "-o", output],
+      version: "preview1", args: ["compiler", ...args],
       preopens: { "/home": root }, returnOnExit: true, stderr,
     })
     actual = wasi.start(new WebAssembly.Instance(compiler, wasi.getImportObject()))
@@ -38,7 +35,49 @@ function compile(name, source, entry, status, command = "bound") {
     closeSync(stderr)
   }
   assert.equal(actual, status, name + ": " + readFileSync(log, "utf8"))
+}
+
+function compile(name, source, entry, status, command = "bound") {
+  put("lib.watt", source)
+  put("probe.watt", entry)
+  const output = name + ".wasm"
+  invoke(name, [command, "probe.watt", "-o", output], status)
   assert.equal(existsSync(join(root, output)), status === 0, name)
+}
+
+function mergedSuite(binary) {
+  const read = name => readFileSync(join(root, name))
+  const files = ["suite.wasm", "module.wasm", "cases.json"]
+  const args = ["test", "--emit-wasm", "probe.watt", "-o", files[0],
+    "--module", files[1], "--report", files[2], "--suite", "extra.watt"]
+  // Both names refer to the same linked function. Only the alias has a
+  // test, but every declared member must still bind to a matching export.
+  const extra = `(interface $Api
+    (func $first (result i32))
+    (func $second (result i32)))
+  (test-suite $Checks (target $Api)
+    (test $second $price (args) (expect 5)))`
+  put("extra.watt", extra)
+  invoke("merged aliases", args, 0)
+  assert.deepEqual(read(files[1]), binary)
+  const target = new WebAssembly.Instance(new WebAssembly.Module(binary)).exports
+  const suite = new WebAssembly.Instance(new WebAssembly.Module(read(files[0])), { target })
+  assert.equal(suite.exports["test_second@price"](), 1)
+  const { tests } = JSON.parse(read(files[2]))
+  assert.deepEqual(tests.map(t => [t.id, t.file]), [["test_second@price", "extra.watt"]])
+
+  for (const [label, invalid] of [
+    ["missing member", extra.replace("$first", "$absent")],
+    ["unused result", extra.replace("$first (result i32)", "$first (result i64)")],
+    ["unused parameter", extra.replace("$first", "$first (param i32)")],
+    ["tested result", extra.replace("$second (result i32)", "$second (result i64)")],
+  ]) {
+    put("extra.watt", invalid)
+    // A rewritten target could otherwise be byte-identical to the control.
+    for (const file of files) put(file, "previous " + file)
+    invoke(label, args, 2)
+    for (const file of files) assert.equal(read(file).toString(), "previous " + file, label)
+  }
 }
 
 try {
@@ -69,6 +108,7 @@ try {
   assert.deepEqual([first(), second(), third()], [5, 5, 5])
   assert.equal(first, second)
   assert.notEqual(first, third)
+  mergedSuite(binary)
   compile("reexport", library.replace('(export "alias" (func $a))', '(export "alias" (func $get))'), probe, 0)
   const indirect = new WebAssembly.Module(readFileSync(join(root, "reexport.wasm")))
   const records = Buffer.from(WebAssembly.Module.customSections(indirect, "watt.bind.v1")[0])
