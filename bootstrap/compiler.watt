@@ -1544,6 +1544,12 @@
     (local.set $id (call $named (local.get $p)))
     (call $require (call $form (call $definition (local.get $id)) (i32.const 6040)) (local.get $p))
     local.get $id)
+  ;; Resolve a field name against the current record definition.
+  (func $record-field (param $ty i32) (param $name i32) (result i32) (local $f i32)
+    (call $require (call $id (local.get $name)) (local.get $name))
+    (local.set $f (call $member (call $definition (local.get $ty)) (local.get $name)))
+    (call $check (local.get $f) (i32.const 6580) (local.get $name))
+    local.get $f)
   ;; Check the required field types and access permissions.
   (func $conforms (param $interface i32) (param $record i32) (param $error i32)
     (local $f i32) (local $g i32)
@@ -1832,12 +1838,41 @@
     (local.set $i (call $find (i32.const 13715000) (global.get $values) (local.get $p)))
     (call $require (i32.lt_u (local.get $i) (global.get $values)) (local.get $p))
     (call $value-slot (local.get $i)))
-  ;; Allocate private locals for fixed values and appended elements.
-  (func $bindings (param $p i32) (param $argc i32) (result i32)
+  (data (i32.const 8176) "object.addr\00")
+
+  ;; Only the object.addr instruction uses the borrow scratch. Inspect the
+  ;; contiguous tokens through this function's closing sentinel before
+  ;; emitting locals. The function opener's sibling can point back into
+  ;; the original module after generic specialization.
+  (func $borrow-scratch (param $p i32) (result i32)
+    (local $depth i32) (local $tag i32)
+    (if (i32.and (global.get $memories) (i32.gt_u (global.get $semantic) (i32.const 2)))
+      (then
+        (block $done
+          (loop $tokens
+            (local.set $tag (call $kind (local.get $p)))
+            (if (i32.eqz (local.get $tag))
+              (then
+                (br_if $done (i32.eqz (local.get $depth)))
+                (local.set $depth (i32.sub (local.get $depth) (i32.const 1))))
+              (else
+                (if (i32.eq (local.get $tag) (i32.const 4))
+                  (then (local.set $depth (i32.add (local.get $depth) (i32.const 1))))
+                  (else
+                    (if (i32.eq (call $size (local.get $p)) (i32.const 11))
+                      (then
+                        (if (call $is (local.get $p) (i32.const 8176))
+                          (then (return (i32.const 1))))))))))
+            (local.set $p (call $head (local.get $p)))
+            (br $tokens)))))
+    i32.const 0)
+
+  ;; Allocate private locals for fixed values and appended elements after
+  ;; any scratch used by object.addr. Neither is visible to source indices.
+  (func $bindings (param $p i32) (param $argc i32) (param $scratch i32) (result i32)
     (local $v i32) (local $name i32) (local $a i32) (local $parent i32) (local $i i32)
-    (local $start i32) (local $n i32) (local $ty i32) (local $len i32) (local $scratch i32)
+    (local $start i32) (local $n i32) (local $ty i32) (local $len i32)
     (global.set $values (i32.const 0))
-    (local.set $scratch (i32.and (global.get $memories) (i32.gt_u (global.get $semantic) (i32.const 2))))
     (local.set $start (i32.add (global.get $locals) (local.get $scratch)))
     (block $done
       (loop $decls
@@ -1945,9 +1980,7 @@
     (local.set $d (call $desc (local.get $ty)))
     (if (call $range (local.get $op) (i32.const 216) (i32.const 218))
       (then
-        (call $require (call $id (local.get $p)) (local.get $p))
-        (local.set $f (call $member (call $definition (local.get $ty)) (local.get $p)))
-        (call $check (local.get $f) (i32.const 6580) (local.get $p))
+        (local.set $f (call $record-field (local.get $ty) (local.get $p)))
         (local.set $p (call $next (local.get $p)))))
     (if (i32.le_u (local.get $op) (i32.const 216))
       (then
@@ -2353,6 +2386,24 @@
         (i32.const 48) (i32.const 57)) (local.get $t))
     (i32.wrap_i64 (call $integer (local.get $t) (i32.const 0) (local.get $skip))))
 
+  ;; Resolve a layout offset without evaluating an instruction or adding to
+  ;; the base address. Wasm must still check the unwrapped effective address.
+  (func $field-memarg (param $p i32) (param $op i32) (result i32)
+    (local $name i32) (local $f i32) (local $store i32) (local $index i32)
+    (call $require (call $list (local.get $p)) (local.get $p))
+    (call $require (i32.eq (call $opcode (call $head (local.get $p))) (i32.const 216)) (local.get $p))
+    (local.set $name (call $next (call $first (local.get $p))))
+    (local.set $f (call $record-field (call $record (call $first (local.get $p))) (local.get $name)))
+    (call $finish (call $next (local.get $name)))
+    (local.set $store (call $range (local.get $op) (i32.const 54) (i32.const 57)))
+    (local.set $index (i32.sub (local.get $op) (select (i32.const 54) (i32.const 40) (local.get $store))))
+    (call $check (i32.and (i32.le_u (local.get $index) (i32.const 3))
+        (i32.eq (call $rep (call $field-type (local.get $f))) (i32.sub (i32.const 127) (local.get $index))))
+      (i32.const 6300) (local.get $name))
+    (call $check (i32.eqz (i32.and (local.get $store) (call $readonly (local.get $f))))
+      (i32.const 6380) (local.get $name))
+    (call $size (local.get $f)))
+
   ;; Recognize a named or numeric index operand.
   (func $index-token (param $t i32) (result i32)
     (i32.or (call $id (local.get $t)) (i32.and (i32.eq (call $kind (local.get $t)) (i32.const 1))
@@ -2437,11 +2488,15 @@
       (then
         (call $require (global.get $memories) (local.get $t))
         (local.set $align (i32.load8_u offset=37100 (local.get $op)))
-        (if (i32.ge_u (call $size (local.get $p)) (i32.const 8))
+        (if (i32.ge_u (call $size (local.get $p)) (i32.const 7))
           (then
             (if (call $equal (i32.load (local.get $p)) (i32.const 5360) (i32.const 7))
               (then
-                (local.set $i (call $attribute (local.get $p) (i32.const 7)))
+                (if (i32.eq (call $size (local.get $p)) (i32.const 7))
+                  (then
+                    (local.set $p (call $next (local.get $p)))
+                    (local.set $i (call $field-memarg (local.get $p) (local.get $op))))
+                  (else (local.set $i (call $attribute (local.get $p) (i32.const 7)))))
                 (local.set $p (call $next (local.get $p)))))))
         (if (i32.and (i32.ge_u (call $size (local.get $p)) (i32.const 7))
             (call $equal (i32.load (local.get $p)) (i32.const 5540) (i32.const 6)))
@@ -2946,7 +3001,8 @@
     (call $require (i32.eq (local.get $argc) (i32.load8_u (call $signature (local.get $i)))) (local.get $t))
     (call $item (i32.const 10))
     (local.set $mark (call $reserve (i32.const 5)))
-    (local.set $p (call $bindings (local.get $p) (local.get $argc)))
+    (local.set $p (call $bindings (local.get $p) (local.get $argc)
+        (call $borrow-scratch (local.get $p))))
     (call $seq (local.get $p))
     (call $consume (i32.const 0) (global.get $result) (local.get $t))
     (call $require (i32.eqz (global.get $sp)) (local.get $t))

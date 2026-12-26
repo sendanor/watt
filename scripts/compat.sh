@@ -22,6 +22,8 @@ guest c1 build compiler.watt -o c2.wasm
 guest c2 build compiler.watt -o c3.wasm
 cmp "$work/c2.wasm" "$work/c3.wasm"
 node scripts/check-library-bindings.mjs "$work/c3.wasm"
+WATT="$watt" node scripts/check-field-memargs.mjs "$work/c3.wasm"
+node tests/field-offset-qa.mjs "$work/c3.wasm"
 for src in "$work"/*.wat "$work"/*.watt; do
     file=${src##*/}
     name=${file%.*}

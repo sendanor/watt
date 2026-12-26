@@ -94,6 +94,8 @@ The [MVP 9 agent](agent.md) can generate a source re-export from a pinned local 
 
 The CLI and C3 share the [MVP 4 checker](types.md). It checks semantic types and structural interfaces before emitting Wasm. It specializes generic functions and records, checks lexical memory views and lowers immutable sequences to private locals. The [examples](../examples/types) use these extensions.
 
+The [field memory immediate](types.md#access-a-record) uses the declared record layout. The compatibility check compares full modules with the same record declaration and literal offsets, then tests aligned and unaligned accesses and memory32 address overflow. Raw WAT keeps its numeric memory immediates.
+
 The compatibility script compares typed suites, executes both builds under Node and checks memory bytes, offsets, traps, specialization reuse and immutable values. C3 must diagnose each [invalid typed input](../tests/types-invalid.txt) without replacing the existing output. CLI tests check the same failures and compare an erased identity function with its plain WAT equivalent byte for byte.
 
 ## Local bindings
