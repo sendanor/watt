@@ -103,13 +103,17 @@ pub(super) fn fields(tree: &Tree<'_>, func: &Form<'_>, sym: &mut Symbol) {
     for pair in ops.windows(2) {
         if let Some(ty) = pair[0].text.strip_suffix(".const") {
             let item = pair[1];
-            sym.field(
-                "code",
-                &format!("const/{number}"),
-                item.text,
-                tree.form_span(item),
-                ty,
-            );
+            // An identifier can end in .const. Reserve its former number so
+            // a saved patch for this revision still identifies the same literal.
+            if !pair[0].text.starts_with('$') {
+                sym.field(
+                    "code",
+                    &format!("const/{number}"),
+                    item.text,
+                    tree.form_span(item),
+                    ty,
+                );
+            }
             number += 1;
         }
     }
@@ -167,6 +171,10 @@ pub(super) fn operand<'a>(tree: &Tree<'_>, view: &'a Snapshot, query: &str) -> R
     let mut matches = vec![];
     let mut iter = ops.into_iter();
     while let Some(item) = iter.next() {
+        if item.text.starts_with('$') {
+            stack.clear();
+            continue;
+        }
         match item.text.split_once('.') {
             Some((t, "const")) => {
                 let literal = iter.next().context("missing literal")?;

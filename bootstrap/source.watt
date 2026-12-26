@@ -2350,10 +2350,14 @@
             (if (i32.eq (local.get $op) (global.get $hit))
               (then (global.set $hit_index (global.get $constant_count)))))
           (else
-            (call $field (i32.const 55184))
-            (call $number (global.get $constant_count))
-            (call $put (i32.const 55197))
-            (call $operand (local.get $op) (i32.load (local.get $prev)) (i32.sub (i32.load offset=4 (local.get $prev)) (i32.const 6)))))
+            ;; Reserve the legacy number without publishing a field for an
+            ;; identifier whose spelling ends in .const.
+            (if (i32.ne (call $initial (local.get $prev)) (i32.const 36))
+              (then
+                (call $field (i32.const 55184))
+                (call $number (global.get $constant_count))
+                (call $put (i32.const 55197))
+                (call $operand (local.get $op) (i32.load (local.get $prev)) (i32.sub (i32.load offset=4 (local.get $prev)) (i32.const 6)))))))
         (global.set $constant_count (i32.add (global.get $constant_count) (i32.const 1)))))
     (global.set $producer (i32.const 0))
     (local.set $n (i32.load offset=4 (local.get $op)))
@@ -2856,6 +2860,8 @@
                   (call $same_name (local.get $op) (i32.const 57064)))))))
         (global.set $producer (i32.const 0))
         (return)))
+    (if (i32.eq (call $initial (local.get $op)) (i32.const 36))
+      (then (global.set $depth (i32.const 0)) (return)))
     (local.set $n (i32.load offset=4 (local.get $op)))
     (if (i32.gt_u (local.get $n) (i32.const 6))
       (then
