@@ -73,7 +73,9 @@ pub(super) fn fields(tree: &Tree<'_>, func: &Form<'_>, sym: &mut Symbol) {
     {
         for group in &test.children {
             if group.head() == "expect" {
-                if let Some(value) = group.children.get(1) {
+                // A trap expectation is a form and can include policy
+                // comments. Numeric edits apply only to individual tokens.
+                if let Some(value) = group.children.get(1).filter(|n| !n.text.starts_with('(')) {
                     let ty = sym.results.join(" ");
                     sym.field(
                         "test",
@@ -85,6 +87,9 @@ pub(super) fn fields(tree: &Tree<'_>, func: &Form<'_>, sym: &mut Symbol) {
                 }
             } else if group.head() == "args" {
                 for (j, arg) in group.children[1..].iter().enumerate() {
+                    if arg.text.starts_with('(') {
+                        continue;
+                    }
                     let ty = sym.params.get(j).map(|p| p.1.clone()).unwrap_or_default();
                     sym.field(
                         "test",
