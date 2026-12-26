@@ -16,7 +16,7 @@ dir=examples/contracts
 
 The last command intentionally exits 1. Inspect `run.counterexamples` in the report. Seed 42 starts with input 0. The expected answer is 100. Repeat the command with the same suite to replay every input. Rebuild from the same source with the same generator to reproduce the suite.
 
-A standalone file contains one named `interface` followed by one named `test-suite`. Its `target` must resolve to that interface. Every member must match a target export, including members without cases. Write `(test $inverse $middle (args 50) (expect 50))` in a suite or omit the target name inside the function. Use `--impl` to run a standalone suite alone. Use `--suite` on an implementation to combine it with inline cases. Identical cases run once. Conflicting declarations are errors.
+A standalone file contains one named `interface` followed by one named `test-suite`. Its `target` must resolve to that interface. Every member must match a target export, including members without cases. Write `(test $inverse $middle (args 50) (expect 50))` in a suite or omit the target name inside the function. Use `--impl` to run a standalone suite alone. Use `--suite` on an implementation to combine it with inline cases. When emitting a combined suite, the CLI checks these bindings before writing either output. A standalone suite can be emitted before its implementation is available. Identical cases run once. Conflicting declarations are errors.
 
 An implementation contract applies through every export of the function, including re-exports through `import-source`. Inline cases, generated cases, and implementation proof claims use the lexicographically first export as their target.
 
