@@ -17,7 +17,8 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn run(self, path: &Path, root: &Path) -> Result<u8> {
+    pub fn run(self, path: &Path, workspace: compiler::Workspace<'_>) -> Result<u8> {
+        let root = workspace.root;
         ensure!(
             !self.emit || self.target.is_none() && !self.coverage,
             "cannot combine --emit-wasm with --target or --coverage"
@@ -84,8 +85,13 @@ impl Options {
                     if !source_cache.enabled() {
                         source_cache.bypass("disabled");
                     } else if minimum.is_none() {
-                        return compiler::source_test_artifacts(path, root, &text, source_cache)?
-                            .run();
+                        return compiler::source_test_artifacts(
+                            path,
+                            workspace,
+                            &text,
+                            source_cache,
+                        )?
+                        .run();
                     } else {
                         source_cache.bypass("required coverage");
                     }
@@ -109,7 +115,8 @@ impl Options {
                 let track_coverage = !self.emit
                     && replacement.is_none()
                     && (self.coverage || minimum.is_some() || external.is_some());
-                let (build, revision) = compiler::test_snapshot(path, root, &text, track_coverage)?;
+                let (build, revision) =
+                    compiler::test_snapshot(path, workspace, &text, track_coverage)?;
                 rules = build.rules;
                 test_contracts = build.test_contracts;
                 tests = build.tests;
@@ -208,7 +215,7 @@ impl Options {
                 let track_coverage =
                     !self.emit && (self.coverage || minimum.is_some() || binary(path));
                 let (build, revision) =
-                    compiler::test_snapshot(target, root, &text, track_coverage)?;
+                    compiler::test_snapshot(target, workspace, &text, track_coverage)?;
                 let case_targets: std::collections::BTreeSet<_> =
                     tests.iter().map(|case| case.target.as_str()).collect();
                 let additional = build.test_contracts.into_iter().filter(|(name, _)| {
@@ -277,7 +284,7 @@ impl Options {
                     source.context("required coverage unavailable: provide source")?;
                 let revision = revision.context("coverage source revision unavailable")?;
                 Some(
-                    compiler::instrument(file, root, &text, &production, revision)
+                    compiler::instrument(file, workspace, &text, &production, revision)
                         .context("coverage unavailable")?,
                 )
             } else {

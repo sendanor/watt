@@ -132,6 +132,42 @@ fn separate_harness_roundtrips_and_runs_two_implementations() {
 }
 
 #[test]
+fn extracting_a_separate_harness_protects_the_unbuilt_target_sources() {
+    let p = project("bench-source-outputs");
+    let entry = include_str!("../examples/link/src/main.watt");
+    let leaf = include_str!("../examples/link/lib/math.watt");
+    p.put("src/main.watt", entry);
+    p.put("lib/math.watt", leaf);
+    p.put(
+        "app.watt",
+        r#"(module (import-source "src/main.watt" "main" (func $main (result i32))))"#,
+    );
+    let emit = |out: &str, status| {
+        p.cli(
+            &[
+                "bench",
+                "app.watt",
+                "--suite",
+                "suite.watt",
+                "--emit-wasm",
+                "-o",
+                out,
+            ],
+            status,
+        )
+    };
+    assert!(emit("lib/math.watt", 2).contains("refusing to overwrite input"));
+    assert_eq!(p.read("lib/math.watt"), leaf.as_bytes());
+    p.put("other.wasm", "old");
+    emit("other.wasm", 0);
+    p.cli(
+        &["bench", "suite.watt", "--emit-wasm", "-o", "suite.wasm"],
+        0,
+    );
+    assert_eq!(p.read("other.wasm"), p.read("suite.wasm"));
+}
+
+#[test]
 fn standalone_benchmark_root_must_be_a_directory() {
     let p = project("bench-directory-root");
     let emit = |root, status| {

@@ -72,6 +72,13 @@ fn build_cache_uses_the_confined_content_snapshot() {
     expect(cli(&first).output().unwrap(), 0, "build cache: hit");
     expect(cli(&other).output().unwrap(), 0, "build cache: hit");
     assert_eq!(other.read("out.wasm"), original);
+    // A cached artifact still depends on the files used to form its key.
+    for mode in [None, Some("--verify-cache"), Some("--no-cache")] {
+        let mut cmd = build(&first, at, "lib/base.watt");
+        cmd.args(mode);
+        expect(cmd.output().unwrap(), 2, "refusing to overwrite input");
+        assert_eq!(first.read("lib/base.watt"), LEAF.as_bytes());
+    }
     assert_eq!(entries(at).len(), 1);
     expect(
         cli(&first).arg("--verify-cache").output().unwrap(),

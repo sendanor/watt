@@ -280,12 +280,12 @@ impl Workload {
     }
 }
 
-fn target(path: &Path, root: &Path) -> Result<(Vec<u8>, Option<u64>)> {
+fn target(path: &Path, workspace: compiler::Workspace<'_>) -> Result<(Vec<u8>, Option<u64>)> {
     if binary(path) {
         return Ok((read(path)?, None));
     }
     let start = Instant::now();
-    let bytes = compiler::build(path, root)?.wasm;
+    let bytes = workspace.snapshot(path, None)?.wasm;
     Ok((bytes, Some(start.elapsed().as_nanos() as u64)))
 }
 
@@ -371,11 +371,11 @@ impl Report {
         old: &Self,
         old_target: Option<&Path>,
         bytes: &[u8],
-        root: &Path,
+        workspace: compiler::Workspace<'_>,
     ) -> Result<()> {
         let changed = self.note_changes(old);
         if let Some(path) = old_target {
-            let (before, _) = target(path, root)?;
+            let (before, _) = target(path, workspace)?;
             ensure!(
                 sha(&before) == old.target_sha256,
                 "baseline target digest mismatch"
@@ -493,7 +493,11 @@ fn read_source(path: &Path, root: &Path) -> Result<String> {
         .with_context(|| format!("benchmark source {}", path.display()))
 }
 
-pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
+pub(super) fn run(
+    input: Option<&Path>,
+    o: &Options,
+    workspace: compiler::Workspace<'_>,
+) -> Result<u8> {
     ensure!(o.emit == o.output.is_some(), "use --emit-wasm with -o");
     ensure!(
         o.previous.is_none() || o.baseline.is_some(),
@@ -535,7 +539,7 @@ pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
             spec::benchmarks(&text)?
         } else {
             let clock = Instant::now();
-            let build = compiler::snapshot(path, &o.root, Some(&text))?;
+            let build = workspace.snapshot(path, Some(&text))?;
             built = Some((build.wasm, Some(clock.elapsed().as_nanos() as u64)));
             build.benchmarks
         }
@@ -552,13 +556,16 @@ pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
                 && o.samples.is_none(),
             "cannot time while extracting"
         );
+        if o.suite.is_some() && !binary(path) {
+            workspace.protect_unbuilt(path)?;
+        }
         write(out, &harness(&cases)?)?;
         return Ok(0);
     }
     let (bytes, build) = if let Some(implementation) = &o.target {
-        target(implementation, &o.root)?
+        target(implementation, workspace)?
     } else if o.suite.is_some() {
-        target(path, &o.root)?
+        target(path, workspace)?
     } else {
         built.context("provide --target for a standalone benchmark")?
     };
@@ -574,7 +581,7 @@ pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
             &Report::load(baseline)?,
             o.previous.as_deref(),
             &bytes,
-            &o.root,
+            workspace,
         )?;
     }
     report.finish(o)

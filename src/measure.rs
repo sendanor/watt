@@ -147,17 +147,11 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
             _ => bail!("unexpected argument {arg}"),
         }
     }
-    let mut outputs = BTreeSet::new();
+    let mut outputs = Vec::new();
     for file in [&o.output, &o.pprof, &o.report].into_iter().flatten() {
         let dest = destination(file)?;
         crate::protect_output(file, &dest)?;
-        for entry in input.iter().chain(&o.target).chain(&o.previous) {
-            crate::protect_sources(&dest, &o.root, entry)?;
-        }
-        ensure!(
-            outputs.insert(dest.clone()),
-            "use distinct measurement outputs"
-        );
+        ensure!(!outputs.contains(&dest), "use distinct measurement outputs");
         for src in [
             &input,
             &o.suite,
@@ -171,9 +165,18 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
         {
             ensure!(dest != destination(src)?, "refusing to overwrite input");
         }
+        outputs.push(dest);
     }
+    let workspace = compiler::Workspace {
+        root: &o.root,
+        outputs: &outputs,
+    };
     if profile {
-        return profile::run(input.as_deref().context("missing profile input")?, &o);
+        return profile::run(
+            input.as_deref().context("missing profile input")?,
+            &o,
+            workspace,
+        );
     }
-    bench::run(input.as_deref(), &o)
+    bench::run(input.as_deref(), &o, workspace)
 }

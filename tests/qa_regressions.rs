@@ -247,8 +247,15 @@ fn protect_every_source_and_reject_duplicate_values() {
         "entry.watt",
         r#"(module (import-source "src/main.watt" "main" (func $f (result i32))))"#,
     );
+    p.put(
+        "types.watt",
+        r#"(module (import-source "src/main.watt" "main" (type $T (func (result i32)))))"#,
+    );
+    p.cli(&["check", "types.watt"], 0);
     for args in [
         &["build", "entry.watt", "-o", "lib/math.watt"][..],
+        &["build", "types.watt", "-o", "lib/math.watt"],
+        &["prove", "src/main.watt", "-o", "lib/math.watt"],
         &["test", "src/main.watt", "--report", "lib/math.watt"],
         &["profile", "src/main.watt", "--report", "lib/math.watt"],
     ] {
@@ -3375,6 +3382,11 @@ fn piped_source_cannot_overwrite_its_imports() {
     let leaf = "lib/math.watt";
     p.put(entry, source);
     p.put(leaf, library);
+    p.put(
+        "tests.watt",
+        r#"(interface $I (func $main (result i32)))
+        (test-suite $T (target $I) (test $main (args) (expect 8)))"#,
+    );
     p.cli(&["build", entry, "-o", "reference.wasm"], 0);
     let from_pipe = |args: &[&str]| {
         // Reopening the path would miss the import seen by the compiler.
@@ -3385,6 +3397,9 @@ fn piped_source_cannot_overwrite_its_imports() {
     for args in [
         &["build", entry, "-o", leaf][..],
         &["test", entry, "--report", leaf],
+        &["test", "tests.watt", "--target", entry, "--report", leaf],
+        &["profile", entry, "--pprof", leaf, "--no-sampling"],
+        &["profile", entry, "--report", leaf, "--no-sampling"],
         &[
             "test",
             entry,

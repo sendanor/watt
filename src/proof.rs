@@ -84,7 +84,11 @@ struct Artifact {
 }
 
 impl Artifact {
-    fn load(path: &Path, root: &Path, claims: Option<&Path>) -> Result<Self> {
+    fn load(
+        path: &Path,
+        workspace: compiler::Workspace<'_>,
+        claims: Option<&Path>,
+    ) -> Result<Self> {
         let mut artifact = if binary(path) {
             let input = limited(path)?;
             Self {
@@ -95,10 +99,10 @@ impl Artifact {
                 minimum: None,
             }
         } else {
-            let (entry, root) = compiler::scoped_entry(path, root)?;
+            let (entry, _) = compiler::scoped_entry(path, workspace.root)?;
             let input = limited(&entry)?;
             let text = std::str::from_utf8(&input)?;
-            let build = compiler::snapshot(&entry, &root, Some(text))?;
+            let build = workspace.snapshot(&entry, Some(text))?;
             // This representation precedes linking and guard insertion. It is
             // deliberately unavailable for guest-only language extensions.
             let expanded = source::expand::lower(text, true)?;
@@ -188,7 +192,7 @@ impl Options {
         self,
         command: &str,
         path: &Path,
-        root: &Path,
+        workspace: compiler::Workspace<'_>,
         output: Option<&Path>,
         report: Option<&Path>,
         compare: Option<&Path>,
@@ -212,7 +216,7 @@ impl Options {
         let output = (build || prove)
             .then(|| output.with_context(|| format!("{command} requires -o")))
             .transpose()?;
-        let artifact = Artifact::load(path, root, self.claims.as_deref())?;
+        let artifact = Artifact::load(path, workspace, self.claims.as_deref())?;
         let mut results = Report::new(&artifact, requested);
         let mut bundle = Bundle {
             scope: requested,

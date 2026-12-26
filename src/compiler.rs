@@ -36,6 +36,57 @@ struct Function {
 }
 type Exports = BTreeMap<String, Function>;
 
+/// Paths reserved by one CLI request. Check the actual linker reads to
+/// avoid opening sources twice. A stream may have no second read and
+/// an atomic save can change the imports between reads of a regular file.
+#[derive(Clone, Copy)]
+pub(crate) struct Workspace<'a> {
+    pub root: &'a Path,
+    pub outputs: &'a [PathBuf],
+}
+
+impl Workspace<'_> {
+    pub fn snapshot(self, entry: &Path, buffer: Option<&str>) -> Result<Build> {
+        Ok(compile_snapshot(entry, self, buffer, None, false)?.0)
+    }
+
+    // Benchmark extraction with a separate suite never compiles the target.
+    // Preserve its existing source files without requiring it to type-check.
+    pub fn protect_unbuilt(self, entry: &Path) -> Result<()> {
+        if !entry.is_file() || !self.outputs.iter().any(|path| path.is_file()) {
+            return Ok(());
+        }
+        let (entry, root) = scoped_entry(entry, self.root)?;
+        let mut pending = vec![entry];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(file) = pending.pop() {
+            if !visited.insert(file.clone()) {
+                continue;
+            }
+            let text = read_input(&file, None, self.outputs)?;
+            if source::spec::is_suite(&text)? {
+                continue;
+            }
+            let parent = file.parent().context("missing parent")?;
+            for module in source::dependencies(&text)?.0 {
+                pending.push(library_path(&root, parent, &module)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn library_path(root: &Path, parent: &Path, module: &str) -> Result<PathBuf> {
+    ensure!(
+        Path::new(module).is_relative() && !module.contains([':', '\\']),
+        "expected a relative local source path"
+    );
+    let file = parent.join(module).canonicalize()?;
+    ensure!(file.starts_with(root), "source escapes workspace");
+    ensure!(file.is_file(), "source is not a regular file");
+    Ok(file)
+}
+
 pub(crate) struct Indices {
     type_base: u32,
     functions: Vec<u32>,
@@ -63,6 +114,7 @@ fn revision_field(hash: &mut Sha256, bytes: &[u8]) {
 #[derive(Default)]
 struct Linker<'a> {
     selected_only: bool,
+    outputs: &'a [PathBuf],
     buffers: Option<&'a BTreeMap<PathBuf, &'a str>>,
     entry_expansion: Option<(&'a str, &'a source::expand::Expansion)>,
     root: PathBuf,
@@ -89,16 +141,20 @@ struct Linker<'a> {
 
 pub(crate) fn instrument(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     raw: &str,
     target: &[u8],
     revision: CoverageRevision,
 ) -> Result<source::coverage::Instrumented> {
     let entry = entry.canonicalize()?;
-    let root = root.canonicalize()?;
+    let root = workspace.root.canonicalize()?;
+    let workspace = Workspace {
+        root: &root,
+        ..workspace
+    };
     ensure!(entry.starts_with(&root), "entry outside workspace");
     let expansion = source::expand::lower(raw, true)?;
-    match instrument_native(&entry, &root, raw, &expansion, revision) {
+    match instrument_native(&entry, workspace, raw, &expansion, revision) {
         Err(err) if err.is::<source::Typed>() => {
             // Use the same typed frontend for both builds, including when
             // only a dependency uses typed syntax. Never report expanded
@@ -107,7 +163,7 @@ pub(crate) fn instrument(
                 expansion.origins.is_empty(),
                 "typed coverage requires unexpanded source"
             );
-            let (copy, actual) = typed(&entry, &root, (raw, &expansion), true, None, true)?;
+            let (copy, actual) = typed(&entry, workspace, (raw, &expansion), true, None, true)?;
             check_coverage_revision(actual, revision)?;
             source::coverage::Instrumented::guest(target, &copy.wasm)
         }
@@ -128,7 +184,7 @@ fn check_coverage_revision(
 
 fn instrument_native(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     raw: &str,
     expansion: &source::expand::Expansion,
     revision: CoverageRevision,
@@ -138,7 +194,8 @@ fn instrument_native(
     let lines = probes.lines.clone();
     let prefix = probes.prefix.clone();
     let mut linker = Linker {
-        root: root.to_owned(),
+        root: workspace.root.to_owned(),
+        outputs: workspace.outputs,
         stack: vec![entry.to_owned()],
         probes: Some(probes),
         coverage_revision: Some(Sha256::new_with_prefix(b"seed")),
@@ -162,13 +219,14 @@ fn instrument_native(
 // uninstrumented bytes as the reference used to check the measured run.
 pub fn mapped(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     files: &mut crate::measure::ProfileSources,
 ) -> Result<(Vec<u8>, Option<crate::measure::Locations>)> {
     let entry = entry.canonicalize()?;
-    let root = root.canonicalize()?;
+    let root = workspace.root.canonicalize()?;
     ensure!(entry.starts_with(&root), "entry outside workspace");
     let mut linker = Linker {
+        outputs: workspace.outputs,
         root,
         stack: vec![entry.clone()],
         locations: Some(Default::default()),
@@ -177,7 +235,11 @@ pub fn mapped(
     let (_, bytes) = match linker.compile(&entry, true, None) {
         Err(err) if err.is::<source::Typed>() => {
             // The guest emits its own map in a private custom section.
-            let (disk, name, _) = typed_disk(&entry, &linker.root, None, None, Some(files))?;
+            let resolved = Workspace {
+                root: &linker.root,
+                ..workspace
+            };
+            let (disk, name, _) = typed_disk(&entry, resolved, None, None, Some(files))?;
             let build = crate::host::typed(disk, name, crate::host::TypedCommand::Mapped)?;
             return Ok((build.wasm, None));
         }
@@ -206,31 +268,35 @@ pub(crate) fn editor_snapshot(
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<Build> {
-    Ok(compile_snapshot(entry, root, buffer, buffers, false)?.0)
+    let workspace = Workspace { root, outputs: &[] };
+    Ok(compile_snapshot(entry, workspace, buffer, buffers, false)?.0)
 }
 
 pub(crate) fn test_snapshot(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     text: &str,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    compile_snapshot(entry, root, Some(text), None, track_coverage)
+    compile_snapshot(entry, workspace, Some(text), None, track_coverage)
 }
 
 fn compile_snapshot(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    let (source, seed) = prepare_snapshot(entry, root, buffer, buffers, track_coverage)?;
+    let (source, seed) = prepare_snapshot(entry, workspace, buffer, buffers, track_coverage)?;
     let (build, revision) = match seed {
         Some(build) => (build, source.coverage_revision),
         None => typed(
             &source.entry,
-            &source.root,
+            Workspace {
+                root: &source.root,
+                ..workspace
+            },
             (&source.raw, &source.expansion),
             false,
             buffers,
@@ -277,13 +343,17 @@ impl SourceSnapshot {
     fn cached(
         &self,
         cache: crate::build_cache::Options,
+        outputs: &[PathBuf],
         action: &[u8],
         eligible: impl Fn(&[u8]) -> bool,
         encode: impl FnOnce(Build) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         let (disk, name, tests) = typed_disk(
             &self.entry,
-            &self.root,
+            Workspace {
+                root: &self.root,
+                outputs,
+            },
             Some((&self.raw, &self.expansion)),
             None,
             None,
@@ -307,20 +377,21 @@ impl SourceSnapshot {
 
 pub(crate) fn build_artifact(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     cache: crate::build_cache::Options,
 ) -> Result<Vec<u8>> {
     if !cache.enabled() {
         cache.bypass("disabled");
-        return Ok(build(entry, root)?.wasm);
+        return Ok(workspace.snapshot(entry, None)?.wasm);
     }
-    let (source, seed) = prepare_snapshot(entry, root, None, None, false)?;
+    let (source, seed) = prepare_snapshot(entry, workspace, None, None, false)?;
     if let Some(build) = seed {
         cache.bypass("seed compiler");
         return Ok(source.finish(build)?.wasm);
     }
     source.cached(
         cache,
+        workspace.outputs,
         b"production",
         |bytes| validate(bytes).is_ok(),
         |build| Ok(build.wasm),
@@ -329,19 +400,20 @@ pub(crate) fn build_artifact(
 
 pub(crate) fn source_test_artifacts(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     text: &str,
     cache: crate::build_cache::Options,
 ) -> Result<crate::suite::artifact::CompiledTests> {
     use crate::suite::artifact::CompiledTests;
 
-    let (source, seed) = prepare_snapshot(entry, root, Some(text), None, false)?;
+    let (source, seed) = prepare_snapshot(entry, workspace, Some(text), None, false)?;
     if let Some(build) = seed {
         cache.bypass("seed compiler");
         return CompiledTests::from_build(source.finish(build)?);
     }
     let record = source.cached(
         cache,
+        workspace.outputs,
         b"inline-test-artifacts-v1",
         CompiledTests::eligible,
         |build| CompiledTests::from_build(build)?.encode(),
@@ -370,12 +442,12 @@ pub(crate) fn scoped_entry(entry: &Path, root: &Path) -> Result<(PathBuf, PathBu
 
 fn prepare_snapshot(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(SourceSnapshot, Option<Build>)> {
-    let (entry, root) = scoped_entry(entry, root)?;
+    let (entry, root) = scoped_entry(entry, workspace.root)?;
     let raw = match buffer {
         Some(text) => text.to_owned(),
         None => fs::read_to_string(&entry)?,
@@ -384,6 +456,7 @@ fn prepare_snapshot(
     let expansion = source::expand::lower(&raw, true)?;
     let mut linker = Linker {
         root: root.clone(),
+        outputs: workspace.outputs,
         buffers,
         coverage_revision: track_coverage.then(|| Sha256::new_with_prefix(b"seed")),
         entry_expansion: Some((&raw, &expansion)),
@@ -461,13 +534,13 @@ pub fn isolated(raw: &str) -> Result<()> {
 // as it would on disk. Reject symlink aliases that would change that graph.
 fn typed(
     entry: &Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     prepared: (&str, &source::expand::Expansion),
     coverage: bool,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    let (disk, name, tests) = typed_disk(entry, root, Some(prepared), buffers, None)?;
+    let (disk, name, tests) = typed_disk(entry, workspace, Some(prepared), buffers, None)?;
     let revision = if track_coverage {
         let mut hash = Sha256::new_with_prefix(b"guest");
         for path in disk.file_names() {
@@ -509,11 +582,12 @@ impl ImportSite {
 // Collect exactly the same confined source graph for builds and profiling.
 fn typed_disk<'a>(
     entry: &'a Path,
-    root: &Path,
+    workspace: Workspace<'_>,
     prepared: Option<(&str, &source::expand::Expansion)>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     mut profile: Option<&mut crate::measure::ProfileSources>,
 ) -> Result<(crate::disk::Disk, &'a str, bool)> {
+    let root = workspace.root;
     let mut disk = crate::disk::Disk::new(Path::new(""))?;
     let mut pending: Vec<(PathBuf, Option<ImportSite>)> = vec![(entry.to_path_buf(), None)];
     let mut tests = false;
@@ -538,7 +612,7 @@ fn typed_disk<'a>(
                 return Ok((Cow::Borrowed(raw), Some(expanded)));
             }
             Ok((
-                read_input(&file, buffers).with_context(|| name.to_owned())?,
+                read_input(&file, buffers, workspace.outputs).with_context(|| name.to_owned())?,
                 None,
             ))
         })()
@@ -607,7 +681,13 @@ fn display_span(span: &Span, origin: Option<(&str, &source::expand::Expansion)>)
 fn read_input<'a>(
     path: &Path,
     buffers: Option<&BTreeMap<PathBuf, &'a str>>,
+    outputs: &[PathBuf],
 ) -> Result<Cow<'a, str>> {
+    ensure!(
+        !outputs.iter().any(|dest| dest == path),
+        "refusing to overwrite input {}",
+        path.display()
+    );
     match buffers.and_then(|open| open.get(path)) {
         Some(text) => Ok(Cow::Borrowed(text)),
         None => Ok(Cow::Owned(fs::read_to_string(path)?)),
@@ -705,14 +785,7 @@ impl Linker<'_> {
         let file = if self.buffers.is_some() {
             self.editor_path(parent, module)?
         } else {
-            ensure!(
-                Path::new(module).is_relative() && !module.contains([':', '\\']),
-                "expected a relative local source path"
-            );
-            let file = parent.join(module).canonicalize()?;
-            ensure!(file.starts_with(&self.root), "source escapes workspace");
-            ensure!(file.is_file(), "source is not a regular file");
-            file
+            library_path(&self.root, parent, module)?
         };
         if self.stack.contains(&file) {
             if self.buffers.is_some() {
@@ -779,7 +852,7 @@ impl Linker<'_> {
                 })?;
                 return Ok((source, None, None));
             }
-            let raw = read_input(path, self.buffers)?;
+            let raw = read_input(path, self.buffers, self.outputs)?;
             if let Some(hash) = &mut self.coverage_revision {
                 revision_field(hash, raw.as_bytes());
             }
@@ -829,6 +902,7 @@ impl Linker<'_> {
             } else {
                 isolated = Linker {
                     root: self.root.clone(),
+                    outputs: self.outputs,
                     stack: self.stack.clone(),
                     checking_types: true,
                     selected_only: self.selected_only,

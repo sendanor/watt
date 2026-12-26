@@ -203,7 +203,7 @@ impl ProfileSources {
     }
 }
 
-pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
+pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
@@ -211,7 +211,7 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
         (read(path)?, None, None)
     } else {
         let mut files = ProfileSources::default();
-        let (bytes, map) = compiler::mapped(path, &o.root, &mut files)?;
+        let (bytes, map) = compiler::mapped(path, workspace, &mut files)?;
         files.root = source_root(&o.root)?;
         (bytes, map, Some(files))
     };

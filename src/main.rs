@@ -95,55 +95,6 @@ fn protect_output(path: &Path, resolved: &Path) -> Result<()> {
     Ok(())
 }
 
-// Follow only local source edges, never ordinary Wasm imports. Reject
-// aliases at every depth, including libraries reached through symlinks.
-fn protect_sources(dest: &Path, root: &Path, entry: &Path) -> Result<()> {
-    if binary(entry) || !dest.is_file() || !entry.is_file() {
-        return Ok(());
-    }
-    let root = root.canonicalize()?;
-    let mut pending = vec![entry.canonicalize()?];
-    let mut visited = std::collections::BTreeSet::new();
-    while let Some(file) = pending.pop() {
-        ensure!(file.starts_with(&root), "source escapes workspace");
-        ensure!(
-            file != dest,
-            "refusing to overwrite input {}",
-            file.display()
-        );
-        if !visited.insert(file.clone()) {
-            continue;
-        }
-        let text = fs::read_to_string(&file)?;
-        if source::spec::is_suite(&text)? {
-            continue;
-        }
-        let (dependencies, _) = source::dependencies(&text).with_context(|| {
-            file.strip_prefix(&root)
-                .unwrap_or(&file)
-                .display()
-                .to_string()
-        })?;
-        for dep in dependencies {
-            ensure!(
-                Path::new(&dep).is_relative(),
-                "expected a relative local source path"
-            );
-            let dependency = file.parent().context("missing parent")?.join(dep);
-            pending.push(dependency.canonicalize().with_context(|| {
-                format!(
-                    "source {}",
-                    dependency
-                        .strip_prefix(&root)
-                        .unwrap_or(&dependency)
-                        .display()
-                )
-            })?);
-        }
-    }
-    Ok(())
-}
-
 fn binary(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "wasm")
 }
@@ -419,16 +370,17 @@ fn cli(args: Vec<String>) -> Result<u8> {
             "report and suite need different output files"
         );
         protect_output(file, &dest)?;
-        for entry in std::iter::once(&path).chain(&target) {
-            protect_sources(&dest, &root, entry)?;
-        }
         destinations.push(dest);
     }
+    let workspace = compiler::Workspace {
+        root: &root,
+        outputs: &destinations,
+    };
     if verifying {
         return proof.run(
             &command,
             &path,
-            &root,
+            workspace,
             output.as_deref(),
             report.as_deref(),
             compare.as_deref(),
@@ -453,7 +405,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "build" => {
             let output = output.context("build requires -o")?;
             let cache = build_cache::Options::from_host(no_cache, verify_cache)?;
-            write(&output, &compiler::build_artifact(&path, &root, cache)?)?;
+            write(&output, &compiler::build_artifact(&path, workspace, cache)?)?;
         }
         "run" => println!(
             "{}",
@@ -473,7 +425,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 no_cache,
                 verify_cache,
             }
-            .run(&path, &root);
+            .run(&path, workspace);
         }
     }
     Ok(0)
