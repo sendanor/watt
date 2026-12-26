@@ -101,6 +101,7 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
             let body = line[tag.len()..].trim_start();
             let (mut ty, mut value) = typed(body);
             let mut field = tag.trim_start_matches('@').to_string();
+            let mut parameter = None;
             match tag {
                 "@param" => {
                     let name = value.split_whitespace().next().unwrap_or("");
@@ -110,23 +111,23 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                     } else {
                         name.strip_prefix('$').unwrap_or(name)
                     };
-                    let param = sym
+                    parameter = sym
                         .params
                         .iter()
-                        .find(|p| !id.is_empty() && p.0 == id)
+                        .position(|p| !id.is_empty() && p.0 == id)
                         .or_else(|| {
                             let key = parameter_key(id)?;
-                            sym.params.iter().find(|(param, _)| {
+                            sym.params.iter().position(|(param, _)| {
                                 parameter_key(param).is_some_and(|param| param == key)
                             })
                         });
-                    if param.is_none() {
+                    if parameter.is_none() {
                         view.warn(
                             "UNKNOWN_DOC_PARAM",
                             format!("{} has no parameter named {name}", sym.name),
                             span,
                         );
-                    } else if !ty.is_empty() && param.is_some_and(|p| p.1 != ty) {
+                    } else if !ty.is_empty() && parameter.is_some_and(|i| sym.params[i].1 != ty) {
                         view.warn("DOC_PARAM_TYPE", format!("Incorrect type for {name}"), span);
                     }
                     field = format!("param/{id}");
@@ -164,7 +165,8 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                 field = format!("{field}/{n}");
             }
             let at = pos + line.len() - value.len();
-            sym.field("doc", &field, value, tree.span(at, value.len()), ty);
+            sym.field("doc", &field, value, tree.span(at, value.len()), ty)
+                .parameter = parameter;
         }
     }
 }
@@ -190,7 +192,13 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
         );
         for mut field in sym.fields.into_iter().filter(|f| f.kind == "doc") {
             field.id = format!("{}{}", name, &field.id[sym.name.len()..]);
-            if let Some(old) = target.fields.iter().find(|f| f.id == field.id) {
+            if let Some(old) = target.fields.iter().find(|old| {
+                if old.parameter.is_some() || field.parameter.is_some() {
+                    old.parameter == field.parameter
+                } else {
+                    old.id == field.id
+                }
+            }) {
                 if old.value != field.value || old.ty != field.ty {
                     view.diagnostics.push(Diagnostic {
                         code: "DOC_CONFLICT".into(),

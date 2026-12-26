@@ -78,6 +78,8 @@ To add external documentation, save this signature stub as `target/prices-docs.w
 
 Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. If two declarations in the external file refer to one function by its name and export alias, both locations can point into that file. [The alias fixture](../tests/external-docs.json) shows the exact spans. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
 
+When two `@param` tags resolve to the same declared parameter, their descriptions are compared even if their WAT identifier spellings differ. The retained field keeps its original ID.
+
 ### Resolve external declarations in WATT
 
 In the virtual shell and Studio, try these commands with an implementation and a matching declaration file.

@@ -30,6 +30,8 @@ struct Diagnostic {
 #[derive(Clone, Serialize)]
 struct Field {
     id: String,
+    #[serde(skip)]
+    parameter: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<String>,
     kind: &'static str,
@@ -56,15 +58,25 @@ impl Symbol {
             || name.strip_prefix('$') == Some(self.name.as_str())
             || self.exports.iter().any(|e| e == name)
     }
-    fn field(&mut self, kind: &'static str, key: &str, text: &str, span: Span, ty: &str) {
+    fn field(
+        &mut self,
+        kind: &'static str,
+        key: &str,
+        text: &str,
+        span: Span,
+        ty: &str,
+    ) -> &mut Field {
+        let index = self.fields.len();
         self.fields.push(Field {
             file: None,
             id: format!("{}/{kind}/{key}", self.name),
+            parameter: None,
             kind,
             value: text.into(),
             span,
             ty: ty.into(),
         });
+        &mut self.fields[index]
     }
 }
 

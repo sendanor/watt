@@ -1271,11 +1271,16 @@
     (call $text (local.get $start) (local.get $end))
     (call $literal (i32.const 5252)))
 
+  ;; A staged field stores this one-based parameter ordinal, or zero for no match.
+  (global $parameter_ordinal (mut i32) (i32.const 0))
+
   ;; Match only explicit parameter names. A function can inherit a type
   ;; signature but never inherits the names used in that type declaration.
   (func $parameter (param $name i32) (param $end i32) (param $decoded i32) (result i32)
     (local $f i32) (local $p i32) (local $id i32)
     (local $tag i32) (local $n i32) (local $scratch i32) (local $saved i32) (local $bound i32) (local $m i32)
+    (local $ordinal i32) (local $count i32) (local $matches i32)
+    (global.set $parameter_ordinal (i32.const 0))
     (local.set $tag (local.get $name))
     (local.set $n (i32.sub (local.get $end) (local.get $name)))
     (local.set $scratch (global.get $names))
@@ -1297,23 +1302,28 @@
         (block $skip
           (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
           (br_if $skip (i32.eqz (call $is (call $next (local.get $p)) (i32.const 5100))))
+          (local.set $count (call $arity (local.get $p)))
           (local.set $id (i32.add (local.get $p) (i32.const 32)))
-          (br_if $skip (i32.ne (call $initial (local.get $id)) (i32.const 36)))
-          (br_if $skip (i32.ge_u (call $after (local.get $id)) (call $after (local.get $p))))
-          (br_if $skip (i32.ne (call $arity (local.get $p)) (i32.const 1)))
-          (if (local.get $decoded)
-            (then
-              (local.set $saved (global.get $cursor))
-              (call $identifier_bytes (local.get $id) (local.get $scratch))
-              local.set $m
-              local.set $bound
-              (global.set $cursor (local.get $saved))
-              (br_if $skip (i32.ne (local.get $n) (local.get $m)))
-              (if (call $equal (local.get $tag) (local.get $bound) (local.get $n))
-                (then (return (call $after (local.get $id))))))
-            (else
-              (if (call $spells (local.get $id) (i32.const 1) (local.get $name) (local.get $end))
-                (then (return (call $after (local.get $id))))))))
+          (block $unmatched
+            (br_if $unmatched (i32.ne (call $initial (local.get $id)) (i32.const 36)))
+            (br_if $unmatched (i32.ge_u (call $after (local.get $id)) (call $after (local.get $p))))
+            (br_if $unmatched (i32.ne (local.get $count) (i32.const 1)))
+            (if (local.get $decoded)
+              (then
+                (local.set $saved (global.get $cursor))
+                (call $identifier_bytes (local.get $id) (local.get $scratch))
+                local.set $m
+                local.set $bound
+                (global.set $cursor (local.get $saved))
+                (br_if $unmatched (i32.ne (local.get $n) (local.get $m)))
+                (local.set $matches (call $equal (local.get $tag) (local.get $bound) (local.get $n))))
+              (else
+                (local.set $matches (call $spells (local.get $id) (i32.const 1) (local.get $name) (local.get $end)))))
+            (if (local.get $matches)
+              (then
+                (global.set $parameter_ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+                (return (call $after (local.get $id))))))
+          (local.set $ordinal (i32.add (local.get $ordinal) (local.get $count))))
         (local.set $p (call $after (local.get $p)))
         (br $more)))
     i32.const 0)
@@ -1368,8 +1378,9 @@
     (call $column (local.get $p))
     (call $literal (local.get $message)))
 
-  ;; Prefer the exact documented name, then accept one optional dollar.
-  (func $param_tag (param $name i32) (param $end i32)
+  ;; Return the original display ID and matching type node. An optional
+  ;; dollar or decoded spelling never takes precedence over an exact name.
+  (func $documented_parameter (param $name i32) (param $end i32) (param $decoded i32) (result i32 i32)
     (local $id i32) (local $param i32)
     (local.set $id (local.get $name))
     (local.set $param (call $parameter (local.get $name) (local.get $end) (i32.const 0)))
@@ -1377,13 +1388,22 @@
       (then
         (local.set $id (i32.add (local.get $name) (i32.const 1)))
         (local.set $param (call $parameter (local.get $id) (local.get $end) (i32.const 0)))))
+    (if (i32.and (local.get $decoded) (i32.eqz (local.get $param)))
+      (then (local.set $param (call $parameter (local.get $id) (local.get $end) (i32.const 1)))))
+    (local.get $id)
+    (local.get $param))
+
+  ;; Render or check the tag using its original spelling and source span.
+  (func $param_tag (param $name i32) (param $end i32)
+    (local $id i32) (local $param i32)
+    (call $documented_parameter (local.get $name) (local.get $end) (i32.ne (global.get $pass) (i32.const 0)))
+    local.set $param
+    local.set $id
     (if (i32.eqz (global.get $pass))
       (then
         (call $literal (i32.const 5290))
         (call $text (local.get $id) (local.get $end))
         (return)))
-    (if (i32.eqz (local.get $param))
-      (then (local.set $param (call $parameter (local.get $id) (local.get $end) (i32.const 1)))))
     (if (local.get $param)
       (then
         (if (i32.eq (global.get $ty) (global.get $ty_end)) (then (return)))
@@ -2383,7 +2403,7 @@
     (if (global.get $capture)
       (then
         (local.set $record (global.get $write_at))
-        (call $raw (i32.const 60280) (i32.const 36))
+        (call $raw (i32.const 60280) (i32.const 40))
         (i32.store offset=20 (local.get $record) (global.get $capture)))
       (else (call $field (i32.const 55231))))
     (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end)) (local.get $end)))
@@ -2393,9 +2413,13 @@
           (call $put (i32.const 55237))
           (local.set $id (local.get $value))
           (local.set $stop (call $until (local.get $id) (local.get $end) (i32.const 0)))
-          (if (i32.and (i32.eq (i32.load8_u (local.get $id)) (i32.const 36))
-              (i32.eqz (call $parameter (local.get $id) (local.get $stop) (i32.const 0))))
-            (then (local.set $id (i32.add (local.get $id) (i32.const 1)))))
+          (if (i32.or (i32.ne (local.get $record) (i32.const 0)) (i32.eq (i32.load8_u (local.get $id)) (i32.const 36)))
+            (then
+              (call $documented_parameter (local.get $id) (local.get $stop) (i32.ne (local.get $record) (i32.const 0)))
+              drop
+              local.set $id
+              (if (local.get $record)
+                (then (i32.store offset=36 (local.get $record) (global.get $parameter_ordinal))))))
           (call $escaped (local.get $id) (i32.sub (local.get $stop) (local.get $id)))
           (local.set $value (call $skip_space (local.get $stop) (local.get $end)))
           (br $ready)))
@@ -4690,7 +4714,7 @@
   (data (i32.const 60200) ",\22related\22:[\00")
   (data (i32.const 60220) "\22,\22file\22:\00")
   (data (i32.const 60240) ",\22kind\22:\22doc\22,\22value\22:\00")
-  (data (i32.const 60280) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
+  (data (i32.const 60280) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")
   (data (i32.const 60320) " DOC_CONFLICT Conflicting \00")
   (data (i32.const 60360) "\0a  also at \00")
 
@@ -4704,18 +4728,26 @@
     (if (global.get $template) (then (call $bind (i32.load offset=12 (local.get $s)))))
     (global.set $template (i32.const 0)))
 
-  ;; @returns {i32} First field with the same canonical slot and key.
+  ;; @returns {i32} First field on this symbol with the same bound parameter
+  ;; ordinal or, when neither field binds a parameter, the same display key.
   (func $prior_field (param $p i32) (param $limit i32) (param $item i32) (result i32)
-    (local $n i32)
+    (local $n i32) (local $binding i32) (local $previous i32)
     (local.set $n (i32.sub (i32.load offset=4 (local.get $item)) (local.get $item)))
+    (local.set $binding (i32.load offset=36 (local.get $item)))
     (loop $more
       (if (i32.lt_u (local.get $p) (local.get $limit))
         (then
-          (if (i32.and (i32.eq (i32.load offset=20 (local.get $p)) (i32.load offset=20 (local.get $item)))
-              (i32.eq (i32.sub (i32.load offset=4 (local.get $p)) (local.get $p)) (local.get $n)))
+          (if (i32.eq (i32.load offset=20 (local.get $p)) (i32.load offset=20 (local.get $item)))
             (then
-              (if (call $equal (i32.add (local.get $p) (i32.const 36)) (i32.add (local.get $item) (i32.const 36))
-                  (i32.sub (local.get $n) (i32.const 36))) (then (return (local.get $p))))))
+              (local.set $previous (i32.load offset=36 (local.get $p)))
+              (if (i32.or (local.get $binding) (local.get $previous))
+                (then
+                  (if (i32.eq (local.get $binding) (local.get $previous)) (then (return (local.get $p)))))
+                (else
+                  (if (i32.eq (i32.sub (i32.load offset=4 (local.get $p)) (local.get $p)) (local.get $n))
+                    (then
+                      (if (call $equal (i32.add (local.get $p) (i32.const 40)) (i32.add (local.get $item) (i32.const 40))
+                          (i32.sub (local.get $n) (i32.const 40))) (then (return (local.get $p))))))))))
           (local.set $p (i32.load (local.get $p)))
           (br $more))))
     i32.const 0)
@@ -4746,7 +4778,7 @@
     (if (global.get $text_merge)
       (then (call $text (i32.load offset=32 (local.get $p)) (i32.load (local.get $p))) (return)))
     (call $field (i32.const 55231))
-    (call $copy_part (i32.add (local.get $p) (i32.const 36)) (i32.load offset=4 (local.get $p)))
+    (call $copy_part (i32.add (local.get $p) (i32.const 40)) (i32.load offset=4 (local.get $p)))
     (call $put (i32.const 60220))
     (call $string (global.get $external) (call $length (global.get $external)))
     (call $put (i32.const 60240))
@@ -4777,7 +4809,7 @@
         (call $literal (i32.const 60320))
         (call $title)
         (call $literal (i32.const 55231))
-        (call $text (i32.add (local.get $p) (i32.const 36)) (i32.load offset=4 (local.get $p)))
+        (call $text (i32.add (local.get $p) (i32.const 40)) (i32.load offset=4 (local.get $p)))
         (call $literal (i32.const 60360))
         (call $field_location (local.get $old))
         (call $literal (i32.const 4902))
@@ -4786,7 +4818,7 @@
     (call $put (i32.const 60180))
     (call $display)
     (call $put (i32.const 55231))
-    (call $copy_part (i32.add (local.get $p) (i32.const 36)) (i32.load offset=4 (local.get $p)))
+    (call $copy_part (i32.add (local.get $p) (i32.const 40)) (i32.load offset=4 (local.get $p)))
     (call $put (i32.const 55339))
     (call $copy_part (i32.load offset=8 (local.get $p)) (i32.load offset=12 (local.get $p)))
     (call $put (i32.const 55349))
