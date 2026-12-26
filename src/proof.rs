@@ -117,6 +117,7 @@ impl Artifact {
         if let Some(file) = claims {
             let data = limited(file)?;
             let text = std::str::from_utf8(&data)?;
+            source::spec::minimum(text)?;
             let spec = source::spec::external(text, &file.to_string_lossy())?;
             ensure!(!spec.functions.is_empty(), "empty verification interface");
             for (name, ty) in spec.functions {
