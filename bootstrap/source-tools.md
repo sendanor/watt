@@ -206,6 +206,8 @@ With current shell and source tools, JSON queries automatically [expand](#inspec
 
 The program returns 3. The selector finds the right operand of the addition. It requires a unique match. It accepts flat and folded numeric `add`, `sub` and `mul` expressions with an immediate constant operand. Operand indices are unsigned decimal numbers. Use `0` for left and `1` for right. A leading plus and zeros are allowed. Hexadecimal indices and separators are invalid. Matching uses the literal spelling. An unsupported stack operation clears the operand history.
 
+Inside a block, loop or conditional arm, the selector follows instruction order and starts a fresh operand history. The returned constant uses the same ID and source span as the full query snapshot.
+
 The JSON response supplies the revision, field ID, value, type and span. The revision is the SHA-256 digest of the original UTF-8 bytes. Spans use zero-based byte offsets with an exclusive end and one-based lines and Unicode character columns. Resolve the ID again on each new revision.
 
 In the virtual shell or Studio, save the JSON below as `edit.patch.json` beside a copy of [main.wat](../examples/source/main.wat). In Studio use **New file** and replace the empty patch template. Check the revision with `query main.wat` if you copied the source manually. A trailing newline changes the digest.

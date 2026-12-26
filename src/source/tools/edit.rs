@@ -16,10 +16,9 @@ pub(super) struct Edit {
     pub value: String,
 }
 
-// Read instruction operands in evaluation order. Folded subexpressions
-// enter the same stream as flat stack instructions. Declaration groups
-// and tests never act as producers.
-fn instructions<'a>(f: &'a Form<'a>, out: &mut Vec<&'a Form<'a>>) {
+// Selectors follow evaluation order. The field listing retains its original
+// numbering so a revision-bound edit can still resolve the selected span.
+fn instructions<'a>(f: &'a Form<'a>, out: &mut Vec<&'a Form<'a>>, evaluation_order: bool) {
     if matches!(
         f.head(),
         "param"
@@ -40,18 +39,26 @@ fn instructions<'a>(f: &'a Form<'a>, out: &mut Vec<&'a Form<'a>>) {
     if f.head() == "func" && !f.identifier().is_empty() {
         args = &args[1..];
     }
-    if f.head() == "func" {
+    let region = evaluation_order && matches!(f.head(), "block" | "loop" | "then" | "else");
+    if f.head() == "func" || region {
+        if region {
+            // The selector cannot track values across a control boundary.
+            out.push(&f.children[0]);
+        }
         for item in args {
             if item.children.is_empty() {
                 out.push(item);
             } else {
-                instructions(item, out);
+                instructions(item, out, evaluation_order);
             }
+        }
+        if region {
+            out.push(&f.children[0]);
         }
         return;
     }
     for item in args.iter().filter(|n| !n.children.is_empty()) {
-        instructions(item, out);
+        instructions(item, out, evaluation_order);
     }
     out.push(&f.children[0]);
     out.extend(args.iter().filter(|n| n.children.is_empty()));
@@ -91,7 +98,7 @@ pub(super) fn fields(tree: &Tree<'_>, func: &Form<'_>, sym: &mut Symbol) {
         }
     }
     let mut ops = vec![];
-    instructions(func, &mut ops);
+    instructions(func, &mut ops, false);
     let mut number = 0;
     for pair in ops.windows(2) {
         if let Some(ty) = pair[0].text.strip_suffix(".const") {
@@ -155,7 +162,7 @@ pub(super) fn operand<'a>(tree: &Tree<'_>, view: &'a Snapshot, query: &str) -> R
         .find(|f| f.start == sym.span.start)
         .context("missing function")?;
     let mut ops = vec![];
-    instructions(f, &mut ops);
+    instructions(f, &mut ops, true);
     let mut stack: Vec<Option<&Form<'_>>> = vec![];
     let mut matches = vec![];
     let mut iter = ops.into_iter();
