@@ -627,7 +627,6 @@ fn execute_command(
         None
     };
     let (fuel, timeout) = command_budget(compiler, grant.as_ref())?;
-    let engine = cache::engine(true)?;
     let name = path
         .file_name()
         .context("missing module name")?
@@ -639,17 +638,26 @@ fn execute_command(
         _ => (None, None),
     };
     let (module, mount) = match workspace {
-        Workspace::Isolated(bytes) => (load(&engine, bytes)?, None),
+        Workspace::Isolated(bytes) => (load(&cache::engine(true)?, bytes)?, None),
         Workspace::Host(root) => {
             if let Some(dir) = root {
                 builder.preopened_dir(dir, "/home", DirPerms::all(), FilePerms::all())?;
             }
-            (load(&engine, &crate::read(path)?)?, None)
+            (load(&cache::engine(true)?, &crate::read(path)?)?, None)
         }
         Workspace::Image(disk) | Workspace::Scoped(disk, _, _) => {
             let bytes = match executable {
                 Some(bytes) => bytes,
                 None => disk.get(path.to_str().context("invalid command path")?)?,
+            };
+            // A guest can choose a compiler by name. Use the short-lived
+            // engine only when the executable matches the embedded tool.
+            let bundled = (role == Role::Checker && bytes == bundled_compiler())
+                || (role == Role::Plain && bytes == bundled_source());
+            let engine = if bundled {
+                cache::bundled_engine()?
+            } else {
+                cache::engine(true)?
             };
             let module = load(&engine, bytes)?;
             let mut mount = Mount::new(disk);
@@ -755,8 +763,9 @@ fn execute_command(
         Some(ExternType::Func(f)) if f.params().len() == 0 && f.results().len() == 0),
         "command must export _start with no parameters or results"
     );
+    let engine = module.engine();
     let mut store = Store::new(
-        &engine,
+        engine,
         Command {
             ai: grant,
             wasi: builder.build_p1(),
@@ -768,7 +777,7 @@ fn execute_command(
     store.limiter(|state| &mut state.limits);
     // Reassembling the entire compiler needs more fuel than a scalar test.
     store.set_fuel(fuel)?;
-    let mut linker = wasmtime::Linker::new(&engine);
+    let mut linker = wasmtime::Linker::new(engine);
     if allow_ai {
         linker.func_wrap(ai::ABI, "generate", ai::generate)?;
     }

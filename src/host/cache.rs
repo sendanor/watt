@@ -3,6 +3,7 @@
 use super::{validate, Config, Engine, Module, Result};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use wasmtime::OptLevel;
 
 const MAX_MODULES: usize = 16;
 const MAX_BYTES: usize = 32 << 20;
@@ -12,16 +13,36 @@ const MAX_BYTES: usize = 32 << 20;
 thread_local! {
     static PURE: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static COMMAND: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static BUNDLED: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static CODE: RefCell<Cache> = const { RefCell::new(Cache::new()) };
 }
 
 pub(super) fn engine(timed: bool) -> Result<Engine> {
     let slot = if timed { &COMMAND } else { &PURE };
+    engine_for(slot, timed, OptLevel::Speed)
+}
+
+pub(super) fn bundled_engine() -> Result<Engine> {
+    // The CLI usually runs a bundled tool once. Avoid optimizing its native
+    // code for longer execution, while keeping fuel and deadlines enabled.
+    engine_for(&BUNDLED, true, OptLevel::None)
+}
+
+fn engine_for(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Engine>>>,
+    timed: bool,
+    opt: OptLevel,
+) -> Result<Engine> {
     slot.with_borrow_mut(|saved| {
         if let Some(engine) = saved {
             return Ok(engine.clone());
         }
-        let engine = Engine::new(Config::new().consume_fuel(true).epoch_interruption(timed))?;
+        let engine = Engine::new(
+            Config::new()
+                .consume_fuel(true)
+                .epoch_interruption(timed)
+                .cranelift_opt_level(opt),
+        )?;
         *saved = Some(engine.clone());
         Ok(engine)
     })

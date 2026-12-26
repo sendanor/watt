@@ -86,6 +86,8 @@ Run `watt run --shell --disk my-disk shell.wasm --` to read commands from stdin.
 
 The CLI builds plain WAT and the bootstrap compiler with the Rust seed. Cargo assembles the bundled WATT compiler and source tool in `build.rs`. If any reachable source needs [semantic checking](types.md), the CLI passes the source graph to the embedded compiler on a private RAM disk. This preserves semantic signatures through linking. The toolchain can be built from source offline.
 
+The native CLI uses Cranelift's low-cost JIT setting for the bundled compiler and source tool. These short-lived commands benefit from faster native compilation. The host checks the executable against the embedded Wasm bytes and applies the same validation, fuel and deadline grants. Other modules use the normal JIT setting.
+
 The RAM disk contains only reachable source files and private build artifacts. The CLI rejects workspace escapes and dependency paths that resolve through symlinks. The host validates the resulting Wasm. When the entry has tests, the CLI reads the guest's case metadata and emits its own suite and report.
 
 ## Source tools and bootstrapping

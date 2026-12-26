@@ -67,6 +67,48 @@ fn discovery_and_recovery_without_a_workspace() {
 }
 
 #[test]
+fn bundled_tools_keep_their_own_fuel_grants() {
+    let p = Project::new("ux-bundled-tools");
+    p.put(
+        "input.watt",
+        r#"(module (distinct $T i32) (func (export "value") (result i32) i32.const 5))"#,
+    );
+    let build = ["build", "input.watt", "-o", "result.wasm", "--no-cache"];
+    let lint = ["lint", "input.watt", "--style", "--source-only", "--json"];
+    let run = |args: &[&str], compiler_fuel: &str, command_fuel: &str| {
+        Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_COMPILER_FUEL", compiler_fuel)
+            .env("WATT_COMMAND_FUEL", command_fuel)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Both tools enforce the grant assigned to their own store.
+    let enough = "500000000";
+    let compiled = run(&build, enough, "1");
+    assert_eq!(compiled.status.code(), Some(0), "{compiled:?}");
+    let wasm = p.read("result.wasm");
+    let report = run(&lint, "1", enough);
+    assert_eq!(report.status.code(), Some(0), "{report:?}");
+    assert!(String::from_utf8_lossy(&report.stdout).contains("MISSING_DOC"));
+    for (result, setting) in [
+        (run(&build, "1", enough), "WATT_COMPILER_FUEL"),
+        (run(&lint, enough, "1"), "WATT_COMMAND_FUEL"),
+    ] {
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{error}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert!(
+            error.contains(&format!("fuel limit 1, set {setting}")),
+            "{error}"
+        );
+    }
+    assert_eq!(p.read("result.wasm"), wasm);
+}
+
+#[test]
 fn disk_preview_revision_and_machine_output() {
     let p = Project::new("ux-disk");
     p.cli(&["disk", "create", "image"], 0);
