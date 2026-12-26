@@ -67,6 +67,7 @@ struct Linker<'a> {
     rules: source::contract::Rules,
     test_contracts: source::contract::Rules,
     linked_contracts: BTreeMap<u32, source::contract::Rule>,
+    linked_effects: source::effects::LinkedLimits,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
@@ -560,6 +561,7 @@ pub(crate) fn selected_library(
         ..Default::default()
     };
     let (exports, _) = linker.compile(file, false, None)?;
+    linker.check_library_effects()?;
     Ok(exports
         .into_iter()
         .map(|(name, f)| (name, (f.signature, f.index)))
@@ -696,6 +698,7 @@ impl Linker<'_> {
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.
         if !source.type_imports.is_empty() {
+            let isolated_root = !self.checking_types;
             // Reuse the isolated cache through nested checks. Creating another
             // linker per edge can revisit a diamond exponentially many times.
             let mut isolated;
@@ -724,6 +727,9 @@ impl Linker<'_> {
                             ),
                         )
                     })?;
+            }
+            if isolated_root {
+                checker.check_library_effects()?;
             }
         }
         let mut types: Vec<FuncType> = Vec::new();
@@ -913,8 +919,12 @@ impl Linker<'_> {
                         .insert(alias.to_owned(), test_rule.clone());
                 }
             } else {
-                self.linked_contracts
-                    .insert(map.function_index(index), test_rule);
+                let linked_index = map.function_index(index);
+                if let Some(allowed) = &rule.contract.effects {
+                    self.linked_effects
+                        .insert(linked_index, (name.to_owned(), allowed.clone()));
+                }
+                self.linked_contracts.insert(linked_index, test_rule);
             }
             rules.insert(name.to_owned(), rule);
         }
@@ -942,16 +952,35 @@ impl Linker<'_> {
             })
             .collect();
         let bytes = self.encode(&source.wasm, &source.imports, &mut map, entry)?;
-        if self.probes.is_none() {
-            source::effects::check(
-                if entry { &bytes } else { &source.wasm },
-                &source::effects::limits(&rules),
-            )?;
-        }
         if entry {
+            if self.probes.is_none() {
+                source::effects::check_linked(
+                    &bytes,
+                    &source::effects::limits(&rules),
+                    &self.linked_effects,
+                )?;
+            }
             self.rules = rules;
         }
         Ok((exports, bytes))
+    }
+
+    fn check_library_effects(&self) -> Result<()> {
+        if self.linked_effects.is_empty() {
+            return Ok(());
+        }
+        // Signature-only requests have no entry module. Analyze their
+        // assembled code with the same function indices as an ordinary link.
+        let mut module = enc::Module::new();
+        module.section(&self.types);
+        module.section(&self.imports);
+        module.section(&self.functions);
+        module.section(&self.code);
+        source::effects::check_linked(
+            &module.finish(),
+            &source::effects::Limits::new(),
+            &self.linked_effects,
+        )
     }
 
     fn encode(

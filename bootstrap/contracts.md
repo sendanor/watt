@@ -26,7 +26,7 @@ See [signed division](../examples/contracts/divide.watt). Place annotations befo
 
 - `requires` checks inputs. The compiler rejects invalid test inputs and directly visible calls with consecutive literal arguments. A guard checks dynamic calls.
 - `ensures` checks the result against the original inputs. Use `(local.get $result)` to read the result. A contradictory literal expectation is an error. Inline guards trap with `unreachable` on a false predicate, including after an early return. A standalone interface does not rewrite a supplied target.
-- `(effects)` promises no tracked effects. List allowed effects to relax this bound. Omission leaves effects unchecked. The checker follows calls and conservatively treats indirect calls as reaching all functions. It tracks `global.read`, `global.write`, `memory.read`, `memory.write`, `table.read`, `table.write`, `indirect` and `host.MODULE.NAME`. Declarations grant no host capabilities.
+- `(effects)` promises no tracked effects. List allowed effects to relax this bound. Omission leaves effects unchecked. The checker follows calls through linked source modules and conservatively treats indirect calls as reaching all functions. It tracks `global.read`, `global.write`, `memory.read`, `memory.write`, `table.read`, `table.write`, `indirect` and `host.MODULE.NAME`. Declarations grant no host capabilities.
 
 Predicates and generators require explicit i32 parameters and one i32 result. Use folded i32 constants, local reads, arithmetic, bitwise and/or/xor, comparisons and eqz. Nonzero means true. Calls and memory access are forbidden. Evaluation uses Wasm arithmetic and traps.
 
