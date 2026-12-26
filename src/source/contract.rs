@@ -10,7 +10,7 @@ use wasm_encoder::{
     Function, Instruction as I, ValType,
 };
 use wasmparser::{Operator, Parser, Payload};
-use wasmtime::{Func, Instance, Module, Store, Val};
+use wasmtime::{Func, Instance, Store, Val};
 
 pub type Rules = BTreeMap<String, Rule>;
 
@@ -124,9 +124,10 @@ impl Expression {
     }
 
     pub fn evaluator(&self) -> Result<Evaluator> {
-        let engine = crate::host::engine()?;
-        let module = Module::from_binary(&engine, &self.wasm()?)?;
-        let mut store = Store::new(&engine, ());
+        // Generation and validation often evaluate the same expression.
+        // Share compiled code, with separate instances and fuel per evaluator.
+        let module = crate::host::pure_module(&self.wasm()?)?;
+        let mut store = Store::new(module.engine(), ());
         let instance = Instance::new(&mut store, &module, &[])?;
         let func = instance
             .get_func(&mut store, "eval")

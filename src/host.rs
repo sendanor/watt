@@ -53,6 +53,10 @@ pub(crate) fn engine() -> Result<Engine> {
     cache::engine(false)
 }
 
+pub(crate) fn pure_module(bytes: &[u8]) -> Result<Module> {
+    load(&engine()?, bytes)
+}
+
 pub(crate) fn limits() -> Result<StoreLimits> {
     execution_limits(2)
 }
