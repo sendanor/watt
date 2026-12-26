@@ -1024,3 +1024,61 @@ fn saved_suite_does_not_require_the_unbound_primary_export() {
         assert!(stdout.contains("PASS test_z"), "{stdout}");
     }
 }
+
+#[test]
+fn pure_library_calls_follow_source_links_without_granting_host_effects() {
+    let p = Project::new("source-effects");
+    p.put(
+        "leaf.watt",
+        r#"(module (func (export "id") (param i32) (result i32) local.get 0))"#,
+    );
+    let library = r#"(module
+        (import-source "leaf.watt" "id" (func $id (param i32) (result i32)))
+        (func (export "mid") (param $v i32) (result i32)
+          (effects)
+          (call $id (local.get $v))))"#;
+    let entry = r#"(module
+        (import-source "mid.watt" "mid" (func $mid (param i32) (result i32)))
+        (func (export "probe") (result i32)
+          (effects)
+          (test $ok (args) (expect 42))
+          (call $mid (i32.const 42))))"#;
+    p.put("entry.watt", entry);
+    p.put("mid.watt", &library.replace("(effects)", ""));
+    let build = ["build", "entry.watt", "-o", "entry.wasm"];
+    p.cli(&build, 0);
+    let production = p.read("entry.wasm");
+
+    // Only the middle function's annotation changes. Its call stays internal.
+    p.put("mid.watt", library);
+    p.cli(&["check", "mid.watt"], 0);
+    p.cli(&["check", "entry.watt"], 0);
+    p.cli(&build, 0);
+    assert_eq!(p.read("entry.wasm"), production);
+    let log = p.cli(&["test", "entry.watt"], 0);
+    assert!(log.contains("PASS test_probe@ok (1)"), "{log}");
+
+    // Identical module and function strings on an ordinary import denote a host call.
+    p.put("host.watt", &library.replace("import-source", "import"));
+    let error = p.cli(&["build", "host.watt", "-o", "entry.wasm"], 2);
+    assert!(
+        error.contains("UNDECLARED_EFFECT mid: host.leaf.watt.id"),
+        "{error}"
+    );
+    assert_eq!(p.read("entry.wasm"), production);
+
+    // Linker renumbering must not confuse the two local import indices.
+    let mixed = entry.replace(
+        "(func (export",
+        "(import \"env\" \"fee\" (func $fee (param i32) (result i32)))\n        (func (export",
+    );
+    p.put("entry.watt", &mixed);
+    p.cli(&["check", "entry.watt"], 0);
+    p.put("entry.watt", &mixed.replace("call $mid", "call $fee"));
+    let error = p.cli(&build, 2);
+    assert!(
+        error.contains("UNDECLARED_EFFECT probe: host.env.fee"),
+        "{error}"
+    );
+    assert_eq!(p.read("entry.wasm"), production);
+}

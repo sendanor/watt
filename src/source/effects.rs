@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
 
 pub type Limits = BTreeMap<String, BTreeSet<String>>;
+pub(crate) type LinkedLimits = BTreeMap<u32, (String, BTreeSet<String>)>;
 pub fn limits(rules: &Rules) -> Limits {
     rules
         .iter()
@@ -72,7 +73,11 @@ impl Body {
 }
 
 pub fn check(bytes: &[u8], limits: &Limits) -> Result<()> {
-    if limits.is_empty() {
+    check_linked(bytes, limits, &LinkedLimits::new())
+}
+
+pub(crate) fn check_linked(bytes: &[u8], limits: &Limits, linked: &LinkedLimits) -> Result<()> {
+    if limits.is_empty() && linked.is_empty() {
         return Ok(());
     }
     let mut bodies = vec![];
@@ -107,10 +112,18 @@ pub fn check(bytes: &[u8], limits: &Limits) -> Result<()> {
             _ => {}
         }
     }
-    for (name, allowed) in limits {
-        let mut pending = vec![*exports
+    let named = limits.iter().map(|(name, allowed)| -> Result<_> {
+        let index = *exports
             .get(name.as_str())
-            .with_context(|| format!("missing binding target.{name}"))?];
+            .with_context(|| format!("missing binding target.{name}"))?;
+        Ok((index, name, allowed))
+    });
+    let internal = linked
+        .iter()
+        .map(|(&index, (name, allowed))| Ok((index, name, allowed)));
+    for root in internal.chain(named) {
+        let (index, name, allowed) = root?;
+        let mut pending = vec![index];
         let mut seen = BTreeSet::new();
         let mut indirect = false;
         while let Some(index) = pending.pop() {
