@@ -2453,7 +2453,10 @@ fn check_data_ranges(name: &str, bytes: &[u8]) -> Result<()> {
                     else {
                         anyhow::bail!("expected a constant bootstrap data offset")
                     };
-                    for index in value as usize..value as usize + segment.data.len() {
+                    // Interpret the i32 constant as a memory32 address. The
+                    // exclusive end can be one past the largest address.
+                    let start = u64::from(value as u32);
+                    for index in start..start + segment.data.len() as u64 {
                         assert!(occupied.insert(index), "{name} overlapping data at {index}");
                     }
                 }
