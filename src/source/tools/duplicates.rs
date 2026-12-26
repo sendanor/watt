@@ -183,6 +183,7 @@ impl<'a> Module<'a> {
             owner,
             ..Self::default()
         };
+        let mut specializations = tree.root.specialized_functions().peekable();
         for top in &tree.root.children {
             let item = if matches!(top.head(), "import" | "import-source") {
                 top.children.get(3).unwrap_or(top)
@@ -210,6 +211,16 @@ impl<'a> Module<'a> {
                 }
                 "global" => module.globals.add(item),
                 "memory" => module.memories.add(item),
+                "specialize"
+                    if specializations
+                        .next_if(|form| form.start == item.start)
+                        .is_some() =>
+                {
+                    // Reserve the index without claiming an identity for a
+                    // body that the source query has not instantiated.
+                    module.imported.insert(module.functions.count, None);
+                    module.functions.count += 1;
+                }
                 "func" => {
                     if top.head() == "import-source" {
                         module

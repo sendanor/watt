@@ -3730,17 +3730,24 @@
 
   ;; One word per function above the region table. Zero means local, one
   ;; unresolved, and a pointer identifies a checked source import.
+  (func $copy_function_slot (param $source i32) (result i32) (local $slot i32)
+    (local.set $slot (global.get $copy_functions))
+    (i32.store offset=10551296 (i32.shl (local.get $slot) (i32.const 2)) (local.get $source))
+    (global.set $copy_functions (i32.add (local.get $slot) (i32.const 1)))
+    local.get $slot)
+
+  ;; Index a declaration by namespace before comparing its references.
   (func $copy_register (param $p i32) (param $source i32)
     (local $name i32) (local $slot i32) (local $bucket i32) (local $bindings i32)
     (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return)))
     (local.set $name (i32.add (local.get $p) (i32.const 32)))
     (local.set $bindings (i32.const 1))
+    (if (call $function_specialization (local.get $p))
+      (then (drop (call $copy_function_slot (i32.const 1))) (return)))
     (block $record
       (if (call $form (local.get $p) (i32.const 4200))
         (then
-          (local.set $slot (global.get $copy_functions))
-          (i32.store offset=10551296 (i32.shl (local.get $slot) (i32.const 2)) (local.get $source))
-          (global.set $copy_functions (i32.add (local.get $slot) (i32.const 1)))
+          (local.set $slot (call $copy_function_slot (local.get $source)))
           (br $record)))
       (if (call $form (local.get $p) (i32.const 53300))
         (then
