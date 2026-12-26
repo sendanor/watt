@@ -349,12 +349,20 @@
             (else (drop (call $take))))))
       (br_if $more (i32.ne (local.get $c) (i32.const 34)))))
 
+  ;; WAT permits control bytes inside comments. The source boundary, not
+  ;; the zero sentinel, distinguishes a truncated comment from a NUL byte.
+  (func $take_comment (result i32)
+    (if (call $peek) (then (return (call $take))))
+    (call $reject (i32.ge_u (global.get $cursor) (global.get $end)) (i32.const 4500))
+    (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+    i32.const 0)
+
   ;; Consume nested (; ... ;) comments without using the call stack.
   (func $comment (local $level i32) (local $c i32)
     (drop (call $take))
     (local.set $level (i32.const 1))
     (loop $more
-      (local.set $c (call $take))
+      (local.set $c (call $take_comment))
       (if (i32.and (i32.eq (local.get $c) (i32.const 40)) (i32.eq (call $peek) (i32.const 59)))
         (then
           (drop (call $take))
@@ -385,7 +393,9 @@
         (loop $line_comment
           (if (i32.and (i32.lt_u (global.get $cursor) (global.get $end))
               (i32.eqz (call $line_end (call $peek))))
-            (then (drop (call $take)) (br $line_comment))))
+            (then
+              (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+              (br $line_comment))))
         (return (i32.const 59))))
     (loop $atom
       (if (i32.eq (local.get $c) (i32.const 34)) (then (call $quoted)))
