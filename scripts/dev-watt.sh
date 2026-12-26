@@ -2,31 +2,51 @@
 # Use private local caches for native development commands.
 set -eu
 
-checkout=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-watt=${WATT:-"$checkout/target/debug/watt"}
-
-owned_mode() (
-    info=$(stat -L -c '%u %a' "$1" 2>/dev/null || stat -L -f '%u %Lp' "$1" 2>/dev/null) || exit 1
-    [ "${info%% *}" = "$2" ] || exit 1
-    mode=${info#* }
-    case $mode in
-        ''|*[!0-7]*) exit 1 ;;
-        *) printf '%s\n' "$mode" ;;
+watt=${WATT:-}
+if [ -z "$watt" ]; then
+    case $0 in
+        */*) script_dir=${0%/*} ;;
+        *) script_dir=. ;;
     esac
-)
+    checkout=$(CDPATH= cd -- "$script_dir/.." && pwd)
+    watt=$checkout/target/debug/watt
+fi
+
+stat_modes() {
+    stat -L -c '%u %a' "$@" 2>/dev/null || stat -L -f '%u %Lp' "$@" 2>/dev/null
+}
+
+# Called inside private_cache's subshell. Return the validated mode there.
+owned_mode() {
+    [ "${1%% *}" = "$2" ] || return 1
+    mode=${1#* }
+    case $mode in
+        ''|*[!0-7]*) return 1 ;;
+    esac
+}
 
 private_cache() (
     umask 077
     owner=$(id -u) || exit 1
     [ -d "$1" ] || mkdir -p "$1" || exit 1
-    mode=$(owned_mode "$1" "$owner") || exit 1
-    [ "$((0$mode & 022))" -eq 0 ] || exit 1
-
     directory=$1/watt
     [ ! -L "$directory" ] || exit 1
-    [ -d "$directory" ] || mkdir "$directory" 2>/dev/null || [ -d "$directory" ] || exit 1
-    [ ! -L "$directory" ] || exit 1
-    mode=$(owned_mode "$directory" "$owner") || exit 1
+    if [ ! -d "$directory" ]; then
+        info=$(stat_modes "$1") || exit 1
+        owned_mode "$info" "$owner" || exit 1
+        [ "$((0$mode & 022))" -eq 0 ] || exit 1
+        mkdir "$directory" 2>/dev/null || [ -d "$directory" ] || exit 1
+    fi
+
+    # Check both existing directories in one stat invocation on warm runs.
+    info=$(stat_modes "$1" "$directory") || exit 1
+    newline='
+'
+    case $info in *"$newline"*) ;; *) exit 1 ;; esac
+    owned_mode "${info%%"$newline"*}" "$owner" || exit 1
+    [ "$((0$mode & 022))" -eq 0 ] || exit 1
+    owned_mode "${info#*"$newline"}" "$owner" || exit 1
+    [ -d "$directory" ] && [ ! -L "$directory" ] || exit 1
     [ "$((0$mode & 0777))" -eq "$((0700))" ]
 )
 
