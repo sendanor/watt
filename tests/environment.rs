@@ -4481,6 +4481,102 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
 }
 
 #[test]
+fn static_assert_checks_editor_drafts_without_changing_production_wasm() {
+    use serde_json::{json, Value};
+
+    let p = workspace("static-assert", false);
+    let bare = "(module (func (export \"probe\") (result i32) (i32.const 5)))";
+    let good = "(module\r\n  (; café 🛶 ;) (static_assert (i32.const 1))\r\n  (func (export \"probe\") (result i32) (i32.const 5)))";
+    let bad = good.replace("(i32.const 1)", "(i32.const 0)");
+    p.put("bare.wat", bare);
+    p.put("asserted.wat", good);
+    put(&p, "asserted.wat", good);
+    put(&p, "bare.wat", bare);
+    p.cli(&["build", "bare.wat", "-o", "bare.wasm"], 0);
+    p.cli(&["build", "asserted.wat", "-o", "asserted.wasm"], 0);
+    assert_eq!(p.read("bare.wasm"), p.read("asserted.wasm"));
+    for file in ["bare", "asserted"] {
+        shell(
+            &p,
+            &[
+                "build",
+                &format!("{file}.wat"),
+                "-o",
+                &format!("{file}.wasm"),
+            ],
+            0,
+        );
+    }
+    let read = |file| {
+        let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["disk", "cat", "dev", file])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    assert_eq!(read("bare.wasm"), read("asserted.wasm"));
+    let before = p.read("dev");
+    let uri = "untitled:asserted.wat";
+    let doc = json!({"uri":uri});
+    let requests = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"text":bad,"version":1}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"watt/query","params":{"textDocument":doc}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+            "params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"watt/query","params":{"textDocument":doc}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let input = requests
+        .iter()
+        .map(|message| {
+            let body = message.to_string();
+            format!("Content-Length: {}\r\n\r\n{body}", body.len())
+        })
+        .collect::<String>();
+    for wire in [
+        with_input(&p, &["lsp"], &input, 0),
+        session(&p, &["lsp"], &input, 0),
+    ] {
+        let mut bytes = wire.as_bytes();
+        let mut replies = Vec::<Value>::new();
+        while !bytes.is_empty() {
+            let at = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let header = std::str::from_utf8(&bytes[..at]).unwrap();
+            let size: usize = header
+                .strip_prefix("Content-Length: ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            replies.push(serde_json::from_slice(&bytes[at + 4..at + 4 + size]).unwrap());
+            bytes = &bytes[at + 4 + size..];
+        }
+        let failure = &replies.iter().find(|r| r["id"] == 1).unwrap()["result"]["diagnostics"][0];
+        assert_eq!(failure["code"], "INVALID_SOURCE");
+        assert!(
+            failure["message"]
+                .as_str()
+                .unwrap()
+                .contains("STATIC_ASSERT_FALSE"),
+            "{failure}"
+        );
+        assert_eq!(
+            failure["span"]["start"],
+            bad.find("(static_assert").unwrap()
+        );
+        assert_eq!(
+            replies.iter().find(|r| r["id"] == 2).unwrap()["result"]["diagnostics"],
+            json!([])
+        );
+    }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn shared_query_reads_unsaved_text_without_publishing() {
     let p = workspace("draft-query", false);
     let saved = "(module $saved)";

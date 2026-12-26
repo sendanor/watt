@@ -389,6 +389,7 @@ pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool, json: b
 
 pub enum TypedCommand {
     Build { tests: bool },
+    Check,
     Cover,
     Mapped,
 }
@@ -463,6 +464,7 @@ pub fn typed(
             TypedCommand::Cover => "cover",
             TypedCommand::Mapped => "mapped",
             TypedCommand::Build { .. } => "build",
+            TypedCommand::Check => "check",
         };
         disk = run(disk, &[op, source, "-o", &output])?;
         Vec::new()

@@ -283,6 +283,51 @@ pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
     Ok((paths, tests))
 }
 
+// The seed keeps its ordinary Wasm encoding for modules that only use this
+// extension. Validate just the assertions with the shared guest evaluator.
+// The temporary source is small even when the ordinary WAT file is large.
+fn check_assertions(module: &Form<'_>) -> Result<()> {
+    let assertions = module
+        .children
+        .iter()
+        .filter(|field| field.head() == "static_assert");
+    let mut guest = String::from("(module\n");
+    let mut origins = Vec::new();
+    for field in assertions {
+        let start = guest.len();
+        guest.push_str(field.text);
+        origins.push((start..guest.len(), field.start));
+        guest.push('\n');
+    }
+    if origins.is_empty() {
+        return Ok(());
+    }
+    guest.push(')');
+    const NAME: &str = "assertions.watt";
+    let mut disk = crate::disk::Disk::new(std::path::Path::new(""))?;
+    disk.insert(NAME, guest.into_bytes())?;
+    crate::host::typed(disk, NAME, crate::host::TypedCommand::Check)
+        .map(|_| ())
+        .map_err(|error| {
+            let Some(located) = error.downcast_ref::<expand::Located>() else {
+                return error;
+            };
+            let original = origins
+                .iter()
+                .find(|(range, _)| range.contains(&located.0))
+                .map_or_else(
+                    || origins.last().unwrap().1,
+                    |(range, start)| start + located.0 - range.start,
+                );
+            let detail = located.1.replace("assertions.watt: ", "");
+            let message = detail.rsplit_once(" near byte ").map_or_else(
+                || detail.clone(),
+                |(text, _)| format!("{text} near byte {original}"),
+            );
+            anyhow::Error::new(expand::Located(original, message))
+        })
+}
+
 pub fn parse(source: &str) -> Result<Source> {
     let module = module(source)?;
     if module.children.iter().any(|field| {
@@ -297,6 +342,7 @@ pub fn parse(source: &str) -> Result<Source> {
     }) {
         return Err(anyhow::anyhow!(Typed));
     }
+    check_assertions(&module)?;
     let mut benchmarks = vec![];
     let mut tests = Vec::new();
     let mut rules = BTreeMap::new();
@@ -307,6 +353,7 @@ pub fn parse(source: &str) -> Result<Source> {
     // Blank extensions in place so WAT diagnostics retain original byte offsets.
     for field in &module.children[1..] {
         match field.head() {
+            "static_assert" => blank(&mut wat[field.start..field.start + field.text.len()]),
             "import-source" | "import" => {
                 let is_func = field.children.get(3).is_some_and(|n| n.head() == "func");
                 if field.head() == "import-source" {

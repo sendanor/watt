@@ -98,6 +98,8 @@ Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a val
 
 Use `query main.watt --symbol square` to inspect the function’s signature, tests and source locations as JSON. In Studio, `query` reads your unsaved editor text without saving it. The query checks macros and pipelines in the selected file and follows its `import-source` declarations, including nested imports. Symbols and locations refer to your original text. If a library fails during expansion or compilation, follow the highlighted import and check the library location in the message. For an error in a generated helper, look for `INVALID_SOURCE` at the call and `related` at the definition. Use `query --root src src/main.watt` to limit imports to `src`. Save a new file once before querying its imports. From a local terminal, try `printf '(module $draft)' | watt query draft.watt --stdin`. Try `repl :doc (module (func $price (result i32) i32.const 5))` to inspect a draft without saving it. See [source queries](bootstrap/source-tools.md#preview-a-precise-change) for selecting a single operand.
 
+Use [`static_assert`](bootstrap/types.md#compile-time-assertions) to check a numeric invariant or record layout during compilation.
+
 Use `query FILE --type NAME` to see a record’s size, alignment, field offsets and original source spans in the CLI, WATTLE or Studio. See [record layout queries](bootstrap/source-tools.md#inspect-a-record-layout).
 
 In the native CLI, use `query FILE --parameter-hints` to see which parameters receive the literals in a folded call. The native language server shows the same names as editor inlay hints. Use `fmt FILE --parameter-hints` for a comment preview. See [parameter hints](bootstrap/source-tools.md#show-call-parameter-names).

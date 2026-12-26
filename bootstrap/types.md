@@ -79,6 +79,30 @@ Use `offset=(offsetof $Person $salary)` in a full-width scalar memory instructio
 
 Only functions that use `object.addr` need a borrow scratch local. A record declaration and a named memory immediate leave function locals unchanged.
 
+### Compile-time assertions
+
+Use `(static_assert CONDITION)` at module scope to protect an invariant. The
+condition is a folded expression that produces a plain `i32`. A nonzero
+result passes. The compiler omits the assertion from the production module.
+
+```watt
+(record $Coast (size 512) (field $bores i64 offset=472))
+(static_assert (i32.eq (sizeof $Coast) (i32.const 512)))
+(static_assert (i32.eq (alignof $Coast) (i32.const 8)))
+(static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
+```
+
+Conditions can combine scalar literals, numeric instructions, `select`,
+`wrap`, `unwrap` and the three record layout queries. Operand types and
+integer overflow follow ordinary Wasm rules. Float arithmetic uses a canonical
+NaN for deterministic results. Float literals, reinterpretation and sign
+operations preserve their bits.
+
+The compiler rejects false conditions with `STATIC_ASSERT_FALSE` at the
+declaration. Operations that require runtime state, such as a call or
+`global.get`, fail with `STATIC_ASSERT_NON_CONSTANT`. A constant operation
+that would trap fails with `STATIC_ASSERT_TRAP` at that operation.
+
 ### Fixed external records
 
 Put a size before the fields and give each field an explicit byte offset when a file format or ABI defines their positions.

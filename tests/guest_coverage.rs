@@ -181,6 +181,39 @@ fn compiler_source_lines() -> Result<()> {
         Ok(())
     };
     let build = ["build", "input.watt", "-o", "output.wasm"];
+    run(
+        include_str!("static-assert-scalars.wat.txt"),
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        r#"(module
+          (distinct $Count i32)
+          (record $Coast (size 512) (field $bores i64 offset=472))
+          (static_assert (i32.eq (sizeof $Coast) (i32.const 512)))
+          (static_assert (i32.eq (alignof $Coast) (i32.const 8)))
+          (static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
+          (static_assert (unwrap $Count (select (wrap $Count (i32.const 0)) (wrap $Count (i32.const 1)) (i32.const 0)))))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    for expression in [
+        "(i32.const 0)",
+        "(local.get 0)",
+        "(i64.const 1)",
+        "(i32.div_s (i32.const -2147483648) (i32.const -1))",
+        "(i64.eqz (i64.div_u (i64.const 1) (i64.const 0)))",
+        "(i32.trunc_f64_s (f64.const nan))",
+    ] {
+        run(
+            &format!("(module (static_assert {expression}))"),
+            &build,
+            2,
+            Host::Normal,
+        )?;
+    }
     let record = "(module (record $Coast (size 512) (field $year i32 offset=0) (field $bores (readonly i64) offset=472)))";
     run(
         record,
