@@ -1,5 +1,6 @@
 use super::*;
 use probes::Site;
+use std::fmt::Write as _;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use wasmtime::{Config, Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
@@ -162,7 +163,7 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     // Only C0 has a native location table. Typed sources carry the WATT
     // map, while standalone binaries use instruction offsets.
     let Some(map) = map else {
-        let (report, encoded) = profile_guest(
+        let report = profile_guest(
             &bytes,
             name,
             n,
@@ -172,11 +173,12 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
             !o.no_sampling,
         )?;
         if let Some(file) = &o.pprof {
-            write(file, &encoded)?;
+            write(file, &report.pprof)?;
         }
         if let Some(file) = &o.report {
-            write(file, report.as_bytes())?;
+            write(file, report.json.as_bytes())?;
         }
+        report.print();
         return Ok(0);
     };
     let prefix = crate::source::coverage::probe_prefix(&bytes)?;
@@ -258,6 +260,22 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     Ok(0)
 }
 
+pub(crate) struct GuestProfile {
+    pub(crate) json: String,
+    pub(crate) pprof: Vec<u8>,
+    text: Option<String>,
+}
+
+impl GuestProfile {
+    pub(crate) fn print(&self) {
+        if let Some(text) = &self.text {
+            print!("{text}");
+        } else {
+            println!("{}", self.json);
+        }
+    }
+}
+
 // Run the trusted rewriter in its own store. Only original offsets are
 // available for a binary, so never synthesize source positions.
 pub(crate) fn profile_guest(
@@ -268,7 +286,7 @@ pub(crate) fn profile_guest(
     pprof: bool,
     root: Option<&Path>,
     sample: bool,
-) -> Result<(String, Vec<u8>)> {
+) -> Result<GuestProfile> {
     let policy = Policy::read()?;
     // The WATT attribute and pprof ABIs accept at most 4096 stacks.
     ensure!(
@@ -389,7 +407,7 @@ pub(crate) fn profile_guest(
     let len = limitations.call(&mut store, (stacks.len() as u32, u32::from(mapped), 1))? as usize;
     let labels = std::str::from_utf8(&memory.data(&store)[2097152..2097152 + len])?.to_owned();
     let unavailable: Vec<_> = labels.split(", ").collect();
-    let encoded = if pprof {
+    let pprof = if pprof {
         encode_counters(
             &engine,
             &code,
@@ -403,18 +421,20 @@ pub(crate) fn profile_guest(
     } else {
         Vec::new()
     };
-    let report =
+    let json =
         json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"results":results,"instructions":instructions,
         "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,"timing":timing,
         "unavailable":unavailable})
         .to_string();
-    if format == "json" {
-        println!("{report}");
+    let text = if format == "json" {
+        None
     } else {
-        println!(
+        let mut text = String::new();
+        writeln!(
+            text,
             "{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}"
-        );
-        println!("CPU samples={} unattributed={missing}", stacks.len());
+        )?;
+        writeln!(text, "CPU samples={} unattributed={missing}", stacks.len())?;
         let row = site_writer(&meter, &mut store)?;
         for site in &sites {
             memory.write(&mut store, 0, site.file.as_bytes())?;
@@ -430,14 +450,16 @@ pub(crate) fn profile_guest(
                 site.growth_pages.unwrap_or(u64::MAX),
             );
             let len = row.call(&mut store, fields)? as usize;
-            println!(
+            writeln!(
+                text,
                 "{}",
                 std::str::from_utf8(&memory.data(&store)[2097152..2097152 + len])?
-            );
+            )?;
         }
-        println!("unavailable: {labels}");
-    }
-    Ok((report, encoded))
+        writeln!(text, "unavailable: {labels}")?;
+        Some(text)
+    };
+    Ok(GuestProfile { json, pprof, text })
 }
 
 // Keep the two 64-bit counters intact across the WATT site ABI.

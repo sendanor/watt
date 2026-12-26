@@ -1,6 +1,6 @@
 //! Resolve only the inputs named by the shell. Keep compiler writes in
 //! disposable snapshots, including when a user selects a private compiler.
-use super::{compile_private, resolve, Disk, Mount};
+use super::{compile_private, resolve, Disk, Mount, Rejection};
 use anyhow::{bail, ensure, Context, Result};
 use std::time::Instant;
 
@@ -189,6 +189,23 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         bail!("invalid profile request")
     };
     let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
+    let destination =
+        |name: &str, suffixes: &[&str], description: &str| -> Result<Option<String>> {
+            if name.is_empty() {
+                return Ok(None);
+            }
+            let reject = |reason| Rejection(format!("write {name:?}: {reason}"));
+            let path =
+                local(name).map_err(|error| Rejection(format!("write {name:?}: {error}")))?;
+            ensure!(
+                suffixes.iter().any(|suffix| path.ends_with(suffix)),
+                reject(description)
+            );
+            ensure!(!mount.disk.conflicts(&path), reject("expected a file path"));
+            Ok(Some(path))
+        };
+    let output = destination(report, &[".json"], "expected JSON report")?;
+    let profile = destination(pprof, &[".pb", ".pprof"], "expected pprof output")?;
     let compiler = if program.is_empty() {
         "compiler.wasm".into()
     } else {
@@ -206,13 +223,6 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         local(root)?
     };
     ensure!(mount.disk.is_dir(&folder), "directory not found");
-    let output = if report.is_empty() {
-        None
-    } else {
-        let path = local(report)?;
-        ensure!(path.ends_with(".json"), "expected JSON report");
-        Some(path)
-    };
     let filtered;
     let disk = if folder.is_empty() || file.ends_with(".wasm") {
         &mount.disk
@@ -234,16 +244,7 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
     } else {
         artifact(disk, &compiler, &file, false, "")?
     };
-    let mut profile = None;
-    if !pprof.is_empty() {
-        let path = local(pprof)?;
-        ensure!(
-            path.ends_with(".pb") || path.ends_with(".pprof"),
-            "expected pprof output"
-        );
-        profile = Some(path);
-    }
-    let (json, encoded) = crate::measure::profile_guest(
+    let mut result = crate::measure::profile_guest(
         &bytes,
         name,
         count.parse()?,
@@ -252,11 +253,20 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         mapped.then_some(std::path::Path::new("")),
         sampling.is_empty(),
     )?;
+    // The shell publishes its disk only on success. Stage both artifacts
+    // before showing the report, including when a quota rejects a write.
+    let mut save = |path: &str, bytes| {
+        mount
+            .disk
+            .insert(path, bytes)
+            .map_err(|error| Rejection(format!("write {path:?}: {error}")))
+    };
     if let Some(path) = profile {
-        mount.disk.insert(&path, encoded)?;
+        save(&path, std::mem::take(&mut result.pprof))?;
     }
     if let Some(path) = output {
-        mount.disk.insert(&path, json.into_bytes())?;
+        save(&path, result.json.as_bytes().to_vec())?;
     }
+    result.print();
     Ok(0)
 }
