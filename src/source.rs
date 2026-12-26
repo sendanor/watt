@@ -376,6 +376,60 @@ fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
         .collect())
 }
 
+// wast 217 parses memarg values with from_str_radix, which rejects WAT's
+// digit separators and accepts a leading plus. Repair only matching atoms
+// in the private C0 assembly buffer. Let wast determine whether a token is
+// used by an instruction, and keep subsequent byte offsets unchanged.
+fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) {
+    if !form.children.is_empty() {
+        for child in &form.children {
+            normalize_memory_immediates(child, wat);
+        }
+        return;
+    }
+    let Some(value) = form
+        .text
+        .strip_prefix("offset=")
+        .or_else(|| form.text.strip_prefix("align="))
+    else {
+        return;
+    };
+    let hex = value.strip_prefix("0x");
+    let digits = hex.unwrap_or(value);
+    if !digits.starts_with('+') && !digits.contains('_') {
+        return;
+    }
+    let start = form.start + form.text.len() - value.len();
+    let bytes = &mut wat[start..start + value.len()];
+    if bytes != value.as_bytes() {
+        // WATT declarations already blanked for C0 are not instructions.
+        return;
+    }
+    if digits.starts_with('+') {
+        // Keep this a keyword so ignored annotations remain ignored.
+        bytes[value.len() - digits.len()] = b'?';
+        return;
+    }
+    if !digits.split('_').all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|byte| {
+                if hex.is_some() {
+                    byte.is_ascii_hexdigit()
+                } else {
+                    byte.is_ascii_digit()
+                }
+            })
+    }) {
+        return;
+    }
+    let mut end = 0;
+    for byte in value.bytes().filter(|&byte| byte != b'_') {
+        bytes[end] = byte;
+        end += 1;
+    }
+    bytes[end..].fill(b' ');
+}
+
 pub fn parse(source: &str) -> Result<Source> {
     let module = module(source)?;
     if module.children.iter().any(|field| {
@@ -456,6 +510,13 @@ pub fn parse(source: &str) -> Result<Source> {
                 function += 1;
             }
             _ => {}
+        }
+    }
+    for field in &module.children {
+        if field.head() == "func"
+            && (field.text.contains("offset=") || field.text.contains("align="))
+        {
+            normalize_memory_immediates(field, &mut wat);
         }
     }
     let wat = String::from_utf8(wat)?;
