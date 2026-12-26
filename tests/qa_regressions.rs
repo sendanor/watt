@@ -2031,3 +2031,67 @@ fn private_contract_diagnostic_marks_the_original_clause() {
         reject(&text, "contract requires an exported function");
     }
 }
+
+#[test]
+fn contract_parse_error_selects_the_offending_clause_or_reserved_name() {
+    let p = Project::new("contract-clause-origin");
+    let module = "(module\r\n  (macro $k (result i32) (i32.const 5))\r\n  \
+                  (func (result i32) ($k)) (func $read (export \"read\")";
+    let interface = "(interface $Api\r\n  ;; Standalone interface\r\n  (func $read";
+    let suite = "))\r\n(test-suite $Tests (target $Api) (test $read (args 3) (expect 3)))";
+    for (open, close) in [(module, " (local.get 0)))"), (interface, suite)] {
+        let input = |name: &str, clauses: &str| {
+            format!("{open} (; 🦉 ø ;) (param {name} i32) (result i32) {clauses}{close}")
+        };
+        let pre = "(requires (i32.const 1))";
+        let post = "(ensures (i32.eq (local.get $result) (local.get $n)))";
+        p.put(
+            "read.watt",
+            &input("$n", &format!("{pre} {post} (effects)")),
+        );
+        p.cli(&["check", "read.watt"], 0);
+        for (prior, clause, reason) in [
+            (pre, "(requires (i32.const 0))", "duplicate contract clause"),
+            (
+                post,
+                "(requires (local.get $missing))",
+                "unknown contract input",
+            ),
+            (
+                pre,
+                "(ensures (i32.const 1) (i32.const 2))",
+                "expected one expression",
+            ),
+            (pre, "(effects memory.read fake.write)", "unknown effect"),
+            (pre, "(effects global.read global.read)", "duplicate effect"),
+            ("", r#"$"res\75lt""#, "reserved contract name"),
+        ] {
+            let text = if prior.is_empty() {
+                input(clause, pre)
+            } else {
+                input("$n", &format!("{prior} (; λ ;) {clause}"))
+            };
+            let start = text.find(clause).unwrap();
+            let column = text[..start].rsplit('\n').next().unwrap().chars().count() + 1;
+            p.put("read.watt", &text);
+            let error = p.cli(&["check", "read.watt"], 2);
+            assert!(
+                error.contains(reason) && error.contains(&format!("3:{column}:")),
+                "{error}"
+            );
+            let result: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "read.watt"], 0)).unwrap();
+            let diag = result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "INVALID_SOURCE")
+                .unwrap();
+            assert_eq!(
+                diag["span"],
+                serde_json::json!({"line":3,"column":column,"start":start,"end":start+1}),
+                "{error}"
+            );
+        }
+    }
+}
