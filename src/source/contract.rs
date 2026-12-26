@@ -236,15 +236,26 @@ pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
         return Ok(None);
     };
     let mut params = vec![];
+    let mut names = BTreeSet::new();
     for group in func.children.iter().filter(|n| n.head() == "param") {
-        if group.identifier().is_empty() {
+        let name = group.identifier();
+        if name.is_empty() {
             params.extend(group.children.iter().skip(1).map(|_| String::new()));
         } else {
+            let token = &group.children[1];
+            let at = token.start;
+            let binding = identifier_key(name).with_context(|| {
+                super::expand::Located(at, format!("invalid contract parameter near byte {at}"))
+            })?;
+            ensure!(binding != "result", "reserved contract name $result");
             ensure!(
-                !same_identifier(group.identifier(), "$result"),
-                "reserved contract name $result"
+                names.insert(binding),
+                super::expand::Located(
+                    at,
+                    format!("duplicate contract parameter {name} near byte {at}")
+                )
             );
-            params.push(group.identifier().to_string());
+            params.push(name.to_owned());
         }
     }
     let mut rule = Rule {
