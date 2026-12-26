@@ -511,7 +511,19 @@ impl QueryOptions {
                 .next()
                 .with_context(|| format!("missing value for {arg}"))?;
             if matches!(arg.as_str(), "--root" | "--format") {
-                ensure!(!value.starts_with("--"), "missing value for {arg}");
+                ensure!(
+                    !matches!(
+                        value.as_str(),
+                        "--root"
+                            | "--format"
+                            | "--symbol"
+                            | "--select"
+                            | "--type"
+                            | "--stdin"
+                            | "--parameter-hints"
+                    ),
+                    "missing value for {arg}"
+                );
             }
             if arg == "--type" {
                 ensure!(
