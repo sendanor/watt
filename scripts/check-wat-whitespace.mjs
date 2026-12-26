@@ -43,6 +43,30 @@ function source(separator, value) {
   writeFileSync(join(dir, "probe.wat"), prefix + separator + value + "))\r\n")
 }
 
+// Two adjacent strings form a single reserved token. A block comment
+// separates them as effectively as a space, even with no surrounding padding.
+function checkStrings(compile, previous, left, right, inspect) {
+  let valid
+  for (const gap of [" ", "(; gap ;)"]) {
+    writeFileSync(join(dir, "probe.wat"), left + gap + right)
+    const { status, stderr } = compile()
+    assert.equal(status, 0, stderr)
+    const bytes = readFileSync(output)
+    valid ??= bytes
+    assert.deepEqual(bytes, valid)
+  }
+  inspect(new WebAssembly.Module(valid))
+  // Restore a distinct, working file so rewriting equivalent bytes cannot pass.
+  writeFileSync(output, previous)
+  writeFileSync(join(dir, "probe.wat"), left + right)
+  const { status, stderr } = compile()
+  assert.equal(status, 2, compile.name + " accepted " + left + right)
+  if (compile === guest) {
+    assert.match(stderr, new RegExp("near byte " + Buffer.byteLength(left) + "\\b"))
+  }
+  assert.deepEqual(readFileSync(output), previous)
+}
+
 try {
   for (const compile of [native, guest]) {
     let good
@@ -68,6 +92,13 @@ try {
       }
       assert.deepEqual(readFileSync(output), good, label)
     }
+    checkStrings(compile, good, '(module (memory (export "m") 1) (data (i32.const 0) "A"', '"B"))', mod => {
+      const { m } = new WebAssembly.Instance(mod).exports
+      assert.equal(Buffer.from(m.buffer, 0, 2).toString(), "AB")
+    })
+    checkStrings(compile, good, '(module (import "env"', '"tick" (func (result i32))))', mod => {
+      assert.deepEqual(WebAssembly.Module.imports(mod), [{ module: "env", name: "tick", kind: "function" }])
+    })
   }
   console.log("Native WAT and the guest compiler reject invalid separators and preserve prior Wasm.")
 } finally {
