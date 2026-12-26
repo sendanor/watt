@@ -60,6 +60,41 @@ try {
     native.push(report)
   }
 
+  // Quoting or escaping an existing name must not let a helper capture it.
+  for (const [label, id] of Object.entries({
+    bare: "$__watt_0", quoted: '$"__watt_0"', escaped: '$"__watt_\\30"',
+  })) {
+    const path = label + ".watt"
+    const source = [
+      "(module",
+      "  (macro $two (result i32) (i32.const 2))",
+      "  (func " + id + " (result i32) (i32.const 10))",
+      '  (func (export "probe") (result i32) (i32.add (call ' + id + ") ($two))))",
+    ].join("\r\n")
+    writeFileSync(join(dir, path), source)
+    files.push(path)
+    commands.push("expand " + path + " --json")
+    native.push(JSON.parse(run(["expand", path, "--json"])))
+    run(["build", path, "-o", "probe.wasm"])
+    const module = new WebAssembly.Module(readFileSync(join(dir, "probe.wasm")))
+    assert.equal(new WebAssembly.Instance(module).exports.probe(), 12, path)
+  }
+
+  // A reference alone also reserves its name. Otherwise a missing export
+  // silently binds to the macro implementation and becomes callable.
+  const missing = "missing.watt"
+  writeFileSync(join(dir, missing), [
+    "(module",
+    "  (macro $two (result i32) (i32.const 2))",
+    '  (func (export "probe") (result i32) ($two))',
+    '  (export "other" (func $"__watt_\\30")))',
+  ].join("\r\n"))
+  files.push(missing)
+  assert.match(run(["expand", missing, "--json"], undefined, 2), /unknown func/)
+  const prior = readFileSync(join(dir, "probe.wasm"))
+  run(["build", missing, "-o", "probe.wasm"], undefined, 2)
+  assert.deepEqual(readFileSync(join(dir, "probe.wasm")), prior)
+
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   run(["disk", "create", "qa.disk", ...modules, ...files])
   const disk = join(dir, "qa.disk")
@@ -67,6 +102,8 @@ try {
   const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"],
     [...commands, "exit", ""].join("\n"))
   assert.deepEqual(output.trimEnd().split("\n").map(line => JSON.parse(line)), native)
+  assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
+    "expand", missing, "--json"], undefined, 2), /unknown function/)
   assert.deepEqual(readFileSync(disk), before)
   console.log("Macro erasure preserves following lines and C0 diagnostic locations.")
 } finally {
