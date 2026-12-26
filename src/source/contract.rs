@@ -1,7 +1,7 @@
 //! A small, closed expression language for i32 contracts and generators.
 //! Compile each expression in isolation. It has no target import, memory
 //! or mutable state and can only read the declared inputs and result.
-use super::{expand::Located, identifier_key, index, same_identifier, Form, Span};
+use super::{expand::Located, identifier_key, index, same_identifier, Form, Positions, Span};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -241,7 +241,7 @@ pub(super) fn annotation(head: &str) -> bool {
 }
 
 pub(super) fn parse(
-    text: &str,
+    positions: &Positions<'_>,
     func: &Form<'_>,
     display: impl Fn(&Span) -> Span,
 ) -> Result<Option<Rule>> {
@@ -262,7 +262,7 @@ pub(super) fn parse(
         } else {
             let token = &group.children[1];
             let parameter = |message: &str| {
-                let span = token.span(text);
+                let span = positions.form_span(token);
                 let shown = display(&span);
                 Located(
                     span.start,
@@ -283,7 +283,7 @@ pub(super) fn parse(
         }
     }
     let mut rule = Rule {
-        span: first.span(text),
+        span: positions.form_span(first),
         origin: None,
         arity: params.len(),
         contract: Contract::default(),
@@ -293,7 +293,7 @@ pub(super) fn parse(
     post.push("$result".into());
     let c = &mut rule.contract;
     let clause = |item: &Form<'_>, message: &str| {
-        let span = item.span(text);
+        let span = positions.form_span(item);
         Located(span.start, format!("{}: {message}", display(&span)))
     };
     for item in annotations {
@@ -334,7 +334,7 @@ pub(super) fn parse(
                 c.effects = Some(set);
             }
             "property" => {
-                let property = property(text, item, &params)
+                let property = property(positions, item, &params)
                     .with_context(|| clause(item, "invalid property declaration"))?;
                 rule.properties.push(property);
             }
@@ -344,7 +344,7 @@ pub(super) fn parse(
     Ok(Some(rule))
 }
 
-fn property(text: &str, item: &Form<'_>, params: &[String]) -> Result<Property> {
+fn property(positions: &Positions<'_>, item: &Form<'_>, params: &[String]) -> Result<Property> {
     let name = identifier_key(item.identifier()).context("expected property name")?;
     let mut seed = None;
     let mut cases = None;
@@ -382,6 +382,6 @@ fn property(text: &str, item: &Form<'_>, params: &[String]) -> Result<Property> 
         cases,
         ranges,
         oracle,
-        span: item.span(text),
+        span: positions.form_span(item),
     })
 }

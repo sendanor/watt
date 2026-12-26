@@ -1,6 +1,7 @@
 //! Shared parsing of standalone suites and source acceptance policies.
 use super::{
-    contract, expand::Located, identifier_key, lex, same_identifier, Form, Span, TokenKind,
+    contract, expand::Located, identifier_key, lex, same_identifier, Form, Positions, Span,
+    TokenKind,
 };
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
@@ -131,6 +132,7 @@ pub fn external(text: &str, file: &str) -> Result<External> {
 
 fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> Result<External> {
     ensure!(suite.head() == "test-suite", "expected test-suite");
+    let positions = Positions::new(text);
     let mut functions = BTreeMap::new();
     let mut declarations = Vec::new();
     for func in &interface.children[2..] {
@@ -138,7 +140,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         ensure!(func.head() == "func", located("expected named function"));
         let name = identifier_key(func.identifier())
             .with_context(|| located("expected named function"))?;
-        if let Some(rule) = contract::parse(text, func, Span::clone)? {
+        if let Some(rule) = contract::parse(&positions, func, Span::clone)? {
             declarations.push((name.to_string(), rule));
         }
         let ty = signature(func).with_context(|| located("invalid interface signature"))?;
@@ -150,7 +152,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
     let mut tests = vec![];
     let mut counts = BTreeMap::new();
     for entry in &suite.children[3..] {
-        let span = entry.span(text);
+        let span = positions.form_span(entry);
         let invalid =
             || super::expand::Located(span.start, format!("{span}: expected a named test target"));
         ensure!(

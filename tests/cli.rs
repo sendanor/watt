@@ -632,6 +632,84 @@ fn preserve_native_memory_import_and_passive_data_count() {
 }
 
 #[test]
+fn dense_case_locations_follow_the_original_text_across_checkpoints() {
+    let p = Project::new("case-locations");
+    let mut previous = None;
+    let function = r#"(func (export "id") (param i32) (result i32)"#;
+    let helper = "(macro $k (result i32) (i32.const 5)) (func (drop ($k)))";
+    let interface = "(interface $Api (func $id (param i32) (result i32)))";
+    let inputs = [
+        (format!("(module {function}"), "", "local.get 0))"),
+        (format!("(module {helper} {function}"), "", "local.get 0))"),
+        (
+            format!("{interface} (test-suite $Checks (target $Api)"),
+            " $id",
+            ")",
+        ),
+    ];
+    for (header, target, tail) in inputs {
+        // Split a CRLF and a multibyte scalar across consecutive index blocks.
+        let mut src = format!("{header};;");
+        src.push_str(&" ".repeat(255 - src.len()));
+        src.push_str("\r\n(;");
+        src.push_str(&" ".repeat(511 - src.len()));
+        src.push_str("🌊;) ");
+        let mut expected = Vec::new();
+        let mut column = src.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        for i in 0..48 {
+            let case = format!("(test{target} (args {i}) (expect {i}))");
+            let start = src.len();
+            src.push_str(&case);
+            expected.push(serde_json::json!({
+                "start": start, "end": src.len(), "line": 2, "column": column
+            }));
+            src.push(' ');
+            column += case.len() + 1;
+        }
+        src.push_str("\r(; π ;) ");
+        let start = src.len();
+        src.push_str(&format!("(test{target} (args 48) (expect 48))"));
+        expected.push(serde_json::json!({
+            "start": start, "end": src.len(), "line": 3, "column": 9
+        }));
+        src.push_str(tail);
+        p.put("cases.watt", &src);
+        let emit = [
+            "test",
+            "cases.watt",
+            "--emit-wasm",
+            "-o",
+            "suite.wasm",
+            "--report",
+            "cases.json",
+        ];
+        p.cli(&emit, 0);
+        let json = p.read("cases.json");
+        let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let spans = report["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["span"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(spans, expected);
+        let bytes = p.read("suite.wasm");
+        if let Some(first) = &previous {
+            assert_eq!(first, &bytes);
+        }
+        p.put("cases.watt", &src.replace("(expect 48)", "(expect 1.5)"));
+        let error = p.cli(&emit, 2);
+        assert!(
+            error.contains("3:9") && error.contains("invalid expectation"),
+            "{error}"
+        );
+        assert_eq!(p.read("suite.wasm"), bytes);
+        assert_eq!(p.read("cases.json"), json);
+        previous = Some(bytes);
+    }
+}
+
+#[test]
 fn compare_reports_changed_inputs_abi_and_test_membership() {
     let p = Project::new("compare");
     p.put(

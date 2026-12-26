@@ -1,6 +1,7 @@
 //! Shared, revisioned source model for the CLI, editor and offline tools.
 use super::{
-    expand, identifier_key, lex, same_identifier, single_form, Form, Span, Token, TokenKind,
+    expand, identifier_key, lex, same_identifier, single_form, Form, Positions, Span, Token,
+    TokenKind,
 };
 use crate::{compiler, disk::Disk, host};
 use anyhow::{bail, ensure, Context, Result};
@@ -20,7 +21,6 @@ mod doc;
 mod duplicates;
 mod edit;
 mod hints;
-mod positions;
 mod server;
 mod tool;
 
@@ -105,7 +105,7 @@ struct Tree<'a> {
     text: &'a str,
     tokens: Vec<Token>,
     root: Form<'a>,
-    positions: OnceCell<positions::Positions<'a>>,
+    positions: Positions<'a>,
     scalar_names: OnceCell<BTreeSet<Cow<'a, str>>>,
 }
 
@@ -129,19 +129,17 @@ impl<'a> Tree<'a> {
             text,
             tokens,
             root,
-            positions: OnceCell::new(),
+            positions: Positions::new(text),
             scalar_names: OnceCell::new(),
         })
     }
 
     fn span(&self, start: usize, len: usize) -> Span {
-        self.positions
-            .get_or_init(|| positions::Positions::new(self.text))
-            .span(start, len)
+        self.positions.span(start, len)
     }
 
     fn form_span(&self, form: &Form<'_>) -> Span {
-        self.span(form.start, form.text.len())
+        self.positions.form_span(form)
     }
 
     fn formatted(&self) -> String {

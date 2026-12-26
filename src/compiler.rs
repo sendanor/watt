@@ -262,9 +262,12 @@ impl SourceSnapshot {
         })
         .map_err(|error| self.expansion.annotate(error))?;
         if !self.expansion.origins.is_empty() {
+            // Expanded offsets belong to a different buffer. Keep the
+            // original source index local to this report.
+            let positions = source::Positions::new(&self.raw);
             for case in &mut build.tests {
                 let start = self.expansion.original(case.span.start);
-                case.span = Span::at(&self.raw, start, case.span.end - case.span.start);
+                case.span = positions.span(start, case.span.end - case.span.start);
             }
         }
         Ok(build)

@@ -1,4 +1,5 @@
-use crate::source::{newline_at, Span};
+use super::{newline_at, Form, Span};
+use std::cell::OnceCell;
 
 const BLOCK_BYTES: usize = 256;
 
@@ -25,13 +26,23 @@ impl Position {
 
 // Keep the cost of each span bounded even for long lines and dense comments.
 // Checkpoints are byte-based so the index stays small for every source.
-pub(super) struct Positions<'a> {
+pub(crate) struct Positions<'a> {
     text: &'a str,
-    checkpoints: Vec<Position>,
+    checkpoints: OnceCell<Vec<Position>>,
 }
 
 impl<'a> Positions<'a> {
-    pub(super) fn new(text: &'a str) -> Self {
+    // Plain WAT without annotations needs no source index. Build it only
+    // when the compiler or a source tool actually requests a position.
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            checkpoints: OnceCell::new(),
+        }
+    }
+
+    fn index(&self) -> Vec<Position> {
+        let text = self.text;
         let mut position = Position { line: 1, column: 1 };
         let mut checkpoints = Vec::with_capacity(text.len() / BLOCK_BYTES + 1);
         checkpoints.push(position);
@@ -39,13 +50,21 @@ impl<'a> Positions<'a> {
             position.advance(text.as_bytes(), start, start + BLOCK_BYTES);
             checkpoints.push(position);
         }
-        Self { text, checkpoints }
+        checkpoints
     }
 
-    pub(super) fn span(&self, start: usize, len: usize) -> Span {
+    pub(super) fn form_span(&self, form: &Form<'_>) -> Span {
+        self.span(form.start, form.text.len())
+    }
+
+    pub(crate) fn span(&self, start: usize, len: usize) -> Span {
         debug_assert!(self.text.is_char_boundary(start));
         let block = start / BLOCK_BYTES;
-        let mut position = self.checkpoints[block];
+        let mut position = if block == 0 {
+            Position { line: 1, column: 1 }
+        } else {
+            self.checkpoints.get_or_init(|| self.index())[block]
+        };
         position.advance(self.text.as_bytes(), block * BLOCK_BYTES, start);
         Span {
             line: position.line,

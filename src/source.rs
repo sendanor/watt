@@ -9,6 +9,8 @@ pub mod contract;
 pub mod coverage;
 pub mod effects;
 pub mod expand;
+mod positions;
+pub(crate) use positions::Positions;
 pub mod spec;
 pub mod tools;
 
@@ -613,6 +615,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
     let mut imports = BTreeMap::new();
     let mut type_imports = Vec::new();
     let mut function = 0;
+    let positions = Positions::new(source);
     let mut wat = source.as_bytes().to_vec();
     for assertion in assertions {
         blank(&mut wat[assertion]);
@@ -623,7 +626,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
             "import-source" | "import" => {
                 let is_func = field.children.get(3).is_some_and(|n| n.head() == "func");
                 if field.head() == "import-source" {
-                    let span = field.span(source);
+                    let span = positions.form_span(field);
                     if let Some(decl) = field.children.get(3).filter(|n| n.head() == "type") {
                         // Signature parsing uses a synthetic module. Its offsets do
                         // not belong to this file, so keep the enclosing import.
@@ -649,7 +652,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                 function += u32::from(is_func);
             }
             "func" => {
-                if let Some(rule) = contract::parse(source, field, &display)? {
+                if let Some(rule) = contract::parse(&positions, field, &display)? {
                     rules.insert(function, rule);
                     for clause in field
                         .children
@@ -660,7 +663,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                     }
                 }
                 for bench in field.children.iter().filter(|f| f.head() == "benchmark") {
-                    let span = bench.span(source);
+                    let span = positions.form_span(bench);
                     let case = spec::benchmark(bench, 1).with_context(|| {
                         expand::Located(
                             span.start,
@@ -671,7 +674,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                     benchmarks.push((function, span, case));
                 }
                 for test in field.children.iter().filter(|f| f.head() == "test") {
-                    let span = test.span(source);
+                    let span = positions.form_span(test);
                     let start = span.start;
                     blank(&mut wat[start..span.end]);
                     let case = test
