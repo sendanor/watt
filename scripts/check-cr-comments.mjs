@@ -51,6 +51,36 @@ function checkNativeDiagnostics(first, second) {
   }
 }
 
+// The same declaration has different byte ranges but identical line numbers.
+function duplicateInputs() {
+  const occurrences = Object.entries(endings).map(([name, newline]) => {
+    const path = name + "-copy.watt"
+    const prefix = "(module" + newline + "  ;; Scale 🌍" + newline + "  "
+    const body = [
+      "(func $scale (param $x i32) (result i32)",
+      "    (local.set $x (i32.add (local.get $x) (i32.const 5)))",
+      "    (local.set $x (i32.mul (local.get $x) (i32.const 7)))",
+      "    (local.get $x))",
+    ].join(newline)
+    writeFileSync(join(dir, path), prefix + body + ")" + newline)
+    return {
+      path, symbol: "$scale", startLine: 3, endLine: 6,
+      start: Buffer.byteLength(prefix), end: Buffer.byteLength(prefix + body),
+    }
+  })
+  const files = occurrences.map(o => o.path)
+  const args = ["lint", "--duplicates", ...files, "--json"]
+  function verify(report, route) {
+    const exact = JSON.parse(report).groups.filter(g => g.kind === "exact" && g.unit === "function")
+    assert.equal(exact.length, 1, route)
+    assert.equal(exact[0].occurrences.length, files.length, route)
+    for (const expected of occurrences) {
+      assert.deepEqual(exact[0].occurrences.find(o => o.path === expected.path), expected, route)
+    }
+  }
+  return { files, args, verify }
+}
+
 // A nested example must not create tasks, and a blank line ends the
 // documentation of a declaration even when the file uses only CR.
 function checkDocs() {
@@ -88,7 +118,9 @@ function checkDocs() {
     commands.push("query " + file, "doc " + file + " --format tasks", "review " + file)
     expected.push({ verify, report, review })
   }
-  run(["disk", "create", "docs.disk", ...modules, ...files])
+  const copies = duplicateInputs()
+  commands.push(copies.args.join(" "))
+  run(["disk", "create", "docs.disk", ...modules, ...files, ...copies.files])
   const disk = join(dir, "docs.disk")
   const before = readFileSync(disk)
   const lines = run(["run", "--shell", "--disk", "docs.disk", "watt.wasm"],
@@ -98,6 +130,8 @@ function checkDocs() {
     assert.equal(lines.splice(0, 2).join("\n") + "\n", report)
     assert.deepEqual(JSON.parse(lines.shift()), review)
   }
+  copies.verify(lines.shift(), "WATTLE")
+  copies.verify(run(copies.args), "native")
   assert.deepEqual(lines, [""])
   assert.deepEqual(readFileSync(disk), before)
 }
