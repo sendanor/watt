@@ -1,0 +1,86 @@
+// A failed profile must not publish a success stream or replace either file.
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { defaultHostEnv } from "./default-host-env.mjs"
+
+const cli = resolve(process.env.WATT || join(import.meta.dirname, "../target/debug/watt"))
+assert.equal(process.argv.length, 3, "Supply the WATTLE shell module")
+const host = { ...defaultHostEnv }
+for (const name of Object.keys(host)) {
+  if (name.startsWith("WATT_DISK_")) delete host[name]
+}
+const workspace = mkdtempSync(join(tmpdir(), "watt-profile-output-"))
+const read = name => readFileSync(join(workspace, name))
+const write = (name, data) => writeFileSync(join(workspace, name), data)
+const disk = ["disk", "cat", "dev"]
+const shell = ["run", "--shell", "--disk", "dev", "watt.wasm", "--"]
+const profile = (pb, json) => ["profile", "input.wasm", "--no-sampling", "--json",
+  "--pprof", pb, "--report", json]
+
+function run(args, failure, settings) {
+  const env = { ...host, ...settings }
+  const r = spawnSync(cli, args, { cwd: workspace, env, timeout: 60000 })
+  if (r.error) throw r.error
+  assert.equal(r.status, failure ? 2 : 0, `${args.join(" ")}\n${r.stderr}`)
+  if (failure) {
+    assert.ok(r.stderr.toString().includes(failure), r.stderr.toString())
+    assert.equal(r.stdout.length, 0, `premature output for ${failure}`)
+    assert.doesNotMatch(r.stderr.toString(), /command trapped|wasm backtrace/i)
+  }
+  return r.stdout
+}
+
+function compare(pb, json, expected) {
+  const args = profile(pb, json)
+  const native = run(args)
+  const guest = run([...shell, ...args])
+  for (const [stdout, saved] of [[native, read(json)], [guest, run([...disk, json])]]) {
+    assert.deepEqual(JSON.parse(stdout).results, [expected])
+    assert.deepEqual(stdout, Buffer.concat([saved, Buffer.from("\n")]))
+  }
+  assert.ok(read(pb).length > 0)
+  assert.deepEqual(run([...disk, pb]), read(pb))
+}
+
+try {
+  write("watt.wasm", readFileSync(process.argv[2]))
+  const source = readFileSync(join(import.meta.dirname, "../examples/hello.wat"), "utf8")
+  write("input.wat", source)
+  run(["build", "input.wat", "-o", "input.wasm"])
+  run(["disk", "create", "--indexed", "dev", "watt.wasm", "input.wasm"])
+  for (const name of ["out.pb", "out.json"]) {
+    mkdirSync(join(workspace, name))
+    run(["disk", "put", "dev", name + "/keep", "input.wat"])
+  }
+
+  compare("prior.pb", "prior.json", 42)
+  const pb = read("prior.pb")
+  const json = read("prior.json")
+  const guestJson = run([...disk, "prior.json"])
+  write("input.wat", source.replace("const 42", "const 43"))
+  run(["build", "input.wat", "-o", "input.wasm"])
+  run(["disk", "put", "dev", "input.wasm", "input.wasm"])
+  const before = read("dev")
+  for (const blocked of ["out.json", "out.pb"]) {
+    const args = blocked === "out.json" ? profile("prior.pb", blocked) : profile(blocked, "prior.json")
+    run(args, blocked)
+    assert.deepEqual(read("prior.pb"), pb)
+    assert.deepEqual(read("prior.json"), json)
+    run([...shell, ...args], blocked)
+    assert.ok(read("dev").equals(before), `disk changed after rejecting ${blocked}`)
+  }
+  // Shell, input, two marker files and two prior outputs. Only one more file fits.
+  const next = profile("next.pb", "next.json")
+  run([...shell, ...next], "WATT_DISK_FILES", { WATT_DISK_FILES: "7" })
+  assert.ok(read("dev").equals(before), "quota failure changed disk contents")
+  compare("next.pb", "next.json", 43)
+  assert.notDeepEqual(read("next.pb"), pb)
+  assert.deepEqual(run([...disk, "prior.pb"]), pb)
+  assert.deepEqual(run([...disk, "prior.json"]), guestJson)
+  console.log("Rejected profiles preserve both outputs and publish no success stream.")
+} finally {
+  rmSync(workspace, { recursive: true, force: true })
+}
