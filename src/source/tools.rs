@@ -127,8 +127,15 @@ impl<'a> Tree<'a> {
         for t in &self.tokens {
             let raw = t.src(self.text);
             if t.kind == TokenKind::Whitespace {
-                if let Some(end) = raw.rfind(['\r', '\n']) {
-                    out.extend(raw[..=end].chars().filter(|c| matches!(c, '\n' | '\r')));
+                let mut bare_cr = false;
+                for (index, ending) in raw.match_indices(['\r', '\n']) {
+                    // Dropping all horizontal space here would turn two line
+                    // endings into a single CRLF and remove a blank line.
+                    if bare_cr && ending == "\n" {
+                        out.push(' ');
+                    }
+                    out.push_str(ending);
+                    bare_cr = ending == "\r" && super::newline_at(raw.as_bytes(), index);
                     line = true;
                 }
                 continue;

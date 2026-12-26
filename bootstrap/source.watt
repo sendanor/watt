@@ -412,7 +412,7 @@
   (global $newline (mut i32) (i32.const 1))
 
   ;; Count line endings and retain their original bytes outside tokens.
-  (func $trivia (local $lines i32) (local $c i32)
+  (func $trivia (local $lines i32) (local $c i32) (local $bare_cr i32)
     (loop $more
       (if (call $space (call $peek))
         (then
@@ -420,9 +420,16 @@
           (if (call $line_end (local.get $c))
             (then
               (if (global.get $format)
-                (then (i32.store8 (call $reserve (i32.const 1)) (local.get $c))))
+                (then
+                  ;; Keep two line endings distinct when a blank line
+                  ;; separates a standalone CR from the next LF.
+                  (if (i32.and (local.get $bare_cr) (i32.eq (local.get $c) (i32.const 10)))
+                    (then (i32.store8 (call $reserve (i32.const 1)) (i32.const 32))))
+                  (i32.store8 (call $reserve (i32.const 1)) (local.get $c))))
+              (local.set $bare_cr (i32.and (i32.eq (local.get $c) (i32.const 13))
+                  (i32.ne (call $peek) (i32.const 10))))
               ;; Count a CRLF pair once, when we read LF.
-              (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.ne (call $peek) (i32.const 10)))
+              (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (local.get $bare_cr))
                 (then
                   (local.set $lines (i32.add (local.get $lines) (i32.const 1)))
                   (global.set $newline (i32.const 1))))))
