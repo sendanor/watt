@@ -331,11 +331,12 @@ pub struct Metadata {
     pub effects: effects::Limits,
     #[serde(deserialize_with = "unique_policy_map")]
     pub traps: BTreeMap<String, String>,
+    #[serde(deserialize_with = "unique_policy_map")]
     pub samples: BTreeMap<String, (Sample, Vec<i64>)>,
     pub minimum: Option<u8>,
 }
 
-// Binding policy cannot depend on which duplicate JSON key was read last.
+// Binding policy and reported samples cannot depend on which JSON key was read last.
 fn unique_policy_map<'de, D, V>(input: D) -> Result<BTreeMap<String, V>, D::Error>
 where
     D: serde::Deserializer<'de>,
