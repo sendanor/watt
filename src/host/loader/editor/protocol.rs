@@ -250,7 +250,11 @@ impl Scope {
 
     // Only the compiler sees expanded bytes. Ask WATT to map any error
     // back to the original document before producing the query snapshot.
-    fn validate(&mut self, mut docs: Option<Documents<'_>>) -> Result<(&'static str, String)> {
+    fn validate(
+        &mut self,
+        command: &str,
+        mut docs: Option<Documents<'_>>,
+    ) -> Result<(&'static str, String)> {
         let verb = if docs.is_some() {
             "query-input"
         } else {
@@ -323,7 +327,7 @@ impl Scope {
             }
         }
         let code = body.strip_prefix(b"T").unwrap_or(&self.text).to_vec();
-        let detail = self.compile(&code, files)?;
+        let detail = self.compile(command, &code, files)?;
         let verb = if !body.is_empty() && !detail.is_empty() {
             "mapped-query"
         } else if docs.is_some() {
@@ -383,7 +387,7 @@ impl Scope {
             .ok()
             .ok_or(fault("invalid patch report"))?;
         self.text = next.as_bytes().to_vec();
-        let (verb, message) = self.validate(docs)?;
+        let (verb, message) = self.validate("build", docs)?;
         let compiled = verb != "rejected-query" && message.is_empty();
         Ok((json!({"text":next,"diff":diff}), compiled))
     }
@@ -396,7 +400,9 @@ fn snapshot(
     docs: Option<Documents<'_>>,
 ) -> Result<Value> {
     scope.text = text.as_bytes().to_vec();
-    let (verb, detail) = scope.validate(docs)?;
+    // Check accepts standalone test suites. Patch previews still require
+    // a production build of the proposed source.
+    let (verb, detail) = scope.validate("check", docs)?;
     let mut args = vec![detail.as_str()];
     if let Some(key) = selector {
         args.extend(["--select", key]);

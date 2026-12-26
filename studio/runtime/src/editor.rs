@@ -54,6 +54,7 @@ impl Scope {
     // requested output. The interpreter validates role 0 Wasm before return.
     fn compile(
         &mut self,
+        command: &str,
         code: &[u8],
         files: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<String> {
@@ -62,7 +63,7 @@ impl Scope {
             self.compiler.as_slice(),
             b"",
             b"compiler.wasm",
-            b"build",
+            command.as_bytes(),
             self.path.as_bytes(),
             b"-o",
             b"out.wasm",

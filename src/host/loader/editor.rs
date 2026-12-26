@@ -41,6 +41,7 @@ impl Scope {
     }
     fn compile(
         &self,
+        command: &str,
         code: &[u8],
         files: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<String> {
@@ -50,7 +51,7 @@ impl Scope {
             disk.insert(&path, data)?;
         }
         let args = [
-            "build".into(),
+            command.into(),
             self.path.clone(),
             "-o".into(),
             "out.wasm".into(),
