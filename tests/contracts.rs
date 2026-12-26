@@ -558,6 +558,26 @@ fn replacement_conflict_names_the_file_that_declared_the_contract() {
     check("extra.watt:1:51");
     p.put("replacement.watt", &target.replace(" global.read", ""));
     assert!(p.cli(&args, 0).contains("PASS test_f (1)"));
+
+    // Both declarations may be reached through a re-export.
+    let relay = r#"(module
+      (import-source "leaf.watt" "f" (func $dep (param i32) (result i32)))
+      (export "f" (func $dep)))"#;
+    p.put("extra.watt", suite);
+    p.put("leaf.watt", &entry);
+    p.put("main.watt", relay);
+    p.put("other.watt", target);
+    p.put(
+        "replacement.watt",
+        &relay.replace("leaf.watt", "other.watt"),
+    );
+    let error = p.cli(&args, 2);
+    assert!(
+        error.contains("conflicting contracts at leaf.watt:5:5 and other.watt:3:5"),
+        "{error}"
+    );
+    p.put("other.watt", &target.replace(" global.read", ""));
+    assert!(p.cli(&args, 0).contains("PASS test_f (1)"));
 }
 
 #[test]

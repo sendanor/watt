@@ -1065,6 +1065,11 @@ impl Linker<'_> {
             }
             let test_rule = source::contract::Rule {
                 span: rule.span.clone(),
+                origin: if entry {
+                    None
+                } else {
+                    Some(path.strip_prefix(&self.root)?.to_owned())
+                },
                 arity: rule.arity,
                 contract: rule.contract.clone(),
                 properties: Vec::new(),

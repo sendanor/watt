@@ -24,6 +24,10 @@ pub struct Contract {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Rule {
     pub span: Span,
+    // Keep diagnostic origins for declarations outside the entry. They are
+    // local paths and must not affect saved reports or contract identity.
+    #[serde(skip)]
+    pub origin: Option<std::path::PathBuf>,
     pub arity: usize,
     pub contract: Contract,
     pub properties: Vec<Property>,
@@ -280,6 +284,7 @@ pub(super) fn parse(
     }
     let mut rule = Rule {
         span: first.span(text),
+        origin: None,
         arity: params.len(),
         contract: Contract::default(),
         properties: vec![],

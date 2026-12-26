@@ -123,18 +123,19 @@ impl Options {
                     .into_iter()
                     .filter(|(name, _)| interface.contains_key(name)),
             );
-            for (name, rule) in extra.rules {
+            for (name, mut rule) in extra.rules {
                 if let Some(before) = rules.get_mut(&name) {
                     ensure!(
                         before.contract == rule.contract,
                         "conflicting contracts at {}:{} and {}:{}",
-                        path.display(),
+                        before.origin.as_deref().unwrap_or(path).display(),
                         before.span,
                         file.display(),
                         rule.span
                     );
                     before.properties.extend(rule.properties);
                 } else {
+                    rule.origin = Some(file.to_owned());
                     rules.insert(name, rule);
                 }
             }
@@ -201,9 +202,9 @@ impl Options {
                         ensure!(
                             declared.contract == rule.contract,
                             "conflicting contracts at {}:{} and {}:{}",
-                            external.unwrap_or(path).display(),
+                            declared.origin.as_deref().unwrap_or(path).display(),
                             declared.span,
-                            target.display(),
+                            rule.origin.as_deref().unwrap_or(target).display(),
                             rule.span
                         );
                     } else {
