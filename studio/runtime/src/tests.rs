@@ -53,6 +53,23 @@ fn link_only_the_target_and_report_test_results() {
 }
 
 #[test]
+fn test_result_lines_escape_controls_in_export_names() {
+    let suite = r#"(module
+        (func (export "test_two\0aFAIL label") (result i32) i32.const 1)
+        (func (export "test_a\00b\0dnext\09here\e2\80\a8end") (result i32) i32.const 0)
+        (func (export "test_§\e2\80\a9") (result i32) i32.const 1))"#;
+    let log = invoke("(module)", suite, "");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            r"PASS test_two\nFAIL label",
+            r"FAIL test_a\0b\rnext\there\u{2028}end",
+            r"PASS test_§\u{2029}",
+        ]
+    );
+}
+
+#[test]
 fn reset_target_and_suite_for_every_case() {
     let source = r#"(module (global $n (mut i32) (i32.const 0))
         (func (export "next") (result i32)

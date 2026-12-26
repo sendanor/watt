@@ -52,6 +52,8 @@ Pass `--report before.json` when testing source and `--compare before.json` on t
 
 An explicit label gives a stable ID such as `test_inverse@middle`. Unnamed IDs use the target name and normalized input bits. Give distinct labels to cases sharing inputs. Adding an earlier case may change the positional Wasm export name but leaves existing IDs intact.
 
+The human-readable test log prints one verdict per line. It displays control characters and Unicode line separators as escapes. JSON reports and Wasm exports retain the original case IDs.
+
 ## Enforce line coverage offline
 
 ```sh

@@ -598,7 +598,17 @@ fn run(
                     _ => return Err("Invalid line probe".into()),
                 }
             }
-            lines.push(format!("{verdict} {name}"));
+            // The Worker reads verdicts at line starts. Render controls
+            // without changing the export name used for lookup.
+            let mut line = format!("{verdict} ");
+            for ch in name.chars() {
+                if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                    line.extend(ch.escape_debug());
+                } else {
+                    line.push(ch);
+                }
+            }
+            lines.push(line);
         }
         if lines.is_empty() {
             return Err("No tests found".into());
