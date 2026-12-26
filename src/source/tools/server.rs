@@ -8,7 +8,11 @@ impl Snapshot {
         let message = format!("{error:#}");
         let mut start = expand::offset(error);
         let mut related = None;
-        if let Some(policy) = error.downcast_ref::<crate::source::spec::CoverageError>() {
+        // A linked policy error carries an outer entry import location.
+        let policy = error
+            .downcast_ref::<crate::source::spec::CoverageError>()
+            .filter(|_| !error.is::<expand::Located>());
+        if let Some(policy) = policy {
             start = policy.0.start;
         } else if let Ok(expansion) = expand::lower(src, true) {
             if let Some(origin) = expansion

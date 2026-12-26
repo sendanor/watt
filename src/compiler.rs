@@ -693,6 +693,9 @@ impl Linker<'_> {
                 return Ok((source, None, None));
             }
             let raw = read_input(path, self.buffers)?;
+            // Validate policy in every source module. Only the entry or
+            // standalone suite contributes a coverage minimum to the run.
+            source::spec::minimum(&raw)?;
             let expansion = source::expand::lower(&raw, true)?;
             let parsed = source::parse_with_location(&expansion.text, |span| {
                 display_span(span, Some((&raw, &expansion)))
@@ -861,9 +864,6 @@ impl Linker<'_> {
         };
         let display = |span: &Span| display_span(span, location);
         if let (Some(map), Some((raw, expanded))) = (&mut self.locations, local_expansion) {
-            if entry {
-                source::spec::minimum(&raw)?;
-            }
             let file = path.strip_prefix(&self.root)?;
             map.record(start, file, &source.wat, raw, expanded)?;
         }

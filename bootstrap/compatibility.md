@@ -70,7 +70,7 @@ Each file numbers its own tests per target, counting named cases too. If a disti
 
 Use `test entry.watt --coverage` in the shell. Add `--suite checks.watt` to include external cases. To reuse a saved suite, run `test cases.wasm --target entry.watt --coverage`. Measurement requires implementation source and a test run. A saved target or `--emit-wasm` alone cannot provide one.
 
-A standalone line comment such as `;; @coverage lines >= 90%` requests measurement automatically. Write one per file, with an integer from 0 to 100. Even 0 requires a measurement. The strictest minimum across the entry, external suite and implementation wins. Both runners compare `covered * 100 >= minimum * total` without rounding. See the [clamp example](contracts.md#enforce-line-coverage-offline).
+A standalone line comment such as `;; @coverage lines >= 90%` requests measurement automatically. Write one per file, with an integer from 0 to 100. Even 0 requires a measurement. The strictest minimum across the entry, external suite and implementation wins. The compiler also validates directives in source dependencies. A dependency's minimum applies when you test it as an entry. Both runners compare `covered * 100 >= minimum * total` without rounding. See the [clamp example](contracts.md#enforce-line-coverage-offline).
 
 The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, a suite with only a line requirement uses `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds contain neither test metadata nor probes.
 
