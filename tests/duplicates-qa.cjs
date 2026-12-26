@@ -244,7 +244,17 @@ test('WATTLE and native comparison preserve outer regions and relative branch ta
 test('WATTLE resolves aliases and module slots without sharing state across files', t => {
     const {resolve} = require('node:path');
     const read = kind => require('node:fs').readFileSync(resolve('tests', 'duplicate-' + kind + '.txt'), 'utf8');
-    const files = {'left.wat':read('state'), 'right.wat':read('state'),
+    // Change only one use at a time before mixing escapes in all three
+    // namespaces. Keep the nine-function coverage fixture unchanged.
+    const extra = String.raw`  (func $quotedCall (result i32) call $"tick" global.get $first i32.load $mem offset=4 align=2)
+  (func $quotedGlobal (result i32) call $tick global.get $"first" i32.load $mem offset=4 align=2)
+  (func $quotedMemory (result i32) call $tick global.get $first i32.load $"mem" offset=4 align=2)
+  (func $escaped (result i32) call $"t\69ck" global.get $"fi\72st" i32.load $"m\65m" offset=4 align=2)
+  (func $quotedWrite (param i32) (global.set $"s\65cond" (local.get 0))
+    (i32.store (global.get $first) (local.get 0)))
+`;
+    const state = read('state').replace('  (func $named', () => extra + '  (func $named');
+    const files = {'left.wat':state, 'right.wat':state,
         'units.watt':read('types'), 'copy.watt':read('types')};
     const p = project(t, files);
     for (const name of ['shell', 'source'])
@@ -254,6 +264,14 @@ test('WATTLE resolves aliases and module slots without sharing state across file
     const before = p.read('dev');
     const {groups} = analyze(p, files);
     assert.equal(groups.length, 6);
+    for (const file of ['left.wat', 'right.wat']) {
+        p.cli('check', file);
+        const exact = groups.filter(g => g.kind === 'exact' && g.occurrences[0].path === file);
+        assert.deepEqual(exact.map(members).sort(), [
+            ['copy', 'quotedWrite', 'write'],
+            ['escaped', 'implicit', 'indexed', 'named', 'quotedCall', 'quotedGlobal', 'quotedMemory'],
+        ].map(names => names.map(name => file + ':' + name)));
+    }
     const keys = new Map();
     for (const path of paths) {
         const pin = require('node:crypto').createHash('sha256').update(files[path]).digest('hex');
