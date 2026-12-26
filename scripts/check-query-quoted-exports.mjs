@@ -400,7 +400,9 @@ const declarations = {
   (generic $g (param $T scalar)
     (func $g (param $"T" i32) (result i32)))
   (func $plain (param $T i32) (result i32)))`,
-  "single.wat": '(module $M (func $g (param $T i32) (result i32) local.get $T))',
+  "single.wat": `(module $M
+  (func $g (param $T i32) (result i32) local.get $T)
+  (func $plain (param $T i32) (result i32) local.get $T))`,
 }
 function checkDeclaration(prefix) {
   const doc = file => [...prefix, "doc", "invoice.wat", "--external", file, "--json", "--strict"]
