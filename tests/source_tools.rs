@@ -593,6 +593,69 @@ fn parameter_hints_use_the_local_alias_and_leave_unnamed_arguments_blank() {
 }
 
 #[test]
+fn typed_import_diagnostics_track_the_entry_edge() {
+    let p = Project::new("typed-missing-import");
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    let middle = r#"(module
+  (distinct $Years i32)
+  (import-source "okay.watt" "value" (func $a (result i32)))
+  (; 🌙 Å ;) (import-source "gone.watt" "value" (func $b (result i32)))
+  (func (export "sum") (result i32) (i32.add (call $a) (call $b))))"#
+        .replace('\n', "\r\n");
+    let plain = middle.replace("(distinct $Years i32)", "(; Just a comment. ;)");
+    let outer = r#"(module
+  (distinct $Hours i32)
+  (import-source "middle.watt" "sum" (func $read (result i32)))
+  (func (export "main") (result i32) (call $read)))"#
+        .replace('\n', "\r\n");
+    p.put("okay.watt", leaf);
+    // Keep the offset fixed when switching frontends. A transitive error
+    // belongs on the outer document's own import, never the child's offset.
+    for (name, text, line, column, character) in [
+        ("plain.watt", &plain, 4, 13, 13),
+        ("middle.watt", &middle, 4, 13, 13),
+        ("outer.watt", &outer, 3, 3, 2),
+    ] {
+        p.put(name, text);
+        let start = text.rfind("(import-source").unwrap();
+        let snapshot = parse(&p.cli(&["query", name, "--format", "json"], 0));
+        let issue = &snapshot["diagnostics"][0];
+        assert_eq!(issue["file"], name);
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert!(issue["message"].as_str().unwrap().contains("gone.watt"));
+        assert_eq!(
+            issue["span"],
+            json!({"start": start, "end": start+1, "line": line, "column": column}),
+            "{name}"
+        );
+        let uri = format!("file://{}", p.0.join(name).display());
+        let replies = lsp(
+            &p,
+            vec![json!({
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "version": 1, "text": text}}
+            })],
+        );
+        let diagnostic = &replies[0]["params"]["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE");
+        assert_eq!(
+            diagnostic["range"],
+            json!({
+                "start": {"line": line-1, "character": character},
+                "end": {"line": line-1, "character": character+1}
+            }),
+            "{name}"
+        );
+    }
+    let error = p.cli(&["check", "outer.watt"], 2);
+    for part in ["middle.watt", "4:13", "gone.watt"] {
+        assert!(error.contains(part), "{error}");
+    }
+    p.put("gone.watt", leaf);
+    assert_eq!(p.cli(&["run", "outer.watt"], 0), "10\n");
+}
+
+#[test]
 fn editor_imports_keep_host_paths_out_of_diagnostics() {
     let p = Project::new("editor-imports");
     let other = Project::new("editor-outside");
