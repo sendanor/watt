@@ -5149,6 +5149,9 @@ test("explain reads just the requested lines across UTF-8 and CRLF boundaries", 
   assert.deepEqual(select(prefix + "\nxλ\r\nend\nprivate", "2-3", "Why?"),
     { question: "Why?", first: 2, snippet: "xλ\r\nend" });
   assert.equal(select("p".repeat(page - 3) + "\nx\r\nend", "2").snippet, "x\r");
+  assert.deepEqual(select("before\nchosen\rafter\nprivate", "2", "Q\rkeep"),
+    { question: "Q\rkeep", first: 2, snippet: "chosen" });
+  assert.equal(select("p".repeat(page - 3) + "\nx\rend", "2").snippet, "x");
   assert.equal(select("\n".repeat(4194305) + "last", "4194306").snippet, "last");
   assert.throws(() => select("x", "4294967296"), /Invalid source line/);
   assert.throws(() => select("x", "", tail), /question: WATT_EXPLAIN_BYTES.*allowed 512 bytes/);

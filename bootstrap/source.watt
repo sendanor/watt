@@ -4278,21 +4278,32 @@
     (global.set $end (i32.add (global.get $end) (local.get $n))))
 
   ;; A zero first line selects the entire question without line counting.
-  ;; For a range, stop before its final LF. A trailing LF starts a new line.
+  ;; Count CRLF once and preserve separators inside the range. Keep the
+  ;; historical trailing CR for a selected CRLF line, but not a bare CR.
   ;; @returns {i32} The last selected line.
   (func $read_selection (param $first i32) (param $last i32) (result i32)
     (local $fd i32) (local $line_at i32) (local $start i32)
-    (local $p i32) (local $until i32) (local $n i32)
+    (local $p i32) (local $until i32) (local $n i32) (local $byte i32)
+    (local $after_cr i32) (local $final_cr i32)
     (local.set $fd (call $file (i32.const 0) (i64.const 2)))
     (local.set $line_at (i32.const 1))
     (block $done
       (loop $read_next
         (i32.store (i32.const 64) (global.get $input))
-        (i32.store (i32.const 68) (i32.const 65536))
+        (i32.store (i32.const 68) (select (i32.const 1) (i32.const 65536) (local.get $final_cr)))
         (call $reject (call $read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)) (i32.const 4400))
         (local.set $n (i32.load (i32.const 72)))
-        (br_if $done (i32.eqz (local.get $n)))
         (local.set $start (global.get $input))
+        (if (local.get $final_cr)
+          (then
+            ;; At a window boundary, look at exactly one more byte to
+            ;; distinguish CRLF. Never copy from the following line.
+            (if (i32.and (i32.ne (local.get $n) (i32.const 0)) (i32.eq (i32.load8_u (local.get $start)) (i32.const 10)))
+              (then
+                (i32.store8 (local.get $start) (i32.const 13))
+                (call $keep_fragment (local.get $start) (i32.add (local.get $start) (i32.const 1)))))
+            (br $done)))
+        (br_if $done (i32.eqz (local.get $n)))
         (local.set $until (i32.add (local.get $start) (local.get $n)))
         (if (local.get $first)
           (then
@@ -4300,14 +4311,31 @@
             (block $next
               (loop $scan
                 (br_if $next (i32.ge_u (local.get $p) (local.get $until)))
-                (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))
-                  (then
-                    (if (i32.eq (local.get $line_at) (local.get $last))
-                      (then (call $keep_fragment (local.get $start) (local.get $p)) (br $done)))
-                    (local.set $line_at (i32.add (local.get $line_at) (i32.const 1)))
-                    (call $reject (i32.eqz (local.get $line_at)) (i32.const 58010))
-                    (if (i32.eq (local.get $line_at) (local.get $first))
-                      (then (local.set $start (i32.add (local.get $p) (i32.const 1)))))))
+                (local.set $byte (i32.load8_u (local.get $p)))
+                (block $advance_byte
+                  (if (i32.and (local.get $after_cr) (i32.eq (local.get $byte) (i32.const 10)))
+                    (then
+                      (local.set $after_cr (i32.const 0))
+                      (if (i32.eq (local.get $line_at) (local.get $first))
+                        (then (local.set $start (i32.add (local.get $p) (i32.const 1)))))
+                      (br $advance_byte)))
+                  (local.set $after_cr (i32.eq (local.get $byte) (i32.const 13)))
+                  (if (call $line_end (local.get $byte))
+                    (then
+                      (if (i32.eq (local.get $line_at) (local.get $last))
+                        (then
+                          (call $keep_fragment (local.get $start) (local.get $p))
+                          (if (local.get $after_cr)
+                            (then
+                              (if (i32.eq (i32.add (local.get $p) (i32.const 1)) (local.get $until))
+                                (then (local.set $final_cr (i32.const 1)) (br $read_next)))
+                              (if (i32.eq (i32.load8_u offset=1 (local.get $p)) (i32.const 10))
+                                (then (call $keep_fragment (local.get $p) (i32.add (local.get $p) (i32.const 1)))))))
+                          (br $done)))
+                      (local.set $line_at (i32.add (local.get $line_at) (i32.const 1)))
+                      (call $reject (i32.eqz (local.get $line_at)) (i32.const 58010))
+                      (if (i32.eq (local.get $line_at) (local.get $first))
+                        (then (local.set $start (i32.add (local.get $p) (i32.const 1))))))))
                 (local.set $p (i32.add (local.get $p) (i32.const 1)))
                 (br $scan)))))
         (if (i32.ge_u (local.get $line_at) (local.get $first))

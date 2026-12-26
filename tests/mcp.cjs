@@ -415,7 +415,7 @@ test('the embedded authoring agent can inspect source with explicitly granted di
 test('explain reads only requested lines without parsing or writing, even for broken source', async t=>{
     const {disk,tmp,cli}=project(t);
     const file=join(tmp,'broken.watt');
-    fs.writeFileSync(file,'private first line\n(func $broken\n  i32.add\nprivate last line');
+    fs.writeFileSync(file,'private first line\n(func $broken\r  i32.add\r\nprivate last line');
     cli('put',disk,'broken.watt',file);
     const original=cli('snapshot',disk);
     const args={path:'broken.watt',lines:'2-3',question:'Mitä tapahtuu?'};
