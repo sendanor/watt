@@ -608,9 +608,9 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
     Ok(status)
 }
 
-// TODO(portability): Match compiler diagnostics for external Markdown and task
-// reports and locations in imports. Port native parameter hints to guest
-// queries, formatter previews and bounded language-server sessions.
+// TODO(portability): Match compiler diagnostic locations in imports.
+// Port native parameter hints to guest queries, formatter previews and
+// bounded language-server sessions.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if command == "lint" && args.first().is_some_and(|arg| arg == "--batch") {
         let separator = args

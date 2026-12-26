@@ -2710,6 +2710,29 @@
     (if (i32.ge_u (local.get $p) (global.get $end)) (then (return (i32.const 0))))
     (i32.eq (i32.and (i32.load8_u (local.get $p)) (i32.const 192)) (i32.const 128)))
 
+  ;; Put the compiler diagnostic on stderr after writing the text report.
+  ;; @param line One-based line in the original implementation.
+  ;; @param start Address of the first byte of the highlighted scalar.
+  ;; @param size Length of the compiler message.
+  (func $text_failure (param $line i32) (param $start i32) (param $size i32) (local $p i32)
+    (global.set $warnings (i32.add (global.get $warnings) (i32.const 1)))
+    (call $print (i32.const 2) (global.get $path))
+    (call $print (i32.const 2) (i32.const 4900))
+    (local.set $p (call $digits (local.get $line)))
+    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 128) (local.get $p)))
+    (call $print (i32.const 2) (i32.const 4900))
+    (local.set $p (call $digits (call $column_number (local.get $start))))
+    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 128) (local.get $p)))
+    (call $print (i32.const 2) (i32.const 5280))
+    (call $print (i32.const 2) (i32.const 60440))
+    (call $print (i32.const 2) (i32.const 5280))
+    (call $send (i32.const 2) (global.get $failure) (local.get $size))
+    (if (global.get $mapped_definition)
+      (then
+        (call $print (i32.const 2) (i32.const 60360))
+        (call $location (i32.const 2) (global.get $mapped_definition))))
+    (call $print (i32.const 2) (i32.const 4902)))
+
   ;; Preserve the syntax snapshot. Highlight one scalar or an empty EOF
   ;; span, even when a private compiler points inside a multibyte scalar.
   (func $invalid_source (local $n i32) (local $p i32) (local $q i32) (local $line i32)
@@ -2735,9 +2758,11 @@
         (loop $next
           (local.set $q (i32.add (local.get $q) (i32.const 1)))
           (br_if $next (call $continuation (local.get $q))))))
+    (if (global.get $import_message_size) (then (local.set $n (global.get $import_message_size))))
+    (if (i32.eqz (global.get $json))
+      (then (call $text_failure (local.get $line) (local.get $p) (local.get $n)) (return)))
     (global.set $related_definition (global.get $mapped_definition))
     (call $diagnostic (i32.const 60440))
-    (if (global.get $import_message_size) (then (local.set $n (global.get $import_message_size))))
     (if (global.get $unknown_operator)
       (then
         (call $put (i32.const 63130))
@@ -5983,6 +6008,7 @@
             (global.set $json (i32.const 0))
             (call $documentation)
             (if (i32.eqz (global.get $doc)) (then (call $lint)))
+            (if (global.get $failure) (then (call $invalid_source)))
             (call $omission-text))
           (else (call $snapshot)))
         (if (i32.and (local.get $strict) (i32.ne (global.get $warnings) (i32.const 0))) (then (call $exit (i32.const 1))))

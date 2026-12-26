@@ -79,6 +79,16 @@ export function dispatch(modules, snapshot, args, stdin) {
   if (!snapshot.lowering && mode === 0 && calls.length === 1 &&
       request[0] === "source.wasm" && request[1] === "inspect2" && plan.calls[0]?.[1][1] === "inspect")
     request[1] = "inspect";
+  // Keep the previous read-only build and render pair for an older pinned
+  // external text reporter. Its compiler output stays in the scratch view.
+  if (mode === 0 && calls.length === 1 && request[0] === "source.wasm" &&
+      request[1] === "inspect2" && request[5] === "doc" && request.includes("--external", 6) &&
+      !(request.at(-2) === "--format" && request.at(-1) === "json")) {
+    const [, , path, root, , , ...flags] = request;
+    const compileArgs = ["compiler.wasm", "build", path, "-o", "out.wasm", ...(root ? ["--root", root] : [])];
+    const previous = [[4, compileArgs], [0, ["source.wasm", "doc", path, ...flags]]];
+    if (JSON.stringify(plan.calls) === JSON.stringify(previous)) return plan;
+  }
   const expected = snapshot.paired ? grants : legacyCalls(grants);
   if (JSON.stringify(plan.calls) !== JSON.stringify(expected))
     throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");

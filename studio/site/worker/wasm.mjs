@@ -237,7 +237,7 @@ export function candidate(runtime, code, args, files, outputs, role = 0, stdin =
   }
   for (const path of outputs) writes.set(path, next());
   const output = decode(next());
-  if (role === 5 || role === 6) {
+  if (role === 5 || role === 6 || role === 9) {
     const stderr = decode(next());
     const status = result.getUint8(p++);
     const paths = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
