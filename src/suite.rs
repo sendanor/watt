@@ -211,7 +211,10 @@ pub fn expected_trap(name: &str) -> Result<wasmtime::Trap> {
         "invalid-conversion" => Trap::BadConversionToInteger,
         "out-of-bounds" => Trap::MemoryOutOfBounds,
         "unreachable" => Trap::UnreachableCodeReached,
-        _ => bail!("unsupported expected trap {name}"),
+        _ => bail!(
+            "unsupported expected trap {}",
+            crate::output::single_line(name)
+        ),
     })
 }
 
@@ -324,10 +327,43 @@ pub const META: &str = "watt.tests.v1";
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Metadata {
+    #[serde(deserialize_with = "unique_policy_map")]
     pub effects: effects::Limits,
+    #[serde(deserialize_with = "unique_policy_map")]
     pub traps: BTreeMap<String, String>,
     pub samples: BTreeMap<String, (Sample, Vec<i64>)>,
     pub minimum: Option<u8>,
+}
+
+// Binding policy cannot depend on which duplicate JSON key was read last.
+fn unique_policy_map<'de, D, V>(input: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct PolicyMap<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V: Deserialize<'de>> Visitor<'de> for PolicyMap<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a suite policy map with unique names")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((name, value)) = map.next_entry()? {
+                if values.insert(name, value).is_some() {
+                    return Err(A::Error::custom("duplicate suite metadata key"));
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    input.deserialize_map(PolicyMap(std::marker::PhantomData))
 }
 
 pub fn emit(

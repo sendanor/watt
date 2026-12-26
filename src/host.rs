@@ -139,17 +139,39 @@ pub(crate) fn print_test_result(name: &str, result: i32) {
 }
 
 pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
+    use wasmparser::{ExternalKind, Parser, Payload};
+
     let mut meta = None;
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        if let wasmparser::Payload::CustomSection(section) = payload? {
-            if section.name() == suite::META {
+    let mut exports = None;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::CustomSection(section) if section.name() == suite::META => {
                 ensure!(meta.is_none(), "duplicate suite metadata");
                 meta = Some(serde_json::from_slice(section.data())?);
             }
+            Payload::ExportSection(section) => exports = Some(section),
+            _ => {}
         }
     }
     let meta: Metadata = meta.unwrap_or_default();
     ensure!(meta.minimum <= Some(100), "invalid coverage minimum");
+    if !meta.traps.is_empty() {
+        let mut tests = std::collections::BTreeSet::new();
+        for export in exports.into_iter().flatten() {
+            let export = export?;
+            if export.kind == ExternalKind::Func && export.name.starts_with("test_") {
+                tests.insert(export.name);
+            }
+        }
+        for (name, trap) in &meta.traps {
+            suite::expected_trap(trap)?;
+            ensure!(
+                tests.contains(name.as_str()),
+                "unknown trap test {}",
+                crate::output::single_line(name)
+            );
+        }
+    }
     Ok(meta)
 }
 
