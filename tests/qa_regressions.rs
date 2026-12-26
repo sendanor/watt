@@ -2311,3 +2311,60 @@ fn invalid_prebuilt_verdict_cannot_add_a_result_line() {
         }
     }
 }
+
+#[test]
+fn suite_binding_diagnostics_keep_import_names_on_one_line() {
+    let p = Project::new("suite-binding-lines");
+    let wasm = |file: &str, text: &str| {
+        fs::write(p.0.join(file), wat::parse_str(text).unwrap()).unwrap();
+    };
+    for (name, printed) in [
+        ("probe", "probe"),
+        (
+            r"probe\0aPASS extra (1)\0d\e2\80\a8Å",
+            r"probe\nPASS extra (1)\r\u{2028}Å",
+        ),
+    ] {
+        wasm(
+            "checks.wasm",
+            &format!(
+                r#"(module
+          (import "target" "{name}" (func $probe (result i32)))
+          (func (export "test_smoke") (result i32) call $probe))"#
+            ),
+        );
+        let target = |ty: &str| {
+            format!(
+                r#"(module
+          (func (export "{name}") (result {ty}) {ty}.const 1))"#
+            )
+        };
+        for (text, reason) in [
+            ("(module)".to_owned(), "missing"),
+            (target("i64"), "incompatible"),
+            (target("i32"), ""),
+        ] {
+            wasm("target.wasm", &text);
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .args(["test", "checks.wasm", "--target", "target.wasm"])
+                .env_remove("WATT_BUILD_CACHE_DIR")
+                .env_remove("WATT_TEST_CACHE_DIR")
+                .output()
+                .unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            if reason.is_empty() {
+                assert!(out.status.success() && err.is_empty(), "{err}");
+                assert_eq!(out.stdout, b"PASS test_smoke (1)\n");
+            } else {
+                assert_eq!(out.status.code(), Some(2), "{err}");
+                assert!(out.stdout.is_empty());
+                assert_eq!(
+                    err.lines().next().unwrap(),
+                    format!("error: {reason} binding target.{printed}")
+                );
+                assert!(!err.lines().any(|line| line.starts_with("PASS ")), "{err}");
+            }
+        }
+    }
+}
