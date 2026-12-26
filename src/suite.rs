@@ -563,11 +563,15 @@ impl Report {
                 old.minimum, self.minimum
             ));
         }
-        // A saved suite has executable cases, but replay does not carry
-        // their source declarations. Source targets can still supply rules.
-        let has_cases = !old.tests.is_empty() && !self.tests.is_empty();
-        Self::compare_contracts(&old.contracts, &self.contracts, has_cases, changes)?;
-        if has_cases {
+        let old_has_cases = !old.tests.is_empty();
+        let has_cases = !self.tests.is_empty();
+        // Reports combine suite and implementation rules. Compare when
+        // both sides describe the same kinds of source declarations so
+        // absent metadata cannot be mistaken for a removed rule.
+        if old_has_cases == has_cases && old.code_sha256.is_some() == self.code_sha256.is_some() {
+            Self::compare_contracts(&old.contracts, &self.contracts, changes)?;
+        }
+        if old_has_cases && has_cases {
             Self::compare_cases(&old.tests, &self.tests, changes);
         }
         for change in changes {
@@ -576,12 +580,7 @@ impl Report {
         Ok(())
     }
 
-    fn compare_contracts(
-        before: &Rules,
-        after: &Rules,
-        declarations_available: bool,
-        changes: &mut Vec<String>,
-    ) -> Result<()> {
+    fn compare_contracts(before: &Rules, after: &Rules, changes: &mut Vec<String>) -> Result<()> {
         let names = before
             .keys()
             .chain(after.keys())
@@ -589,9 +588,6 @@ impl Report {
         for name in names {
             let before = before.get(name);
             let after = after.get(name);
-            if !declarations_available && (before.is_none() || after.is_none()) {
-                continue;
-            }
             let empty = crate::source::contract::Contract::default();
             if before.map_or(&empty, |r| &r.contract) != after.map_or(&empty, |r| &r.contract) {
                 let describe = |rule: Option<&crate::source::contract::Rule>| {
