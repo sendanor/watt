@@ -222,6 +222,20 @@ impl<'a> Tree<'a> {
             tasks: vec![],
         };
         let declarations: Vec<_> = self.function_declarations().collect();
+        // Most generated modules use inline exports. Collect separate
+        // exports once instead of scanning the declarations for every function.
+        let standalone_exports: Vec<_> = self
+            .root
+            .children
+            .iter()
+            .filter(|form| form.head() == "export")
+            .filter_map(|form| {
+                let [_, name, target] = form.children.as_slice() else {
+                    return None;
+                };
+                (target.head() == "func").then_some((name, target.children.get(1)?))
+            })
+            .collect();
         let mut names: std::collections::BTreeSet<_> = declarations
             .iter()
             .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
@@ -243,15 +257,10 @@ impl<'a> Tree<'a> {
                         .string()?,
                 );
             }
-            for alias in self.root.children.iter().filter(|f| f.head() == "export") {
-                if let [_, name, target] = alias.children.as_slice() {
-                    if target.head() == "func"
-                        && target.children.get(1).is_some_and(|id| {
-                            index.is_some_and(|i| {
-                                same_identifier(id.text, func.identifier())
-                                    || super::index(id.text) == Some(i)
-                            })
-                        })
+            if let Some(index) = index {
+                for (name, id) in &standalone_exports {
+                    if same_identifier(id.text, func.identifier())
+                        || super::index(id.text) == Some(index)
                     {
                         exports.push(name.string()?);
                     }
