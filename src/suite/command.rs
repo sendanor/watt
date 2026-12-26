@@ -151,10 +151,11 @@ impl Options {
                 let text = fs::read_to_string(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);
                 let build = compiler::snapshot(target, root, Some(&text))?;
-                let additional = build
-                    .test_contracts
-                    .into_iter()
-                    .filter(|(name, _)| interface.contains_key(name));
+                let case_targets: std::collections::BTreeSet<_> =
+                    tests.iter().map(|case| case.target.as_str()).collect();
+                let additional = build.test_contracts.into_iter().filter(|(name, _)| {
+                    interface.contains_key(name) || case_targets.contains(name.as_str())
+                });
                 for (name, rule) in build.rules.into_iter().chain(additional) {
                     if let Some(declared) = rules.get(&name) {
                         ensure!(
