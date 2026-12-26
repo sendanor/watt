@@ -3275,6 +3275,19 @@ fn cli_with_replaced_input(
     first: &str,
     replacement: &str,
 ) -> std::process::Output {
+    cli_with_open_input(p, args, path, first, || {
+        fs::rename(p.0.join(replacement), p.0.join(path)).unwrap();
+    })
+}
+
+#[cfg(unix)]
+fn cli_with_open_input(
+    p: &Project,
+    args: &[&str],
+    path: &str,
+    first: &str,
+    after_open: impl FnOnce(),
+) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -3309,7 +3322,7 @@ fn cli_with_replaced_input(
         panic!("CLI did not open the entry");
     };
     // Any reopen sees the second revision before the first read finishes.
-    fs::rename(p.0.join(replacement), &entry).unwrap();
+    after_open();
     writer.write_all(first.as_bytes()).unwrap();
     drop(writer);
     child.wait_with_output().unwrap()
@@ -3429,4 +3442,38 @@ fn piped_source_cannot_overwrite_its_imports() {
         assert_eq!(p.read("other.wasm"), p.read("reference.wasm"));
         assert_eq!(p.read(leaf), library.as_bytes());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_keeps_the_root_used_to_open_the_source() {
+    use std::os::unix::fs::symlink;
+    let p = Project::new("profile-root-swap");
+    let first = include_str!("../examples/hello.wat");
+    p.put("one/entry.wat", first);
+    p.put("two/entry.wat", &first.replace("42", "17"));
+    symlink("one", p.0.join("current")).unwrap();
+    let args = [
+        "profile",
+        "current/entry.wat",
+        "--root",
+        "current",
+        "--no-sampling",
+        "--json",
+        "--pprof",
+        "trace.pb",
+    ];
+    let report: serde_json::Value = serde_json::from_str(&p.cli(&args, 0)).unwrap();
+    assert_eq!(report["sites"][0]["file"], "one/entry.wat");
+    let profile = p.read("trace.pb");
+    let out = cli_with_open_input(&p, &args, "one/entry.wat", first, || {
+        symlink("two", p.0.join("next")).unwrap();
+        fs::rename(p.0.join("next"), p.0.join("current")).unwrap();
+    });
+    assert!(out.status.success(), "{out:?}");
+    let observed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for key in ["results", "sites", "wasm_sha256", "instrumented_sha256"] {
+        assert_eq!(observed[key], report[key], "{key}");
+    }
+    assert_eq!(p.read("trace.pb"), profile);
 }

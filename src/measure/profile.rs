@@ -126,10 +126,10 @@ fn durations(plain: u64, counted: u64, sampling: Option<u64>) -> Value {
 }
 
 // Compiler maps are relative to the import root. Reports are read from
-// the invocation directory. Keep labels relative even outside that tree.
+// the invocation directory. Use the root the compiler resolved, since a
+// symlink can change while it reads the entry or its dependencies.
 fn source_root(root: &Path) -> Result<PathBuf> {
     let cwd = std::env::current_dir()?.canonicalize()?;
-    let root = root.canonicalize()?;
     let Some(shared) = cwd.ancestors().find(|ancestor| root.starts_with(ancestor)) else {
         // Different volumes have no relative path between them.
         return Ok(PathBuf::new());
@@ -165,6 +165,11 @@ struct ExpandedFile {
 }
 
 impl ProfileSources {
+    pub(crate) fn set_root(&mut self, root: &Path) -> Result<()> {
+        self.root = source_root(root)?;
+        Ok(())
+    }
+
     pub(crate) fn record(
         &mut self,
         name: &str,
@@ -212,7 +217,6 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     } else {
         let mut files = ProfileSources::default();
         let (bytes, map) = compiler::mapped(path, workspace, &mut files)?;
-        files.root = source_root(&o.root)?;
         (bytes, map, Some(files))
     };
     // Only C0 has a native location table. Typed sources carry the WATT

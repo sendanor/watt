@@ -146,13 +146,11 @@ pub(crate) fn instrument(
     target: &[u8],
     revision: CoverageRevision,
 ) -> Result<source::coverage::Instrumented> {
-    let entry = entry.canonicalize()?;
-    let root = workspace.root.canonicalize()?;
+    let (entry, root) = scoped_entry(entry, workspace.root)?;
     let workspace = Workspace {
         root: &root,
         ..workspace
     };
-    ensure!(entry.starts_with(&root), "entry outside workspace");
     let expansion = source::expand::lower(raw, true)?;
     match instrument_native(&entry, workspace, raw, &expansion, revision) {
         Err(err) if err.is::<source::Typed>() => {
@@ -222,9 +220,8 @@ pub fn mapped(
     workspace: Workspace<'_>,
     files: &mut crate::measure::ProfileSources,
 ) -> Result<(Vec<u8>, Option<crate::measure::Locations>)> {
-    let entry = entry.canonicalize()?;
-    let root = workspace.root.canonicalize()?;
-    ensure!(entry.starts_with(&root), "entry outside workspace");
+    let (entry, root) = scoped_entry(entry, workspace.root)?;
+    files.set_root(&root)?;
     let mut linker = Linker {
         outputs: workspace.outputs,
         root,
