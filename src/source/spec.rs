@@ -103,7 +103,7 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
     });
     let mut forms = Vec::new();
     while let Some(first) = tokens.next() {
-        forms.push(Form::parse(text, &mut tokens, first, 0)?);
+        forms.push(Form::parse::<true>(text, &mut tokens, first, 0)?);
     }
     let Ok([interface, suite]) = <[Form; 2]>::try_from(forms) else {
         bail!("expected an interface and test-suite")

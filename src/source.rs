@@ -148,7 +148,7 @@ impl Span {
 }
 
 impl<'a> Form<'a> {
-    fn parse(
+    fn parse<const FULL: bool>(
         source: &'a str,
         tokens: &mut impl Iterator<Item = Token>,
         first: Token,
@@ -169,7 +169,12 @@ impl<'a> Form<'a> {
                 if t.kind == TokenKind::RParen {
                     break &source[start..=t.offset];
                 }
-                children.push(Self::parse(source, tokens, t, depth + 1)?);
+                let child = Self::parse::<FULL>(source, tokens, t, depth + 1)?;
+                // Text-only commands need the top-level head and the same
+                // syntax checks, but no allocations for nested child lists.
+                if FULL || (depth == 0 && children.is_empty()) {
+                    children.push(child);
+                }
             },
             TokenKind::RParen => bail!("unexpected closing parenthesis at byte {start}"),
             TokenKind::Annotation => bail!("unsupported annotation at byte {start}"),
@@ -354,6 +359,14 @@ fn module(source: &str) -> Result<Form<'_>> {
 }
 
 fn tree<'a>(source: &'a str, tokens: &[Token], head: &str) -> Result<Form<'a>> {
+    single_form::<true>(source, tokens, head)
+}
+
+fn single_form<'a, const FULL: bool>(
+    source: &'a str,
+    tokens: &[Token],
+    head: &str,
+) -> Result<Form<'a>> {
     let mut tokens = tokens.iter().copied().filter(|t| {
         !matches!(
             t.kind,
@@ -361,7 +374,7 @@ fn tree<'a>(source: &'a str, tokens: &[Token], head: &str) -> Result<Form<'a>> {
         )
     });
     let first = tokens.next().context("empty source")?;
-    let module = Form::parse(source, &mut tokens, first, 0)?;
+    let module = Form::parse::<FULL>(source, &mut tokens, first, 0)?;
     ensure!(
         module.head() == head && tokens.next().is_none(),
         "expected one text ({head} ...)"

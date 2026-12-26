@@ -37,6 +37,50 @@ fn raw_query_returns_original_bytes_after_parsing() {
 }
 
 #[test]
+fn text_commands_keep_full_parser_errors_and_nesting_limits() {
+    let p = Project::new("text-syntax");
+    let nested = |inner: &str| format!("(module {}{inner}{})", "(".repeat(256), ")".repeat(256));
+    let query = ["query", "src.watt", "--format", "source"];
+    let fmt = ["fmt", "src.watt"];
+    for source in [
+        nested(""),
+        "( (; header ;) module\r\n  (func i32.unknown))".to_owned(),
+        "(interface $I)\n(test-suite $T (target $I))".to_owned(),
+    ] {
+        p.put("src.watt", &source);
+        assert_eq!(p.cli(&query, 0), source);
+        let formatted = p.cli(&fmt, 0);
+        p.put("src.watt", &formatted);
+        assert_eq!(p.cli(&fmt, 0), formatted);
+    }
+    for source in [
+        nested("x"),
+        "(module))".to_owned(),
+        "(wrong (@x))".to_owned(),
+        "(module\r(; 🍒 ;) (func".to_owned(),
+        "(interface $I) (test-suite $T (target $Other))".to_owned(),
+        r#"(module) (data "\q")"#.to_owned(),
+    ] {
+        p.put("src.watt", &source);
+        let full = p.cli(&["query", "src.watt"], 2);
+        let reason = full.lines().next().unwrap();
+        for args in [query.as_slice(), fmt.as_slice()] {
+            let result = Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(2), "{source}");
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr).lines().next(),
+                Some(reason)
+            );
+        }
+    }
+}
+
+#[test]
 fn round_trip_and_edit_operands() {
     let p = Project::new("operands");
     for source in [

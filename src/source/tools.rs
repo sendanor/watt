@@ -1,5 +1,7 @@
 //! Shared, revisioned source model for the CLI, editor and offline tools.
-use super::{expand, identifier_key, lex, same_identifier, tree, Form, Span, Token, TokenKind};
+use super::{
+    expand, identifier_key, lex, same_identifier, single_form, Form, Span, Token, TokenKind,
+};
 use crate::{compiler, disk::Disk, host};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -103,15 +105,21 @@ struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    fn parse(text: &'a str) -> Result<Self> {
+    fn parse_parts<const FULL: bool>(text: &'a str) -> Result<(Vec<Token>, Form<'a>)> {
         ensure!(text.len() <= SOURCE_BYTES, "source exceeds 4 MiB");
         let tokens = lex(text)?;
         let root = if super::spec::is_suite(text)? {
+            // Even raw output checks the interface and the suite's target.
             let [interface, _] = super::spec::declarations(text)?;
             interface
         } else {
-            tree(text, &tokens, "module")?
+            single_form::<FULL>(text, &tokens, "module")?
         };
+        Ok((tokens, root))
+    }
+
+    fn parse(text: &'a str) -> Result<Self> {
+        let (tokens, root) = Self::parse_parts::<true>(text)?;
         Ok(Self {
             text,
             tokens,
@@ -131,6 +139,10 @@ impl<'a> Tree<'a> {
     }
 
     fn formatted(&self) -> String {
+        Self::format_tokens(self.text, &self.tokens)
+    }
+
+    fn format_tokens(text: &str, tokens: &[Token]) -> String {
         // Only change trivia between tokens. Preserve comment bodies,
         // string escapes, flat instructions, line endings and blank lines.
         let mut out = String::new();
@@ -141,8 +153,8 @@ impl<'a> Tree<'a> {
         let mut form_head = false;
         let mut last = None;
         let mut line = true;
-        for t in &self.tokens {
-            let raw = t.src(self.text);
+        for t in tokens {
+            let raw = t.src(text);
             if t.kind == TokenKind::Whitespace {
                 let mut bare_cr = false;
                 for (index, ending) in raw.match_indices(['\r', '\n']) {
@@ -891,16 +903,17 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             None => read_saved_source(path)?,
         }
     };
-    let tree = Tree::parse(&text)?;
     let check = |src: &str| check_source(path, file, root, src, stdin);
     match command {
         "fmt" => {
             let next = if parameter_hints {
+                let tree = Tree::parse(&text)?;
                 check(&text)?;
                 let view = tree.analyze(file)?;
                 tree.annotated_format(&tree.parameter_hints(&view))?
             } else {
-                tree.formatted()
+                let (tokens, _) = Tree::parse_parts::<false>(&text)?;
+                Tree::format_tokens(&text, &tokens)
             };
             if strict {
                 if next != text {
@@ -918,6 +931,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
         }
         "expand" => {
+            Tree::parse(&text)?;
             let expansion = expand::lower(&text, fuse)?;
             check(&expansion.text).map_err(|e| expansion.annotate(e))?;
             if format == "json" {
@@ -928,11 +942,11 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         }
         "query" => {
             if format == "source" {
-                // The tree already checked the syntax. Write its original
-                // input once instead of locking stdout for every token.
+                Tree::parse_parts::<false>(&text)?;
                 print!("{text}");
                 return Ok(0);
             }
+            let tree = Tree::parse(&text)?;
             let mut view = tree.analyze(file)?;
             let checked = check(&text);
             let selected = symbol
@@ -981,6 +995,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
         }
         _ => {
+            let tree = Tree::parse(&text)?;
             let view = tree.analyze(file)?;
             let patch = if command == "tool" {
                 let bytes = match &disk {
