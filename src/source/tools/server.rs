@@ -120,6 +120,23 @@ fn coordinates(src: &str, at: usize) -> (u64, u64) {
     (line as u64, prefix.encode_utf16().count() as u64)
 }
 
+// Convert once before searching tokens. Recomputing positions from the
+// beginning of the file for every preceding call makes hover quadratic.
+fn source_byte(src: &str, cursor: (u64, u64)) -> usize {
+    let mut position = (0, 0);
+    for (at, ch) in src.char_indices() {
+        position = if crate::source::newline_at(src.as_bytes(), at) {
+            (position.0 + 1, 0)
+        } else {
+            (position.0, position.1 + ch.len_utf16() as u64)
+        };
+        if cursor < position {
+            return at;
+        }
+    }
+    src.len()
+}
+
 fn position(src: &str, at: usize) -> Value {
     let (line, character) = coordinates(src, at);
     json!({"line":line,"character":character})
@@ -245,12 +262,14 @@ impl Editor {
                         json!([{"range":whole,"newText":tree.formatted()}])
                     }
                     "textDocument/hover" => {
-                        let cursor = &params["position"];
-                        let (line, col) = hints::lsp_position(cursor)?;
+                        let cursor = source_byte(text, hints::lsp_position(&params["position"])?);
                         // Resolve call operands before falling back to the enclosing function.
                         let mut reference = None;
                         let mut previous = "";
                         for token in &tree.tokens {
+                            if token.offset > cursor {
+                                break;
+                            }
                             if matches!(
                                 token.kind,
                                 TokenKind::LineComment
@@ -261,8 +280,7 @@ impl Editor {
                             }
                             let word = token.src(text);
                             if matches!(previous, "call" | "return_call" | "ref.func")
-                                && coordinates(text, token.offset) <= (line, col)
-                                && (line, col) < coordinates(text, token.offset + word.len())
+                                && cursor < token.offset + word.len()
                             {
                                 reference = Some(word);
                                 break;
@@ -281,10 +299,9 @@ impl Editor {
                                 )
                             }
                         } else {
-                            view.symbols.iter().find(|s| {
-                                coordinates(text, s.span.start) <= (line, col)
-                                    && (line, col) < coordinates(text, s.span.end)
-                            })
+                            view.symbols
+                                .iter()
+                                .find(|s| (s.span.start..s.span.end).contains(&cursor))
                         };
                         symbol.map_or(Value::Null, |s| {
                             let doc = s
