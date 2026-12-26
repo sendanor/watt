@@ -3251,3 +3251,81 @@ fn nested_macro_calls_keep_their_own_coverage_lines() {
     let log = p.cli(&["test", "pick.watt", "--no-cache"], 0);
     assert!(log.contains("3/3 lines"), "{log}");
 }
+
+#[cfg(unix)]
+#[test]
+fn testing_a_source_against_itself_keeps_the_first_snapshot() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let p = Project::new("source-self-target");
+    let revision = |value| {
+        format!(
+        "(module (func (export \"f\") (result i32)\n  (test $one (args) (expect {}))\n  i32.const {value}))\n",
+        1 - value
+    )
+    };
+    let entry = p.0.join("in.watt");
+    for (value, target, coverage) in [(0, "in.watt", false), (1, "./in.watt", true)] {
+        let first = revision(value);
+        let second = revision(1 - value);
+        p.put("in.watt", &first);
+        p.put("other.watt", &second);
+        let mut args = vec![
+            "test",
+            "in.watt",
+            "--target",
+            target,
+            "--report",
+            "cases.json",
+        ];
+        if coverage {
+            args.push("--coverage");
+        }
+        let log = p.cli(&args, 1);
+        assert!(log.contains("FAIL test_f@one"), "{log}");
+        let report = p.read("cases.json");
+        // Both revisions fail on their own. Pairing the first test with the
+        // second implementation is valid only for a separate target file.
+        let other = p.cli(&["test", "in.watt", "--target", "other.watt"], 0);
+        assert!(other.contains("PASS test_f@one"), "{other}");
+
+        fs::remove_file(p.0.join("cases.json")).unwrap();
+        fs::remove_file(&entry).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&entry)
+            .status()
+            .unwrap()
+            .success());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .args(&args)
+            .current_dir(&p.0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let pipe = entry.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fs::OpenOptions::new().write(true).open(pipe));
+        });
+        let Ok(Ok(mut writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("CLI did not open the entry");
+        };
+        // Any reopen sees the second revision before the first read finishes.
+        fs::rename(p.0.join("other.watt"), &entry).unwrap();
+        writer.write_all(first.as_bytes()).unwrap();
+        drop(writer);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!([output.stdout, output.stderr].concat(), log.as_bytes());
+        assert_eq!(p.read("cases.json"), report);
+        assert_eq!(p.read("in.watt"), second.as_bytes());
+    }
+}
