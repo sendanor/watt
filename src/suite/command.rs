@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub struct Options {
     pub emit: bool,
     pub coverage: bool,
+    pub(crate) explicit_root: bool,
     pub target: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub external: Option<PathBuf>,
@@ -55,18 +56,28 @@ impl Options {
         let mut source = None;
         let mut minimum = None;
         let mut external = self.external.as_deref();
+        let mut standalone_source = None;
         let mut interface = BTreeMap::new();
+        let read_source = |file: &Path| -> Result<String> {
+            if self.explicit_root {
+                let (entry, _) = compiler::scoped_entry(file, root)?;
+                Ok(fs::read_to_string(entry)?)
+            } else {
+                Ok(fs::read_to_string(file)?)
+            }
+        };
         if binary(path) {
             ensure!(
                 !self.emit && external.is_none(),
                 "expected source for extraction"
             );
         } else {
-            let text = fs::read_to_string(path)?;
+            let text = read_source(path)?;
             minimum = spec::minimum(&text)?;
             if spec::is_suite(&text)? {
                 ensure!(external.is_none(), "expected a single external suite");
                 external = Some(path);
+                standalone_source = Some(text);
             } else {
                 if let Some(source_cache) = source_cache {
                     if !source_cache.enabled() {
@@ -88,8 +99,15 @@ impl Options {
             }
         }
         if let Some(file) = external {
-            let text = fs::read_to_string(file)?;
-            minimum = minimum.max(spec::minimum(&text)?);
+            // The coverage directive and cases in a standalone entry must
+            // describe the same source, even if a save replaces the file.
+            let text = if let Some(text) = standalone_source {
+                text
+            } else {
+                let text = fs::read_to_string(file)?;
+                minimum = minimum.max(spec::minimum(&text)?);
+                text
+            };
             let extra = spec::external(&text, &file.to_string_lossy())?;
             interface = extra.functions;
             if self.emit && !production.is_empty() {
@@ -148,7 +166,7 @@ impl Options {
             production = if binary(target) {
                 read(target)?
             } else {
-                let text = fs::read_to_string(target)?;
+                let text = read_source(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);
                 let build = compiler::snapshot(target, root, Some(&text))?;
                 let case_targets: std::collections::BTreeSet<_> =

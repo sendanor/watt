@@ -400,6 +400,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         );
         return Ok(0);
     }
+    let explicit_root = root.is_some();
     let root = root.unwrap_or_else(|| PathBuf::from("."));
     let mut destinations = Vec::new();
     for file in output.iter().chain(&report) {
@@ -467,6 +468,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 compare,
                 external,
                 coverage,
+                explicit_root,
                 target,
                 no_cache,
                 verify_cache,
