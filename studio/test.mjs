@@ -4006,7 +4006,7 @@ test("pinned shells can request the previous scratch build for a source check", 
     "--compiler candidate.wasm check area/module.watt",
     "build area/module.watt -o out.wasm",
     "fmt --write --root area area/module.watt",
-    "--compiler candidate.wasm fmt --write area/module.watt",
+    "fmt --write area/module.watt",
   ]) {
     const raw = command + "\n";
     assert.deepEqual(
