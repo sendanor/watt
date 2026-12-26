@@ -143,7 +143,7 @@ impl Options {
                     ensure!(
                         prior.compatible(&c),
                         "external signature mismatch for {}",
-                        c.target
+                        crate::output::single_line(&c.target)
                     );
                 }
                 if let Some(prior) = tests.iter_mut().find(|t| t.id == c.id) {
