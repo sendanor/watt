@@ -984,6 +984,37 @@ fn literal_precondition_diagnostic_identifies_the_call_instruction() {
 }
 
 #[test]
+fn literal_precondition_message_uses_original_columns_after_a_macro() {
+    let p = Project::new("literal-contract-macro-location");
+    let source = [
+        "(module",
+        "  (macro $one (result i32) (i32.const 1))",
+        "  (func $id (export \"id\") (param $v i32) (result i32)",
+        "    (requires (i32.gt_s (local.get $v) (i32.const 0)))",
+        "    local.get $v)",
+        "  (func (result i32) (; 🌍 ;) (i32.add ($one) (call $id (i32.const 0)))))",
+    ]
+    .join("\r\n");
+    let byte = source.find("call ").unwrap();
+    let column = source[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
+    let message = format!("6:{column}: PRECONDITION_FAILED");
+    p.put("entry.watt", &source);
+    let error = p.cli(&["check", "entry.watt"], 2);
+    assert!(error.contains(&message), "{error}");
+    let out = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let diagnostic = &report["diagnostics"][0];
+    assert!(
+        diagnostic["message"].as_str().unwrap().contains(&message),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        diagnostic["span"],
+        serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
+    );
+}
+
+#[test]
 fn saved_suite_does_not_require_the_unbound_primary_export() {
     let p = Project::new("suite-unbound-primary");
     p.put(
