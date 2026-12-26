@@ -48,6 +48,18 @@ try {
     run(["disk", "put", "qa.disk", "src/" + file, file])
   }
   run(["disk", "put", "qa.disk", "src-other/case.watt", "case.watt"])
+  // Coverage is a comment in the original UTF-8 input. Keep the two
+  // diagnostic renderings, but anchor both at its first semicolon.
+  const policyCases = [
+    ["good.watt", "  ;; @coverage lines >= 100%", suite],
+    ["percent near byte 999.watt", "  ;; @coverage lines >= 101%", "(module)", "invalid @coverage lines >= N%"],
+    ["repeat at byte 0.watt", ";; @coverage lines >= 2%\r\n  ;; @coverage lines >= 5%", suite, "duplicate coverage minimum"],
+    ["mid.watt", "(; 🧭 ;) ;; @coverage lines >= 50%", "(module)", "coverage requires a standalone comment"],
+  ]
+  for (const [file, policy, body] of policyCases) {
+    write(file, ";; π 🥝\r\n" + policy + "\r\n" + body)
+    run(["disk", "put", "qa.disk", file, file])
+  }
   const before = read("qa.disk")
   // Compare each spelling to its own native digest. The identifier binding
   // is the same, but the implementation digest preserves the source tokens.
@@ -72,6 +84,30 @@ try {
     assert.doesNotMatch(err, /wasm backtrace|command trapped/i)
     assert.ok(read("qa.disk").equals(before), command)
   }
+  const queries = policyCases.map(([file]) => "query " + JSON.stringify(file) + "\n").join("")
+  const snapshots = invoke(shell, 0, queries).stdout.toString().trim().split("\n")
+  assert.equal(snapshots.length, policyCases.length)
+  for (const [i, [file, , , reason]] of policyCases.entries()) {
+    const guest = JSON.parse(snapshots[i]).diagnostics
+    const native = JSON.parse(invoke(["query", file], 0).stdout).diagnostics
+    run(["check", file], reason ? 2 : 0)
+    if (!reason) {
+      assert.deepEqual(native, [])
+      assert.deepEqual(guest, [])
+      continue
+    }
+    const source = read(file).toString()
+    const prefix = source.slice(0, source.lastIndexOf(";; @coverage"))
+    const lines = prefix.split("\r\n")
+    const start = Buffer.byteLength(prefix)
+    const span = { line: lines.length, column: [...lines.at(-1)].length + 1, start, end: start + 1 }
+    for (const report of [native, guest]) {
+      const error = report.find(d => d.code === "INVALID_SOURCE")
+      assert.deepEqual(error?.span, span, file)
+    }
+    assert.equal(guest.find(d => d.code === "INVALID_SOURCE").message, `${file}: ${reason} at byte ${start}`)
+  }
+  assert.ok(read("qa.disk").equals(before), "query changed the saved disk")
   console.log("WATTLE checks suites without publishing them or accepting them as builds.")
 } finally {
   rmSync(work, { recursive: true, force: true })

@@ -2947,6 +2947,7 @@
     (call $put (i32.const 56120)))
 
   (data (i32.const 62200) "\0avia import-source #\00")
+  (data (i32.const 63464) ": invalid @coverage lines >= N% at byte \00: duplicate coverage minimum at byte \00: coverage requires a standalone comment at byte \00")
   (global $import_message_size (mut i32) (i32.const 0))
   (global $failed_import (mut i32) (i32.const 0))
 
@@ -3006,6 +3007,22 @@
     (local.set $p (i32.add (local.get $p) (i32.const 2)))
     (select (local.get $p) (i32.const 0) (call $entry_message (local.get $p) (local.get $end_msg))))
 
+  ;; Older and current compilers print these policy errors directly as
+  ;; PATH: MESSAGE at byte N. Match the entire detail on the entry only.
+  (func $coverage_message (param $end_msg i32) (result i32) (local $p i32) (local $literal i32) (local $size i32)
+    (local.set $p (global.get $failure))
+    (if (i32.eqz (call $message_prefix (local.get $p) (local.get $end_msg) (global.get $path))) (then (return (i32.const 0))))
+    (local.set $p (i32.add (local.get $p) (call $length (global.get $path))))
+    (local.set $literal (i32.const 63464))
+    (loop $messages
+      (local.set $size (call $length (local.get $literal)))
+      (if (i32.eq (i32.sub (local.get $end_msg) (local.get $p)) (local.get $size))
+        (then
+          (if (call $equal (local.get $p) (local.get $literal) (local.get $size)) (then (return (i32.const 1))))))
+      (local.set $literal (i32.add (local.get $literal) (i32.add (local.get $size) (i32.const 1))))
+      (br_if $messages (i32.lt_u (local.get $literal) (i32.const 63593))))
+    i32.const 0)
+
   ;; Match the guest compiler's trailing byte location. An imported file
   ;; or an unfamiliar compiler message has no reliable entry location.
   (func $failure_offset (param $end_msg i32) (result i32)
@@ -3033,6 +3050,7 @@
             (global.set $import_message_size (i32.sub (i32.sub (local.get $p) (local.get $size)) (global.get $failure)))
             (return (call $import_position (local.get $value)))))))
     (if (global.get $rejected_input) (then (return (local.get $value))))
+    (if (call $coverage_message (local.get $p)) (then (return (local.get $value))))
     (local.set $size (call $length (i32.const 62104)))
     (if (i32.lt_u (i32.sub (local.get $p) (global.get $failure)) (local.get $size)) (then (return (i32.const 0))))
     (local.set $p (i32.sub (local.get $p) (local.get $size)))
