@@ -143,15 +143,25 @@ impl Options {
                         c.target
                     );
                 }
-                if let Some(prior) = tests.iter().find(|t| t.id == c.id) {
+                if let Some(prior) = tests.iter_mut().find(|t| t.id == c.id) {
                     ensure!(
-                        prior.expect == c.expect && prior.trap == c.trap && prior.args == c.args,
+                        prior.expect == c.expect
+                            && prior.trap == c.trap
+                            && prior.args == c.args
+                            && prior.predicate == c.predicate,
                         "conflicting tests at {}:{} and {}:{}",
                         path.display(),
                         prior.span,
                         file.display(),
                         c.span
                     );
+                    // One execution is enough for identical cases. Keep the
+                    // generator's evidence in the report and saved suite.
+                    if prior.generated.is_none() && c.generated.is_some() {
+                        prior.generated = c.generated;
+                        prior.file = c.file;
+                        prior.span = c.span;
+                    }
                 } else {
                     if tests.iter().any(|t| t.export == c.export) {
                         c.export = format!("test_{}", c.id);
