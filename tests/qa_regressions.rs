@@ -2050,6 +2050,38 @@ fn contract_parse_error_selects_the_offending_clause_or_reserved_name() {
             &input("$n", &format!("{pre} {post} (effects)")),
         );
         p.cli(&["check", "read.watt"], 0);
+        let reject = |text: &str, clause: &str, reason: &str| {
+            let start = text.find(clause).unwrap();
+            let column = text[..start].rsplit('\n').next().unwrap().chars().count() + 1;
+            p.put("read.watt", text);
+            let error = p.cli(&["check", "read.watt"], 2);
+            assert!(
+                error.contains(reason) && error.contains(&format!("3:{column}:")),
+                "{error}"
+            );
+            let result: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "read.watt"], 0)).unwrap();
+            let diag = result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "INVALID_SOURCE")
+                .unwrap();
+            assert_eq!(
+                diag["span"],
+                serde_json::json!({"line":3,"column":column,"start":start,"end":start+1}),
+                "{error}"
+            );
+        };
+        // Effects alone can describe i64 functions. Predicates require i32.
+        let wide = format!("{open} (; 🦉 ø ;) (param $n i64) (result i64) (effects){close}");
+        p.put("read.watt", &wide);
+        p.cli(&["check", "read.watt"], 0);
+        reject(
+            &wide.replace("(effects)", pre),
+            pre,
+            "executable predicates require",
+        );
         for (prior, clause, reason) in [
             (pre, "(requires (i32.const 0))", "duplicate contract clause"),
             (
@@ -2071,27 +2103,7 @@ fn contract_parse_error_selects_the_offending_clause_or_reserved_name() {
             } else {
                 input("$n", &format!("{prior} (; λ ;) {clause}"))
             };
-            let start = text.find(clause).unwrap();
-            let column = text[..start].rsplit('\n').next().unwrap().chars().count() + 1;
-            p.put("read.watt", &text);
-            let error = p.cli(&["check", "read.watt"], 2);
-            assert!(
-                error.contains(reason) && error.contains(&format!("3:{column}:")),
-                "{error}"
-            );
-            let result: serde_json::Value =
-                serde_json::from_str(&p.cli(&["query", "read.watt"], 0)).unwrap();
-            let diag = result["diagnostics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|d| d["code"] == "INVALID_SOURCE")
-                .unwrap();
-            assert_eq!(
-                diag["span"],
-                serde_json::json!({"line":3,"column":column,"start":start,"end":start+1}),
-                "{error}"
-            );
+            reject(&text, clause, reason);
         }
     }
 }
