@@ -4374,6 +4374,97 @@ fn checked_query_rejects_an_invalid_explicit_root_before_reporting() {
 }
 
 #[test]
+fn record_query_reports_layout_for_saved_and_open_sources() {
+    use serde_json::{json, Value};
+
+    let p = workspace("record-query", false);
+    let source = "(module\r\n  (; café 🛶 ;) (record $Coast (size 512)\r\n    (field $bores (readonly i64) offset=472)))";
+    p.put("coast.watt", source);
+    put(&p, "coast.watt", source);
+    let before = p.read("dev");
+    let args = ["query", "coast.watt", "--type", "Coast"];
+    let saved = p.cli(&args, 0);
+    assert_eq!(shell(&p, &args, 0), saved);
+    let report: Value = serde_json::from_str(&saved).unwrap();
+    let layout = &report["type"];
+    let field = &layout["fields"][0];
+    assert_eq!(layout["size"], 512);
+    assert_eq!(layout["alignment"], 8);
+    assert_eq!(field["offset"], 472);
+    assert_eq!(field["readonly"], true);
+    let start = field["span"]["start"].as_u64().unwrap() as usize;
+    let end = field["span"]["end"].as_u64().unwrap() as usize;
+    assert_eq!(
+        &source[start..end],
+        "(field $bores (readonly i64) offset=472)"
+    );
+
+    let unknown = ["query", "coast.watt", "--type", "missing"];
+    for error in [p.cli(&unknown, 2), shell(&p, &unknown, 2)] {
+        assert!(error.contains("unknown record missing"), "{error}");
+    }
+    let conflict = [
+        "query",
+        "coast.watt",
+        "--type",
+        "Coast",
+        "--format",
+        "source",
+    ];
+    p.cli(&conflict, 2);
+    shell(&p, &conflict, 2);
+    p.cli(&["query", "coast.watt", "--type", "$"], 2);
+    p.cli(
+        &["query", "coast.watt", "--format", "--type", "Coast", "json"],
+        2,
+    );
+
+    let draft = source.replace("472", "480");
+    let uri = "untitled:coast.watt";
+    let frame = |value: Value| {
+        let body = value.to_string();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let select = |name| {
+        json!({"jsonrpc":"2.0","id":name,"method":"watt/query",
+        "params":{"textDocument":{"uri":uri},"select":name}})
+    };
+    let input = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"version":1,"text":draft}}}),
+        select(r#"(type "Coast")"#),
+        select(r#"(type "missing")"#),
+        select("(type Coast)"),
+        select(r#"(type "Coast""#),
+        select(r#"(type "$")"#),
+        json!({"jsonrpc":"2.0","id":1,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]
+    .into_iter()
+    .map(frame)
+    .collect::<String>();
+    for wire in [
+        with_input(&p, &["lsp"], &input, 0),
+        session(&p, &["lsp"], &input, 0),
+    ] {
+        assert!(wire.contains(r#""offset":480"#), "{wire}");
+        assert_eq!(wire.matches(r#""code":-32602"#).count(), 4, "{wire}");
+    }
+    let input = ["query", "coast.watt", "--type", "Coast", "--stdin"];
+    let bad = source.replace("472", "473");
+    for report in [
+        with_input(&p, &input, &bad, 0),
+        session(&p, &input, &bad, 0),
+    ] {
+        let report: Value = serde_json::from_str(&report).unwrap();
+        assert!(report["type"].is_null());
+        assert_eq!(report["diagnostics"][0]["code"], "INVALID_SOURCE");
+    }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn shared_query_reads_unsaved_text_without_publishing() {
     let p = workspace("draft-query", false);
     let saved = "(module $saved)";

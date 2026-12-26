@@ -145,7 +145,11 @@ impl Mount {
     fn transfer(&mut self, fd: u32, right: u64, buf: &mut [u8]) -> Wasi<usize> {
         if fd < 4 {
             // Checkers never inherit a terminal or the parent shell's input.
-            if self.closed[fd as usize] || (self.diagnostics.is_some() && fd < 2) {
+            // A private compiler report opts into captured stdout. Other
+            // checker invocations still expose only the diagnostic stream.
+            if self.closed[fd as usize]
+                || (self.diagnostics.is_some() && (fd == 0 || (fd == 1 && self.capture.is_none())))
+            {
                 return Err(BADF);
             }
             if right == WRITE && buf.len() > self.output_left {

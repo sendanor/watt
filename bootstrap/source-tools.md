@@ -154,6 +154,27 @@ cp examples/source/main.wat target/main.wat
 
 In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
 
+### Inspect a record layout
+
+Use `query FILE --type NAME` in the native CLI, WATTLE or Studio to inspect a
+record declared in that source. The name is case-sensitive and may include
+the leading `$`. For example, `watt query coast.watt --type Coast` reports the
+layout of `$Coast`. A named record in another file must be queried in its
+defining file.
+
+The JSON response contains `revision`, `file`, `diagnostics` and `type`. A valid
+`type` contains the name, span, byte size, alignment and ordered fields. Each
+field has its name, span, byte offset, size, alignment and read-only flag.
+These values come from the compiler’s layout rules. Spans refer to the
+original file or draft, with half-open UTF-8 byte ranges and one-based lines
+and scalar columns.
+
+A missing record is a query error. A compiler rejection returns the regular
+query diagnostic with a null layout. Use `--type` alone or with `--format json`,
+`--root` or `--stdin`. Function and field selectors keep their existing formats.
+For an open editor document, use `watt/query` with
+`select: '(type "Coast")'` to get the same report.
+
 ### Inspect an unsaved buffer
 
 For a checked JSON query, an explicit `--root DIR` must name an existing directory containing the selected path. The parent of a new draft must exist. A scope error stops the query before it produces a snapshot. Compiler errors for sources inside the root still appear in the snapshot.

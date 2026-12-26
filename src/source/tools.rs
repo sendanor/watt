@@ -632,6 +632,24 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if matches!(command, "doc" | "lint") {
         return reports(command, args, None);
     }
+    let record = if command == "query" && args.iter().any(|arg| arg == "--type") {
+        // Check adjacent values before pulling options out of the vector.
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(arg.as_str(), "--type" | "--format" | "--root") {
+                ensure!(
+                    args.get(i + 1)
+                        .is_some_and(|arg| !arg.is_empty() && !arg.starts_with('-')),
+                    "missing value for {arg}"
+                );
+            }
+        }
+        option(&mut args, "--type")?
+    } else {
+        None
+    };
+    if let Some(name) = &record {
+        host::type_query::validate_name(name)?;
+    }
     let root_option = option(&mut args, "--root")?;
     let root = Path::new(root_option.as_deref().unwrap_or("."));
     let mut format = String::new();
@@ -676,6 +694,11 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     ensure!(
         !parameter_hints || (!write && !strict && select.is_none() && format != "source"),
         "--parameter-hints requires a formatting preview or a JSON query without --select"
+    );
+    ensure!(
+        record.is_none()
+            || (format == "json" && symbol.is_none() && select.is_none() && !parameter_hints),
+        "--type requires a JSON query without other selectors"
     );
     let file = &args[usize::from(command == "tool")];
     let path = Path::new(file);
@@ -768,7 +791,15 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             if let Some(selected) = selected {
                 view.symbols = vec![selected];
             }
-            if let Some(q) = select {
+            if let Some(name) = record {
+                let view = serde_json::to_value(view)?;
+                let layout = if host::type_query::invalid(&view) {
+                    serde_json::Value::Null
+                } else {
+                    host::record_layout(None, text.as_bytes(), &name)?
+                };
+                println!("{}", host::type_query::report(view, layout, &name)?);
+            } else if let Some(q) = select {
                 println!("{}", edit::select(&tree, &view, &q)?);
             } else if let Some(hints) = hints {
                 let mut report = serde_json::to_value(view)?;

@@ -305,7 +305,17 @@ impl Editor {
                     "watt/query" => {
                         let checked = inspect(uri, text, &self.documents)?;
                         if let Some(q) = params["select"].as_str() {
-                            edit::select(&tree, &checked, q)?
+                            if let Some(name) = crate::host::type_query::selector(q)? {
+                                let view = serde_json::to_value(checked)?;
+                                let layout = if crate::host::type_query::invalid(&view) {
+                                    Value::Null
+                                } else {
+                                    crate::host::record_layout(None, text.as_bytes(), &name)?
+                                };
+                                crate::host::type_query::report(view, layout, &name)?
+                            } else {
+                                edit::select(&tree, &checked, q)?
+                            }
                         } else {
                             serde_json::to_value(checked)?
                         }

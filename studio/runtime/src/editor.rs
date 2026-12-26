@@ -6,6 +6,8 @@ use wasmi::{
 mod bridge;
 #[path = "../../../src/host/loader/editor/protocol.rs"]
 mod protocol;
+#[path = "../../../src/host/type_query.rs"]
+mod type_query;
 type Result<T> = std::result::Result<T, Error>;
 fn fault(message: &'static str) -> Error {
     Error::new(message)
@@ -81,6 +83,25 @@ impl Scope {
             Ok(_) => Ok(String::new()),
             Err(error) => Ok(error.to_string()),
         }
+    }
+
+    fn record_layout(&mut self, name: &str) -> Result<serde_json::Value> {
+        let mut frame = Vec::new();
+        for field in [
+            self.compiler.as_slice(),
+            b"",
+            b"compiler.wasm",
+            b"record-layout",
+            b"input.watt",
+            name.as_bytes(),
+            b"input.watt",
+            &self.text,
+        ] {
+            push(&mut frame, field);
+        }
+        let result = super::candidate::execute(&frame, 4, 0, 0, 2, &mut self.fuel)?;
+        let size = u32::from_le_bytes(result[..4].try_into().unwrap()) as usize;
+        serde_json::from_slice(&result[4..4 + size]).map_err(|_| fault("invalid record layout"))
     }
 
     fn invoke(&mut self, verb: &str, extra: &[&str], patch: Option<&[u8]>) -> Result<Vec<u8>> {

@@ -638,7 +638,7 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
 }
 
 // Reserve argument space for the path and options even with a custom compiler.
-fn compiler_message(log: &[u8]) -> String {
+pub(super) fn compiler_message(log: &[u8]) -> String {
     let detail = String::from_utf8_lossy(log).trim().to_owned();
     if detail.is_empty() || detail.len() > 1024 || detail.contains('\0') {
         "Compiler rejected source".into()
@@ -657,7 +657,7 @@ fn inspect(
     stream: &str,
     flags: &[String],
 ) -> Result<u32> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     let (path, prefix) = rooted_source(mount, file, root)
         .map_err(|error| Rejection(error.to_string().escape_default().to_string()))?;
     ensure!(
@@ -665,6 +665,18 @@ fn inspect(
         "expected WATT or WAT source"
     );
     let mut flags = flags.to_vec();
+    let record = if let Some(i) = flags.iter().position(|flag| flag == "--type") {
+        let name = flags.get(i + 1).context("missing record name")?.clone();
+        super::type_query::validate_name(&name)?;
+        flags.drain(i..=i + 1);
+        ensure!(
+            flags.is_empty() || flags == ["--format", "json"],
+            "--type requires a JSON query without other selectors"
+        );
+        Some(name)
+    } else {
+        None
+    };
     let mut external = None;
     let stub_index = flags
         .first()
@@ -752,8 +764,34 @@ fn inspect(
     if let Some((stub, bytes)) = external {
         view.insert(&stub, bytes.to_vec())?;
     }
+    let record = record
+        .map(|name| -> Result<_> {
+            let layout = if detail.is_empty() {
+                super::record_layout(
+                    Some(mount.disk.get("compiler.wasm")?),
+                    view.get(&path)?,
+                    &name,
+                )
+                .map_err(|error| Rejection(error.to_string()))?
+            } else {
+                serde_json::Value::Null
+            };
+            Ok((name, layout))
+        })
+        .transpose()?;
     let mut request = vec![verb.into(), path, detail];
     request.extend(flags);
+    if let Some((name, layout)) = record {
+        let workspace = Workspace::Scoped(view, source, None);
+        let (status, report) = source_record(workspace, &request)?;
+        if status != 0 {
+            return Ok(status.into());
+        }
+        let report = super::type_query::report(serde_json::from_slice(&report)?, layout, &name)
+            .map_err(|error| Rejection(error.to_string()))?;
+        writeln!(crate::output::Stdout, "{report}")?;
+        return Ok(0);
+    }
     let workspace = Workspace::Scoped(view, source, None);
     let (status, _) = execute(
         "source.wasm".as_ref(),

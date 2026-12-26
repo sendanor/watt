@@ -17,6 +17,7 @@ use wasmtime_wasi::preview1;
 mod ai;
 mod cache;
 pub(crate) mod expression;
+pub(crate) mod type_query;
 use cache::load;
 mod loader;
 
@@ -321,6 +322,41 @@ fn bundled_compiler() -> Result<Vec<u8>> {
     static SEED: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
         std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/compiler.watt")));
     SEED.as_ref().cloned().map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn record_layout(
+    compiler: Option<&[u8]>,
+    text: &[u8],
+    name: &str,
+) -> Result<serde_json::Value> {
+    type_query::validate_name(name)?;
+    let seed;
+    let compiler = match compiler {
+        Some(compiler) => compiler,
+        None => {
+            seed = bundled_compiler()?;
+            &seed
+        }
+    };
+    let mut disk = Disk::new(Path::new(""))?;
+    disk.insert("input.watt", text.to_vec())?;
+    let args = ["record-layout".into(), "input.watt".into(), name.into()];
+    let (status, child) = execute(
+        Path::new("compiler.wasm"),
+        &args,
+        Workspace::Scoped(disk, compiler, None),
+        Role::Checker,
+        None,
+    )?;
+    let child = child.context("missing record query workspace")?;
+    ensure!(
+        status == 0,
+        "record layout failed: {}",
+        loader::compiler_message(&child.diagnostics.unwrap_or_default())
+    );
+    Ok(serde_json::from_slice(
+        &child.capture.context("missing record layout")?,
+    )?)
 }
 
 // The source tool sees only this snapshot. No host paths or provider
@@ -631,6 +667,9 @@ fn execute_command(
             }
             if role == Role::Checker {
                 mount.diagnostics = Some(Vec::new());
+                if args.first().is_some_and(|arg| arg == "record-layout") {
+                    mount.capture = Some(Vec::new());
+                }
             }
             (module, Some(mount))
         }

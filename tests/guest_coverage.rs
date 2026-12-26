@@ -100,7 +100,12 @@ fn compiler_source_lines() -> Result<()> {
         if output.exists() {
             fs::remove_file(&output)?;
         }
+        let layout = args.first() == Some(&"record-layout");
+        let stdout = wasmtime_wasi::pipe::MemoryOutputPipe::new(65536);
         let mut builder = WasiCtxBuilder::new();
+        if layout {
+            builder.stdout(stdout.clone());
+        }
         builder.arg("compiler.wasm").args(args).preopened_dir(
             &dir.0,
             "/home",
@@ -144,7 +149,20 @@ fn compiler_source_lines() -> Result<()> {
             );
         } else if status == 0 {
             result?;
-            Validator::new().validate_all(&fs::read(&output)?)?;
+            if layout {
+                let report: serde_json::Value = serde_json::from_slice(&stdout.contents())?;
+                assert_eq!(
+                    report["name"],
+                    if args[2].trim_start_matches('$') == "Coast" {
+                        serde_json::json!("$Coast")
+                    } else {
+                        serde_json::Value::Null
+                    }
+                );
+                assert!(!output.exists());
+            } else {
+                Validator::new().validate_all(&fs::read(&output)?)?;
+            }
         } else {
             let err = result.unwrap_err();
             assert_eq!(
@@ -163,6 +181,32 @@ fn compiler_source_lines() -> Result<()> {
         Ok(())
     };
     let build = ["build", "input.watt", "-o", "output.wasm"];
+    let record = "(module (record $Coast (size 512) (field $year i32 offset=0) (field $bores (readonly i64) offset=472)))";
+    run(
+        record,
+        &["record-layout", "input.watt", "Coast"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        record,
+        &["record-layout", "input.watt", "Other"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        record,
+        &["record-layout", "input.watt", "$Coast"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        "(interface $Layout) (test-suite $Checks (target $Layout))",
+        &["record-layout", "input.watt", "CoastAbsent"],
+        0,
+        Host::Normal,
+    )?;
+    run(record, &["record-layout", "input.watt"], 2, Host::Normal)?;
     let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     let bench = ["bench", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     let square = include_str!("../examples/measure/square.watt");
@@ -917,6 +961,18 @@ fn shell_and_tools_source_lines() -> Result<()> {
             Ok(out.contents().to_vec())
         };
         if name == "shell.watt" {
+            run(
+                &["query", "src", "--type", "Coast", "--format", "json"],
+                "",
+                0,
+            )?;
+            run(
+                &["query", "src", "--type", "Coast", "--format", "source"],
+                "",
+                2,
+            )?;
+            run(&["query", "src", "--type", "--stdin"], "", 2)?;
+            run(&["doc", "src", "--type", "Coast"], "", 2)?;
             let batch = ["--lint-batch"];
             run(&batch, "pwd\n", 2)?;
             run(&batch, "lint main.watt --json\n", 0)?;

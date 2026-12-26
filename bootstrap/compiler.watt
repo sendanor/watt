@@ -1454,6 +1454,15 @@
   (data (i32.const 37396) "RECORD_OVERLAP: \00")
   (data (i32.const 37428) "RECORD_ALIGNMENT: \00")
   (data (i32.const 37460) "RECORD_SIZE: \00")
+  (data (i32.const 37500) "record-layout\00")
+  (data (i32.const 37520) "{\22name\22:\00")
+  (data (i32.const 37536) "},\22size\22:\00")
+  (data (i32.const 37552) ",\22alignment\22:\00")
+  (data (i32.const 37568) ",\22fields\22:[\00")
+  (data (i32.const 37584) ",\22offset\22:\00")
+  (data (i32.const 37600) ",\22readonly\22:\00")
+  (data (i32.const 37616) "true\00false\00null\00")
+  (global $layout-name (mut i32) (i32.const 0))
 
   ;; Prefix a failed source check with a semantic diagnostic.
   (func $check (param $ok i32) (param $error i32) (param $t i32)
@@ -4154,7 +4163,8 @@
     (global.set $line-start (global.get $cursor))
     (global.set $row (i32.const 1))
     (call $utf8 (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)) (i32.const 0))
-    (if (i32.and (i32.ne (global.get $report) (i32.const 0)) (i32.eqz (local.get $via)))
+    (if (i32.and (i32.or (i32.ne (global.get $report) (i32.const 0))
+          (i32.ne (global.get $layout-name) (i32.const 0))) (i32.eqz (local.get $via)))
       ;; Mirror original source addresses at +12 MiB. Both files need
       ;; their unmodified bytes for spans after the scanner decodes strings.
       (then (memory.copy (i32.add (i32.const 12582912) (global.get $cursor)) (global.get $cursor) (i32.sub (global.get $end) (global.get $cursor)))))
@@ -4162,6 +4172,11 @@
     (local.set $root (call $scan (i32.const 0)))
     (if (call $form (local.get $root) (i32.const 6100))
       (then
+        (if (global.get $layout-name)
+          (then
+            (call $select (i32.const 0))
+            (call $text (i32.const 37627))
+            (return (local.get $m))))
         (if (global.get $checking) (then (global.set $suite (i32.const 1))))
         (call $require (i32.or (global.get $suite) (global.get $harness)) (local.get $root))
         (if (i32.eqz (global.get $merging))
@@ -4176,6 +4191,10 @@
     (if (i32.eqz (local.get $via)) (then (call $merge-minimum)))
     (call $require (i32.eqz (global.get $merging)) (local.get $root))
     (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
+    (if (global.get $layout-name)
+      (then
+        (call $layout-report (local.get $root))
+        (return (local.get $m))))
     (call $semantics (local.get $root))
     (call $type-definitions (local.get $root))
     ;; Emit all entry native imports ahead of any linked definitions.
@@ -4502,6 +4521,65 @@
     (call $text (i32.const 31800))
     (call $decimal (i32.sub (i32.load (i32.sub (call $next (local.get $t)) (i32.const 16))) (i32.sub (i32.load offset=12 (global.get $source)) (i32.const 1)))))
 
+  ;; Print a declaration name and its original half-open source span.
+  (func $layout-item (param $t i32) (param $width i32) (local $name i32)
+    (local.set $name (call $first (local.get $t)))
+    (call $text (i32.const 37520))
+    (call $json-string (i32.load (local.get $name)) (call $size (local.get $name)))
+    (call $json-span (local.get $t))
+    (call $text (i32.const 37536))
+    (call $decimal (local.get $width)))
+
+  ;; Inspect only declarations in the original entry. The checked query
+  ;; separately validates bodies and imports in the normal expanded project.
+  ;; Layout offsets and sizes come from the same semantic descriptors as
+  ;; sizeof and offsetof. No code or disk output is produced.
+  (func $layout-report (param $root i32) (local $t i32) (local $name i32) (local $ptr i32)
+    (local $len i32) (local $id i32) (local $d i32) (local $f i32) (local $width i32)
+    (call $select (i32.const 0))
+    (local.set $ptr (global.get $layout-name))
+    (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 36))
+      (then (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))))
+    (local.set $len (call $len (local.get $ptr)))
+    (local.set $t (call $after-name (call $first (local.get $root))))
+    (block $found
+      (loop $more
+        (if (i32.eqz (call $kind (local.get $t)))
+          (then (call $text (i32.const 37627)) (return)))
+        (if (call $form (local.get $t) (i32.const 6040))
+          (then
+            (local.set $name (call $first (local.get $t)))
+            (if (i32.and (call $id (local.get $name))
+                (i32.eq (call $size (local.get $name)) (i32.add (local.get $len) (i32.const 1))))
+              (then (br_if $found (call $equal (local.get $ptr) (i32.add (i32.load (local.get $name)) (i32.const 1)) (local.get $len)))))))
+        (local.set $t (call $next (local.get $t)))
+        (br $more)))
+    (call $semantics (local.get $root))
+    (local.set $id (call $record (local.get $name)))
+    (local.set $d (call $desc (local.get $id)))
+    (call $layout-item (local.get $t) (i32.load offset=12 (local.get $d)))
+    (call $text (i32.const 37552))
+    (call $decimal (i32.load offset=16 (local.get $d)))
+    (call $text (i32.const 37568))
+    (local.set $f (call $members (local.get $t)))
+    (if (call $form (local.get $f) (i32.const 37300))
+      (then (local.set $f (call $next (local.get $f)))))
+    (loop $fields
+      (local.set $width (call $width (call $field-type (local.get $f))))
+      (call $layout-item (local.get $f) (local.get $width))
+      (call $text (i32.const 37552))
+      (call $decimal (local.get $width))
+      (call $text (i32.const 37584))
+      (call $decimal (call $size (local.get $f)))
+      (call $text (i32.const 37600))
+      (call $text (select (i32.const 37616) (i32.const 37621) (call $readonly (local.get $f))))
+      (call $byte (i32.const 125))
+      (local.set $f (call $next (local.get $f)))
+      (if (call $kind (local.get $f))
+        (then (call $byte (i32.const 44)) (br $fields))))
+    (call $byte (i32.const 93))
+    (call $byte (i32.const 125)))
+
   ;; Write one test record with its name, signature and source location.
   (func $report-case (param $t i32) (param $sig i32) (param $name i32) (param $id i32)
     (local $i i32) (local $a i32) (local $e i32)
@@ -4637,6 +4715,15 @@
     (call $limit (local.get $argc) (i32.const 64))
     (call $limit (i32.load (i32.const 36)) (i32.const 3584))
     (call $io (call $args (i32.const 256) (i32.const 512)))
+    (if (call $same (i32.load (i32.const 260)) (i32.const 37500))
+      (then
+        (if (i32.ne (local.get $argc) (i32.const 4)) (then (call $fail (i32.const 7500))))
+        (call $workspace)
+        (global.set $layout-name (i32.load (i32.const 268)))
+        (call $reset)
+        (drop (call $link (call $path (i32.load (i32.const 264))) (i32.const 0)))
+        (call $send (i32.const 1) (call $base (i32.const 0)) (i32.sub (call $pos) (call $base (i32.const 0))))
+        (return)))
     (block $ok
       (if (i32.eq (local.get $argc) (i32.const 5))
         (then

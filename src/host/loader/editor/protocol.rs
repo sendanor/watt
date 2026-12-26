@@ -399,6 +399,12 @@ fn snapshot(
     selector: Option<&str>,
     docs: Option<Documents<'_>>,
 ) -> Result<Value> {
+    let record = selector
+        .map(super::type_query::selector)
+        .transpose()
+        .map_err(|_| fault("invalid record selector"))?
+        .flatten();
+    let selector = selector.filter(|_| record.is_none());
     scope.text = text.as_bytes().to_vec();
     // Check accepts standalone test suites. Patch previews still require
     // a production build of the proposed source.
@@ -420,6 +426,15 @@ fn snapshot(
     (view["diagnostics"].is_array() && (selector.is_some() || view["symbols"].is_array()))
         .then_some(view)
         .ok_or(fault("incomplete source snapshot"))
+        .and_then(|view| {
+            let Some(name) = record else { return Ok(view) };
+            let layout = if super::type_query::invalid(&view) {
+                Value::Null
+            } else {
+                scope.record_layout(&name)?
+            };
+            super::type_query::report(view, layout, &name).map_err(|_| fault("unknown record"))
+        })
 }
 
 // The editor emits literal UTF-8 fragments separated by byte 1. Values
@@ -728,7 +743,7 @@ pub(super) fn serve(
                     ) {
                         Err(_) => error(scope.source_error(text, "invalid selector")),
                         Ok(mut view) if op == 8 => {
-                            if selector.is_none() {
+                            if selector.is_none() || view.get("type").is_some() {
                                 view["file"] = json!(uri);
                             }
                             // The disk path is an internal lookup key. The editor

@@ -3837,6 +3837,53 @@ test("query validates standalone test suites in their check mode", async () => {
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
+test("record queries use the current source revision and compiler layout", async () => {
+  const owner = "record-query";
+  const path = "coast.watt";
+  const source = `(module
+  ;; 12° 🛶
+  (record $Coast (size 512) (field $bores (readonly i64) offset=472))
+  (func (export "size") (result i32) (sizeof $Coast)))
+`;
+  const { revision } = await post({ action: "write_source", path, source, revision: 0 }, owner);
+  const before = await snapshot(env.DB, owner);
+  const query = stdin => post({
+    action: "shell", raw: "query coast.watt --type Coast --root .", revision, current: path,
+    ...(stdin === undefined ? {} : { dirty: true, stdin }),
+  }, owner);
+  for (const [offset, input] of [[472, undefined], [480, source.replace("472", "480")]]) {
+    const result = await query(input);
+    assert.equal(result.passed, true, result.error);
+    const report = JSON.parse(result.output);
+    assert.equal(report.revision, await digest(input ?? source));
+    assert.deepEqual(report.diagnostics, []);
+    assert.deepEqual(
+      [report.type.size, report.type.alignment, report.type.fields[0].offset, report.type.fields[0].readonly],
+      [512, 8, offset, true],
+    );
+    const bytes = Buffer.from(input ?? source);
+    const { start, end } = report.type.fields[0].span;
+    assert.equal(bytes.subarray(start, end).toString(), `(field $bores (readonly i64) offset=${offset})`);
+  }
+  const rejected = await query(source.replace("472", "473"));
+  assert.equal(rejected.passed, true, rejected.error);
+  assert.equal(JSON.parse(rejected.output).type, null);
+  assert.equal(JSON.parse(rejected.output).diagnostics[0].code, "INVALID_SOURCE");
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+
+  const uri = "untitled:coast.watt";
+  const requests = [
+    { method: "textDocument/didOpen", params: { textDocument: { uri, version: 1, text: source } } },
+    { method: "watt/query", id: 1, params: { textDocument: { uri }, select: '(type "Coast")' } },
+  ];
+  const lsp = await post({ action: "shell", raw: "lsp", stdin: requests.map(lspFrame).join(""), revision }, owner);
+  assert.equal(lsp.passed, true, lsp.error);
+  const report = lspReplies(lsp).find(message => message.id === 1).result;
+  assert.equal(report.file, uri);
+  assert.equal(report.type.fields[0].offset, 472);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("external doc reports retain declarations on implementation type mismatch", async () => {
   const owner = "external-doc-json-type-error";
   const path = "src/main.watt";

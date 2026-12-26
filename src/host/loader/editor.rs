@@ -1,5 +1,6 @@
 //! Execute an editor with no WASI, filesystem or loader imports.
 use super::{source_record, Disk, Workspace};
+use crate::host::type_query;
 use anyhow::{ensure, Result};
 use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Store, StoreLimits};
 mod bridge;
@@ -71,6 +72,10 @@ impl Scope {
         }
         crate::compiler::validate(child.disk.get("out.wasm")?)?;
         Ok(String::new())
+    }
+
+    fn record_layout(&mut self, name: &str) -> Result<serde_json::Value> {
+        crate::host::record_layout(Some(&self.compiler), &self.text, name)
     }
 
     fn invoke(&mut self, verb: &str, extra: &[&str], patch: Option<&[u8]>) -> Result<Vec<u8>> {

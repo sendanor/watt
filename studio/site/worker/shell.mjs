@@ -663,6 +663,8 @@ export async function shell(env, owner, body, modules) {
               : saved ? { [path]: files[path] } : {};
             if (args[1] === "inspect" || args[1] === "inspect2") {
               const [, , , , stream, ...flags] = args;
+              const typeIndex = flags.indexOf("--type");
+              const recordName = typeIndex < 0 ? null : flags.splice(typeIndex, 2)[1];
               if (stream) sources[path] = input;
               requireInput(Object.hasOwn(sources, path), "Source not found.");
               // A new buffer has no workspace, even under an existing root.
@@ -704,6 +706,15 @@ export async function shell(env, owner, body, modules) {
                 return { revision, output: stdout + stderr, passed: false };
               }
               run = tool(modules, toolset, "source", report, sources, []);
+              if (recordName !== null) {
+                const { revision, file, diagnostics } = JSON.parse(run.output);
+                const invalid = diagnostics.some(item => item.code === "INVALID_SOURCE");
+                const layout = invalid ? null : JSON.parse(tool(modules, toolset, "compiler",
+                  ["compiler.wasm", "record-layout", "input.watt", recordName],
+                  { "input.watt": sources[path] }, []).output);
+                requireInput(invalid || (layout && typeof layout === "object"), `Unknown record ${recordName}.`);
+                run.output = JSON.stringify({ revision, file, diagnostics, type: layout }) + "\n";
+              }
             } else {
               run = tool(modules, toolset, "source", args, sources, [], [], input);
             }

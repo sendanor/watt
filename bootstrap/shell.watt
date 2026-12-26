@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Reserve 27800..29999 for help before the child argument vector.
-  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  lint [FILE] [--root DIR] [--external FILE] [--style] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--unfused] [--json]\0a  patch SOURCE PATCH.json [--write] [--json]\0a  tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]\0a  lsp\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  lint [FILE] [--root DIR] [--external FILE] [--style] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--type NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--unfused] [--json]\0a  patch SOURCE PATCH.json [--write] [--json]\0a  tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]\0a  lsp\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -626,7 +626,7 @@
     "disk create\00 [--dir] DEST [SOURCE...]\0a\0aPack files by basename into a new disk image or a directory with --dir.\0a\0aExample\0a  watt disk create demo.wdisk main.watt\0a\00"
     "disk put\00 [DISK] DEST SOURCE [--dry-run] [--revision SHA256]\0a\0aCopy a saved workspace file into the current or named disk.\0a\00"
     "disk snapshot\00 [DISK]\0a\0aPrint the disk revision and saved WAT and WATT sources as JSON.\0a\00"
-    "query\00 [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --format source for the original bytes. --stdin reads a draft until EOF.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
+    "query\00 [FILE] [--stdin] [--root DIR] [--symbol NAME] [--type NAME] [--select EXPR] [--format json|source]\0a\0aInspect symbols, tests and constants. Use --type NAME for record layout and source spans. Use --format source for the original bytes. --stdin reads a draft until EOF.\0a\0aExample\0a  watt query main.watt --symbol square\0a  watt query offset.watt --select '(select (export \22add\22) (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'\0a\00"
     "review\00 [FILE] [--root DIR]\0a  watt review --architecture FILE FILE... --json [--approve REVISION] [--mcp-port PORT]\0a\0aPreview selected files before approving a local MCP review.\0aInspect tests, contracts, benchmarks and dependencies as JSON. No imports are opened.\0a\0aExample\0a  watt review main.watt\0a\00"
     "patch\00 SOURCE PATCH.json [--write] [--json]\0a\0aPreview a checked field edit. Only --write saves the source. Use query to get the revision and field IDs.\0a\00"
     "tool\00 PROGRAM.wasm SOURCE [--write] [--json]\0a\0aPreview changes from a sandboxed editor. Only --write updates the source.\0a\00"
@@ -1013,6 +1013,7 @@
   (data (i32.const 18480) "--style\00tasks\00")
   (data (i32.const 18450) "--unfused\00")
   (data (i32.const 18440) "--strict\00")
+  (data (i32.const 18652) "--type\00")
   (data (i32.const 18690) "markdown\00")
 
   (data (i32.const 18910) "patch\00tool\00lsp\00")
@@ -1200,6 +1201,10 @@
                 (then
                   (if (i32.eqz (local.get $validate)) (then (call $usage)))
                   (local.set $bit (i32.const 16))))
+              (if (call $same (local.get $arg) (i32.const 18652))
+                (then
+                  (if (i32.eqz (local.get $query)) (then (call $usage)))
+                  (local.set $bit (i32.const 32))))
               (if (local.get $bit)
                 (then
                   (if (i32.and (local.get $doc) (i32.ne (i32.and (local.get $bit) (i32.const 14)) (i32.const 0)))
@@ -1210,6 +1215,13 @@
                   (local.set $format (i32.or (local.get $format) (local.get $bit)))
                   (local.set $args (i32.add (local.get $args) (i32.const 4)))
                   (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+                  (if (i32.eq (local.get $bit) (i32.const 32))
+                    (then
+                      (local.set $arg (i32.load (local.get $args)))
+                      (if (i32.or (i32.eqz (i32.load8_u (local.get $arg)))
+                          (i32.or (i32.eq (i32.load8_u (local.get $arg)) (i32.const 45))
+                            (i32.eq (i32.load16_u (local.get $arg)) (i32.const 36))))
+                        (then (call $usage)))))
                   (if (i32.eq (local.get $bit) (i32.const 1))
                     (then
                       (local.set $report (call $same (i32.load (local.get $args)) (i32.const 18545)))
@@ -1237,6 +1249,12 @@
           (local.set $args (i32.add (local.get $args) (i32.const 4)))
           (local.set $count (i32.sub (local.get $count) (i32.const 1)))
           (br $more))))
+    (if (i32.and (local.get $format) (i32.const 32))
+      (then
+        (if (i32.or (i32.or (local.get $flags) (local.get $raw))
+            (i32.or (i32.and (local.get $format) (i32.const 30))
+              (i32.and (i32.and (local.get $format) (i32.const 1)) (i32.eqz (local.get $report)))))
+          (then (call $usage)))))
     (if (i32.eqz (local.get $file)) (then (local.set $file (global.get $current))))
     (i32.store (i32.const 18408) (local.get $file))
     (if (local.get $doc-format)
