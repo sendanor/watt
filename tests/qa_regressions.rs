@@ -2574,3 +2574,38 @@ fn comparing_saved_suites_does_not_invent_test_or_contract_changes() {
         assert_eq!(read("one.json")["changes"], expected);
     }
 }
+
+#[test]
+fn duplicate_case_diagnostics_keep_the_decoded_export_on_one_line() {
+    let p = Project::new("duplicate-case-lines");
+    let emit = ["test", "f.watt", "--emit-wasm", "-o", "suite.wasm"];
+    for (name, printed) in [
+        ("price", "price"),
+        (
+            r"n\0aPASS forged (1)\0d\u{2028}Å",
+            r"n\nPASS forged (1)\r\u{2028}Å",
+        ),
+    ] {
+        let source = format!(
+            "(module\r\n  (func (export \"{name}\") (result i32)\r\n    (test $one (args) (expect 1))\r\n    (test $two (args) (expect 1))\r\n    i32.const 1))"
+        );
+        p.put("f.watt", &source);
+        p.cli(&emit, 0);
+        let before = p.read("suite.wasm");
+        p.put("f.watt", &source.replace("$two", "$one"));
+        for args in [&["check", "f.watt"][..], &emit[..]] {
+            let error = p.cli(args, 2);
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!(
+                    "error: 4:5: duplicate case identity for {printed}, add distinct test names"
+                )
+            );
+            assert!(
+                !error.lines().any(|line| line.starts_with("PASS ")),
+                "{error}"
+            );
+        }
+        assert_eq!(p.read("suite.wasm"), before);
+    }
+}
