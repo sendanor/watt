@@ -1,8 +1,25 @@
-# Develop WATT inside WATTLE
+# Develop the WATT toolchain
 
 [WATTLE](../bootstrap/mvp2.md) is the WATT Light Environment. You can run it locally or use it through WATT Studio.
 
 Use a private compiler for one command, keep a reviewed toolset in your Studio profile, or give an agent its own development disk. Start with a small observable change. In `compiler.watt`, change the diagnostic string `compiler: invalid or unsupported source near byte` to a shorter string such as `my compiler: error at byte`. Keep the terminator and the surrounding memory layout. Save a separate `bad.watt` containing `(broken)` to check which compiler ran.
+
+## Run native development checks
+
+Use `scripts/dev-watt.sh build` and `scripts/dev-watt.sh test` for repeated
+native work in each Git worktree. The launcher shares a private local
+artifact cache across worktrees. Source tests execute again on artifact
+hits.
+
+```sh
+cargo build --locked
+scripts/dev-watt.sh test examples/types/records.watt
+scripts/dev-watt.sh --fresh test examples/types/records.watt
+```
+
+Use the fresh form for acceptance and measurements. Follow the
+[development cache settings](cli.md#use-caches-during-development) when
+using a separate Cargo target directory or overriding the cache location.
 
 ## Try one compiler
 

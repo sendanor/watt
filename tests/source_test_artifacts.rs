@@ -238,7 +238,7 @@ fn development_launcher_keeps_cache_settings_private_and_can_run_fresh() {
             .env_remove("WATT_TEST_CACHE_DIR");
         cmd
     };
-    let default = cache_home.0.join("watt-dev");
+    let default = cache_home.0.join("watt");
     let (fresh, err) = result(
         invoke()
             .args(["--fresh", "test", "my source.watt"])
@@ -251,6 +251,19 @@ fn development_launcher_keeps_cache_settings_private_and_can_run_fresh() {
     assert!(err.is_empty());
     assert_eq!(fresh, "\n\ntest\nmy source.watt\n");
     assert!(!default.exists());
+
+    for flag in ["--no-cache", "--coverage", "--report"] {
+        let (bypass, err) = result(
+            invoke()
+                .args(["test", "my source.watt", flag])
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert!(err.is_empty());
+        assert_eq!(bypass, "\n\ntest\nmy source.watt\n");
+        assert!(!default.exists());
+    }
 
     let (regular, err) = result(
         invoke().args(["build", "my source.watt"]).output().unwrap(),
@@ -277,4 +290,41 @@ fn development_launcher_keeps_cache_settings_private_and_can_run_fresh() {
         override_value,
         format!("{}\n\ntest\nmy source.watt\n", project.0.display())
     );
+    fs::set_permissions(&cache_home.0, fs::Permissions::from_mode(0o777)).unwrap();
+    let (unsafe_parent, err) = result(
+        invoke().args(["test", "my source.watt"]).output().unwrap(),
+        0,
+    );
+    assert_eq!(unsafe_parent, "\n\ntest\nmy source.watt\n");
+    assert!(err.contains("not private"));
+    fs::set_permissions(&cache_home.0, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::set_permissions(&default, fs::Permissions::from_mode(0o755)).unwrap();
+    let (unsafe_directory, err) = result(
+        invoke()
+            .args(["test", "my source.watt"])
+            .env("WATT_BUILD_CACHE_DIR", &project.0)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        unsafe_directory,
+        format!("{}\n\ntest\nmy source.watt\n", project.0.display())
+    );
+    assert!(err.contains("not private"));
+    assert_eq!(
+        default.metadata().unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let linked = cache_home.0.join("private-target");
+    fs::rename(&default, &linked).unwrap();
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&linked, &default).unwrap();
+    let (unsafe_link, err) = result(
+        invoke().args(["build", "my source.watt"]).output().unwrap(),
+        0,
+    );
+    assert_eq!(unsafe_link, "\n\nbuild\nmy source.watt\n");
+    assert!(err.contains("not private"));
 }
