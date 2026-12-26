@@ -150,15 +150,70 @@ fn source_label(root: &Path, file: &str) -> String {
     }
 }
 
+// C3 sees the expanded files on its private disk. Keep just their origin
+// tables and line starts from that same read, keyed by the guest path.
+#[derive(Default)]
+pub(crate) struct ProfileSources {
+    root: PathBuf,
+    files: BTreeMap<String, ExpandedFile>,
+}
+
+struct ExpandedFile {
+    raw: Vec<usize>,
+    expanded: Vec<usize>,
+    expansion: crate::source::expand::Expansion,
+}
+
+impl ProfileSources {
+    pub(crate) fn record(
+        &mut self,
+        name: &str,
+        raw: &str,
+        mut expansion: crate::source::expand::Expansion,
+    ) -> Vec<u8> {
+        let text = std::mem::take(&mut expansion.text);
+        if !expansion.origins.is_empty() {
+            self.files.insert(
+                name.into(),
+                ExpandedFile {
+                    raw: crate::source::line_starts(raw),
+                    expanded: crate::source::line_starts(&text),
+                    expansion,
+                },
+            );
+        }
+        text.into_bytes()
+    }
+
+    fn location(&self, file: &str, line: usize, column: usize) -> Result<(String, usize, usize)> {
+        let label = source_label(&self.root, file);
+        let Some(map) = self.files.get(file) else {
+            return Ok((label, line, column));
+        };
+        // Guest lines and byte columns are one-based. Convert to bytes
+        // before accounting for calls whose replacement changed length.
+        ensure!(
+            line > 0 && line <= map.expanded.len() && column > 0,
+            "invalid mapped source position"
+        );
+        let pos = map.expanded[line - 1] + (column - 1);
+        let original = map.expansion.original(pos);
+        let line = map.raw.partition_point(|&start| start <= original);
+        Ok((label, line, original - map.raw[line - 1] + 1))
+    }
+}
+
 pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
-    let (bytes, map, root) = if binary(path) {
+    let (bytes, map, sources) = if binary(path) {
         (read(path)?, None, None)
     } else {
-        let (bytes, map) = compiler::mapped(path, &o.root)?;
-        (bytes, map, Some(source_root(&o.root)?))
+        let mut files = ProfileSources::default();
+        let (bytes, map) = compiler::mapped(path, &o.root, &mut files)?;
+        files.root = source_root(&o.root)?;
+        (bytes, map, Some(files))
     };
     // Only C0 has a native location table. Typed sources carry the WATT
     // map, while standalone binaries use instruction offsets.
@@ -169,7 +224,7 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
             n,
             if o.json { "json" } else { "text" },
             o.pprof.is_some(),
-            root.as_deref(),
+            sources.as_ref(),
             !o.no_sampling,
         )?;
         if let Some(file) = &o.pprof {
@@ -183,9 +238,9 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     };
     let prefix = crate::source::coverage::probe_prefix(&bytes)?;
     let (copy, mut sites) = map.instrument(&bytes, &prefix)?;
-    if let Some(root) = root {
+    if let Some(sources) = sources {
         for site in &mut sites {
-            site.file = source_label(&root, &site.file);
+            site.file = source_label(&sources.root, &site.file);
         }
     }
     let policy = Policy::read()?;
@@ -284,7 +339,7 @@ pub(crate) fn profile_guest(
     n: u32,
     format: &str,
     pprof: bool,
-    root: Option<&Path>,
+    sources: Option<&ProfileSources>,
     sample: bool,
 ) -> Result<GuestProfile> {
     let policy = Policy::read()?;
@@ -298,7 +353,7 @@ pub(crate) fn profile_guest(
     let module = Module::from_binary(&engine, &code)?;
     let mut locations = BTreeMap::new();
     let mut bytes = bytes;
-    if let Some(root) = root {
+    if let Some(sources) = sources {
         ensure!(bytes.len() <= 2097152, "mapped module too large");
         let mut store = host::store(&engine)?;
         store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
@@ -320,7 +375,7 @@ pub(crate) fn profile_guest(
             let label = std::str::from_utf8(&data[file + 4..file + 4 + word(file)])?;
             locations.insert(
                 word(at),
-                (source_label(root, label), word(at + 8), word(at + 12)),
+                sources.location(label, word(at + 8), word(at + 12))?,
             );
         }
     }

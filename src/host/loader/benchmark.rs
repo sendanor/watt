@@ -250,7 +250,7 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         count.parse()?,
         format,
         profile.is_some(),
-        mapped.then_some(std::path::Path::new("")),
+        mapped.then_some(&Default::default()),
         sampling.is_empty(),
     )?;
     // The shell publishes its disk only on success. Stage both artifacts

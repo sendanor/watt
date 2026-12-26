@@ -244,6 +244,8 @@ go tool pprof -top -sample_index=growth -unit=bytes counts.pb
 
 Look for four instructions and 65,536 bytes of growth in `wasm-function[0]`. The name identifies a function index in the original binary. Use `-lines` to see the file and row. For a binary without source information, the profile uses `module.wasm` as a generic label and zero for unknown line and column numbers. Compare the SHA-256 comment with `wasm_sha256` in the JSON report to identify the exact program.
 
+When the native CLI profiles typed source with macros, it translates the guest locations back to the original files before producing JSON, text and pprof output. Each source import uses its own expansion map. Instructions in a shared helper use the same representative call as `expand --json`.
+
 ### Guest source map
 
 The guest compiler command `mapped SOURCE -o COPY.wasm` appends one `watt.map.v1` custom section after the normal build. The mapping is temporary. Hosts pass only the original prefix to the execution engine, the digest and the counter rewriter. Raw binary inputs bypass map extraction.

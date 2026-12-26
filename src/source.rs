@@ -123,6 +123,16 @@ pub(crate) fn newline_at(bytes: &[u8], index: usize) -> bool {
     bytes[index] == b'\n' || (bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
 }
 
+pub(crate) fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            text.match_indices(['\r', '\n'])
+                .filter(|&(at, _)| newline_at(text.as_bytes(), at))
+                .map(|(at, _)| at + 1),
+        )
+        .collect()
+}
+
 pub(crate) fn line_prefix(text: &str, at: usize) -> (usize, &str) {
     let mut line = 0;
     let mut start = 0;

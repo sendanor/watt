@@ -46,12 +46,7 @@ impl Locations {
         let mut buf = wast::parser::ParseBuffer::new(input)?;
         buf.track_instr_spans(true);
         let wat = wast::parser::parse::<wast::Wat>(&buf)?;
-        let mut starts = vec![0];
-        starts.extend(
-            raw.match_indices(['\r', '\n'])
-                .filter(|&(at, _)| crate::source::newline_at(raw.as_bytes(), at))
-                .map(|(at, _)| at + 1),
-        );
+        let starts = crate::source::line_starts(raw);
         let mut index = start;
         let wast::Wat::Module(wast::core::Module {
             kind: ModuleKind::Text(fields),

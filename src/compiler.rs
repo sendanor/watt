@@ -160,7 +160,11 @@ fn instrument_native(
 
 // Retain origins only when profiling. Keep the ordinary linker and the
 // uninstrumented bytes as the reference used to check the measured run.
-pub fn mapped(entry: &Path, root: &Path) -> Result<(Vec<u8>, Option<crate::measure::Locations>)> {
+pub fn mapped(
+    entry: &Path,
+    root: &Path,
+    files: &mut crate::measure::ProfileSources,
+) -> Result<(Vec<u8>, Option<crate::measure::Locations>)> {
     let entry = entry.canonicalize()?;
     let root = root.canonicalize()?;
     ensure!(entry.starts_with(&root), "entry outside workspace");
@@ -173,7 +177,7 @@ pub fn mapped(entry: &Path, root: &Path) -> Result<(Vec<u8>, Option<crate::measu
     let (_, bytes) = match linker.compile(&entry, true, None) {
         Err(err) if err.is::<source::Typed>() => {
             // The guest emits its own map in a private custom section.
-            let (disk, name, _) = typed_disk(&entry, &linker.root, None, None)?;
+            let (disk, name, _) = typed_disk(&entry, &linker.root, None, None, Some(files))?;
             let build = crate::host::typed(disk, name, crate::host::TypedCommand::Mapped)?;
             return Ok((build.wasm, None));
         }
@@ -278,6 +282,7 @@ impl SourceSnapshot {
             &self.entry,
             &self.root,
             Some((&self.raw, &self.expansion)),
+            None,
             None,
         )
         .map_err(|error| self.typed_error(error))?;
@@ -459,7 +464,7 @@ fn typed(
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    let (disk, name, tests) = typed_disk(entry, root, Some(prepared), buffers)?;
+    let (disk, name, tests) = typed_disk(entry, root, Some(prepared), buffers, None)?;
     let revision = if track_coverage {
         let mut hash = Sha256::new_with_prefix(b"guest");
         for path in disk.file_names() {
@@ -504,6 +509,7 @@ fn typed_disk<'a>(
     root: &Path,
     prepared: Option<(&str, &source::expand::Expansion)>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
+    mut profile: Option<&mut crate::measure::ProfileSources>,
 ) -> Result<(crate::disk::Disk, &'a str, bool)> {
     let mut disk = crate::disk::Disk::new(Path::new(""))?;
     let mut pending: Vec<(PathBuf, Option<ImportSite>)> = vec![(entry.to_path_buf(), None)];
@@ -557,7 +563,10 @@ fn typed_disk<'a>(
             pending.push((dep, Some(edge)));
         }
         let bytes = match lowered {
-            Some(expanded) => expanded.text.into_bytes(),
+            Some(expanded) => match profile.as_deref_mut() {
+                Some(files) => files.record(name, &raw, expanded),
+                None => expanded.text.into_bytes(),
+            },
             None => expanded.text.as_bytes().to_vec(),
         };
         disk.insert(name, bytes)?;

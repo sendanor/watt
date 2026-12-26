@@ -6,7 +6,7 @@ mod pprof;
 mod probes;
 mod profile;
 pub use probes::Locations;
-pub(crate) use profile::profile_guest;
+pub(crate) use profile::{profile_guest, ProfileSources};
 
 use crate::{binary, compiler, destination, host, read, source::spec, write};
 use anyhow::{bail, ensure, Context, Result};

@@ -845,6 +845,48 @@ fn typed_profile_points_to_the_original_macro_call_and_argument() {
 }
 
 #[test]
+fn typed_profile_resolves_each_import_before_adding_the_root_to_its_path() {
+    let p = Project::new("linked-profile-macro");
+    let body = r#"  (func (export "score") (result i32) (; π🌍 ;) (i32.add ($a) (i32.const 5))))"#;
+    let library =
+        format!("(module (distinct $Token i32)\r  (macro $a (result i32) (i32.const 3))\r\n{body}");
+    p.put("src/lib.watt", &library);
+    let main = r#"  (func (export "main") (result i32) (i32.add ($longer) (call $score))))"#;
+    let entry = format!(
+        "(module\n  (import-source \"lib.watt\" \"score\" (func $score (result i32)))\n  (macro $longer (result i32) (i32.const 4))\n{main}"
+    );
+    p.put("src/entry.watt", &entry);
+    let report = json_run(
+        &p,
+        &[
+            "profile",
+            "src/entry.watt",
+            "--root",
+            "src",
+            "--no-sampling",
+            "--pprof",
+            "linked.pb",
+        ],
+    );
+    assert_eq!(report["results"], json!([12]));
+    let sites = report["sites"].as_array().unwrap();
+    for (file, line, text, call, next) in [
+        ("src/lib.watt", 3, body, "$a", "i32.const"),
+        ("src/entry.watt", 4, main, "$longer", "call"),
+    ] {
+        let mut positions = Vec::new();
+        for site in sites.iter().filter(|s| s["file"] == file) {
+            assert_eq!(site["line"], line, "{site}");
+            positions.push(site["column"].as_u64().unwrap() as usize);
+        }
+        let col = |op| text.find(op).unwrap() + 1;
+        positions.sort_unstable();
+        assert_eq!(positions, [col("i32.add"), col(call), col(call), col(next)]);
+    }
+    check_pprof(&p.read("linked.pb"), &report);
+}
+
+#[test]
 fn typed_and_binary_profiles_share_watt_counters() {
     let p = project("typed-profile");
     p.put(
