@@ -52,6 +52,7 @@
   (data (i32.const 4740) " near byte \00")
   (data (i32.const 4940) "compiler: unknown function \00")
   (data (i32.const 4970) "compiler: unknown global \00")
+  (data (i32.const 38224) "compiler: invalid string escape near byte \00")
   (data (i32.const 38300) "compiler: source unavailable: \00")
   (data (i32.const 4592) "compiler: no exported tests\0a\00")
   (data (i32.const 4720) "unknown operator\0a\00")
@@ -453,13 +454,23 @@
             (br_if $comment (local.get $n)))
           (br $more)))))
 
-  ;; Decode one hexadecimal digit in either case. Use the current input
-  ;; cursor when the scanner has not yet finished building a token.
+  ;; During escape decoding, the scanner has already consumed the bad byte.
+  ;; Restore its location before reporting it and any entry import location.
+  (func $require-escape (param $ok i32)
+    (if (i32.eqz (local.get $ok))
+      (then
+        (global.set $cursor (i32.sub (global.get $cursor) (i32.const 1)))
+        (call $reject (i32.const 0) (i32.const 38224)))))
+
+  ;; Decode a hex digit from a token, or from the scanner when no token exists.
   (func $hex (param $c i32) (param $t i32) (result i32)
     (local.set $c (i32.sub (local.get $c) (i32.const 48)))
     (if (i32.lt_u (local.get $c) (i32.const 10)) (then (return (local.get $c))))
     (local.set $c (i32.sub (i32.or (local.get $c) (i32.const 32)) (i32.const 39)))
-    (call $require (i32.lt_u (i32.sub (local.get $c) (i32.const 10)) (i32.const 6)) (local.get $t))
+    (if (i32.ge_u (i32.sub (local.get $c) (i32.const 10)) (i32.const 6))
+      (then
+        (if (local.get $t) (then (call $bad (local.get $t)))
+          (else (call $require-escape (i32.const 0))))))
     local.get $c)
 
   ;; Text and names require UTF-8. Escaped bytes in data segments may
@@ -497,21 +508,21 @@
     (call $require (i32.eqz (call $range (local.get $cp) (i32.const 0xd800) (i32.const 0xdfff))) (local.get $t)))
 
   ;; A Unicode escape always occupies more source bytes than its encoding.
-  (func $unicode (param $p i32) (param $t i32) (result i32)
+  (func $unicode (param $p i32) (result i32)
     (local $cp i32) (local $c i32) (local $digit i32) (local $n i32) (local $i i32)
     (call $advance)
-    (call $require (i32.eq (call $take) (i32.const 123)) (local.get $t))
+    (call $require-escape (i32.eq (call $take) (i32.const 123)))
     (block $done
       (loop $hexes
         (local.set $c (call $take))
         (br_if $done (i32.eq (local.get $c) (i32.const 125)))
         (if (i32.eq (local.get $c) (i32.const 95))
-          (then (call $require (local.get $digit) (local.get $t)) (local.set $digit (i32.const 0)) (br $hexes)))
+          (then (call $require-escape (local.get $digit)) (local.set $digit (i32.const 0)) (br $hexes)))
         (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 4)) (call $hex (local.get $c) (i32.const 0))))
-        (call $require (i32.le_u (local.get $cp) (i32.const 0x10ffff)) (local.get $t))
+        (call $require-escape (i32.le_u (local.get $cp) (i32.const 0x10ffff)))
         (local.set $digit (i32.const 1)) (br $hexes)))
-    (call $require (local.get $digit) (local.get $t))
-    (call $scalar (local.get $cp) (local.get $t))
+    (call $require-escape (local.get $digit))
+    (call $require-escape (i32.eqz (call $range (local.get $cp) (i32.const 0xd800) (i32.const 0xdfff))))
     (if (i32.lt_u (local.get $cp) (i32.const 128))
       (then (i32.store8 (local.get $p) (local.get $cp)) (return (i32.const 1))))
     (local.set $n (i32.add (i32.const 1) (i32.add (i32.ge_u (local.get $cp) (i32.const 2048))
@@ -684,7 +695,7 @@
           (if (i32.eq (call $peek) (i32.const 117))
             (then
               (local.set $n (i32.add (local.get $n)
-                  (call $unicode (i32.add (local.get $p) (local.get $n)) (i32.const 0))))
+                  (call $unicode (i32.add (local.get $p) (local.get $n)))))
               (br $string)))
           (local.set $c (call $escape))))
       (i32.store8 (i32.add (local.get $p) (local.get $n)) (local.get $c))
