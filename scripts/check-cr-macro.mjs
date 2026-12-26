@@ -116,6 +116,31 @@ try {
     assert.match(run(["expand", "wrong.watt", "--json", ...flags], undefined, 2), /unknown pipeline stage/)
   }
 
+  // Resolve the entry call and both forward calls after decoding the IDs.
+  // The earlier case-sensitive decoy would yield 42 instead of 16.
+  writeFileSync(join(dir, "forward.watt"), [
+    "(module ;; λ",
+    '  (macro $"n\\65t" (result i32) (i32.sub ($price) ($"f\\65e")))',
+    "  (macro $Price (result i32) (i32.const 45))",
+    '  (macro $"price" (result i32) (i32.const 19))',
+    "  (macro $fee (result i32) (i32.const 3))",
+    '  (func (export "probe") (result i32) ($"net")))',
+  ].join("\r\n"))
+  files.push("forward.watt", "duplicate.watt")
+  commands.push("expand forward.watt --json")
+  native.push(JSON.parse(run(["expand", "forward.watt", "--json"])))
+  run(["build", "forward.watt", "-o", "forward.wasm"])
+  const forward = new WebAssembly.Module(readFileSync(join(dir, "forward.wasm")))
+  assert.equal(new WebAssembly.Instance(forward).exports.probe(), 16)
+
+  writeFileSync(join(dir, "duplicate.watt"), [
+    "(module",
+    "  (macro $net (result i32) (i32.const 1))",
+    '  (macro $"n\\65t" (result i32) (i32.const 2))',
+    '  (func (export "probe") (result i32) ($net)))',
+  ].join("\r\n"))
+  assert.match(run(["expand", "duplicate.watt", "--json"], undefined, 2), /duplicate macro/)
+
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   run(["disk", "create", "qa.disk", ...modules, ...files])
   const disk = join(dir, "qa.disk")
@@ -127,6 +152,8 @@ try {
     "expand", missing, "--json"], undefined, 2), /unknown function/)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", "wrong.watt", "--json"], undefined, 2), /Invalid i32 pipeline/)
+  assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
+    "expand", "duplicate.watt", "--json"], undefined, 2), /unique private macro/)
   assert.deepEqual(readFileSync(disk), before)
   console.log("Macro locations, private helpers and pipeline stage bindings verified.")
 } finally {
