@@ -132,6 +132,39 @@ fn separate_harness_roundtrips_and_runs_two_implementations() {
 }
 
 #[test]
+fn standalone_benchmark_root_must_be_a_directory() {
+    let p = project("bench-directory-root");
+    let emit = |root, status| {
+        p.cli(
+            &[
+                "bench",
+                "suite.watt",
+                "--root",
+                root,
+                "--emit-wasm",
+                "-o",
+                "harness.wasm",
+            ],
+            status,
+        )
+    };
+    emit(".", 0);
+    let harness = p.read("harness.wasm");
+    // A regular file starts with its own path but cannot be a source root.
+    p.put("harness.wasm", "prior");
+    emit("suite.watt", 2);
+    assert_eq!(p.read("harness.wasm"), b"prior");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("suite.watt", p.0.join("alias")).unwrap();
+        emit("alias", 2);
+        assert_eq!(p.read("harness.wasm"), b"prior");
+    }
+    emit(".", 0);
+    assert_eq!(p.read("harness.wasm"), harness);
+}
+
+#[test]
 fn benchmark_root_confines_source_suites() {
     let p = Project::new("bench-source-root");
     p.put("src/square.watt", SQUARE);
