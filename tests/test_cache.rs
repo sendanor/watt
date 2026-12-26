@@ -42,6 +42,40 @@ fn entries(store: &Project) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cache_path_that_cannot_open_an_entry_runs_the_suite_fresh() {
+    const BASE_BYTES: usize = 4041;
+    let project = Project::new("long-cache-path-suite");
+    let store = Project::new("long-cache-path-store");
+    wasm(&project, "suite.wasm", SUITE);
+    wasm(&project, "target.wasm", TARGET);
+
+    // On Linux the namespace and lock still fit in PATH_MAX, but the
+    // 64-digit entry name makes the full path exceed it.
+    let mut base = store.0.canonicalize().unwrap();
+    while base.as_os_str().len() < BASE_BYTES - 1 {
+        let remaining = BASE_BYTES - base.as_os_str().len() - 1;
+        base.push("x".repeat(remaining.min(128)));
+        fs::create_dir(&base).unwrap();
+    }
+    let output = expect(
+        test(&project, &store)
+            .env("WATT_TEST_CACHE_DIR", &base)
+            .env_remove("WATT_TEST_FUEL")
+            .output()
+            .unwrap(),
+        0,
+        "test cache: bypass",
+    );
+    assert_eq!(output, b"PASS test_zulu (1)\nPASS test_alpha (1)\n");
+    let files: Vec<_> = fs::read_dir(base.join("watt-test-v1"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["lock"]);
+}
+
 #[test]
 fn reused_addition_suite_tracks_only_the_replaced_target() {
     let project = Project::new("reuse-addition-suite");

@@ -20,6 +20,28 @@ impl Drop for Workspace {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn discard_preserves_a_directory_at_the_entry_path() -> Result<()> {
+    let store = Workspace::new()?;
+    let cache = Cache::open(&store.0, &store.0.join("project"), 4096, DIRECTORY)?;
+    let entry = store
+        .0
+        .join(DIRECTORY)
+        .join(format!("{}.entry", "00".repeat(32)));
+    std::fs::create_dir(&entry)?;
+    let marker = entry.join("keep");
+    std::fs::write(&marker, b"preserve me")?;
+
+    let error = cache.discard(&[0; 32]).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::IsADirectory
+    );
+    assert_eq!(std::fs::read(marker)?, b"preserve me");
+    Ok(())
+}
+
 #[test]
 fn verification_discards_a_passing_record_if_the_fresh_test_fails() -> Result<()> {
     let store = Workspace::new()?;

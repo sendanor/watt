@@ -1,7 +1,7 @@
 mod common;
 use common::Project;
 use std::fs::{self, File, FileTimes};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const ENTRY: &str = r#"(module
@@ -52,6 +52,15 @@ fn count(store: &Path) -> usize {
                 .is_some_and(|ext| ext == "entry")
         })
         .count()
+}
+
+fn artifact_record(store: &Project) -> PathBuf {
+    let namespace = store.0.join("watt-build-v1");
+    fs::read_dir(namespace)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
+        .unwrap()
 }
 
 #[test]
@@ -166,12 +175,7 @@ fn a_malformed_bundle_is_rebuilt_and_cannot_replace_the_production_module() {
     project.put("main.watt", ENTRY);
     project.put("lib/number.watt", LEAF);
     let pass = test(&project, &store, &[], 0).0;
-    let namespace = store.0.join("watt-build-v1");
-    let record = fs::read_dir(namespace)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
-        .unwrap();
+    let record = artifact_record(&store);
     let correct = fs::read(&record).unwrap();
     let malformed = u64::MAX.to_le_bytes();
     let mut blob = correct[..32].to_vec();
@@ -207,6 +211,61 @@ fn a_malformed_bundle_is_rebuilt_and_cannot_replace_the_production_module() {
         "7\n"
     );
     assert_eq!(test(&project, &store, &[], 0).0, pass);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_test_bundle_cannot_hide_a_failing_case_after_verification() {
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+
+    let project = Project::new("source-test-read-only");
+    let passing_store = Project::new("source-test-read-only-pass");
+    let store = Project::new("source-test-read-only-fail");
+    project.put("main.watt", ENTRY);
+    project.put("lib/number.watt", LEAF);
+    test(&project, &passing_store, &[], 0);
+    let stale = fs::read(artifact_record(&passing_store)).unwrap();
+
+    project.put("main.watt", &ENTRY.replace("expect 7", "expect 8"));
+    let (fresh, _) = test(&project, &store, &[], 1);
+    let record = artifact_record(&store);
+    let correct = fs::read(&record).unwrap();
+    let mut wrong_bundle = correct[..32].to_vec();
+    // Keep the correct key and the other bundle's valid payload checksum.
+    wrong_bundle.extend_from_slice(&stale[32..]);
+    fs::write(&record, &wrong_bundle).unwrap();
+
+    let namespace = record.parent().unwrap();
+    let access_probe = namespace.join("probe");
+    let original_mode = fs::metadata(namespace).unwrap().permissions();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(namespace, fs::Permissions::from_mode(0o500)).unwrap();
+    let access = fs::write(&access_probe, []).and_then(|_| fs::remove_file(&access_probe));
+    let verification = command(&project, &store)
+        .args(["test", "main.watt", "--verify-cache"])
+        .output();
+    fs::set_permissions(namespace, original_mode).unwrap();
+
+    let (output, error) = result(verification.unwrap(), 2);
+    assert!(output.is_empty(), "{output}");
+    assert!(error.contains("verification mismatch"), "{error}");
+    if let Err(access) = access {
+        assert_eq!(access.kind(), ErrorKind::PermissionDenied);
+        assert!(error.contains("could not discard"), "{error}");
+        assert!(
+            error.contains("use --no-cache and clear the cache"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&record).unwrap(), wrong_bundle);
+        let (output, error) = test(&project, &store, &[], 1);
+        assert_eq!(output, fresh);
+        assert!(error.contains("cache record is read-only"), "{error}");
+        assert_eq!(fs::read(&record).unwrap(), wrong_bundle);
+    } else {
+        // Privileged runs can replace the record even in a 0500 directory.
+        assert_eq!(fs::read(&record).unwrap(), correct);
+        assert_eq!(test(&project, &store, &[], 1).0, fresh);
+    }
 }
 
 fn artifact_bytes(record: &[u8]) -> (&[u8], &[u8]) {
