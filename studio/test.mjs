@@ -3877,6 +3877,33 @@ test("query validates standalone test suites in their check mode", async () => {
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
+test("Studio source checks keep standalone suites inside the requested root", async () => {
+  const owner = "check-source-root";
+  const source = read("examples/agent/checks.watt", "utf8");
+  let revision = 0;
+  for (const [path, text] of [
+    ["src/cases.watt", source],
+    ["src/bad.watt", source.replace("(expect 5)", "(expect wrong)")],
+    ["src-copy/cases.watt", source],
+  ]) {
+    const saved = await post({ action: "write_source", path, source: text, revision }, owner);
+    revision = saved.revision;
+  }
+  const before = await snapshot(env.DB, owner);
+  const check = (args) => post({ action: "shell", raw: "check " + args, revision }, owner);
+  for (const args of ["src/cases.watt", "--root src src/cases.watt"]) {
+    const checked = await check(args);
+    assert.equal(checked.passed, true, checked.error);
+    assert.equal(checked.revision, revision);
+    assert.equal(checked.download, undefined);
+  }
+  const outside = await check("--root src src-copy/cases.watt");
+  assert.match(outside.error, /outside .*root/i);
+  const invalid = await check("--root src src/bad.watt");
+  assert.match(invalid.error, /near byte/);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("assertions check saved source and unsaved editor text", async () => {
   const owner = "static-assert";
   const path = "coast.watt";
