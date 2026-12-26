@@ -114,8 +114,30 @@ function checkParams(report, wrong) {
   })
 }
 
+// These functions compute (x - y) * 3. Only "other" subtracts y from itself.
+// Keep a plain peer so a missed binding shrinks an existing group.
+const copies = {}
+for (const [name, x, slot] of [
+  ["plain", "$x", "$j"], ["peer", "0", "2"], ["param", '$"x"', "$j"],
+  ["local", "$x", '$"\\6a"'], ["other", '$"y"', "$j"],
+]) {
+  copies[name + ".wat"] = [
+    "(module",
+    '  (func $' + name + ' (param $x i32) (param $y i32) (result i32)',
+    "    (local $j i32)",
+    "    (local.set " + slot + " (i32.sub (local.get " + x + ") (local.get $y)))",
+    "    (i32.mul (local.get " + slot + ") (i32.const 3))))",
+  ].join("\r\n")
+}
+function checkCopies(report) {
+  const groups = report.groups.filter(g => g.unit === "function" && g.kind === "exact")
+  assert.equal(groups.length, 1)
+  assert.deepEqual(groups[0].occurrences.map(o => o.symbol).sort(), ["$local", "$param", "$peer", "$plain"])
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
+  ...copies,
   "params.wat": documented,
   "incorrect.wat": incorrect,
   "locals.wat": locals,
@@ -140,6 +162,8 @@ try {
   }
 
   const before = read("qa.disk")
+  const duplicates = ["lint", "--duplicates", ...Object.keys(copies), "--json"]
+  for (const prefix of [[], guest]) checkCopies(JSON.parse(utf8.decode(run([...prefix, ...duplicates]))))
   const lint = file => ["lint", file, "--json", "--strict"]
   const files = ["types.wat", "wrong.wat"]
   for (const [i, file] of files.entries()) {
