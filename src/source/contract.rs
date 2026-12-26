@@ -1,7 +1,7 @@
 //! A small, closed expression language for i32 contracts and generators.
 //! Compile each expression in isolation. It has no target import, memory
 //! or mutable state and can only read the declared inputs and result.
-use super::{identifier_key, index, same_identifier, Form, Span};
+use super::{expand::Located, identifier_key, index, same_identifier, Form, Span};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -248,17 +248,23 @@ pub(super) fn parse(
             params.extend(group.children.iter().skip(1).map(|_| String::new()));
         } else {
             let token = &group.children[1];
-            let at = token.start;
-            let binding = identifier_key(name).with_context(|| {
-                super::expand::Located(at, format!("invalid contract parameter near byte {at}"))
-            })?;
-            ensure!(binding != "result", "reserved contract name $result");
+            let parameter = |message: &str| {
+                let span = token.span(text);
+                let shown = display(&span);
+                Located(
+                    span.start,
+                    format!("{shown}: {message} near byte {}", shown.start),
+                )
+            };
+            let binding =
+                identifier_key(name).with_context(|| parameter("invalid contract parameter"))?;
+            ensure!(
+                binding != "result",
+                parameter("reserved contract name $result")
+            );
             ensure!(
                 names.insert(binding),
-                super::expand::Located(
-                    at,
-                    format!("duplicate contract parameter {name} near byte {at}")
-                )
+                parameter(&format!("duplicate contract parameter {name}"))
             );
             params.push(name.to_owned());
         }
@@ -272,12 +278,24 @@ pub(super) fn parse(
     let mut post = params.clone();
     post.push("$result".into());
     let c = &mut rule.contract;
+    let clause = |item: &Form<'_>, message: &str| {
+        let span = item.span(text);
+        Located(span.start, format!("{}: {message}", display(&span)))
+    };
     for item in annotations {
         match item.head() {
             "requires" if c.requires.is_none() => {
-                c.requires = Some(Expression::parse(item, &params)?)
+                c.requires = Some(
+                    Expression::parse(item, &params)
+                        .with_context(|| clause(item, "invalid requires clause"))?,
+                );
             }
-            "ensures" if c.ensures.is_none() => c.ensures = Some(Expression::parse(item, &post)?),
+            "ensures" if c.ensures.is_none() => {
+                c.ensures = Some(
+                    Expression::parse(item, &post)
+                        .with_context(|| clause(item, "invalid ensures clause"))?,
+                );
+            }
             "effects" if c.effects.is_none() => {
                 let mut set = BTreeSet::new();
                 for effect in &item.children[1..] {
@@ -292,24 +310,21 @@ pub(super) fn parse(
                                 | "table.write"
                                 | "indirect"
                         ) || effect.text.starts_with("host."),
-                        "unknown effect {}",
-                        effect.text
+                        clause(item, &format!("unknown effect {}", effect.text))
                     );
-                    ensure!(set.insert(effect.text.to_owned()), "duplicate effect");
+                    ensure!(
+                        set.insert(effect.text.to_owned()),
+                        clause(item, "duplicate effect")
+                    );
                 }
                 c.effects = Some(set);
             }
             "property" => {
-                let property = property(text, item, &params).with_context(|| {
-                    let span = item.span(text);
-                    super::expand::Located(
-                        span.start,
-                        format!("{}: invalid property declaration", display(&span)),
-                    )
-                })?;
+                let property = property(text, item, &params)
+                    .with_context(|| clause(item, "invalid property declaration"))?;
                 rule.properties.push(property);
             }
-            _ => bail!("{}: duplicate contract clause", item.span(text)),
+            _ => bail!(clause(item, "duplicate contract clause")),
         }
     }
     Ok(Some(rule))
