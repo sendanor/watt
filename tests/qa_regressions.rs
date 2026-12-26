@@ -240,3 +240,55 @@ fn library_is_offline_and_never_clobbers_files() {
         p.cli(&["library", "show", "watt/bootstrap/shell.watt"], 0)
     );
 }
+
+#[test]
+fn linked_error_names_the_right_source_and_utf8_byte() {
+    let p = Project::new("linked-diagnostic");
+    p.put(
+        "main.watt",
+        r#"(module
+  (distinct $Years i32)
+  (import-source "a/math.watt" "delay" (func $a (param i32) (result i32)))
+  (import-source "b/math.watt" "delay" (func $b (param i32) (result i32)))
+  (func (export "probe") (result i32) (i32.add (call $a (i32.const 5)) (call $b (i32.const 6)))))"#,
+    );
+    let prefix = ";; i64.sub $delay 🌍\n";
+    let body = r#"(module
+  (func $delay (export "delay") (param $year i32) (result i32)
+    (; α ;)(i32.sub (local.get $year) (i32.const 1))))"#;
+    let a = format!("{prefix}{body}");
+    let b = format!("{prefix}{a}").replace('\n', "\r\n");
+    p.put("a/math.watt", &a);
+    p.put("b/math.watt", &b);
+    let args = ["build", "main.watt", "-o", "result.wasm"];
+    p.cli(&args, 0);
+    let previous = p.read("result.wasm");
+    for (path, text) in [("a/math.watt", &a), ("b/math.watt", &b)] {
+        let start = text.find("i32.sub").unwrap();
+        p.put(path, &text.replace("i32.sub", "i64.sub"));
+        let err = p.cli(&args, 2);
+        assert!(err.contains("TYPE_MISMATCH"), "{err}");
+        assert!(
+            err.lines()
+                .any(|line| line.contains(path) && line.ends_with(&format!("byte {start}"))),
+            "{err}"
+        );
+        assert_eq!(p.read("result.wasm"), previous);
+        p.put(path, text);
+    }
+    // TODO(QA): Keep the imported path and the unmatched opening token
+    // when dependency parsing fails before the guest compiler runs.
+    p.put("b/math.watt", b.strip_suffix(')').unwrap());
+    assert_eq!(b.find("(module"), Some(48));
+    let err = p.cli(&args, 2);
+    assert_eq!(p.read("result.wasm"), previous);
+    assert!(err.contains("unclosed parenthesis"), "{err}");
+    assert!(
+        err.contains("b/math.watt")
+            && err
+                .split_once("byte ")
+                .and_then(|(_, n)| n.split(|c: char| !c.is_ascii_digit()).next())
+                == Some("48"),
+        "{err}"
+    );
+}
