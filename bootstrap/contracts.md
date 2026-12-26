@@ -56,6 +56,8 @@ An explicit label gives a stable ID such as `test_inverse@middle`. Unnamed IDs u
 
 The human-readable test log prints one verdict per line. It displays control characters and Unicode line separators as escapes. JSON reports and Wasm exports retain the original case IDs.
 
+Cases in a compiled suite run in Wasm export order. An unexpected trap stops execution and reports the case that trapped first.
+
 ## Enforce line coverage offline
 
 ```sh

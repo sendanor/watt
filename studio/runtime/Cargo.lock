@@ -291,6 +291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wasmi",
+ "wasmparser",
  "wat",
 ]
 
