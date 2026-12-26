@@ -291,15 +291,15 @@ pub(crate) fn source_test_artifacts(
     CompiledTests::decode(&record)
 }
 
-fn prepare_snapshot(
-    entry: &Path,
-    root: &Path,
-    buffer: Option<&str>,
-    buffers: Option<&BTreeMap<PathBuf, &str>>,
-) -> Result<(SourceSnapshot, Option<Build>)> {
+pub(crate) fn scoped_entry(entry: &Path, root: &Path) -> Result<(PathBuf, PathBuf)> {
     let root = root
         .canonicalize()
         .with_context(|| format!("workspace {}", root.display()))?;
+    ensure!(
+        root.is_dir(),
+        "workspace {} is not a directory",
+        root.display()
+    );
     let entry = entry
         .canonicalize()
         .with_context(|| format!("source {}", entry.display()))?;
@@ -307,6 +307,16 @@ fn prepare_snapshot(
         entry.starts_with(&root),
         "entry outside workspace, specify --root"
     );
+    Ok((entry, root))
+}
+
+fn prepare_snapshot(
+    entry: &Path,
+    root: &Path,
+    buffer: Option<&str>,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+) -> Result<(SourceSnapshot, Option<Build>)> {
+    let (entry, root) = scoped_entry(entry, root)?;
     let raw = match buffer {
         Some(text) => text.to_owned(),
         None => fs::read_to_string(&entry)?,
