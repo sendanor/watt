@@ -284,6 +284,45 @@ fn workload_and_criteria_have_independent_history() {
 }
 
 #[test]
+fn recheck_never_publishes_an_unreadable_throughput() {
+    let p = Project::new("bench-finite-recheck");
+    p.put(
+        "id.watt",
+        r#"(module (func (export "id") (param i32) (result i32)
+          (benchmark "time" (args 4) (expect 4)) local.get 0))"#,
+    );
+    let mut history = json_run(
+        &p,
+        &["bench", "id.watt", "--iterations", "1", "--samples", "1"],
+    );
+    let recheck = |file: &str, flags: &[&str], code| {
+        let mut args = vec!["bench", "--recheck", file, "--max-ns", "1"];
+        args.extend_from_slice(flags);
+        p.cli(&args, code);
+    };
+    // A finite sample can still overflow when converted to operations per second.
+    for (sample, code) in [(1e-305, 2), (1e-298, 0), (1.125, 1)] {
+        history["runtime"][0]["samples_ns_per_op"] = json!([sample]);
+        p.put("history.json", &history.to_string());
+        p.put("current.json", "prior");
+        recheck("history.json", &["--report", "current.json"], code);
+        let bytes = p.read("current.json");
+        if code == 2 {
+            assert_eq!(bytes, b"prior");
+            continue;
+        }
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["passed"], code == 0);
+        assert_eq!(report["runtime"][0]["samples_ns_per_op"], json!([sample]));
+        assert!(report["runtime"][0]["ops_per_second"]
+            .as_f64()
+            .unwrap()
+            .is_finite());
+        recheck("current.json", &["--json"], code);
+    }
+}
+
+#[test]
 fn compare_only_matching_results_and_environments() {
     let p = project("comparison");
     let args = [
