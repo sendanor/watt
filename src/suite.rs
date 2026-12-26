@@ -619,19 +619,31 @@ impl Report {
     }
 
     fn compare_cases(before: &[Case], after: &[Case], changes: &mut Vec<String>) {
-        let current: std::collections::BTreeSet<_> = after.iter().map(|c| &c.id).collect();
         let mut previous: BTreeMap<_, _> = before.iter().map(|c| (&c.id, c)).collect();
-        for test in after {
-            let export = &test.export;
-            // Do not match by the old position when insertion moved that
-            // case elsewhere. Fall back only for changed anonymous inputs.
-            let prior = previous.remove(&test.id).or_else(|| {
-                let key = previous
-                    .values()
-                    .find(|c| c.export == *export && !current.contains(&c.id))?;
-                let key = &key.id;
-                previous.remove(key)
+        // Reserve every stable identity first. An insertion must not take
+        // the positional export of a case that moved later in the suite.
+        let mut matched = Vec::with_capacity(after.len());
+        let mut unmatched = BTreeMap::new();
+        for (index, test) in after.iter().enumerate() {
+            let prior = previous.remove(&test.id);
+            if prior.is_none() {
+                unmatched.insert(&test.export, index);
+            }
+            matched.push(prior);
+        }
+        // Both reports have unique exports. Scan the historical cases once
+        // for changed inputs and keep removals in their original ID order.
+        if !unmatched.is_empty() {
+            previous.retain(|_, case| {
+                if let Some(index) = unmatched.remove(&case.export) {
+                    matched[index] = Some(*case);
+                    return false;
+                }
+                true
             });
+        }
+        for (test, prior) in after.iter().zip(matched) {
+            let export = &test.export;
             if let Some(before) = prior {
                 if before.expect != test.expect
                     || before.trap != test.trap

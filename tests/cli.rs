@@ -710,6 +710,102 @@ fn dense_case_locations_follow_the_original_text_across_checkpoints() {
 }
 
 #[test]
+fn comparison_reserves_moved_identities_before_matching_positional_exports() {
+    let p = Project::new("compare-order");
+    let module = |cases: &str| {
+        format!(r#"(module (func (export "id") (param i32) (result i32) {cases} local.get 0))"#)
+    };
+    p.put(
+        "old.watt",
+        &module(
+            "
+        (test (args 10) (expect 10))
+        (test (args 20) (expect 20))
+        (test (args 30) (expect 30))
+        (test $z (args 50) (expect 50))
+        (test $a (args 40) (expect 40))
+        (test $stable (args 60) (expect 60))",
+        ),
+    );
+    p.put(
+        "new.watt",
+        &module(
+            "
+        (test (args 99) (expect 99))
+        (test (args 10) (expect 11))
+        (test (args 40) (expect 40))
+        (test $stable (args 61) (expect 60))",
+        ),
+    );
+    p.cli(
+        &[
+            "test",
+            "old.watt",
+            "--emit-wasm",
+            "-o",
+            "old.wasm",
+            "--report",
+            "old.json",
+        ],
+        0,
+    );
+    let compare = [
+        "test",
+        "new.watt",
+        "--emit-wasm",
+        "-o",
+        "new.wasm",
+        "--report",
+        "new.json",
+        "--compare",
+        "old.json",
+    ];
+    let changes = |expected: &[&str]| {
+        assert_eq!(p.cli(&compare, 0).lines().collect::<Vec<_>>(), expected);
+        let report: serde_json::Value = serde_json::from_slice(&p.read("new.json")).unwrap();
+        assert_eq!(report["changes"], serde_json::json!(expected));
+    };
+    changes(&[
+        "suite changed",
+        "test_id: added",
+        "test_id#2: expectation changed from 10 to 11",
+        "test_id#3: expectation changed from 30 to 40",
+        "test_id#3: arguments changed",
+        "test_id@stable: arguments changed",
+        "test_id#2: removed",
+        "test_id@a: removed",
+        "test_id@z: removed",
+    ]);
+
+    // Older reports store the export in id. The migrated identity for
+    // argument 40 matches even though the old test had a label.
+    let mut old: serde_json::Value = serde_json::from_slice(&p.read("old.json")).unwrap();
+    let mut legacy = old.clone();
+    for case in legacy["tests"].as_array_mut().unwrap() {
+        case["id"] = case.as_object_mut().unwrap().remove("export").unwrap();
+    }
+    p.put("old.json", &legacy.to_string());
+    changes(&[
+        "suite changed",
+        "test_id: added",
+        "test_id#2: expectation changed from 10 to 11",
+        "test_id@stable: arguments changed",
+        "test_id@z: removed",
+        "test_id#2: removed",
+        "test_id#3: removed",
+    ]);
+    old["tests"][5]["export"] = old["tests"][1]["export"].clone();
+    p.put("old.json", &old.to_string());
+    p.put("new.wasm", "previous suite");
+    p.put("new.json", "previous report");
+    assert!(p
+        .cli(&compare, 2)
+        .contains("duplicate suite export test_id#2"));
+    assert_eq!(p.read("new.wasm"), b"previous suite");
+    assert_eq!(p.read("new.json"), b"previous report");
+}
+
+#[test]
 fn compare_reports_changed_inputs_abi_and_test_membership() {
     let p = Project::new("compare");
     p.put(
