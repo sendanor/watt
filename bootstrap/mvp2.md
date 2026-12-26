@@ -448,6 +448,6 @@ A candidate runs with a copy of the source files and its own binary. It cannot c
 
 ## Keep a compiler warm
 
-Feed successive commands to one shell on stdin. Each host thread keeps up to 16 compiled modules with a combined 32 MiB budget for input bytes and compiled images. A cache hit needs the same engine and identical Wasm bytes. Rebuilding the compiler at the same path takes effect on the next launch. Every call gets fresh memory, globals, handles, grants, fuel and a deadline. Nothing is cached on disk or shared with a later process.
+Feed successive commands to one shell on stdin. Each host thread keeps up to 16 compiled modules with a combined 32 MiB budget for input bytes and compiled images. A cache hit needs the same engine and identical Wasm bytes. Rebuilding the compiler at the same path takes effect on the next launch. Every call gets fresh memory, globals, handles, grants, fuel and a deadline. This module cache is specific to one process. The native CLI can separately [cache successful typed build artifacts](../docs/cli.md#reuse-a-typed-build) across CLI invocations.
 
 To measure two optimized host binaries against one unchanged development disk, run `python3 scripts/runtime-bench.py BEFORE AFTER DISK bootstrap/compiler.watt > timings.csv`. The script takes 15 samples per operation and reports median milliseconds. A cold sample starts a process. Warm samples include a `pwd` acknowledgement after each command and exclude the first command in each session. The formatter runs in a new process each time.

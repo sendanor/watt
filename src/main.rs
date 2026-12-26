@@ -15,6 +15,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod build_cache;
 mod compiler;
 mod disk;
 mod disk_wasi;
@@ -101,12 +102,16 @@ fn protect_sources(dest: &Path, root: &Path, entry: &Path) -> Result<()> {
                 Path::new(&dep).is_relative(),
                 "expected a relative local source path"
             );
-            pending.push(
-                file.parent()
-                    .context("missing parent")?
-                    .join(dep)
-                    .canonicalize()?,
-            );
+            let dependency = file.parent().context("missing parent")?.join(dep);
+            pending.push(dependency.canonicalize().with_context(|| {
+                format!(
+                    "source {}",
+                    dependency
+                        .strip_prefix(&root)
+                        .unwrap_or(&dependency)
+                        .display()
+                )
+            })?);
         }
     }
     Ok(())
@@ -185,6 +190,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut proof = proof::Options::default();
     let can_verify = matches!(command.as_str(), "prove" | "verify" | "build");
     let mut verifying = matches!(command.as_str(), "prove" | "verify");
+    let mut no_cache = false;
+    let mut verify_cache = false;
     let mut image = None;
     let mut input = None;
     let mut root = None;
@@ -229,6 +236,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
         }
         match arg.as_str() {
             "--require-verified" if command == "build" => proof.require = true,
+            "--no-cache" if command == "build" => no_cache = true,
+            "--verify-cache" if command == "build" => verify_cache = true,
             "--claims" if can_verify && proof.claims.is_none() => {
                 proof.claims = Some(PathBuf::from(value()?))
             }
@@ -286,6 +295,14 @@ fn cli(args: Vec<String>) -> Result<u8> {
             _ => bail!("unexpected argument {arg:?} for watt {command}"),
         }
     }
+    ensure!(
+        !(no_cache && verify_cache),
+        "cannot combine --no-cache and --verify-cache"
+    );
+    ensure!(
+        !verifying || !verify_cache,
+        "--verify-cache is for ordinary builds"
+    );
     let path = input.context("missing input file")?;
     ensure!(
         requests.is_none() || matches!(ai_command.as_deref(), Some("generate" | "optimize")),
@@ -402,7 +419,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "check" => compiler::validate(&load(&path, &root)?)?,
         "build" => {
             let output = output.context("build requires -o")?;
-            write(&output, &compiler::build(&path, &root)?.wasm)?;
+            let cache = build_cache::Options::from_host(no_cache, verify_cache)?;
+            write(&output, &compiler::build_artifact(&path, &root, cache)?)?;
         }
         "run" => println!(
             "{}",

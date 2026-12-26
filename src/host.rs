@@ -318,7 +318,7 @@ fn bundled_source() -> Result<Vec<u8>> {
     SOURCE.as_ref().cloned().map_err(anyhow::Error::msg)
 }
 
-fn bundled_compiler() -> Result<Vec<u8>> {
+pub(crate) fn bundled_compiler() -> Result<Vec<u8>> {
     static SEED: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
         std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/compiler.watt")));
     SEED.as_ref().cloned().map_err(anyhow::Error::msg)
@@ -420,10 +420,15 @@ pub enum TypedCommand {
 
 // Assemble the trusted compiler source with the seed assembler. Its own
 // source uses only WAT, so the first build needs no prior compiler binary.
-pub fn typed(
+pub fn typed(disk: Disk, source: &str, command: TypedCommand) -> Result<crate::compiler::Build> {
+    typed_with_compiler(disk, source, command, bundled_compiler()?)
+}
+
+pub(crate) fn typed_with_compiler(
     mut disk: Disk,
     source: &str,
     command: TypedCommand,
+    compiler: Vec<u8>,
 ) -> Result<crate::compiler::Build> {
     // Reserve private filenames without replacing a source file.
     let mut prefix = String::new();
@@ -439,7 +444,7 @@ pub fn typed(
     let output = format!("{prefix}module.wasm");
     let suite = format!("{prefix}tests.wasm");
     let report = format!("{prefix}tests.json");
-    disk.insert(&executable, bundled_compiler()?)?;
+    disk.insert(&executable, compiler)?;
     let run = |disk, args: &[&str]| -> Result<Disk> {
         let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         let (status, mount) = execute(

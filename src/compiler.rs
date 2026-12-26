@@ -166,6 +166,89 @@ pub(crate) fn editor_snapshot(
     buffer: Option<&str>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<Build> {
+    let (source, seed) = prepare_snapshot(entry, root, buffer, buffers)?;
+    let build = match seed {
+        Some(build) => build,
+        None => typed(
+            &source.entry,
+            &source.root,
+            Some(&source.expansion.text),
+            false,
+            buffers,
+        )
+        .map_err(|error| source.typed_error(error))?,
+    };
+    source.finish(build)
+}
+
+struct SourceSnapshot {
+    entry: PathBuf,
+    root: PathBuf,
+    raw: String,
+    expansion: source::expand::Expansion,
+}
+
+impl SourceSnapshot {
+    fn typed_error(&self, error: anyhow::Error) -> anyhow::Error {
+        self.expansion.annotate(error).context(source::Typed)
+    }
+
+    fn finish(&self, mut build: Build) -> Result<Build> {
+        if !self.expansion.origins.is_empty() {
+            for case in &mut build.tests {
+                let start = self.expansion.original(case.span.start);
+                case.span = Span::at(&self.raw, start, case.span.end - case.span.start);
+            }
+        }
+        Case::normalize(&mut build.tests)?;
+        Ok(build)
+    }
+}
+
+// Use the validated typed snapshot for both the cache key and the guest.
+// The cache never services editors, runs, tests, coverage or proof commands.
+pub(crate) fn build_artifact(
+    entry: &Path,
+    root: &Path,
+    cache: crate::build_cache::Options,
+) -> Result<Vec<u8>> {
+    if matches!(cache, crate::build_cache::Options::Disabled { .. }) {
+        cache.bypass("disabled");
+        return Ok(build(entry, root)?.wasm);
+    }
+    let (source, seed) = prepare_snapshot(entry, root, None, None)?;
+    if let Some(build) = seed {
+        cache.bypass("seed compiler");
+        return Ok(source.finish(build)?.wasm);
+    }
+    let (disk, name, tests) = typed_disk(
+        &source.entry,
+        &source.root,
+        Some(&source.expansion.text),
+        None,
+    )
+    .map_err(|error| source.typed_error(error))?;
+    let compiler = crate::host::bundled_compiler().map_err(|error| source.typed_error(error))?;
+    let key = crate::build_cache::key(&source.raw, &disk, name, tests, &compiler)?;
+    cache.build(&source.root, key, || {
+        let build = crate::host::typed_with_compiler(
+            disk,
+            name,
+            crate::host::TypedCommand::Build { tests },
+            compiler,
+        )
+        .with_context(|| source.entry.display().to_string())
+        .map_err(|error| source.typed_error(error))?;
+        Ok(source.finish(build)?.wasm)
+    })
+}
+
+fn prepare_snapshot(
+    entry: &Path,
+    root: &Path,
+    buffer: Option<&str>,
+    buffers: Option<&BTreeMap<PathBuf, &str>>,
+) -> Result<(SourceSnapshot, Option<Build>)> {
     let root = root
         .canonicalize()
         .with_context(|| format!("workspace {}", root.display()))?;
@@ -183,16 +266,14 @@ pub(crate) fn editor_snapshot(
     source::spec::minimum(&raw)?;
     let expansion = source::expand::lower(&raw, true)?;
     let mut linker = Linker {
-        root,
+        root: root.clone(),
         buffers,
         ..Default::default()
     };
     linker.stack.push(entry.clone());
     let text = Some(expansion.text.as_str());
-    let mut build = match linker.compile(&entry, true, text) {
-        Err(err) if err.is::<source::Typed>() => typed(&entry, &linker.root, text, false, buffers)
-            .map_err(|e| expansion.annotate(e))
-            .context(source::Typed)?,
+    let seed = match linker.compile(&entry, true, text) {
+        Err(err) if err.is::<source::Typed>() => None,
         result => {
             let result = result.map_err(|e| expansion.annotate(e));
             // LSP responses already identify the document by URI.
@@ -202,23 +283,24 @@ pub(crate) fn editor_snapshot(
                 result.with_context(|| entry.display().to_string())?
             };
             validate(&wasm)?;
-            Build {
+            Some(Build {
                 code_sha256: format!("{:x}", linker.code_hash.finalize()),
                 rules: linker.rules,
                 benchmarks: linker.benchmarks,
                 wasm,
                 tests: linker.tests,
-            }
+            })
         }
     };
-    if !expansion.origins.is_empty() {
-        for case in &mut build.tests {
-            let start = expansion.original(case.span.start);
-            case.span = Span::at(&raw, start, case.span.end - case.span.start);
-        }
-    }
-    Case::normalize(&mut build.tests)?;
-    Ok(build)
+    Ok((
+        SourceSnapshot {
+            entry,
+            root,
+            raw,
+            expansion,
+        },
+        seed,
+    ))
 }
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
@@ -286,7 +368,7 @@ fn typed_disk<'a>(
         }
         ensure!(
             file.is_file() && file.canonicalize()? == file,
-            "expected a regular source inside the workspace"
+            "expected a regular source inside the workspace: {name}"
         );
         let text = input(&file, buffer.filter(|_| file == entry), buffers)
             .with_context(|| name.to_owned())?;

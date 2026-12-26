@@ -12,6 +12,40 @@ watt disk put --help
 
 Help and version work without a project, credentials or a running server. Use `watt help COMMAND` or `watt COMMAND -h`. The virtual shell accepts `help`. For the MCP server run `node scripts/mcp/server.cjs --help`.
 
+## Reuse a typed build
+
+Create a private local cache directory outside the source workspace. On
+Linux and macOS, for example:
+
+```sh
+mkdir -p "$HOME/.cache/watt"
+export WATT_BUILD_CACHE_DIR="$HOME/.cache/watt"
+watt build examples/types/records.watt -o target/records.wasm
+watt build examples/types/records.watt -o target/records.wasm
+```
+
+The native CLI reports `build cache: miss` and `build cache: hit` on stderr.
+It reads the entry and all local imports before looking up a build. Editing
+a file can invalidate the entry even when its size and timestamp stay the
+same. Identical worktrees can reuse an entry because paths are relative to
+the selected source root. The key includes the compiler bytes, host build
+version, settings such as compiler fuel, and the original source, including
+any runtime assertion setting. Cache hits verify the artifact before use.
+
+Use `--no-cache` to compile fresh without reading or writing the cache.
+Use `--verify-cache` to compile fresh and compare against a cached artifact.
+A mismatch fails before replacing the requested output and refreshes the
+cache when storage is available. If there is no usable entry, verification
+reports a miss and saves the fresh artifact.
+
+The reserved `watt-build-v1` subdirectory holds the cache. Use an existing
+absolute path on a trusted local filesystem. The default budget is
+64 MiB. Set `WATT_BUILD_CACHE_BYTES` to change it. Entries are charged at
+least 4 KiB each. Writes evict older entries when making room and publish
+whole files atomically. Removing the subdirectory when WATT is idle clears
+the cache. Seed builds, proof builds, tests, coverage and profiling continue
+to run fresh. WATTLE and Studio use their own execution paths.
+
 ## Make one change
 
 Choose an unused disk name. This example creates an image in the build directory.

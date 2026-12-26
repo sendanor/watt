@@ -1,0 +1,281 @@
+mod common;
+use common::Project;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, FileTimes};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const ENTRY: &str = r#"(module
+  (distinct $Count i32)
+  (import-source "lib/step.watt" "step" (func $step (result i32)))
+  (func (export "probe") (result i32)
+    (test $stable (args) (expect 1))
+    (call $step)))"#;
+const LIBRARY: &str = r#"(module
+  (import-source "base.watt" "base" (func $base (result i32)))
+  (func (export "step") (result i32) (call $base)))"#;
+const LEAF: &str = r#"(module (func (export "base") (result i32) (i32.const 1)))"#;
+
+fn fixture(project: &Project) {
+    project.put("main.watt", ENTRY);
+    project.put("lib/step.watt", LIBRARY);
+    project.put("lib/base.watt", LEAF);
+}
+
+fn command(project: &Project, cache: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+    cmd.current_dir(&project.0)
+        .env("WATT_BUILD_CACHE_DIR", cache)
+        .env_remove("WATT_BUILD_CACHE_BYTES")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped());
+    cmd
+}
+
+fn build(project: &Project, cache: &Path, output: &str) -> Command {
+    let mut cmd = command(project, cache);
+    cmd.args(["build", "main.watt", "-o", output]);
+    cmd
+}
+
+fn expect(output: Output, status: i32, stderr: &str) -> String {
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(status), "{err}");
+    assert!(err.contains(stderr), "expected {stderr:?}, got {err:?}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    err.into_owned()
+}
+
+fn entries(cache: &Path) -> Vec<PathBuf> {
+    cache
+        .join("watt-build-v1")
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "entry"))
+        .collect()
+}
+
+#[test]
+fn build_cache_uses_the_confined_content_snapshot() {
+    let first = Project::new("build-cache-first");
+    let other = Project::new("build-cache-other");
+    let store = Project::new("build-cache-shared");
+    fixture(&first);
+    fixture(&other);
+    let at = &store.0;
+    let cli = |project| build(project, at, "out.wasm");
+    expect(cli(&first).output().unwrap(), 0, "build cache: miss");
+    let original = first.read("out.wasm");
+    expect(cli(&first).output().unwrap(), 0, "build cache: hit");
+    expect(cli(&other).output().unwrap(), 0, "build cache: hit");
+    assert_eq!(other.read("out.wasm"), original);
+    assert_eq!(entries(at).len(), 1);
+    expect(
+        cli(&first).arg("--verify-cache").output().unwrap(),
+        0,
+        "build cache: verified",
+    );
+    expect(
+        cli(&first).arg("--no-cache").output().unwrap(),
+        0,
+        "build cache: bypass",
+    );
+    let leaf = first.0.join("lib/base.watt");
+    let before = leaf.metadata().unwrap();
+    first.put("lib/base.watt", &LEAF.replace("const 1", "const 2"));
+    File::options()
+        .write(true)
+        .open(&leaf)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    let after = leaf.metadata().unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+    expect(cli(&first).output().unwrap(), 0, "build cache: miss");
+    let changed = first.read("out.wasm");
+    assert_ne!(changed, original);
+    assert!(first
+        .cli(&["run", "out.wasm", "--invoke", "probe"], 0)
+        .contains('2'));
+    expect(cli(&other).output().unwrap(), 0, "build cache: hit");
+    assert_eq!(other.read("out.wasm"), original);
+
+    fs::remove_file(&leaf).unwrap();
+    let err = expect(cli(&first).output().unwrap(), 2, "lib/base.watt");
+    assert!(!err.contains("build cache: hit"));
+    assert_eq!(first.read("out.wasm"), changed);
+    first.put("lib/base.watt", LEAF);
+
+    // Semantic settings and test inputs can affect acceptance even when
+    // the successful production artifact is the same.
+    let err = expect(
+        cli(&first).env("WATT_COMPILER_FUEL", "1").output().unwrap(),
+        2,
+        "WATT_COMPILER_FUEL",
+    );
+    assert!(!err.contains("build cache: hit"));
+    first.put("main.watt", &ENTRY.replace("expect 1", "expect 2"));
+    expect(cli(&first).output().unwrap(), 0, "build cache: miss");
+    assert_eq!(first.read("out.wasm"), original);
+    assert!(first.cli(&["test", "main.watt"], 1).contains("FAIL"));
+    first.put("main.watt", &ENTRY.replace("expect 1", "expect broken"));
+    let err = expect(cli(&first).output().unwrap(), 2, "byte");
+    assert!(!err.contains("build cache: hit"));
+    assert_eq!(first.read("out.wasm"), original);
+
+    first.put(
+        "main.watt",
+        &ENTRY.replacen("(module", "(module (runtime-assertions off)", 1),
+    );
+    expect(cli(&first).output().unwrap(), 0, "build cache: miss");
+    expect(cli(&first).output().unwrap(), 0, "build cache: hit");
+    assert_eq!(first.read("out.wasm"), original);
+}
+
+#[test]
+fn build_cache_repairs_corruption_and_bounds_concurrent_writes() {
+    let project = Project::new("build-cache-concurrent");
+    let store = Project::new("build-cache-bounded");
+    fixture(&project);
+    let at = &store.0;
+    let bounded = |output| {
+        let mut cmd = build(&project, at, output);
+        cmd.env("WATT_BUILD_CACHE_BYTES", "4096");
+        cmd
+    };
+
+    let first = bounded("one.wasm").spawn().unwrap();
+    let second = bounded("two.wasm").spawn().unwrap();
+    let statuses =
+        [first, second].map(|child| expect(child.wait_with_output().unwrap(), 0, "build cache: "));
+    assert!(statuses
+        .iter()
+        .any(|message| message.contains("build cache: miss")));
+    let original = project.read("one.wasm");
+    assert_eq!(project.read("two.wasm"), original);
+    let paths = entries(at);
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    let blob = fs::read(path).unwrap();
+
+    let mut broken = blob.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(path, broken).unwrap();
+    store.put("watt-build-v1/pending", "interrupted write");
+    expect(
+        bounded("one.wasm").output().unwrap(),
+        0,
+        "build cache: miss",
+    );
+    assert!(!at.join("watt-build-v1/pending").exists());
+    assert_eq!(project.read("one.wasm"), original);
+    assert_eq!(fs::read(path).unwrap(), blob);
+
+    let wrong =
+        wat::parse_str("(module (func (export \"probe\") (result i32) i32.const 99))").unwrap();
+    let mut valid_but_wrong = blob[..32].to_vec();
+    valid_but_wrong.extend(Sha256::digest(&wrong));
+    valid_but_wrong.extend(wrong);
+    fs::write(path, valid_but_wrong).unwrap();
+    expect(
+        bounded("one.wasm").arg("--verify-cache").output().unwrap(),
+        2,
+        "verification mismatch",
+    );
+    assert_eq!(project.read("one.wasm"), original);
+    expect(bounded("one.wasm").output().unwrap(), 0, "build cache: hit");
+    assert_eq!(project.read("one.wasm"), original);
+
+    project.put("lib/base.watt", &LEAF.replace("const 1", "const 3"));
+    expect(
+        bounded("two.wasm").output().unwrap(),
+        0,
+        "build cache: miss",
+    );
+    assert_eq!(entries(at).len(), 1);
+    assert!(!path.exists());
+    assert_ne!(project.read("two.wasm"), original);
+}
+
+#[test]
+fn cache_controls_keep_other_native_paths_fresh() {
+    let project = Project::new("build-cache-arguments");
+    let store = Project::new("build-cache-unused");
+    fixture(&project);
+    let at = &store.0;
+    expect(
+        build(&project, at, "out.wasm")
+            .args(["--no-cache", "--verify-cache"])
+            .output()
+            .unwrap(),
+        2,
+        "cannot combine",
+    );
+    expect(
+        build(&project, at, "out.wasm")
+            .arg("--verify-cache")
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .output()
+            .unwrap(),
+        2,
+        "requires WATT_BUILD_CACHE_DIR",
+    );
+    expect(
+        build(&project, at, "out.wasm")
+            .arg("--verify-cache")
+            .arg("--require-verified")
+            .output()
+            .unwrap(),
+        2,
+        "for ordinary builds",
+    );
+    expect(
+        build(&project, at, "out.wasm")
+            .env("WATT_BUILD_CACHE_DIR", "relative")
+            .output()
+            .unwrap(),
+        2,
+        "must be absolute",
+    );
+    expect(
+        build(&project, at, "out.wasm")
+            .env("WATT_BUILD_CACHE_BYTES", "bad")
+            .output()
+            .unwrap(),
+        2,
+        "WATT_BUILD_CACHE_BYTES",
+    );
+    expect(
+        build(&project, &project.0, "out.wasm").output().unwrap(),
+        0,
+        "directories overlap",
+    );
+    assert!(!project.0.join("watt-build-v1").exists());
+
+    project.put("plain.wat", "(module)");
+    expect(
+        command(&project, at)
+            .args(["build", "plain.wat", "-o", "plain.wasm"])
+            .output()
+            .unwrap(),
+        0,
+        "build cache: bypass (seed compiler)",
+    );
+    let test = command(&project, at)
+        .args(["test", "main.watt"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        test.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&test.stderr)
+    );
+    assert!(String::from_utf8_lossy(&test.stdout).contains("PASS"));
+    assert!(test.stderr.is_empty());
+    assert!(!at.join("watt-build-v1").exists());
+}
