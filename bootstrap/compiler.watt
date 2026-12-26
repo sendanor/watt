@@ -117,6 +117,20 @@
   (func $limit (param $n i32) (param $max i32)
     (if (i32.gt_u (local.get $n) (local.get $max)) (then (call $fail (i32.const 4544)))))
 
+  ;; Names have passed UTF-8 validation. Mask every byte of C1 controls
+  ;; and the Unicode line and paragraph separators, leaving the token
+  ;; length and the byte positions of later characters unchanged.
+  (func $mask-separator (param $p i32) (param $c i32)
+    (if (i32.eq (local.get $c) (i32.const 0xc2))
+      (then
+        (if (i32.lt_u (i32.load8_u offset=1 (local.get $p)) (i32.const 0xa0))
+          (then (i32.store16 (local.get $p) (i32.const 0x3f3f))))))
+    (if (i32.eq (local.get $c) (i32.const 0xe2))
+      (then
+        (if (i32.and (i32.eq (i32.load8_u offset=1 (local.get $p)) (i32.const 0x80))
+            (i32.le_u (i32.sub (i32.load8_u offset=2 (local.get $p)) (i32.const 0xa8)) (i32.const 1)))
+          (then (memory.fill (local.get $p) (i32.const 63) (i32.const 3)))))))
+
   ;; Quoted identifiers are already decoded in the source buffer. On this
   ;; fatal path replace control bytes in place to keep one diagnostic line.
   (func $diagnostic-name (param $t i32) (local $p i32) (local $endp i32) (local $c i32)
@@ -125,7 +139,8 @@
     (loop $more
       (local.set $c (i32.load8_u (local.get $p)))
       (if (i32.or (i32.lt_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 127)))
-        (then (i32.store8 (local.get $p) (i32.const 63))))
+        (then (i32.store8 (local.get $p) (i32.const 63)))
+        (else (call $mask-separator (local.get $p) (local.get $c))))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $p) (local.get $endp))))
     (call $send (i32.const 2) (i32.load (local.get $t)) (call $size (local.get $t))))

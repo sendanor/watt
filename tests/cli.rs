@@ -378,6 +378,53 @@ fn guest_extracts_integer_tests_without_changing_production() {
 }
 
 #[test]
+fn decoded_identifiers_cannot_insert_diagnostic_lines() {
+    let p = Project::new("one-line-name");
+    p.seed();
+    p.put("keep.wasm", "sentinel");
+    let name = r#"$"Ä\0a\7f\c2\85PASS bad (1)\e2\80\a8FAIL bad (0)\e2\80\a9Ω""#;
+    for (op, kind) in [("call", "function"), ("global.get", "global")] {
+        p.put("bad.wat", &format!("(module (func ({op} {name})))"));
+        let args = ["build", "bad.wat", "-o", "keep.wasm"];
+        let native = p.cli(&args, 2);
+        let guest = p.guest("c1.wasm", &args, 2);
+        for log in [&native, &guest] {
+            assert!(log.contains("Ä") && log.contains("Ω"), "{log}");
+            assert!(!log.contains(['\r', '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}']));
+            assert!(!log
+                .lines()
+                .any(|line| line.starts_with("PASS") || line.starts_with("FAIL")));
+        }
+        let at = "(module (func (".len() + op.len() + 1;
+        assert!(
+            guest.contains(&format!(
+                "unknown {kind} $Ä????PASS bad (1)???FAIL bad (0)???Ω near byte {at}"
+            )),
+            "{guest}"
+        );
+        assert_eq!(p.read("keep.wasm"), b"sentinel");
+    }
+
+    // The matched identity and nearby printable Unicode stay intact.
+    p.put(
+        "good.wat",
+        &format!(
+            r#"(module (func {name} (result i32) i32.const 5)
+        (func (export "main") (result i32) (call {name})))"#
+        ),
+    );
+    for guest in [false, true] {
+        let build = ["build", "good.wat", "-o", "good.wasm"];
+        if guest {
+            p.guest("c1.wasm", &build, 0);
+        } else {
+            p.cli(&build, 0);
+        }
+        assert_eq!(p.cli(&["run", "good.wasm"], 0), "5\n");
+    }
+}
+
+#[test]
 fn rejected_guest_builds_preserve_existing_output() {
     let p = Project::new("guest-errors");
     p.seed();

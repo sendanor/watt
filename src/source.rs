@@ -294,6 +294,14 @@ fn blank(bytes: &mut [u8]) {
 // wast counts LF when displaying an error. For display only, replace
 // each bare CR with one LF so the original byte span still applies.
 fn render_wast_error(error: wast::Error, source: &str, restore_text: bool) -> wast::Error {
+    // Resolution errors interpolate decoded WAT names. Keep the error's
+    // span and escape only the message, before wast adds its own lines.
+    let message = error.message();
+    let rendered = crate::output::single_line(&message);
+    let error = match rendered {
+        std::borrow::Cow::Borrowed(_) => error,
+        std::borrow::Cow::Owned(text) => wast::Error::new(error.span(), text),
+    };
     let mut breaks = source
         .match_indices('\r')
         .filter(|&(offset, _)| newline_at(source.as_bytes(), offset))

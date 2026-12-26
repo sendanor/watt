@@ -2,7 +2,7 @@
 
 [compiler.watt](compiler.watt) is a single-file WATT compiler. It reads text from a WASI directory, scans nested lists, resolves function signatures before bodies, checks the numeric operand stack and emits WebAssembly binary sections. It has no assembler, compiler or process imports. It can compile its own source.
 
-An unresolved function or global name reports its namespace, identifier, source path and zero-based UTF-8 byte offset. For example, `call $absent` produces `compiler: unknown function $absent near byte …`. Quoted identifiers are decoded and control bytes are displayed as `?`. A failure in a source dependency also reports the entry import location. Numeric index errors remain separate.
+An unresolved function or global name reports its namespace, identifier, source path and zero-based UTF-8 byte offset. For example, `call $absent` produces `compiler: unknown function $absent near byte …`. The guest decodes quoted identifiers and displays each byte of a control character or Unicode line or paragraph separator as `?`. A failure in a source dependency also reports the entry import location. Numeric index errors remain separate.
 
 An inline test needs a function export. Both an inline export and a separate module export work. If the export is missing, the compiler points to the opening parenthesis of the test in its source file. The diagnostic includes the function identifier when present. An anonymous function has no identifier, even if its test has a name.
 
