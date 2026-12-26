@@ -259,6 +259,26 @@ fn lex(source: &str) -> Result<Vec<Token>> {
         .map_err(|error| render_wast_error(error, source, false))?)
 }
 
+// Compare the binding without losing the source spelling used for field IDs
+// and edits. The WAT lexer defines which escapes form an identifier.
+fn same_identifier(a: &str, b: &str) -> bool {
+    if !a.starts_with("$\"") && !b.starts_with("$\"") {
+        return a == b;
+    }
+    identifier_key(a)
+        .zip(identifier_key(b))
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn identifier_key(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let mut end = 0;
+    let token = Lexer::new(text).parse(&mut end).ok()??;
+    if token.kind != TokenKind::Id || end != text.len() {
+        return None;
+    }
+    token.id(text).ok()
+}
+
 // Match WAT unsigned indices, including hex and digit separators.
 fn index(text: &str) -> Option<usize> {
     let buf = wast::parser::ParseBuffer::new(text).ok()?;

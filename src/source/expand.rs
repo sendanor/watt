@@ -1,6 +1,6 @@
 //! Deterministic source transformations. A macro is lowered to a private
 //! function, giving it a fresh local namespace and Wasm's argument order.
-use super::{lex, newline_at, tree, Form, Span, TokenKind};
+use super::{lex, newline_at, same_identifier, tree, Form, Span, TokenKind};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -149,7 +149,12 @@ fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<
         let f = root
             .children
             .iter()
-            .find(|f| f.head() == "func" && f.children.get(1).is_some_and(|n| n.text == id))
+            .find(|f| {
+                f.head() == "func"
+                    && f.children
+                        .get(1)
+                        .is_some_and(|n| same_identifier(n.text, id))
+            })
             .context("unknown pipeline stage")?;
         let types = |head| {
             f.children

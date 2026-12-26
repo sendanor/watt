@@ -1,5 +1,5 @@
 //! Shared, revisioned source model for the CLI, editor and offline tools.
-use super::{expand, lex, tree, Form, Span, Token, TokenKind};
+use super::{expand, identifier_key, lex, same_identifier, tree, Form, Span, Token, TokenKind};
 use crate::{compiler, disk::Disk, host};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -341,26 +341,6 @@ impl<'a> Tree<'a> {
         doc::tasks(self, &mut view);
         Ok(view)
     }
-}
-
-// Compare the binding without losing the source spelling used for field IDs
-// and edits. The WAT lexer defines which escapes form an identifier.
-fn same_identifier(a: &str, b: &str) -> bool {
-    if !a.starts_with("$\"") && !b.starts_with("$\"") {
-        return a == b;
-    }
-    identifier_key(a)
-        .zip(identifier_key(b))
-        .is_some_and(|(a, b)| a == b)
-}
-
-fn identifier_key(text: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let mut end = 0;
-    let token = wast::lexer::Lexer::new(text).parse(&mut end).ok()??;
-    if token.kind != TokenKind::Id || end != text.len() {
-        return None;
-    }
-    token.id(text).ok()
 }
 
 impl Form<'_> {

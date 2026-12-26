@@ -5401,7 +5401,7 @@
           (then
             (local.set $name (i32.add (local.get $f) (i32.const 32)))
             (if (i32.lt_u (local.get $name) (call $after (local.get $f)))
-              (then (br_if $found (call $same_name (local.get $name) (local.get $id)))))))
+              (then (br_if $found (call $same_identifier (local.get $name) (local.get $id)))))))
         (local.set $f (call $after (local.get $f)))
         (br $more)))
     (call $reject (i32.ne (call $pipe_types (local.get $f) (i32.const 5100)) (local.get $arity)) (i32.const 60750))
