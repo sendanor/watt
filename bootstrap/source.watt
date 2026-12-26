@@ -644,10 +644,11 @@
     (select (local.get $value) (i64.const -1) (local.get $digit)))
 
   ;; Resolve type uses by index or name, including forward references.
+  ;; Type-only source imports occupy the same indices as local types.
   ;; For an alias lookup only distinct and alias declarations participate.
   (func $type_definition (param $name i32) (param $alias i32) (result i32)
     (local $p i32) (local $head i32) (local $index i32) (local $ordinal i32)
-    (local $matches i32)
+    (local $matches i32) (local $decl i32)
     (local.set $index (i32.const -1))
     (if (i32.ne (call $initial (local.get $name)) (i32.const 36))
       (then (local.set $index (call $index (local.get $name)))))
@@ -657,17 +658,23 @@
         (br_if $done (i32.ge_u (local.get $p) (call $after (global.get $output))))
         (block $skip
           (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
-          (local.set $head (call $next (local.get $p)))
+          (local.set $decl (local.get $p))
+          (local.set $head (call $next (local.get $decl)))
           (if (local.get $alias)
             (then
               (br_if $skip (i32.eqz (i32.or (call $is (local.get $head) (i32.const 5120))
                     (call $is (local.get $head) (i32.const 5130)))))
               (local.set $matches (call $same_name (call $next (local.get $head)) (local.get $name))))
             (else
+              (if (call $is (local.get $head) (i32.const 5210))
+                (then
+                  (local.set $decl (call $child (local.get $p) (i32.const 5110)))
+                  (br_if $skip (i32.eqz (local.get $decl)))
+                  (local.set $head (call $next (local.get $decl)))))
               (br_if $skip (i32.eqz (call $is (local.get $head) (i32.const 5110))))
               (local.set $matches (call $same_identifier (call $next (local.get $head)) (local.get $name)))))
           (if (i32.or (i32.eq (local.get $ordinal) (local.get $index)) (local.get $matches))
-            (then (return (local.get $p))))
+            (then (return (local.get $decl))))
           (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1))))
         (local.set $p (call $after (local.get $p)))
         (br $more)))

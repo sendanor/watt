@@ -312,7 +312,11 @@ impl<'a> Tree<'a> {
                     self.root
                         .children
                         .iter()
-                        .filter(|f| f.head() == "type")
+                        .filter_map(|form| match form.head() {
+                            "type" => Some(form),
+                            "import-source" => form.children.get(3).filter(|f| f.head() == "type"),
+                            _ => None,
+                        })
                         .enumerate()
                         .find(|(i, f)| {
                             same_identifier(f.identifier(), id.text)
