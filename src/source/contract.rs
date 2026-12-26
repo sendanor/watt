@@ -210,13 +210,22 @@ impl Rule {
         Ok(body)
     }
 
-    pub fn check_type(&self, ty: &wasmparser::FuncType) -> Result<()> {
+    pub fn check_type(
+        &self,
+        ty: &wasmparser::FuncType,
+        display: impl Fn(&Span) -> Span,
+    ) -> Result<()> {
         if self.guarded() || !self.properties.is_empty() {
             ensure!(
                 ty.params() == vec![wasmparser::ValType::I32; self.arity]
                     && ty.results() == [wasmparser::ValType::I32],
-                "{}: executable predicates require explicit i32 parameters and one i32 result",
-                self.span
+                Located(
+                    self.span.start,
+                    format!(
+                        "{}: executable predicates require explicit i32 parameters and one i32 result",
+                        display(&self.span)
+                    )
+                )
             );
         }
         Ok(())

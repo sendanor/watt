@@ -36,7 +36,7 @@ pub fn apply(
     cases: &mut Vec<Case>,
     display: impl Fn(&Span) -> Span,
 ) -> Result<()> {
-    rule.check_type(ty)?;
+    rule.check_type(ty, &display)?;
     let mut pre = rule
         .contract
         .requires
