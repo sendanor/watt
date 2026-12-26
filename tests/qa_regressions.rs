@@ -2,6 +2,49 @@ mod common;
 use common::Project;
 use std::fs;
 
+#[cfg(unix)]
+#[test]
+fn suite_and_report_reject_aliases_before_the_destination_exists() {
+    let args = [
+        "test",
+        "--emit-wasm",
+        "square.watt",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "report.json",
+    ];
+    let source = include_str!("../examples/square/square.watt");
+    let control = Project::new("separate-outputs");
+    control.put("square.watt", source);
+    control.cli(&args, 0);
+    control.cli(&["check", "suite.wasm"], 0);
+    let report: serde_json::Value = serde_json::from_slice(&control.read("report.json")).unwrap();
+    assert!(report["suite_sha256"].is_string());
+
+    // Both paths initially look absent. The suite write would make the
+    // second path resolve to the same file and the JSON would replace it.
+    for (target, aliases) in [
+        ("suite.wasm", &["report.json"][..]),
+        ("report.json", &["suite.wasm"]),
+        ("shared", &["suite.wasm", "report.json"]),
+    ] {
+        let p = Project::new("aliased-outputs");
+        p.put("square.watt", source);
+        for alias in aliases {
+            std::os::unix::fs::symlink(target, p.0.join(alias)).unwrap();
+        }
+        p.cli(&args, 2);
+        assert!(!p.0.join(target).try_exists().unwrap());
+        for alias in aliases {
+            assert_eq!(
+                fs::read_link(p.0.join(alias)).unwrap(),
+                std::path::Path::new(target)
+            );
+        }
+    }
+}
+
 #[test]
 fn protect_every_source_and_reject_duplicate_values() {
     let p = Project::new("source-outputs");
