@@ -2503,6 +2503,62 @@ fn flat_block_parameters_do_not_change_contract_inputs() {
 }
 
 #[test]
+fn merging_an_identical_example_preserves_the_generated_counterexample() {
+    let p = Project::new("merged-sample");
+    p.put(
+        "fail.watt",
+        r#"(module (func (export "next") (param i32) (result i32)
+          (test $choice-0 (args 7) (expect 7))
+          i32.const 5))"#,
+    );
+    let suite = r#"(interface $Api (func $next (param i32) (result i32)
+          (property $"cho\69ce" (seed 137) (range 7 7) (cases 1) (oracle (local.get 0)))))
+        (test-suite $Checks (target $Api))"#;
+    p.put("gen.watt", suite);
+    p.cli(&["build", "fail.watt", "-o", "target.wasm"], 0);
+    let emit = [
+        "test",
+        "fail.watt",
+        "--suite",
+        "gen.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+    ];
+    p.cli(&emit, 0);
+    let saved = p.read("suite.wasm");
+    let sample = serde_json::json!({"index":0,"seed":137,"version":1,"property":"choice"});
+    for (input, flag, other) in [
+        ("gen.watt", "--impl", "fail.watt"),
+        ("fail.watt", "--suite", "gen.watt"),
+        ("suite.wasm", "--target", "target.wasm"),
+    ] {
+        let out = p.cli(&["test", input, flag, other, "--report", "run.json"], 1);
+        assert_eq!(
+            out.matches("FAIL test_next@choice-0 (0)").count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(out.matches("counterexample ").count(), 1, "{out}");
+        let report: serde_json::Value = serde_json::from_slice(&p.read("run.json")).unwrap();
+        assert_eq!(
+            report["run"]["counterexamples"],
+            serde_json::json!([{"args":[7],"sample":sample}])
+        );
+        if input != "suite.wasm" {
+            let tests = report["tests"].as_array().unwrap();
+            assert_eq!(tests.len(), 1);
+            assert_eq!(tests[0]["generated"], sample);
+            assert_eq!(tests[0]["file"], "gen.watt");
+            assert_eq!(tests[0]["span"]["start"], suite.find("(property").unwrap());
+        }
+    }
+    p.put("gen.watt", &suite.replace("(local.get 0)", "(i32.const 8)"));
+    assert!(p.cli(&emit, 2).contains("conflicting tests"));
+    assert_eq!(p.read("suite.wasm"), saved);
+}
+
+#[test]
 fn comparing_saved_suites_does_not_invent_test_or_contract_changes() {
     let p = Project::new("saved-report-compare");
     let source = include_str!("../examples/contracts/divide.watt");
