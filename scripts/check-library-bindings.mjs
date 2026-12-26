@@ -80,7 +80,44 @@ function mergedSuite(binary) {
   }
 }
 
+// The recursive call names the specialized function. The three field
+// operands have their own namespace even when they spell the same ID.
+function specializedFields() {
+  let reference
+  for (const [name, id, field] of [
+    ["control", "$visit", "$x"],
+    ["same", "$x", "$x"],
+    ["escaped", "$x", '$"\\78"'],
+  ]) {
+    put("fields.watt", `(module
+      (memory (export "memory") 1 1)
+      (interface $Point (field $x i32))
+      (record $Pair (field $x i32) (field $y i32))
+      (generic ${id} (param $T $Point)
+        (func ${id} (param $again i32) (result i32) (local $old i32)
+          (if (local.get $again)
+            (then (return (i32.add (i32.const 100) (call ${id} (i32.const 0))))))
+          (with-object $p $T 0 8 (result i32)
+            (local.set $old (record.get $T ${field} (object.at $p 0)))
+            (record.set $T ${field} (object.at $p 0) (i32.const 77))
+            (i32.add (local.get $old) (offsetof $T ${field})))))
+      (specialize $y ${id} $Pair)
+      (export "visit" (func $y)))`)
+    invoke(name, ["build", "fields.watt", "-o", name + ".wasm"], 0)
+    const bytes = readFileSync(join(root, name + ".wasm"))
+    const { memory, visit } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
+    const pair = new DataView(memory.buffer)
+    pair.setInt32(0, 17, true)
+    pair.setInt32(4, 31, true)
+    assert.equal(visit(1), 117, name)
+    assert.deepEqual([pair.getInt32(0, true), pair.getInt32(4, true)], [77, 31], name)
+    reference ??= bytes
+    assert.deepEqual(bytes, reference, name)
+  }
+}
+
 try {
+  specializedFields()
   put("leaf.watt", '(module (func (export "value") (result i32) i32.const 5))')
   compile("valid", library, probe, 0, "build")
   compile("analysis", library, probe, 0)
