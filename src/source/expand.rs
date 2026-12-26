@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Expansion {
     pub text: String,
     pub origins: Vec<Origin>,
+    // The diagnostic map gives each helper one representative caller.
+    // Coverage needs the individual call instructions inside helpers.
+    #[serde(skip)]
+    nested_calls: BTreeMap<usize, usize>,
 }
 
 #[derive(Serialize)]
@@ -76,6 +80,23 @@ impl Expansion {
             }
         }
         pos.saturating_add_signed(delta)
+    }
+
+    pub(super) fn coverage_site(&self, pos: usize) -> Option<usize> {
+        let next = self.origins.partition_point(|o| o.generated.end <= pos);
+        if let Some(origin) = self.origins.get(next) {
+            // Appended helpers occupy no range in the input. Executing a
+            // shared body says nothing about which caller reached it.
+            if origin.replaced.is_empty() && origin.generated.contains(&pos) {
+                if let Some(&call) = self.nested_calls.get(&pos) {
+                    return Some(call);
+                }
+                // Retain the definition fallback for an unused macro and
+                // the single site for a pipeline's private implementation.
+                return (origin.site.start == origin.definition.start).then_some(origin.site.start);
+            }
+        }
+        Some(self.original(pos))
     }
 }
 
@@ -277,6 +298,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
     let mut result = Expansion {
         text: src.to_owned(),
         origins: vec![],
+        nested_calls: BTreeMap::new(),
     };
     if !src.contains("macro") && !src.contains("pipeline") {
         return Ok(result);
@@ -311,7 +333,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         );
         let range = def.span(src);
         let suffix = &src[id.start + id.text.len()..range.end];
-        helpers.push((range.clone(), format!("(func {name}{suffix}")));
+        helpers.push((range.clone(), format!("(func {name}{suffix}"), Vec::new()));
         changes.push(Change {
             site: range.clone(),
             definition: range,
@@ -331,7 +353,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
     // Resolve macro calls in helper bodies after collecting all names, so
     // forward references work without recursive text substitution.
     let mut nested_sites = BTreeMap::new();
-    for (definition, helper) in &mut helpers {
+    for (definition, helper, sites) in &mut helpers {
         let def = root
             .children
             .iter()
@@ -349,7 +371,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                     .entry(target.start)
                     .or_insert_with(|| call.span(src));
                 let start = call.start.saturating_add_signed(shift);
-                calls.push((start..start + call.text.len(), name));
+                calls.push((start..start + call.text.len(), name, call.start));
             }
             stack.extend(
                 node.children
@@ -358,9 +380,20 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                     .filter(|n| !n.children.is_empty()),
             );
         }
-        // Replace from right to left to preserve offsets of earlier calls.
-        for (range, name) in calls.into_iter().rev() {
-            helper.replace_range(range, &format!("call {name}"));
+        // Emit in source order so each offset includes the actual lengths
+        // of earlier replacements, including escaped macro identifiers.
+        if !calls.is_empty() {
+            let mut out = String::with_capacity(helper.len());
+            let mut copied = 0;
+            for (range, name, original) in calls {
+                out.push_str(&helper[copied..range.start]);
+                sites.push((out.len(), original));
+                out.push_str("call ");
+                out.push_str(name);
+                copied = range.end;
+            }
+            out.push_str(&helper[copied..]);
+            *helper = out;
         }
     }
     let mut nodes: Vec<_> = root
@@ -378,7 +411,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 .with_context(|| Located(site.start, format!("{site} near byte {}", site.start)))?;
             generated += helper.len();
             ensure!(generated <= 4 << 20, "expanded source too large");
-            helpers.push((site.clone(), helper));
+            helpers.push((site.clone(), helper, Vec::new()));
             changes.push(Change {
                 site: site.clone(),
                 definition: site,
@@ -443,9 +476,14 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         }
         check_helper_references(src, &root, &(declared..declared + helpers.len()))?;
     }
-    for (definition, helper) in helpers {
+    for (definition, helper, sites) in helpers {
         let start = result.text.len();
         result.text.push('\n');
+        for (offset, original) in sites {
+            result
+                .nested_calls
+                .insert(result.text.len() + offset, original);
+        }
         result.text.push_str(&helper);
         result.origins.push(Origin {
             generated: start..result.text.len(),

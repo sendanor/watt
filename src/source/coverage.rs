@@ -62,10 +62,11 @@ impl Probes {
                         ) {
                             None
                         } else {
-                            let at = expansion.original(span.offset());
-                            let line = starts.partition_point(|&offset| offset <= at);
-                            plan.lines.insert(line);
-                            Some(line)
+                            expansion.coverage_site(span.offset()).map(|at| {
+                                let line = starts.partition_point(|&offset| offset <= at);
+                                plan.lines.insert(line);
+                                line
+                            })
                         };
                         lines.push(line);
                     }

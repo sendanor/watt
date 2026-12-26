@@ -71,4 +71,6 @@ dir=examples/contracts
 
 Use `--coverage` for a measurement without a minimum. A single directive per file accepts integers from 0 to 100. The strictest requested minimum wins. The runner compares ordinary and instrumented results, unions line hits and lists missing lines in source order. Multiple instructions on one line count once. Uncalled functions count. Comments, tests, generated guards and bare block, loop, else and end markers do not count.
 
+The native CLI counts each macro invocation on its own source line, including invocations inside another macro. Executing a shared helper through one call leaves any unexecuted calls on other lines uncovered.
+
 Measurement covers the entry source. The native CLI delegates typed line probes to the [WATT compiler](compatibility.md#line-coverage). Test libraries as entries to check their own lines. Supply target source for an emitted suite with a minimum. Binary-only targets and typed sources requiring macro expansion cannot supply this line map. The WATT shell and Studio enforce the same minimum for [guest numeric suites](compatibility.md#line-coverage), including saved suites run against a new source target. Exit 0 means success, 1 means a failed test or missed minimum and 2 means invalid input, an execution error or unavailable required measurement.

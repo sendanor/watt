@@ -3100,3 +3100,37 @@ fn shared_macro_body_does_not_cover_an_uncalled_call_site() {
         );
     }
 }
+
+#[test]
+fn nested_macro_calls_keep_their_own_coverage_lines() {
+    let p = Project::new("nested-macro-call-sites");
+    let source = r#";; @coverage lines >= 100%
+(module
+  (macro $branch (param $which i32) (result i32)
+    (if (result i32) (local.get $which)
+      (then ($"se\76en"))
+      (else ($seven))))
+  (macro $seven (result i32) (i32.const 7))
+  (func (export "pick") (param i32) (result i32)
+    (test (args 0) (expect 7))
+    ($branch (local.get 0))))
+"#;
+    for (argument, missing) in [(0, 5), (1, 6)] {
+        let text = source.replace("args 0", &format!("args {argument}"));
+        p.put("pick.watt", &text.replace('\n', "\r\n"));
+        let log = p.cli(&["test", "pick.watt", "--no-cache"], 1);
+        assert!(
+            log.contains(&format!("2/3 lines, missing [{missing}]")),
+            "{log}"
+        );
+    }
+    p.put(
+        "pick.watt",
+        &source.replace(
+            "(test (args 0)",
+            "(test (args 1) (expect 7)) (test (args 0)",
+        ),
+    );
+    let log = p.cli(&["test", "pick.watt", "--no-cache"], 0);
+    assert!(log.contains("3/3 lines"), "{log}");
+}
