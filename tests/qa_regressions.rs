@@ -2417,3 +2417,51 @@ fn effect_diagnostics_render_names_without_changing_their_bindings() {
         }
     }
 }
+
+#[test]
+fn suite_extraction_renders_binding_errors_on_one_line() {
+    let p = Project::new("suite-extraction-lines");
+    let name = r"n\0aPASS forged (1)\0d\e2\80\a8Å";
+    let printed = r"n\nPASS forged (1)\r\u{2028}Å";
+    p.put(
+        "suite.watt",
+        &format!(
+            r#"(interface $Api (func $"{name}" (param i32) (result i32)))
+               (test-suite $T (target $Api)
+                 (test $"{name}" (args 1) (expect 1)))"#
+        ),
+    );
+    let target = |export: &str, ty: &str| {
+        format!(r#"(module (func (export "{export}") (param {ty}) (result {ty}) local.get 0))"#)
+    };
+    let args = [
+        "test",
+        "main.watt",
+        "--suite",
+        "suite.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "out.json",
+    ];
+    p.put("main.watt", &target(name, "i32"));
+    p.cli(&args, 0);
+    let suite = p.read("suite.wasm");
+    let report = p.read("out.json");
+    // A literal backslash and 'n' must not bind to a line feed.
+    for (text, reason) in [
+        (target(&name.replace(r"\0a", r"\5cn"), "i32"), "missing"),
+        (target(name, "i64"), "incompatible"),
+    ] {
+        p.put("main.watt", &text);
+        let err = p.cli(&args, 2);
+        assert_eq!(
+            err.lines().next().unwrap(),
+            format!("error: {reason} binding target.{printed}")
+        );
+        assert!(!err.lines().any(|line| line.starts_with("PASS ")), "{err}");
+        assert_eq!(p.read("suite.wasm"), suite);
+        assert_eq!(p.read("out.json"), report);
+    }
+}
