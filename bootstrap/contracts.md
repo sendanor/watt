@@ -28,6 +28,8 @@ See [signed division](../examples/contracts/divide.watt). Place annotations befo
 
 Predicates and generators require explicit i32 parameters and one i32 result. Use folded i32 constants, local reads, arithmetic, bitwise and/or/xor, comparisons and eqz. Nonzero means true. Calls and memory access are forbidden. Evaluation uses Wasm arithmetic and traps.
 
+Local reads use WAT parameter identifiers or unsigned indices. Quoted and escaped spellings resolve to the same parameter when their decoded names agree. The name `$result` is reserved for the result in postconditions, including equivalent quoted spellings.
+
 ## Generate independent expectations
 
 ```watt

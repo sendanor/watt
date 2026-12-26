@@ -1,7 +1,7 @@
 //! A small, closed expression language for i32 contracts and generators.
 //! Compile each expression in isolation. It has no target import, memory
 //! or mutable state and can only read the declared inputs and result.
-use super::{Form, Span};
+use super::{index, same_identifier, Form, Span};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,8 +55,8 @@ fn render(node: &Form<'_>, params: &[String]) -> Result<String> {
     if op == "local.get" {
         let index = params
             .iter()
-            .position(|p| p == arg.text)
-            .or_else(|| arg.text.parse::<usize>().ok())
+            .position(|p| same_identifier(p, arg.text))
+            .or_else(|| index(arg.text))
             .context("unknown contract input")?;
         ensure!(
             index < params.len() && operands.len() == 1,
@@ -241,7 +241,7 @@ pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
             params.extend(group.children.iter().skip(1).map(|_| String::new()));
         } else {
             ensure!(
-                group.identifier() != "$result",
+                !same_identifier(group.identifier(), "$result"),
                 "reserved contract name $result"
             );
             params.push(group.identifier().to_string());
