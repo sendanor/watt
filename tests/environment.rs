@@ -4378,9 +4378,13 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
     use serde_json::{json, Value};
 
     let p = workspace("record-query", false);
-    let source = "(module\r\n  (; café 🛶 ;) (record $Coast (size 512)\r\n    (field $bores (readonly i64) offset=472)))";
-    p.put("coast.watt", source);
-    put(&p, "coast.watt", source);
+    let record = "(record $Coast (size 512)\r\n    (field $bores (readonly i64) offset=472))";
+    let source = format!(
+        "(module\r\n  (generic $Box (param $T scalar) (record $Box (field $value $T)))\r\n  (; café 🛶 ;) {record}\r\n  (specialize $Wide $Box i64))"
+    );
+
+    p.put("coast.watt", &source);
+    put(&p, "coast.watt", &source);
     let before = p.read("dev");
     let args = ["query", "coast.watt", "--type", "Coast"];
     let saved = p.cli(&args, 0);
@@ -4392,6 +4396,9 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
     assert_eq!(layout["alignment"], 8);
     assert_eq!(field["offset"], 472);
     assert_eq!(field["readonly"], true);
+    let record_start = source.find(record).unwrap();
+    assert_eq!(layout["span"]["start"], record_start);
+    assert_eq!(layout["span"]["end"], record_start + record.len());
     let start = field["span"]["start"].as_u64().unwrap() as usize;
     let end = field["span"]["end"].as_u64().unwrap() as usize;
     assert_eq!(
@@ -4449,6 +4456,7 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
         session(&p, &["lsp"], &input, 0),
     ] {
         assert!(wire.contains(r#""offset":480"#), "{wire}");
+        assert!(wire.contains("unknown record missing"), "{wire}");
         assert_eq!(wire.matches(r#""code":-32602"#).count(), 4, "{wire}");
     }
     let input = ["query", "coast.watt", "--type", "Coast", "--stdin"];

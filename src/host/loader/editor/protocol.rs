@@ -393,22 +393,29 @@ impl Scope {
     }
 }
 
+enum SnapshotError {
+    Source,
+    Record(String),
+}
+
 fn snapshot(
     scope: &mut Scope,
     text: &str,
     selector: Option<&str>,
     docs: Option<Documents<'_>>,
-) -> Result<Value> {
+) -> std::result::Result<Value, SnapshotError> {
     let record = selector
         .map(super::type_query::selector)
         .transpose()
-        .map_err(|_| fault("invalid record selector"))?
+        .map_err(|e| SnapshotError::Record(e.to_string()))?
         .flatten();
     let selector = selector.filter(|_| record.is_none());
     scope.text = text.as_bytes().to_vec();
     // Check accepts standalone test suites. Patch previews still require
     // a production build of the proposed source.
-    let (verb, detail) = scope.validate("check", docs)?;
+    let (verb, detail) = scope
+        .validate("check", docs)
+        .map_err(|_| SnapshotError::Source)?;
     let mut args = vec![detail.as_str()];
     if let Some(key) = selector {
         args.extend(["--select", key]);
@@ -416,25 +423,26 @@ fn snapshot(
     // Match the native editor. Only lint compilable documents. A field
     // selector still needs the query tool's narrower response shape.
     let bytes = if selector.is_none() && detail.is_empty() && verb != "rejected-query" {
-        scope.invoke("lint", &["--json"], None)?
+        scope.invoke("lint", &["--json"], None)
     } else {
-        scope.invoke(verb, &args, None)?
+        scope.invoke(verb, &args, None)
+    }
+    .map_err(|_| SnapshotError::Source)?;
+    let view: Value = serde_json::from_slice(&bytes).map_err(|_| SnapshotError::Source)?;
+    if !view["diagnostics"].is_array() || (selector.is_none() && !view["symbols"].is_array()) {
+        return Err(SnapshotError::Source);
+    }
+    let Some(name) = record else {
+        return Ok(view);
     };
-    let view: Value = serde_json::from_slice(&bytes)
-        .ok()
-        .ok_or(fault("invalid source snapshot"))?;
-    (view["diagnostics"].is_array() && (selector.is_some() || view["symbols"].is_array()))
-        .then_some(view)
-        .ok_or(fault("incomplete source snapshot"))
-        .and_then(|view| {
-            let Some(name) = record else { return Ok(view) };
-            let layout = if super::type_query::invalid(&view) {
-                Value::Null
-            } else {
-                scope.record_layout(&name)?
-            };
-            super::type_query::report(view, layout, &name).map_err(|_| fault("unknown record"))
-        })
+    let layout = if super::type_query::invalid(&view) {
+        Value::Null
+    } else {
+        scope
+            .record_layout(&name)
+            .map_err(|_| SnapshotError::Record("record layout failed".into()))?
+    };
+    super::type_query::report(view, layout, &name).map_err(|e| SnapshotError::Record(e.to_string()))
 }
 
 // The editor emits literal UTF-8 fragments separated by byte 1. Values
@@ -741,7 +749,10 @@ pub(super) fn serve(
                         selector,
                         path.map(|_| &mut read as Documents),
                     ) {
-                        Err(_) => error(scope.source_error(text, "invalid selector")),
+                        Err(SnapshotError::Source) => {
+                            error(scope.source_error(text, "invalid selector"))
+                        }
+                        Err(SnapshotError::Record(message)) => error(&message),
                         Ok(mut view) if op == 8 => {
                             if selector.is_none() || view.get("type").is_some() {
                                 view["file"] = json!(uri);

@@ -4522,13 +4522,12 @@
     (call $decimal (i32.sub (i32.load (i32.sub (call $next (local.get $t)) (i32.const 16))) (i32.sub (i32.load offset=12 (global.get $source)) (i32.const 1)))))
 
   ;; Print a declaration name and its original half-open source span.
-  (func $layout-item (param $t i32) (param $width i32) (local $name i32)
+  (func $layout-item (param $t i32) (local $name i32)
     (local.set $name (call $first (local.get $t)))
     (call $text (i32.const 37520))
     (call $json-string (i32.load (local.get $name)) (call $size (local.get $name)))
     (call $json-span (local.get $t))
-    (call $text (i32.const 37536))
-    (call $decimal (local.get $width)))
+    (call $text (i32.const 37536)))
 
   ;; Inspect only declarations in the original entry. The checked query
   ;; separately validates bodies and imports in the normal expanded project.
@@ -4554,10 +4553,13 @@
               (then (br_if $found (call $equal (local.get $ptr) (i32.add (i32.load (local.get $name)) (i32.const 1)) (local.get $len)))))))
         (local.set $t (call $next (local.get $t)))
         (br $more)))
+    ;; Specialization can relink the selected declaration's next token.
+    ;; Capture its original closing parenthesis before resolving types.
+    (call $layout-item (local.get $t))
     (call $semantics (local.get $root))
     (local.set $id (call $record (local.get $name)))
     (local.set $d (call $desc (local.get $id)))
-    (call $layout-item (local.get $t) (i32.load offset=12 (local.get $d)))
+    (call $decimal (i32.load offset=12 (local.get $d)))
     (call $text (i32.const 37552))
     (call $decimal (i32.load offset=16 (local.get $d)))
     (call $text (i32.const 37568))
@@ -4566,7 +4568,8 @@
       (then (local.set $f (call $next (local.get $f)))))
     (loop $fields
       (local.set $width (call $width (call $field-type (local.get $f))))
-      (call $layout-item (local.get $f) (local.get $width))
+      (call $layout-item (local.get $f))
+      (call $decimal (local.get $width))
       (call $text (i32.const 37552))
       (call $decimal (local.get $width))
       (call $text (i32.const 37584))

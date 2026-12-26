@@ -3875,10 +3875,14 @@ test("record queries use the current source revision and compiler layout", async
   const requests = [
     { method: "textDocument/didOpen", params: { textDocument: { uri, version: 1, text: source } } },
     { method: "watt/query", id: 1, params: { textDocument: { uri }, select: '(type "Coast")' } },
+    { method: "watt/query", id: 2, params: { textDocument: { uri }, select: '(type "Missing")' } },
   ];
   const lsp = await post({ action: "shell", raw: "lsp", stdin: requests.map(lspFrame).join(""), revision }, owner);
   assert.equal(lsp.passed, true, lsp.error);
-  const report = lspReplies(lsp).find(message => message.id === 1).result;
+  const replies = lspReplies(lsp);
+  const report = replies.find(message => message.id === 1).result;
+  assert.deepEqual(replies.find(message => message.id === 2).error,
+    { code: -32602, message: "unknown record Missing" });
   assert.equal(report.file, uri);
   assert.equal(report.type.fields[0].offset, 472);
   assert.deepEqual(await snapshot(env.DB, owner), before);
