@@ -62,7 +62,9 @@ function checkDocs() {
       "(module", "  (; Count 🌍", "     TODO: first", "     (; TODO: hidden ;)",
       "     @fixme second", "  ;)",
       '  (func $counter (result i32) i32.const 7)', "  ;; Detached text.", "",
-      '  (func $other (result i32) i32.const 8))', "",
+      '  (func $other (result i32) i32.const 8)',
+      // The directive is on its own line after code, even with bare CR.
+      "  ;; @coverage lines >= 100%", ")", "",
     ].join(endings[names[i]])
     writeFileSync(join(dir, file), text)
     const span = (token, line) => {
@@ -81,17 +83,20 @@ function checkDocs() {
     const report = `${file}:3:6 TODO first\n${file}:5:6 FIXME second\n`
     verify(JSON.parse(run(["query", file])))
     assert.equal(run(["doc", file, "--format", "tasks"]).toString(), report)
-    commands.push("query " + file, "doc " + file + " --format tasks")
-    expected.push({ verify, report })
+    const review = JSON.parse(run(["review", file]))
+    assert.equal(review.coverage, 100, file)
+    commands.push("query " + file, "doc " + file + " --format tasks", "review " + file)
+    expected.push({ verify, report, review })
   }
   run(["disk", "create", "docs.disk", ...modules, ...files])
   const disk = join(dir, "docs.disk")
   const before = readFileSync(disk)
   const lines = run(["run", "--shell", "--disk", "docs.disk", "watt.wasm"],
     [...commands, "exit", ""].join("\n")).toString().split("\n")
-  for (const { verify, report } of expected) {
+  for (const { verify, report, review } of expected) {
     verify(JSON.parse(lines.shift()))
     assert.equal(lines.splice(0, 2).join("\n") + "\n", report)
+    assert.deepEqual(JSON.parse(lines.shift()), review)
   }
   assert.deepEqual(lines, [""])
   assert.deepEqual(readFileSync(disk), before)
