@@ -202,14 +202,13 @@ impl<'a> Form<'a> {
         Ok(wast::parser::parse::<&str>(&buffer)?.to_owned())
     }
 
-    fn type_import(&self, source: &str) -> Result<TypeImport> {
-        let span = self.span(source);
+    fn type_import(&self, span: Span) -> Result<TypeImport> {
         let [_, module, name, decl] = self.children.as_slice() else {
-            bail!("{span}: malformed type import");
+            bail!("malformed type import");
         };
         ensure!(
             matches!(decl.children.as_slice(), [_, id, func] if id.text.starts_with('$') && func.head() == "func"),
-            "{span}: import-source supports only functions or explicit function types"
+            "import-source supports only functions or explicit function types"
         );
         Ok(TypeImport {
             span,
@@ -626,13 +625,23 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                 if field.head() == "import-source" {
                     let span = field.span(source);
                     if let Some(decl) = field.children.get(3).filter(|n| n.head() == "type") {
-                        type_imports.push(field.type_import(source)?);
+                        // Signature parsing uses a synthetic module. Its offsets do
+                        // not belong to this file, so keep the enclosing import.
+                        type_imports.push(field.type_import(span.clone()).with_context(|| {
+                            expand::Located(span.start, display(&span).to_string())
+                        })?);
                         // Preserve the inner WAT type and its original offsets.
                         blank(&mut wat[span.start..decl.start]);
                         blank(&mut wat[decl.start + decl.text.len()..span.end]);
                         continue;
                     }
-                    ensure!(is_func, "{span}: import-source supports only functions");
+                    ensure!(
+                        is_func,
+                        expand::Located(
+                            span.start,
+                            format!("{}: import-source supports only functions", display(&span))
+                        )
+                    );
                     imports.insert(function, span);
                     let pos = field.children[0].start;
                     wat[pos + 6..pos + 13].fill(b' ');

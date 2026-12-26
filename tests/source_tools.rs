@@ -1031,6 +1031,20 @@ fn unsupported_source_import_points_to_its_declaration() {
     assert_eq!(replies[2]["result"]["diagnostics"][0]["span"], span);
     assert_eq!(replies[3]["params"]["diagnostics"], json!([]));
     assert_eq!(p.read("entry.watt"), source.as_bytes());
+    // Neither a malformed type declaration nor its isolated WAT signature
+    // can supply a byte offset into the surrounding module.
+    for member in [
+        "(type $N (struct))",
+        "(type $N (func (param bad-type)))",
+        "(type $N (func)) (extra)",
+    ] {
+        p.put("entry.watt", &source.replace("(global $n i32)", member));
+        let query = parse(&p.cli(&["query", "entry.watt"], 0));
+        let issue = &query["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(issue["span"], span, "{member}: {issue}");
+        assert!(p.cli(&["check", "entry.watt"], 2).contains("3:14:"));
+    }
 }
 
 #[test]
