@@ -467,47 +467,73 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     Ok(Some(args.remove(i)))
 }
 
-// A selector may itself be named "--type". Inspect only option positions
-// before extracting the new option so the existing symbol query is unchanged.
-fn record_option(args: &mut Vec<String>) -> Result<Option<String>> {
-    let mut index = 0;
-    let mut selected = None;
-    while let Some(option) = args.get(index) {
-        let value = args.get(index + 1);
-        match option.as_str() {
-            "--type" => {
-                ensure!(selected.replace(index).is_none(), "repeated --type");
-                index += 2;
+#[derive(Default)]
+struct QueryOptions {
+    root: Option<String>,
+    format: Option<String>,
+    symbol: Option<String>,
+    select: Option<String>,
+    record: Option<String>,
+    stdin: bool,
+    parameter_hints: bool,
+}
+
+impl QueryOptions {
+    fn take(args: &mut Vec<String>) -> Result<Self> {
+        let mut options = Self::default();
+        let mut pending = std::mem::take(args).into_iter();
+        // Consume an option and its operand together. A legal symbol such as
+        // --stdin must never grant a read from the caller's input stream.
+        while let Some(arg) = pending.next() {
+            let slot = match arg.as_str() {
+                "--root" => &mut options.root,
+                "--format" => &mut options.format,
+                "--symbol" => &mut options.symbol,
+                "--select" => &mut options.select,
+                "--type" => &mut options.record,
+                "--stdin" => {
+                    ensure!(!options.stdin, "repeated {arg}");
+                    options.stdin = true;
+                    continue;
+                }
+                "--parameter-hints" => {
+                    ensure!(!options.parameter_hints, "repeated {arg}");
+                    options.parameter_hints = true;
+                    continue;
+                }
+                _ => {
+                    args.push(arg);
+                    continue;
+                }
+            };
+            ensure!(slot.is_none(), "repeated {arg}");
+            let value = pending
+                .next()
+                .with_context(|| format!("missing value for {arg}"))?;
+            if matches!(arg.as_str(), "--root" | "--format") {
+                ensure!(!value.starts_with("--"), "missing value for {arg}");
             }
-            "--format" => {
+            if arg == "--type" {
                 ensure!(
-                    value.is_none_or(|value| value != "--type"),
-                    "missing value for --format"
+                    !value.is_empty() && !value.starts_with('-'),
+                    "missing value for {arg}"
                 );
-                index += 2;
             }
-            "--root" | "--symbol" | "--select" => index += 2,
-            _ => index += 1,
+            *slot = Some(value);
         }
-    }
-    let Some(index) = selected else {
-        return Ok(None);
-    };
-    // These options need adjacent operands. Do not let removing a
-    // different option shift an unrelated argument into the value slot.
-    for (i, arg) in args.iter().enumerate() {
-        if i == index || matches!(arg.as_str(), "--format" | "--root") {
-            ensure!(
-                args.get(i + 1)
-                    .is_some_and(|arg| !arg.is_empty() && !arg.starts_with('-')),
-                "missing value for {arg}"
-            );
+        if let Some(name) = options.record.as_deref() {
+            for (arg, value) in [("--format", &options.format), ("--root", &options.root)] {
+                ensure!(
+                    value
+                        .as_ref()
+                        .is_none_or(|value| !value.is_empty() && !value.starts_with('-')),
+                    "missing value for {arg}"
+                );
+            }
+            host::type_query::validate_name(name)?;
         }
+        Ok(options)
     }
-    let name = args.remove(index + 1);
-    args.remove(index);
-    host::type_query::validate_name(&name)?;
-    Ok(Some(name))
 }
 
 fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) -> Result<()> {
@@ -734,29 +760,34 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if matches!(command, "doc" | "lint") {
         return reports(command, args, None);
     }
-    let record = if command == "query" {
-        record_option(&mut args)?
+    let query = if command == "query" {
+        QueryOptions::take(&mut args)?
     } else {
-        None
+        QueryOptions::default()
     };
-    let root_option = option(&mut args, "--root")?;
+    let root_option = if command == "query" {
+        query.root
+    } else {
+        option(&mut args, "--root")?
+    };
     let root = Path::new(root_option.as_deref().unwrap_or("."));
-    let mut format = String::new();
+    let mut format = if command == "query" {
+        query.format.unwrap_or_else(|| "json".into())
+    } else {
+        String::new()
+    };
+    let record = query.record;
+    let symbol = query.symbol;
+    let select = query.select;
     let mut write = false;
     let mut strict = false;
-    let mut symbol = None;
-    let mut select = None;
     let mut disk = None;
     let mut fuse = true;
-    let stdin = command == "query" && flag(&mut args, "--stdin");
+    let stdin = query.stdin;
     let parameter_hints =
-        matches!(command, "query" | "fmt") && flag(&mut args, "--parameter-hints");
+        query.parameter_hints || (command == "fmt" && flag(&mut args, "--parameter-hints"));
     match command {
-        "query" => {
-            symbol = option(&mut args, "--symbol")?;
-            select = option(&mut args, "--select")?;
-            format = option(&mut args, "--format")?.unwrap_or_else(|| "json".into());
-        }
+        "query" => {}
         "fmt" | "patch" | "tool" => {
             write = flag(&mut args, "--write");
             if command == "fmt" {
