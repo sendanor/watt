@@ -11,6 +11,7 @@ use std::{fs, io};
 mod doc;
 mod duplicates;
 mod edit;
+mod hints;
 mod server;
 mod tool;
 
@@ -567,6 +568,8 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let mut disk = None;
     let mut fuse = true;
     let stdin = command == "query" && flag(&mut args, "--stdin");
+    let parameter_hints =
+        matches!(command, "query" | "fmt") && flag(&mut args, "--parameter-hints");
     match command {
         "query" => {
             symbol = option(&mut args, "--symbol")?;
@@ -596,6 +599,10 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         args.len() == expected && args.iter().all(|s| !s.starts_with('-')) && !(strict && write),
         "invalid watt {command} arguments"
     );
+    ensure!(
+        !parameter_hints || (!write && !strict && select.is_none() && format != "source"),
+        "--parameter-hints requires a formatting preview or a JSON query without --select"
+    );
     let file = &args[usize::from(command == "tool")];
     let path = Path::new(file);
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
@@ -617,7 +624,13 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let check = |src: &str| check_source(path, file, root, src, stdin);
     match command {
         "fmt" => {
-            let next = tree.formatted();
+            let next = if parameter_hints {
+                check(&text)?;
+                let view = tree.analyze(file)?;
+                tree.annotated_format(&tree.parameter_hints(&view))?
+            } else {
+                tree.formatted()
+            };
             if strict {
                 if next != text {
                     eprintln!("Formatting would change {file}. Preview with 'watt fmt {file}' or save with --write.");
@@ -649,7 +662,17 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
             ensure!(format == "json", "unknown query format");
             let mut view = tree.analyze(file)?;
-            if let Err(e) = check(&text) {
+            let checked = check(&text);
+            let hints = parameter_hints
+                .then(|| {
+                    if checked.is_ok() {
+                        serde_json::to_value(tree.parameter_hints(&view))
+                    } else {
+                        Ok(json!([]))
+                    }
+                })
+                .transpose()?;
+            if let Err(e) = checked {
                 view.compile_error(&text, &e);
             }
             if let Some(name) = symbol {
@@ -657,6 +680,10 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
             if let Some(q) = select {
                 println!("{}", edit::select(&tree, &view, &q)?);
+            } else if let Some(hints) = hints {
+                let mut report = serde_json::to_value(view)?;
+                report["parameterHints"] = hints;
+                println!("{report}");
             } else {
                 println!("{}", serde_json::to_string(&view)?);
             }

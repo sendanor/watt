@@ -174,7 +174,14 @@ impl Editor {
         let uri = doc["uri"].as_str().unwrap_or_default();
         let result = match method {
             "initialize" => {
-                json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"documentFormattingProvider":true,"hoverProvider":true}})
+                let mut capabilities = json!({
+                    "textDocumentSync":1,"documentSymbolProvider":true,
+                    "documentFormattingProvider":true,"hoverProvider":true
+                });
+                if params["capabilities"]["textDocument"]["inlayHint"].is_object() {
+                    capabilities["inlayHintProvider"] = json!({});
+                }
+                json!({"capabilities":capabilities})
             }
             "shutdown" => {
                 self.shutdown = true;
@@ -213,6 +220,20 @@ impl Editor {
                 return Ok(Some(publish(uri, text, &self.documents)));
             }
             _ if id.is_null() => return Ok(None),
+            "textDocument/inlayHint" => {
+                let (_, text) = self.documents.get(uri).context("document not open")?;
+                let mut result = Vec::new();
+                if let Ok(tree) = Tree::parse(text) {
+                    if let Ok(view) = tree.analyze(uri) {
+                        result =
+                            hints::lsp_hints(text, &tree.parameter_hints(&view), &params["range"])?;
+                        if !result.is_empty() && check(uri, text, &self.documents).is_err() {
+                            result.clear();
+                        }
+                    }
+                }
+                Value::Array(result)
+            }
             _ => {
                 let (_, text) = self.documents.get(uri).context("document not open")?;
                 let tree = Tree::parse(text)?;
@@ -231,8 +252,7 @@ impl Editor {
                     }
                     "textDocument/hover" => {
                         let cursor = &params["position"];
-                        let line = cursor["line"].as_u64().context("missing line")?;
-                        let col = cursor["character"].as_u64().context("missing character")?;
+                        let (line, col) = hints::lsp_position(cursor)?;
                         // Resolve call operands before falling back to the enclosing function.
                         let mut reference = None;
                         let mut previous = "";
