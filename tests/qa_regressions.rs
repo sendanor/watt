@@ -153,6 +153,99 @@ fn suite_limits_and_names_are_checked_before_writing() {
 }
 
 #[test]
+fn test_labels_use_decoded_identifiers_and_original_spans() {
+    let p = Project::new("case-labels");
+    let emit = [
+        "test",
+        "cases.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "cases.json",
+    ];
+    for (header, target, tail) in [
+        (
+            r#"(module (func (export "unit") (param i32) (result i32)"#,
+            "",
+            "local.get 0))",
+        ),
+        (
+            "(interface $M (func $unit (param i32) (result i32)))\r\n(test-suite $T (target $M)",
+            "$unit ",
+            ")",
+        ),
+    ] {
+        let mut baseline = None;
+        for label in ["$check", r#"$"check""#, r#"$"ch\65ck""#] {
+            let case = format!("(test {target}{label} (args 5) (expect 5))");
+            let prefix = format!("{header} ;; 🌍\r\n  ");
+            p.put("cases.watt", &format!("{prefix}{case} {tail}"));
+            p.cli(&emit, 0);
+            let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+            let test = &report["tests"][0];
+            assert_eq!(test["id"], "test_unit@check");
+            assert_eq!(test["export"], test["id"]);
+            assert_eq!(test["span"]["start"], prefix.len());
+            assert_eq!(test["span"]["end"], prefix.len() + case.len());
+            let suite = p.read("suite.wasm");
+            assert_eq!(baseline.get_or_insert_with(|| suite.clone()), &suite);
+        }
+        // Different inputs cannot make two spellings of one label distinct.
+        let old_report = p.read("cases.json");
+        let cases = format!(
+            r#"{header} (test {target}$check (args 5) (expect 5)) (test {target}$"ch\65ck" (args 8) (expect 8)) {tail}"#
+        );
+        p.put("cases.watt", &cases);
+        p.cli(&["check", "cases.watt"], 2);
+        p.cli(&emit, 2);
+        assert_eq!(p.read("suite.wasm"), baseline.unwrap());
+        assert_eq!(p.read("cases.json"), old_report);
+    }
+}
+
+#[test]
+fn standalone_members_bind_by_decoded_name_to_the_saved_target() {
+    let p = Project::new("suite-identifiers");
+    p.put(
+        "plain.watt",
+        r#"(module (func (export "unit") (param i32) (result i32) local.get 0))"#,
+    );
+    p.cli(&["build", "plain.watt", "-o", "target.wasm"], 0);
+    let plain = "(interface $Meter (func $unit (param i32) (result i32)))\n\
+        (test-suite $T (target $Meter) (test $unit $check (args 5) (expect 5)))";
+    let emit = ["test", "suite.watt", "--emit-wasm", "-o", "suite.wasm"];
+    p.put("suite.watt", plain);
+    p.cli(&emit, 0);
+    let suite = p.read("suite.wasm");
+    for text in [
+        plain.replace("target $Meter", r#"target $"M\65ter""#),
+        plain.replace("func $unit", r#"func $"un\69t""#),
+        plain.replace("test $unit", r#"test $"un\69t""#),
+        plain.replace("$unit", r#"$"un\69t""#),
+    ] {
+        p.put("suite.watt", &text);
+        p.cli(&["check", "suite.watt"], 0);
+        p.cli(&emit, 0);
+        assert_eq!(p.read("suite.wasm"), suite);
+    }
+    let log = p.cli(&["test", "suite.wasm", "--target", "target.wasm"], 0);
+    assert!(log.contains("PASS test_unit@check"));
+    for text in [
+        plain.replace("test $unit", r#"test $"Un\69t""#),
+        plain.replace("target $Meter", r#"target $"m\65ter""#),
+        plain.replace(
+            "(func $unit",
+            r#"(func $"un\69t" (param i32) (result i32)) (func $unit"#,
+        ),
+    ] {
+        p.put("suite.watt", &text);
+        p.cli(&emit, 2);
+        assert_eq!(p.read("suite.wasm"), suite);
+    }
+}
+
+#[test]
 fn directive_boundaries_and_instrumentation_namespaces() {
     let p = Project::new("probe-names");
     p.put("profile.wat",r#"(module (func $f (export "main") (export "__watt_hits_51") (result i32) (i32.const 5)))"#);
