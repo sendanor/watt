@@ -3,6 +3,35 @@ use common::Project;
 use std::fs;
 
 #[test]
+fn contract_parameter_names_must_be_unique_after_decoding() {
+    let p = Project::new("unique-contract-inputs");
+    let suite = |params: &str| {
+        format!(
+            ";; π\r\n(interface $Api (func $diff {params} (result i32)
+          (requires (i32.eq (local.get 0) (i32.const 5)))))
+         (test-suite $Checks (target $Api) (test $diff (args 5 4) (expect 1)))"
+        )
+    };
+    let emit = ["test", "diff.watt", "--emit-wasm", "-o", "suite.wasm"];
+    for params in ["(param i32 i32)", "(param $a i32) (param $A i32)"] {
+        p.put("diff.watt", &suite(params));
+        p.cli(&emit, 0);
+    }
+    let previous = p.read("suite.wasm");
+    for second in ["$a", r#"$"\61""#] {
+        let text = suite(&format!("(param $a i32) (param {second} i32)"));
+        let byte = text.rfind(second).unwrap();
+        p.put("diff.watt", &text);
+        for args in [&["check", "diff.watt"][..], &emit[..]] {
+            let err = p.cli(args, 2);
+            assert!(err.contains("duplicate contract parameter"), "{err}");
+            assert!(err.contains(&format!("near byte {byte}")), "{err}");
+        }
+        assert_eq!(p.read("suite.wasm"), previous);
+    }
+}
+
+#[test]
 fn generated_cases_use_decoded_property_names() {
     let p = Project::new("property-names");
     let property = "(property NAME (seed 42) (cases 2) (range 0 10) (oracle (local.get $x)))";
