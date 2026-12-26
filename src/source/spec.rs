@@ -1,5 +1,7 @@
 //! Shared parsing of standalone suites and source acceptance policies.
-use super::{contract, identifier_key, lex, same_identifier, Form, Span, TokenKind};
+use super::{
+    contract, expand::Located, identifier_key, lex, same_identifier, Form, Span, TokenKind,
+};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -20,21 +22,22 @@ pub fn minimum(text: &str) -> Result<Option<u8>> {
                 continue;
             }
             let span = Span::at(text, t.offset, raw.len());
+            let located = |message| Located(span.start, format!("{span}: {message}"));
             ensure!(
                 super::line_prefix(text, t.offset).1.trim().is_empty(),
-                "{span}: coverage requires a standalone comment"
+                located("coverage requires a standalone comment")
             );
-            ensure!(value.is_none(), "{span}: duplicate coverage minimum");
+            ensure!(value.is_none(), located("duplicate coverage minimum"));
             let parts = rest.split_whitespace().collect::<Vec<_>>();
             let ["lines", ">=", percent] = parts.as_slice() else {
-                bail!("{span}: expected @coverage lines >= N%")
+                bail!(located("expected @coverage lines >= N%"))
             };
             let n = percent
                 .strip_suffix('%')
                 .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|s| s.parse::<u8>().ok())
                 .filter(|n| *n <= 100)
-                .with_context(|| format!("{span}: invalid coverage minimum"))?;
+                .with_context(|| located("invalid coverage minimum"))?;
             value = Some(n);
         }
     }
