@@ -746,6 +746,8 @@
           (local.set $p (global.get $cursor))
           (local.set $k (i32.const 3))
           (local.set $n (call $read-quoted (local.get $p)))
+          ;; Adjacent strings form a single reserved token in WAT.
+          (call $require (call $delimiter (call $peek)) (i32.const 0))
           (br $done)))
       ;; A quoted name has the same token bytes as its plain spelling.
       ;; Keep the dollar sign and decode over the opening quote.
