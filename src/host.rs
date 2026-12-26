@@ -270,10 +270,13 @@ fn execute_cases(
             match actual {
                 Ok(_) => Ok(0),
                 Err(e) if e.downcast_ref::<wasmtime::Trap>() == Some(&kind) => Ok(1),
-                Err(e) => Err(e.context(format!("unexpected trap in {name}, expected {expected}"))),
+                Err(e) => Err(e.context(format!(
+                    "unexpected trap in {}, expected {expected}",
+                    crate::output::single_line(name)
+                ))),
             }
         } else {
-            actual.with_context(|| format!("trap in {name}"))
+            actual.with_context(|| format!("trap in {}", crate::output::single_line(name)))
         }
         .map_err(fuel_error)?;
         if let Some(probes) = copy {
@@ -577,7 +580,7 @@ struct FuelExhausted {
 impl std::fmt::Display for FuelExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(test) = &self.test {
-            write!(f, "test {test}: ")?;
+            write!(f, "test {}: ", crate::output::single_line(test))?;
         }
         write!(
             f,
