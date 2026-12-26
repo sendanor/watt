@@ -25,24 +25,31 @@ function run(args, status = 0, input) {
 // A second escape-looking sequence in a comment must not affect the location.
 // The wide text also separates UTF-8 byte offsets from scalar columns.
 const cases = []
-function add(name, data, id, bad) {
+function add(name, data, id, bad, { reason = "invalid string escape", binding = "$fAX" } = {}) {
   const text = [
     "(module",
     "  ;; Ignored text: \\q 🎵",
     '  (memory 1)',
     `  (; ää 🌍 ;) (data (i32.const 0) "X${data}Z")`,
-    "  (func $fAX (result i32) (i32.const 7))",
+    `  (func ${binding} (result i32) (i32.const 7))`,
     `  (; ää 🌍 ;) (export "probe" (func $"f${id}X")))`,
     "",
   ].join("\r\n")
-  cases.push({ file: name + ".wat", text, bad })
+  cases.push({ file: name + ".wat", text, bad, reason })
 }
 add("plain", "\\41", "\\41")
 for (const [label, escape, bad] of [["letter", "\\q", "q"], ["hex", "\\4G", "G"], ["unicode", "\\u{4G}", "G"]]) {
   add("data-" + label, escape, "\\41", bad)
   add("id-" + label, "\\41", escape, bad)
 }
-// Arbitrary data bytes are valid. A quoted identifier decodes to UTF-8.
+// The raw control is one byte. Its multibyte neighbour must not be selected.
+for (const [label, raw] of [["tab", "\t"], ["vt", "\v"], ["del", "\x7f"]]) {
+  const reason = "invalid control byte in string"
+  add("data-" + label, raw + "ä", "\\41", raw, { reason })
+  add("id-" + label, "\\41", raw + "ö", raw, { reason })
+}
+// DEL is valid when escaped. Arbitrary data bytes need not decode to UTF-8.
+add("escaped-del", "\\7f", "\\7f", null, { binding: '$"f\\7fX"' })
 add("recovered", "\\ff", "\\u{41}")
 
 try {
@@ -61,7 +68,7 @@ try {
   const reports = output.toString().trimEnd().split("\n").map(line => JSON.parse(line))
   assert.equal(reports.length, cases.length)
   assert.ok(readFileSync(disk).equals(before))
-  for (const [i, { file, text, bad }] of cases.entries()) {
+  for (const [i, { file, text, bad, reason }] of cases.entries()) {
     const { diagnostics, symbols } = reports[i]
     assert.equal(reports[i].file, file)
     if (!bad) {
@@ -76,9 +83,9 @@ try {
     assert.deepEqual(diagnostics[0].span, {
       line: lines.length, column: [...lines.at(-1)].length + 1, start, end: start + 1,
     }, file)
-    assert.ok(diagnostics[0].message.endsWith(`compiler: invalid string escape near byte ${start}`), file)
+    assert.ok(diagnostics[0].message.endsWith(`compiler: ${reason} near byte ${start}`), file)
   }
-  console.log("WATTLE highlights invalid escape digits in quoted identifiers and data.")
+  console.log("WATTLE locates invalid escapes and raw control bytes in quoted identifiers and data.")
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
