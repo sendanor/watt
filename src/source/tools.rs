@@ -225,6 +225,9 @@ impl<'a> Tree<'a> {
                         .string()?,
                 );
             }
+            // TODO(query): Match decoded identifiers here and in source.watt's
+            // $exports so that $speed and $"speed" bind the same export.
+            // Preserve the original spelling and spans for source edits.
             for alias in self.root.children.iter().filter(|f| f.head() == "export") {
                 if let [_, name, target] = alias.children.as_slice() {
                     if target.head() == "func"
