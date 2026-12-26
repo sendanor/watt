@@ -54,6 +54,7 @@
   (data (i32.const 4970) "compiler: unknown global \00")
   (data (i32.const 38224) "compiler: invalid string escape near byte \00")
   (data (i32.const 38300) "compiler: source unavailable: \00")
+  (data (i32.const 38340) "compiler: invalid whitespace near byte \00")
   (data (i32.const 4592) "compiler: no exported tests\0a\00")
   (data (i32.const 4720) "unknown operator\0a\00")
   (data (i32.const 4700) ": \00")
@@ -430,10 +431,17 @@
         (call $patch (local.get $mark)))))
 
   ;; Skip whitespace, line comments and balanced nested comments.
-  (func $skip (local $n i32)
+  (func $skip (local $n i32) (local $c i32)
     (loop $more
       (if (i32.ge_u (global.get $cursor) (global.get $end)) (then (return)))
-      (if (i32.le_u (call $peek) (i32.const 32)) (then (call $advance) (br $more)))
+      (local.set $c (call $peek))
+      (if (i32.le_u (local.get $c) (i32.const 32))
+        (then
+          (if (i32.eqz (i32.or (call $range (local.get $c) (i32.const 9) (i32.const 10))
+                (i32.or (i32.eq (local.get $c) (i32.const 13)) (i32.eq (local.get $c) (i32.const 32)))))
+            (then (call $reject (i32.const 0) (i32.const 38340))))
+          (call $advance)
+          (br $more)))
       ;; ;; line comments and nested (; block comments ;)
       (if (i32.eq (i32.load16_u (global.get $cursor)) (i32.const 15163))
         (then
@@ -676,7 +684,8 @@
     (call $byte (i32.const 65)) (call $byte (i32.const 1))
     (call $byte (i32.const 36)) (call $uleb (i32.sub (i32.load (local.get $slot)) (i32.const 1))))
 
-  ;; Word boundaries also delimit quoted identifiers.
+  ;; Word boundaries also delimit quoted identifiers. The next skip rejects
+  ;; control bytes that look like whitespace at a boundary.
   (func $delimiter (param $c i32) (result i32)
     (i32.or (i32.or (i32.le_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 59)))
       (call $range (local.get $c) (i32.const 40) (i32.const 41))))
