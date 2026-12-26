@@ -2220,3 +2220,54 @@ fn benchmark_errors_mark_the_original_declaration() {
         }
     }
 }
+
+#[test]
+fn benchmark_extraction_checks_standalone_coverage_before_replacing_the_harness() {
+    let p = Project::new("benchmark-coverage-policy");
+    p.put(
+        "id.watt",
+        r#"(module (func (export "id") (param i32) (result i32) local.get 0))"#,
+    );
+    let suite = r#"(interface $Api (func $id (param i32) (result i32)))
+(benchmark-suite $B (target $Api) (benchmark $id "case" (args 6) (expect 6)))"#;
+    let direct = ["bench", "cases.watt", "--emit-wasm", "-o", "bench.wasm"];
+    let external = [
+        "bench",
+        "id.watt",
+        "--suite",
+        "cases.watt",
+        "--emit-wasm",
+        "-o",
+        "bench.wasm",
+    ];
+    p.put("cases.watt", suite);
+    p.cli(&direct, 0);
+    let prior = p.read("bench.wasm");
+    p.put(
+        "cases.watt",
+        &format!(";; @coverage lines >= 100%\r\n{suite}"),
+    );
+    for args in [&direct[..], &external[..]] {
+        p.cli(args, 0);
+        assert_eq!(p.read("bench.wasm"), prior);
+    }
+    // A changed case makes accidental publication observable even on error.
+    let changed = suite.replace("\"case\"", "\"other\"");
+    for (policy, reason) in [
+        (
+            ";; @coverage lines >= 101%",
+            "2:1: invalid coverage minimum",
+        ),
+        (
+            ";; @coverage lines >= 60%\r\n;; @coverage lines >= 0%",
+            "3:1: duplicate coverage minimum",
+        ),
+    ] {
+        p.put("cases.watt", &format!(";; π\r\n{policy}\r\n{changed}"));
+        for args in [&["check", "cases.watt"][..], &direct[..], &external[..]] {
+            let error = p.cli(args, 2);
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(p.read("bench.wasm"), prior);
+        }
+    }
+}
