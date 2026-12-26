@@ -1532,6 +1532,52 @@ fn diagnostics_ignore_location_text_in_source_and_paths() {
 }
 
 #[test]
+fn scalar_names_are_scoped_to_the_current_source_and_template() {
+    let p = Project::new("scalar-scope");
+    let text = r#"(module
+      (alias $"A\67e" i32)
+      (distinct $Time i32)
+      (func $read (export "read") (param $k i32) (param $Age i32) (result i32)
+        (local $"A\67e" i32) (local $saved i32)
+        local.get $k local.set 5 local.get 5)
+      (func $near (param $Times i32) (param $"T\69me" i32) (result i32) local.get $Times))"#;
+    p.put("slots.watt", text);
+    let report = parse(&p.cli(&["lint", "slots.watt", "--json", "--strict"], 0));
+    assert_eq!(report["diagnostics"], json!([]));
+    assert_eq!(
+        report["symbols"][0]["params"],
+        json!([["k", "i32"], ["", "$Age"], ["", "i32"]])
+    );
+    assert_eq!(
+        report["symbols"][1]["params"],
+        json!([["Times", "i32"], ["", r#"$"T\69me""#], ["", "i32"]])
+    );
+    p.put(
+        "slots.watt",
+        &text.replace("local.get $k local.set 5 local.get 5", "local.get $k"),
+    );
+    let bad = parse(&p.cli(&["lint", "slots.watt", "--json", "--strict"], 1));
+    assert_eq!(bad["diagnostics"][0]["code"], "UNUSED_LOCAL");
+    assert_eq!(bad["diagnostics"][0]["message"], "Unused local $saved");
+
+    p.put(
+        "slots.watt",
+        r#"(module
+      (generic $pair (param $T scalar)
+        (func $pair (param $"T" $T) (result $T) local.get 1))
+      (specialize $ints $pair i32)
+      (func $n (param $T i32) (result i32) local.get $T))"#,
+    );
+    let view = parse(&p.cli(&["query", "slots.watt"], 0));
+    assert_eq!(view["diagnostics"], json!([]));
+    assert_eq!(
+        view["symbols"][0]["params"],
+        json!([["", r#"$"T""#], ["", "$T"]])
+    );
+    assert_eq!(view["symbols"][1]["params"], json!([["T", "i32"]]));
+}
+
+#[test]
 fn generic_functions_keep_source_fields_outside_numeric_indices() {
     let p = Project::new("generic-source");
     let source = include_str!("../examples/types/generics.watt");

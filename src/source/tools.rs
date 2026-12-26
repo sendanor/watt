@@ -7,7 +7,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::{
     fs,
@@ -104,6 +106,7 @@ struct Tree<'a> {
     tokens: Vec<Token>,
     root: Form<'a>,
     positions: OnceCell<positions::Positions<'a>>,
+    scalar_names: OnceCell<BTreeSet<Cow<'a, str>>>,
 }
 
 impl<'a> Tree<'a> {
@@ -127,6 +130,7 @@ impl<'a> Tree<'a> {
             tokens,
             root,
             positions: OnceCell::new(),
+            scalar_names: OnceCell::new(),
         })
     }
 
@@ -205,16 +209,27 @@ impl<'a> Tree<'a> {
         out
     }
 
+    // Index module types on first use. Scanning every declaration for
+    // each parameter and local made even plain WAT queries quadratic.
+    fn scalar_type(&self, name: &str) -> bool {
+        let names = self.scalar_names.get_or_init(|| {
+            self.root
+                .children
+                .iter()
+                .filter(|f| matches!(f.head(), "alias" | "distinct"))
+                .filter_map(|f| identifier_key(f.children.get(1)?.text))
+                .collect()
+        });
+        !names.is_empty() && identifier_key(name).is_some_and(|key| names.contains(&key))
+    }
+
     // A type can start an unnamed group, including (local $T $T)
-    // inside a generic. Keep numeric indices aligned with the compiler.
+    // inside a generic. Template parameters stay local to their declaration.
     fn named_binding(&self, form: &Form<'_>, top: &Form<'_>) -> bool {
         let name = form.identifier();
         form.children.len() == 3
             && !name.is_empty()
-            && !self.root.children.iter().any(|def| {
-                matches!(def.head(), "alias" | "distinct")
-                    && same_identifier(def.identifier(), name)
-            })
+            && !self.scalar_type(name)
             && !(top.head() == "generic"
                 && top
                     .children
@@ -258,7 +273,7 @@ impl<'a> Tree<'a> {
                 (target.head() == "func").then_some((name, target.children.get(1)?))
             })
             .collect();
-        let mut names: std::collections::BTreeSet<_> = declarations
+        let mut names: BTreeSet<_> = declarations
             .iter()
             .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
             .collect();
