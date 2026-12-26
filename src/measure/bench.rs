@@ -119,6 +119,19 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 impl Timing {
+    // Finite samples can still overflow when adding the middle pair or
+    // converting a tiny median to throughput. JSON would encode that as
+    // null, making an accepted report impossible to replay.
+    fn check_statistics(&self) -> Result<()> {
+        ensure!(
+            self.median_ns_per_op.is_finite()
+                && self.mad_ns_per_op.is_finite()
+                && self.ops_per_second.is_finite(),
+            "invalid baseline statistics"
+        );
+        Ok(())
+    }
+
     fn new(name: String, result: i32, checksum: i64, times: Vec<f64>) -> Self {
         let center = median(times.clone());
         let mad = median(times.iter().map(|t| (t - center).abs()).collect());
@@ -286,6 +299,7 @@ impl Report {
                 t.checksum,
                 std::mem::take(&mut t.samples_ns_per_op),
             );
+            t.check_statistics()?;
         }
         r.evaluate();
         Ok(r)

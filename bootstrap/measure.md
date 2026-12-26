@@ -128,6 +128,8 @@ target/debug/watt bench --recheck target/old.json --max-ns 1000000 --report targ
 
 For example, samples of 99, 100 and 101 ns/op fail a 90 ns limit and pass a 110 ns limit. The `THRESHOLD_CHANGED` record contains the old and new limits and verdicts. A recheck leaves the performance comparison list empty. Workload hashes cover the case declarations, seed, iterations and sample count. Changing a limit preserves that hash.
 
+A saved sample must be positive and finite. Rechecking also rejects samples whose median, median absolute deviation or throughput would overflow. An invalid baseline leaves an existing output report untouched.
+
 ## Find a hot loop and a memory increase
 
 ```sh

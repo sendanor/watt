@@ -129,10 +129,7 @@ impl Policy {
             t.median_ns_per_op = stat("median")?;
             t.mad_ns_per_op = stat("mad")?;
             t.ops_per_second = stat("rate")?;
-            ensure!(
-                t.median_ns_per_op.is_finite() && t.ops_per_second.is_finite(),
-                "invalid baseline statistics"
-            );
+            t.check_statistics()?;
         }
         Ok(())
     }
