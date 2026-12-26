@@ -560,8 +560,12 @@ pub fn parse(source: &str) -> Result<Source> {
                 }
                 for test in field.children.iter().filter(|f| f.head() == "test") {
                     let span = test.span(source);
-                    blank(&mut wat[span.start..span.end]);
-                    tests.push(test.inline_from(function, span, 1)?);
+                    let start = span.start;
+                    blank(&mut wat[start..span.end]);
+                    let case = test
+                        .inline_from(function, span, 1)
+                        .with_context(|| expand::Located(start, "invalid inline test".into()))?;
+                    tests.push(case);
                 }
                 function += 1;
             }

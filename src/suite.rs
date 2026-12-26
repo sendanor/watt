@@ -135,7 +135,7 @@ impl Case {
             .collect::<Result<Vec<_>>>()
             .with_context(|| format!("{span}: invalid argument"))?;
         let expect = if let Some(trap) = &test.trap {
-            expected_trap(trap)?;
+            expected_trap(trap).with_context(|| span.to_string())?;
             None
         } else {
             Some(

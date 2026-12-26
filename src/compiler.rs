@@ -861,10 +861,19 @@ impl Linker<'_> {
                 .iter()
                 .find(|(_, i)| **i == test.function)
                 .map(|(name, _)| *name)
-                .with_context(|| format!("{}: test requires an exported function", test.span))?;
+                .with_context(|| {
+                    source::expand::Located(
+                        test.span.start,
+                        format!("{}: test requires an exported function", test.span),
+                    )
+                })?;
             let ordinal = counts.entry(name).or_insert(0);
             let ty = &types[signatures[test.function as usize] as usize];
-            cases.push(Case::new(name, *ordinal, ty, test)?);
+            let start = test.span.start;
+            let case = Case::new(name, *ordinal, ty, test).with_context(|| {
+                source::expand::Located(start, format!("invalid inline test for {name:?}"))
+            })?;
+            cases.push(case);
             *ordinal += 1;
         }
         // Hash normalized bodies before contracts add wrappers. Include all
