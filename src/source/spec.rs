@@ -1,5 +1,7 @@
 //! Shared parsing of standalone suites and source acceptance policies.
-use super::{contract, identifier_key, lex, same_identifier, Form, Span, TokenKind};
+use super::{
+    contract, expand::Located, identifier_key, lex, same_identifier, Form, Span, TokenKind,
+};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -81,6 +83,11 @@ fn signature(func: &Form<'_>) -> Result<FuncType> {
     Ok(ty)
 }
 
+fn interface_error(text: &str, member: &Form<'_>, message: &str) -> Located {
+    let span = member.span(text);
+    Located(span.start, format!("{span}: {message}"))
+}
+
 pub struct External {
     pub rules: contract::Rules,
     pub tests: Vec<Case>,
@@ -127,10 +134,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
     let mut functions = BTreeMap::new();
     let mut rules = contract::Rules::new();
     for func in &interface.children[2..] {
-        let located = |message| {
-            let span = func.span(text);
-            super::expand::Located(span.start, format!("{span}: {message}"))
-        };
+        let located = |message| interface_error(text, func, message);
         ensure!(func.head() == "func", located("expected named function"));
         let name = identifier_key(func.identifier())
             .with_context(|| located("expected named function"))?;
@@ -319,11 +323,14 @@ fn benchmark_cases(
     );
     let mut types = BTreeMap::new();
     for func in &interface.children[2..] {
-        ensure!(func.head() == "func", "expected named function");
-        let name = identifier_key(func.identifier()).context("expected named function")?;
+        let located = |message| interface_error(text, func, message);
+        ensure!(func.head() == "func", located("expected named function"));
+        let name = identifier_key(func.identifier())
+            .with_context(|| located("expected named function"))?;
+        let ty = signature(func).with_context(|| located("invalid interface signature"))?;
         ensure!(
-            types.insert(name, signature(func)?).is_none(),
-            "duplicate benchmark target"
+            types.insert(name, ty).is_none(),
+            located("duplicate benchmark target")
         );
     }
     let mut cases = vec![];
