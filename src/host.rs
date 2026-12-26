@@ -431,17 +431,32 @@ fn compiler_record(
     let child = child.context("missing compiler query workspace")?;
     if status != 0 {
         let detail = loader::compiler_message(&child.diagnostics.unwrap_or_default());
-        bail!(located_compiler_error(&detail));
+        bail!(located_compiler_error(&detail, "input.watt"));
     }
     child.capture.context("missing compiler record")
 }
 
 // The bundled compiler ends diagnostics with an offset into its input.
 // A filename may contain the marker, so use only the last occurrence.
-fn located_compiler_error(message: &str) -> crate::source::expand::Located {
+fn located_compiler_error(message: &str, file: &str) -> crate::source::expand::Located {
     let at = message
         .rsplit_once(" near byte ")
         .and_then(|(_, n)| n.parse().ok())
+        .or_else(|| {
+            // A duplicate prints the rejected case first, followed by
+            // the earlier declaration. Both must belong to this input.
+            let (current, previous) = message.split_once('\n')?;
+            previous
+                .strip_prefix(file)?
+                .strip_prefix(": previous case at byte ")?
+                .parse::<usize>()
+                .ok()?;
+            current
+                .strip_prefix(file)?
+                .strip_prefix(": duplicate case at byte ")?
+                .parse()
+                .ok()
+        })
         .unwrap_or_default();
     crate::source::expand::Located(at, message.into())
 }
@@ -520,7 +535,7 @@ pub(crate) fn typed_with_compiler(
         if status != 0 {
             let bytes = mount.diagnostics.unwrap_or_default();
             let message = String::from_utf8_lossy(&bytes);
-            bail!(located_compiler_error(message.trim()));
+            bail!(located_compiler_error(message.trim(), source));
         }
         Ok(mount.disk)
     };
