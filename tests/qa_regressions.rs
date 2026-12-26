@@ -242,6 +242,47 @@ fn helpers_are_private_and_nested_calls_resolve() {
 }
 
 #[test]
+fn check_scopes_standalone_sources_before_reading_them() {
+    let p = Project::new("check-suite-root");
+    let cases = "(interface $Api (func $id (param i32) (result i32)))
+        (test-suite $Checks (target $Api) (test $id (args 5) (expect 5)))";
+    for (name, text) in [
+        ("cases.watt", cases),
+        (
+            "bench.watt",
+            include_str!("../examples/measure/square-bench.watt"),
+        ),
+        ("entry.watt", "(module)"),
+    ] {
+        let local = format!("src/{name}");
+        let other = format!("src-copy/{name}");
+        p.put(&local, text);
+        p.put(&other, text);
+        p.cli(&["check", "--root", "src", &local], 0);
+        p.cli(&["check", &other, "--root", "src"], 2);
+    }
+    for root in ["missing", "src/entry.watt", "src/cases.watt"] {
+        p.cli(&["check", "src/cases.watt", "--root", root], 2);
+    }
+    // A decoding failure here would mean that check opened the file before
+    // deciding whether it was allowed to inspect the source.
+    fs::write(p.0.join("src-copy/bad.watt"), [0xff]).unwrap();
+    let err = p.cli(&["check", "--root", "src", "src-copy/bad.watt"], 2);
+    assert!(
+        !err.contains("UTF-8") && (err.contains("workspace") || err.contains("root")),
+        "{err}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("cases.watt", p.0.join("src/inside.watt")).unwrap();
+        symlink("../src-copy/cases.watt", p.0.join("src/outside.watt")).unwrap();
+        p.cli(&["check", "--root", "src", "src/inside.watt"], 0);
+        p.cli(&["check", "--root", "src", "src/outside.watt"], 2);
+    }
+}
+
+#[test]
 fn suite_limits_and_names_are_checked_before_writing() {
     let p = Project::new("runner-limits");
     let tests = (0..1025)
