@@ -11,10 +11,15 @@ const modules = ["watt.wasm", "source.wasm", "compiler.wasm"]
 assert.equal(process.argv.length, 5, "Supply the shell, source and compiler modules")
 const dir = mkdtempSync(join(tmpdir(), "watt-quoted-exports-"))
 const read = file => readFileSync(join(dir, file))
-function run(args, input) {
+const utf8 = new TextDecoder("utf-8", { fatal: true })
+function run(args, input, status = 0) {
   const result = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, input, timeout: 60000 })
   if (result.error) throw result.error
-  assert.equal(result.status, 0, `${args.join(" ")}\n${result.stderr}`)
+  assert.equal(result.status, status, `${args.join(" ")}\n${result.stderr}`)
+  if (status !== 0) {
+    assert.ok(result.stderr.length)
+    assert.equal(result.stdout.length, 0, "Rejected names must not leak a partial snapshot")
+  }
   return result.stdout
 }
 
@@ -40,11 +45,18 @@ const source = Buffer.from(lines.join("\r\n"))
 const missing = Buffer.from(source.toString().replace('$"speed"', '$"speed3"'))
 const expected = [["velocity", 5], ["distance", 7], ["control", 9], ["radius", 11]]
 const guest = ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--"]
+// Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
+const byteCases = {
+  "valid.wat": '(module (func (export "p\\c3\\a4")) (func (export "p\\00")) (memory 1) (data (i32.const 0) "\\ff"))',
+  "invalid.wat": '(module (func (export "p\\ff")))',
+  "partial.wat": '(module (func $f) (export "p\\c3" (func $f)))',
+}
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   writeFileSync(join(dir, "names.wat"), source)
   writeFileSync(join(dir, "missing.wat"), missing)
-  run(["disk", "create", "qa.disk", ...modules, "names.wat", "missing.wat"])
+  for (const [file, text] of Object.entries(byteCases)) writeFileSync(join(dir, file), text)
+  run(["disk", "create", "qa.disk", ...modules, "names.wat", "missing.wat", ...Object.keys(byteCases)])
   run(["build", "names.wat", "-o", "native.wasm"])
   run([...guest, "build", "names.wat", "guest.wasm"])
   for (const bytes of [read("native.wasm"), run(["disk", "cat", "qa.disk", "guest.wasm"])]) {
@@ -54,12 +66,18 @@ try {
 
   const before = read("qa.disk")
   // Use one real shell session for all queries, including recovery after an invalid source.
-  const commands = ["query names.wat", "query missing.wat", "query names.wat --symbol velocity",
+  for (const file of ["invalid.wat", "partial.wat"]) {
+    run(["query", file], undefined, 2)
+    run([...guest, "query", file], undefined, 2)
+  }
+  const commands = ["query valid.wat", "query names.wat", "query missing.wat", "query names.wat --symbol velocity",
     "query names.wat --symbol distance"]
-  const native = commands.map(command => JSON.parse(run(command.split(" "))))
+  const native = commands.map(command => JSON.parse(utf8.decode(run(command.split(" ")))))
   const output = run(guest.slice(0, -1), [...commands, "exit", ""].join("\n"))
-  const shared = output.toString().trimEnd().split("\n").map(line => JSON.parse(line))
-  for (const [snapshot, invalid, ...selected] of [native, shared]) {
+  const shared = utf8.decode(output).trimEnd().split("\n").map(line => JSON.parse(line))
+  for (const [valid, snapshot, invalid, ...selected] of [native, shared]) {
+    assert.deepEqual(valid.diagnostics, [])
+    assert.deepEqual(valid.symbols.map(s => [s.name, ...s.exports]), [["pä", "pä"], ["p\0", "p\0"]])
     assert.deepEqual(snapshot.diagnostics, [])
     assert.deepEqual(snapshot.symbols.map(s => s.exports), expected.map(([name]) => [name]))
     for (const i of expected.keys()) {
