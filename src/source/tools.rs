@@ -423,7 +423,7 @@ impl Snapshot {
                 let name = loc.identifier();
                 let used = refs.windows(2).any(|pair| {
                     matches!(pair[0], "local.get" | "local.tee" | "local.set")
-                        && (pair[1] == name || super::index(pair[1]) == Some(index))
+                        && (same_identifier(pair[1], name) || super::index(pair[1]) == Some(index))
                 });
                 index += 1;
                 if !used {

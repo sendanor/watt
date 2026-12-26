@@ -735,14 +735,31 @@
 
   ;; A 4096-bucket table in page zero links named local slots. Always
   ;; compare the full token after hashing. Parameters need no entries.
-  (func $bucket (param $name i32) (result i32) (local $p i32) (local $end i32) (local $hash i32)
-    (local.set $p (i32.load (local.get $name)))
-    (local.set $end (i32.add (local.get $p) (i32.load offset=4 (local.get $name))))
+  (func $bucket_bytes (param $p i32) (param $end i32) (param $hash i32) (result i32)
     (loop $more
       (local.set $hash (i32.add (i32.mul (local.get $hash) (i32.const 33)) (i32.load8_u (local.get $p))))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $p) (local.get $end))))
     (i32.add (i32.const 16384) (i32.mul (i32.and (local.get $hash) (i32.const 4095)) (i32.const 4))))
+
+  ;; Hash a source token verbatim when its table uses lexical spellings.
+  (func $bucket (param $name i32) (result i32) (local $p i32)
+    (local.set $p (i32.load (local.get $name)))
+    (call $bucket_bytes (local.get $p) (i32.add (local.get $p) (i32.load offset=4 (local.get $name))) (i32.const 0)))
+
+  ;; Quoted locals share the bucket of the decoded identifier, including
+  ;; the leading dollar sign. Leave the other binding tables on raw tokens.
+  (func $local_bucket (param $name i32) (result i32)
+    (local $saved i32) (local $p i32) (local $n i32)
+    (if (i32.ne (i32.load8_u offset=1 (i32.load (local.get $name))) (i32.const 34))
+      (then (return (call $bucket (local.get $name)))))
+    (local.set $saved (global.get $cursor))
+    (call $identifier_bytes (local.get $name) (global.get $names))
+    local.set $n
+    local.set $p
+    (global.set $cursor (local.get $saved))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 16384))))
+    (call $bucket_bytes (local.get $p) (i32.add (local.get $p) (local.get $n)) (i32.const 36)))
 
   ;; Reserve a slot for each declared local in ordinal order. Each slot
   ;; holds the name node (zero for anonymous) and previous bucket member.
@@ -767,7 +784,7 @@
             (i32.store (local.get $slot) (local.get $name))
             (if (local.get $name)
               (then
-                (local.set $bucket (call $bucket (local.get $name)))
+                (local.set $bucket (call $local_bucket (local.get $name)))
                 (i32.store offset=4 (local.get $slot) (i32.load (local.get $bucket)))
                 (i32.store (local.get $bucket) (local.get $slot))))
             (local.set $slot (i32.add (local.get $slot) (i32.const 8)))
@@ -783,10 +800,10 @@
     (local $slot i32) (local $index i32) (local $name i32)
     (if (i32.eq (call $initial (local.get $operand)) (i32.const 36))
       (then
-        (local.set $slot (i32.load (call $bucket (local.get $operand))))
+        (local.set $slot (i32.load (call $local_bucket (local.get $operand))))
         (loop $find
           (if (i32.eqz (local.get $slot)) (then (return)))
-          (if (i32.eqz (call $same_name (i32.load (local.get $slot)) (local.get $operand)))
+          (if (i32.eqz (call $same_identifier (i32.load (local.get $slot)) (local.get $operand)))
             (then
               (local.set $slot (i32.load offset=4 (local.get $slot)))
               (br $find)))))
@@ -848,7 +865,7 @@
           (local.set $name (i32.load (local.get $slot)))
           (if (local.get $name)
             (then
-              (i32.store (call $bucket (local.get $name)) (i32.const 0))
+              (i32.store (call $local_bucket (local.get $name)) (i32.const 0))
               (if (i32.load offset=8 (local.get $name)) (then (call $finding (local.get $name) (i32.const 5000))))))
           (local.set $slot (i32.add (local.get $slot) (i32.const 8)))
           (br $more)))))
