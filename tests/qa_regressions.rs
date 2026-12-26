@@ -1668,3 +1668,64 @@ fn trap_and_fuel_diagnostics_keep_case_names_on_one_line() {
     assert!(pass.status.success() && pass.stderr.is_empty());
     assert_eq!(pass.stdout, format!("PASS {printed} (1)\n").as_bytes());
 }
+
+#[cfg(unix)]
+#[test]
+fn standalone_suite_uses_one_snapshot_for_coverage_and_cases() {
+    use std::{io::Write, process::Command, sync::mpsc, time::Duration};
+
+    let p = Project::new("suite-snapshot");
+    let source = "(interface $Api (func $id (param i32) (result i32)))
+(test-suite $Tests (target $Api) (test $id $first (args 5) (expect 5)))";
+    let first = format!(";; @coverage lines >= 100%\n{source}");
+    let args = [
+        "test",
+        "in.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "cases.json",
+    ];
+    p.put("in.watt", &first);
+    p.cli(&args, 0);
+    let suite = p.read("suite.wasm");
+    let report = p.read("cases.json");
+    for name in ["in.watt", "suite.wasm", "cases.json"] {
+        fs::remove_file(p.0.join(name)).unwrap();
+    }
+
+    // The writer opens only once the CLI has opened the first snapshot.
+    // Replace the directory entry before EOF so any second read sees new cases.
+    let path = p.0.join("in.watt");
+    assert!(Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    p.put("next.watt", &source.replace("$first", "$second"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(args)
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let pipe = path.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(fs::OpenOptions::new().write(true).open(pipe));
+    });
+    let Ok(Ok(mut writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("CLI did not open the suite");
+    };
+    fs::rename(p.0.join("next.watt"), path).unwrap();
+    writer.write_all(first.as_bytes()).unwrap();
+    drop(writer);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        String::from_utf8(p.read("cases.json")).unwrap(),
+        String::from_utf8(report).unwrap()
+    );
+    assert_eq!(p.read("suite.wasm"), suite);
+}
