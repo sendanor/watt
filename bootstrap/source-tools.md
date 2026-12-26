@@ -390,6 +390,8 @@ Use `:doc MODULE` for the full symbol snapshot of a one-line draft. The shell pr
 
 In the virtual shell and Studio, run `expand main.watt` to print a checked module or `expand --json main.watt` to inspect its text and source map. Use `--root DIR` to limit compiler imports. As with `query`, the guest prepares reachable source imports on a temporary disk. Only the entry appears in the output and source map. The input files stay unchanged. Nested calls and forward references work in private macros. Macro calls and pipeline stages resolve quoted names by their decoded WAT identifiers. Numeric function references resolve against the original module. This applies to calls, exports, the start function and table elements. The guest checks the expanded module before showing either result. For an error in a generated helper, the guest reports the original call and definition alongside the compiler message when the message identifies an entry-file byte offset. Pipeline validation errors identify the pipeline in the input. The JSON report, including escaped text and mappings, must fit in 4 MiB.
 
+The source map lists a macro's first direct call from a function when one exists. If the macro is called only from other macros, the map uses the first call inside a macro body. An unused macro points to its definition.
+
 Run `expand pipeline.watt` to see the fused loop or `expand pipeline.watt --unfused` to inspect the separate stages. Both forms support `--root` and `--json`. Use the native CLI for the following commands with host file redirection.
 
 ```sh

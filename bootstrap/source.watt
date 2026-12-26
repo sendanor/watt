@@ -5620,10 +5620,12 @@
           (call $put (i32.const 60640))
           (call $helper_name (local.get $h))
           (global.set $copied (i32.add (i32.load (local.get $id)) (call $width (local.get $id))))
+          ;; Entry bodies are rewritten first. Keep their first direct
+          ;; call site before considering calls inside macro helpers.
+          (if (i32.eq (i32.load offset=4 (local.get $h)) (i32.load (local.get $h)))
+            (then (i32.store offset=4 (local.get $h) (local.get $id))))
           (if (local.get $map)
             (then
-              (if (i32.eq (i32.load offset=4 (local.get $h)) (i32.load (local.get $h)))
-                (then (i32.store offset=4 (local.get $h) (local.get $id))))
               (call $origin (local.get $mark) (local.get $id) (i32.load (local.get $h))
                 (i32.load (local.get $id)) (global.get $copied)))))
         (local.set $p (call $next (local.get $p)))
@@ -5698,6 +5700,8 @@
   ;; Move definitions after the last user field so numeric references
   ;; keep their original indices. Helpers retain the full original suffix.
   (func $append_helpers (param $close_at i32) (local $h i32) (local $def i32) (local $id i32) (local $mark i32)
+    (local $map i32)
+    (local.set $map (global.get $origins))
     (local.set $h (i32.const 11665408))
     (loop $more
       (if (i32.lt_u (local.get $h) (global.get $helpers))
@@ -5716,6 +5720,16 @@
           (call $origin (local.get $mark) (i32.load offset=4 (local.get $h)) (local.get $def) (local.get $close_at) (local.get $close_at))
           (local.set $h (call $next (local.get $h)))
           (br $more))))
+    ;; A later helper can call one that was already emitted. Finalize
+    ;; each macro's site only after all of the helper bodies are written.
+    (local.set $h (i32.const 11665408))
+    (loop $sites
+      (if (i32.lt_u (local.get $h) (global.get $pipe_base))
+        (then
+          (i32.store offset=8 (local.get $map) (i32.load offset=4 (local.get $h)))
+          (local.set $map (i32.add (local.get $map) (i32.const 24)))
+          (local.set $h (call $next (local.get $h)))
+          (br $sites))))
     (global.set $copied (local.get $close_at)))
 
   ;; Render one original token or list in the native source-map format.

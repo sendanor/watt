@@ -331,6 +331,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
     }
     // Resolve macro calls in helper bodies after collecting all names, so
     // forward references work without recursive text substitution.
+    let mut nested_sites = BTreeMap::new();
     for (definition, helper) in &mut helpers {
         let def = root
             .children
@@ -341,8 +342,13 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         let mut calls = Vec::new();
         let shift = helper.len() as isize - definition.end as isize;
         while let Some(node) = stack.pop() {
-            if let Some((name, _)) = macro_identifier(node.head()).and_then(|key| defs.get(&key)) {
+            if let Some((name, target)) =
+                macro_identifier(node.head()).and_then(|key| defs.get(&key))
+            {
                 let call = &node.children[0];
+                nested_sites
+                    .entry(target.start)
+                    .or_insert_with(|| call.span(src));
                 let start = call.start.saturating_add_signed(shift);
                 calls.push((start..start + call.text.len(), name));
             }
@@ -449,7 +455,10 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 .find(|o| {
                     o.definition.start == definition.start && o.site.start != definition.start
                 })
-                .map_or_else(|| definition.clone(), |o| o.site.clone()),
+                .map(|o| o.site.clone())
+                // Preserve the established direct call site when one exists.
+                .or_else(|| nested_sites.remove(&definition.start))
+                .unwrap_or_else(|| definition.clone()),
             definition,
             replaced: end..end,
         });

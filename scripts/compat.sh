@@ -233,6 +233,7 @@ WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/c
 WATT="$watt" TMPDIR="$work" node scripts/check-cr-comments.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-cr-macro.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-private-helper-indices.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node scripts/check-nested-macro-origins.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
