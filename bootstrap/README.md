@@ -56,6 +56,8 @@ The guest resolves [`import-source`](https://wattlang.site/docs/modules) against
 
 The parser checks its own subset and does not implement every WAT validation rule. Validate binaries independently before execution.
 
+If a local import is missing, the compiler names the requested path and the byte offset of its declaration. For a nested import it also reports the entry's import location so editors can highlight the dependency edge in the open file. If the spelling exceeds the diagnostic space, the message retains its locations.
+
 ## Limits and host boundary
 
 The CLI and WATTLE host accept `WATT_TEST_CASES` as a positive unsigned 32-bit count (default 1,024). The compiler counts inline declarations and external cases before allocating the test table. The smaller of this count and the grant determines its size. Duplicate checks run after allocation. Raising the grant for a small suite requires no extra pages, even with large function bodies or an external suite. Large suites also need enough memory, output space and execution fuel. Hosts can set the compiler’s exported mutable i32 global `watt_test_cases` before `_start`. This grant belongs to the compiler instance. Production modules gain no exports. Older compilers keep their own limit.

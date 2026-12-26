@@ -1,4 +1,6 @@
 ;; WATT bootstrap compiler. The only host interface is WASI Preview 1.
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
 (module
   (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
@@ -50,6 +52,7 @@
   (data (i32.const 4740) " near byte \00")
   (data (i32.const 4940) "compiler: unknown function \00")
   (data (i32.const 4970) "compiler: unknown global \00")
+  (data (i32.const 38300) "compiler: source unavailable: \00")
   (data (i32.const 4592) "compiler: no exported tests\0a\00")
   (data (i32.const 4720) "unknown operator\0a\00")
   (data (i32.const 4700) ": \00")
@@ -168,6 +171,8 @@
           (else (call $send (i32.const 2) (i32.const 4740) (i32.const 11))))))
     (if (i32.or (i32.eq (local.get $message) (i32.const 4940)) (i32.eq (local.get $message) (i32.const 4970)))
       (then (call $missing-name (local.get $t))))
+    (if (i32.eq (local.get $message) (i32.const 38300))
+      (then (call $missing-name (call $first (local.get $t)))))
     (call $diagnostic-position (local.get $file) (local.get $t)))
 
   ;; Borrow the entry import token while linking its entire subtree.
@@ -236,9 +241,25 @@
     (local $error i32)
     (local.set $error (call $open (i32.const 3) (i32.const 0) (local.get $path) (call $len (local.get $path))
         (local.get $flags) (local.get $rights) (i64.const 0) (i32.const 0) (i32.const 88)))
-    (if (local.get $via) (then (call $require (i32.eqz (local.get $error)) (local.get $via))))
+    (if (local.get $via)
+      (then
+        ;; WASI Preview 1 assigns errno 44 to NOENT.
+        (if (i32.eq (local.get $error) (i32.const 44))
+          (then (call $missing-import (local.get $via))))
+        (call $require (i32.eqz (local.get $error)) (local.get $via))))
     (call $io (local.get $error))
     (i32.load (i32.const 88)))
+
+  ;; Preserve the location if the requested spelling cannot fit the host's
+  ;; 1024-byte editor argument. Reserve 124 bytes for two prefixes and offsets.
+  (func $missing-import (param $via i32) (local $bytes i32)
+    (local.set $bytes (i32.add (call $size (call $first (local.get $via)))
+        (call $len (call $head (global.get $source)))))
+    (if (i32.ne (global.get $source) (i32.const 7400000))
+      (then (local.set $bytes (i32.add (local.get $bytes) (call $len (call $head (i32.const 7400000)))))))
+    (if (i32.le_u (local.get $bytes) (i32.const 900))
+      (then (call $reject (local.get $via) (i32.const 38300))))
+    (call $bad (local.get $via)))
 
   ;; Append a complete file to the shared source arena and close its fd.
   (func $input (param $fd i32) (param $file-id i32) (local $k i32)
