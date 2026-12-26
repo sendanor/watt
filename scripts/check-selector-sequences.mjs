@@ -63,8 +63,23 @@ function execute(output, expected, difference) {
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(cwd, name)))
   writeFileSync(join(cwd, file), src)
-  run(["disk", "create", "qa.disk", ...modules, file])
+  // Both functions have a matching operand. Duplicate exports make the
+  // draft invalid, but only "net" can select two different functions.
+  const draft = "duplicate.wat"
+  writeFileSync(join(cwd, draft), [
+    "(module",
+    '  (func $a (export "net") (export "fee") (result i32) i32.const 5 i32.const 1 i32.sub)',
+    '  (func $b (export "n\\65t") (result i32) i32.const 5 i32.const 2 i32.sub)',
+    '  (export "f\\65e" (func 0)))',
+  ].join("\r\n"))
+  run(["disk", "create", "qa.disk", ...modules, file, draft])
   const before = read("qa.disk")
+  for (const prefix of [[], [...shell, "--"]]) {
+    const report = JSON.parse(run([...prefix, "query", draft, "--select", select("fee", 5)]))
+    assert.deepEqual(report.diagnostics.map(d => d.code), ["INVALID_SOURCE"])
+    assert.equal(report.node.id, "a/code/const/0")
+    run([...prefix, "query", draft, "--select", select("net", 5)], undefined, 2)
+  }
   execute("before.wasm", 10, 3)
   // 5 is the multiplier. It cannot be the left operand of the subtraction.
   for (const prefix of [[], [...shell, "--"]]) {
