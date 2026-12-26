@@ -3116,6 +3116,30 @@ test("test names containing line breaks preserve the Studio verdict", async () =
   }
 });
 
+test("Studio reports the first unexpected trap in suite export order", async () => {
+  const owner = "test-verdict-export-order";
+  const path = "probe.watt";
+  const first = '(test $z (args 0) (expect 5))';
+  const second = '(test $a (args 1) (expect 5))';
+  for (const [revision, tests, label, trap] of [
+    [0, [first, second], "z", "unreachable"],
+    [1, [second, first], "a", "divide by zero"],
+  ]) {
+    const source = `(module
+      (func (export "probe") (param $x i32) (result i32)
+        ${tests.join("\n        ")}
+        (if (result i32) (i32.eqz (local.get $x))
+          (then unreachable)
+          (else (i32.div_s (i32.const 1) (i32.const 0))))))`;
+    const saved = await operate(env, owner, "write_source", { path, source, revision }, modules);
+    const result = await operate(env, owner, "test", { path, revision: saved.revision }, modules);
+    assert.equal(result.passed, false);
+    const message = new RegExp(`^Error: Unexpected trap in test_probe@${label}: .*${trap}`);
+    assert.match(result.output, message);
+    assert.equal(result.revision, saved.revision);
+  }
+});
+
 test("external tests run against source or saved binaries on the current user's disk", async () => {
   const owner = "external";
   const checks = read("examples/agent/checks.watt", "utf8");

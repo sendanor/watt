@@ -114,15 +114,15 @@ fn policy(module: &Module, suite: bool) -> Result<Policy, Box<dyn std::error::Er
 pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize {
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let (source, rest) = bytes.split_at(module);
-        let (suite, command) = rest.split_at(tests);
+        let (suite_bytes, command) = rest.split_at(tests);
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, source)?;
-        let suite = if suite.is_empty() {
+        let suite = if suite_bytes.is_empty() {
             None
         } else {
-            Some(Module::new(&engine, suite)?)
+            Some(Module::new(&engine, suite_bytes)?)
         };
         let mut rules = Policy::default();
         if let Some(tests) = &suite {
@@ -133,6 +133,10 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
         if !coverage && required.is_some() {
             return Ok(None);
         }
+        let suite = suite
+            .as_ref()
+            .map(|module| TestSuite::new(module, suite_bytes))
+            .transpose()?;
         let mut hits = BTreeMap::new();
         let actual = run(
             &engine,
@@ -544,10 +548,39 @@ pub extern "C" fn evaluate(check: bool) -> usize {
     })
 }
 
+struct TestSuite<'a> {
+    module: &'a Module,
+    exports: Vec<&'a str>,
+}
+
+impl<'a> TestSuite<'a> {
+    fn new(module: &'a Module, bytes: &'a [u8]) -> Result<Self, Box<dyn std::error::Error>> {
+        let count = module.exports().count();
+        let limit = TEST_CASES.get();
+        if count > limit {
+            return Err(
+                format!("Suite has {count} test cases, limit {limit} (WATT_TEST_CASES)").into(),
+            );
+        }
+        let mut exports = Vec::with_capacity(count);
+        // Wasmi validates the binary and indexes exports for name lookup.
+        // Read their recorded order once for all test executions.
+        for section in wasmparser::Parser::new(0).parse_all(bytes) {
+            if let wasmparser::Payload::ExportSection(section) = section? {
+                for export in section {
+                    exports.push(export?.name);
+                }
+                break;
+            }
+        }
+        Ok(Self { module, exports })
+    }
+}
+
 fn run(
     engine: &Engine,
     module: &Module,
-    suite: Option<&Module>,
+    suite: Option<&TestSuite<'_>>,
     rules: &Policy,
     command: &str,
     hits: &mut BTreeMap<u32, (String, bool)>,
@@ -556,23 +589,15 @@ fn run(
     // tables or suite state. Keep one fuel budget across all cases.
     let mut fuel = 2_000_000;
     if let Some(tests) = suite {
-        let mut lines = vec![];
-        let count = tests.exports().count();
-        let limit = TEST_CASES.get();
-        if count > limit {
-            return Err(
-                format!("Suite has {count} test cases, limit {limit} (WATT_TEST_CASES)").into(),
-            );
-        }
-        for export in tests.exports() {
-            let name = export.name();
+        let mut lines = Vec::with_capacity(tests.exports.len());
+        for &name in &tests.exports {
             if name.len() > 512 || !name.starts_with("test_") {
                 return Err("Invalid test suite export or limit exceeded".into());
             }
             let (mut store, instance, mut linker) = fresh(engine, module, fuel)?;
             linker.instance(&mut store, "target", instance)?;
             let linked = linker
-                .instantiate(&mut store, tests)?
+                .instantiate(&mut store, tests.module)?
                 .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
             let result = check.call(&mut store, ());
