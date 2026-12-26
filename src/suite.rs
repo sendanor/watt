@@ -400,6 +400,9 @@ pub fn emit(
         body.instruction(&Instruction::End);
         code.function(&body);
     }
+    // Effect promises in a saved suite apply to its target imports.
+    // Other implementation exports are unrelated to this suite.
+    meta.effects.retain(|name, _| targets.contains_key(name));
     for (i, case) in cases.iter().enumerate() {
         exports.export(&case.export, ExportKind::Func, imports.len() + i as u32);
     }

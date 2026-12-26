@@ -982,3 +982,45 @@ fn literal_precondition_diagnostic_identifies_the_call_instruction() {
         );
     }
 }
+
+#[test]
+fn saved_suite_does_not_require_the_unbound_primary_export() {
+    let p = Project::new("suite-unbound-primary");
+    p.put(
+        "id.watt",
+        "(module (func (export \"a\") (export \"z\") (param i32) (result i32)
+           (effects) local.get 0))",
+    );
+    p.put(
+        "check.watt",
+        "(interface $Api (func $z (param i32) (result i32)))
+         (test-suite $Checks (target $Api) (test $z (args 5) (expect 5)))",
+    );
+    p.put(
+        "z.wat",
+        "(module (func (export \"z\") (param i32) (result i32) local.get 0))",
+    );
+    p.put(
+        "other.wat",
+        "(module (memory 1)
+          (func (export \"z\") (param i32) (result i32) local.get 0)
+          (func (export \"a\") (param i32) (result i32) i32.const 0 i32.load))",
+    );
+    p.cli(
+        &[
+            "test",
+            "id.watt",
+            "--suite",
+            "check.watt",
+            "--emit-wasm",
+            "-o",
+            "suite.wasm",
+        ],
+        0,
+    );
+    for name in ["z", "other"] {
+        p.cli(&["build", &format!("{name}.wat"), "-o", "target.wasm"], 0);
+        let stdout = p.cli(&["test", "suite.wasm", "--target", "target.wasm"], 0);
+        assert!(stdout.contains("PASS test_z"), "{stdout}");
+    }
+}
