@@ -68,8 +68,29 @@ function checkSignatures(report, incorrect) {
   if (incorrect) assert.equal(report.diagnostics[0].span.line, 5)
 }
 
+// $Aa and $B@ share a local-name bucket. Check the full decoded name
+// even on a collision. A numeric operand still counts the parameter.
+const locals = [
+  "(module",
+  "  (func (param i32) (result i32)",
+  "    (local $Aa i32)",
+  "    (local $B@ i32)",
+  '    (local $"set" i32)',
+  '    (local $"té" i32)',
+  "    (local $indexed i32)",
+  "    (local.set $set (local.get 5))",
+  '    (i32.add (local.get $"A\\61") (local.tee $"t\\c3\\a9" (i32.const 3)))))',
+].join("\r\n")
+function checkLocals(report) {
+  const start = Buffer.from(locals).indexOf("$B@")
+  assert.deepEqual(report.diagnostics.map(d => d.code), ["UNUSED_LOCAL"])
+  assert.deepEqual(report.diagnostics[0].span, { line: 4, column: 12, start, end: start + 3 })
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
+  "locals.wat": locals,
+  "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
   "types.wat": signatures,
   "wrong.wat": signatures.replace("{i32}", "{i64}"),
   "valid.wat": '(module (func (export "p\\c3\\a4")) (func (export "p\\00")) (memory 1) (data (i32.const 0) "\\ff"))',
@@ -95,10 +116,17 @@ try {
   for (const [i, file] of files.entries()) {
     checkSignatures(JSON.parse(utf8.decode(run(lint(file), undefined, i))), i === 1)
   }
-  const batch = files.map(file => lint(file).join(" ")).join("\n") + "\n"
+  checkLocals(JSON.parse(utf8.decode(run(lint("locals.wat"), undefined, 1))))
+  run(lint("bad-use.wat"), undefined, 2)
+  const batch = [...files, "locals.wat", "bad-use.wat"].map(file => lint(file).join(" ")).join("\n") + "\n"
   const reports = utf8.decode(run([...guest, "--lint-batch"], batch, 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 2)
-  reports.forEach((line, i) => checkSignatures(JSON.parse(line), i === 1))
+  assert.equal(reports.length, 4)
+  files.forEach((_, i) => checkSignatures(JSON.parse(reports[i]), i === 1))
+  checkLocals(JSON.parse(reports[2]))
+  // The guest retains its snapshot and the compiler's malformed escape.
+  const bad = JSON.parse(reports[3])
+  assert.deepEqual(bad.diagnostics.map(d => d.code), ["UNUSED_LOCAL", "INVALID_SOURCE"])
+  assert.equal(bad.diagnostics[1].span.start, byteCases["bad-use.wat"].indexOf("q"))
   // Use one real shell session for all queries, including recovery after an invalid source.
   for (const file of ["invalid.wat", "partial.wat"]) {
     run(["query", file], undefined, 2)
