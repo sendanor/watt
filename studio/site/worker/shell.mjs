@@ -264,7 +264,12 @@ export async function shell(env, owner, body, modules) {
     }
   }
 
+  function rootedCompile(args, temporary) {
+    return args[5] === "--root" && (args[1] === "build" || temporary && args[1] === "check");
+  }
+
   function compiler(args, temporary, candidatePath) {
+    requireInput(args[1] !== "check" || temporary, "Source checks need temporary output.");
     const i = ["test", "bench"].includes(args[1]) ? 3 : 2;
     const src = pathOf(resolve(args[i]), args[1] === "bench" && args[6] === "--suite");
     const out = pathOf(resolve(args[i + 2]), true);
@@ -273,7 +278,7 @@ export async function shell(env, owner, body, modules) {
     // Keep workspace-relative names for imports and diagnostics. Filter
     // before either the bundled or a user-selected compiler gets the files.
     let sources = loaded(files);
-    if (args[1] === "build" && args[5] === "--root") {
+    if (rootedCompile(args, temporary)) {
       const root = resolvePath(disk, cwd, args[6], true);
       requireInput(!root || directories.includes(root), "Source directory not found.");
       if (root) {
@@ -751,7 +756,8 @@ export async function shell(env, owner, body, modules) {
         const path = mode & 8 ? resolve(args[0]) : null;
         requireInput(path || args[0] === "compiler.wasm", "Use --compiler FILE.wasm for a local compiler.");
         if (path) requireInput(Object.hasOwn(artifacts, path), "Compiler not found.");
-        const root = args[1] === "build" && args[5] === "--root" ? resolvePath(disk, cwd, args[6], true) : "";
+        const temporary = (mode & 4) !== 0;
+        const root = rootedCompile(args, temporary) ? resolvePath(disk, cwd, args[6], true) : "";
         requireInput(!root || directories.includes(root), "Directory not found.");
         const roots = [resolve(args[["test", "bench"].includes(args[1]) ? 3 : 2])];
         const suite = args.indexOf("--suite");
@@ -759,7 +765,7 @@ export async function shell(env, owner, body, modules) {
         await projectSources(disk, modules, roots, root);
         if (path) await loadArtifacts(disk, [path]);
         else await loadTools(disk, ["compiler"]);
-        compiler(args, (mode & 4) !== 0, path);
+        compiler(args, temporary, path);
       } else {
         const path = resolve(args[0]);
         const inputs = [path];
