@@ -15,13 +15,21 @@ fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str
             // A nested example may contain tags belonging to another declaration.
             if block {
                 let outer = nested == 0;
+                let mut next = 0;
                 for (i, _) in line.match_indices(['(', ';']) {
+                    // The semicolon in an opening delimiter is already consumed.
+                    if i < next {
+                        continue;
+                    }
                     let tail = &line[i..];
                     if tail.starts_with("(;") {
                         nested += 1;
                     } else if tail.starts_with(";)") {
                         nested = nested.saturating_sub(1);
+                    } else {
+                        continue;
                     }
+                    next = i + 2;
                 }
                 if !outer || nested != 0 || line.contains("(;") {
                     return None;
