@@ -288,8 +288,9 @@ fn typed_disk<'a>(
             file.is_file() && file.canonicalize()? == file,
             "expected a regular source inside the workspace"
         );
-        let text = input(&file, buffer.filter(|_| file == entry), buffers)?;
-        let (paths, cases) = source::dependencies(&text)?;
+        let text = input(&file, buffer.filter(|_| file == entry), buffers)
+            .with_context(|| name.to_owned())?;
+        let (paths, cases) = source::dependencies(&text).with_context(|| name.to_owned())?;
         tests |= file == entry && cases;
         disk.insert(name, text.into_bytes())?;
         for path in paths {
@@ -496,11 +497,22 @@ impl Linker<'_> {
             .as_deref()
             .map(|text| source::expand::lower(text, true))
             .transpose()?;
-        let source = source::parse(&input(
+        let parsed = input(
             path,
             expansion.as_ref().map(|x| x.text.as_str()).or(buffer),
             self.buffers,
-        )?)?;
+        )
+        .and_then(|input| source::parse(&input));
+        let source = if entry {
+            parsed?
+        } else {
+            parsed.with_context(|| {
+                path.strip_prefix(&self.root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+            })?
+        };
         if let Err(e) = validate(&source.wasm) {
             let at = source.location(&e).unwrap_or_default();
             return Err(e.context(source::expand::Located(at, format!("near byte {at}"))));

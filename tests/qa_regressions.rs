@@ -244,14 +244,13 @@ fn library_is_offline_and_never_clobbers_files() {
 #[test]
 fn linked_error_names_the_right_source_and_utf8_byte() {
     let p = Project::new("linked-diagnostic");
-    p.put(
-        "main.watt",
-        r#"(module
+    let main = r#"(module
   (distinct $Years i32)
   (import-source "a/math.watt" "delay" (func $a (param i32) (result i32)))
   (import-source "b/math.watt" "delay" (func $b (param i32) (result i32)))
-  (func (export "probe") (result i32) (i32.add (call $a (i32.const 5)) (call $b (i32.const 6)))))"#,
-    );
+  (func (export "probe") (result i32) (i32.add (call $a (i32.const 5)) (call $b (i32.const 6)))))"#;
+    p.put("main.watt", main);
+    p.put("plain.watt", &main.replace("  (distinct $Years i32)\n", ""));
     let prefix = ";; i64.sub $delay 🌍\n";
     let body = r#"(module
   (func $delay (export "delay") (param $year i32) (result i32)
@@ -262,6 +261,7 @@ fn linked_error_names_the_right_source_and_utf8_byte() {
     p.put("b/math.watt", &b);
     let args = ["build", "main.watt", "-o", "result.wasm"];
     p.cli(&args, 0);
+    p.cli(&["check", "plain.watt"], 0);
     let previous = p.read("result.wasm");
     for (path, text) in [("a/math.watt", &a), ("b/math.watt", &b)] {
         let start = text.find("i32.sub").unwrap();
@@ -276,15 +276,15 @@ fn linked_error_names_the_right_source_and_utf8_byte() {
         assert_eq!(p.read("result.wasm"), previous);
         p.put(path, text);
     }
-    // TODO(QA): Keep the imported path and the unmatched opening token
-    // when dependency parsing fails before the guest compiler runs.
-    p.put("b/math.watt", b.strip_suffix(')').unwrap());
+    let malformed = b.strip_suffix(')').unwrap();
+    p.put("b/math.watt", malformed);
     assert_eq!(b.find("(module"), Some(48));
     let mut failures = Vec::new();
     for command in [
         &args[..],
         &["build", "main.watt", "-o", "new.wasm"],
         &["check", "main.watt"],
+        &["check", "plain.watt"],
     ] {
         let err = p.cli(command, 2).replace('\\', "/");
         assert_eq!(p.read("result.wasm"), previous);
@@ -294,4 +294,12 @@ fn linked_error_names_the_right_source_and_utf8_byte() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // The expansion scanner also parses a file whose comments mention macros.
+    p.put("b/math.watt", &malformed.replace("i64.sub", "macro  "));
+    let err = p.cli(&["check", "main.watt"], 2).replace('\\', "/");
+    assert!(
+        err.contains("b/math.watt: 3:1: unclosed parenthesis (bytes [48,49))"),
+        "{err}"
+    );
 }

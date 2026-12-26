@@ -102,7 +102,13 @@ impl<'a> Form<'a> {
         let mut children = Vec::new();
         let text = match first.kind {
             TokenKind::LParen => loop {
-                let t = tokens.next().context("unclosed parenthesis")?;
+                let t = tokens.next().with_context(|| {
+                    let span = Span::at(source, start, 1);
+                    format!(
+                        "{span}: unclosed parenthesis (bytes [{start},{}))",
+                        span.end
+                    )
+                })?;
                 if t.kind == TokenKind::RParen {
                     break &source[start..=t.offset];
                 }

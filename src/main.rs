@@ -90,7 +90,13 @@ fn protect_sources(dest: &Path, root: &Path, entry: &Path) -> Result<()> {
         if source::spec::is_suite(&text)? {
             continue;
         }
-        for dep in source::dependencies(&text)?.0 {
+        let (dependencies, _) = source::dependencies(&text).with_context(|| {
+            file.strip_prefix(&root)
+                .unwrap_or(&file)
+                .display()
+                .to_string()
+        })?;
+        for dep in dependencies {
             ensure!(
                 Path::new(&dep).is_relative(),
                 "expected a relative local source path"
