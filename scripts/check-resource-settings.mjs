@@ -150,6 +150,52 @@ function checkPureBudgets() {
   run(suite, { WATT_TEST_FUEL: "0" }, /WATT_TEST_FUEL/)
 }
 
+function checkTestFuelDiagnostic() {
+  writeFileSync(join(work, "test-budget.watt"), `(module
+    (func (export "short") (result i32)
+      (test $fast (args) (expect 7)) i32.const 7)
+    (func (export "long") (result i32)
+      (test $stop (args) (expect (trap unreachable)))
+      (local $n i32)
+      (local.set $n (i32.const 200))
+      (loop $again
+        (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+      unreachable))`)
+  writeFileSync(join(work, "test-start.wat"), `(module
+    (func $init (local $n i32)
+      (local.set $n (i32.const 200))
+      (loop $again
+        (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+    (start $init)
+    (func (export "short") (result i32) i32.const 7)
+    (func (export "long") (result i32) unreachable))`)
+  run(["build", "test-budget.watt", "-o", "test-budget.wasm"])
+  run(["build", "test-start.wat", "-o", "test-start.wasm"])
+  run(["test", "test-budget.watt", "--emit-wasm", "-o", "test-budget-suite.wasm"])
+  for (const path of ["test-budget.wasm", "test-start.wasm", "test-budget-suite.wasm"]) {
+    run(["disk", "put", "qa.disk", path, path])
+  }
+  const before = readFileSync(join(work, "qa.disk"))
+  for (const prefix of [[], shell]) {
+    const args = [...prefix, "test", "test-budget-suite.wasm", "--target", "test-budget.wasm"]
+    const expected = "PASS test_short@fast (1)\nPASS test_long@stop (1)\n"
+    assert.equal(run(args, { WATT_TEST_FUEL: "10000" }).toString(), expected)
+    for (const limit of ["67", "83"]) {
+      // The short test fits. The long test exhausts its store before its
+      // expected trap. WATTLE must preserve the test grant, not the shell's.
+      const error = new RegExp(
+        `^error: test test_long@stop: all fuel consumed by WebAssembly \\(fuel limit ${limit}, set WATT_TEST_FUEL on the host\\)$`, "m"
+      )
+      assert.equal(run(args, { WATT_TEST_FUEL: limit }, error).length, 0)
+    }
+    assert.equal(run(args, { WATT_TEST_FUEL: "10000" }).toString(), expected)
+    const startup = [...args.slice(0, -1), "test-start.wasm"]
+    run(startup, { WATT_TEST_FUEL: "67" }, /^error: test test_short@fast: .*fuel limit 67, set WATT_TEST_FUEL/m)
+    assert.equal(run(startup, { WATT_TEST_FUEL: "10000" }).toString(), expected)
+  }
+  assert.deepEqual(readFileSync(join(work, "qa.disk")), before)
+}
+
 function checkInvalidSettings() {
   const before = readFileSync(join(work, "result.wasm"))
   writeFileSync(join(work, "entry.watt"), "(module (distinct $T i32))")
@@ -225,6 +271,7 @@ try {
   checkProfileSettings()
   checkStoreLimits()
   checkPureBudgets()
+  checkTestFuelDiagnostic()
   checkCommands()
   checkCompilers()
   checkInvalidSettings()

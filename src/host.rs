@@ -92,10 +92,18 @@ pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
 // Keep user exports and individual suite cases independent from compiler,
 // editor and profiling budgets even when they share the same engine.
 fn pure_store(engine: &Engine, key: &str) -> Result<Store<StoreLimits>> {
-    let mut store = store(engine)?;
-    store.set_fuel(allowance(key, 1_000_000)?)?;
+    let (store, _) = pure_store_with_fuel(engine, key)?;
     Ok(store)
 }
+
+fn pure_store_with_fuel(engine: &Engine, key: &str) -> Result<(Store<StoreLimits>, u64)> {
+    let mut store = store(engine)?;
+    let fuel = allowance(key, 1_000_000)?;
+    store.set_fuel(fuel)?;
+    Ok((store, fuel))
+}
+
+const TEST_FUEL_SETTING: &str = "WATT_TEST_FUEL";
 
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let engine = engine()?;
@@ -185,9 +193,11 @@ pub fn measure(
             if let Some(case) = cases.iter().find(|case| case.export == name) {
                 // The portable suite returns a boolean. Reproduce the actual
                 // value in a fresh pure instance, outside coverage accounting.
-                let mut store = pure_store(&engine, "WATT_TEST_FUEL")?;
-                let instance = Instance::new(&mut store, &target, &[])?;
-                run.failures.push(case.failure(&mut store, instance)?);
+                let (mut store, fuel) = pure_store_with_fuel(&engine, TEST_FUEL_SETTING)?;
+                let failure = Instance::new(&mut store, &target, &[])
+                    .and_then(|instance| case.failure(&mut store, instance))
+                    .map_err(|error| test_fuel_error(error, fuel, name))?;
+                run.failures.push(failure);
             }
         }
         if let Some((sample, args)) = meta.samples.get(name).filter(|_| result == 0) {
@@ -232,9 +242,11 @@ fn execute_cases(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
-        let mut store = pure_store(engine, "WATT_TEST_FUEL")?;
-        let instance =
-            Instance::new(&mut store, target, &[]).context("target instantiation failed")?;
+        let (mut store, fuel) = pure_store_with_fuel(engine, TEST_FUEL_SETTING)?;
+        let fuel_error = |error| test_fuel_error(error, fuel, name);
+        let instance = Instance::new(&mut store, target, &[])
+            .context("target instantiation failed")
+            .map_err(fuel_error)?;
         let bindings = suite
             .imports()
             .map(|import| {
@@ -243,22 +255,22 @@ fn execute_cases(
                     .context("missing target export")
             })
             .collect::<Result<Vec<_>>>()?;
-        let tests =
-            Instance::new(&mut store, suite, &bindings).context("suite instantiation failed")?;
+        let tests = Instance::new(&mut store, suite, &bindings)
+            .context("suite instantiation failed")
+            .map_err(fuel_error)?;
         let case = tests.get_typed_func::<(), i32>(&mut store, name)?;
         let actual = case.call(&mut store, ());
         let result = if let Some(expected) = meta.traps.get(name) {
             let kind = suite::expected_trap(expected)?;
             match actual {
-                Ok(_) => 0,
-                Err(e) if e.downcast_ref::<wasmtime::Trap>() == Some(&kind) => 1,
-                Err(e) => {
-                    return Err(e.context(format!("unexpected trap in {name}, expected {expected}")))
-                }
+                Ok(_) => Ok(0),
+                Err(e) if e.downcast_ref::<wasmtime::Trap>() == Some(&kind) => Ok(1),
+                Err(e) => Err(e.context(format!("unexpected trap in {name}, expected {expected}"))),
             }
         } else {
-            actual.with_context(|| format!("trap in {name}"))?
-        };
+            actual.with_context(|| format!("trap in {name}"))
+        }
+        .map_err(fuel_error)?;
         if let Some(probes) = copy {
             for &line in &probes.lines {
                 let global = instance
@@ -558,14 +570,18 @@ fn command_budget(compiler: bool, grant: Option<&ai::Grant>) -> Result<(u64, std
 
 // Keep the original grant through nested Wasmtime host calls. Only this
 // typed signal may discard a parent Wasm backtrace.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FuelExhausted {
     limit: u64,
     setting: &'static str,
+    test: Option<String>,
 }
 
 impl std::fmt::Display for FuelExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(test) = &self.test {
+            write!(f, "test {test}: ")?;
+        }
         write!(
             f,
             "all fuel consumed by WebAssembly (fuel limit {}, set {} on the host)",
@@ -575,6 +591,18 @@ impl std::fmt::Display for FuelExhausted {
 }
 
 impl std::error::Error for FuelExhausted {}
+
+fn test_fuel_error(error: anyhow::Error, limit: u64, name: &str) -> anyhow::Error {
+    if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) {
+        anyhow::Error::new(FuelExhausted {
+            limit,
+            setting: TEST_FUEL_SETTING,
+            test: Some(name.into()),
+        })
+    } else {
+        error
+    }
+}
 
 fn execute(
     path: &std::path::Path,
@@ -762,9 +790,11 @@ fn execute_command(
     let _cancel = deadline(&mut store, timeout)?;
     // Translate the trap at the store that exhausted its own allowance.
     // The outer shell sees an ordinary diagnostic, so its larger grant
-    // cannot replace the nested compiler's setting or amount.
+    // cannot replace the nested compiler's or test's setting or amount.
     let budget_error = |error: anyhow::Error| {
-        if matches!(
+        if let Some(inner) = error.downcast_ref::<FuelExhausted>() {
+            anyhow::Error::new(inner.clone())
+        } else if matches!(
             error.downcast_ref::<wasmtime::Trap>(),
             Some(wasmtime::Trap::OutOfFuel)
         ) {
@@ -776,9 +806,8 @@ fn execute_command(
             anyhow::Error::new(FuelExhausted {
                 limit: fuel,
                 setting: key,
+                test: None,
             })
-        } else if let Some(inner) = error.downcast_ref::<FuelExhausted>() {
-            anyhow::Error::new(*inner)
         } else {
             error
         }
