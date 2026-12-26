@@ -1078,6 +1078,61 @@ fn nominal_identity_erases_to_a_plain_integer() {
 }
 
 #[test]
+fn specialized_tests_survive_equivalent_template_spellings() {
+    let p = Project::new("specialized-tests-by-name");
+    p.put(
+        "checks.watt",
+        r#"(interface $Api (func $id32 (param i32) (result i32)))
+        (test-suite $Checks (target $Api)
+          (test $id32 $external (args 4) (expect 4)))"#,
+    );
+    let source = r#"(module
+      (generic $id (param $T scalar)
+        (func $id (param $x $T) (result $T)
+          (test $local (args 6) (expect 9))
+          local.get $x))
+      (specialize $id32 $id i32)
+      (export "id32" (func $id32)))"#;
+    let run = [
+        "test",
+        "main.watt",
+        "--suite",
+        "checks.watt",
+        "--report",
+        "cases.json",
+    ];
+    let mut previous = None;
+    for text in [
+        source.to_owned(),
+        source.replace("$id32 $id ", r#"$id32 $"i\64" "#),
+        source.replace("generic $id ", r#"generic $"id" "#),
+    ] {
+        p.put("main.watt", &text);
+        let output = p.cli(&run, 1);
+        assert!(output.contains("FAIL test_id32@local"), "{output}");
+        assert!(output.contains("PASS test_id32@external"), "{output}");
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        assert_eq!(report["tests"].as_array().unwrap().len(), 2);
+        let hashes = (
+            report["suite_sha256"].clone(),
+            report["implementation_sha256"].clone(),
+        );
+        if let Some(first) = &previous {
+            assert_eq!(&hashes, first);
+        } else {
+            previous = Some(hashes);
+        }
+    }
+    p.put(
+        "main.watt",
+        &source
+            .replace("$id32 $id ", r#"$id32 $"i\64" "#)
+            .replace("expect 9", "expect 6"),
+    );
+    assert_eq!(p.cli(&run, 0).matches("PASS test_id32@").count(), 2);
+}
+
+#[test]
 fn typed_production_build_still_checks_case_identity() {
     let p = Project::new("typed-case-identity");
     let case = "(test (args 7) (expect 7))";

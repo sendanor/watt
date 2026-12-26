@@ -426,11 +426,13 @@ fn collect_dependencies<T>(
     let mut paths = Vec::new();
     let mut tests = false;
     let module = module(source)?;
+    // This decides whether to request cases as well as production bytes
+    // from the guest. Match the same decoded template IDs as the compiler.
     let specializations = module
         .children
         .iter()
         .filter(|f| f.head() == "specialize")
-        .filter_map(|f| f.children.get(2).map(|name| name.text))
+        .filter_map(|f| identifier_key(f.children.get(2)?.text))
         .collect::<std::collections::BTreeSet<_>>();
     for field in &module.children {
         if field.head() == "import-source" {
@@ -448,10 +450,8 @@ fn collect_dependencies<T>(
         };
         tests |= has_tests(field)
             || field.head() == "generic"
-                && field
-                    .children
-                    .get(1)
-                    .is_some_and(|id| specializations.contains(id.text))
+                && identifier_key(field.identifier())
+                    .is_some_and(|id| specializations.contains(&id))
                 && field.children.iter().any(has_tests);
     }
     Ok((paths, tests))
