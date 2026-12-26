@@ -439,12 +439,13 @@ fn cli(args: Vec<String>) -> Result<u8> {
             println!("{reviewed}");
         }
         "check" if !binary(&path) => {
+            let (entry, root) = compiler::scoped_entry(&path, &root)?;
             let text =
-                fs::read_to_string(&path).with_context(|| format!("source {}", path.display()))?;
+                fs::read_to_string(&entry).with_context(|| format!("source {}", path.display()))?;
             if source::spec::is_suite(&text)? {
                 source::spec::check(&text, &path.to_string_lossy())?;
             } else {
-                compiler::snapshot(&path, &root, Some(&text))?;
+                compiler::snapshot(&entry, &root, Some(&text))?;
             }
         }
         "check" => compiler::validate(&load(&path, &root)?)?,
