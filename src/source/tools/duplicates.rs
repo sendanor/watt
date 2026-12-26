@@ -1,5 +1,5 @@
 //! Offline structural comparison. Never resolve a path outside the selection.
-use super::{flag, identifier_key, Form, Tree};
+use super::{flag, identifier_key, same_identifier, Form, Tree};
 use crate::source::index;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -340,10 +340,9 @@ impl<'a> Function<'a> {
                 "br" | "br_if" => {
                     let target = iter.next()?.text;
                     let depth = if target.starts_with('$') {
-                        self.labels
-                            .iter()
-                            .rev()
-                            .position(|label| *label == Some(target))?
+                        self.labels.iter().rev().position(|label| {
+                            label.is_some_and(|name| same_identifier(name, target))
+                        })?
                     } else {
                         index(target)?
                     };
