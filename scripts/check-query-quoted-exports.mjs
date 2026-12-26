@@ -59,6 +59,34 @@ const signatures = [
   ")", "",
 ].join("\r\n")
 
+// A type-only import takes a type index in declaration order, but adds no function.
+const importedTypes = [
+  "(module",
+  "  ;; Types π 🍊",
+  '  (import-source "copy.watt" "identity" (type $Copy (func (param i32) (result i32))))',
+  "  (type $Other (func (result i64)))",
+  "  ;; @returns {i32} Copy.",
+  "  (func $indexed (type 0) local.get 0)",
+  "  ;; @returns {i32} Copy.",
+  "  (func $named (type $Copy) local.get 0)",
+  "  ;; @returns {i64} Marker.",
+  "  (func $marker (type 1) i64.const 77)",
+  "  ;; @returns {i64} Deliberately wrong.",
+  "  (func $wrong (type 0) local.get 0))",
+  "",
+].join("\r\n")
+
+function checkImportedTypes(report) {
+  const identity = [[["", "i32"]], ["i32"]]
+  assert.deepEqual(report.symbols.map(s => [s.name, s.params, s.results]), [
+    ["indexed", ...identity], ["named", ...identity], ["marker", [], ["i64"]], ["wrong", ...identity],
+  ])
+  const start = Buffer.byteLength(importedTypes.slice(0, importedTypes.lastIndexOf("@returns")))
+  assert.deepEqual(report.diagnostics.map(d => [d.code, d.span]), [
+    ["DOC_RETURN_TYPE", { line: 11, column: 6, start, end: start + 8 }],
+  ])
+}
+
 function checkSignatures(report, incorrect) {
   assert.equal(report.symbols.length, 4)
   for (const symbol of report.symbols) {
@@ -315,6 +343,8 @@ const byteCases = {
   "locals.wat": locals,
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
   "types.wat": signatures,
+  "copy.watt": '(module (func (export "identity") (param i32) (result i32) local.get 0))',
+  "imported.watt": importedTypes,
   "controls.wat": controlsSource,
   "controls.json": JSON.stringify({
     revision: createHash("sha256").update(controlsSource).digest("hex"),
@@ -400,12 +430,14 @@ try {
     run(["query", file], undefined, 2)
     run([...guest, "query", file], undefined, 2)
   }
-  const commands = ["query valid.wat", "query names.wat", "query missing.wat", "query names.wat --symbol velocity",
+  const commands = ["query valid.wat", "query names.wat", "query missing.wat", "query imported.watt",
+    "query names.wat --symbol velocity",
     "query names.wat --symbol distance"]
   const native = commands.map(command => JSON.parse(utf8.decode(run(command.split(" ")))))
   const output = run(guest.slice(0, -1), [...commands, "exit", ""].join("\n"))
   const shared = utf8.decode(output).trimEnd().split("\n").map(line => JSON.parse(line))
-  for (const [valid, snapshot, invalid, ...selected] of [native, shared]) {
+  for (const [valid, snapshot, invalid, imported, ...selected] of [native, shared]) {
+    checkImportedTypes(imported)
     assert.deepEqual(valid.diagnostics, [])
     assert.deepEqual(valid.symbols.map(s => [s.name, ...s.exports]), [["pä", "pä"], ["p\0", "p\0"]])
     assert.deepEqual(snapshot.diagnostics, [])
