@@ -224,6 +224,7 @@ guest c3 build shell.watt -o query-shell.wasm
 guest c3 build source.watt -o query-source.wasm
 WATT="$watt" TMPDIR="$work" node scripts/check-profile-output.mjs "$work/query-shell.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-query-quoted-exports.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node scripts/check-query-option-names.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-nul-comments.mjs "$work/query-source.wasm" "$work/c3.wasm"
 node --disable-warning=ExperimentalWarning scripts/check-explain-lines.mjs "$work/query-source.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
