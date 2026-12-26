@@ -239,7 +239,7 @@ To apply an edit with the native CLI, use the unchanged example and save this pa
 "$watt" run target/main.wat
 ```
 
-Only the digit changes. The new result is 4. Reusing the patch fails with `STALE_REVISION`. A stale value, ambiguous target, overlapping edit or failed type check also prevents writing. The CLI checks a temporary snapshot in the original workspace, reserves a sibling `.writing` file, checks the original bytes again and renames the completed file. Use `--root DIR` to set the workspace for source imports.
+Only the digit changes. The new result is 4. Reusing the patch fails with `STALE_REVISION`. A stale value, ambiguous target, overlapping edit or failed type check also prevents writing. The CLI checks a temporary snapshot in the original workspace, reserves a sibling `.writing` file, checks the original bytes again and renames the completed file. Use `--root DIR` to set the workspace for the selected source and its imports.
 
 The diff groups `code`, `doc` and `test` edits separately. For example, edit `double/doc/returns`, `double/test/0/arg/0` or `double/test/0/expect` in the price example. Patches replace existing single-line documentation fields and numeric literals. A patch can contain 1 to 256 edits. Passing type checks does not imply the revised tests pass. Run `watt test` to check behavior.
 

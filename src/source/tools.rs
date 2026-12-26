@@ -872,11 +872,12 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         "--type requires a JSON query without other selectors"
     );
     let file = &args[usize::from(command == "tool")];
-    let path = Path::new(file);
-    let scoped_path = (command == "query" && format == "json" && root_option.is_some())
-        .then(|| scoped_source_path(path, root, stdin))
+    let requested_path = Path::new(file);
+    let scope = root_option.is_some() && disk.is_none() && (command != "query" || format == "json");
+    let scoped_path = scope
+        .then(|| scoped_source_path(requested_path, root, stdin))
         .transpose()?;
-    let path = scoped_path.as_deref().unwrap_or(path);
+    let path = scoped_path.as_deref().unwrap_or(requested_path);
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;
     let text = if stdin {
         // Match the source guest's inclusive 4 MiB limit without reading
@@ -912,7 +913,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
             if write {
                 check(&next)?;
-                edit::save(path, &text, &next)?;
+                edit::save(requested_path, &text, &next)?;
             } else {
                 print!("{next}");
             }
@@ -1005,7 +1006,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             } else {
                 check(&next)?;
                 if write {
-                    edit::save(path, &text, &next)?;
+                    edit::save(requested_path, &text, &next)?;
                 }
             }
             if format == "json" {
