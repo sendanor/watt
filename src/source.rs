@@ -78,12 +78,29 @@ impl<'a> Form<'a> {
     }
 }
 
+// CRLF contributes one line break, at LF, including across saved checkpoints.
+pub(crate) fn newline_at(bytes: &[u8], index: usize) -> bool {
+    bytes[index] == b'\n' || (bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+}
+
+pub(crate) fn line_prefix(text: &str, at: usize) -> (usize, &str) {
+    let mut line = 0;
+    let mut start = 0;
+    for index in 0..at {
+        if newline_at(text.as_bytes(), index) {
+            line += 1;
+            start = index + 1;
+        }
+    }
+    (line, &text[start..at])
+}
+
 impl Span {
     pub(crate) fn at(source: &str, start: usize, len: usize) -> Self {
-        let before = &source[..start];
+        let (line, prefix) = line_prefix(source, start);
         Span {
-            line: 1 + before.bytes().filter(|&b| b == b'\n').count(),
-            column: 1 + before.rsplit('\n').next().unwrap_or("").chars().count(),
+            line: line + 1,
+            column: prefix.chars().count() + 1,
             start,
             end: start + len,
         }

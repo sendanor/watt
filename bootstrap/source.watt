@@ -225,6 +225,13 @@
     (call $decimal (local.get $number))
     (call $print (i32.const 1) (local.get $message)))
 
+  ;; Count CRLF at its LF byte and count a bare CR at its own byte.
+  ;; The input arena has a zero sentinel immediately after the source.
+  (func $newline_at (param $at i32) (param $byte i32) (result i32)
+    (if (result i32) (i32.eq (local.get $byte) (i32.const 13))
+      (then (i32.ne (i32.load8_u offset=1 (local.get $at)) (i32.const 10)))
+      (else (i32.eq (local.get $byte) (i32.const 10)))))
+
   (global $last_position (mut i32) (i32.const 0))
   (global $last_column (mut i32) (i32.const 0))
   ;; Columns count Unicode scalar values. Only scan back to the start
@@ -243,7 +250,7 @@
         (br_if $done (i32.eq (local.get $p) (global.get $input)))
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
         (local.set $b (i32.load8_u (local.get $p)))
-        (br_if $done (i32.eq (local.get $b) (i32.const 10)))
+        (br_if $done (call $newline_at (local.get $p) (local.get $b)))
         (if (i32.ne (i32.and (local.get $b) (i32.const 192)) (i32.const 128))
           (then (local.set $column (i32.add (local.get $column) (i32.const 1)))))
         (br $more)))
@@ -305,8 +312,8 @@
   (func $take (result i32) (local $c i32)
     (local.set $c (call $peek))
     (call $reject (i32.eqz (local.get $c)) (i32.const 4500))
+    (global.set $line (i32.add (global.get $line) (call $newline_at (global.get $cursor) (local.get $c))))
     (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
-    (global.set $line (i32.add (global.get $line) (i32.eq (local.get $c) (i32.const 10))))
     local.get $c)
 
   ;; Whitespace outside comments and strings may be reformatted.
@@ -2881,7 +2888,7 @@
     (loop $rows
       (if (i32.lt_u (local.get $q) (local.get $p))
         (then
-          (local.set $line (i32.add (local.get $line) (i32.eq (i32.load8_u (local.get $q)) (i32.const 10))))
+          (local.set $line (i32.add (local.get $line) (call $newline_at (local.get $q) (i32.load8_u (local.get $q)))))
           (local.set $q (i32.add (local.get $q) (i32.const 1)))
           (br $rows))))
     (if (i32.lt_u (local.get $q) (global.get $end))

@@ -1,4 +1,4 @@
-use crate::source::Span;
+use crate::source::{newline_at, Span};
 
 const BLOCK_BYTES: usize = 256;
 
@@ -9,9 +9,9 @@ struct Position {
 }
 
 impl Position {
-    fn advance(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if byte == b'\n' {
+    fn advance(&mut self, bytes: &[u8], start: usize, end: usize) {
+        for (index, &byte) in bytes[start..end].iter().enumerate() {
+            if newline_at(bytes, start + index) {
                 self.line += 1;
                 self.column = 1;
             } else if byte & 0b1100_0000 != 0b1000_0000 {
@@ -35,8 +35,8 @@ impl<'a> Positions<'a> {
         let mut position = Position { line: 1, column: 1 };
         let mut checkpoints = Vec::with_capacity(text.len() / BLOCK_BYTES + 1);
         checkpoints.push(position);
-        for block in text.as_bytes().chunks_exact(BLOCK_BYTES) {
-            position.advance(block);
+        for start in (0..text.len() / BLOCK_BYTES * BLOCK_BYTES).step_by(BLOCK_BYTES) {
+            position.advance(text.as_bytes(), start, start + BLOCK_BYTES);
             checkpoints.push(position);
         }
         Self { text, checkpoints }
@@ -46,7 +46,7 @@ impl<'a> Positions<'a> {
         debug_assert!(self.text.is_char_boundary(start));
         let block = start / BLOCK_BYTES;
         let mut position = self.checkpoints[block];
-        position.advance(&self.text.as_bytes()[block * BLOCK_BYTES..start]);
+        position.advance(self.text.as_bytes(), block * BLOCK_BYTES, start);
         Span {
             line: position.line,
             column: position.column,
@@ -59,6 +59,16 @@ impl<'a> Positions<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_cr_and_crlf_across_checkpoint_count_once() {
+        let text = format!("{}\r\n🌍\r  x", " ".repeat(BLOCK_BYTES - 1));
+        let positions = Positions::new(&text);
+        for (byte, line, column) in [(BLOCK_BYTES + 1, 2, 1), (BLOCK_BYTES + 8, 3, 3)] {
+            let span = positions.span(byte, 0);
+            assert_eq!((span.line, span.column), (line, column));
+        }
+    }
 
     #[test]
     fn checkpoints_match_single_spans_at_every_character_boundary() {

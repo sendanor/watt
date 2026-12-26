@@ -116,14 +116,8 @@ fn inspect(uri: &str, text: &str, documents: &Documents) -> Result<Snapshot> {
 }
 
 fn coordinates(src: &str, at: usize) -> (u64, u64) {
-    let before = &src[..at];
-    let col = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .encode_utf16()
-        .count();
-    (before.matches('\n').count() as u64, col as u64)
+    let (line, prefix) = crate::source::line_prefix(src, at);
+    (line as u64, prefix.encode_utf16().count() as u64)
 }
 
 fn position(src: &str, at: usize) -> Value {

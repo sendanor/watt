@@ -135,8 +135,8 @@ pub(super) fn lsp_hints(
     for hint in hints {
         // The hints are in byte order. Count UTF-16 units once, including
         // text between arguments, and stop at the end of the visible range.
-        for ch in text[previous..hint.start].chars() {
-            if ch == '\n' {
+        for (offset, ch) in text[previous..hint.start].char_indices() {
+            if crate::source::newline_at(text.as_bytes(), previous + offset) {
                 line += 1;
                 character = 0;
             } else {
