@@ -1,5 +1,5 @@
 //! Shared parsing of standalone suites and source acceptance policies.
-use super::{contract, lex, Form, Span, TokenKind};
+use super::{contract, identifier_key, lex, same_identifier, Form, Span, TokenKind};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -96,10 +96,13 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
         "invalid test-suite declaration"
     );
     let target = suite.children.get(2).context("missing suite target")?;
+    let matches_target = if suite.head() == "test-suite" {
+        same_identifier(target.identifier(), interface.identifier())
+    } else {
+        target.identifier() == interface.identifier()
+    };
     ensure!(
-        target.head() == "target"
-            && target.children.len() == 2
-            && target.identifier() == interface.identifier(),
+        target.head() == "target" && target.children.len() == 2 && matches_target,
         "unresolved suite interface"
     );
     Ok([interface, suite])
@@ -114,16 +117,14 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
     let mut functions = BTreeMap::new();
     let mut rules = contract::Rules::new();
     for func in &interface.children[2..] {
-        ensure!(
-            func.head() == "func" && !func.identifier().is_empty(),
-            "expected named function"
-        );
+        ensure!(func.head() == "func", "expected named function");
+        let name = identifier_key(func.identifier()).context("expected named function")?;
         if let Some(rule) = contract::parse(text, func)? {
-            rules.insert(func.identifier()[1..].into(), rule);
+            rules.insert(name.to_string(), rule);
         }
         ensure!(
             functions
-                .insert(func.identifier()[1..].to_string(), signature(func)?)
+                .insert(name.into_owned(), signature(func)?)
                 .is_none(),
             "duplicate interface function"
         );
@@ -136,11 +137,12 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
             entry.head() == "test" && !entry.identifier().is_empty(),
             "{span}: expected a named test target"
         );
-        let name = &entry.identifier()[1..];
-        let ty = functions.get(name).ok_or_else(|| {
+        let target = identifier_key(entry.identifier())
+            .with_context(|| format!("{span}: expected a named test target"))?;
+        let (name, ty) = functions.get_key_value(target.as_ref()).ok_or_else(|| {
             super::expand::Located(
                 span.start,
-                format!("{span}: unknown interface member {name}"),
+                format!("{span}: unknown interface member {target}"),
             )
         })?;
         let ordinal = counts.entry(name).or_insert(0);
