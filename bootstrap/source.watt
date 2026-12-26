@@ -3464,13 +3464,18 @@
     (call $reject (i32.eqz (call $valid_utf8 (local.get $p) (local.get $end))) (i32.const 4500)))
 
   ;; Decode just the import string. Never open or compile the dependency.
-  (func $dependency (param $p i32) (local $saved i32) (local $id i32)
+  (func $dependency (param $p i32) (local $saved i32) (local $id i32) (local $site i32)
+    ;; A malformed path stops dependency preparation before the compiler
+    ;; runs. Keep the import site only for the duration of this decode.
+    (local.set $site (global.get $lowering_site))
+    (global.set $lowering_site (local.get $p))
     (local.set $id (i32.add (local.get $p) (i32.const 32)))
     (call $reject (i32.ge_u (local.get $id) (call $after (local.get $p))) (i32.const 4500))
     (local.set $saved (global.get $names))
     (call $export_name (local.get $id))
     (call $reject (i32.ne (global.get $cursor) (i32.add (i32.load (local.get $id)) (call $width (local.get $id)))) (i32.const 4500))
     (call $string (local.get $saved) (i32.sub (global.get $names) (local.get $saved)))
+    (global.set $lowering_site (local.get $site))
     (global.set $names (local.get $saved)))
 
   ;; Each list belongs to at most one section. Properties are tests.

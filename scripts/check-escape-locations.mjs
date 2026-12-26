@@ -52,22 +52,51 @@ for (const [label, raw] of [["tab", "\t"], ["vt", "\v"], ["del", "\x7f"]]) {
 add("escaped-del", "\\7f", "\\7f", null, { binding: '$"f\\7fX"' })
 add("recovered", "\\ff", "\\u{41}")
 
+// Decoding a path can fail before the guest compiler receives a module.
+// Both diagnostics should still identify the import after the good one.
+const prefix = ';; 🌻\r\n(module\r  (import-source "leaf.watt" "f" (func $a (result i32)))\r\n  (; ä 🎼 ;) '
+const offset = Buffer.byteLength(prefix)
+const pathSpan = { line: 4, column: [...prefix.split("\n").at(-1)].length + 1, start: offset, end: offset + 1 }
+const paths = [
+  ["bad-path.watt", '"\\ff.watt"'],
+  ["truncated-path.watt", '"\\e2\\82.watt"'],
+  ["normalized-path.watt", '"\\ff/../leaf.watt"'],
+  ["token-path.watt", "i32"],
+  ["good-path.watt", '"l\\65af.watt"', true],
+]
+
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
+  writeFileSync(join(dir, "leaf.watt"), '(module (func (export "f") (result i32) i32.const 3))')
+  for (const [file, name, valid] of paths) {
+    const text = prefix + '(import-source ' + name + ' "f" (func $b (result i32)))\n' +
+      '  (distinct $T i32) (func (export "sum") (result i32) call $a call $b i32.add))'
+    writeFileSync(join(dir, file), text)
+    run(["check", file], valid ? 0 : 2)
+    run(["run", "--wasi", "--root", ".", "compiler.wasm", "--", "check", file, "-o", "checked.wasm"], valid ? 0 : 2)
+  }
   for (const { file, text, bad } of cases) {
     writeFileSync(join(dir, file), text)
     const bytes = run(["query", file], bad ? 2 : 0)
     if (!bad) assert.deepEqual(JSON.parse(bytes).diagnostics, [])
   }
-  run(["disk", "create", "qa.disk", ...modules, ...cases.map(c => c.file)])
+  run(["disk", "create", "qa.disk", ...modules, "leaf.watt", ...cases.map(c => c.file), ...paths.map(([file]) => file)])
   const disk = join(dir, "qa.disk")
   const before = readFileSync(disk)
   const commands = cases.map(c => "query " + c.file)
+  for (const [file] of paths) commands.push("query " + file)
   const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"], 0,
     [...commands, "exit", ""].join("\n"))
   const reports = output.toString().trimEnd().split("\n").map(line => JSON.parse(line))
-  assert.equal(reports.length, cases.length)
+  assert.equal(reports.length, cases.length + paths.length)
   assert.ok(readFileSync(disk).equals(before))
+  for (const [i, [file, , valid]] of paths.entries()) {
+    for (const report of [reports[cases.length + i], JSON.parse(run(["query", file]))]) {
+      assert.equal(report.file, file)
+      const failures = report.diagnostics.filter(d => d.code === "INVALID_SOURCE")
+      assert.deepEqual(failures.map(d => d.span), valid ? [] : [pathSpan], file)
+    }
+  }
   for (const [i, { file, text, bad, reason }] of cases.entries()) {
     const { diagnostics, symbols } = reports[i]
     assert.equal(reports[i].file, file)

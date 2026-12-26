@@ -4484,10 +4484,14 @@
     local.get $n)
 
   ;; Resolve a source import relative to its parent within the workspace.
-  (func $join (param $path i32) (param $t i32) (result i32)
+  (func $join (param $path i32) (param $decl i32) (result i32)
+    (local $t i32)
     (local $out i32) (local $p i32) (local $endp i32) (local $n i32)
     (local $c i32) (local $part i32) (local $k i32)
-    (call $require (i32.eq (call $kind (local.get $t)) (i32.const 3)) (local.get $t))
+    ;; Validate all decoded bytes before a later ".." can erase a component.
+    (local.set $t (call $first (local.get $decl)))
+    (call $require (i32.eq (call $kind (local.get $t)) (i32.const 3)) (local.get $decl))
+    (call $utf8 (i32.load (local.get $t)) (call $size (local.get $t)) (local.get $decl))
     (local.set $out (i32.const 7600200))
     (local.set $n (call $parent (local.get $path) (call $len (local.get $path))))
     (memory.copy (local.get $out) (local.get $path) (local.get $n))
@@ -4705,7 +4709,7 @@
     (if (i32.eq (local.get $source-file) (i32.const 7400000))
       (then (global.set $entry-import (local.get $t))))
     (i32.store offset=4 (local.get $t)
-      (call $link (call $join (local.get $path) (call $first (local.get $t))) (local.get $t)))
+      (call $link (call $join (local.get $path) (local.get $t)) (local.get $t)))
     (if (i32.eq (local.get $source-file) (i32.const 7400000))
       (then (global.set $entry-import (i32.const 0))))
     (global.set $source (local.get $source-file))
