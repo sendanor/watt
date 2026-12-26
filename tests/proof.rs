@@ -593,3 +593,44 @@ fn verification_scopes_sources_before_decoding_them() {
     run("build", "id.wat", &build, 2);
     assert_eq!(before, (p.read("cert"), p.read("id.wasm")));
 }
+
+#[test]
+fn external_claims_validate_coverage_before_publishing_evidence() {
+    let p = setup("claims-coverage");
+    prove(&p, 0);
+    let cert = p.read("cert");
+    build(&p, 0);
+    let wasm = p.read("id.wasm");
+
+    // Coverage policy validates the source without changing the claim.
+    p.put(
+        "spec.watt",
+        &format!(";; @coverage lines >= 100%\r\n{SPEC}"),
+    );
+    prove(&p, 0);
+    assert_eq!(p.read("cert"), cert);
+    verify(&p, 0);
+    build(&p, 0);
+    assert_eq!(p.read("id.wasm"), wasm);
+
+    for (policy, reason) in [
+        (";; @coverage lines >= 101%", "invalid coverage minimum"),
+        (
+            ";; @coverage lines >= 0%\r\n;; @coverage lines >= 0%",
+            "duplicate coverage minimum",
+        ),
+    ] {
+        p.put("spec.watt", &format!("{policy}\r\n{SPEC}"));
+        p.put("id.wasm", "previous build");
+        assert!(verify(&p, 2).contains(reason));
+        assert!(build(&p, 2).contains(reason));
+        assert_eq!(p.read("id.wasm"), b"previous build");
+
+        p.put("cert", "previous certificate");
+        p.put("result", "previous report");
+        assert!(prove(&p, 2).contains(reason));
+        assert_eq!(p.read("cert"), b"previous certificate");
+        assert_eq!(p.read("result"), b"previous report");
+        std::fs::write(p.0.join("cert"), &cert).unwrap();
+    }
+}
