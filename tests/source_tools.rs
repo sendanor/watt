@@ -143,6 +143,23 @@ fn documentation_and_test_edits_are_separate() {
 }
 
 #[test]
+fn an_empty_list_in_a_draft_is_not_a_literal_edit() {
+    let p = Project::new("comment-in-immediate");
+    let list = "(\n ;; @coverage lines >= 100%\n )";
+    let source = format!("(module (func $f (result i32) i32.const {list} i32.const 5 i32.add))\n");
+    p.put("draft.watt", &source);
+    let snapshot = parse(&p.cli(&["query", "draft.watt"], 0));
+    let fields = snapshot["symbols"][0]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0]["id"], "f/code/const/1");
+    assert_eq!(fields[0]["value"], "5");
+    let patch = request(&snapshot["revision"], "f/code/const/0", list, "7");
+    p.put("edit.json", &patch.to_string());
+    p.cli(&["patch", "draft.watt", "edit.json", "--write"], 2);
+    assert_eq!(p.read("draft.watt"), source.as_bytes());
+}
+
+#[test]
 fn documentation_edits_cannot_remove_a_coverage_minimum() {
     let p = Project::new("coverage-description");
     let source = r#"(module

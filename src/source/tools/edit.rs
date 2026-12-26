@@ -110,7 +110,9 @@ pub(super) fn fields(tree: &Tree<'_>, func: &Form<'_>, sym: &mut Symbol) {
             let item = pair[1];
             // An identifier can end in .const. Reserve its former number so
             // a saved patch for this revision still identifies the same literal.
-            if !pair[0].text.starts_with('$') {
+            // An empty list in a draft has no children either, but its
+            // span can still contain comments and coverage directives.
+            if !pair[0].text.starts_with('$') && !item.text.starts_with('(') {
                 sym.field(
                     "code",
                     &format!("const/{number}"),
