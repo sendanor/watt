@@ -33,7 +33,7 @@ The last command prints `Hello world!` and a newline.
 ## Guest commands
 
 - `build SOURCE -o MODULE.wasm` emits production code.
-- `check SOURCE -o TEMP.wasm` emits a disposable module or standalone numeric suite for the [source index](agent.md#index-saved-sources). The host validates the bytes and discards them.
+- `check SOURCE -o TEMP.wasm` emits a disposable module or standalone numeric suite for the [source index](agent.md#index-saved-sources). The host validates the bytes and discards them. WATTLE uses the same command for `check SOURCE`.
 - `target SOURCE -o TEMP.wasm` builds an implementation for independent tests. It retains any required coverage minimum. The shell uses this command only for temporary builds.
 - `bound SOURCE -o COPY.wasm` appends [source import identities](compatibility.md#guest-import-identities) for offline analysis. Ordinary builds omit them.
 - `mapped SOURCE -o COPY.wasm` appends a [source map](measure.md#guest-source-map) for profiling. Ordinary builds omit the map.

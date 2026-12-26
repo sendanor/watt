@@ -1966,7 +1966,7 @@
         (if (i32.eq (local.get $argc) (i32.const 2))
           (then
             (global.set $scratch (i32.const 4))
-            (call $build (local.get $src) (i32.const 6060))
+            (call $compile (local.get $command) (local.get $src) (i32.const 6060))
             (return)))
         (if (i32.or (global.get $source-root) (i32.ne (local.get $argc) (i32.const 3))) (then (call $usage)))
         (call $invoke (i32.const 2) (i32.const 2) (local.get $operands))

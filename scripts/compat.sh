@@ -236,6 +236,7 @@ WATT="$watt" TMPDIR="$work" node scripts/check-private-helper-indices.mjs "$work
 WATT="$watt" TMPDIR="$work" node scripts/check-nested-macro-origins.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node scripts/check-shell-suite.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 cp bootstrap/editor.watt "$work/"
 guest c3 build editor.watt -o query-editor.wasm

@@ -267,7 +267,9 @@ fn candidate(
 ) -> Result<u32> {
     let scoped = if let [_, verb, file, _, _, flag, root] = args.as_slice() {
         ensure!(
-            verb == "build" && flag == "--root" && !root.is_empty(),
+            (verb == "build" || temporary && verb == "check")
+                && flag == "--root"
+                && !root.is_empty(),
             "invalid build grant"
         );
         let (path, prefix) = match rooted_source(mount, file, root) {
@@ -282,6 +284,7 @@ fn candidate(
     };
     let source = match args.get(1).map(String::as_str) {
         Some("build" | "cover" | "target") if args.len() == 5 => 2,
+        Some("check") if temporary && args.len() == 5 => 2,
         Some("bench") if matches!(args.len(), 6 | 8) => 3,
         Some("test") if matches!(args.len(), 6 | 8 | 10 | 12) => 3,
         _ => bail!("invalid compiler request"),
@@ -342,7 +345,9 @@ fn candidate(
             "choose a separate output for the candidate"
         );
     }
-    if temporary && (matches!(args[1].as_str(), "build" | "target") || implementation.is_some()) {
+    if temporary
+        && (matches!(args[1].as_str(), "build" | "check" | "target") || implementation.is_some())
+    {
         mount.scratch = Some(mount.disk.clone());
     }
     let disk = if temporary {
@@ -1055,7 +1060,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let builtin = matches!(mode, 0 | 4)
         && args.len() == 7
         && args[0] == "compiler.wasm"
-        && args[1] == "build";
+        && (args[1] == "build" || mode == 4 && args[1] == "check");
     if builtin || matches!(mode, 8 | 12) {
         return candidate(mount, args, mode & 4 != 0, builtin);
     }
@@ -1185,7 +1190,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         && kind == 0
         && (args
             .get(1)
-            .is_some_and(|s| matches!(s.as_str(), "build" | "target"))
+            .is_some_and(|s| matches!(s.as_str(), "build" | "check" | "target"))
             || (args[0] == "compiler.wasm" && args.get(6).is_some_and(|s| s == "--module")))
     {
         mount.scratch = Some(mount.disk.clone());
