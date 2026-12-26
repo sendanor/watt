@@ -57,7 +57,7 @@ fn instructions<'a>(f: &'a Form<'a>, out: &mut Vec<&'a Form<'a>>) {
     out.extend(args.iter().filter(|n| n.children.is_empty()));
 }
 
-pub(super) fn fields(src: &str, func: &Form<'_>, sym: &mut Symbol) {
+pub(super) fn fields(tree: &Tree<'_>, func: &Form<'_>, sym: &mut Symbol) {
     for (i, test) in func
         .children
         .iter()
@@ -72,7 +72,7 @@ pub(super) fn fields(src: &str, func: &Form<'_>, sym: &mut Symbol) {
                         "test",
                         &format!("{i}/expect"),
                         value.text,
-                        value.span(src),
+                        tree.form_span(value),
                         &ty,
                     );
                 }
@@ -83,7 +83,7 @@ pub(super) fn fields(src: &str, func: &Form<'_>, sym: &mut Symbol) {
                         "test",
                         &format!("{i}/arg/{j}"),
                         arg.text,
-                        arg.span(src),
+                        tree.form_span(arg),
                         &ty,
                     );
                 }
@@ -100,7 +100,7 @@ pub(super) fn fields(src: &str, func: &Form<'_>, sym: &mut Symbol) {
                 "code",
                 &format!("const/{number}"),
                 item.text,
-                item.span(src),
+                tree.form_span(item),
                 ty,
             );
             number += 1;

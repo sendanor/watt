@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::path::Path;
 use std::{fs, io};
 
@@ -12,6 +13,7 @@ mod doc;
 mod duplicates;
 mod edit;
 mod hints;
+mod positions;
 mod server;
 mod tool;
 
@@ -80,6 +82,7 @@ struct Tree<'a> {
     text: &'a str,
     tokens: Vec<Token>,
     root: Form<'a>,
+    positions: OnceCell<positions::Positions<'a>>,
 }
 
 impl<'a> Tree<'a> {
@@ -92,7 +95,22 @@ impl<'a> Tree<'a> {
         } else {
             tree(text, &tokens, "module")?
         };
-        Ok(Self { text, tokens, root })
+        Ok(Self {
+            text,
+            tokens,
+            root,
+            positions: OnceCell::new(),
+        })
+    }
+
+    fn span(&self, start: usize, len: usize) -> Span {
+        self.positions
+            .get_or_init(|| positions::Positions::new(self.text))
+            .span(start, len)
+    }
+
+    fn form_span(&self, form: &Form<'_>) -> Span {
+        self.span(form.start, form.text.len())
     }
 
     fn formatted(&self) -> String {
@@ -238,7 +256,7 @@ impl<'a> Tree<'a> {
                 name,
                 index,
                 exports,
-                span: func.span(src),
+                span: self.form_span(func),
                 params: vec![],
                 results: vec![],
                 fields: vec![],
@@ -288,7 +306,7 @@ impl<'a> Tree<'a> {
             if top.head() == "generic" {
                 doc::bind(self, func, &mut symbol, &mut view);
             }
-            edit::fields(src, func, &mut symbol);
+            edit::fields(self, func, &mut symbol);
             view.symbols.push(symbol);
         }
         doc::tasks(self, &mut view);
@@ -335,8 +353,7 @@ impl Snapshot {
                 for seq in block.children.windows(3) {
                     if seq[0].text == "i32.const" && seq[1].text == "0" && seq[2].text == "i32.add"
                     {
-                        let span = Span::at(
-                            tree.text,
+                        let span = tree.span(
                             seq[0].start,
                             seq[2].start + seq[2].text.len() - seq[0].start,
                         );
@@ -348,28 +365,29 @@ impl Snapshot {
                     }
                 }
             }
+            let mut locals = f.children.iter().filter(|n| n.head() == "local").peekable();
+            if locals.peek().is_none() {
+                continue;
+            }
             let mut index = self
                 .symbols
                 .iter()
                 .find(|s| s.span.start == f.start)
                 .map_or(0, |s| s.params.len());
-            let end = f.start + f.text.len();
-            let refs = tree
-                .tokens
+            let first = tree.tokens.partition_point(|token| token.offset < f.start);
+            let tokens = &tree.tokens[first..];
+            let end = tokens.partition_point(|token| token.offset < f.start + f.text.len());
+            let refs = tokens[..end]
                 .iter()
                 .filter(|t| {
-                    t.offset >= f.start
-                        && t.offset < end
-                        && !matches!(
-                            t.kind,
-                            TokenKind::Whitespace
-                                | TokenKind::BlockComment
-                                | TokenKind::LineComment
-                        )
+                    !matches!(
+                        t.kind,
+                        TokenKind::Whitespace | TokenKind::BlockComment | TokenKind::LineComment
+                    )
                 })
                 .map(|t| t.src(tree.text))
                 .collect::<Vec<_>>();
-            for loc in f.children.iter().filter(|n| n.head() == "local") {
+            for loc in locals {
                 if !tree.named_binding(loc, top) {
                     index += loc.children.len() - 1;
                     continue;
@@ -384,7 +402,7 @@ impl Snapshot {
                     self.warn(
                         "UNUSED_LOCAL",
                         format!("Unused local {name}"),
-                        loc.children[1].span(tree.text),
+                        tree.form_span(&loc.children[1]),
                     );
                 }
             }

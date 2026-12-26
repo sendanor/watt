@@ -389,6 +389,83 @@ fn lsp(p: &Project, messages: Vec<Value>) -> Vec<Value> {
     result
 }
 
+#[test]
+fn lint_preserves_source_spans_and_scopes_local_references() {
+    let p = Project::new("lint-source-spans");
+    let header = concat!(
+        "(module $locations\r\n",
+        "  ;; @param {i32} wrong Invalid\r\n",
+        "  (func $first (param $value i32) (result i32)\r\n",
+        "    (local $numeric i32) (local i32) (local $unused i32)\r\n",
+        "    local.get $value local.set 0x1\r\n",
+        "    (; "
+    );
+    // The UTF-8 bytes of the emoji straddle the first position checkpoint.
+    let padding = " ".repeat(254 - header.len());
+    let raw = format!(
+        "{header}{padding}🌍 ;) local.get 0_1 i32.const 0 i32.add)\r\n\
+          (func $second (local $unused i32) i32.const 7 local.set $unused)\r\n\
+          (func $empty nop))\r\n"
+    );
+    let typed = raw.replace(
+        "(module $locations\r\n",
+        "(module $locations\r\n  (distinct $Count i32)\r\n",
+    );
+    let shifted = raw.replace('🌍', "🛰é🌍");
+    for (name, source) in [
+        ("raw.wat", &raw),
+        ("typed.watt", &typed),
+        ("shifted.wat", &shifted),
+    ] {
+        p.put(name, source);
+        let expected = [
+            ("UNKNOWN_DOC_PARAM", "wrong"),
+            ("REDUNDANT_ADD_ZERO", "i32.const 0 i32.add"),
+            ("UNUSED_LOCAL", "$unused"),
+        ];
+        let report = p.cli(&["lint", name, "--json"], 0);
+        assert_eq!(report, p.cli(&["lint", name, "--json", "--strict"], 1));
+        let json = parse(&report);
+        let diagnostics = json["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), expected.len(), "{report}");
+        let utf16 = |at| {
+            let prefix = &source[..at];
+            let line = prefix.matches('\n').count();
+            let character = prefix.rsplit('\n').next().unwrap().encode_utf16().count();
+            json!({"line": line, "character": character})
+        };
+        let reply = lsp(
+            &p,
+            vec![json!({
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": format!("untitled:{name}"), "version": 1, "text": source
+                }}
+            })],
+        );
+        let editor = reply[0]["params"]["diagnostics"].as_array().unwrap();
+        assert_eq!(editor.len(), expected.len(), "{reply:?}");
+        for (i, (code, needle)) in expected.into_iter().enumerate() {
+            let start = source.find(needle).unwrap();
+            let end = start + needle.len();
+            let prefix = &source[..start];
+            let line = prefix.matches('\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+            assert_eq!(diagnostics[i]["code"], code);
+            assert_eq!(
+                diagnostics[i]["span"],
+                json!({"start": start, "end": end, "line": line, "column": column})
+            );
+            assert_eq!(editor[i]["code"], code);
+            assert_eq!(
+                editor[i]["range"],
+                json!({"start": utf16(start), "end": utf16(end)})
+            );
+        }
+        assert_eq!(p.read(name), source.as_bytes());
+    }
+}
+
 // Map arguments by position even when
 // port and zone have the same value. Count the preceding emoji as two
 // UTF-16 units. Keep hints out of the source and production module.

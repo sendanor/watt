@@ -39,7 +39,7 @@ pub(super) fn tasks(tree: &Tree<'_>, view: &mut Snapshot) {
                     view.tasks.push((
                         key.trim_start_matches('@').to_uppercase(),
                         line[key.len()..].trim_start_matches(':').trim().into(),
-                        Span::at(tree.text, start, key.len()),
+                        tree.span(start, key.len()),
                         view.file.clone(),
                     ));
                 }
@@ -80,7 +80,7 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
             match tag {
                 "@param" => {
                     let name = value.split_whitespace().next().unwrap_or("");
-                    let span = Span::at(tree.text, pos + line.len() - value.len(), name.len());
+                    let span = tree.span(pos + line.len() - value.len(), name.len());
                     let id = if sym.params.iter().any(|(param, _)| param == name) {
                         name
                     } else {
@@ -106,7 +106,7 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                         view.warn(
                             "DOC_RETURN_TYPE",
                             format!("{} returns ({actual})", sym.name),
-                            Span::at(tree.text, pos, tag.len()),
+                            tree.span(pos, tag.len()),
                         );
                     }
                 }
@@ -131,13 +131,7 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
                 field = format!("{field}/{n}");
             }
             let at = pos + line.len() - value.len();
-            sym.field(
-                "doc",
-                &field,
-                value,
-                Span::at(tree.text, at, value.len()),
-                ty,
-            );
+            sym.field("doc", &field, value, tree.span(at, value.len()), ty);
         }
     }
 }
