@@ -94,6 +94,47 @@ function checkIdentifiers(compile, previous) {
   }
 }
 
+// A numeric memarg is one keyword with an unsigned suffix. Underscores
+// separate digits in either radix. Text inside strings must stay literal.
+function checkNumericMemargs(compile, previous) {
+  const valid = ["offset=16 align=2", "offset=1_6 align=2", "offset=0x1_0 align=2",
+    "offset=16 align=0_2", "offset=16 align=0x0_2"]
+  const invalid = ["offset=+16", "align=+4", "offset=0x+10", "align=0x+4",
+    "offset=_16", "offset=1__6", "align=4_", "offset=0x_10", "offset=4_294_967_296"]
+  const literal = "offset=1_6 align=+4"
+  let reference
+  for (const attr of [...valid, ...invalid]) {
+    const text = `(module ;; 🌍 offset=+16
+  (memory (export "memory") 1)
+  (data (i32.const 32) "${literal}")
+  (func (export "probe") (result i32)
+    (i32.store ${attr} (i32.const 0) (i32.const 7))
+    i32.const 0 i32.load ${attr}))
+`.replaceAll("\n", "\r\n")
+    writeFileSync(join(dir, "probe.wat"), text)
+    writeFileSync(output, previous)
+    const { status, stderr } = compile()
+    const label = compile.name + " " + attr
+    const bytes = readFileSync(output)
+    if (invalid.includes(attr)) {
+      assert.equal(status, 2, label)
+      assert.ok(stderr.length, label)
+      assert.deepEqual(bytes, previous, label)
+    } else {
+      assert.equal(status, 0, label + "\n" + stderr)
+      reference ??= bytes
+      assert.deepEqual(bytes, reference, label)
+      // The non-default alignment must survive even on an aligned address.
+      assert.ok(bytes.includes(Buffer.from([0x36, 1, 16])), label)
+      assert.ok(bytes.includes(Buffer.from([0x28, 1, 16])), label)
+      const { memory, probe } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
+      assert.equal(probe(), 7, label)
+      assert.equal(new DataView(memory.buffer).getInt32(16, true), 7, label)
+      assert.equal(Buffer.from(memory.buffer, 32, literal.length).toString(), literal, label)
+    }
+  }
+}
+
 try {
   for (const compile of [native, guest]) {
     let good
@@ -127,6 +168,7 @@ try {
       assert.deepEqual(WebAssembly.Module.imports(mod), [{ module: "env", name: "tick", kind: "function" }])
     })
     checkIdentifiers(compile, good)
+    checkNumericMemargs(compile, good)
   }
   console.log("Native WAT and the guest compiler reject invalid separators and preserve prior Wasm.")
 } finally {
