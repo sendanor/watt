@@ -227,6 +227,7 @@ WATT="$watt" TMPDIR="$work" node scripts/check-query-quoted-exports.mjs "$work/q
 WATT="$watt" TMPDIR="$work" node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-wat-whitespace.mjs "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-cr-comments.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 cp bootstrap/editor.watt "$work/"
