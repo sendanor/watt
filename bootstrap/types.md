@@ -88,7 +88,7 @@ Put a size before the fields and give each field an explicit byte offset when a 
   (field $bores i64 offset=472))
 ```
 
-Declare fields in ascending offset order. Gaps and trailing padding are allowed. Each field must start at its natural alignment, stay within the record size and occupy bytes distinct from every other field. The declared size must be divisible by the largest field alignment. A read-only field uses `(field $bores (readonly i64) offset=472)`.
+Use unsigned 32-bit integers for the size and offsets. Declare fields in ascending offset order. Gaps and trailing padding are allowed. Each field must start at its natural alignment, stay within the record size and occupy bytes distinct from every other field. The declared size must be divisible by the largest field alignment. A read-only field uses `(field $bores (readonly i64) offset=472)`.
 
 `sizeof $Coast`, `alignof $Coast` and `offsetof $Coast $bores` give 512, 8 and 472. A borrow uses the entire declared size for its bounds check. `i64.load offset=(offsetof $Coast $bores)` uses the ordinary Wasm memory immediate. The declaration reserves no memory and initializes no bytes.
 
