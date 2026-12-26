@@ -1690,6 +1690,19 @@ test("previously pinned tools retain only the original two compiler grants", () 
   const plan = (raw) => dispatch(modules, profile, ["watt.wasm"], raw + "\n");
   assert.equal(plan("test a.watt a.wasm b.wasm r.json").calls.length, 3);
   assert.equal(plan("test a.watt").calls.length, 3);
+  const legacyDoc = shell.replace(
+    "(if (i32.or (i32.and (local.get $doc) (i32.ne (i32.and (local.get $format) (i32.const 16)) (i32.const 0)))",
+    "(if (i32.or (i32.const 0)",
+  );
+  assert.notEqual(legacyDoc, shell);
+  const doc = "doc --root src src/entry.watt --external docs/stub.watt --format tasks";
+  profile.shell = asTool(legacyDoc);
+  assert.deepEqual(plan(doc).calls, [
+    [4, ["compiler.wasm", "build", "src/entry.watt", "-o", "out.wasm", "--root", "src"]],
+    [0, ["source.wasm", "doc", "src/entry.watt", "--external", "docs/stub.watt", "--format", "tasks"]],
+  ]);
+  profile.shell = asTool(legacyDoc.replace('(data (i32.const 6060) "out.wasm', '(data (i32.const 6060) "bad.wasm'));
+  assert.throws(() => plan(doc), /Shell requests differ/);
   profile.shell = asTool(older.replace("inspect2", "inspect"));
   assert.deepEqual(plan("query a.watt --root .").calls,
     [[0, ["source.wasm", "inspect", "a.watt", ".", ""]]]);
@@ -3824,7 +3837,7 @@ test("query validates standalone test suites in their check mode", async () => {
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
-test("external doc JSON retains declarations on implementation type mismatch", async () => {
+test("external doc reports retain declarations on implementation type mismatch", async () => {
   const owner = "external-doc-json-type-error";
   const path = "src/main.watt";
   const stub = "docs/stub.watt";
@@ -3845,6 +3858,15 @@ test("external doc JSON retains declarations on implementation type mismatch", a
   const repeated = await post({ action: "shell", raw: raw + " --format json", revision }, owner);
   assert.equal(repeated.passed, false, repeated.error);
   assert.equal(repeated.output, rejected.output);
+  const command = "doc --root src src/main.watt --external docs/stub.watt";
+  for (const [option, expected] of [["", "Read a sample."], [" --format tasks", "docs/stub.watt:3:5 TODO Review limits."]]) {
+    const text = await post({ action: "shell", raw: command + option, revision }, owner);
+    assert.equal(text.passed, false, text.error);
+    assert.ok(text.output.includes(expected), text.output);
+    assert.match(text.output, /src\/main\.watt:2:\d+ INVALID_SOURCE/);
+  }
+  const missing = await post({ action: "shell", raw: command.replace(stub, "docs/missing.watt"), revision }, owner);
+  assert.match(missing.error, /External documentation not found/);
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 

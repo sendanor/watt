@@ -14,6 +14,7 @@ struct Descriptor {
 }
 
 struct Workspace {
+    isolated: bool,
     // Only role 6 receives a private copy of a virtual disk.
     mounted: bool,
     descriptors: Vec<Option<Descriptor>>,
@@ -25,7 +26,7 @@ struct Workspace {
     opened: Vec<bool>,
     exclusive: bool,
     log: Vec<u8>,
-    // Standalone WASI commands keep stderr separate from stdout.
+    // Structured WASI results keep stderr separate from stdout.
     stderr: Option<Vec<u8>>,
     names: Vec<Vec<u8>>,
     stdin: Vec<u8>,
@@ -202,7 +203,7 @@ fn args_get(mut c: Guest, table: u32, mut dest: u32) -> Result<i32> {
 }
 
 fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
-    if c.data().stderr.is_some() && !c.data().mounted {
+    if c.data().isolated {
         return Ok(8);
     }
     require(fd == 3)?;
@@ -213,7 +214,7 @@ fn fd_prestat_get(mut c: Guest, fd: u32, p: u32) -> Result<i32> {
 }
 
 fn fd_prestat_dir_name(mut c: Guest, fd: u32, p: u32, n: u32) -> Result<i32> {
-    if c.data().stderr.is_some() && !c.data().mounted {
+    if c.data().isolated {
         return Ok(8);
     }
     require(fd == 3 && n == 5)?;
@@ -436,6 +437,8 @@ pub(super) fn execute(
     // library install may create one file per virtual disk slot.
     let isolated = role == 5;
     let mounted = role == 6;
+    let report = role == 9;
+    let source_tool = role == 2 || report;
     let exclusive = role == 4;
     let max_outputs = match role {
         4 => 128,
@@ -445,7 +448,9 @@ pub(super) fn execute(
         0 => 3,
         _ => 2,
     };
-    require(code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && role <= 6)?;
+    require(
+        code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && (role <= 6 || report),
+    )?;
     let module = Module::new(&engine, &code[..])?;
     let mut state = Workspace {
         limits: StoreLimitsBuilder::new()
@@ -465,7 +470,8 @@ pub(super) fn execute(
         opened: vec![false; count],
         exclusive,
         log: vec![],
-        stderr: (isolated || mounted).then(Vec::new),
+        stderr: (isolated || mounted || report).then(Vec::new),
+        isolated,
         mounted,
         descriptors: (0..64).map(|_| None).collect(),
         changed: Default::default(),
@@ -489,9 +495,14 @@ pub(super) fn execute(
     }
     require(!mounted || (count == 0 && names <= 1024 && state.files.len() <= 1024))?;
     require(!isolated || (count == 0 && names == 0 && state.files.is_empty()))?;
+    // A structured report gets the source tool's read-only input view.
+    // It may report a failed check, but has no output files or stdin.
+    require(
+        !report || (count == 0 && names == 0 && state.files.len() <= 2 && state.stdin.is_empty()),
+    )?;
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
-    let fuel = if role == 0 || role == 2 || exclusive {
+    let fuel = if role == 0 || source_tool || exclusive {
         200_000_000
     } else {
         10_000_000
@@ -512,7 +523,7 @@ pub(super) fn execute(
             )?;
         }
     }
-    if role == 2 {
+    if source_tool {
         if let Some(setting) = instance.get_global(&store, "watt_lint_diagnostics") {
             require(
                 setting
@@ -527,7 +538,7 @@ pub(super) fn execute(
     let outcome = start.call(&mut store, ());
     *remaining = store.get_fuel()?;
     if let Err(error) = outcome {
-        if isolated || mounted {
+        if isolated || mounted || report {
             let code = error.i32_exit_status().ok_or(error)?;
             status = u8::try_from(code).map_err(|_| Error::new("Invalid WASI exit status"))?;
         } else if error.i32_exit_status() != Some(0) {
@@ -543,8 +554,8 @@ pub(super) fn execute(
     let mut result = Vec::new();
     let state = store.into_data();
     if let Some(stderr) = state.stderr {
-        // Role 5 has no output files or launches. Its response is two
-        // length-prefixed streams followed by a single exit status byte.
+        // Structured results carry two length-prefixed streams and one exit
+        // status byte. Read-only roles never append output files.
         require(state.log.len() + stderr.len() + 9 <= LIMIT)?;
         for stream in [state.log, stderr] {
             result.extend_from_slice(&(stream.len() as u32).to_le_bytes());

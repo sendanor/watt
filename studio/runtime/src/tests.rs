@@ -88,7 +88,8 @@ fn tool(
     for name in args.iter().chain(outputs) {
         push(name.as_bytes());
     }
-    if role != 5 {
+    let names = usize::from(!matches!(role, 5 | 9));
+    if names != 0 {
         push(b"main.watt");
     }
     for (name, src) in files {
@@ -96,7 +97,7 @@ fn tool(
         push(src.as_bytes());
     }
     INPUT.with_borrow_mut(|mem| *mem = frame);
-    let len = candidate::candidate(args.len(), outputs.len(), usize::from(role != 5), role);
+    let len = candidate::candidate(args.len(), outputs.len(), names, role);
     if len < 0 {
         return Err(OUTPUT.with_borrow(Clone::clone));
     }
@@ -105,6 +106,43 @@ fn tool(
         assert_eq!(len as usize, mem.len());
         mem.clone()
     }))
+}
+
+#[test]
+fn read_only_source_report_retains_both_streams_and_exit_status() {
+    let source = include_str!("../../../bootstrap/source.watt");
+    let args = [
+        "source",
+        "checked-query",
+        "entry.watt",
+        "compiler rejected entry",
+        "doc",
+        "--external",
+        "stub.watt",
+        "--format",
+        "markdown",
+    ];
+    let files = [
+        (
+            "entry.watt",
+            "(module $m (func $f (result i32) (i64.const 1)))",
+        ),
+        (
+            "stub.watt",
+            "(module $m\n;; Describe f.\n(func $f (result i32)))",
+        ),
+    ];
+    let output = tool(source, 9, &args, &[], "", &files).unwrap();
+    let stdout_len = u32::from_le_bytes(output[..4].try_into().unwrap()) as usize;
+    let stdout = std::str::from_utf8(&output[4..4 + stdout_len]).unwrap();
+    let remaining = &output[4 + stdout_len..];
+    let stderr_len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+    let stderr = std::str::from_utf8(&remaining[4..4 + stderr_len]).unwrap();
+    assert!(stdout.contains("Describe f."));
+    assert!(stderr.contains("entry.watt:1:1 INVALID_SOURCE compiler rejected entry"));
+    assert_eq!(&remaining[4 + stderr_len..], &[1]);
+    assert!(tool(source, 9, &args, &["output"], "", &files).is_err());
+    assert!(tool(source, 9, &args, &[], "stdin", &files).is_err());
 }
 
 #[test]

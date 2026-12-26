@@ -4215,6 +4215,82 @@ fn shared_external_doc_json_keeps_merged_fields_on_a_type_error() {
 }
 
 #[test]
+fn shared_external_doc_text_keeps_merged_reports_on_a_type_error() {
+    let p = workspace("external-doc-text-error", false);
+    let entry = "(module $sample\n (func $read (export \"read\") (result i32) (i64.const 1)))\n";
+    let valid = entry.replace("i64.const", "i32.const");
+    let stub = "(module $sample\n ;; Read a sample.\n ;; @todo Review limits.\n (func $read (result i32)))\n";
+    for (file, text) in [
+        ("src/bad.watt", entry),
+        ("src/good.watt", &valid),
+        ("docs/stub.watt", stub),
+    ] {
+        p.put(file, text);
+        put(&p, file, text);
+    }
+
+    let before = p.read("dev");
+    let streams = |prefix: &[&str], args: &[&str], status| {
+        let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(prefix.iter().chain(args))
+            .output()
+            .unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{args:?}: {out} {error}"
+        );
+        (out, error)
+    };
+    let guest = ["run", "--shell", "--disk", "dev", "shell.wasm", "--"];
+    for (flags, marker) in [
+        (&[][..], "Read a sample."),
+        (&["--format", "markdown"][..], "Read a sample."),
+        (
+            &["--format", "tasks"][..],
+            "docs/stub.watt:3:5 TODO Review limits.",
+        ),
+    ] {
+        let mut args = [
+            &[
+                "doc",
+                "--root",
+                "src",
+                "src/good.watt",
+                "--external",
+                "docs/stub.watt",
+            ][..],
+            flags,
+        ]
+        .concat();
+        let expected = streams(&[], &args, 0);
+        assert_eq!(streams(&guest, &args, 0), expected);
+        assert!(expected.0.contains(marker));
+        args[3] = "src/bad.watt";
+        for prefix in [&[][..], &guest[..]] {
+            let (out, error) = streams(prefix, &args, 1);
+            assert_eq!(out, expected.0);
+            assert!(
+                error.contains("src/bad.watt:2:") && error.contains("INVALID_SOURCE"),
+                "{error}"
+            );
+        }
+        args[5] = "docs/missing.watt";
+        for prefix in [&[][..], &guest[..]] {
+            let (out, error) = streams(prefix, &args, 2);
+            assert!(
+                out.is_empty() && error.contains("docs/missing.watt"),
+                "{out} {error}"
+            );
+        }
+    }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn checked_query_rejects_an_invalid_explicit_root_before_reporting() {
     let p = workspace("checked-query-root", false);
     for (file, text) in [

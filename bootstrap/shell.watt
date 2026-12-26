@@ -1255,12 +1255,12 @@
               (i32.and (local.get $tasks) (call $same (local.get $command) (i32.const 6800)))))
           (then (call $usage)))
         (local.set $validate (i32.const 0))))
-    ;; Checked documentation and lint snapshots retain symbols on a compiler rejection.
-    ;; Style checks and lint's external renderer use separate paths.
-    (if (i32.and (i32.or (local.get $doc) (call $same (local.get $command) (i32.const 6730)))
-        (i32.and (i32.or (local.get $json) (local.get $report))
-          (i32.eqz (i32.or (local.get $style)
-              (i32.and (i32.eqz (local.get $doc)) (i32.ne (i32.and (local.get $format) (i32.const 16)) (i32.const 0)))))))
+    ;; Checked reports keep documentation when the compiler rejects a body.
+    ;; External doc uses the same checked view for Markdown, tasks and JSON.
+    (if (i32.or (i32.and (local.get $doc) (i32.ne (i32.and (local.get $format) (i32.const 16)) (i32.const 0)))
+        (i32.and (i32.or (local.get $doc) (call $same (local.get $command) (i32.const 6730)))
+          (i32.and (i32.or (local.get $json) (local.get $report))
+            (i32.eqz (i32.or (local.get $style) (i32.and (local.get $format) (i32.const 16)))))))
       (then
         (i32.store (i32.const 18388) (i32.const 6700))
         (i32.store (i32.const 18392) (i32.const 18340))

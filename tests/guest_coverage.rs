@@ -1670,6 +1670,31 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 2,
             )?;
             run(&merge[..3], "", 2)?;
+            fs::write(&file, "(module $m\n(macro $broken (result i32) (bad.op))\n(func $f (result i32) ($broken)))")?;
+            fs::write(&stub, "(module $m\n;; Describe f.\n(func $f (result i32)))")?;
+            let prepared = run(&["query-input", "example"], "", 0)?;
+            let expanded = prepared.strip_prefix(b"T").unwrap();
+            let offset = expanded
+                .windows(b"bad.op".len())
+                .position(|part| part == b"bad.op")
+                .unwrap();
+            let detail =
+                format!("example: compiler: invalid or unsupported source near byte {offset}");
+            let report = run(
+                &[
+                    "mapped-query",
+                    "example",
+                    &detail,
+                    "doc",
+                    "--external",
+                    "external",
+                    "--format",
+                    "markdown",
+                ],
+                "",
+                1,
+            )?;
+            assert!(String::from_utf8_lossy(&report).contains("Describe f."));
             fs::write(&file, "(module $m\n;; @todo Local\n;; @param bad Local\n;; @returns {i32} First\n(func $f (result i32) i32.const 1))")?;
             fs::write(&stub, "(module $m\n;; @todo Other\n;; @param bad Different\n;; @returns {i64} First\n;; @since 1\n(func $f (result i32)))")?;
             run(

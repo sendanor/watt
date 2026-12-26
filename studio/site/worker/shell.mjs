@@ -692,8 +692,18 @@ export async function shell(env, owner, body, modules) {
                 }
               }
               if (stub) sources[stub] = files[stub];
-              run = tool(modules, toolset, "source", ["source.wasm", verb, path, detail, ...flags],
-                sources, []);
+              const report = ["source.wasm", verb, path, detail, ...flags];
+              // The shell appends one normalized format after the other options.
+              const json = flags.at(-2) === "--format" && flags.at(-1) === "json";
+              if (stub && detail && !json) {
+                // Preserve both streams and status with the read-only
+                // report grant, which carries only the two source inputs.
+                const renderer = toolset ? decode(toolset.source) : modules.sourceBytes;
+                const { stdout, stderr, status } = candidate(modules.runtime, renderer, report, sources, [], 9);
+                requireInput(status === 1, stderr || "Invalid documentation report.");
+                return { revision, output: stdout + stderr, passed: false };
+              }
+              run = tool(modules, toolset, "source", report, sources, []);
             } else {
               run = tool(modules, toolset, "source", args, sources, [], [], input);
             }
