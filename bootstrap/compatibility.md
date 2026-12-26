@@ -33,9 +33,9 @@ scripts/environment.sh
 
 ## Shared source profile
 
-The native CLI and guest compiler support module-level
-[compile-time assertions](types.md#compile-time-assertions). Assertions add no
-instructions or sections to the resulting Wasm.
+The native CLI and guest compiler support [assertions](types.md#assertions).
+Constant conditions emit no instructions. A function's dynamic condition
+lowers to an ordinary Wasm conditional trap.
 
 The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the reference-types extension disabled. Use explicit function signatures. The following forms work in both compilers.
 

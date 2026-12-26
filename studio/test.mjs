@@ -3837,18 +3837,27 @@ test("query validates standalone test suites in their check mode", async () => {
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
-test("static assertions check saved source and unsaved editor text", async () => {
+test("assertions check saved source and unsaved editor text", async () => {
   const owner = "static-assert";
   const path = "coast.watt";
   const good = `(module
   (record $Coast (size 512) (field $bores i64 offset=472))
-  (; 12° 🛶 ;) (static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
+  (; 12° 🛶 ;) (assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
   (func (export "probe") (result i32) (offsetof $Coast $bores)))
 `;
   const bad = good.replace("offset=472", "offset=480");
   const { revision } = await post({ action: "write_source", path, source: good, revision: 0 }, owner);
   const checked = await post({ action: "shell", raw: "check coast.watt", revision }, owner);
   assert.equal(checked.passed, true, checked.error);
+  const dynamic = '(module (func (param $v i32) (assert (local.get $v))))';
+  const dynamicFile = "dynamic.watt";
+  const { revision: populated } = await post({
+    action: "write_source", path: dynamicFile, source: dynamic, revision,
+  }, owner);
+  const dynamicCheck = await post({
+    action: "shell", raw: "check dynamic.watt", revision: populated,
+  }, owner);
+  assert.equal(dynamicCheck.passed, true, dynamicCheck.error);
   const before = await snapshot(env.DB, owner);
   const uri = "untitled:coast.watt";
   const requests = [
@@ -3858,17 +3867,27 @@ test("static assertions check saved source and unsaved editor text", async () =>
       textDocument: { uri, version: 2 }, contentChanges: [{ text: good }],
     } },
     { method: "watt/query", id: 2, params: { textDocument: { uri } } },
+    { method: "textDocument/didChange", params: {
+      textDocument: { uri, version: 3 }, contentChanges: [{ text: dynamic }],
+    } },
+    { method: "watt/query", id: 3, params: { textDocument: { uri } } },
+    { method: "textDocument/didChange", params: {
+      textDocument: { uri, version: 4 }, contentChanges: [{ text: dynamic.replace("i32", "i64") }],
+    } },
+    { method: "watt/query", id: 4, params: { textDocument: { uri } } },
   ];
   const lsp = await post({
-    action: "shell", raw: "lsp", stdin: requests.map(lspFrame).join(""), revision,
+    action: "shell", raw: "lsp", stdin: requests.map(lspFrame).join(""), revision: populated,
   }, owner);
   assert.equal(lsp.passed, true, lsp.error);
   const replies = lspReplies(lsp);
   const failure = replies.find(message => message.id === 1).result.diagnostics[0];
   assert.equal(failure.code, "INVALID_SOURCE");
-  assert.match(failure.message, /STATIC_ASSERT_FALSE/);
-  assert.equal(failure.span.start, Buffer.from(bad).indexOf("(static_assert"));
+  assert.match(failure.message, /ASSERT_FALSE/);
+  assert.equal(failure.span.start, Buffer.from(bad).indexOf("(assert"));
   assert.deepEqual(replies.find(message => message.id === 2).result.diagnostics, []);
+  assert.deepEqual(replies.find(message => message.id === 3).result.diagnostics, []);
+  assert.match(replies.find(message => message.id === 4).result.diagnostics[0].message, /TYPE_MISMATCH/);
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 

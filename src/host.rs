@@ -330,6 +330,23 @@ pub(crate) fn record_layout(
     name: &str,
 ) -> Result<serde_json::Value> {
     type_query::validate_name(name)?;
+    let bytes = compiler_record(compiler, text, "record-layout", &[name])
+        .map_err(|error| anyhow::anyhow!("record layout failed: {error}"))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn assertion_plan(text: &[u8]) -> Result<Vec<u8>> {
+    compiler_record(None, text, "assert-plan", &[])
+}
+
+// A private compiler record sees only disposable input. Stdout is
+// captured separately from the location-aware compiler diagnostic.
+fn compiler_record(
+    compiler: Option<&[u8]>,
+    text: &[u8],
+    command: &str,
+    extra: &[&str],
+) -> Result<Vec<u8>> {
     let seed;
     let compiler = match compiler {
         Some(compiler) => compiler,
@@ -340,7 +357,8 @@ pub(crate) fn record_layout(
     };
     let mut disk = Disk::new(Path::new(""))?;
     disk.insert("input.watt", text.to_vec())?;
-    let args = ["record-layout".into(), "input.watt".into(), name.into()];
+    let mut args = vec![command.into(), "input.watt".into()];
+    args.extend(extra.iter().map(|arg| (*arg).into()));
     let (status, child) = execute(
         Path::new("compiler.wasm"),
         &args,
@@ -348,15 +366,22 @@ pub(crate) fn record_layout(
         Role::Checker,
         None,
     )?;
-    let child = child.context("missing record query workspace")?;
-    ensure!(
-        status == 0,
-        "record layout failed: {}",
-        loader::compiler_message(&child.diagnostics.unwrap_or_default())
-    );
-    Ok(serde_json::from_slice(
-        &child.capture.context("missing record layout")?,
-    )?)
+    let child = child.context("missing compiler query workspace")?;
+    if status != 0 {
+        let detail = loader::compiler_message(&child.diagnostics.unwrap_or_default());
+        bail!(located_compiler_error(&detail));
+    }
+    child.capture.context("missing compiler record")
+}
+
+// The bundled compiler ends diagnostics with an offset into its input.
+// A filename may contain the marker, so use only the last occurrence.
+fn located_compiler_error(message: &str) -> crate::source::expand::Located {
+    let at = message
+        .rsplit_once(" near byte ")
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or_default();
+    crate::source::expand::Located(at, message.into())
 }
 
 // The source tool sees only this snapshot. No host paths or provider
@@ -389,7 +414,6 @@ pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool, json: b
 
 pub enum TypedCommand {
     Build { tests: bool },
-    Check,
     Cover,
     Mapped,
 }
@@ -429,14 +453,7 @@ pub fn typed(
         if status != 0 {
             let bytes = mount.diagnostics.unwrap_or_default();
             let message = String::from_utf8_lossy(&bytes);
-            let message = message.trim();
-            // Only the bundled compiler writes this diagnostic. The filename
-            // can itself contain a copy of the marker, so use the last one.
-            let at = message
-                .rsplit_once(" near byte ")
-                .and_then(|(_, n)| n.parse().ok())
-                .unwrap_or_default();
-            bail!(crate::source::expand::Located(at, message.into()));
+            bail!(located_compiler_error(message.trim()));
         }
         Ok(mount.disk)
     };
@@ -464,7 +481,6 @@ pub fn typed(
             TypedCommand::Cover => "cover",
             TypedCommand::Mapped => "mapped",
             TypedCommand::Build { .. } => "build",
-            TypedCommand::Check => "check",
         };
         disk = run(disk, &[op, source, "-o", &output])?;
         Vec::new()
@@ -669,7 +685,10 @@ fn execute_command(
             }
             if role == Role::Checker {
                 mount.diagnostics = Some(Vec::new());
-                if args.first().is_some_and(|arg| arg == "record-layout") {
+                if matches!(
+                    args.first().map(String::as_str),
+                    Some("record-layout" | "assert-plan")
+                ) {
                     mount.capture = Some(Vec::new());
                 }
             }

@@ -11,18 +11,18 @@ const cli = resolve(process.env.WATT || "target/debug/watt");
 const modules = ["watt.wasm", "source.wasm", "compiler.wasm"];
 assert.equal(process.argv.length, modules.length + 2, "Supply the shell, source and compiler modules");
 const work = mkdtempSync(join(tmpdir(), "watt-static-assert-"));
-const scalars = readFileSync(new URL("../tests/static-assert-scalars.wat.txt", import.meta.url), "utf8");
+const scalars = readFileSync(new URL("../tests/assert-scalars.wat.txt", import.meta.url), "utf8");
 const layout = `(module
   ;; 16° 🛶
-  (static_assert (i32.eq (sizeof $Coast) (i32.const 512)))
+  (assert (i32.eq (sizeof $Coast) (i32.const 512)))
   (record $Coast (size 512) (field $bores (readonly i64) offset=472))
-  (static_assert (i32.eq (alignof $Coast) (i32.const 8)))
-  (static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
+  (assert (i32.eq (alignof $Coast) (i32.const 8)))
+  (assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
   (func (export "probe") (result i32) (offsetof $Coast $bores)))
 `.replaceAll("\n", "\r\n");
 
 function noAssertions(text) {
-  return text.replace(/^ +\(static_assert[^\n]*\n/gm, "");
+  return text.replace(/^ +\(assert[^\n]*\n/gm, "");
 }
 
 const cases = {
@@ -31,18 +31,18 @@ const cases = {
   "scalars.watt": scalars,
   "scalars-bare.watt": noAssertions(scalars),
 };
-const limits = "(module\n  ;; UTF-8 λ🛶\n  (static_assert (i32.eqz (i32.add (i32.const 0xffffffff) (i32.const 1))))\n";
+const limits = "(module\n  ;; UTF-8 λ🛶\n  (assert (i32.eqz (i32.add (i32.const 0xffffffff) (i32.const 1))))\n";
 cases["limits.watt"] = limits +
-  "  (static_assert (i64.eq (i64.rem_s (i64.const -9223372036854775808) (i64.const -1)) (i64.const 0)))\n" +
-  "  (static_assert (i32.eqz (i32.trunc_f32_u (f32.const -0.5))))\n" +
-  "  (static_assert (i32.eq (i32.reinterpret_f32 (f32.div (f32.const 0) (f32.const 0))) (i32.const 0x7fc00000))))\n";
+  "  (assert (i64.eq (i64.rem_s (i64.const -9223372036854775808) (i64.const -1)) (i64.const 0)))\n" +
+  "  (assert (i32.eqz (i32.trunc_f32_u (f32.const -0.5))))\n" +
+  "  (assert (i32.eq (i32.reinterpret_f32 (f32.div (f32.const 0) (f32.const 0))) (i32.const 0x7fc00000))))\n";
 const reject = [
-  ["changed", layout.replace("offset=472", "offset=480"), "STATIC_ASSERT_FALSE", "(static_assert (i32.eq (offsetof"],
-  ["local", limits + "  (static_assert (local.get 0)))", "STATIC_ASSERT_NON_CONSTANT", "local.get"],
-  ["wrong-type", limits + "  (static_assert (i64.const 1)))", "TYPE_MISMATCH", "i64.const"],
-  ["division-overflow", limits + "  (static_assert (i32.div_s (i32.const -2147483648) (i32.const -1))))", "STATIC_ASSERT_TRAP", "i32.div_s"],
-  ["unsigned-trunc", limits + "  (static_assert (i32.trunc_f64_u (f64.const -1))))", "STATIC_ASSERT_TRAP", "i32.trunc_f64_u"],
-  ["bare-condition", limits + "  (static_assert 1))", "STATIC_ASSERT_NON_CONSTANT", "1))"],
+  ["changed", layout.replace("offset=472", "offset=480"), "ASSERT_FALSE", "(assert (i32.eq (offsetof"],
+  ["local", limits + "  (assert (local.get 0)))", "ASSERT_NON_CONSTANT", "local.get"],
+  ["wrong-type", limits + "  (assert (i64.const 1)))", "TYPE_MISMATCH", "i64.const"],
+  ["division-overflow", limits + "  (assert (i32.div_s (i32.const -2147483648) (i32.const -1))))", "ASSERT_TRAP", "i32.div_s"],
+  ["unsigned-trunc", limits + "  (assert (i32.trunc_f64_u (f64.const -1))))", "ASSERT_TRAP", "i32.trunc_f64_u"],
+  ["bare-condition", limits + "  (assert 1))", "ASSERT_NON_CONSTANT", "1))"],
 ];
 for (const [file, text] of reject) cases[file + ".watt"] = text;
 

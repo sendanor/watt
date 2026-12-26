@@ -101,9 +101,10 @@ fn compiler_source_lines() -> Result<()> {
             fs::remove_file(&output)?;
         }
         let layout = args.first() == Some(&"record-layout");
+        let plan = args.first() == Some(&"assert-plan");
         let stdout = wasmtime_wasi::pipe::MemoryOutputPipe::new(65536);
         let mut builder = WasiCtxBuilder::new();
-        if layout {
+        if layout || plan {
             builder.stdout(stdout.clone());
         }
         builder.arg("compiler.wasm").args(args).preopened_dir(
@@ -160,6 +161,9 @@ fn compiler_source_lines() -> Result<()> {
                     }
                 );
                 assert!(!output.exists());
+            } else if plan {
+                assert_eq!(&stdout.contents()[..], b"CD");
+                assert!(!output.exists());
             } else {
                 Validator::new().validate_all(&fs::read(&output)?)?;
             }
@@ -182,7 +186,7 @@ fn compiler_source_lines() -> Result<()> {
     };
     let build = ["build", "input.watt", "-o", "output.wasm"];
     run(
-        include_str!("static-assert-scalars.wat.txt"),
+        include_str!("assert-scalars.wat.txt"),
         &build,
         0,
         Host::Normal,
@@ -191,10 +195,10 @@ fn compiler_source_lines() -> Result<()> {
         r#"(module
           (distinct $Count i32)
           (record $Coast (size 512) (field $bores i64 offset=472))
-          (static_assert (i32.eq (sizeof $Coast) (i32.const 512)))
-          (static_assert (i32.eq (alignof $Coast) (i32.const 8)))
-          (static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
-          (static_assert (unwrap $Count (select (wrap $Count (i32.const 0)) (wrap $Count (i32.const 1)) (i32.const 0)))))"#,
+          (assert (i32.eq (sizeof $Coast) (i32.const 512)))
+          (assert (i32.eq (alignof $Coast) (i32.const 8)))
+          (assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
+          (assert (unwrap $Count (select (wrap $Count (i32.const 0)) (wrap $Count (i32.const 1)) (i32.const 0)))))"#,
         &build,
         0,
         Host::Normal,
@@ -208,7 +212,40 @@ fn compiler_source_lines() -> Result<()> {
         "(i32.trunc_f64_s (f64.const nan))",
     ] {
         run(
-            &format!("(module (static_assert {expression}))"),
+            &format!("(module (assert {expression}))"),
+            &build,
+            2,
+            Host::Normal,
+        )?;
+    }
+    run(
+        "(module (assert (i32.const 1)) (assert (local.get 0)))",
+        &["assert-plan", "input.watt"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        r#"(module
+          (distinct $Count i32)
+          (record $Coast (field $id i32))
+          (func (param $x i32)
+            (assert (alignof $Coast))
+            (assert (unwrap $Count (wrap $Count (i32.const 1))))
+            (assert (i32.add (local.get $x) (i32.const 1))))
+          (func (assert (unreachable))))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    for expression in [
+        "1",
+        "(wrap)",
+        "(unknown.operator)",
+        "(call $missing)",
+        "(i64.const 1)",
+    ] {
+        run(
+            &format!("(module (func (assert {expression})))"),
             &build,
             2,
             Host::Normal,

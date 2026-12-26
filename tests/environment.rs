@@ -4481,12 +4481,12 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
 }
 
 #[test]
-fn static_assert_checks_editor_drafts_without_changing_production_wasm() {
+fn assert_checks_editor_drafts_without_changing_production_wasm() {
     use serde_json::{json, Value};
 
     let p = workspace("static-assert", false);
     let bare = "(module (func (export \"probe\") (result i32) (i32.const 5)))";
-    let good = "(module\r\n  (; café 🛶 ;) (static_assert (i32.const 1))\r\n  (func (export \"probe\") (result i32) (i32.const 5)))";
+    let good = "(module\r\n  (func (export \"probe\") (result i32)\r\n    (; café 🛶 ;) (assert (i32.const 1))\r\n    (i32.const 5)))";
     let bad = good.replace("(i32.const 1)", "(i32.const 0)");
     p.put("bare.wat", bare);
     p.put("asserted.wat", good);
@@ -4561,19 +4561,97 @@ fn static_assert_checks_editor_drafts_without_changing_production_wasm() {
             failure["message"]
                 .as_str()
                 .unwrap()
-                .contains("STATIC_ASSERT_FALSE"),
+                .contains("ASSERT_FALSE"),
             "{failure}"
         );
-        assert_eq!(
-            failure["span"]["start"],
-            bad.find("(static_assert").unwrap()
-        );
+        assert_eq!(failure["span"]["start"], bad.find("(assert").unwrap());
         assert_eq!(
             replies.iter().find(|r| r["id"] == 2).unwrap()["result"]["diagnostics"],
             json!([])
         );
     }
     assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn dynamic_assert_evaluates_once_and_has_the_same_bytes_as_a_wasm_trap() {
+    let p = workspace("dynamic-assert", false);
+    let source = r#"(module
+      (global $n (mut i32) (i32.const 0))
+      (func $predicate (param $v i32) (result i32)
+        (global.set $n (i32.add (global.get $n) (i32.const 1)))
+        (local.get $v))
+      (func (export "probe") (param $v i32) (result i32)
+        (assert (i32.const 1))
+        (assert (call $predicate (local.get $v)))
+        (global.get $n)))"#;
+    let manual = source
+        .replace("(module", "(module (distinct $Typed i32)")
+        .replace("(assert (i32.const 1))", "")
+        .replace(
+            "(assert (call $predicate (local.get $v)))",
+            "(if (i32.eqz (call $predicate (local.get $v))) (then unreachable))",
+        );
+    for (name, code) in [("asserted.watt", source), ("manual.watt", manual.as_str())] {
+        p.put(name, code);
+        put(&p, name, code);
+    }
+    for (file, output) in [
+        ("asserted.watt", "asserted.wasm"),
+        ("manual.watt", "manual.wasm"),
+    ] {
+        p.cli(&["check", file], 0);
+        p.cli(&["build", file, "-o", output], 0);
+        shell(&p, &["check", file], 0);
+        shell(&p, &["build", file, "-o", output], 0);
+    }
+    let bytes = p.read("asserted.wasm");
+    assert_eq!(bytes, p.read("manual.wasm"));
+    for file in ["asserted.wasm", "manual.wasm"] {
+        let guest = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["disk", "cat", "dev", file])
+            .output()
+            .unwrap();
+        assert!(guest.status.success());
+        assert_eq!(bytes, guest.stdout);
+    }
+
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::from_binary(&engine, &bytes).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    let probe = instance
+        .get_typed_func::<i32, i32>(&mut store, "probe")
+        .unwrap();
+    assert_eq!(probe.call(&mut store, 2).unwrap(), 1);
+    let trap = probe.call(&mut store, 0).unwrap_err();
+    assert_eq!(
+        trap.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::UnreachableCodeReached)
+    );
+    assert_eq!(probe.call(&mut store, -1).unwrap(), 3);
+
+    for (operand, code) in [
+        ("(i32.const 0)", "ASSERT_FALSE"),
+        ("(local.get 0)", "TYPE_MISMATCH"),
+        (
+            "(i32.div_s (i32.const -2147483648) (i32.const -1))",
+            "ASSERT_TRAP",
+        ),
+    ] {
+        let bad = format!("(module (func (param i64) (assert {operand})))");
+        p.put("bad.watt", &bad);
+        put(&p, "bad.watt", &bad);
+        for diagnostic in [
+            p.cli(&["check", "bad.watt"], 2),
+            shell(&p, &["check", "bad.watt"], 2),
+        ] {
+            assert!(diagnostic.contains(code), "{diagnostic}");
+        }
+    }
+    p.put("old.watt", "(module (static_assert (i32.const 1)))");
+    p.cli(&["check", "old.watt"], 2);
 }
 
 #[test]

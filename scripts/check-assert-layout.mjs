@@ -1,4 +1,4 @@
-// WATT=... node scripts/check-static-assert-layout.mjs shell.wasm source.wasm compiler.wasm editor.wasm
+// WATT=... node scripts/check-assert-layout.mjs shell.wasm source.wasm compiler.wasm editor.wasm
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -14,11 +14,11 @@ const entry = `(module
   (import-source "leaf.watt" "position" (func $position (result i32)))
   (func (export "probe") (result i32) (call $position)))
 `
-const guard = "(static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))"
+const guard = "(assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))"
 const valid = `(module
   (record $Coast (size 512) (field $bores i64 offset=472))
-  (static_assert (i32.eq (sizeof $Coast) (i32.const 512)))
-  (static_assert (i32.eq (alignof $Coast) (i32.const 8)))
+  (assert (i32.eq (sizeof $Coast) (i32.const 512)))
+  (assert (i32.eq (alignof $Coast) (i32.const 8)))
   (; 🌊 60° 🧭 ;) ${guard}
   ;; Return the saved mask's byte offset.
   (func (export "position") (result i32) (offsetof $Coast $bores)))
@@ -61,7 +61,7 @@ function verifyDrafts(run) {
   assert.equal(bad.revision, createHash("sha256").update(shifted).digest("hex"))
   assert.equal(bad.type, null)
   assert.deepEqual(bad.diagnostics.map(d => d.code), ["INVALID_SOURCE"])
-  assert.match(bad.diagnostics[0].message, /STATIC_ASSERT_FALSE/)
+  assert.match(bad.diagnostics[0].message, /ASSERT_FALSE/)
   assert.deepEqual(bad.diagnostics[0].span, { start, end: start + 1, line: lines.length, column })
   assert.equal(published.length, 2)
   assert.deepEqual(published[0].params.diagnostics[0].range, {
@@ -104,7 +104,7 @@ try {
     writeFileSync(leaf, shifted)
     const failure = run(build, 2)
     assert.equal(failure.stdout.length, 0)
-    const issue = failure.stderr.toString().split("\n").find(line => line.includes("STATIC_ASSERT_FALSE"))
+    const issue = failure.stderr.toString().split("\n").find(line => line.includes("ASSERT_FALSE"))
     assert.ok(issue?.includes("leaf.watt") && issue.endsWith("near byte " + start), failure.stderr.toString())
     assert.deepEqual(readFileSync(output), before)
   }

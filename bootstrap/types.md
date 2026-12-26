@@ -79,29 +79,37 @@ Use `offset=(offsetof $Person $salary)` in a full-width scalar memory instructio
 
 Only functions that use `object.addr` need a borrow scratch local. A record declaration and a named memory immediate leave function locals unchanged.
 
-### Compile-time assertions
+### Assertions
 
-Use `(static_assert CONDITION)` at module scope to protect an invariant. The
-condition is a folded expression that produces a plain `i32`. A nonzero
-result passes. The compiler omits the assertion from the production module.
+Write `(assert CONDITION)` with a folded expression yielding one plain
+`i32`. A nonzero value passes. At module scope the condition must be
+computable at compile time. Pure numeric expressions also run at compile
+time inside functions. A passing constant assertion emits no instructions.
 
 ```watt
 (record $Coast (size 512) (field $bores i64 offset=472))
-(static_assert (i32.eq (sizeof $Coast) (i32.const 512)))
-(static_assert (i32.eq (alignof $Coast) (i32.const 8)))
-(static_assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
+(assert (i32.eq (sizeof $Coast) (i32.const 512)))
+(assert (i32.eq (alignof $Coast) (i32.const 8)))
+(assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))
 ```
 
-Conditions can combine scalar literals, numeric instructions, `select`,
-`wrap`, `unwrap` and the three record layout queries. Operand types and
+A constant condition can combine scalar literals, numeric instructions,
+`select`, `wrap`, `unwrap` and record layout queries. Operand types and
 integer overflow follow ordinary Wasm rules. Float arithmetic uses a canonical
 NaN for deterministic results. Float literals, reinterpretation and sign
 operations preserve their bits.
 
-The compiler rejects false conditions with `STATIC_ASSERT_FALSE` at the
-declaration. Operations that require runtime state, such as a call or
-`global.get`, fail with `STATIC_ASSERT_NON_CONSTANT`. A constant operation
-that would trap fails with `STATIC_ASSERT_TRAP` at that operation.
+Inside a function, a condition that depends on runtime state is evaluated
+once. For example, `(assert (local.get $ready))` lowers to
+`(if (i32.eqz (local.get $ready)) (then unreachable))`. The false condition
+traps with ordinary Wasm `unreachable` behavior. The condition provides
+its own value without consuming other operands on the surrounding stack.
+The native CLI uses the self-hosted compiler for dynamic assertions. Plain
+WAT with only constant assertions keeps the same native binary encoding.
+
+A false constant produces `ASSERT_FALSE` at the declaration. Constant
+operations that trap produce `ASSERT_TRAP` at the operation. A runtime
+condition at module scope produces `ASSERT_NON_CONSTANT`.
 
 ### Fixed external records
 

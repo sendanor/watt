@@ -1185,15 +1185,16 @@
     "\d6sizeof\00" "\d7alignof\00" "\d8offsetof\00"
     "\d9record.get\00" "\darecord.set\00" "\dbreadonly\00"
     "\dcwith-object\00" "\ddobject.at\00" "\deobject.addr\00"
-    "\dfvalue.get\00" "\e0value.len\00"
+    "\dfvalue.get\00" "\e0value.len\00" "\e1assert\00"
     "\ff")
 
   ;; Look up the instruction spelling in the compact opcode table.
-  (func $opcode (param $t i32) (result i32) (local $p i32) (local $name i32)
+  (func $opcode (param $t i32) (param $quiet i32) (result i32) (local $p i32) (local $name i32)
     (local.set $p (i32.const 8192))
     (loop $more
       (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 255))
         (then
+          (if (local.get $quiet) (then (return (i32.const 255))))
           ;; Preserve the location trailer understood by older source tools.
           (call $send (i32.const 2) (i32.const 4720) (call $len (i32.const 4720)))
           (call $bad (local.get $t))))
@@ -1463,10 +1464,12 @@
   (data (i32.const 37600) ",\22readonly\22:\00")
   (data (i32.const 37616) "true\00false\00null\00")
   (global $layout-name (mut i32) (i32.const 0))
-  (data (i32.const 37640) "static_assert\00")
-  (data (i32.const 37664) "compiler: STATIC_ASSERT_FALSE: static assertion evaluated to zero near byte \00")
-  (data (i32.const 37760) "compiler: STATIC_ASSERT_NON_CONSTANT: expected a folded constant expression near byte \00")
-  (data (i32.const 37856) "compiler: STATIC_ASSERT_TRAP: constant operation would trap near byte \00")
+  (data (i32.const 37640) "assert\00")
+  (data (i32.const 37648) "assert-plan\00")
+  (global $assert-planning (mut i32) (i32.const 0))
+  (data (i32.const 37664) "compiler: ASSERT_FALSE: assertion evaluated to zero near byte \00")
+  (data (i32.const 37760) "compiler: ASSERT_NON_CONSTANT: expected a folded constant expression near byte \00")
+  (data (i32.const 37856) "compiler: ASSERT_TRAP: constant operation would trap near byte \00")
 
   ;; Prefix a failed source check with a semantic diagnostic.
   (func $check (param $ok i32) (param $error i32) (param $t i32)
@@ -1839,7 +1842,7 @@
         (if (i32.and (local.get $folded) (call $list (local.get $p)))
           (then
             (if (i32.and (i32.eqz (call $kind (call $next (local.get $p))))
-                (i32.eq (call $opcode (call $head (local.get $p))) (i32.const 65)))
+                (i32.eq (call $opcode (call $head (local.get $p)) (i32.const 0)) (i32.const 65)))
               (then
                 (local.set $offset (i32.wrap_i64 (call $integer (call $one (local.get $p)) (i32.const 0) (i32.const 0))))
                 (call $check (i32.le_u (local.get $offset) (local.get $max)) (i32.const 6460) (local.get $p))))))
@@ -2257,7 +2260,7 @@
     (local $a i64) (local $b i64) (local $condition i64)
     (call $assert-check (call $list (local.get $t)) (i32.const 37760) (local.get $t))
     (local.set $site (call $head (local.get $t)))
-    (local.set $op (call $opcode (local.get $site)))
+    (local.set $op (call $opcode (local.get $site) (i32.const 0)))
     (local.set $p (call $first (local.get $t)))
     (if (call $range (local.get $op) (i32.const 65) (i32.const 68))
       (then
@@ -2340,12 +2343,86 @@
             (f64.reinterpret_i64 (local.get $b))) (local.get $result-type))))
     (call $const-convert (local.get $op) (local.get $a) (local.get $site)) (local.get $result-type))
 
+  ;; Classify the folded syntax before evaluating it. Only an operation
+  ;; requiring runtime code makes the whole condition dynamic. Evaluation
+  ;; errors in a constant condition cannot fall through to code generation.
+  (func $constant-form (param $t i32) (result i32)
+    (local $op i32) (local $p i32) (local $constant i32)
+    ;; An atom in operand position is malformed, not a dynamic instruction.
+    (if (i32.eqz (call $list (local.get $t))) (then (return (i32.const 1))))
+    (local.set $op (call $opcode (call $head (local.get $t)) (i32.const 1)))
+    (if (i32.or (call $range (local.get $op) (i32.const 65) (i32.const 68))
+        (call $range (local.get $op) (i32.const 214) (i32.const 216)))
+      (then (return (i32.const 1))))
+    (local.set $p (call $first (local.get $t)))
+    (if (call $range (local.get $op) (i32.const 212) (i32.const 213))
+      (then
+        (if (i32.eqz (call $kind (local.get $p))) (then (return (i32.const 1))))
+        (local.set $p (call $next (local.get $p))))
+      (else
+        (if (i32.eqz (i32.or (i32.eq (local.get $op) (i32.const 27))
+              (call $range (local.get $op) (i32.const 69) (i32.const 204))))
+          (then (return (i32.const 0))))))
+    (local.set $constant (i32.const 1))
+    (loop $more
+      (if (call $kind (local.get $p))
+        (then
+          (local.set $constant (i32.and (local.get $constant) (call $constant-form (local.get $p))))
+          (local.set $p (call $next (local.get $p)))
+          (br $more))))
+    local.get $constant)
+
   ;; A module assertion validates a plain i32 without emitting Wasm.
-  (func $static-assert (param $t i32) (local $p i32) (local $v i64) (local $ty i32)
+  (func $module-assert (param $t i32) (local $p i32) (local $v i64) (local $ty i32)
     (local.set $p (call $one (local.get $t)))
     (call $const-expr (local.get $p)) (local.set $ty) (local.set $v)
     (call $check (i32.eq (local.get $ty) (i32.const 127)) (i32.const 6300) (call $head (local.get $p)))
     (call $assert-check (i32.wrap_i64 (local.get $v)) (i32.const 37664) (local.get $t)))
+
+  ;; A dynamic condition must leave one i32 without consuming surrounding
+  ;; operands. Emit an empty if only after the expression, so its label
+  ;; cannot affect branches within that expression.
+  (func $function-assert (param $t i32)
+    (local $p i32) (local $site i32) (local $base i32) (local $old-floor i32) (local $was-dead i32)
+    (local.set $p (call $one (local.get $t)))
+    (if (call $constant-form (local.get $p))
+      (then (call $module-assert (local.get $t)) (return)))
+    (local.set $site (call $head (local.get $t)))
+    (local.set $base (global.get $sp))
+    (local.set $old-floor (global.get $floor))
+    (local.set $was-dead (global.get $dead))
+    (global.set $floor (local.get $base))
+    (call $seq (local.get $p))
+    (call $check (i32.or (i32.eq (global.get $sp) (i32.add (local.get $base) (i32.const 1)))
+        (i32.and (global.get $dead) (i32.eq (global.get $sp) (local.get $base))))
+      (i32.const 6300) (call $head (local.get $p)))
+    (call $pop (i32.const 127) (call $head (local.get $p)))
+    (global.set $floor (local.get $old-floor))
+    (if (i32.and (global.get $dead) (i32.eqz (local.get $was-dead)))
+      (then (global.set $sp (local.get $old-floor))))
+    (call $probe (local.get $site))
+    (call $generated (local.get $site) (i32.const 69)) ;; i32.eqz
+    (call $generated (local.get $site) (i32.const 4)) ;; if
+    (call $byte (i32.const 64)) ;; empty block type
+    (call $generated (local.get $site) (i32.const 0)) ;; unreachable
+    (call $generated (local.get $site) (i32.const 11))) ;; end
+
+  ;; Report one byte per assertion to the Rust seed. Constant assertions
+  ;; are checked here. Dynamic conditions are checked during the full build.
+  (func $assert-plan (param $root i32) (local $t i32)
+    (call $select (i32.const 0))
+    (local.set $t (call $after-name (call $first (local.get $root))))
+    (loop $more
+      (if (call $kind (local.get $t))
+        (then
+          (call $require (call $form (local.get $t) (i32.const 37640)) (local.get $t))
+          (if (call $constant-form (call $one (local.get $t)))
+            (then
+              (call $module-assert (local.get $t))
+              (call $byte (i32.const 67))) ;; C
+            (else (call $byte (i32.const 68)))) ;; D
+          (local.set $t (call $next (local.get $t)))
+          (br $more)))))
 
   ;; Resolve a scalar spelling to its semantic or core type ID.
   (func $type (param $t i32) (result i32) (local $id i32)
@@ -2744,7 +2821,7 @@
   (func $field-memarg (param $p i32) (param $op i32) (result i32)
     (local $name i32) (local $f i32) (local $store i32) (local $index i32)
     (call $require (call $list (local.get $p)) (local.get $p))
-    (call $require (i32.eq (call $opcode (call $head (local.get $p))) (i32.const 216)) (local.get $p))
+    (call $require (i32.eq (call $opcode (call $head (local.get $p)) (i32.const 0)) (i32.const 216)) (local.get $p))
     (local.set $name (call $next (call $first (local.get $p))))
     (local.set $f (call $record-field (call $record (call $first (local.get $p))) (local.get $name)))
     (call $finish (call $next (local.get $name)))
@@ -2787,9 +2864,16 @@
   ;; Dispatch a single operation and advance past its immediates.
   (func $instruction (param $t i32) (param $folded i32) (result i32)
     (local $op i32) (local $p i32) (local $arg i32) (local $i i32) (local $imm i32) (local $align i32) (local $value i32)
-    (local.set $op (call $opcode (local.get $t)))
+    (local.set $op (call $opcode (local.get $t) (i32.const 0)))
     (if (i32.ge_u (local.get $op) (i32.const 212))
-      (then (call $probe (local.get $t)) (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
+      (then
+        (if (i32.eq (local.get $op) (i32.const 225))
+          (then
+            (call $require (local.get $folded) (local.get $t))
+            (call $function-assert (i32.sub (local.get $t) (i32.const 16)))
+            (return (i32.const 0))))
+        (call $probe (local.get $t))
+        (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
     ;; A source library cannot address the entry's imported state by index.
     (if (global.get $owner)
       (then (call $require (i32.eqz (i32.or (i32.eq (local.get $op) (i32.const 17))
@@ -3088,10 +3172,10 @@
     (local $i i32) (local $op i32) (local $arg i32)
     (if (call $list (local.get $p))
       (then
-        (local.set $op (call $opcode (call $head (local.get $p))))
+        (local.set $op (call $opcode (call $head (local.get $p)) (i32.const 0)))
         (local.set $arg (call $one (local.get $p))))
       (else
-        (local.set $op (call $opcode (local.get $p)))
+        (local.set $op (call $opcode (local.get $p) (i32.const 0)))
         (local.set $p (call $next (local.get $p))) (local.set $arg (local.get $p))))
     (call $byte (local.get $op))
     (if (i32.eq (local.get $op) (i32.const 35))
@@ -4497,6 +4581,10 @@
       (then
         (call $layout-report (local.get $root))
         (return (local.get $m))))
+    (if (global.get $assert-planning)
+      (then
+        (call $assert-plan (local.get $root))
+        (return (local.get $m))))
     (call $semantics (local.get $root))
     (call $type-definitions (local.get $root))
     ;; Emit all entry native imports ahead of any linked definitions.
@@ -4541,7 +4629,7 @@
         (br_if $declared (i32.eqz (call $kind (local.get $t))))
         (block $next-field
           (if (call $form (local.get $t) (i32.const 37640))
-            (then (call $static-assert (local.get $t)) (br $next-field)))
+            (then (call $module-assert (local.get $t)) (br $next-field)))
           (if (call $form (local.get $t) (i32.const 5400))
             (then
               (if (i32.eqz (call $form (call $import-decl (local.get $t)) (i32.const 5420)))
@@ -5022,11 +5110,14 @@
     (call $limit (local.get $argc) (i32.const 64))
     (call $limit (i32.load (i32.const 36)) (i32.const 3584))
     (call $io (call $args (i32.const 256) (i32.const 512)))
-    (if (call $same (i32.load (i32.const 260)) (i32.const 37500))
+    (global.set $assert-planning (call $same (i32.load (i32.const 260)) (i32.const 37648)))
+    (if (i32.or (global.get $assert-planning) (call $same (i32.load (i32.const 260)) (i32.const 37500)))
       (then
-        (if (i32.ne (local.get $argc) (i32.const 4)) (then (call $fail (i32.const 7500))))
+        (if (i32.ne (local.get $argc) (select (i32.const 3) (i32.const 4) (global.get $assert-planning)))
+          (then (call $fail (i32.const 7500))))
         (call $workspace)
-        (global.set $layout-name (i32.load (i32.const 268)))
+        (if (i32.eqz (global.get $assert-planning))
+          (then (global.set $layout-name (i32.load (i32.const 268)))))
         (call $reset)
         (drop (call $link (call $path (i32.load (i32.const 264))) (i32.const 0)))
         (call $send (i32.const 1) (call $base (i32.const 0)) (i32.sub (call $pos) (call $base (i32.const 0))))
