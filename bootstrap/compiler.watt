@@ -473,6 +473,7 @@
     (global.set $cursor (i32.sub (global.get $cursor) (i32.const 1)))
     (call $reject (i32.const 0) (local.get $message)))
 
+  ;; Attribute malformed escape syntax to the last byte read.
   (func $require-escape (param $ok i32)
     (if (i32.eqz (local.get $ok))
       (then (call $reject-quoted-byte (i32.const 38224)))))
