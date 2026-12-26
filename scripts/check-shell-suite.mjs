@@ -157,7 +157,11 @@ try {
   const formatted = suite.replace(" (func $read", "\n  ;; @returns {i32} Reading.\n  (func $read")
   const original = formatted.replace("\n", "   \n")
   const invalid = original.replace("expect 7", "expect 7.5")
-  for (const [file, text, base] of [["edit", original, formatted], ["invalid", invalid, invalid]]) {
+  const duplicate = "(module\n  (macro $k (result i32) (i32.const 5))\n  (macro $k (result i32) (i32.const 6))\n" +
+    "  ;; @returns {i32} Reading.\n  (func $read (result i32) ($k)))\n"
+  for (const [file, text, base] of [
+    ["edit", original, formatted], ["invalid", invalid, invalid], ["duplicate", duplicate, duplicate],
+  ]) {
     write(file + ".watt", text)
     write(file + ".json", JSON.stringify({
       revision: createHash("sha256").update(base).digest("hex"),
@@ -177,9 +181,16 @@ try {
     ["fmt", "--root", "src", "src/invalid.watt", "--write"],
     ["patch", "src/invalid.watt", "invalid.json", "--write"],
   ]) {
-    assert.match(run([...shell, "--", ...command], 2), /invalid\.watt/)
+    const error = run([...shell, "--", ...command], 2)
+    assert.match(error, /src\/invalid\.watt: compiler: .* near byte \d+/)
+    assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
     assert.deepEqual(read("qa.disk"), after)
   }
+  const error = run([...shell, "--", "patch", "src/duplicate.watt", "duplicate.json", "--write"], 2)
+  const second = Buffer.byteLength(duplicate.slice(0, duplicate.lastIndexOf("$k (result")))
+  assert.ok(error.includes(`invalid patch: src/duplicate.watt: duplicate macro near byte ${second}`), error)
+  assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
+  assert.deepEqual(read("qa.disk"), after)
   console.log("WATTLE checks suites without publishing them or accepting them as builds.")
 } finally {
   rmSync(work, { recursive: true, force: true })

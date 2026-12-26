@@ -162,8 +162,10 @@ try {
   const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"],
     [...commands, "exit", ""].join("\n"))
   assert.deepEqual(output.trimEnd().split("\n").map(line => JSON.parse(line)), native)
-  assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
-    "expand", missing, "--json"], undefined, 2), /unknown function/)
+  const rejection = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
+    "expand", missing, "--json"], undefined, 2)
+  assert.match(rejection, /unknown function/)
+  assert.doesNotMatch(rejection, /command trapped|wasm backtrace/i)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", "wrong.watt", "--json"], undefined, 2), /Invalid i32 pipeline/)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",

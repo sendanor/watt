@@ -516,7 +516,7 @@ fn rooted_source(mount: &Mount, file: &str, root: &str) -> Result<(String, Strin
 }
 
 // WATT owns the field grammar, revision checks and diff. Stage only
-// the requested file after a successful build on an isolated overlay.
+// the requested file after a successful check on an isolated overlay.
 fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
     use std::io::Write;
     // Keep compiler and field engine on the trusted parent. Resolve both
@@ -578,15 +578,25 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         Workspace::Scoped(view, source, None),
         &["query-input".into(), path.clone()],
     )?;
-    ensure!(status == 0, "cannot prepare patch");
+    if status != 0 {
+        return Ok(status.into());
+    }
     let (edges, body) = query_record(&prepared)?;
-    ensure!(
-        body.is_empty() || body.starts_with(b"T"),
-        "invalid patch expansion"
-    );
-    let code = body.strip_prefix(b"T").unwrap_or(candidate.as_bytes());
+    // The expander can reject a candidate before it reaches the compiler.
+    // Both are ordinary diagnostics. An execution trap propagates via execute.
+    let code = match body {
+        [] => candidate.as_bytes(),
+        [b'T', text @ ..] => text,
+        [b'E', detail @ ..] => bail!(Rejection(format!(
+            "invalid patch: {path}: {}",
+            compiler_message(detail)
+        ))),
+        _ => bail!("invalid patch expansion"),
+    };
     let message = check_prepared(mount, "check", &path, "", Some(disk), code.to_vec(), edges)?;
-    ensure!(message.is_empty(), "invalid patch: {message}");
+    if !message.is_empty() {
+        bail!(Rejection(format!("invalid patch: {message}")));
+    }
     if args[4] == "--write" {
         if let Some((root, mut child)) = selected {
             child.insert(&path, candidate.into_bytes())?;
@@ -633,10 +643,10 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
     )?;
     if !message.is_empty() {
         let (_, diagnostic) = record(view, &[verb.into(), path, message])?;
-        bail!(
+        bail!(Rejection(format!(
             "invalid expansion: {}",
             String::from_utf8_lossy(&diagnostic).escape_default()
-        );
+        )));
     }
     crate::output::Stdout.write_all(if format.is_empty() { text } else { report })?;
     Ok(0)
