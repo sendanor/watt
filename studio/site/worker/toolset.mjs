@@ -90,9 +90,16 @@ export function dispatch(modules, snapshot, args, stdin) {
     if (JSON.stringify(plan.calls) === JSON.stringify(previous)) return plan;
   }
   const expected = snapshot.paired ? grants : legacyCalls(grants);
-  if (JSON.stringify(plan.calls) !== JSON.stringify(expected))
-    throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");
-  return plan;
+  const observed = JSON.stringify(plan.calls);
+  if (observed === JSON.stringify(expected)) return plan;
+  // Older pinned shells used build for a source check. Match the entire
+  // former scratch request, then execute only the trusted check vector.
+  if (expected.length === 1 && (mode === 4 || mode === 12) && request[1] === "check") {
+    const [program, , ...operands] = request;
+    if (observed === JSON.stringify([[mode, [program, "build", ...operands]]]))
+      return { ...plan, calls: expected };
+  }
+  throw Error("Shell requests differ from trusted CLI. Check your shell version or restore bundled tools.");
 }
 
 export function tool(modules, snapshot, name, args, files, outputs, names = [], stdin = "") {

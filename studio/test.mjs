@@ -3920,6 +3920,38 @@ test("Studio source checks keep standalone suites inside the requested root", as
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
+test("pinned shells can request the previous scratch build for a source check", () => {
+  const path = "shell.watt";
+  const source = read(new URL("../bootstrap/shell.watt", import.meta.url), "utf8");
+  const check = "(call $compile (local.get $command) (local.get $src) (i32.const 6060))";
+  const previous = "(call $build (local.get $src) (i32.const 6060))";
+  assert.ok(source.includes(check));
+  const pin = (body) => ({
+    policy: true,
+    paired: true,
+    shell: encode(compile(modules.compiler, { [path]: source.replace(check, body) }, path)),
+  });
+  const legacy = pin(previous);
+  const argv = ["watt.wasm"];
+  for (const command of [
+    "check area/module.watt",
+    "check --root area area/module.watt",
+    "--compiler candidate.wasm check area/module.watt",
+    "build area/module.watt -o out.wasm",
+  ]) {
+    const raw = command + "\n";
+    assert.deepEqual(
+      dispatch(modules, legacy, argv, raw).calls,
+      dispatch(modules, null, argv, raw).calls,
+    );
+  }
+  const differentInput = pin("(call $build (global.get $current) (i32.const 6060))");
+  assert.throws(
+    () => dispatch(modules, differentInput, argv, "check area/module.watt\n"),
+    /Shell requests differ from trusted CLI/,
+  );
+});
+
 test("assertions check saved source and unsaved editor text", async () => {
   const owner = "static-assert";
   const path = "coast.watt";
