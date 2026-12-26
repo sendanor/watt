@@ -1796,3 +1796,71 @@ fn standalone_suite_uses_one_snapshot_for_coverage_and_cases() {
     );
     assert_eq!(p.read("suite.wasm"), suite);
 }
+
+#[test]
+fn contract_diagnostics_select_the_failing_case_in_the_original_source() {
+    let p = Project::new("contract-case-location");
+    // Expansion changes the column of the following function on the same line.
+    let prefix = "(module (macro $zero (result i32) (i32.const 0))\r\n(func (result i32) ($zero)) ";
+    let signature = "(param $n i32) (result i32) (requires (i32.ne (local.get $n) (i32.const 0))) (ensures (i32.eq (local.get $n) (local.get $result)))";
+    let check_error = |text: &str, marker: &str, reason: &str| {
+        let start = text.find(marker).unwrap();
+        let column = text[..start].rsplit('\n').next().unwrap().chars().count() + 1;
+        p.put("sample.watt", text);
+        let report: serde_json::Value =
+            serde_json::from_str(&p.cli(&["query", "sample.watt"], 0)).unwrap();
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(
+            issue["span"],
+            serde_json::json!({"line":2,"column":column,"start":start,"end":start+1}),
+            "{issue}"
+        );
+        let err = p.cli(&["check", "sample.watt"], 2);
+        for msg in [issue["message"].as_str().unwrap(), &err] {
+            assert!(
+                msg.contains(reason) && msg.contains(&format!("2:{column}:")),
+                "{msg}"
+            );
+        }
+    };
+    for (open, case, close) in [
+        (
+            format!("{prefix}(func (export \"id\") {signature}"),
+            "(test",
+            "local.get $n))",
+        ),
+        (
+            format!("(interface $Api (func $id {signature}))\r\n(test-suite $Tests (target $Api)"),
+            "(test $id",
+            ")",
+        ),
+    ] {
+        let marker = format!("{case} $next");
+        let text = format!("{open} {case} $one (args 1) (expect 1)) (; 🧭 ;) {marker} (args 2) (expect 2)) {close}");
+        p.put("sample.watt", &text);
+        p.cli(&["check", "sample.watt"], 0);
+        for (from, to, reason) in [
+            ("args 2", "args 0", "PRECONDITION_FAILED"),
+            (
+                "expect 2",
+                "expect 3",
+                "expectation contradicts postcondition",
+            ),
+            (
+                "(i32.ne (local.get $n) (i32.const 0))",
+                "(i32.div_s (i32.const 6) (i32.sub (i32.const 2) (local.get $n)))",
+                "predicate trapped",
+            ),
+        ] {
+            check_error(&text.replace(from, to), &marker, reason);
+        }
+    }
+    let text = format!("{prefix}(func (export \"id\") {signature} (; 🧭 ;) (property $probe (seed 4) (cases 1) (range 1 1) (oracle (i32.div_s (local.get $n) (i32.const 0)))) local.get $n))");
+    check_error(&text, "(property $probe", "predicate trapped");
+    check_error(
+        &text.replace("(cases 1)", "(cases 0)"),
+        "(property $probe",
+        "invalid generation count",
+    );
+}
