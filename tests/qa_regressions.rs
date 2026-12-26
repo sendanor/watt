@@ -32,6 +32,80 @@ fn contract_parameter_names_must_be_unique_after_decoding() {
 }
 
 #[test]
+fn property_diagnostics_mark_the_rejected_generator() {
+    let p = Project::new("property-diagnostic");
+    let run = |args: &[&str], code| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_TEST_CASES", "8")
+            .env_remove("WATT_TEST_CACHE_DIR")
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        if code == 0 {
+            out.stdout
+        } else {
+            out.stderr
+        }
+    };
+    let emit = ["test", "sample.watt", "--emit-wasm", "-o", "suite.wasm"];
+    for (open, close) in [
+        ("(module (func $id (export \"id\")", "local.get $v))"),
+        (
+            "(interface $Api (func $id",
+            ")) (test-suite $Checks (target $Api))",
+        ),
+    ] {
+        let source = format!(
+            "{open} (param $v i32) (result i32)\r\n\
+             (requires (i32.ge_s (local.get $v) (i32.const 0)))\r\n\
+             (property $first (seed 11) (cases 1) (range 1 1) (oracle (local.get $v)))\r\n\
+             (; 🌊 ;) (property $next (seed 7) (cases 2) (range 0 0) (oracle (local.get $v)))\r\n\
+             {close}"
+        );
+        p.put("sample.watt", &source);
+        let original = run(&emit, 0);
+        assert!(original.is_empty());
+        let suite = p.read("suite.wasm");
+        for (from, to, reason) in [
+            ("cases 2", "cases 9", "test limit exceeded"),
+            // Each property fits separately, but the second exceeds the total.
+            ("cases 2", "cases 8", "test limit exceeded"),
+            ("i32.ge_s", "i32.gt_s", "unsatisfiable constraints"),
+            (
+                "(range 0 0) (oracle (local.get $v))",
+                "(range 0 0) (oracle (i32.div_s (i32.const 1) (local.get $v)))",
+                "predicate trapped",
+            ),
+        ] {
+            let bad = source.replace(from, to);
+            let start = bad.find("(property $next").unwrap();
+            p.put("sample.watt", &bad);
+            let json = run(&["query", "sample.watt"], 0);
+            let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let issue = &report["diagnostics"][0];
+            assert_eq!(issue["code"], "INVALID_SOURCE");
+            assert!(
+                issue["message"].as_str().unwrap().contains(reason),
+                "{issue}"
+            );
+            assert_eq!(
+                issue["span"],
+                serde_json::json!({
+                    "line": 4, "column": 9, "start": start, "end": start + 1
+                }),
+                "{issue}"
+            );
+            let err = run(&emit, 2);
+            assert!(String::from_utf8_lossy(&err).contains(reason));
+            assert_eq!(p.read("suite.wasm"), suite);
+        }
+    }
+}
+
+#[test]
 fn generated_cases_use_decoded_property_names() {
     let p = Project::new("property-names");
     let property = "(property NAME (seed 42) (cases 2) (range 0 10) (oracle (local.get $x)))";
