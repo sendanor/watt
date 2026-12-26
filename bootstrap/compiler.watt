@@ -57,6 +57,7 @@
   (data (i32.const 38340) "compiler: invalid whitespace near byte \00")
   (data (i32.const 38400) "compiler: invalid control byte in string near byte \00")
   (data (i32.const 38464) "compiler: invalid bare identifier near byte \00")
+  (data (i32.const 38528) "compiler: test name exceeds 512 bytes near byte \00")
   (data (i32.const 4592) "compiler: no exported tests\0a\00")
   (data (i32.const 4720) "unknown operator\0a\00")
   (data (i32.const 4700) ": \00")
@@ -2205,7 +2206,7 @@
       (else (call $access (local.get $ty) (local.get $f) (i32.eq (local.get $op) (i32.const 218)) (local.get $t))))
     local.get $p)
 
-  ;; Assertion failures preserve a specific reason and the original token.
+  ;; Check a source invariant with its specific reason and original token.
   (func $assert-check (param $ok i32) (param $message i32) (param $site i32)
     (if (i32.eqz (local.get $ok))
       (then (call $reject (local.get $site) (local.get $message)))))
@@ -3577,7 +3578,7 @@
   ;; Emit the local declarations and checked instructions for a function.
   (func $body (param $i i32)
     (local $t i32) (local $p i32) (local $a i32) (local $ty i32) (local $param i32)
-    (local $argc i32) (local $mark i32) (local $tested i32)
+    (local $argc i32) (local $mark i32) (local $tested i32) (local $ordinal i32)
     (local.set $t (call $function (local.get $i)))
     (local.set $p (call $after-name (call $first (local.get $t))))
     (global.set $locals (i32.const 0))
@@ -3639,7 +3640,8 @@
                     (local.set $a (i32.load (call $slot (i32.const 3145728) (local.get $i))))
                     (if (i32.eqz (local.get $a))
                       (then (call $missing-test-export (local.get $i) (local.get $p))))
-                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0) (local.get $a) (i32.const 0)))))
+                    (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+                    (call $case (local.get $p) (call $signature (local.get $i)) (i32.const 0) (local.get $a) (local.get $ordinal)))))
               (else
                 (br_if $code (i32.eqz (call $form (local.get $p) (i32.const 5180))))
                 (call $require (i32.lt_u (local.get $p) (call $size (local.get $t))) (local.get $p))))))
@@ -3945,7 +3947,6 @@
   ;; followed by little-endian i64 arguments into a 64-byte hex ID.
   (func $case-key (param $name i32) (param $sig i32) (param $a i32)
     (local $p i32) (local $i i32)
-    (call $limit (call $size (local.get $name)) (i32.const 507))
     (i64.store (i32.const 5767168) (i64.extend_i32_u (call $size (local.get $name))))
     (memory.copy (i32.const 5767176) (i32.load (local.get $name)) (call $size (local.get $name)))
     (local.set $p (i32.add (i32.const 5767176) (call $size (local.get $name))))
@@ -3964,7 +3965,6 @@
     (memory.copy (i32.const 5770080) (i32.const 30400) (i32.const 32))
     (if (global.get $case-label)
       (then
-        (call $limit (call $size (global.get $case-label)) (i32.const 507))
         (i32.store8 (i32.const 5767175) (i32.const 1))
         (local.set $p (i32.add (i32.const 5767176) (call $size (local.get $name))))
         (memory.copy (local.get $p) (i32.load (global.get $case-label)) (call $size (global.get $case-label)))
@@ -4123,12 +4123,10 @@
     (global.set $trap-bytes (i32.sub (call $pos) (call $base (i32.const 8))))
     (call $select (i32.const 7)))
 
-  ;; An explicit ID is also the export. For an unnamed case, retry a
-  ;; colliding ordinal once using the native test_case_<digest> spelling.
-  (func $test-name (param $name i32) (param $ordinal i32) (param $t i32) (param $sig i32)
-    (local $p i32) (local $view i32)
-    (call $select (i32.const 7))
-    (local.set $p (call $reserve (i32.const 5)))
+  ;; Check the actual UTF-8 bytes after escaping both name components
+  ;; and appending the label or the per-function ordinal.
+  (func $write-test-name (param $name i32) (param $ordinal i32) (param $t i32) (local $start i32)
+    (local.set $start (call $pos))
     (call $copy (i32.const 4192) (i32.const 5))
     (call $escape-test (local.get $name) (i32.const 0))
     (if (global.get $case-label)
@@ -4138,7 +4136,26 @@
       (else
         (if (i32.gt_u (local.get $ordinal) (i32.const 1))
           (then (call $byte (i32.const 35)) (call $decimal (local.get $ordinal))))))
-    (call $limit (i32.sub (call $pos) (local.get $p)) (i32.const 517))
+    (call $assert-check (i32.le_u (i32.sub (call $pos) (local.get $start)) (i32.const 512)) (i32.const 38528) (local.get $t)))
+
+  ;; The library identity has already been saved. Reuse its section six
+  ;; scratch space for the name and leave both section cursors unchanged.
+  (func $check-library-name (param $name i32) (param $ordinal i32) (param $t i32)
+    (local $previous i32) (local $start i32)
+    (local.set $previous (global.get $section))
+    (call $select (i32.const 6))
+    (local.set $start (call $pos))
+    (call $write-test-name (local.get $name) (local.get $ordinal) (local.get $t))
+    (i32.store (call $descriptor (i32.const 6)) (local.get $start))
+    (call $select (local.get $previous)))
+
+  ;; An explicit ID is also the export. For an unnamed case, retry a
+  ;; colliding ordinal once using the native test_case_<digest> spelling.
+  (func $test-name (param $name i32) (param $ordinal i32) (param $t i32) (param $sig i32)
+    (local $p i32) (local $view i32)
+    (call $select (i32.const 7))
+    (local.set $p (call $reserve (i32.const 5)))
+    (call $write-test-name (local.get $name) (local.get $ordinal) (local.get $t))
     ;; A user export can spell the generated fallback. Stage one view
     ;; on the retired validation stack and reject ambiguous suites.
     (if (global.get $extra)
@@ -4218,9 +4235,14 @@
     (if (i32.eqz (global.get $trap))
       (then (local.set $expected (call $case-number (local.get $e) (local.get $ty)))))
     (if (global.get $owner) (then (global.set $library-origin (i32.load offset=12 (global.get $source)))))
+    ;; Bound both copies into case-key scratch before hashing. The label
+    ;; includes its leading dollar, replaced by @ in the final test name.
+    (call $assert-check (i32.le_u (i32.add (call $size (local.get $name))
+          (if (result i32) (global.get $case-label) (then (call $size (global.get $case-label))) (else (i32.const 0)))) (i32.const 507))
+      (i32.const 38528) (local.get $t))
     (call $case-key (local.get $name) (local.get $sig) (call $first (local.get $a)))
     (if (i32.eqz (call $new-case (local.get $t) (local.get $expected))) (then (return)))
-    (if (global.get $owner) (then (return)))
+    (if (global.get $owner) (then (call $check-library-name (local.get $name) (local.get $ordinal) (local.get $t)) (return)))
     (if (i32.ge_u (call $count (i32.const 7)) (global.get $case-limit))
       (then (call $case-overflow (local.get $t))))
     (call $test-name (local.get $name) (local.get $ordinal) (local.get $t) (local.get $sig))

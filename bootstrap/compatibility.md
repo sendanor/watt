@@ -66,6 +66,8 @@ Use `i32`, `i64`, `f32` or `f64` for each argument and the single result. Floati
 
 Each file numbers its own tests per target, counting named cases too. If a distinct external case would reuse an inline export, its name becomes `test_case_` followed by the native case digest. A collision with an existing export is an error. When saving both inputs in one suite, the guest report gives a file and file-relative span for every case.
 
+The 512-byte limit applies to the complete UTF-8 test export, including `test_`, escaped names and any ordinal. Importing a library checks its test names and case identities within that file. Its tests consume none of the entry's case allowance.
+
 ## Line coverage
 
 Use `test entry.watt --coverage` in the shell. Add `--suite checks.watt` to include external cases. To reuse a saved suite, run `test cases.wasm --target entry.watt --coverage`. Measurement requires implementation source and a test run. A saved target or `--emit-wasm` alone cannot provide one.

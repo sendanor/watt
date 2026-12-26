@@ -1526,4 +1526,18 @@ fn validate_library_case_identities_without_exporting_its_tests() {
     p.cli(&emit, 0);
     assert_eq!(p.read("cases.wasm"), suite);
     assert_eq!(p.read("cases.json"), report);
+
+    // The full name includes test_echo@ and each percent becomes %25.
+    for label in ["x".repeat(502), format!("{}x", "%".repeat(167))] {
+        library(&format!("${label} (args -1)"), "$right (args -1)");
+        p.cli(&emit, 0);
+        library(&format!("${label}x (args -1)"), "$right (args -1)");
+        for file in ["leaf.watt", "app.watt"] {
+            let error = p.cli(&["check", file], 2);
+            assert!(error.contains("test name too long"), "{error}");
+        }
+        assert!(p.cli(&emit, 2).contains("test name too long"));
+        assert_eq!(p.read("cases.wasm"), suite);
+        assert_eq!(p.read("cases.json"), report);
+    }
 }

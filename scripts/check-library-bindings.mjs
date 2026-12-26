@@ -169,8 +169,49 @@ function libraryCases() {
   }
 }
 
+// A library test never becomes an entry export. Its encoded name must
+// still fit the same limit as when the library is checked directly.
+function libraryNameLimits() {
+  for (const [kind, target, label, prefix] of [
+    ["plain", "echo", "x".repeat(502), ""],
+    ["escaped", "echo", "%".repeat(167) + "x", ""],
+    ["ordinal", "#".repeat(168) + "z", "", "(test (args 1) (expect 1))"],
+  ]) {
+    for (const extra of ["", "x"]) {
+      const name = label ? target : target + extra
+      const id = label ? "$" + label + extra : ""
+      put("leaf.watt", `(module (func (export "${name}") (param i32) (result i32)
+        ${prefix} (test ${id} (args 2) (expect 2)) local.get 0))`)
+      put("app.watt", `(module
+        (import-source "leaf.watt" "${name}" (func $echo (param i32) (result i32)))
+        (func (export "main") (result i32) (test (args) (expect 3)) (call $echo (i32.const 3))))`)
+      for (const file of ["app.watt", "leaf.watt"]) {
+        const out = "size.wasm"
+        put(out, "previous")
+        invoke(kind + " " + file, ["test", "--emit-wasm", file, "-o", out], extra ? 2 : 0)
+        const bytes = readFileSync(join(root, out))
+        if (extra) {
+          assert.equal(bytes.toString(), "previous")
+          const error = readFileSync(join(root, "errors"), "utf8")
+          const leaf = readFileSync(join(root, "leaf.watt"))
+          assert.ok(error.includes("leaf.watt: compiler: test name exceeds 512 bytes near byte " + leaf.lastIndexOf("(test ")), error)
+          if (file === "app.watt") {
+            const at = readFileSync(join(root, file)).indexOf("(import-source ")
+            assert.ok(error.endsWith("app.watt: compiler: invalid or unsupported source near byte " + at + "\n"), error)
+          }
+        } else {
+          const names = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(e => e.name)
+          if (file === "leaf.watt") assert.equal(Buffer.byteLength(names.at(-1)), 512)
+          else assert.deepEqual(names, ["test_main"])
+        }
+      }
+    }
+  }
+}
+
 try {
   libraryCases()
+  libraryNameLimits()
   specializedFields()
   put("leaf.watt", '(module (func (export "value") (result i32) i32.const 5))')
   compile("valid", library, probe, 0, "build")
