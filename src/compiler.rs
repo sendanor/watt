@@ -930,16 +930,22 @@ impl Linker<'_> {
         }
         let mut rules = BTreeMap::new();
         for (index, mut rule) in source.rules {
+            let at_contract = |message| {
+                source::expand::Located(
+                    rule.span.start,
+                    format!("{}: {message}", display(&rule.span)),
+                )
+            };
             ensure!(
                 index >= import_count,
-                "cannot attach a contract to an imported function"
+                at_contract("cannot attach a contract to an imported function")
             );
             let mut aliases = exports
                 .iter()
                 .filter_map(|(name, i)| (*i == index).then_some(*name));
-            let name = aliases.next().with_context(|| {
-                format!("{}: contract requires an exported function", rule.span)
-            })?;
+            let name = aliases
+                .next()
+                .with_context(|| at_contract("contract requires an exported function"))?;
             let ty = signatures[index as usize];
             crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases, display)?;
             if let Some(pre) = &rule.contract.requires {
