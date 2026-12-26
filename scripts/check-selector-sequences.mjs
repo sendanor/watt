@@ -60,8 +60,66 @@ function execute(output, expected, difference) {
   for (const [name] of suffixes) assert.equal(wasm[name](3), difference, name)
 }
 
+// Two specializations share the same Wasm function, but each has a logical
+// function index. A record specialization contributes no function index.
+function checkSpecializations() {
+  const input = "slots.watt"
+  const text = [
+    "(module",
+    "  ;; Quantity in €.",
+    "  (generic $fn (param $T scalar)",
+    "    (func $fn (result i32) i32.const 5 i32.const 1 i32.sub))",
+    "  (specialize $first $fn i32)",
+    "  (alias $Word i32)",
+    "  (specialize $again $fn $Word)",
+    "  (generic $box (param $T scalar) (record $box (field $value $T)))",
+    "  (specialize $wide $box i64)",
+    "  (func $second (result i32) i32.const 5 i32.const 2 i32.sub)",
+    '  (export "slot0" (func 0))',
+    '  (export "slot1" (func 1))',
+    '  (export "slot2" (func 2))',
+    '  (export "second" (func $second)))',
+    "",
+  ].join("\r\n")
+  writeFileSync(join(cwd, input), text)
+  const evaluate = expected => {
+    run(["build", input, "-o", "slots.wasm"])
+    const e = new WebAssembly.Instance(new WebAssembly.Module(read("slots.wasm"))).exports
+    assert.equal(e.slot0, e.slot1)
+    assert.equal(e.slot0(), 4)
+    assert.equal(e.slot2, e.second)
+    assert.equal(e.slot2(), expected)
+  }
+  evaluate(3)
+  const patch = "slots.json"
+  const disk = "slots.disk"
+  const guest = ["run", "--shell", "--disk", disk, "watt.wasm", "--"]
+  run(["disk", "create", disk, ...modules, input])
+  const before = read(disk)
+  const queries = [[], guest].map(prefix => {
+    const query = slot => [...prefix, "query", input, "--select", select(slot, 5)]
+    run(query("slot0"), undefined, 2)
+    return JSON.parse(run(query("slot2")))
+  })
+  assert.deepEqual(read(disk), before)
+  assert.deepEqual(queries[0], queries[1])
+  const { node, revision, diagnostics } = queries[0]
+  assert.deepEqual(diagnostics, [])
+  assert.equal(node.id, "second/code/const/0")
+  const offset = Buffer.from(text).indexOf("5 i32.const 2")
+  assert.deepEqual([node.span.start, node.span.end], [offset, offset + 1])
+  writeFileSync(join(cwd, patch), JSON.stringify({ revision, edits: [{ id: node.id, old: "5", value: "8" }] }))
+  run(["disk", "put", disk, patch, patch])
+  for (const prefix of [[], guest]) run([...prefix, "patch", input, patch, "--write"])
+  const expected = Buffer.from(text.replace("5 i32.const 2", "8 i32.const 2"))
+  assert.deepEqual(read(input), expected)
+  assert.deepEqual(run(["disk", "cat", disk, input]), expected)
+  evaluate(6)
+}
+
 try {
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(cwd, name)))
+  checkSpecializations()
   writeFileSync(join(cwd, file), src)
   // Both functions have a matching operand. Duplicate exports make the
   // draft invalid, but only "net" can select two different functions.
