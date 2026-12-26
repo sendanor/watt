@@ -55,6 +55,8 @@ Try this on a disposable disk. The [scripted client](../tests/mcp.cjs) performs 
 
 Every path is relative to the virtual home directory. Only UTF-8 `.wat` and `.watt` sources are available. Tools return structured results and an equivalent JSON text block.
 
+`preview_edit` reports the first changed physical line as `diff.line`, starting at 1. If either version has a standalone CR line ending, the diff entries include their original line endings so a change between newline styles is visible.
+
 | Permission | Tool | Arguments | Result |
 | --- | --- | --- | --- |
 | Read | `list_files` | None | Paths and current disk revision |

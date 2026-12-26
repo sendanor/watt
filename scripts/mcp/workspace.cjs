@@ -58,7 +58,11 @@ function validate(list, name, args) {
 
 // One contiguous hunk keeps time and space linear even for large rewrites.
 function diff(before, after) {
-    const a = before.split('\n'), b = after.split('\n');
+    // Keep the existing LF and CRLF representation. If a standalone CR
+    // occurs, retain terminators so edits between newline styles stay visible.
+    const bareCr = /\r(?!\n)/;
+    const boundary = bareCr.test(before) || bareCr.test(after) ? /(?<=\n)|(?<=\r)(?!\n)/ : '\n';
+    const a = before.split(boundary), b = after.split(boundary);
     let start = 0, end = a.length, next = b.length;
     while (start < Math.min(end, next) && a[start] === b[start]) start++;
     while (end > start && next > start && a[end - 1] === b[next - 1]) { end--; next--; }
