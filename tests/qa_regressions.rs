@@ -1549,11 +1549,19 @@ fn inline_test_errors_point_to_the_original_case() {
         ),
         ("(expect 3)", "(expect)", "expected (test"),
         ("(export \"id\")", "", "test requires an exported function"),
+        (
+            "(export \"id\")",
+            "(import \"env\" \"id\")",
+            "cannot test an imported function",
+        ),
     ] {
         let mut bad = source.replace(from, to);
-        // Keep the first line of test metadata out of the private function.
-        if to.is_empty() {
+        // Keep just the second test on each function with an invalid binding.
+        if from == "(export \"id\")" {
             bad = bad.replace("(test $first (args 1) (expect 1))", "");
+            if !to.is_empty() {
+                bad = bad.replace("(local.get $v)", "");
+            }
         }
         let start = bad.find("(test $check").unwrap();
         p.put("id.watt", &bad);
