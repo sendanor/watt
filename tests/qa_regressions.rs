@@ -3268,6 +3268,42 @@ fn nested_macro_calls_keep_their_own_coverage_lines() {
 }
 
 #[cfg(unix)]
+#[test]
+fn profile_keeps_the_entry_read_before_typed_compilation() {
+    let p = Project::new("profile-first-read");
+    let entry = "pkg/input.watt";
+    for (first, old, new) in [
+        (
+            include_str!("../examples/hello.wat"),
+            "i32.const 42",
+            "i32.const 43",
+        ),
+        (
+            include_str!("../examples/types/generics.watt"),
+            "i64.const 10",
+            "i64.const 11",
+        ),
+    ] {
+        assert_eq!(first.matches(old).count(), 1);
+        let next = first.replace(old, new);
+        p.put(entry, first);
+        p.put("save.watt", &next);
+        let out = cli_with_replaced_input(
+            &p,
+            &["profile", entry, "--root", "pkg", "--no-sampling", "--json"],
+            entry,
+            first,
+            "save.watt",
+        );
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        // A second read would run the saved program, which returns 43.
+        assert_eq!(report["results"], serde_json::json!([42]));
+        assert_eq!(p.read(entry), next.as_bytes());
+    }
+}
+
+#[cfg(unix)]
 fn cli_with_replaced_input(
     p: &Project,
     args: &[&str],
