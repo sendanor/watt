@@ -15,12 +15,17 @@ const env = { ...defaultHostEnv }
 delete env.WATT_BUILD_CACHE_DIR
 delete env.WATT_TEST_CACHE_DIR
 
-function run(args, status = 0, input) {
+function invoke(args, status, input) {
   const r = spawnSync(cli, args, { cwd: work, env, input, timeout: 60000 })
   if (r.error) throw r.error
   assert.equal(r.status, status, `${args.join(" ")}\n${r.stderr}`)
-  assert.equal(r.stdout.length, 0)
   if (status === 0) assert.equal(r.stderr.length, 0, r.stderr.toString())
+  return r
+}
+
+function run(args, status = 0, input) {
+  const r = invoke(args, status, input)
+  assert.equal(r.stdout.length, 0)
   return r.stderr.toString()
 }
 
@@ -35,16 +40,29 @@ try {
   write("bad.watt", suite.replace("expect 7", "expect 7.5"))
   write("entry.watt", '(module (func (export "read") (param i32) (result i32) local.get 0))')
   run(["build", "entry.watt", "-o", "out.wasm"])
-  run(["disk", "create", "qa.disk", ...tools, "out.wasm"])
+  write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
+  write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
+  write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
+  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "decl.watt", "use.watt", "wrong.watt"])
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
     run(["disk", "put", "qa.disk", "src/" + file, file])
   }
   run(["disk", "put", "qa.disk", "src-other/case.watt", "case.watt"])
   const before = read("qa.disk")
+  // Compare each spelling to its own native digest. The identifier binding
+  // is the same, but the implementation digest preserves the source tokens.
+  const names = ["decl.watt", "use.watt"]
+  const reports = names.map(name => JSON.parse(invoke(["review", name], 0).stdout))
+  const commands = names.map(name => "review " + name + "\n").join("")
+  const output = invoke(shell, 0, commands).stdout.toString().trim().split("\n")
+  assert.deepEqual(output.map(line => JSON.parse(line)), reports)
+  assert.ok(read("qa.disk").equals(before), "review changed the saved disk")
+  assert.match(run(["review", "wrong.watt"], 2), /interface/)
   // The scratch output is also named out.wasm. A check must never publish it.
   run(shell, 0, "check src/entry.watt\ncheck src/case.watt\ncheck --root src src/case.watt\n")
   assert.ok(read("qa.disk").equals(before), "check changed the saved disk")
   for (const [command, diagnostic] of [
+    ["review wrong.watt", /interface/],
     ["check src/bad.watt --root src", /bad\.watt/],
     ["check --root src src-other/case.watt", /outside.*root/],
     ["build src/case.watt -o out.wasm", /case\.watt/],
