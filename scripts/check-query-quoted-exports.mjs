@@ -99,14 +99,28 @@ const documented = [
   "  ;; @param {i64} $cost Literal.",
   "  (func $exact (param $cost i32) (param $$cost i64))",
   "  ;; @param {i32} $cost Fee.",
-  '  (func $prefixed (param $"cost" i32)))',
+  '  (func $prefixed (param $"cost" i32))',
+  '  ;; @param {i32} $"net fee" Amount in €.',
+  '  (func $space (param $"net fee" i32))',
+  '  ;; @param {i32} "a\\" b" Quoted.',
+  '  (func $escape (param $"a\\22\\20b" i32)))',
 ].join("\r\n")
 const incorrect = documented.replace("{i32} cost", "{i64} cost").replace("$cost Fee.", "$count Fee.")
+  .replace('{i32} $"net fee"', '{i64} $"net fee"').replace(' b" Quoted.', ' c" Quoted.')
 function checkParams(report, wrong) {
   assert.deepEqual(report.symbols.map(s => s.params.map(([name]) => name)),
-    [['"co\\73t"'], ["cost"], ["cost", "$cost"], ['"cost"']])
-  assert.deepEqual(report.symbols.map(s => s.fields.at(-1).value), ["Fee.", "Fee.", "Literal.", "Fee."])
-  const failures = wrong ? [["DOC_PARAM_TYPE", "cost", 3], ["UNKNOWN_DOC_PARAM", "$count", 9]] : []
+    [['"co\\73t"'], ["cost"], ["cost", "$cost"], ['"cost"'], ['"net fee"'], ['"a\\22\\20b"']])
+  const values = ["Fee.", "Fee.", "Literal.", "Fee.", "Amount in €.", "Quoted."]
+  assert.deepEqual(report.symbols.map(s => s.fields.at(-1).value), values)
+  const raw = Buffer.from(wrong ? incorrect : documented)
+  for (const symbol of report.symbols.slice(-2)) {
+    const { span, value } = symbol.fields.at(-1)
+    assert.equal(raw.subarray(span.start, span.end).toString(), value)
+  }
+  const failures = wrong ? [
+    ["DOC_PARAM_TYPE", "cost", 3], ["UNKNOWN_DOC_PARAM", "$count", 9],
+    ["DOC_PARAM_TYPE", '$"net fee"', 11], ["UNKNOWN_DOC_PARAM", '"a\\" c"', 13],
+  ] : []
   assert.deepEqual(report.diagnostics.map(d => d.code), failures.map(([code]) => code))
   failures.forEach(([, word, line], i) => {
     const start = Buffer.from(incorrect).indexOf(word)
