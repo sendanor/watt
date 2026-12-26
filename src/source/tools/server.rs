@@ -273,9 +273,12 @@ impl Editor {
                             if let Some(index) = super::super::index(word) {
                                 view.symbols.iter().find(|s| s.index == Some(index))
                             } else {
-                                view.symbols
-                                    .iter()
-                                    .find(|s| word.strip_prefix('$') == Some(s.name.as_str()))
+                                tree.function_declarations().zip(&view.symbols).find_map(
+                                    |((_, function), symbol)| {
+                                        same_identifier(word, function.identifier())
+                                            .then_some(symbol)
+                                    },
+                                )
                             }
                         } else {
                             view.symbols.iter().find(|s| {

@@ -2504,8 +2504,10 @@
           (if (local.get $ref)
             (then
               (local.set $n (i32.add (local.get $f) (i32.const 32)))
-              (if (i32.and (i32.lt_u (local.get $n) (call $after (local.get $f))) (call $same_name (local.get $n) (local.get $ref)))
-                (then (return (local.get $s)))))
+              (if (i32.lt_u (local.get $n) (call $after (local.get $f)))
+                (then
+                  (if (call $same_identifier (local.get $n) (local.get $ref))
+                    (then (return (local.get $s)))))))
             (else
               (if (i32.lt_u (i32.sub (local.get $at) (i32.load (local.get $f))) (call $width (local.get $f)))
                 (then (return (local.get $s))))))
