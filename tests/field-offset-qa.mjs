@@ -98,13 +98,38 @@ try {
     [source.replace(field, field + " align=16"), "align=16", "invalid"],
   ]) compile(text, { token, code })
   console.log("PASS field movement, literal bytes, wrap control, traps and diagnostic positions")
-  // TODO(QA): In compiler.watt $bindings, avoid adding a scratch local
-  // solely because a layout exists. Keep dynamic borrow checks intact.
   for (const [offset, named, plain] of localChecks) {
     assert.ok(named.equals(plain),
       "offset " + offset + ": named module " + named.length + " bytes, raw WAT " + plain.length)
   }
   console.log("PASS raw WAT and named modules are byte-identical")
+
+  // A specialization borrows a template body. The next declaration after
+  // the specialization need not be adjacent to that body in token storage.
+  const identity = '(generic $id (param $T scalar) (func $id (param $x $T) (result $T) local.get 0))'
+  const instance = '(specialize $id64 $id i64)'
+  const expose = '(export "id" (func $id64))'
+  const single = "(module (memory 1) " + identity + " " + instance + " " + expose + ")"
+  const ordinary = '(module (memory 1) (func $id64 (param $x i64) (result i64) local.get 0) ' + expose + ')'
+  assert.deepEqual(compile(single), compile(ordinary))
+
+  // A later template needs scratch. It must not be attributed to $id.
+  const reader = '(generic $read (param $U scalar) ' +
+    '(func $read (param $p i32) (param $unused $U) (result i32) ' +
+    '(with-object $row $R 12 8 (result i32) ' +
+    '(record.get $R $item (object.addr $row (local.get $p))))))'
+  const mixed = '(module (memory (export "memory") 1) (record $R (field $item i32)) ' +
+    [identity, reader, instance, '(specialize $read32 $read i32)', expose,
+      '(export "read" (func $read32))'].join(" ") + ')'
+  const bytes = compile(mixed)
+  assert.deepEqual(bytes, compile(mixed.replace(identity, "").replace(instance,
+    '(func $id64 (param $x i64) (result i64) local.get 0)')))
+  const api = load(bytes)
+  assert.equal(api.id(1n << 45n), 1n << 45n)
+  new DataView(api.memory.buffer).setInt32(16, 73, true)
+  assert.equal(api.read(4, 17), 73)
+  for (const n of [-1, 5]) assert.throws(() => api.read(n, 17), WebAssembly.RuntimeError)
+  console.log("PASS specialization boundaries and checked dynamic borrow")
 } finally {
   rmSync(root, { recursive: true, force: true })
 }
