@@ -320,6 +320,17 @@ const byteCases = {
     revision: createHash("sha256").update(controlsSource).digest("hex"),
     edits: [{ id: "flat/code/const/0", old: "7", value: "8" }],
   }),
+  "style.wat": [
+    "(module",
+    "  ;; Performs one operation.",
+    '  (func (export "void") block (result i32) i32.const 5 end drop)',
+    "  ;; Returns a value.",
+    '  (func (export "value") (result i32) block (result i32) i32.const 5 end)',
+    "  ;; Has an inline test.",
+    '  (func (export "tested") (result i32) (test (args) (expect 5))',
+    "    block (result i32) i32.const 5 end))",
+    "",
+  ].join("\n"),
   "wrong.wat": signatures.replace("{i32}", "{i64}"),
   "valid.wat": '(module (func (export "p\\c3\\a4")) (func (export "p\\00")) (memory 1) (data (i32.const 0) "\\ff"))',
   "invalid.wat": '(module (func (export "p\\ff")))',
@@ -364,9 +375,12 @@ try {
   for (const [i, file] of docs.entries()) {
     checkParams(JSON.parse(utf8.decode(run(lint(file), undefined, i))), i === 1)
   }
-  const batch = [...files, "locals.wat", "bad-use.wat", ...docs, "controls.wat"].map(file => lint(file).join(" ")).join("\n") + "\n"
-  const reports = utf8.decode(run([...guest, "--lint-batch"], batch, 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 7)
+  const batch = [...files, "locals.wat", "bad-use.wat", ...docs, "controls.wat"].map(file => lint(file).join(" "))
+  batch.push("lint style.wat --style --source-only --json")
+  const reports = utf8.decode(run([...guest, "--lint-batch"], batch.join("\n") + "\n", 1)).trimEnd().split("\n")
+  assert.equal(reports.length, 8)
+  const style = JSON.parse(reports[7]).diagnostics
+  assert.deepEqual(style.map(d => [d.code, d.span.line]), [["NO_INLINE_TEST", 5]])
   docs.forEach((_, i) => checkParams(JSON.parse(reports[4 + i]), i === 1))
   checkControlTypes(JSON.parse(utf8.decode(run(lint("controls.wat")))))
   checkControlTypes(JSON.parse(reports[6]))

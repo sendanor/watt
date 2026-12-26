@@ -479,7 +479,6 @@
   (global $generic (mut i32) (i32.const 0))
   (global $function (mut i32) (i32.const 0))
   (global $exported (mut i32) (i32.const 0))
-  (global $returns (mut i32) (i32.const 0))
   (global $root (mut i32) (i32.const 0))
   (global $tested (mut i32) (i32.const 0))
   (global $imported (mut i32) (i32.const 0))
@@ -504,13 +503,11 @@
       (then
         (global.set $function (global.get $frame))
         (global.set $tested (i32.const 0))
-        (global.set $returns (i32.const 0))
         (global.set $exported (global.get $generic))
         (global.set $imported (i32.const 0))
         (return)))
     (if (i32.eq (global.get $frame) (i32.add (global.get $function) (i32.const 16)))
       (then
-        (if (call $word (local.get $start) (i32.const 4910)) (then (global.set $returns (i32.const 1))))
         (if (call $word (local.get $start) (i32.const 4220)) (then (global.set $exported (i32.const 1))))
         (if (call $word (local.get $start) (i32.const 4290)) (then (global.set $imported (i32.const 1))))
         (if (i32.or (call $word (local.get $start) (i32.const 4230)) (call $word (local.get $start) (i32.const 4240)))
@@ -536,8 +533,10 @@
         (if (i32.eqz (i32.or (i32.load offset=8 (global.get $frame))
               (i32.and (global.get $generic) (i32.load (i32.const 8232)))))
           (then (call $style-warning (local.get $at) (i32.const 4600) (i32.const 63740))))
-        (if (i32.and (global.get $returns) (i32.and (global.get $exported) (i32.eqz (global.get $tested))))
-          (then (call $style-warning (local.get $at) (i32.const 4700) (i32.const 63760))))))
+        (if (i32.and (global.get $exported) (i32.eqz (global.get $tested)))
+          (then
+            (if (call $declares_result (i32.load offset=12 (global.get $frame)))
+              (then (call $style-warning (local.get $at) (i32.const 4700) (i32.const 63760))))))))
     (global.set $function (i32.const 0)))
 
   ;; Lint reuses the formatter's output arena. Each 16-byte record holds
@@ -733,6 +732,19 @@
         (local.set $p (call $after (local.get $p)))
         (br $more)))
     local.get $p)
+
+  ;; Style requires a test for a declared function result. Instruction
+  ;; results alone do not make a void function return a value.
+  (func $declares_result (param $f i32) (result i32) (local $p i32) (local $endp i32)
+    (local.set $endp (call $header_end (local.get $f)))
+    (local.set $p (call $next (local.get $f)))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (local.get $endp))
+        (then
+          (if (call $form (local.get $p) (i32.const 4910)) (then (return (i32.const 1))))
+          (local.set $p (call $after (local.get $p)))
+          (br $more))))
+    i32.const 0)
 
   ;; Only an omitted inline signature inherits parameter and result types.
   (func $signature (param $f i32) (result i32) (local $p i32) (local $endp i32) (local $type i32)
