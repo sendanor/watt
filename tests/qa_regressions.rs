@@ -266,7 +266,7 @@ fn linked_error_names_the_right_source_and_utf8_byte() {
     for (path, text) in [("a/math.watt", &a), ("b/math.watt", &b)] {
         let start = text.find("i32.sub").unwrap();
         p.put(path, &text.replace("i32.sub", "i64.sub"));
-        let err = p.cli(&args, 2);
+        let err = p.cli(&args, 2).replace('\\', "/");
         assert!(err.contains("TYPE_MISMATCH"), "{err}");
         assert!(
             err.lines()
@@ -280,15 +280,18 @@ fn linked_error_names_the_right_source_and_utf8_byte() {
     // when dependency parsing fails before the guest compiler runs.
     p.put("b/math.watt", b.strip_suffix(')').unwrap());
     assert_eq!(b.find("(module"), Some(48));
-    let err = p.cli(&args, 2);
-    assert_eq!(p.read("result.wasm"), previous);
-    assert!(err.contains("unclosed parenthesis"), "{err}");
-    assert!(
-        err.contains("b/math.watt")
-            && err
-                .split_once("byte ")
-                .and_then(|(_, n)| n.split(|c: char| !c.is_ascii_digit()).next())
-                == Some("48"),
-        "{err}"
-    );
+    let mut failures = Vec::new();
+    for command in [
+        &args[..],
+        &["build", "main.watt", "-o", "new.wasm"],
+        &["check", "main.watt"],
+    ] {
+        let err = p.cli(command, 2).replace('\\', "/");
+        assert_eq!(p.read("result.wasm"), previous);
+        assert!(!p.0.join("new.wasm").exists());
+        if !err.contains("b/math.watt: 3:1: unclosed parenthesis (bytes [48,49))") {
+            failures.push(format!("{command:?}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
