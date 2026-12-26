@@ -94,7 +94,9 @@ impl Options {
                 // bytes as its inline cases, even across an atomic save.
                 // Compare paths, not contents: two copies can link differently.
                 if let Some(target) = replacement.filter(|p| !binary(p)) {
-                    if path == target
+                    // Path equality would also accept "file/" and "file/."
+                    // even though opening a regular file as a directory fails.
+                    if path.as_os_str() == target.as_os_str()
                         || path
                             .canonicalize()
                             .ok()

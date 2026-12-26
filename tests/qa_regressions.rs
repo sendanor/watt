@@ -3289,6 +3289,20 @@ fn testing_a_source_against_itself_keeps_the_first_snapshot() {
         let log = p.cli(&args, 1);
         assert!(log.contains("FAIL test_f@one"), "{log}");
         let report = p.read("cases.json");
+        for invalid in ["in.watt/", "in.watt/."] {
+            p.cli(
+                &[
+                    "test",
+                    "in.watt",
+                    "--target",
+                    invalid,
+                    "--report",
+                    "cases.json",
+                ],
+                2,
+            );
+            assert_eq!(p.read("cases.json"), report);
+        }
         // Both revisions fail on their own. Pairing the first test with the
         // second implementation is valid only for a separate target file.
         let other = p.cli(&["test", "in.watt", "--target", "other.watt"], 0);
