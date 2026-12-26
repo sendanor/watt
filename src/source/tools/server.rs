@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::path::{Component, PathBuf};
 
 impl Snapshot {
     pub(super) fn compile_error(&mut self, src: &str, error: &anyhow::Error) {
@@ -31,7 +32,7 @@ impl Snapshot {
 
 type Documents = BTreeMap<String, (i64, String)>;
 
-fn local_path(name: &str) -> Result<std::path::PathBuf> {
+fn local_path(name: &str) -> Result<PathBuf> {
     let name = name
         .strip_prefix("localhost/")
         .map_or_else(|| name.to_owned(), |s| format!("/{s}"));
@@ -57,6 +58,28 @@ fn local_path(name: &str) -> Result<std::path::PathBuf> {
     Ok(String::from_utf8(bytes)?.into())
 }
 
+// A file URI is only a lookup hint. Reject paths that leave the workspace
+// lexically before probing for a saved file, then check the resolved root.
+fn workspace_file(path: &Path) -> Result<Option<PathBuf>> {
+    let root = std::env::current_dir()?;
+    let Ok(relative) = path.strip_prefix(&root) else {
+        return Ok(None);
+    };
+    let mut depth = 0usize;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth > 0 => depth -= 1,
+            Component::CurDir => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(path
+        .canonicalize()
+        .ok()
+        .filter(|resolved| resolved.starts_with(&root) && resolved.is_file()))
+}
+
 // Stdio sessions never follow arbitrary file URIs. An existing file under
 // the workspace uses the regular linker. Untitled buffers stay isolated.
 fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
@@ -65,8 +88,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = uri.strip_prefix("file://") {
-        let path = local_path(name)?;
-        if path.is_file() {
+        if let Some(path) = workspace_file(&local_path(name)?)? {
             // Decode other URIs without probing the filesystem. Only the
             // linker's canonical dependency paths can select a replacement.
             let buffers = documents

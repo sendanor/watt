@@ -1100,6 +1100,65 @@ fn lsp_uses_open_typed_dependencies_until_close() {
 }
 
 #[test]
+fn editor_file_uris_keep_outside_buffers_isolated() {
+    let p = Project::new("editor-uri-workspace");
+    let outside = Project::new("editor-uri-outside");
+    let draft = "(module)";
+    let entry = r#"(module (import-source "leaf.watt" "value" (func $value (result i32)))
+        (func (export "probe") (result i32) (call $value)))"#;
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    for project in [&p, &outside] {
+        project.put("saved.watt", entry);
+        project.put("leaf.watt", leaf);
+    }
+    p.put("sub/marker", "");
+    let root = p.0.canonicalize().unwrap();
+    let peer = outside.0.canonicalize().unwrap();
+    let open = |uri: String, text: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}});
+    let mut messages = vec![
+        json!({"method":"initialize","id":0}),
+        open(format!("file://{}/saved.watt", peer.display()), draft),
+        open(format!("file://{}/missing.watt", peer.display()), draft),
+        open(
+            format!(
+                "file://localhost{}/../{}/saved.watt",
+                root.display(),
+                peer.file_name().unwrap().to_string_lossy()
+            ),
+            draft,
+        ),
+        open(
+            format!("file://{}/sub/../saved.watt", root.display()),
+            entry,
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(peer.join("saved.watt"), root.join("alias.watt")).unwrap();
+        messages.push(open(format!("file://{}/alias.watt", root.display()), draft));
+    }
+    messages.push(open(
+        format!("file://localhost{}/saved.watt", peer.display()),
+        entry,
+    ));
+    messages.push(json!({"method":"shutdown","id":1}));
+    messages.push(json!({"method":"exit"}));
+    let replies = lsp(&p, messages);
+    let opened = &replies[1..replies.len() - 2];
+    for reply in opened {
+        assert_eq!(reply["params"]["diagnostics"], json!([]), "{reply}");
+    }
+    let diagnostic = &replies[replies.len() - 2]["params"]["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "INVALID_SOURCE");
+    assert!(diagnostic["message"]
+        .as_str()
+        .unwrap()
+        .contains("source imports require a workspace"));
+    assert_eq!(outside.read("saved.watt"), entry.as_bytes());
+    assert_eq!(p.read("saved.watt"), entry.as_bytes());
+}
+
+#[test]
 fn editor_resolves_calls_and_local_uris_and_obeys_shutdown() {
     let p = Project::new("editor-transitions");
     p.put("a b/src/main.watt", MAIN);
