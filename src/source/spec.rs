@@ -96,13 +96,10 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
         "invalid test-suite declaration"
     );
     let target = suite.children.get(2).context("missing suite target")?;
-    let matches_target = if suite.head() == "test-suite" {
-        same_identifier(target.identifier(), interface.identifier())
-    } else {
-        target.identifier() == interface.identifier()
-    };
     ensure!(
-        target.head() == "target" && target.children.len() == 2 && matches_target,
+        target.head() == "target"
+            && target.children.len() == 2
+            && same_identifier(target.identifier(), interface.identifier()),
         "unresolved suite interface"
     );
     Ok([interface, suite])
@@ -300,22 +297,23 @@ fn benchmark_cases([interface, suite]: [Form<'_>; 2]) -> Result<Vec<crate::measu
     );
     let mut types = BTreeMap::new();
     for func in &interface.children[2..] {
+        ensure!(func.head() == "func", "expected named function");
+        let name = identifier_key(func.identifier()).context("expected named function")?;
         ensure!(
-            func.head() == "func" && !func.identifier().is_empty(),
-            "expected named function"
-        );
-        ensure!(
-            types.insert(func.identifier(), signature(func)?).is_none(),
+            types.insert(name, signature(func)?).is_none(),
             "duplicate benchmark target"
         );
     }
     let mut cases = vec![];
     for entry in &suite.children[3..] {
         ensure!(entry.head() == "benchmark", "expected benchmark");
-        let target = entry.identifier();
-        let ty = types.get(target).context("unknown benchmark target")?;
+        let target =
+            identifier_key(entry.identifier()).context("expected a named benchmark target")?;
+        let ty = types
+            .get(target.as_ref())
+            .context("unknown benchmark target")?;
         let mut case = benchmark(entry, 2)?;
-        case.bind(&target[1..], ty)?;
+        case.bind(target.as_ref(), ty)?;
         cases.push(case);
     }
     ensure!(!cases.is_empty(), "empty benchmark suite");

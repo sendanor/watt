@@ -2,6 +2,48 @@ mod common;
 use common::Project;
 use std::fs;
 
+#[test]
+fn contract_inputs_use_wat_names_and_keep_result_reserved() {
+    let p = Project::new("contract-bindings");
+    let plain = r#"(module
+      (func (export "diff") (param $a i32) (param $b i32) (result i32)
+        (requires (i32.gt_s (local.get $a) (local.get $b)))
+        (ensures (i32.eq (local.get $result) (i32.sub (local.get $a) (local.get $b))))
+        (test $known (args 31 7) (expect 24))
+        (i32.sub (local.get 0) (local.get 1))))"#;
+    let build = ["build", "diff.watt", "-o", "diff.wasm"];
+    p.put("diff.watt", plain);
+    p.cli(&build, 0);
+    let original = p.read("diff.wasm");
+    for text in [
+        plain.replace("param $b", r#"param $"\62""#),
+        plain.replace("get $a", r#"get $"\61""#),
+        plain.replace("$result", r#"$"res\75lt""#),
+        plain
+            .replace("get $a", "get 0x0")
+            .replace("get $b", "get 0_1"),
+    ] {
+        p.put("diff.watt", &text);
+        p.cli(&build, 0);
+        assert_eq!(p.read("diff.wasm"), original);
+        assert!(p
+            .cli(&["test", "diff.watt"], 0)
+            .contains("PASS test_diff@known"));
+    }
+    for name in ["$result", r#"$"result""#, r#"$"resu\6ct""#] {
+        p.put("diff.watt", &plain.replace("$a", name));
+        assert!(p.cli(&build, 2).contains("reserved contract name $result"));
+        assert_eq!(p.read("diff.wasm"), original);
+    }
+    // The result binding is visible only to the postcondition.
+    p.put(
+        "diff.watt",
+        &plain.replacen("get $a", r#"get $"\72esult""#, 1),
+    );
+    assert!(p.cli(&build, 2).contains("unknown contract input"));
+    assert_eq!(p.read("diff.wasm"), original);
+}
+
 #[cfg(unix)]
 #[test]
 fn suite_and_report_reject_aliases_before_the_destination_exists() {
@@ -242,6 +284,61 @@ fn standalone_members_bind_by_decoded_name_to_the_saved_target() {
         p.put("suite.watt", &text);
         p.cli(&emit, 2);
         assert_eq!(p.read("suite.wasm"), suite);
+    }
+}
+
+#[test]
+fn benchmark_members_keep_the_same_target_across_wat_spellings() {
+    let p = Project::new("bench-identifiers");
+    let plain = include_str!("../examples/measure/square-bench.watt");
+    let emit = ["bench", "suite.watt", "--emit-wasm", "-o", "bench.wasm"];
+    p.put("suite.watt", plain);
+    p.cli(&emit, 0);
+    let harness = p.read("bench.wasm");
+    for text in [
+        plain.replace("interface $Math", r#"interface $"M\61th""#),
+        plain.replace("target $Math", r#"target $"Ma\74h""#),
+        plain.replace("func $square", r#"func $"s\71uare""#),
+        plain.replace("benchmark $square", r#"benchmark $"squ\61re""#),
+        plain.replace("$square", r#"$"squ\61re""#),
+    ] {
+        p.put("suite.watt", &text);
+        p.cli(&["check", "suite.watt"], 0);
+        p.cli(&emit, 0);
+        assert_eq!(p.read("bench.wasm"), harness);
+    }
+    // Both sides using the same escape used to emit an unbindable harness.
+    p.put(
+        "square.watt",
+        include_str!("../examples/measure/square.watt"),
+    );
+    p.cli(&["build", "square.watt", "-o", "square.wasm"], 0);
+    let log = p.cli(
+        &[
+            "bench",
+            "bench.wasm",
+            "--target",
+            "square.wasm",
+            "--samples",
+            "1",
+            "--json",
+        ],
+        0,
+    );
+    let report: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(report["runtime"][0]["result"], 1764);
+    assert_eq!(report["runtime"][1]["result"], 1849);
+    for text in [
+        plain.replace("target $Math", r#"target $"ma\74h""#),
+        plain.replace("benchmark $square", r#"benchmark $"Squ\61re""#),
+        plain.replace(
+            "(func $square",
+            r#"(func $"squ\61re" (param i32) (result i32)) (func $square"#,
+        ),
+    ] {
+        p.put("suite.watt", &text);
+        p.cli(&emit, 2);
+        assert_eq!(p.read("bench.wasm"), harness);
     }
 }
 
