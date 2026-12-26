@@ -359,6 +359,10 @@
           (local.set $level (i32.sub (local.get $level) (i32.const 1)))))
       (br_if $more (local.get $level))))
 
+  ;; A bare CR ends a line comment just like LF or CRLF.
+  (func $line_end (param $byte i32) (result i32)
+    (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13))))
+
   ;; Return '(' or ')' for list delimiters, ';' for comments, and 1
   ;; for an atom. The caller retains the start of this token.
   (func $token (result i32) (local $c i32)
@@ -373,7 +377,7 @@
         (call $reject (i32.ne (call $peek) (i32.const 59)) (i32.const 4500))
         (loop $line_comment
           (if (i32.and (i32.lt_u (global.get $cursor) (global.get $end))
-              (i32.ne (call $peek) (i32.const 10)))
+              (i32.eqz (call $line_end (call $peek))))
             (then (drop (call $take)) (br $line_comment))))
         (return (i32.const 59))))
     (loop $atom
@@ -390,23 +394,21 @@
   (global $documented (mut i32) (i32.const 0))
   (global $newline (mut i32) (i32.const 1))
 
-  ;; Count newlines without rewriting token contents.
-  (func $trivia (local $lines i32) (local $c i32) (local $start i32)
-    (local.set $start (global.get $cursor))
+  ;; Count line endings and retain their original bytes outside tokens.
+  (func $trivia (local $lines i32) (local $c i32)
     (loop $more
       (if (call $space (call $peek))
         (then
           (local.set $c (call $take))
-          (if (i32.eq (local.get $c) (i32.const 10))
+          (if (call $line_end (local.get $c))
             (then
-              (local.set $lines (i32.add (local.get $lines) (i32.const 1)))
-              (global.set $newline (i32.const 1))
               (if (global.get $format)
+                (then (i32.store8 (call $reserve (i32.const 1)) (local.get $c))))
+              ;; Count a CRLF pair once, when we read LF.
+              (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.ne (call $peek) (i32.const 10)))
                 (then
-                  (if (i32.and (i32.gt_u (i32.sub (global.get $cursor) (local.get $start)) (i32.const 1))
-                      (i32.eq (i32.load8_u (i32.sub (global.get $cursor) (i32.const 2))) (i32.const 13)))
-                    (then (i32.store8 (call $reserve (i32.const 1)) (i32.const 13))))
-                  (i32.store8 (call $reserve (i32.const 1)) (i32.const 10))))))
+                  (local.set $lines (i32.add (local.get $lines) (i32.const 1)))
+                  (global.set $newline (i32.const 1))))))
           (br $more))))
     (if (i32.gt_u (local.get $lines) (i32.const 1))
       (then (global.set $documented (i32.const 0)) (global.set $pending (i32.const 0)))))

@@ -127,7 +127,7 @@ impl<'a> Tree<'a> {
         for t in &self.tokens {
             let raw = t.src(self.text);
             if t.kind == TokenKind::Whitespace {
-                if let Some(end) = raw.rfind('\n') {
+                if let Some(end) = raw.rfind(['\r', '\n']) {
                     out.extend(raw[..=end].chars().filter(|c| matches!(c, '\n' | '\r')));
                     line = true;
                 }
