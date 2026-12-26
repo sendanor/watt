@@ -87,8 +87,37 @@ function checkLocals(report) {
   assert.deepEqual(report.diagnostics[0].span, { line: 4, column: 12, start, end: start + 3 })
 }
 
+// Compare equivalent @param spellings, keeping the declaration and doc text verbatim.
+// A literal $cost parameter (declared as $$cost) wins over removing a leading $.
+const documented = [
+  "(module",
+  "  ;; Price in €.",
+  "  ;; @param {i32} cost Fee.",
+  '  (func $quoted (param $"co\\73t" i32))',
+  '  ;; @param {i32} $"co\\73t" Fee.',
+  "  (func $plain (param $cost i32))",
+  "  ;; @param {i64} $cost Literal.",
+  "  (func $exact (param $cost i32) (param $$cost i64))",
+  "  ;; @param {i32} $cost Fee.",
+  '  (func $prefixed (param $"cost" i32)))',
+].join("\r\n")
+const incorrect = documented.replace("{i32} cost", "{i64} cost").replace("$cost Fee.", "$count Fee.")
+function checkParams(report, wrong) {
+  assert.deepEqual(report.symbols.map(s => s.params.map(([name]) => name)),
+    [['"co\\73t"'], ["cost"], ["cost", "$cost"], ['"cost"']])
+  assert.deepEqual(report.symbols.map(s => s.fields.at(-1).value), ["Fee.", "Fee.", "Literal.", "Fee."])
+  const failures = wrong ? [["DOC_PARAM_TYPE", "cost", 3], ["UNKNOWN_DOC_PARAM", "$count", 9]] : []
+  assert.deepEqual(report.diagnostics.map(d => d.code), failures.map(([code]) => code))
+  failures.forEach(([, word, line], i) => {
+    const start = Buffer.from(incorrect).indexOf(word)
+    assert.deepEqual(report.diagnostics[i].span, { line, column: 19, start, end: start + word.length })
+  })
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
+  "params.wat": documented,
+  "incorrect.wat": incorrect,
   "locals.wat": locals,
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
   "types.wat": signatures,
@@ -118,9 +147,14 @@ try {
   }
   checkLocals(JSON.parse(utf8.decode(run(lint("locals.wat"), undefined, 1))))
   run(lint("bad-use.wat"), undefined, 2)
-  const batch = [...files, "locals.wat", "bad-use.wat"].map(file => lint(file).join(" ")).join("\n") + "\n"
+  const docs = ["params.wat", "incorrect.wat"]
+  for (const [i, file] of docs.entries()) {
+    checkParams(JSON.parse(utf8.decode(run(lint(file), undefined, i))), i === 1)
+  }
+  const batch = [...files, "locals.wat", "bad-use.wat", ...docs].map(file => lint(file).join(" ")).join("\n") + "\n"
   const reports = utf8.decode(run([...guest, "--lint-batch"], batch, 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 4)
+  assert.equal(reports.length, 6)
+  docs.forEach((_, i) => checkParams(JSON.parse(reports[4 + i]), i === 1))
   files.forEach((_, i) => checkSignatures(JSON.parse(reports[i]), i === 1))
   checkLocals(JSON.parse(reports[2]))
   // The guest retains its snapshot and the compiler's malformed escape.
