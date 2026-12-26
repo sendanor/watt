@@ -58,7 +58,7 @@ An explicit label gives a stable ID such as `test_inverse@middle`. Unnamed IDs u
 
 The human-readable test log prints one verdict or comparison change per line. It displays control characters and Unicode line separators as escapes. JSON reports and Wasm exports retain the original case IDs.
 
-Cases in a compiled suite run in Wasm export order. An unexpected trap stops execution and reports the case that trapped first.
+Cases in a compiled suite run in Wasm export order. An unexpected trap stops execution and reports the case that trapped first. In a standalone suite, explicit tests come first. Generated cases follow in interface declaration order, then property and sample order within each function.
 
 ## Enforce line coverage offline
 

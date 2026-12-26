@@ -132,14 +132,14 @@ pub fn external(text: &str, file: &str) -> Result<External> {
 fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> Result<External> {
     ensure!(suite.head() == "test-suite", "expected test-suite");
     let mut functions = BTreeMap::new();
-    let mut rules = contract::Rules::new();
+    let mut declarations = Vec::new();
     for func in &interface.children[2..] {
         let located = |message| interface_error(text, func, message);
         ensure!(func.head() == "func", located("expected named function"));
         let name = identifier_key(func.identifier())
             .with_context(|| located("expected named function"))?;
         if let Some(rule) = contract::parse(text, func, Span::clone)? {
-            rules.insert(name.to_string(), rule);
+            declarations.push((name.to_string(), rule));
         }
         let ty = signature(func).with_context(|| located("invalid interface signature"))?;
         ensure!(
@@ -176,8 +176,12 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         tests.push(case);
         *ordinal += 1;
     }
-    for (name, rule) in &rules {
-        crate::suite::generate::apply(name, &functions[name], rule, &mut tests, Span::clone)?;
+    // The suite exports generated tests in declaration order. Keep the
+    // lookup map separate so sorting by name cannot change the first trap.
+    let mut rules = contract::Rules::new();
+    for (name, rule) in declarations {
+        crate::suite::generate::apply(&name, &functions[&name], &rule, &mut tests, Span::clone)?;
+        rules.insert(name, rule);
     }
     for case in &mut tests {
         case.file = Some(file.to_owned());
