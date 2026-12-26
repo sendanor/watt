@@ -216,10 +216,9 @@ impl<'a> Module<'a> {
                         .next_if(|form| form.start == item.start)
                         .is_some() =>
                 {
-                    // Reserve the index without claiming an identity for a
-                    // body that the source query has not instantiated.
-                    module.imported.insert(module.functions.count, None);
-                    module.functions.count += 1;
+                    // The specialization owns a callable slot, but no
+                    // independent source body for duplicate analysis.
+                    module.functions.add(item);
                 }
                 "func" => {
                     if top.head() == "import-source" {
