@@ -245,7 +245,7 @@ fn shell_explains_only_a_saved_excerpt_without_parsing_or_granting_a_child() {
         ],
         0,
     );
-    p.put("draft", "private\n(func $missing\n  λ\r\nprivate");
+    p.put("draft", "private\n(func $missing\r  λ\r\nprivate");
     p.cli(&["disk", "put", "dev", "src/main.watt", "draft"], 0);
     let before = p.read("dev");
     let args = [
@@ -277,10 +277,11 @@ fn shell_explains_only_a_saved_excerpt_without_parsing_or_granting_a_child() {
         serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap();
     assert_eq!(
         data,
-        serde_json::json!({"question":"What is λ?","first":2,"snippet":"(func $missing\n  λ\r"})
+        serde_json::json!({"question":"What is λ?","first":2,"snippet":"(func $missing\r  λ\r"})
     );
     let out = run(&p, &args, "explain /home/src/main.watt --lines 2\npwd\n", 0);
     assert!(out.contains("(func $missing") && out.ends_with("/home\n") && !out.contains("private"));
+    assert!(!out.contains("λ"));
     for (script, message) in [
         (
             "explain src/main.watt --lines 2-1\n",
