@@ -476,6 +476,11 @@ fn read_source(path: &Path, root: &Path) -> Result<String> {
     let root = root
         .canonicalize()
         .with_context(|| format!("benchmark root {}", root.display()))?;
+    ensure!(
+        root.is_dir(),
+        "benchmark root {} is not a directory",
+        root.display()
+    );
     let resolved = path
         .canonicalize()
         .with_context(|| format!("benchmark source {}", path.display()))?;
