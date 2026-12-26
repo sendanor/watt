@@ -16,30 +16,9 @@ pub struct Build {
     pub benchmarks: Vec<crate::measure::Case>,
     pub code_sha256: String,
     pub rules: source::contract::Rules,
-    pub(crate) contract_aliases: BTreeMap<String, String>,
+    pub(crate) test_contracts: source::contract::Rules,
     pub wasm: Vec<u8>,
     pub tests: Vec<Case>,
-}
-
-impl Build {
-    pub(crate) fn take_test_rules(&mut self) -> source::contract::Rules {
-        let mut rules = std::mem::take(&mut self.rules);
-        // An external case can target any export of the guarded function.
-        // Generated cases and verification claims belong to the primary export.
-        for (alias, primary) in std::mem::take(&mut self.contract_aliases) {
-            let rule = &rules[&primary];
-            rules.insert(
-                alias,
-                source::contract::Rule {
-                    span: rule.span.clone(),
-                    arity: rule.arity,
-                    contract: rule.contract.clone(),
-                    properties: Vec::new(),
-                },
-            );
-        }
-        rules
-    }
 }
 
 pub fn validate(bytes: &[u8]) -> Result<()> {
@@ -86,7 +65,8 @@ struct Linker<'a> {
     locations: Option<crate::measure::Locations>,
     wrappers: Vec<(u32, enc::Function)>,
     rules: source::contract::Rules,
-    contract_aliases: BTreeMap<String, String>,
+    test_contracts: source::contract::Rules,
+    linked_contracts: BTreeMap<u32, source::contract::Rule>,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
@@ -346,7 +326,7 @@ fn prepare_snapshot(
             Some(Build {
                 code_sha256: format!("{:x}", linker.code_hash.finalize()),
                 rules: linker.rules,
-                contract_aliases: linker.contract_aliases,
+                test_contracts: linker.test_contracts,
                 benchmarks: linker.benchmarks,
                 wasm,
                 tests: linker.tests,
@@ -884,6 +864,15 @@ impl Linker<'_> {
             .update((source.wasm.len() as u64).to_le_bytes());
         self.code_hash.update(&source.wasm);
         let mut preconditions = BTreeMap::new();
+        // Source imports use the library's existing wrapper. The validator
+        // sees their local indices, while metadata follows the linked index.
+        for &index in source.imports.keys() {
+            if let Some(rule) = self.linked_contracts.get(&map.function_index(index)) {
+                if let Some(pre) = &rule.contract.requires {
+                    preconditions.insert(index, (rule.arity, pre.evaluator()?));
+                }
+            }
+        }
         let mut rules = BTreeMap::new();
         for (index, rule) in source.rules {
             ensure!(
@@ -912,17 +901,33 @@ impl Linker<'_> {
                 self.wrappers
                     .push((map.type_index(ty), rule.wrapper(original)?));
             }
+            let test_rule = source::contract::Rule {
+                span: rule.span.clone(),
+                arity: rule.arity,
+                contract: rule.contract.clone(),
+                properties: Vec::new(),
+            };
             if entry {
                 for alias in aliases {
-                    self.contract_aliases
-                        .insert(alias.to_owned(), name.to_owned());
+                    self.test_contracts
+                        .insert(alias.to_owned(), test_rule.clone());
                 }
+            } else {
+                self.linked_contracts
+                    .insert(map.function_index(index), test_rule);
             }
             rules.insert(name.to_owned(), rule);
         }
         source::effects::literal_calls(&source.wasm, &mut preconditions)?;
         if entry {
             self.tests = cases;
+            for (&name, &index) in &exports {
+                if index < import_count {
+                    if let Some(rule) = self.linked_contracts.get(&map.function_index(index)) {
+                        self.test_contracts.insert(name.to_owned(), rule.clone());
+                    }
+                }
+            }
         }
         let exports = exports
             .into_iter()

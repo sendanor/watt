@@ -49,6 +49,7 @@ impl Options {
         )?;
         let mut tests = vec![];
         let mut rules = Rules::new();
+        let mut test_contracts = Rules::new();
         let mut production = vec![];
         let mut code = None;
         let mut source = None;
@@ -77,8 +78,9 @@ impl Options {
                         source_cache.bypass("required coverage");
                     }
                 }
-                let mut build = compiler::snapshot(path, root, Some(&text))?;
-                rules = build.take_test_rules();
+                let build = compiler::snapshot(path, root, Some(&text))?;
+                rules = build.rules;
+                test_contracts = build.test_contracts;
                 tests = build.tests;
                 code = Some(build.code_sha256);
                 production = build.wasm;
@@ -90,6 +92,13 @@ impl Options {
             minimum = minimum.max(spec::minimum(&text)?);
             let extra = spec::external(&text, &file.to_string_lossy())?;
             interface = extra.functions;
+            // Keep implementation-only aliases out of a suite that never
+            // imports them. An effect limit would otherwise require a binding.
+            rules.extend(
+                test_contracts
+                    .into_iter()
+                    .filter(|(name, _)| interface.contains_key(name)),
+            );
             for (name, rule) in extra.rules {
                 if let Some(before) = rules.get_mut(&name) {
                     ensure!(
@@ -138,8 +147,12 @@ impl Options {
             } else {
                 let text = fs::read_to_string(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);
-                let mut build = compiler::snapshot(target, root, Some(&text))?;
-                for (name, rule) in build.take_test_rules() {
+                let build = compiler::snapshot(target, root, Some(&text))?;
+                let additional = build
+                    .test_contracts
+                    .into_iter()
+                    .filter(|(name, _)| interface.contains_key(name));
+                for (name, rule) in build.rules.into_iter().chain(additional) {
                     if let Some(declared) = rules.get(&name) {
                         ensure!(
                             declared.contract == rule.contract,
