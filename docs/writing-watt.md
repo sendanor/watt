@@ -15,7 +15,7 @@ Use this guide when adding or reviewing WATT. Keep the public API small. Show ho
 | [Shell](../bootstrap/shell.watt) and [disk utilities](../bootstrap/tools.watt) | Features understood by the guest compiler, its WASI host and the coverage harness | Rebuild and restart both disk formats with `scripts/environment.sh`. |
 | [Compiler seed](../bootstrap/compiler.watt) | WAT that the initial assembler and subsequent WATT generations can both compile | Run `scripts/bootstrap.sh`. C2, C3 and the independent WASI rebuild must agree byte for byte. |
 
-Check the actual build path. The current host assembles the embedded compiler directly. Its source must remain self-contained until the seed supports linking that source graph. The guest coverage harness also parses the bootstrap sources directly as WAT. Update and verify every consumer before introducing syntax it cannot read. The [roadmap](https://wattlang.site/docs/mvp) includes proposals.
+Check the actual build path. Cargo assembles the bundled compiler and source tool as plain WAT before embedding them in the native CLI. The compiler source must remain self-contained until the seed supports linking that source graph. The guest coverage harness also parses the bootstrap sources directly as WAT. Update and verify every consumer before introducing syntax it cannot read. The [roadmap](https://wattlang.site/docs/mvp) includes proposals.
 
 ## Start with one visible behavior
 

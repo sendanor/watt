@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn bundled_tools_match_the_seed_assembler() -> Result<()> {
+    for (embedded, text) in [
+        (
+            bundled_compiler(),
+            include_str!("../../bootstrap/compiler.watt"),
+        ),
+        (
+            bundled_source(),
+            include_str!("../../bootstrap/source.watt"),
+        ),
+    ] {
+        assert_eq!(embedded, wat::parse_str(text)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn deadline_interrupts_a_running_guest() -> Result<()> {
     let engine = Engine::new(Config::new().epoch_interruption(true))?;
     let module = load(

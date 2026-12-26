@@ -19,5 +19,8 @@ wasmtime-wasi = "=25.0.3"
 wast = "=217.0.1"
 wat = "=1.217.1"
 
+[build-dependencies]
+wat = "=1.217.1"
+
 [profile.dev]
 debug = 0

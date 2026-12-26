@@ -220,14 +220,14 @@ impl SourceSnapshot {
             None,
         )
         .map_err(|error| self.typed_error(error))?;
-        let compiler = crate::host::bundled_compiler().map_err(|error| self.typed_error(error))?;
-        let key = crate::build_cache::key(action, &self.raw, &disk, name, tests, &compiler)?;
+        let compiler = crate::host::bundled_compiler();
+        let key = crate::build_cache::key(action, &self.raw, &disk, name, tests, compiler)?;
         cache.record(&self.root, key, eligible, || {
             let build = crate::host::typed_with_compiler(
                 disk,
                 name,
                 crate::host::TypedCommand::Build { tests },
-                compiler,
+                compiler.to_vec(),
             )
             .with_context(|| self.entry.display().to_string())
             .map_err(|error| self.typed_error(error))?;

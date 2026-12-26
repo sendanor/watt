@@ -25,7 +25,7 @@ pub(super) fn run(mount: &Mount, grant: Option<&Grant>, args: &[String]) -> Resu
     }
     let revision = mount.disk.revision()?;
     let mut disk = Disk::new(Path::new(""))?;
-    disk.insert("source.wasm", crate::host::bundled_source()?)?;
+    disk.insert("source.wasm", crate::host::bundled_source().to_vec())?;
     disk.insert("input", mount.disk.get(&path)?.to_vec())?;
     disk.insert("question", question.as_bytes().to_vec())?;
     let args = ["explain", "input", range, "question"].map(String::from);

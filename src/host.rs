@@ -325,19 +325,14 @@ pub fn command(
     Ok(status)
 }
 
-// Keep only trusted, immutable bytecode between calls. Each request
-// receives a private copy and a fresh store, including the index passes
-// for single files within one authoring request.
-fn bundled_source() -> Result<Vec<u8>> {
-    static SOURCE: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
-        std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/source.watt")));
-    SOURCE.as_ref().cloned().map_err(anyhow::Error::msg)
+// Cargo assembles only the trusted tools. Each command still gets a fresh
+// store, and the build cache keys the exact bytes of its compiler.
+fn bundled_source() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/source.wasm"))
 }
 
-pub(crate) fn bundled_compiler() -> Result<Vec<u8>> {
-    static SEED: std::sync::LazyLock<Result<Vec<u8>, wat::Error>> =
-        std::sync::LazyLock::new(|| wat::parse_str(include_str!("../bootstrap/compiler.watt")));
-    SEED.as_ref().cloned().map_err(anyhow::Error::msg)
+pub(crate) fn bundled_compiler() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/compiler.wasm"))
 }
 
 pub(crate) fn record_layout(
@@ -363,13 +358,9 @@ fn compiler_record(
     command: &str,
     extra: &[&str],
 ) -> Result<Vec<u8>> {
-    let seed;
     let compiler = match compiler {
         Some(compiler) => compiler,
-        None => {
-            seed = bundled_compiler()?;
-            &seed
-        }
+        None => bundled_compiler(),
     };
     let mut disk = Disk::new(Path::new(""))?;
     disk.insert("input.watt", text.to_vec())?;
@@ -405,7 +396,7 @@ fn located_compiler_error(message: &str) -> crate::source::expand::Located {
 pub fn inspect_source(file: &str, text: &str, strict: bool, style: bool, json: bool) -> Result<u8> {
     let mut disk = Disk::new(Path::new(""))?;
     let path = "source.wasm";
-    disk.insert(path, bundled_source()?)?;
+    disk.insert(path, bundled_source().to_vec())?;
     let name = if crate::disk::valid(file) && !disk.exists(file) && !disk.conflicts(file) {
         file
     } else {
@@ -434,10 +425,10 @@ pub enum TypedCommand {
     Mapped,
 }
 
-// Assemble the trusted compiler source with the seed assembler. Its own
-// source uses only WAT, so the first build needs no prior compiler binary.
+// The trusted compiler uses only WAT; building the CLI needs no prior
+// compiler binary.
 pub fn typed(disk: Disk, source: &str, command: TypedCommand) -> Result<crate::compiler::Build> {
-    typed_with_compiler(disk, source, command, bundled_compiler()?)
+    typed_with_compiler(disk, source, command, bundled_compiler().to_vec())
 }
 
 pub(crate) fn typed_with_compiler(

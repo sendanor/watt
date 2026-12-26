@@ -8,7 +8,7 @@ use std::path::Path;
 
 fn source(args: &[&str], files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     let mut disk = Disk::new(Path::new(""))?;
-    disk.insert("source.wasm", bundled_source()?)?;
+    disk.insert("source.wasm", bundled_source().to_vec())?;
     for (name, bytes) in files {
         disk.insert(name, bytes.to_vec())?;
     }
@@ -55,7 +55,7 @@ pub(super) fn run(mount: &mut Mount, grant: Option<&Grant>, args: &[String]) -> 
         "choose a new output file"
     );
     let mut disk = Disk::new(Path::new(""))?;
-    disk.insert("compiler.wasm", bundled_compiler()?)?;
+    disk.insert("compiler.wasm", bundled_compiler().to_vec())?;
     let mut parts = Vec::new();
     let mut select = |name: &str, pin: &str| -> Result<()> {
         ensure!(!disk.exists(name), "repeated source file");

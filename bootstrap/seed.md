@@ -84,7 +84,7 @@ Run `watt run --shell --disk my-disk shell.wasm --` to read commands from stdin.
 
 ## Typed projects
 
-The CLI builds plain WAT and the bootstrap compiler with the Rust seed. If any reachable source needs [semantic checking](types.md), the CLI assembles the embedded WATT compiler with the seed assembler. It passes the entire source graph to that compiler on a private RAM disk. This preserves semantic signatures through linking. No generated compiler binary or network access is required.
+The CLI builds plain WAT and the bootstrap compiler with the Rust seed. Cargo assembles the bundled WATT compiler and source tool in `build.rs`. If any reachable source needs [semantic checking](types.md), the CLI passes the source graph to the embedded compiler on a private RAM disk. This preserves semantic signatures through linking. The toolchain can be built from source offline.
 
 The RAM disk contains only reachable source files and private build artifacts. The CLI rejects workspace escapes and dependency paths that resolve through symlinks. The host validates the resulting Wasm. When the entry has tests, the CLI reads the guest's case metadata and emits its own suite and report.
 
@@ -92,7 +92,7 @@ The RAM disk contains only reachable source files and private build artifacts. T
 
 [The source tools](source-tools.md) run in the Rust CLI. C0 expands macros and pipelines before linking. Its WAT frontend handles local source imports and inline tests. For semantic types the CLI runs the WATT compiler on a private disk.
 
-The initial build must work from source. The host currently embeds [compiler.watt](compiler.watt) as one WAT-compatible module and assembles it directly. Using source imports in that file would require the host to link its dependencies too. Using semantic types in the initial compiler would require an earlier implementation of their checker.
+The initial build must work from source. [compiler.watt](compiler.watt) remains a self-contained WAT module so the assembler can process it on its own. Using source imports in that file would require dependency linking during the initial build. Using semantic types in the initial compiler would require an earlier implementation of their checker.
 
 ## C0 profile
 
