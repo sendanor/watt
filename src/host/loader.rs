@@ -809,6 +809,9 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let mut args = arguments(memory.data(&caller), argc, argv)?;
     let state = caller.data_mut();
     let mount = state.mount.as_mut().context("missing disk")?;
+    // TODO(QA): Make the per-shell launch budget host-configurable. The 33rd
+    // source-only lint currently traps after 32 valid reports. Report the
+    // attempted launch, active limit and setting without a Wasm backtrace.
     ensure!(mount.launches < 32, "shell launch limit exceeded");
     mount.launches += 1;
     // A standalone source suite may be the first temporary command.
