@@ -214,3 +214,67 @@ fn artifact_bytes(record: &[u8]) -> (&[u8], &[u8]) {
     let size = usize::try_from(u64::from_le_bytes(*length)).unwrap();
     rest.split_at(size)
 }
+
+#[cfg(unix)]
+#[test]
+fn development_launcher_keeps_cache_settings_private_and_can_run_fresh() {
+    let project = Project::new("source-cache-launcher");
+    let cache_home = Project::new("source-cache-launcher-home");
+    project.put(
+        "fake-watt.sh",
+        "#!/bin/sh\nprintf '%s\\n' \"$WATT_BUILD_CACHE_DIR\" \"$WATT_TEST_CACHE_DIR\" \"$1\" \"$2\"\n",
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let fake = project.0.join("fake-watt.sh");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/dev-watt.sh");
+    let invoke = || {
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(&project.0)
+            .arg(&script)
+            .env("WATT", &fake)
+            .env("XDG_CACHE_HOME", &cache_home.0)
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .env_remove("WATT_TEST_CACHE_DIR");
+        cmd
+    };
+    let default = cache_home.0.join("watt-dev");
+    let (fresh, err) = result(
+        invoke()
+            .args(["--fresh", "test", "my source.watt"])
+            .env("WATT_BUILD_CACHE_DIR", "disabled for QA")
+            .env("WATT_TEST_CACHE_DIR", "disabled for QA")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(err.is_empty());
+    assert_eq!(fresh, "\n\ntest\nmy source.watt\n");
+    assert!(!default.exists());
+
+    let (regular, err) = result(
+        invoke().args(["build", "my source.watt"]).output().unwrap(),
+        0,
+    );
+    assert!(err.is_empty());
+    assert_eq!(
+        regular,
+        format!("{0}\n{0}\nbuild\nmy source.watt\n", default.display())
+    );
+    assert_eq!(default.metadata().unwrap().permissions().mode() & 0o077, 0);
+
+    let (override_value, err) = result(
+        invoke()
+            .args(["test", "my source.watt"])
+            .env("WATT_BUILD_CACHE_DIR", &project.0)
+            .env("WATT_TEST_CACHE_DIR", "")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(err.is_empty());
+    assert_eq!(
+        override_value,
+        format!("{}\n\ntest\nmy source.watt\n", project.0.display())
+    );
+}

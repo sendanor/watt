@@ -101,6 +101,31 @@ always run fresh. Source-based tests always execute, including on an
 artifact hit. Coverage, reports and comparisons also run fresh. Failures
 and traps outside expected passing tests are never saved as results.
 
+## Use caches during development
+
+Build the native CLI from the current worktree before using the helper. If
+you build with a separate Cargo target directory, point `WATT` to that
+worktree's current executable.
+
+```sh
+cargo build --locked
+scripts/dev-watt.sh build examples/types/records.watt -o target/records.wasm
+scripts/dev-watt.sh test examples/types/records.watt
+scripts/dev-watt.sh --fresh test examples/types/records.watt
+```
+
+The helper enables caches only for its child process. It defaults to
+`watt-dev` under `XDG_CACHE_HOME` or `$HOME/.cache`. Set `WATT` to use
+another local CLI executable. Explicit `WATT_BUILD_CACHE_DIR` and
+`WATT_TEST_CACHE_DIR` settings take precedence, including empty values
+that disable either cache.
+
+Use `--fresh` before the command to run QA with both caches disabled,
+even when the parent environment sets cache directories. Call the native
+CLI directly with the cache variables unset for fresh repository checks.
+Treat a cached result as an iteration aid and collect fresh results for
+acceptance.
+
 ## Make one change
 
 Choose an unused disk name. This example creates an image in the build directory.
