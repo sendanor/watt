@@ -279,12 +279,18 @@ fn check_interface(bytes: &[u8], interface: &BTreeMap<String, FuncType>) -> Resu
         .context("missing target exports")?
         .collect();
     for (name, expected) in interface {
-        let actual = exports
-            .get(name.as_str())
-            .with_context(|| format!("missing binding target.{name}"))?;
+        let actual = exports.get(name.as_str()).with_context(|| {
+            format!(
+                "missing binding target.{}",
+                crate::output::single_line(name)
+            )
+        })?;
         match actual {
             EntityType::Func(id) if types[*id].unwrap_func() == expected => {}
-            _ => bail!("incompatible binding target.{name}"),
+            _ => bail!(
+                "incompatible binding target.{}",
+                crate::output::single_line(name)
+            ),
         }
     }
     Ok(())
