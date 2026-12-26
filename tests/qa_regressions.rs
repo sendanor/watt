@@ -2746,6 +2746,64 @@ fn comparing_saved_suites_does_not_invent_test_or_contract_changes() {
 }
 
 #[test]
+fn standalone_properties_follow_interface_member_order_until_the_first_trap() {
+    let p = Project::new("property-member-order");
+    p.put(
+        "target.wat",
+        r#"(module
+          (func (export "a") (param i32) (result i32) unreachable)
+          (func (export "z") (param i32) (result i32) unreachable)
+          (func (export "id") (param i32) (result i32) local.get 0))"#,
+    );
+    p.cli(&["build", "target.wat", "-o", "target.wasm"], 0);
+    let member = |name| {
+        format!(
+            "(func ${name} (param i32) (result i32)
+          (property $same (seed 42) (cases 1) (range 7 7) (oracle (local.get 0))))"
+        )
+    };
+    for (first, second) in [("z", "a"), ("a", "z")] {
+        let suite = format!(
+            "(interface $Api\n{}\n{}\n(func $id (param i32) (result i32)))\n\
+             (test-suite $Checks (target $Api) (test $id $manual (args 1) (expect 1)))",
+            member(first),
+            member(second)
+        );
+        p.put("cases.watt", &suite);
+        p.cli(
+            &[
+                "test",
+                "cases.watt",
+                "--emit-wasm",
+                "-o",
+                "cases.wasm",
+                "--report",
+                "cases.json",
+            ],
+            0,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        let cases = report["tests"].as_array().unwrap();
+        assert_eq!(cases.len(), 3);
+        // Explicit cases stay first. A sorted lookup table must not reorder the rest.
+        assert_eq!(cases[0]["id"], "test_id@manual");
+        assert_eq!(cases[1]["id"], format!("test_{first}@same-0"));
+        assert_eq!(cases[2]["id"], format!("test_{second}@same-0"));
+        assert_eq!(cases[1]["span"]["line"], 3);
+        assert_eq!(cases[2]["span"]["line"], 5);
+        let err = p.cli(&["test", "cases.wasm", "--target", "target.wasm"], 2);
+        assert!(
+            err.contains(&format!("trap in test_{first}@same-0:")),
+            "{err}"
+        );
+        assert!(
+            !err.contains(&format!("trap in test_{second}@same-0:")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn comparison_keeps_history_separate_from_the_current_test_grant() {
     let p = Project::new("compare-history-budget");
     let both = r#"(module (func (export "id") (param i32) (result i32)
