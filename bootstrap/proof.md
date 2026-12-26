@@ -17,7 +17,7 @@ spec=examples/proof/identity-spec.watt
 
 Look for `wasm identity proved`. The checker reads the exported function and its signature from the module. It sees a read of parameter 0, the constant zero and i32 addition. At instruction 3 the certificate proposes `add-zero-right` with operand `arg0`. The kernel checks the operation and both operands. Adding zero preserves every bit of an i32, including at the signed limits. The function returns the input and cannot trap.
 
-`prove` proposes evidence and checks it before reporting success. `verify` reconstructs the claim and checks the supplied evidence without searching for a proof. `build --require-verified` checks the exact candidate bytes before writing them. Ordinary builds need no certificate. A successful verified build produces the same module as an ordinary build.
+`prove` proposes evidence and checks it before reporting success. `verify` reconstructs the claim and checks the supplied evidence without searching for a proof. `build --require-verified` checks the exact candidate bytes before writing them. For source inputs, all three commands require the entry to resolve inside the workspace before reading it. Set `--root DIR` to select that workspace. Ordinary builds need no certificate. A successful verified build produces the same module as an ordinary build.
 
 ## Reproduce a failure
 

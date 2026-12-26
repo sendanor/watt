@@ -85,8 +85,8 @@ struct Artifact {
 
 impl Artifact {
     fn load(path: &Path, root: &Path, claims: Option<&Path>) -> Result<Self> {
-        let input = limited(path)?;
         let mut artifact = if binary(path) {
+            let input = limited(path)?;
             Self {
                 code: digest(&input),
                 bytes: input,
@@ -95,8 +95,10 @@ impl Artifact {
                 minimum: None,
             }
         } else {
+            let (entry, root) = compiler::scoped_entry(path, root)?;
+            let input = limited(&entry)?;
             let text = std::str::from_utf8(&input)?;
-            let build = compiler::snapshot(path, root, Some(text))?;
+            let build = compiler::snapshot(&entry, &root, Some(text))?;
             // This representation precedes linking and guard insertion. It is
             // deliberately unavailable for guest-only language extensions.
             let expanded = source::expand::lower(text, true)?;
