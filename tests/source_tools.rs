@@ -1689,3 +1689,69 @@ fn standalone_member_errors_use_original_bytes_and_editor_columns() {
         assert_eq!(p.read("cases.watt"), text.as_bytes());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn raw_query_rejects_an_oversized_fifo_before_eof() {
+    use std::fs::OpenOptions;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const LIMIT: usize = 4 << 20;
+    let p = Project::new("source-limit-fifo");
+    let mut exact = String::from(";; π☀\r\n(module)\n");
+    exact.push_str(&" ".repeat(LIMIT - exact.len()));
+    p.put("exact.wat", &exact);
+    assert_eq!(
+        p.cli(&["query", "exact.wat", "--format", "source"], 0),
+        exact
+    );
+
+    let path = p.0.join("stream.wat");
+    assert!(Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(["query", "stream.wat", "--format", "source"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Bound the open and write too. A reader that exits early may never
+    // connect to the FIFO, or may stop draining it before the last byte.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|mut file| {
+                exact.push(' ');
+                file.write_all(exact.as_bytes())?;
+                Ok(file)
+            });
+        let _ = tx.send(result);
+    });
+    let Ok(Ok(writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("query did not read the extra byte");
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("query waited for EOF after the source limit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source exceeds 4 MiB"));
+}
