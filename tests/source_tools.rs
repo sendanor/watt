@@ -988,6 +988,88 @@ fn typed_import_diagnostics_track_the_entry_edge() {
 }
 
 #[test]
+fn import_path_errors_use_the_source_document_instead_of_the_token() {
+    let p = Project::new("import-path-span");
+    let prefix = ";; 🕊\r\n(module\r\n  (; mö 🌊 ;) ";
+    let suffix = r#"
+        (generic $id (param $T scalar) (func $id (param $T) (result $T) local.get 0))
+        (specialize $id32 $"i\64" i32))"#;
+    let good = format!(r#"{prefix}(import-source "le\61f.watt" "n" (func $n)){suffix}"#);
+    p.put("leaf.watt", r#"(module (func (export "n")))"#);
+    p.put("entry.watt", &good);
+    p.cli(&["check", "entry.watt"], 0);
+    assert_eq!(
+        parse(&p.cli(&["review", "entry.watt"], 0))["dependencies"],
+        json!(["leaf.watt"])
+    );
+    let start = prefix.len();
+    let span = json!({"start": start, "end": start+1, "line": 3, "column": 14});
+    for (path, reason) in [
+        ("", "missing import path"),
+        ("$path", "expected a string"),
+        (r#""\ff.watt""#, "malformed UTF-8 encoding"),
+        (
+            r#""a-much-longer\ff-name.watt""#,
+            "malformed UTF-8 encoding",
+        ),
+    ] {
+        let text = format!("{prefix}(import-source {path}){suffix}");
+        p.put("entry.watt", &text);
+        for command in ["check", "review"] {
+            let err = p.cli(&[command, "entry.watt"], 2);
+            assert!(err.contains("3:14:") && err.contains(reason), "{err}");
+            assert!(!err.contains("<anon>"), "{err}");
+        }
+        let query = parse(&p.cli(&["query", "entry.watt"], 0));
+        let issue = &query["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(issue["span"], span);
+        assert!(issue["message"].as_str().unwrap().contains(reason));
+    }
+
+    let entry = good.replace(r#"le\61f.watt"#, r#"\ff.watt"#);
+    p.put("entry.watt", &entry);
+    let outer =
+        "(module\r\n  (distinct $Age i32)\r\n  (import-source \"entry.watt\" \"id\" (func $id)))";
+    p.put("outer.watt", outer);
+    let query = parse(&p.cli(&["query", "outer.watt"], 0));
+    let issue = &query["diagnostics"][0];
+    assert_eq!(
+        issue["span"]["start"],
+        outer.find("(import-source").unwrap()
+    );
+    assert!(issue["message"]
+        .as_str()
+        .unwrap()
+        .contains("3:14: invalid import-source path"));
+    let uri = format!("file://{}", p.0.join("entry.watt").display());
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":entry,"version":1}}}),
+            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":uri}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}}),
+        ],
+    );
+    assert_eq!(
+        replies[0]["params"]["diagnostics"][0]["range"],
+        json!({
+            "start":{"line":2,"character":14}, "end":{"line":2,"character":15}
+        })
+    );
+    assert_eq!(replies[1]["result"]["diagnostics"][0]["span"], span);
+    assert_eq!(replies[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("entry.watt"), entry.as_bytes());
+    // A lexical escape error still belongs to the offending character.
+    p.put("bad.watt", &entry.replace(r#"\ff"#, r#"\q"#));
+    let err = p.cli(&["check", "bad.watt"], 2);
+    assert!(
+        err.contains("invalid string escape 'q'") && err.contains("3:32"),
+        "{err}"
+    );
+}
+
+#[test]
 fn unsupported_source_import_points_to_its_declaration() {
     let p = Project::new("unsupported-import-member");
     p.put(

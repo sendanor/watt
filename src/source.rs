@@ -199,9 +199,24 @@ impl<'a> Form<'a> {
         })
     }
 
-    fn string(&self) -> Result<String> {
+    fn string(&self) -> std::result::Result<String, wast::Error> {
         let buffer = wast::parser::ParseBuffer::new(self.text)?;
         Ok(wast::parser::parse::<&str>(&buffer)?.to_owned())
+    }
+
+    fn import_path(&self, display: impl Fn(usize) -> Span) -> Result<String> {
+        // The string parser sees just one token. Its offsets must not
+        // be interpreted as positions in the containing document.
+        let invalid = |reason: &str| {
+            expand::Located(self.start, format!("{}: {reason}", display(self.start)))
+        };
+        let path = self
+            .children
+            .get(1)
+            .ok_or_else(|| invalid("missing import path"))?;
+        Ok(path.string().map_err(|error| {
+            invalid(&format!("invalid import-source path: {}", error.message()))
+        })?)
     }
 
     fn type_import(&self, span: Span) -> Result<TypeImport> {
@@ -414,16 +429,24 @@ impl fmt::Display for Typed {
 }
 
 pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
-    collect_dependencies(source, |path, _| path)
+    collect_dependencies(source, |path, _| path, |at| Span::at(source, at, 1))
 }
 
-pub(crate) fn dependency_sites(source: &str) -> Result<(Vec<(String, usize)>, bool)> {
-    collect_dependencies(source, |path, start| (path, start))
+pub(crate) fn dependency_sites(
+    raw: &str,
+    expanded: &expand::Expansion,
+) -> Result<(Vec<(String, usize)>, bool)> {
+    collect_dependencies(
+        &expanded.text,
+        |path, start| (path, start),
+        |at| Span::at(raw, expanded.original(at), 1),
+    )
 }
 
 fn collect_dependencies<T>(
     source: &str,
     import: impl Fn(String, usize) -> T,
+    display: impl Fn(usize) -> Span,
 ) -> Result<(Vec<T>, bool)> {
     let mut paths = Vec::new();
     let mut tests = false;
@@ -438,14 +461,7 @@ fn collect_dependencies<T>(
         .collect::<std::collections::BTreeSet<_>>();
     for field in &module.children {
         if field.head() == "import-source" {
-            paths.push(import(
-                field
-                    .children
-                    .get(1)
-                    .context("missing import path")?
-                    .string()?,
-                field.start,
-            ));
+            paths.push(import(field.import_path(&display)?, field.start));
         }
         let has_tests = |f: &Form<'_>| {
             f.head() == "func" && f.children.iter().any(|item| item.head() == "test")

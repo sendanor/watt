@@ -1032,7 +1032,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                     super::spec::check(&next, file)?;
                 } else {
                     let expanded = expand::lower(&next, true)?;
-                    let (_, tests) = super::dependencies(&expanded.text)?;
+                    let (_, tests) = super::dependency_sites(&next, &expanded)?;
                     let mut scratch = disk.clone();
                     scratch.insert(file, expanded.text.into_bytes())?;
                     host::typed(scratch, file, host::TypedCommand::Build { tests })?;

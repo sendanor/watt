@@ -430,7 +430,7 @@ pub fn isolated(raw: &str) -> Result<()> {
     source::spec::minimum(raw)?;
     let expansion = source::expand::lower(raw, true)?;
     let text = &expansion.text;
-    let (paths, cases) = source::dependencies(text)?;
+    let (paths, cases) = source::dependency_sites(raw, &expansion)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
     let mut linker = Linker {
@@ -550,14 +550,15 @@ fn typed_disk<'a>(
             .with_context(|| name.to_owned())
             .map_err(locate)?;
         let expanded = ready.or(lowered.as_ref()).expect("source is lowered");
-        let (paths, cases) = source::dependency_sites(&expanded.text)
+        let (paths, cases) = source::dependency_sites(&raw, expanded)
             .with_context(|| name.to_owned())
             .map_err(locate)?;
         tests |= file == entry && cases;
+        let positions = source::Positions::new(&raw);
         for (path, start) in paths {
             let edge = ImportSite {
                 importer: name.into(),
-                span: Span::at(&raw, expanded.original(start), 1),
+                span: positions.span(expanded.original(start), 1),
                 // Nested errors appear at the first import in the entry
                 // document. The message identifies the actual failing edge.
                 entry_start: site.as_ref().map_or(start, |parent| parent.entry_start),

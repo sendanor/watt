@@ -222,13 +222,7 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
     for root in &roots {
         for (index, member) in root.children.iter().enumerate() {
             if member.head() == "import-source" {
-                dependencies.push(
-                    member
-                        .children
-                        .get(1)
-                        .context("missing import path")?
-                        .string()?,
-                );
+                dependencies.push(member.import_path(|at| Span::at(text, at, 1))?);
             }
             if member.head() == "benchmark" {
                 workloads.push(serde_json::json!([root.identifier(), member.text]));
