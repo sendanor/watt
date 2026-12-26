@@ -840,3 +840,109 @@ fn saved_suite_checks_effects_only_for_bound_aliases() {
         "{error}"
     );
 }
+
+#[test]
+fn contracts_follow_source_reexports_without_crossing_slots() {
+    let p = Project::new("linked-contract");
+    p.put(
+        "leaf.watt",
+        r#"(module
+        (func $id (export "z") (param $v i32) (result i32)
+          (requires (i32.gt_s (local.get $v) (i32.const 0)))
+          (ensures (i32.eq (local.get $result) (local.get $v)))
+          (local.get $v))
+        (export "a" (func $id)))"#,
+    );
+    p.put(
+        "mid.watt",
+        r#"(module
+        (import-source "leaf.watt" "a" (func $imported (param i32) (result i32)))
+        (export "mid" (func $imported)))"#,
+    );
+    p.put(
+        "entry.watt",
+        r#"(module
+        (import-source "mid.watt" "mid" (func $x (param i32) (result i32)))
+        (export "via" (func 0))
+        (func (export "z") (param i32) (result i32) (local.get 0)))"#,
+    );
+    let suite = |args: &str| {
+        format!(
+            "(interface $Api
+          (func $via (param i32) (result i32))
+          (func $z (param i32) (result i32)))
+        (test-suite $Checks (target $Api)
+          (test $via $guarded {args})
+          (test $z $unrelated (args 0) (expect 0)))"
+        )
+    };
+    let emit = [
+        "test",
+        "entry.watt",
+        "--suite",
+        "suite.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+    ];
+    let run = [
+        "test",
+        "entry.watt",
+        "--suite",
+        "suite.watt",
+        "--report",
+        "cases.json",
+    ];
+    let external = ["test", "suite.watt", "--impl", "entry.watt"];
+    // The local z is independent of the leaf's z, despite the identical spelling.
+    p.put("suite.watt", &suite("(args 5) (expect 5)"));
+    p.cli(&["build", "entry.watt", "-o", "entry.wasm"], 0);
+    p.cli(&run, 0);
+    p.cli(&external, 0);
+    p.cli(&emit, 0);
+    let cases = p.read("cases.json");
+    let bytes = p.read("suite.wasm");
+    let pass = p.cli(&["test", "suite.wasm", "--target", "entry.wasm"], 0);
+    assert!(
+        pass.contains("PASS test_via@guarded") && pass.contains("PASS test_z@unrelated"),
+        "{pass}"
+    );
+    for (args, message) in [
+        (
+            "(args 0) (expect (trap unreachable))",
+            "PRECONDITION_FAILED",
+        ),
+        ("(args 5) (expect 6)", "contradicts postcondition"),
+    ] {
+        p.put("suite.watt", &suite(args));
+        for cmd in [&run[..], &external[..], &emit[..]] {
+            let error = p.cli(cmd, 2);
+            assert!(
+                error.contains(message) && error.contains("test_via@guarded"),
+                "{error}"
+            );
+        }
+        assert_eq!(p.read("cases.json"), cases);
+        assert_eq!(p.read("suite.wasm"), bytes);
+    }
+    for (file, export, call) in [
+        ("leaf.watt", "a", "(call $x (i32.const 5))"),
+        ("mid.watt", "mid", "i32.const 5 call 0"),
+    ] {
+        let caller = format!(
+            r#"(module
+          (import-source "{file}" "{export}" (func $x (param i32) (result i32)))
+          (func (export "probe") (result i32) {call}))"#
+        );
+        let build = ["build", "caller.watt", "-o", "probe.wasm"];
+        p.put("caller.watt", &caller);
+        p.cli(&build, 0);
+        let prior = p.read("probe.wasm");
+        p.put("caller.watt", &caller.replace("const 5", "const 0"));
+        for cmd in [&["check", "caller.watt"][..], &build[..]] {
+            let error = p.cli(cmd, 2);
+            assert!(error.contains("PRECONDITION_FAILED"), "{error}");
+        }
+        assert_eq!(p.read("probe.wasm"), prior);
+    }
+}
