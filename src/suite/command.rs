@@ -164,7 +164,11 @@ impl Options {
             source = None;
             code = None;
             production = if binary(target) {
-                read(target)?
+                let bytes = read(target)?;
+                // A saved target can require coverage even when the suite
+                // does not. Exclude such a pair from the outcome cache.
+                minimum = minimum.max(host::metadata(&bytes)?.minimum);
+                bytes
             } else {
                 let text = read_source(target)?;
                 minimum = minimum.max(spec::minimum(&text)?);

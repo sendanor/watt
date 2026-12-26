@@ -185,7 +185,9 @@ pub fn measure(
     let engine = cache::test_engine()?;
     let suite = load(&engine, bytes)?;
     let meta = metadata(bytes)?;
-    let minimum = minimum.max(meta.minimum);
+    let minimum = minimum
+        .max(meta.minimum)
+        .max(metadata(implementation)?.minimum);
     ensure!(
         minimum.is_none() || instrumented.is_some(),
         "required coverage unavailable: provide source"
