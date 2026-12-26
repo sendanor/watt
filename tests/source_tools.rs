@@ -143,6 +143,60 @@ fn documentation_and_test_edits_are_separate() {
 }
 
 #[test]
+fn documentation_edits_cannot_remove_a_coverage_minimum() {
+    let p = Project::new("coverage-description");
+    let source = r#"(module
+  ;; @coverage lines >= 100%
+  ;; Return the score.
+  (func $score (export "score") (param i32) (result i32)
+    (test $zero (args 0) (expect 17))
+    (if (local.get 0)
+      (then (nop)))
+    (i32.const 17)))
+"#
+    .replace('\n', "\r\n");
+    p.put("score.watt", &source);
+    let report = parse(&p.cli(&["query", "score.watt"], 0));
+    let revision = &report["revision"];
+    let run = || p.cli(&["test", "score.watt"], 1);
+    let before = run();
+    assert!(
+        before.contains("FAIL coverage 2/3 lines, missing [7]"),
+        "{before}"
+    );
+
+    // A previous query exposed the policy as description zero. A saved patch
+    // for the unchanged file must not switch off measurement.
+    let policy = request(
+        revision,
+        "score/doc/description/0",
+        "@coverage lines >= 100%",
+        "Read a number.",
+    );
+    p.put("edit.json", &policy.to_string());
+    for mode in ["--json", "--write"] {
+        p.cli(&["patch", "score.watt", "edit.json", mode], 2);
+        assert_eq!(p.read("score.watt"), source.as_bytes());
+    }
+
+    let prose = request(
+        revision,
+        "score/doc/description/1",
+        "Return the score.",
+        "Read the score.",
+    );
+    p.put("edit.json", &prose.to_string());
+    p.cli(&["patch", "score.watt", "edit.json", "--write"], 0);
+    assert_eq!(
+        p.read("score.watt"),
+        source
+            .replace("Return the score.", "Read the score.")
+            .as_bytes()
+    );
+    assert_eq!(run(), before);
+}
+
+#[test]
 fn docs_check_names_types_and_external_locations() {
     let p = Project::new("tags");
     let bad = DOC.replace("param cents", "param wrong");
