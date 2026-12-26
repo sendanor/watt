@@ -62,7 +62,7 @@ A local `doc --json` report keeps the revision, symbols and documentation of a p
 
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
-- `@param cents Price before doubling.` documents `$cents`. Add an optional type before the name, as in `@param {i32} cents`. An unknown name produces `UNKNOWN_DOC_PARAM` at that name. A mismatched type produces `DOC_PARAM_TYPE`.
+- `@param cents Price before doubling.` documents `$cents`. Add an optional type before the name, as in `@param {i32} cents`. For a quoted name, include the complete identifier, as in `@param {i32} $"net fee" Fee in cents.`. An unknown name produces `UNKNOWN_DOC_PARAM` at that name. A mismatched type produces `DOC_PARAM_TYPE`.
 - `@returns {i32} Twice the price.` checks the result type. Use space-separated types in braces for multiple results. `@return` also works. A mismatch or a return tag on a void function produces `DOC_RETURN_TYPE`.
 - Use `@example`, `@since`, `@deprecated`, `@internal` and `@see` for context. Examples are text. Inline tests are executable.
 - Start a comment line with `TODO`, `FIXME`, `@todo` or `@fixme` to include it in the task report.

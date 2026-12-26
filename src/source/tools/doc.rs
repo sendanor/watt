@@ -74,6 +74,23 @@ fn parameter_key(name: &str) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
+fn parameter_name(value: &str) -> &str {
+    let quoted = value.strip_prefix('$').unwrap_or(value);
+    if quoted.starts_with('"') {
+        let mut end = 0;
+        if wast::lexer::Lexer::new(quoted)
+            .parse(&mut end)
+            .ok()
+            .flatten()
+            .is_some_and(|token| token.kind == TokenKind::String)
+            && quoted[end..].chars().next().is_none_or(char::is_whitespace)
+        {
+            return &value[..value.len() - quoted.len() + end];
+        }
+    }
+    value.split_whitespace().next().unwrap_or("")
+}
+
 pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut Snapshot) {
     let end = tree.tokens.partition_point(|t| t.offset < f.start);
     let mut start = end;
@@ -104,7 +121,7 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
             let mut parameter = None;
             match tag {
                 "@param" => {
-                    let name = value.split_whitespace().next().unwrap_or("");
+                    let name = parameter_name(value);
                     let span = tree.span(pos + line.len() - value.len(), name.len());
                     let id = if sym.params.iter().any(|(param, _)| param == name) {
                         name

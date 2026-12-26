@@ -1253,6 +1253,44 @@
         (br $more)))
     local.get $p)
 
+  ;; Follow WAT escapes while looking for a complete quoted comment tag.
+  ;; The caller restores the source cursor after this bounded lookahead.
+  (func $parameter_quote_end (param $endp i32) (result i32)
+    (local $c i32)
+    (loop $more
+      (if (i32.ge_u (global.get $cursor) (local.get $endp)) (then (return (i32.const 0))))
+      (local.set $c (call $peek))
+      (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+      (if (i32.eq (local.get $c) (i32.const 34)) (then (return (global.get $cursor))))
+      (if (i32.or (i32.lt_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 127)))
+        (then (return (i32.const 0))))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then
+          (local.set $c (if (result i32) (i32.eq (call $peek) (i32.const 117))
+              (then (call $unicode_value (local.get $endp)))
+              (else (call $escape_value (local.get $endp)))))
+          (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const 0))))))
+      (br $more))
+    unreachable)
+
+  ;; A quoted parameter can contain spaces. Keep the existing word
+  ;; boundary for ordinary names and incomplete or malformed tags.
+  (func $parameter_name_end (param $start i32) (param $endp i32) (result i32)
+    (local $quote i32) (local $stop i32) (local $saved i32)
+    (local.set $quote (i32.add (local.get $start) (i32.eq (i32.load8_u (local.get $start)) (i32.const 36))))
+    (if (i32.and (i32.lt_u (local.get $quote) (local.get $endp))
+        (i32.eq (i32.load8_u (local.get $quote)) (i32.const 34)))
+      (then
+        (local.set $saved (global.get $cursor))
+        (global.set $cursor (i32.add (local.get $quote) (i32.const 1)))
+        (local.set $stop (call $parameter_quote_end (local.get $endp)))
+        (global.set $cursor (local.get $saved))
+        (if (local.get $stop)
+          (then
+            (if (i32.or (i32.eq (local.get $stop) (local.get $endp)) (call $whitespace (local.get $stop)))
+              (then (return (local.get $stop))))))))
+    (call $until (local.get $start) (local.get $endp) (i32.const 0)))
+
   ;; Escape HTML delimiters in prose while keeping the rest of each
   ;; UTF-8 run intact. Markdown labels and types are emitted separately.
   (func $prose (param $p i32) (param $end i32) (local $start i32) (local $b i32)
@@ -1528,7 +1566,7 @@
     (if (i32.eqz (global.get $pass)) (then (call $literal (i32.const 5240))))
     (if (local.get $param)
       (then
-        (local.set $name_end (call $until (local.get $value) (local.get $end) (i32.const 0)))
+        (local.set $name_end (call $parameter_name_end (local.get $value) (local.get $end)))
         (global.set $tag_end (local.get $name_end))
         (call $param_tag (local.get $value) (local.get $name_end))
         (local.set $value (call $skip_space (local.get $name_end) (local.get $end))))
@@ -2457,7 +2495,7 @@
         (then
           (call $put (i32.const 55237))
           (local.set $id (local.get $value))
-          (local.set $stop (call $until (local.get $id) (local.get $end) (i32.const 0)))
+          (local.set $stop (call $parameter_name_end (local.get $id) (local.get $end)))
           (if (i32.or (i32.ne (local.get $record) (i32.const 0)) (i32.eq (i32.load8_u (local.get $id)) (i32.const 36)))
             (then
               (call $documented_parameter (local.get $id) (local.get $stop) (i32.ne (local.get $record) (i32.const 0)))
