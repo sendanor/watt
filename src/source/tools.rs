@@ -884,9 +884,9 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         }
         "query" => {
             if format == "source" {
-                for token in &tree.tokens {
-                    print!("{}", token.src(&text));
-                }
+                // The tree already checked the syntax. Write its original
+                // input once instead of locking stdout for every token.
+                print!("{text}");
                 return Ok(0);
             }
             let mut view = tree.analyze(file)?;

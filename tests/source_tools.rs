@@ -19,6 +19,24 @@ fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
 }
 
 #[test]
+fn raw_query_returns_original_bytes_after_parsing() {
+    let p = Project::new("raw-query-bytes");
+    let source = ";; ää\r\n(module (; 🌍\r comment ;) (func i32.unknown)) ;; no final newline";
+    p.put("source.wat", source);
+    let args = ["query", "source.wat", "--format", "source"];
+    assert_eq!(p.cli(&args, 0), source);
+
+    p.put("source.wat", "(module (func");
+    let rejected = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+}
+
+#[test]
 fn round_trip_and_edit_operands() {
     let p = Project::new("operands");
     for source in [
