@@ -44,35 +44,51 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
+// Path::file_name ignores trailing separators and "." components. Keep
+// the distinction between a filename and a path requiring a directory.
+fn terminal_file_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    path.file_name().filter(|name| {
+        path.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    })
+}
+
 // Resolve aliases before creating an output. A dangling symlink may
 // become an alias as soon as another output is written.
 fn destination(path: &Path) -> Result<PathBuf> {
-    let mut path = env::current_dir()?.join(path);
+    let mut current = env::current_dir()?.join(path);
     loop {
-        if path.try_exists()? {
-            return Ok(path.canonicalize()?);
+        if current.try_exists()? {
+            return Ok(current.canonicalize()?);
         }
-        let parent = path.parent().context("missing output directory")?;
-        match fs::read_link(&path) {
-            Ok(target) => path = parent.join(target),
+        let parent = current.parent().context("missing output directory")?;
+        match fs::read_link(&current) {
+            Ok(target) => current = parent.join(target),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(parent
-                    .canonicalize()?
-                    .join(path.file_name().context("missing output name")?));
+                let name = terminal_file_name(&current)
+                    .with_context(|| format!("write {}: expected a file path", path.display()))?;
+                return Ok(parent.canonicalize()?.join(name));
             }
             Err(error) => return Err(error.into()),
         }
     }
 }
 
-// Reject multiply linked destinations before opening them for truncation.
-// Canonicalization alone cannot tell whether two names share an inode.
-fn protect_output(path: &Path) -> Result<()> {
+// Reject unusable destinations before any output is written. Keep the
+// caller's spelling in diagnostics, even if it resolves through a link.
+fn protect_output(path: &Path, resolved: &Path) -> Result<()> {
+    ensure!(
+        terminal_file_name(path).is_some() && !resolved.is_dir(),
+        "write {}: expected a file path",
+        path.display()
+    );
+    // Canonicalization alone cannot tell whether two names share an inode.
     #[cfg(unix)]
-    if path.is_file() {
+    if resolved.is_file() {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            path.metadata()?.nlink() <= 1,
+            resolved.metadata()?.nlink() <= 1,
             "refusing to overwrite input through a hard link"
         );
     }
@@ -401,7 +417,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
             !destinations.contains(&dest),
             "report and suite need different output files"
         );
-        protect_output(&dest)?;
+        protect_output(file, &dest)?;
         for entry in std::iter::once(&path).chain(&target) {
             protect_sources(&dest, &root, entry)?;
         }

@@ -206,6 +206,9 @@ impl Options {
             !build || requested == Scope::Wasm,
             "verified builds require final Wasm evidence"
         );
+        let output = (build || prove)
+            .then(|| output.with_context(|| format!("{command} requires -o")))
+            .transpose()?;
         let artifact = Artifact::load(path, root, self.claims.as_deref())?;
         let mut results = Report::new(&artifact, requested);
         let mut bundle = Bundle {
@@ -284,12 +287,14 @@ impl Options {
         }
         results.accepted = accepted;
         results.emit(report, self.json)?;
-        if prove {
-            let data = serde_json::to_vec_pretty(&bundle)?;
-            ensure!(data.len() <= 1024 * 1024, "certificate exceeds 1 MiB");
-            write(output.context("prove requires -o")?, &data)?;
-        } else if build && accepted {
-            write(output.context("build requires -o")?, &artifact.bytes)?;
+        if let Some(output) = output {
+            if prove {
+                let data = serde_json::to_vec_pretty(&bundle)?;
+                ensure!(data.len() <= 1024 * 1024, "certificate exceeds 1 MiB");
+                write(output, &data)?;
+            } else if accepted {
+                write(output, &artifact.bytes)?;
+            }
         }
         Ok(u8::from(!accepted))
     }

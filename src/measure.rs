@@ -136,7 +136,7 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let mut outputs = BTreeSet::new();
     for file in [&o.output, &o.pprof, &o.report].into_iter().flatten() {
         let dest = destination(file)?;
-        crate::protect_output(&dest)?;
+        crate::protect_output(file, &dest)?;
         for entry in input.iter().chain(&o.target).chain(&o.previous) {
             crate::protect_sources(&dest, &o.root, entry)?;
         }
