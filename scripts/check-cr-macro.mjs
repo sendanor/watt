@@ -153,7 +153,7 @@ try {
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", "wrong.watt", "--json"], undefined, 2), /Invalid i32 pipeline/)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
-    "expand", "duplicate.watt", "--json"], undefined, 2), /unique private macro/)
+    "expand", "duplicate.watt", "--json"], undefined, 2), /duplicate macro/)
   assert.deepEqual(readFileSync(disk), before)
   console.log("Macro locations, private helpers and pipeline stage bindings verified.")
 } finally {
