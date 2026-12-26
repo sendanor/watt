@@ -3100,6 +3100,22 @@ test("private catalog cannot substitute installed bytes or request extra files",
   );
 });
 
+test("test names containing line breaks preserve the Studio verdict", async () => {
+  const owner = "test-verdict-lines";
+  const path = "identity.watt";
+  for (const [revision, expected, verdict] of [[0, 5, "PASS"], [1, 4, "FAIL"]]) {
+    const source = String.raw`(module
+      (func (export "id") (param i32) (result i32)
+        (test $"two\0aFAIL detail" (args 5) (expect ${expected}))
+        local.get 0))`;
+    const saved = await operate(env, owner, "write_source", { path, source, revision }, modules);
+    const result = await operate(env, owner, "test", { path, revision: saved.revision }, modules);
+    assert.equal(result.output, String.raw`${verdict} test_id@two\nFAIL detail`);
+    assert.equal(result.passed, verdict === "PASS");
+    assert.equal(result.revision, saved.revision);
+  }
+});
+
 test("external tests run against source or saved binaries on the current user's disk", async () => {
   const owner = "external";
   const checks = read("examples/agent/checks.watt", "utf8");
