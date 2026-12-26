@@ -280,7 +280,8 @@ impl<'a> Tree<'a> {
                         .filter(|f| f.head() == "type")
                         .enumerate()
                         .find(|(i, f)| {
-                            f.identifier() == id.text || super::index(id.text) == Some(*i)
+                            same_identifier(f.identifier(), id.text)
+                                || super::index(id.text) == Some(*i)
                         })
                         .map(|(_, f)| f)
                 })

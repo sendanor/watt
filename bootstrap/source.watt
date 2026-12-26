@@ -646,6 +646,7 @@
   ;; For an alias lookup only distinct and alias declarations participate.
   (func $type_definition (param $name i32) (param $alias i32) (result i32)
     (local $p i32) (local $head i32) (local $index i32) (local $ordinal i32)
+    (local $matches i32)
     (local.set $index (i32.const -1))
     (if (i32.ne (call $initial (local.get $name)) (i32.const 36))
       (then (local.set $index (call $index (local.get $name)))))
@@ -659,10 +660,12 @@
           (if (local.get $alias)
             (then
               (br_if $skip (i32.eqz (i32.or (call $is (local.get $head) (i32.const 5120))
-                    (call $is (local.get $head) (i32.const 5130))))))
-            (else (br_if $skip (i32.eqz (call $is (local.get $head) (i32.const 5110))))))
-          (if (i32.or (i32.eq (local.get $ordinal) (local.get $index))
-              (call $same_name (call $next (local.get $head)) (local.get $name)))
+                    (call $is (local.get $head) (i32.const 5130)))))
+              (local.set $matches (call $same_name (call $next (local.get $head)) (local.get $name))))
+            (else
+              (br_if $skip (i32.eqz (call $is (local.get $head) (i32.const 5110))))
+              (local.set $matches (call $same_identifier (call $next (local.get $head)) (local.get $name)))))
+          (if (i32.or (i32.eq (local.get $ordinal) (local.get $index)) (local.get $matches))
             (then (return (local.get $p))))
           (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1))))
         (local.set $p (call $after (local.get $p)))
