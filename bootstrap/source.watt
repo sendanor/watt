@@ -3047,7 +3047,7 @@
       (loop $back
         (br_if $line_start (i32.eq (local.get $p) (global.get $input)))
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
-        (br_if $line_start (i32.eq (i32.load8_u (local.get $p)) (i32.const 10)))
+        (br_if $line_start (call $line_end (i32.load8_u (local.get $p))))
         (call $reject (i32.eqz (call $space (i32.load8_u (local.get $p)))) (i32.const 57200))
         (br $back)))
     (local.set $p (call $skip_space (local.get $q) (local.get $end)))
