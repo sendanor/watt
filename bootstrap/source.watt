@@ -667,7 +667,7 @@
             (then
               (br_if $skip (i32.eqz (i32.or (call $is (local.get $head) (i32.const 5120))
                     (call $is (local.get $head) (i32.const 5130)))))
-              (local.set $matches (call $same_name (call $next (local.get $head)) (local.get $name))))
+              (local.set $matches (call $same_identifier (call $next (local.get $head)) (local.get $name))))
             (else
               (if (call $is (local.get $head) (i32.const 5210))
                 (then
@@ -692,7 +692,7 @@
           (if (i32.eq (call $initial (local.get $p)) (i32.const 40))
             (then
               (if (i32.and (call $is (call $next (local.get $p)) (i32.const 5100))
-                  (call $same_name (i32.add (local.get $p) (i32.const 32)) (local.get $name)))
+                  (call $same_identifier (i32.add (local.get $p) (i32.const 32)) (local.get $name)))
                 (then (return (i32.const 1))))))
           (local.set $p (call $after (local.get $p)))
           (br $more))))
@@ -1435,7 +1435,12 @@
         (block $skip
           (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
           (br_if $skip (i32.eqz (call $is (call $next (local.get $p)) (i32.const 5100))))
+          ;; Arity may decode a quoted scalar type. Keep the decoded tag
+          ;; live below the scratch space for that lookup.
+          (local.set $saved (global.get $names))
+          (global.set $names (local.get $scratch))
           (local.set $count (call $arity (local.get $p)))
+          (global.set $names (local.get $saved))
           (local.set $id (i32.add (local.get $p) (i32.const 32)))
           (block $unmatched
             (br_if $unmatched (i32.ne (call $initial (local.get $id)) (i32.const 36)))

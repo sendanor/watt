@@ -211,16 +211,15 @@ impl<'a> Tree<'a> {
         let name = form.identifier();
         form.children.len() == 3
             && !name.is_empty()
-            && !self
-                .root
-                .children
-                .iter()
-                .any(|def| matches!(def.head(), "alias" | "distinct") && def.identifier() == name)
+            && !self.root.children.iter().any(|def| {
+                matches!(def.head(), "alias" | "distinct")
+                    && same_identifier(def.identifier(), name)
+            })
             && !(top.head() == "generic"
                 && top
                     .children
                     .iter()
-                    .any(|def| def.head() == "param" && def.identifier() == name))
+                    .any(|def| def.head() == "param" && same_identifier(def.identifier(), name)))
     }
 
     fn function_declarations(&self) -> impl Iterator<Item = (&Form<'a>, &Form<'a>)> {

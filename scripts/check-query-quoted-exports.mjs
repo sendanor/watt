@@ -68,7 +68,9 @@ const scalarSlots = [
   '  (distinct $"T\\69me" i32)',
   '  (func $a (export "a") (param $"Co\\75nt" i32) (result i32) local.get 1)',
   '  (func $b (export "b") (param $Time i32) (result i32) local.get 1)',
+  '  ;; @param {i32} $"A\\67e" Years.',
   '  (func $c (export "c") (param $"Age" i32) (result i32) local.get 0)',
+  '  ;; @param {i32} $"T\\69mers" Count.',
   '  (func $d (export "d") (param $Timers i32) (result i32) local.get 0))',
   "",
 ].join("\r\n")
