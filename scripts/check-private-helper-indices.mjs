@@ -29,11 +29,22 @@ const valid = [
   '  (table (export "t") 4 funcref)',
   "  (elem (table 0) (i32.const 2) func 0 1))",
 ].join("\r\n")
+// Index 2 is the final ordinary function. A private helper added by
+// expansion occupies index 3, even though its macro is declared first.
+const specialized = [
+  "(module ;; Δ",
+  "  (macro $private (result i32) (i32.const 42))",
+  "  (generic $fn (param $T scalar) (func $fn (result i32) i32.const 5))",
+  "  (specialize $first $fn i32)",
+  '  (func (export "probe") (result i32) call 2)',
+  "  (func $after (result i32) i32.const 11))",
+].join("\r\n")
 const invalid = [
   ["flat.watt", valid.replace("($plus)", "call 2"), "call 2"],
   ["nested.watt", valid.replace("call 0", "call 0x0_3"), "call 0x0_3"],
   ["elem.watt", valid.replace("func 0 1", "func 0 2"), "func 0 2"],
   ["start.watt", "(module (macro $init nop) (start 0))", "start 0"],
+  ["capture.watt", specialized.replace("call 2", "call 3"), "call 3"],
 ]
 const message = /function index cannot select a generated helper/i
 function reject(snapshot, [file, text, match]) {
@@ -61,6 +72,10 @@ try {
   assert.equal(t.get(2)(), 8)
   assert.equal(t.get(3), probe)
   const expanded = JSON.parse(run(["expand", "valid.watt", "--json"]))
+  writeFileSync(join(cwd, "special.watt"), specialized)
+  run(["build", "special.watt", "-o", "special.wasm"])
+  const wasm = new WebAssembly.Module(readFileSync(join(cwd, "special.wasm")))
+  assert.equal(new WebAssembly.Instance(wasm).exports.probe(), 11)
   for (const entry of invalid) {
     const [file, text] = entry
     writeFileSync(join(cwd, file), text)
@@ -68,12 +83,14 @@ try {
     assert.match(run(["build", file, "-o", "valid.wasm"], undefined, 2), message)
     assert.deepEqual(readFileSync(join(cwd, "valid.wasm")), original)
   }
-  run(["disk", "create", "qa.disk", ...modules, "valid.watt", ...invalid.map(([file]) => file)])
+  run(["disk", "create", "qa.disk", ...modules, "valid.watt", "special.watt", ...invalid.map(([file]) => file)])
   const disk = readFileSync(join(cwd, "qa.disk"))
-  const commands = ["expand valid.watt --json", ...invalid.map(([file]) => "query " + file), "exit", ""]
+  const commands = ["expand valid.watt --json", "expand special.watt --json",
+    ...invalid.map(([file]) => "query " + file), "exit", ""]
   const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"], commands.join("\n"))
-  const [report, ...snapshots] = output.trimEnd().split("\n").map(line => JSON.parse(line))
+  const [report, special, ...snapshots] = output.trimEnd().split("\n").map(line => JSON.parse(line))
   assert.deepEqual(report, expanded)
+  assert.ok(special.text.includes('(func (export "probe") (result i32) call 2)'))
   assert.equal(snapshots.length, invalid.length)
   invalid.forEach((entry, i) => reject(snapshots[i], entry))
   assert.deepEqual(readFileSync(join(cwd, "qa.disk")), disk)
