@@ -129,10 +129,31 @@ for (const [name, x, slot] of [
     "    (i32.mul (local.get " + slot + ") (i32.const 3))))",
   ].join("\r\n")
 }
+// Shadowing is resolved by the nearest decoded label. Branching to depth
+// one skips the write, so it cannot be an exact copy of depth zero.
+const branches = [
+  ["shadow", '$"x"', "$x"], ["escape", '$"\\78"', "$x"],
+  ["same", "$x", "$x"], ["inner", "$y", "0"], ["outer", "$y", "1"],
+]
+copies["branches.wat"] = [
+  "(module",
+  ...branches.flatMap(([name, label, target]) => [
+    '  (func $' + name + ' (export "' + name + '") (param $v i32) (result i32)',
+    "    (local $answer i32)",
+    "    (block $x",
+    "      (block " + label + " (br_if " + target + " (local.get $v)))",
+    "      (local.set $answer (i32.const 7)))",
+    "    (local.get $answer))",
+  ]),
+  ")",
+].join("\r\n")
+
 function checkCopies(report) {
-  const groups = report.groups.filter(g => g.unit === "function" && g.kind === "exact")
-  assert.equal(groups.length, 1)
-  assert.deepEqual(groups[0].occurrences.map(o => o.symbol).sort(), ["$local", "$param", "$peer", "$plain"])
+  const members = unit => report.groups.filter(g => g.unit === unit && g.kind === "exact")
+    .map(g => g.occurrences.map(o => o.symbol).sort()).sort((a, b) => a[0].localeCompare(b[0]))
+  const inner = ["$escape", "$inner", "$same", "$shadow"]
+  assert.deepEqual(members("function"), [inner, ["$local", "$param", "$peer", "$plain"]])
+  assert.deepEqual(members("block"), [inner])
 }
 
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
@@ -161,6 +182,12 @@ try {
     for (const [name, value] of expected) assert.equal(exports[name](), value)
   }
 
+  run(["build", "branches.wat", "-o", "branches.wasm"])
+  const probes = new WebAssembly.Instance(new WebAssembly.Module(read("branches.wasm"))).exports
+  for (const [name] of branches) {
+    assert.equal(probes[name](0), 7, name)
+    assert.equal(probes[name](1), name === "outer" ? 0 : 7, name)
+  }
   const before = read("qa.disk")
   const duplicates = ["lint", "--duplicates", ...Object.keys(copies), "--json"]
   for (const prefix of [[], guest]) checkCopies(JSON.parse(utf8.decode(run([...prefix, ...duplicates]))))
