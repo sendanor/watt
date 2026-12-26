@@ -22,8 +22,9 @@ function reviewFindings(reply, sources, secrets) {
     requireValid(Array.isArray(result.findings));
     const lines = new Map();
     for (const [path, text] of sources) {
-        // A terminal newline ends the last physical line.
-        lines.set(path, text.split('\n').length - Number(!text || text.endsWith('\n')));
+        // CRLF is one boundary. A terminal newline ends the last physical line.
+        const trailingBoundary = !text || text.endsWith('\r') || text.endsWith('\n');
+        lines.set(path, text.split(/\r\n|[\r\n]/).length - Number(trailingBoundary));
     }
     const prose = ['scenario', 'impact', 'uncertainty', 'change', 'falsificationTest'];
     for (const finding of result.findings) {

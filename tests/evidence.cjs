@@ -19,6 +19,20 @@ test('accept empty results and references to physical lines in selected modules'
     for (const findings of [[], [issue]]) assert.deepEqual(parse(JSON.stringify({findings})), findings);
 });
 
+test('review evidence counts CR, LF and CRLF as physical line boundaries', () => {
+    for (const [source, endLine] of [
+        [';; UI 🌍\r(module)\r', 2],
+        [';; UI 🌍\r\n(module)\r', 2],
+        [';; UI 🌍\r\n\r(module)', 3],
+        ['\r', 1],
+    ]) {
+        const selected = new Map([...sources, ['a.watt', source]]);
+        const reply = last => JSON.stringify({findings: [{...issue, evidence: [{...a, endLine: last}, b]}]});
+        assert.equal(reviewFindings(reply(endLine), selected, [])[0].evidence[0].endLine, endLine);
+        assert.throws(() => reviewFindings(reply(endLine + 1), selected, []), /Invalid architecture review response/);
+    }
+});
+
 test('reject the entire reply on malformed content, extra authority or escaped credentials', () => {
     for (const reply of ['fake-key', 'null', '[]', '{}', '{"findings":true}', '{"findings":[],"edits":[]}']) reject(reply);
     for (const change of [{scenario: '  '}, {impact: null}, {change: 'fake-key'}, {evidence: {}}, {edit: true}]) {
