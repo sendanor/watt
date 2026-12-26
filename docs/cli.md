@@ -34,13 +34,13 @@ any runtime assertion setting. Cache hits verify the artifact before use.
 
 Use `--no-cache` to compile fresh without reading or writing the cache.
 Use `--verify-cache` to compile fresh and compare against a cached artifact.
-A mismatch fails before replacing the requested output, removes the stale
-entry and saves the corrected artifact when storage is available. If there
-is no usable entry, verification reports a miss and saves the fresh artifact.
+A mismatch fails before replacing the requested output. WATT tries to
+invalidate the stale entry before saving the corrected artifact. If there
+is no usable entry, verification reports a miss and builds a fresh artifact.
 
-If a mismatch cannot be discarded because the cache is entirely read-only,
-clear the cache while WATT is idle before using hits again. Use `--no-cache`
-to continue with fresh runs in the meantime.
+If verification reports a mismatch and a storage error, use `--no-cache`
+for fresh builds. Clear `watt-build-v1` while WATT is idle before allowing
+hits again. Restoring write access alone can leave a stale entry in place.
 
 The reserved `watt-build-v1` subdirectory holds the cache. Use an existing
 absolute path on a trusted local filesystem. Ordinary hits require writable
@@ -72,6 +72,11 @@ host test settings. Changing an expectation or generated input changes
 the suite. Set `WATT_TEST_CACHE_BYTES` to change the default 4 MiB budget.
 Use `--no-cache` to force a fresh run or `--verify-cache` to rerun and
 check a saved pass.
+
+If verification reports `could not discard cached pass`, the fresh test
+failed and the old pass may still be on disk. Use `test --no-cache` until
+you can remove the `watt-test-v1` subdirectory while WATT is idle. Leave
+the parent directory and any separate build cache intact.
 
 The cache accepts suites that import only target functions and targets
 with no imports. Floating-point operations and memory or table growth
