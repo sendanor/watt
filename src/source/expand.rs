@@ -1,9 +1,10 @@
 //! Deterministic source transformations. A macro is lowered to a private
 //! function, giving it a fresh local namespace and Wasm's argument order.
-use super::{module, newline_at, Form, Span};
+use super::{lex, newline_at, tree, Form, Span, TokenKind};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize)]
 pub struct Expansion {
@@ -78,9 +79,11 @@ impl Expansion {
     }
 }
 
-fn fresh(src: &str, index: usize) -> String {
+fn fresh(src: &str, quoted: &BTreeSet<Cow<'_, str>>, index: usize) -> String {
     let mut name = format!("$__watt_{index}");
-    while src.contains(&name) {
+    // Keep the historical raw reservation and also reserve decoded names.
+    // This includes references so an unresolved name cannot capture a helper.
+    while src.contains(&name) || quoted.contains(&name[1..]) {
         name.push('_');
     }
     name
@@ -210,7 +213,13 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         return Ok(result);
     }
     ensure!(src.len() <= 4 << 20, "expansion input too large");
-    let root = module(src)?;
+    let tokens = lex(src)?;
+    let root = tree(src, &tokens, "module")?;
+    let quoted = tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Id && t.src(src).starts_with("$\""))
+        .filter_map(|t| t.id(src).ok())
+        .collect();
     let mut defs = BTreeMap::new();
     let mut changes = vec![];
     let mut helpers = vec![];
@@ -225,7 +234,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                     .all(|n| !matches!(n.head(), "import" | "export" | "test")),
             "expected a private macro"
         );
-        let name = fresh(src, helpers.len());
+        let name = fresh(src, &quoted, helpers.len());
         ensure!(
             defs.insert(id.text, (name.clone(), def)).is_none(),
             Located(id.start, format!("duplicate macro near byte {}", id.start))
@@ -287,7 +296,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
     while let Some(node) = nodes.pop() {
         ensure!(changes.len() < 1024, "expansion limit exceeded");
         if node.head() == "pipeline" {
-            let name = fresh(src, helpers.len());
+            let name = fresh(src, &quoted, helpers.len());
             let site = node.span(src);
             let helper = pipeline(&root, node, &name, fuse)
                 .with_context(|| Located(site.start, format!("{site} near byte {}", site.start)))?;

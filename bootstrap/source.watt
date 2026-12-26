@@ -5157,6 +5157,50 @@
         (i32.or (call $child (local.get $def) (i32.const 4230)) (call $child (local.get $def) (i32.const 4290)))) (i32.const 60670))
     (call $reserve_helper (local.get $def)))
 
+  ;; Compare a quoted identifier body with an ASCII helper name. Reuse
+  ;; the escape readers without allocating space for an arbitrary name.
+  (func $helper_name_matches (param $quote i32) (param $stop i32)
+    (param $name i32) (param $endp i32) (result i32) (local $c i32)
+    (global.set $cursor (i32.add (local.get $quote) (i32.const 1)))
+    (loop $more
+      (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then (return (i32.const 0))))
+      (local.set $c (call $peek))
+      (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
+      (if (i32.eq (local.get $c) (i32.const 34))
+        (then (return (i32.and (i32.eq (local.get $name) (local.get $endp))
+              (i32.eq (global.get $cursor) (local.get $stop))))))
+      (if (i32.eq (local.get $name) (local.get $endp)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then
+          (local.set $c (if (result i32) (i32.eq (call $peek) (i32.const 117))
+              (then (call $unicode_value (local.get $stop)))
+              (else (call $escape_value (local.get $stop)))))))
+      (if (i32.ne (local.get $c) (i32.load8_u (local.get $name))) (then (return (i32.const 0))))
+      (local.set $name (i32.add (local.get $name) (i32.const 1)))
+      (br $more))
+    unreachable)
+
+  ;; Also reserve quoted references that do not resolve in the source.
+  ;; Otherwise a formerly missing function can become a private helper.
+  (func $quoted_helper_collision (result i32)
+    (local $node i32) (local $id i32) (local $saved i32) (local $matches i32)
+    (local.set $node (global.get $output))
+    (local.set $saved (global.get $cursor))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $node) (global.get $free)))
+        (local.set $id (i32.load (local.get $node)))
+        (if (i32.eq (i32.load16_u (local.get $id)) (i32.const 8740))
+          (then
+            (local.set $matches (call $helper_name_matches (i32.add (local.get $id) (i32.const 1))
+                (i32.add (local.get $id) (i32.load offset=4 (local.get $node)))
+                (i32.add (global.get $report_start) (i32.const 1)) (global.get $write_at)))
+            (br_if $done (local.get $matches))))
+        (local.set $node (call $next (local.get $node)))
+        (br $more)))
+    (global.set $cursor (local.get $saved))
+    (local.get $matches))
+
   ;; Match C0's fresh-name rule even for collisions in comments. Temporarily
   ;; use the report prefix as scratch before emitting any expanded text.
   (func $reserve_helper (param $def i32) (local $h i32) (local $p i32) (local $n i32)
@@ -5176,6 +5220,11 @@
             (then (call $put (i32.const 60660)) (br $search)))
           (local.set $p (i32.add (local.get $p) (i32.const 1)))
           (br $search))))
+    ;; A raw substring must contain every prefix, so only check quoted
+    ;; identifiers once the raw search has found a free prefix.
+    (loop $quoted
+      (if (call $quoted_helper_collision)
+        (then (call $put (i32.const 60660)) (br $quoted))))
     (i32.store offset=12 (local.get $h) (i32.sub (global.get $write_at) (local.get $n)))
     (global.set $write_at (global.get $report_start))
     (global.set $helpers (call $next (local.get $h))))
