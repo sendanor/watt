@@ -2665,3 +2665,99 @@ fn duplicate_case_diagnostics_keep_the_decoded_export_on_one_line() {
         assert_eq!(p.read("suite.wasm"), before);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn coverage_rejects_a_changed_transitive_dependency_before_reporting() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let p = Project::new("coverage-dependency-snapshot");
+    p.put(
+        "probe.watt",
+        &r#";; @coverage lines >= 100%
+(module
+  ;; café 🍑
+  (import-source "relay.watt" "switch" (func $use (result i32)))
+  (func (export "probe") (result i32)
+    (test $ok (args) (expect 17))
+    (if (call $use)
+      (then (nop)))
+    (i32.const 17)))
+"#
+        .replace('\n', "\r\n"),
+    );
+    p.put(
+        "relay.watt",
+        r#"(module
+      (import-source "leaf.watt" "condition" (func $cond (result i32)))
+      (export "switch" (func $cond)))"#,
+    );
+    let leaf =
+        |value| format!(r#"(module (func (export "condition") (result i32) i32.const {value}))"#);
+    let suite = "(interface $Api (func $probe (result i32)))\n(test-suite $Tests (target $Api))\n";
+    let args = [
+        "test",
+        "probe.watt",
+        "--suite",
+        "gate.watt",
+        "--report",
+        "out.json",
+    ];
+    let gate = p.0.join("gate.watt");
+    for (before, code, coverage) in [
+        (0, 1, "FAIL coverage 2/3 lines, missing [8]"),
+        (1, 0, "PASS coverage 3/3 lines"),
+    ] {
+        p.put("leaf.watt", &leaf(before));
+        p.put("gate.watt", suite);
+        let log = p.cli(&args, code);
+        assert!(log.contains(coverage), "{log}");
+        let report = p.read("out.json");
+
+        // The extra suite is opened after production linking. Hold it open
+        // while replacing only the leaf, then release the identical suite.
+        fs::remove_file(&gate).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success());
+        p.put("next.watt", &leaf(1 - before));
+        p.put("extra.watt", suite);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .args(args)
+            .current_dir(&p.0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let pipe = gate.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fs::OpenOptions::new().write(true).open(pipe));
+        });
+        let Ok(Ok(mut writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("CLI did not open the extra suite");
+        };
+        fs::rename(p.0.join("extra.watt"), &gate).unwrap();
+        fs::rename(p.0.join("next.watt"), p.0.join("leaf.watt")).unwrap();
+        writer.write_all(suite.as_bytes()).unwrap();
+        drop(writer);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("sources changed between the production and coverage builds"),
+            "{output:?}"
+        );
+        assert_eq!(p.read("out.json"), report);
+    }
+}
