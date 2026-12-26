@@ -27,6 +27,8 @@ fn command(project: &Project, cache: &Path) -> Command {
     cmd.current_dir(&project.0)
         .env("WATT_BUILD_CACHE_DIR", cache)
         .env_remove("WATT_BUILD_CACHE_BYTES")
+        .env_remove("WATT_TEST_CACHE_DIR")
+        .env_remove("WATT_TEST_CACHE_BYTES")
         .stderr(Stdio::piped())
         .stdout(Stdio::piped());
     cmd
@@ -266,7 +268,7 @@ fn cache_controls_keep_other_native_paths_fresh() {
         "build cache: bypass (seed compiler)",
     );
     let test = command(&project, at)
-        .args(["test", "main.watt"])
+        .args(["test", "main.watt", "--coverage"])
         .output()
         .unwrap();
     assert_eq!(
@@ -275,7 +277,9 @@ fn cache_controls_keep_other_native_paths_fresh() {
         "{}",
         String::from_utf8_lossy(&test.stderr)
     );
-    assert!(String::from_utf8_lossy(&test.stdout).contains("PASS"));
+    let stdout = String::from_utf8_lossy(&test.stdout);
+    assert!(stdout.contains("PASS test_probe@stable"), "{stdout}");
+    assert!(stdout.contains("PASS coverage 1/1"), "{stdout}");
     assert!(test.stderr.is_empty());
     assert!(!at.join("watt-build-v1").exists());
 }
@@ -317,6 +321,22 @@ fn build_cache_storage_failures_leave_fresh_builds_available() {
     forged.extend(Sha256::digest(&wrong));
     forged.extend(wrong);
     fs::write(&record, &forged).unwrap();
+    // A readable record with a valid checksum still must not serve a hit
+    // while the cache cannot reliably invalidate it.
+    let writable = fs::metadata(&record).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&record, readonly).unwrap();
+    let output = build(&project, at, "read-only.wasm").output();
+    fs::set_permissions(&record, writable).unwrap();
+    expect(
+        output.unwrap(),
+        0,
+        "build cache: bypass (cache record is read-only)",
+    );
+    assert_eq!(project.read("read-only.wasm"), original);
+    assert_eq!(fs::read(&record).unwrap(), forged);
+
     let err = expect(
         compile().arg("--verify-cache").output().unwrap(),
         2,
