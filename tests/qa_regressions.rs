@@ -2271,3 +2271,43 @@ fn benchmark_extraction_checks_standalone_coverage_before_replacing_the_harness(
         }
     }
 }
+
+#[test]
+fn invalid_prebuilt_verdict_cannot_add_a_result_line() {
+    let p = Project::new("invalid-verdict-lines");
+    fs::write(p.0.join("target.wasm"), wat::parse_str("(module)").unwrap()).unwrap();
+    let printed = r"test_Ä\r\nPASS extra (1)\n\0\t\u{7f}\u{85}\u{2029}Ω";
+    for result in [2, -1, 0, 1] {
+        let suite = wat::parse_str(format!(
+            r#"(module (func (export "test_Ä\0d\0aPASS extra (1)\0a\00\09\7f\c2\85\e2\80\a9Ω")
+                       (result i32) i32.const {result}))"#
+        ))
+        .unwrap();
+        fs::write(p.0.join("suite.wasm"), suite).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["test", "suite.wasm", "--target", "target.wasm"])
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .env_remove("WATT_TEST_CACHE_DIR")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        if result == 0 || result == 1 {
+            let verdict = if result == 1 { "PASS" } else { "FAIL" };
+            assert_eq!(out.status.code(), Some(1 - result), "{err}");
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(
+                out.stdout,
+                format!("{verdict} {printed} ({result})\n").as_bytes()
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(2), "{err}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                err.starts_with(&format!("error: invalid result from {printed}: {result}\n")),
+                "{err}"
+            );
+            assert!(!err.lines().any(|line| line.starts_with("PASS ")), "{err}");
+        }
+    }
+}
