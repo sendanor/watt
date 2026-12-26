@@ -246,6 +246,61 @@ fn standalone_members_bind_by_decoded_name_to_the_saved_target() {
 }
 
 #[test]
+fn benchmark_members_keep_the_same_target_across_wat_spellings() {
+    let p = Project::new("bench-identifiers");
+    let plain = include_str!("../examples/measure/square-bench.watt");
+    let emit = ["bench", "suite.watt", "--emit-wasm", "-o", "bench.wasm"];
+    p.put("suite.watt", plain);
+    p.cli(&emit, 0);
+    let harness = p.read("bench.wasm");
+    for text in [
+        plain.replace("interface $Math", r#"interface $"M\61th""#),
+        plain.replace("target $Math", r#"target $"Ma\74h""#),
+        plain.replace("func $square", r#"func $"s\71uare""#),
+        plain.replace("benchmark $square", r#"benchmark $"squ\61re""#),
+        plain.replace("$square", r#"$"squ\61re""#),
+    ] {
+        p.put("suite.watt", &text);
+        p.cli(&["check", "suite.watt"], 0);
+        p.cli(&emit, 0);
+        assert_eq!(p.read("bench.wasm"), harness);
+    }
+    // Both sides using the same escape used to emit an unbindable harness.
+    p.put(
+        "square.watt",
+        include_str!("../examples/measure/square.watt"),
+    );
+    p.cli(&["build", "square.watt", "-o", "square.wasm"], 0);
+    let log = p.cli(
+        &[
+            "bench",
+            "bench.wasm",
+            "--target",
+            "square.wasm",
+            "--samples",
+            "1",
+            "--json",
+        ],
+        0,
+    );
+    let report: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(report["runtime"][0]["result"], 1764);
+    assert_eq!(report["runtime"][1]["result"], 1849);
+    for text in [
+        plain.replace("target $Math", r#"target $"ma\74h""#),
+        plain.replace("benchmark $square", r#"benchmark $"Squ\61re""#),
+        plain.replace(
+            "(func $square",
+            r#"(func $"squ\61re" (param i32) (result i32)) (func $square"#,
+        ),
+    ] {
+        p.put("suite.watt", &text);
+        p.cli(&emit, 2);
+        assert_eq!(p.read("bench.wasm"), harness);
+    }
+}
+
+#[test]
 fn directive_boundaries_and_instrumentation_namespaces() {
     let p = Project::new("probe-names");
     p.put("profile.wat",r#"(module (func $f (export "main") (export "__watt_hits_51") (result i32) (i32.const 5)))"#);
