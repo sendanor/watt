@@ -418,3 +418,77 @@ fn ambiguous_suite_metadata_cannot_reuse_or_record_a_pass() {
         pass
     );
 }
+
+#[test]
+fn target_only_coverage_minimum_precedes_saved_verdicts() {
+    use wasm_encoder::{CustomSection, Section};
+
+    let p = Project::new("target-policy");
+    let store = Project::new("target-policy-store");
+    wasm(&p, "suite.wasm", SUITE);
+    wasm(&p, "target.wasm", TARGET);
+    let production = p.read("target.wasm");
+    let pass = b"PASS test_zulu (1)\nPASS test_alpha (1)\n";
+    let run = |args: &[&str]| test(&p, &store).args(args).output().unwrap();
+    assert_eq!(expect(run(&[]), 0, "test cache: miss"), pass);
+    let saved = entries(&store);
+    assert_eq!(saved.len(), 1);
+    let reason = "required coverage unavailable: provide source";
+    for minimum in [0, 100] {
+        // The guest's target command keeps this policy, ordinary build does not.
+        let mut target = production.clone();
+        let data = serde_json::to_vec(&serde_json::json!({
+            "effects": {}, "traps": {}, "samples": {}, "minimum": minimum,
+        }))
+        .unwrap();
+        CustomSection {
+            name: "watt.tests.v1".into(),
+            data: data.into(),
+        }
+        .append_to(&mut target);
+        fs::write(p.0.join("target.wasm"), &target).unwrap();
+        let disk = format!("case-{minimum}.disk");
+        p.cli(&["disk", "create", &disk, "suite.wasm", "target.wasm"], 0);
+        let before = p.read(&disk);
+        p.put("report.json", "prior report");
+        for args in [
+            &[][..],
+            &["--verify-cache"],
+            &["--no-cache"],
+            &["--report", "report.json"],
+            &["--disk", &disk],
+        ] {
+            let out = run(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !err.contains("test cache: hit") && !err.contains("test cache: verified"),
+                "{err}"
+            );
+            assert!(expect(out, 2, reason).is_empty());
+            assert_eq!(entries(&store), saved);
+            assert_eq!(p.read("report.json"), b"prior report");
+            assert_eq!(p.read(&disk), before);
+            assert_eq!(p.read("target.wasm"), target);
+        }
+        p.put(
+            "probe.wat",
+            &format!(";; @coverage lines >= {minimum}%\n{TARGET}"),
+        );
+        let log = p.cli(
+            &[
+                "test",
+                "suite.wasm",
+                "--target",
+                "probe.wat",
+                "--report",
+                "source.json",
+            ],
+            0,
+        );
+        assert!(log.contains("PASS coverage"), "{log}");
+        let report: serde_json::Value = serde_json::from_slice(&p.read("source.json")).unwrap();
+        assert_eq!(report["run"]["coverage"]["minimum"], minimum);
+    }
+    fs::write(p.0.join("target.wasm"), production).unwrap();
+    assert_eq!(expect(run(&[]), 0, "test cache: hit"), pass);
+}
