@@ -229,12 +229,18 @@ fn execute_cases(
             import.module() == "target",
             "unsupported suite import module"
         );
-        let actual = target
-            .get_export(name)
-            .with_context(|| format!("missing binding target.{name}"))?;
+        let actual = target.get_export(name).with_context(|| {
+            format!(
+                "missing binding target.{}",
+                crate::output::single_line(name)
+            )
+        })?;
         match (import.ty(), actual) {
             (ExternType::Func(a), ExternType::Func(b)) if FuncType::eq(&a, &b) => {}
-            _ => bail!("incompatible binding target.{name}"),
+            _ => bail!(
+                "incompatible binding target.{}",
+                crate::output::single_line(name)
+            ),
         }
     }
 
@@ -263,7 +269,23 @@ fn execute_cases(
         let tests = Instance::new(&mut store, suite, &bindings)
             .context("suite instantiation failed")
             .map_err(fuel_error)?;
-        let case = tests.get_typed_func::<(), i32>(&mut store, name)?;
+        // Keep the lookup byte-exact. Wasmtime's combined typed lookup
+        // includes the raw export name in its error context.
+        let case = tests
+            .get_func(&mut store, name)
+            .with_context(|| {
+                format!(
+                    "failed to find function export `{}`",
+                    crate::output::single_line(name)
+                )
+            })?
+            .typed::<(), i32>(&store)
+            .with_context(|| {
+                format!(
+                    "failed to convert function `{}` to given type",
+                    crate::output::single_line(name)
+                )
+            })?;
         let actual = case.call(&mut store, ());
         let result = if let Some(expected) = meta.traps.get(name) {
             let kind = suite::expected_trap(expected)?;

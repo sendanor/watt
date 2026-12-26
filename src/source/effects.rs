@@ -1,6 +1,7 @@
 //! Check declared upper bounds against the linked call graph. An indirect
 //! call can reach any function, including imports and recursive cycles.
 use super::contract::{Evaluator, Rules};
+use crate::output::single_line;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
@@ -115,7 +116,7 @@ pub(crate) fn check_linked(bytes: &[u8], limits: &Limits, linked: &LinkedLimits)
     let named = limits.iter().map(|(name, allowed)| -> Result<_> {
         let index = *exports
             .get(name.as_str())
-            .with_context(|| format!("missing binding target.{name}"))?;
+            .with_context(|| format!("missing binding target.{}", single_line(name)))?;
         Ok((index, name, allowed))
     });
     let internal = linked
@@ -134,7 +135,9 @@ pub(crate) fn check_linked(bytes: &[u8], limits: &Limits, linked: &LinkedLimits)
             for effect in &body.direct {
                 ensure!(
                     allowed.contains(effect),
-                    "UNDECLARED_EFFECT {name}: {effect}"
+                    "UNDECLARED_EFFECT {}: {}",
+                    single_line(name),
+                    single_line(effect)
                 );
             }
             if body.indirect && !indirect {
