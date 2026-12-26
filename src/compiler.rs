@@ -987,8 +987,10 @@ impl Linker<'_> {
         for test in source.tests {
             ensure!(
                 test.function >= import_count,
-                "{}: cannot test an imported function",
-                test.span
+                source::expand::Located(
+                    test.span.start,
+                    format!("{}: cannot test an imported function", display(&test.span))
+                )
             );
             let name = exports
                 .iter()
