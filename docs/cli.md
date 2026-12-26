@@ -57,6 +57,7 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 - `disk list` prints one full guest path per line. With `--json` it prints an array of the same strings sorted by path in UTF-8 byte order. A listed path works with `disk cat` and `disk put`.
 - `disk snapshot` returns JSON with a string `revision` and an array `files` of relative path and source text pairs. It includes WAT and WATT source. Keep snapshots private.
 - Exit 0 means success. Exit 1 indicates a negative result such as a formatting difference, failed test or missed coverage limit. Exit 2 indicates incorrect usage, setup or execution failure. WASI returns the command's own status.
+- Use `watt lint --batch --strict --json -- first.watt second.watt` to check several files in one native CLI process. Files run in argument order, even after failures. Each produced report occupies one JSON line. File errors go to stderr, and the highest file exit status becomes the batch status.
 - Pass arguments to a guest after `--`. For example, `watt run --shell --disk my-disk shell.wasm -- --help` prints the guest shell's help.
 
 ## Compare selected files

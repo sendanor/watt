@@ -52,3 +52,11 @@ pub(crate) fn finish(status: anyhow::Result<u8>) -> anyhow::Result<u8> {
         None => status,
     }
 }
+
+pub(crate) fn command_error(error: &anyhow::Error, hint: Option<&str>) -> u8 {
+    eprintln!("error: {error:#}");
+    if let Some(command) = hint {
+        eprintln!("Try 'watt {command} --help' for usage and an example.");
+    }
+    2
+}

@@ -408,8 +408,145 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     Ok(Some(args.remove(i)))
 }
 
+fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) -> Result<()> {
+    if super::spec::is_suite(src)? {
+        super::spec::check(src, file)?;
+    } else if stdin && !path.is_file() {
+        compiler::isolated(&expand::lower(src, true)?.text)?;
+    } else {
+        compiler::snapshot(path, root, Some(src))?;
+    }
+    Ok(())
+}
+
+struct ReportOptions {
+    root: String,
+    format: String,
+    external: Option<String>,
+    lint: bool,
+    strict: bool,
+    style: bool,
+    source_only: bool,
+}
+
+impl ReportOptions {
+    fn run(&self, file: &str) -> Result<u8> {
+        let path = Path::new(file);
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let root = Path::new(&self.root);
+        let json = self.format == "json";
+        if self.source_only {
+            return host::inspect_source(file, &text, self.strict, self.style, json);
+        }
+
+        let tree = Tree::parse(&text)?;
+        if self.style {
+            check_source(path, file, root, &text, false)?;
+            return host::inspect_source(file, &text, self.strict, true, json);
+        }
+
+        let mut view = tree.analyze(file)?;
+        if let Some(external) = &self.external {
+            doc::merge(&mut view, external)?;
+        }
+        // JSON snapshots retain parsed warnings across compiler errors,
+        // as in WATTLE. Text suggestions assume a valid operand stack.
+        let checked = check_source(path, file, root, &text, false);
+        if self.lint && (checked.is_ok() || json) {
+            view.lint(&tree);
+        }
+        if let Err(error) = checked {
+            view.compile_error(&text, &error);
+        }
+        doc::render(&view, &self.format, self.lint)?;
+        Ok(u8::from(
+            view.diagnostics
+                .iter()
+                .any(|d| self.strict || d.code == "INVALID_SOURCE"),
+        ))
+    }
+}
+
+fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Result<u8> {
+    let source_only = flag(&mut args, "--source-only");
+    ensure!(
+        !source_only || !args.iter().any(|arg| arg == "--root"),
+        "source-only checks do not resolve imports"
+    );
+    let root = option(&mut args, "--root")?.unwrap_or_else(|| ".".into());
+    let lint = command == "lint";
+    let style = lint && flag(&mut args, "--style");
+    let strict = flag(&mut args, "--strict");
+    let external = option(&mut args, "--external")?;
+    let format = option(&mut args, "--format")?;
+    let format = if flag(&mut args, "--json") {
+        "json".into()
+    } else {
+        format.unwrap_or_else(|| "markdown".into())
+    };
+    let files = if let Some(files) = batch {
+        ensure!(args.is_empty(), "invalid watt lint batch options");
+        files
+    } else {
+        ensure!(args.len() == 1, "invalid watt {command} arguments");
+        &args
+    };
+    ensure!(
+        !files.is_empty() && files.iter().all(|file| !file.starts_with('-')),
+        "invalid watt {command} arguments"
+    );
+    ensure!(
+        !source_only
+            || (external.is_none()
+                && ((style && matches!(format.as_str(), "markdown" | "json"))
+                    || (!lint && format == "tasks"))),
+        "use --source-only with lint --style or doc --format tasks"
+    );
+    ensure!(
+        !style || (matches!(format.as_str(), "markdown" | "json") && external.is_none()),
+        "style checks use local text or JSON diagnostics"
+    );
+    ensure!(
+        matches!(format.as_str(), "markdown" | "json" | "tasks"),
+        "unknown documentation format"
+    );
+    let options = ReportOptions {
+        root,
+        format,
+        external,
+        lint,
+        strict,
+        style,
+        source_only,
+    };
+    if batch.is_none() {
+        return options.run(&files[0]);
+    }
+
+    // Every file uses a fresh report and guest instance. The host can reuse
+    // validated Wasm code across files without carrying mutable guest state.
+    let mut status = 0;
+    for file in files {
+        let result = options
+            .run(file)
+            .unwrap_or_else(|error| crate::output::command_error(&error, Some("lint")));
+        status = status.max(result);
+    }
+    Ok(status)
+}
+
 // TODO(portability): Reimplement doc, lint, fmt, query, review, patch and expand as WATT commands over a shared source tree. Port the tool ABI and LSP transport to bounded guest handles.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
+    if command == "lint" && args.first().is_some_and(|arg| arg == "--batch") {
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .context("use -- before the lint batch paths")?;
+        let files = args.split_off(separator + 1);
+        args.pop();
+        args.remove(0);
+        return reports(command, args, Some(&files));
+    }
     if command == "lint" && flag(&mut args, "--duplicates") {
         return duplicates::run(args);
     }
@@ -417,29 +554,20 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         ensure!(args.is_empty(), "unexpected session arguments");
         return server::session(command);
     }
-    let source_only = matches!(command, "doc" | "lint") && flag(&mut args, "--source-only");
-    ensure!(
-        !source_only || !args.iter().any(|arg| arg == "--root"),
-        "source-only checks do not resolve imports"
-    );
+    if matches!(command, "doc" | "lint") {
+        return reports(command, args, None);
+    }
     let root = option(&mut args, "--root")?.unwrap_or_else(|| ".".into());
     let root = Path::new(&root);
     let mut format = String::new();
     let mut write = false;
     let mut strict = false;
-    let mut external = None;
     let mut symbol = None;
     let mut select = None;
     let mut disk = None;
     let mut fuse = true;
     let stdin = command == "query" && flag(&mut args, "--stdin");
-    let style = command == "lint" && flag(&mut args, "--style");
     match command {
-        "doc" | "lint" => {
-            strict = flag(&mut args, "--strict");
-            external = option(&mut args, "--external")?;
-            format = option(&mut args, "--format")?.unwrap_or_else(|| "markdown".into());
-        }
         "query" => {
             symbol = option(&mut args, "--symbol")?;
             select = option(&mut args, "--select")?;
@@ -456,8 +584,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         }
         _ => fuse = !flag(&mut args, "--unfused"),
     }
-    if matches!(command, "lint" | "doc" | "expand" | "patch" | "tool") && flag(&mut args, "--json")
-    {
+    if matches!(command, "expand" | "patch" | "tool") && flag(&mut args, "--json") {
         format = "json".into();
     }
     let expected = if matches!(command, "patch" | "tool") {
@@ -486,28 +613,8 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             None => fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
         }
     };
-    if source_only {
-        ensure!(
-            external.is_none()
-                && ((style && matches!(format.as_str(), "markdown" | "json"))
-                    || (command == "doc" && format == "tasks")),
-            "use --source-only with lint --style or doc --format tasks on one file"
-        );
-        return host::inspect_source(file, &text, strict, style, format == "json");
-    }
     let tree = Tree::parse(&text)?;
-    let check = |src: &str| -> Result<()> {
-        if super::spec::is_suite(src)? {
-            super::spec::check(src, file)?;
-        } else {
-            if stdin && !path.is_file() {
-                compiler::isolated(&expand::lower(src, true)?.text)?;
-            } else {
-                compiler::snapshot(path, root, Some(src))?;
-            }
-        }
-        Ok(())
-    };
+    let check = |src: &str| check_source(path, file, root, src, stdin);
     match command {
         "fmt" => {
             let next = tree.formatted();
@@ -553,35 +660,6 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             } else {
                 println!("{}", serde_json::to_string(&view)?);
             }
-        }
-        "doc" | "lint" => {
-            if style {
-                ensure!(
-                    matches!(format.as_str(), "markdown" | "json") && external.is_none(),
-                    "style checks use local text or JSON diagnostics"
-                );
-                check(&text)?;
-                return host::inspect_source(file, &text, strict, true, format == "json");
-            }
-            let mut view = tree.analyze(file)?;
-            if let Some(p) = external {
-                doc::merge(&mut view, &p)?;
-            }
-            // JSON snapshots retain parsed warnings across compiler errors,
-            // as in WATTLE. Text suggestions assume a valid operand stack.
-            let checked = check(&text);
-            if command == "lint" && (checked.is_ok() || format == "json") {
-                view.lint(&tree);
-            }
-            if let Err(error) = checked {
-                view.compile_error(&text, &error);
-            }
-            doc::render(&view, &format, command == "lint")?;
-            return Ok(u8::from(
-                view.diagnostics
-                    .iter()
-                    .any(|d| strict || d.code == "INVALID_SOURCE"),
-            ));
         }
         _ => {
             let view = tree.analyze(file)?;

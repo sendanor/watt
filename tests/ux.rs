@@ -244,3 +244,64 @@ fn cli_output_closed_reader_preserves_negative_results() {
         assert!(output.stderr.is_empty());
     }
 }
+
+#[test]
+fn lint_batch_preserves_single_file_reports_and_status() {
+    let p = Project::new("lint-batch");
+    p.put("first.watt", "(module (func $first (export \"first\")))");
+    p.put("clean.watt", "(module)");
+    p.put(
+        "invalid.watt",
+        "(module (func $invalid (export \"invalid\") (result i32) (f64.const 1)))",
+    );
+    p.put("last file.watt", "(module (func $last (export \"last\")))");
+    for flags in [
+        &["--style", "--source-only", "--strict"][..],
+        &["--style", "--source-only", "--strict", "--json"],
+        &["--style", "--source-only", "--json"],
+        &["--json"],
+    ] {
+        let warnings_fail = flags.contains(&"--strict");
+        let style = flags.contains(&"--style");
+        let cases = [
+            ("first.watt", i32::from(warnings_fail)),
+            ("clean.watt", 0),
+            ("invalid.watt", i32::from(!style || warnings_fail)),
+            ("missing.watt", 2),
+            ("last file.watt", i32::from(warnings_fail)),
+        ];
+        let mut expected = (String::new(), String::new());
+        let mut status = 0;
+        let mut args = vec!["lint", "--batch"];
+        args.extend_from_slice(flags);
+        args.push("--");
+        for (index, (file, code)) in cases.into_iter().enumerate() {
+            let mut single = vec!["lint", file];
+            single.extend_from_slice(flags);
+            let (out, err) = streams(&p, &single, code);
+            expected.0.push_str(&out);
+            expected.1.push_str(&err);
+            status = status.max(code);
+            args.push(file);
+            if matches!(index, 1 | 2 | 4) {
+                assert_eq!(streams(&p, &args, status), expected);
+            }
+        }
+    }
+
+    for args in [
+        &["lint", "--batch", "--"][..],
+        &["lint", "--batch", "clean.watt"],
+        &["lint", "--batch", "--duplicates", "--", "clean.watt"],
+        &[
+            "lint",
+            "--batch",
+            "--strict",
+            "--strict",
+            "--",
+            "clean.watt",
+        ],
+    ] {
+        assert!(streams(&p, args, 2).0.is_empty());
+    }
+}

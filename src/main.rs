@@ -435,12 +435,6 @@ fn main() -> ExitCode {
         .collect::<Result<Vec<_>>>();
     match output::finish(parsed.and_then(cli)) {
         Ok(status) => ExitCode::from(status),
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            if let Some(command) = hint {
-                eprintln!("Try 'watt {command} --help' for usage and an example.");
-            }
-            ExitCode::from(2)
-        }
+        Err(error) => ExitCode::from(output::command_error(&error, hint.as_deref())),
     }
 }

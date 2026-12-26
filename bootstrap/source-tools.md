@@ -96,6 +96,21 @@ The guest reuses its syntax index between files. Declaration names, signatures, 
 
 The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. For a parseable file, `lint FILE --json` keeps the source snapshot and compiler diagnostic on failure in the native CLI, WATTLE and Studio. The compiler generations can report different locations. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 
+### Lint several files from the native CLI
+
+```sh
+watt lint --batch --style --source-only --strict --json -- src/a.watt src/b.watt
+```
+
+Put common lint options before the separator and paths after it. The CLI
+checks every path in argument order, including after a warning, compiler
+rejection or read error. Each file uses the usual lint checks, source
+locations and diagnostic limit. A produced JSON report occupies one line.
+A file that cannot produce a report still emits its usual error on stderr.
+Exit status is the highest individual result. It is 0 for success, 1 for a
+failed check and 2 for an input, usage or execution error. The WATTLE shell
+still runs individual lint commands with its usual stop-on-error behavior.
+
 ## Preview a precise change
 
 ```sh
