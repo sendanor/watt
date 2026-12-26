@@ -517,6 +517,71 @@ fn parameter_hints_preserve_source_and_wasm() {
 }
 
 #[test]
+fn parameter_hints_bind_identifiers_instead_of_export_names() {
+    let p = Project::new("hint-identifier");
+    // Both calls bind the quoted identifier. The anonymous export has
+    // the same display text as the first call but uses different units.
+    let text = r#"(module
+  (func (export "inc") (param $seconds i32) (result i32) (i32.const 77))
+  (func $"inc" (param $metres i32) (result i32) (local.get $metres))
+  (func $probe (export "probe") (result i32)
+    (; 🌍 ;) (i32.add (call $inc (i32.const 3)) (call $"in\63" (i32.const 5)))))"#
+        .replace('\n', "\r\n");
+    p.put("calls.wat", &text);
+    let report = parse(&p.cli(
+        &[
+            "query",
+            "calls.wat",
+            "--symbol",
+            "probe",
+            "--parameter-hints",
+        ],
+        0,
+    ));
+    assert_eq!(report["diagnostics"], json!([]));
+    let hints = report["parameterHints"].as_array().unwrap();
+    assert_eq!(hints.len(), 2);
+    let preview = p.cli(&["fmt", "calls.wat", "--parameter-hints"], 0);
+    p.put("preview.wat", &preview);
+    assert_eq!(
+        p.cli(&["fmt", "preview.wat", "--parameter-hints"], 0),
+        preview
+    );
+    p.cli(&["build", "calls.wat", "-o", "calls.wasm"], 0);
+    p.cli(&["build", "preview.wat", "-o", "preview.wasm"], 0);
+    assert_eq!(p.read("calls.wasm"), p.read("preview.wasm"));
+
+    let doc = json!({"uri":"untitled:calls"});
+    let open = json!({"uri":doc["uri"],"version":1,"languageId":"watt","text":text});
+    let line = text.lines().last().unwrap();
+    let at = |i| json!({"line":4,"character":line[..i].encode_utf16().count()});
+    let range = json!({"start":at(0),"end":at(line.len())});
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":1,"params":{"capabilities":{"textDocument":{"inlayHint":{}}}}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":open}}),
+            json!({"method":"textDocument/inlayHint","id":2,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"shutdown","id":3}),
+            json!({"method":"exit"}),
+        ],
+    );
+    let reply = replies.iter().find(|r| r["id"] == 2).unwrap();
+    let labels = reply["result"].as_array().unwrap();
+    assert_eq!(labels.len(), 2);
+    for (i, operand) in ["(i32.const 3)", "(i32.const 5)"].into_iter().enumerate() {
+        let start = text.find(operand).unwrap();
+        assert_eq!(hints[i]["parameter"], "metres");
+        assert_eq!(hints[i]["start"], start);
+        assert_eq!(hints[i]["end"], start + operand.len());
+        assert!(preview.contains(&format!("(; metres: ;) {operand}")));
+        assert_eq!(labels[i]["label"], "metres:");
+        assert_eq!(labels[i]["position"], at(line.find(operand).unwrap()));
+    }
+}
+
+#[test]
 fn parameter_hints_follow_the_selected_symbol_scope() {
     let p = Project::new("hint-symbol");
     let source = r#"(module
