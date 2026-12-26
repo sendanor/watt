@@ -4208,7 +4208,10 @@
         (global.set $pending-members (call $next (local.get $id)))
         (return)))
     (global.set $standalone (call $next (local.get $p)))
-    (call $require (call $kind (global.get $standalone)) (local.get $suite-form))
+    ;; An interface-only test suite can supply bindings to an entry with
+    ;; inline cases. Check it on its own without requiring runnable cases.
+    (if (i32.or (i32.eqz (global.get $checking)) (global.get $harness))
+      (then (call $require (call $kind (global.get $standalone)) (local.get $suite-form))))
     (call $suite-members (call $next (local.get $id))))
 
   ;; Bind the interface only after its function table becomes available.
@@ -5244,7 +5247,8 @@
     (if (global.get $harness) (then (return (call $emit-bench))))
     (if (global.get $suite)
       (then
-        (if (i32.eqz (i32.or (global.get $cases) (global.get $inline-imports))) (then (call $fail (i32.const 4592))))
+        (if (i32.eqz (i32.or (global.get $checking) (i32.or (global.get $cases) (global.get $inline-imports))))
+          (then (call $fail (i32.const 4592))))
         ;; Extraction resets the section cursors. Keep the production bytes
         ;; and reuse their digest padding for the first bytes of the suite.
         (if (global.get $production)
