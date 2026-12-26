@@ -4412,29 +4412,33 @@ test("field editors resolve selectors once against the original source and rejec
   assert.equal((await snapshot(env.DB, owner)).files["main.wat"], source.replace("const 2", "const 3"));
 });
 
+function lspFrame(value) {
+  const body = JSON.stringify(value);
+  return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
+}
+
+function lspReplies(result) {
+  let wire = Buffer.from(result.output);
+  const replies = [];
+  while (wire.length) {
+    const split = wire.indexOf("\r\n\r\n");
+    assert.ok(split > 0);
+    const n = Number(wire.subarray(0, split).toString().split(": ")[1]);
+    replies.push(JSON.parse(wire.subarray(split + 4, split + 4 + n)));
+    wire = wire.subarray(split + 4 + n);
+  }
+  return replies;
+}
+
 test("lsp replays framed messages without persisting documents", async () => {
   const owner = "lsp-client";
   const requests = JSON.parse(read("tests/lsp.json", "utf8"));
-  const frame = value => {
-    const body = JSON.stringify(value);
-    return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
-  };
+  const frame = lspFrame;
   const cmd = (stdin, revision = 0) => post({ action: "shell", raw: "lsp", revision, stdin }, owner);
   const before = await snapshot(env.DB, owner);
   const result = await cmd(requests.map(frame).join(""));
   assert.equal(result.passed, true, result.error);
-  function parse(result) {
-    let wire = Buffer.from(result.output);
-    const replies = [];
-    while (wire.length) {
-      const split = wire.indexOf("\r\n\r\n");
-      assert.ok(split > 0);
-      const n = Number(wire.subarray(0, split).toString().split(": ")[1]);
-      replies.push(JSON.parse(wire.subarray(split + 4, split + 4 + n)));
-      wire = wire.subarray(split + 4 + n);
-    }
-    return replies;
-  }
+  const parse = lspReplies;
   const replies = parse(result);
   for (const i of [2, 21]) assert.equal(replies[i].params.diagnostics[0].message, "unclosed parenthesis");
   for (const i of [3, 22]) assert.equal(replies[i].error.message, "unclosed parenthesis");
@@ -4598,6 +4602,38 @@ test("lsp replays framed messages without persisting documents", async () => {
   }
   assert.deepEqual(linked[38].result.diagnostics, []);
   assert.deepEqual(await snapshot(env.DB, owner), saved);
+});
+
+test("lsp validates standalone suites and clears repaired diagnostics", async () => {
+  const owner = "lsp-suite-client";
+  const before = await snapshot(env.DB, owner);
+  const uri = "untitled:suite.watt";
+  const suite = `(interface $Fuel (func $reserve (param i32) (result i32)))
+(test-suite $Ledger
+  (target $Fuel)
+  (; 12° 🛶 ;) (test $reserve $later (args 23) (expect 18)))
+`;
+  const requests = [
+    { method: "textDocument/didOpen", params: { textDocument: { uri, version: 1, text: suite } } },
+    { method: "textDocument/didChange", params: {
+      textDocument: { uri, version: 2 },
+      contentChanges: [{ text: suite.replace("expect 18", "expect 18.5") }],
+    } },
+    { method: "textDocument/didChange", params: {
+      textDocument: { uri, version: 3 },
+      contentChanges: [{ text: suite }],
+    } },
+  ];
+  const stdin = requests.map(lspFrame).join("");
+  const result = await post({ action: "shell", raw: "lsp", revision: 0, stdin }, owner);
+  assert.equal(result.passed, true, result.error);
+  const suiteReplies = lspReplies(result);
+  assert.deepEqual(suiteReplies[0].params.diagnostics, []);
+  const [suiteError] = suiteReplies[1].params.diagnostics;
+  assert.equal(suiteError.code, "INVALID_SOURCE");
+  assert.equal(suiteError.range.start.line, 3);
+  assert.deepEqual(suiteReplies[2].params.diagnostics, []);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
 import { hostPolicy, runtimeExports } from "./site/worker/policy.mjs";
