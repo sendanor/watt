@@ -39,6 +39,27 @@ const typedLiteral = source.replaceAll(offset, "offset=472")
 const rawLiteral = typedLiteral.replace(layout, "")
   .replace("(sizeof $Coast)", "i32.const 512")
   .replace("(offsetof $Coast $bores)", "i32.const 472")
+const borrows = `(module
+  (memory (export "memory") 1)
+  (record $R (field $x i32))
+  (global $calls (export "calls") (mut i32) (i32.const 0))
+  (func $offset (param $value i32) (result i32)
+    global.get $calls i32.const 1 i32.add global.set $calls
+    local.get $value)
+  (func (export "dynamic") (param $offset i32) (result i32)
+    (local $saved i32)
+    (value $captured i32
+      (with-object $r $R 64 8 (result i32)
+        (record.get $R $x (object.addr $r (call $offset (local.get $offset))))))
+    (local.set $saved (i32.const 11))
+    (i32.add (local.get $saved) (value.get $captured 0)))
+  (func (export "store") (param $offset i32) (param $value i32)
+    (with-object $r $R 64 8
+      local.get $offset call $offset object.addr $r
+      local.get $value record.set $R $x))
+  (func (export "object.addr") (param $object.addr i32) (result i32)
+    (with-object $r $R 64 8 (result i32)
+      (i32.add (local.get $object.addr) (record.get $R $x (object.at $r 4))))))`
 
 function run(expected, args) {
   const result = spawnSync(watt, args, { cwd: work, env: defaultHostEnv, timeout: 60000 })
@@ -72,11 +93,33 @@ function exercise(bytes) {
   assert.deepEqual(Buffer.from(memory.buffer), before)
 }
 
+function exerciseBorrows(bytes) {
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes))
+  const { memory, calls, dynamic, store } = exports
+  const data = new DataView(memory.buffer)
+  store(0, 20)
+  store(4, 31)
+  assert.equal(data.getInt32(64, true), 20)
+  assert.equal(data.getInt32(68, true), 31)
+  assert.equal(dynamic(0), 31)
+  assert.equal(dynamic(4), 42)
+  assert.equal(exports["object.addr"](9), 40)
+  assert.equal(calls.value, 4)
+  const before = Buffer.from(memory.buffer.slice(0))
+  for (const offset of [-1, 5]) {
+    assert.throws(() => store(offset, 99), WebAssembly.RuntimeError)
+    assert.throws(() => dynamic(offset), WebAssembly.RuntimeError)
+  }
+  assert.equal(calls.value, 8)
+  assert.deepEqual(Buffer.from(memory.buffer), before)
+}
+
 try {
   copyFileSync(compiler, join(work, "compiler.wasm"))
   for (const [name, text] of [["named.watt", source], ["typed.watt", typedLiteral], ["raw.wat", rawLiteral]]) {
     writeFileSync(join(work, name), text)
   }
+  writeFileSync(join(work, "borrows.watt"), borrows)
   for (const route of [[], ["run", "--wasi", "--root", ".", "compiler.wasm", "--"]]) {
     for (const name of ["named.watt", "typed.watt", "raw.wat"]) {
       run(0, [...route, "build", name, "-o", name + ".wasm"])
@@ -85,6 +128,8 @@ try {
     assert.deepEqual(bytes, readFileSync(join(work, "typed.watt.wasm")))
     exercise(bytes)
     exercise(readFileSync(join(work, "raw.wat.wasm")))
+    run(0, [...route, "build", "borrows.watt", "-o", "borrows.wasm"])
+    exerciseBorrows(readFileSync(join(work, "borrows.wasm")))
     for (const [text, diagnostic] of [
       [source.replace(offset, "offset=(offsetof $Coast $absent)"), /UNKNOWN_FIELD/],
       [source.replace(offset, "offset=(offsetof $Absent $bores)"), /near byte/],
