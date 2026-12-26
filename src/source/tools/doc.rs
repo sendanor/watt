@@ -6,28 +6,30 @@ fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str
     let end = raw.len() - if block { 2 } else { 0 };
     let mut offset = t.offset + 2;
     let mut nested = 0usize;
-    raw[2..end].split_inclusive('\n').filter_map(move |line| {
-        let text = line.trim_start().trim_start_matches('*').trim_start();
-        let start = offset + line.len() - text.len();
-        offset += line.len();
-        // A nested example may contain tags belonging to another declaration.
-        if block {
-            let outer = nested == 0;
-            for (i, _) in line.match_indices(['(', ';']) {
-                let tail = &line[i..];
-                if tail.starts_with("(;") {
-                    nested += 1;
-                } else if tail.starts_with(";)") {
-                    nested = nested.saturating_sub(1);
+    raw[2..end]
+        .split_inclusive(['\r', '\n'])
+        .filter_map(move |line| {
+            let text = line.trim_start().trim_start_matches('*').trim_start();
+            let start = offset + line.len() - text.len();
+            offset += line.len();
+            // A nested example may contain tags belonging to another declaration.
+            if block {
+                let outer = nested == 0;
+                for (i, _) in line.match_indices(['(', ';']) {
+                    let tail = &line[i..];
+                    if tail.starts_with("(;") {
+                        nested += 1;
+                    } else if tail.starts_with(";)") {
+                        nested = nested.saturating_sub(1);
+                    }
+                }
+                if !outer || nested != 0 || line.contains("(;") {
+                    return None;
                 }
             }
-            if !outer || nested != 0 || line.contains("(;") {
-                return None;
-            }
-        }
-        let text = text.trim_end();
-        (!text.is_empty()).then_some((start, text))
-    })
+            let text = text.trim_end();
+            (!text.is_empty()).then_some((start, text))
+        })
 }
 
 pub(super) fn tasks(tree: &Tree<'_>, view: &mut Snapshot) {
@@ -62,7 +64,13 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
     while start > 0 {
         let t = &tree.tokens[start - 1];
         match t.kind {
-            TokenKind::Whitespace if t.src(tree.text).matches('\n').count() <= 1 => {}
+            TokenKind::Whitespace
+                if t.src(tree.text)
+                    .match_indices(['\r', '\n'])
+                    .filter(|&(i, _)| crate::source::newline_at(tree.text.as_bytes(), t.offset + i))
+                    .take(2)
+                    .count()
+                    <= 1 => {}
             TokenKind::LineComment | TokenKind::BlockComment => {}
             _ => break,
         }

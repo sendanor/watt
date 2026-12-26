@@ -1485,7 +1485,7 @@
         (block $line_end
           (loop $more
             (br_if $line_end (i32.ge_u (local.get $p) (local.get $end)))
-            (br_if $line_end (i32.eq (i32.load8_u (local.get $p)) (i32.const 10)))
+            (br_if $line_end (call $line_end (i32.load8_u (local.get $p))))
             (if (local.get $block)
               (then
                 (local.set $pair (i32.load16_u (local.get $p)))
@@ -1517,6 +1517,11 @@
             (if (i32.lt_u (local.get $start) (local.get $last))
               (then (call $doc_line (local.get $start) (local.get $last))))))
         (global.set $row (i32.add (global.get $row) (i32.const 1)))
+        ;; Skip both bytes of CRLF without adding another documentation row.
+        (if (i32.lt_u (i32.add (local.get $p) (i32.const 1)) (local.get $end))
+          (then
+            (if (i32.eq (i32.load16_u (local.get $p)) (i32.const 0x0a0d))
+              (then (local.set $p (i32.add (local.get $p) (i32.const 1)))))))
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br $rows))))
 
