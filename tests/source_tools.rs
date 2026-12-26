@@ -1072,18 +1072,35 @@ fn lsp_uses_open_typed_dependencies_until_close() {
     let library = include_str!("../examples/types/interfaces.watt");
     p.put("src/link.watt", entry);
     p.put("src/interfaces.watt", "(module)");
+    p.put("src/sub/marker", "");
     let root = format!("file://{}/src", p.0.canonicalize().unwrap().display());
     let main = format!("{root}/link.watt");
     let dependency = format!("{root}/interf%61ces.watt");
+    let parent = format!("{root}/sub/../interfaces.watt");
+    let encoded = format!("{root}/sub/%2E%2E/interfaces.watt");
     let open = |uri: &str, text: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}});
+    let close =
+        |uri: &str| json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}});
+    let query = |id| json!({"method":"watt/query","id":id,"params":{"textDocument":{"uri":main}}});
     let replies = lsp(
         &p,
         vec![
             open(&dependency, library),
             open(&main, entry),
-            json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":dependency}}}),
-            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":main}}}),
-            json!({"method":"shutdown","id":2}),
+            close(&dependency),
+            query(1),
+            open(&parent, library),
+            query(2),
+            open(&encoded, library),
+            query(3),
+            open(&dependency, library),
+            query(4),
+            close(&dependency),
+            close(&parent),
+            query(5),
+            close(&encoded),
+            query(6),
+            json!({"method":"shutdown","id":7}),
             json!({"method":"exit"}),
         ],
     );
@@ -1092,10 +1109,25 @@ fn lsp_uses_open_typed_dependencies_until_close() {
         json!([]),
         "{replies:?}"
     );
-    assert_eq!(
-        replies[3]["result"]["diagnostics"][0]["code"],
-        "INVALID_SOURCE"
-    );
+    for (id, valid) in [
+        (1, false),
+        (2, true),
+        (3, false),
+        (4, true),
+        (5, true),
+        (6, false),
+    ] {
+        let response = replies
+            .iter()
+            .find(|response| response["id"] == id)
+            .unwrap();
+        let diagnostics = response["result"]["diagnostics"].as_array().unwrap();
+        if valid {
+            assert!(diagnostics.is_empty(), "{response}");
+        } else {
+            assert_eq!(diagnostics[0]["code"], "INVALID_SOURCE", "{response}");
+        }
+    }
     assert_eq!(p.read("src/interfaces.watt"), b"(module)");
 }
 

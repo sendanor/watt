@@ -80,6 +80,38 @@ fn workspace_file(path: &Path) -> Result<Option<PathBuf>> {
         .filter(|resolved| resolved.starts_with(&root) && resolved.is_file()))
 }
 
+fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> {
+    let mut buffers = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    for (uri, (_, text)) in documents {
+        let Some(path) = uri
+            .strip_prefix("file://")
+            .and_then(|name| local_path(name).ok())
+        else {
+            continue;
+        };
+        if path.components().any(|part| part == Component::ParentDir) {
+            if let Some(resolved) = workspace_file(&path)? {
+                aliases
+                    .entry(resolved)
+                    .and_modify(|text| *text = None)
+                    .or_insert(Some(text.as_str()));
+            }
+        } else {
+            buffers.insert(path, text.as_str());
+        }
+    }
+
+    // Keep an exact binding when one exists. If several otherwise unused
+    // aliases name the same file, leave its saved contents authoritative.
+    for (path, text) in aliases {
+        if let Some(text) = text {
+            buffers.entry(path).or_insert(text);
+        }
+    }
+    Ok(buffers)
+}
+
 // Stdio sessions never follow arbitrary file URIs. An existing file under
 // the workspace uses the regular linker. Untitled buffers stay isolated.
 fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
@@ -89,15 +121,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
     }
     if let Some(name) = uri.strip_prefix("file://") {
         if let Some(path) = workspace_file(&local_path(name)?)? {
-            // Decode other URIs without probing the filesystem. Only the
-            // linker's canonical dependency paths can select a replacement.
-            let buffers = documents
-                .iter()
-                .filter_map(|(uri, (_, text))| {
-                    let path = local_path(uri.strip_prefix("file://")?).ok()?;
-                    Some((path, text.as_str()))
-                })
-                .collect();
+            let buffers = dependency_buffers(documents)?;
             compiler::editor_snapshot(&path, Path::new("."), Some(text), Some(&buffers)).map_err(
                 |error| {
                     if let Some(detail) = error.downcast_ref::<compiler::EditorImport>() {
