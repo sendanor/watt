@@ -2368,3 +2368,52 @@ fn suite_binding_diagnostics_keep_import_names_on_one_line() {
         }
     }
 }
+
+#[test]
+fn effect_diagnostics_render_names_without_changing_their_bindings() {
+    let p = Project::new("suite-effect-lines");
+    let name = r"unit\0aPASS extra (1)\0d\e2\80\a8Å";
+    let printed = r"unit\nPASS extra (1)\r\u{2028}Å";
+    p.put(
+        "checks.watt",
+        &format!(
+            r#"(interface $Api (func $"{name}" (param i32) (result i32) (effects)))
+            (test-suite $Checks (target $Api) (test $"{name}" (args 0) (expect 0)))"#
+        ),
+    );
+    p.cli(
+        &["test", "checks.watt", "--emit-wasm", "-o", "checks.wasm"],
+        0,
+    );
+    let args = ["test", "checks.wasm", "--target", "target.wasm"];
+    let put =
+        |text: &str| fs::write(p.0.join("target.wasm"), wat::parse_str(text).unwrap()).unwrap();
+    put("(module)");
+    let error = p.cli(&args, 2);
+    assert!(
+        error.starts_with(&format!("error: missing binding target.{printed}\n")),
+        "{error}"
+    );
+    for (prefix, body, effect) in [
+        ("(memory 1)", "i32.load", "memory.read"),
+        (
+            r#"(import "env\0aFAIL extra" "op\0dÅ" (func $op (param i32) (result i32)))"#,
+            "call $op",
+            r"host.env\nFAIL extra.op\rÅ",
+        ),
+        ("", "", ""),
+    ] {
+        put(&format!(
+            r#"(module {prefix} (func (export "{name}") (param i32) (result i32) local.get 0 {body}))"#
+        ));
+        if effect.is_empty() {
+            assert_eq!(p.cli(&args, 0), format!("PASS test_{printed} (1)\n"));
+        } else {
+            let error = p.cli(&args, 2);
+            assert!(
+                error.starts_with(&format!("error: UNDECLARED_EFFECT {printed}: {effect}\n")),
+                "{error}"
+            );
+        }
+    }
+}
