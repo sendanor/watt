@@ -77,7 +77,20 @@ Fields use natural alignment and little-endian storage. The largest field determ
 
 Use `offset=(offsetof $Person $salary)` in a full-width scalar memory instruction whose representation matches the field. For example, `i64.load offset=(offsetof $Person $salary) align=1` encodes the same instruction as `i64.load offset=8 align=1`. The named offset uses the instruction's memory immediate, so out-of-bounds and unaligned accesses keep their ordinary Wasm behavior. It works in flat and folded code. Named stores require a writable field. Narrow loads and stores still accept numeric offsets.
 
-The named offset describes the declared layout. Use a layout that accounts for every byte before the field when binding an external format. Sparse field positions and explicit record sizes require a separate layout declaration feature. Only functions that use `object.addr` need a borrow scratch local. A record declaration and a named memory immediate leave function locals unchanged.
+Only functions that use `object.addr` need a borrow scratch local. A record declaration and a named memory immediate leave function locals unchanged.
+
+### Fixed external records
+
+Put a size before the fields and give each field an explicit byte offset when a file format or ABI defines their positions.
+
+```watt
+(record $Coast (size 512)
+  (field $bores i64 offset=472))
+```
+
+Declare fields in ascending offset order. Gaps and trailing padding are allowed. Each field must start at its natural alignment, stay within the record size and occupy bytes distinct from every other field. The declared size must be divisible by the largest field alignment. A read-only field uses `(field $bores (readonly i64) offset=472)`.
+
+`sizeof $Coast`, `alignof $Coast` and `offsetof $Coast $bores` give 512, 8 and 472. A borrow uses the entire declared size for its bounds check. `i64.load offset=(offsetof $Coast $bores)` uses the ordinary Wasm memory immediate. The declaration reserves no memory and initializes no bytes.
 
 ```watt
 (with-object $people $Person 64 32 (result i32)

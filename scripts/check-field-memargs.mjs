@@ -26,6 +26,7 @@ const source = `(module
   (memory (export "memory") 1)
   ${layout}
   (func (export "size") (result i32) (sizeof $Coast))
+  (func (export "alignment") (result i32) (alignof $Coast))
   (func (export "offset") (result i32) (offsetof $Coast $bores))
   (func (export "read") (param $site i32) (result i64)
     (i64.load ${offset} (local.get $site)))
@@ -36,8 +37,17 @@ const source = `(module
   (func (export "write_unaligned") (param $site i32) (param $value i64)
     (i64.store ${offset} align=1 (local.get $site) (local.get $value))))`
 const typedLiteral = source.replaceAll(offset, "offset=472")
+const explicitLayout = "(record $Coast (size 512) (field $bores i64 offset=472))"
+const explicit = source.replace(layout, explicitLayout)
+const fixedBorrow = `(module
+  (memory (export "memory") 1)
+  ${explicitLayout}
+  (func (export "read") (param $offset i32) (result i64)
+    (with-object $coast $Coast 0 1024 (result i64)
+      (record.get $Coast $bores (object.addr $coast (local.get $offset))))))`
 const rawLiteral = typedLiteral.replace(layout, "")
   .replace("(sizeof $Coast)", "i32.const 512")
+  .replace("(alignof $Coast)", "i32.const 8")
   .replace("(offsetof $Coast $bores)", "i32.const 472")
 const borrows = `(module
   (memory (export "memory") 1)
@@ -76,6 +86,7 @@ function exercise(bytes) {
   const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes))
   const { memory, read, write, read_unaligned, write_unaligned } = exports
   assert.equal(exports.size(), 512)
+  assert.equal(exports.alignment(), 8)
   assert.equal(exports.offset(), 472)
   const data = new DataView(memory.buffer)
   const value = 0x0807060504030201n
@@ -116,20 +127,39 @@ function exerciseBorrows(bytes) {
 
 try {
   copyFileSync(compiler, join(work, "compiler.wasm"))
-  for (const [name, text] of [["named.watt", source], ["typed.watt", typedLiteral], ["raw.wat", rawLiteral]]) {
+  const inputs = [
+    ["named.watt", source], ["typed.watt", typedLiteral],
+    ["explicit.watt", explicit], ["raw.wat", rawLiteral],
+  ]
+  for (const [name, text] of inputs) {
     writeFileSync(join(work, name), text)
   }
   writeFileSync(join(work, "borrows.watt"), borrows)
+  writeFileSync(join(work, "fixed-borrow.watt"), fixedBorrow)
   for (const route of [[], ["run", "--wasi", "--root", ".", "compiler.wasm", "--"]]) {
-    for (const name of ["named.watt", "typed.watt", "raw.wat"]) {
+    for (const [name] of inputs) {
       run(0, [...route, "build", name, "-o", name + ".wasm"])
     }
     const bytes = readFileSync(join(work, "named.watt.wasm"))
     assert.deepEqual(bytes, readFileSync(join(work, "typed.watt.wasm")))
+    assert.deepEqual(bytes, readFileSync(join(work, "explicit.watt.wasm")))
+    const raw = readFileSync(join(work, "raw.wat.wasm"))
+    if (route.length) assert.deepEqual(bytes, raw)
     exercise(bytes)
-    exercise(readFileSync(join(work, "raw.wat.wasm")))
+    exercise(raw)
     run(0, [...route, "build", "borrows.watt", "-o", "borrows.wasm"])
     exerciseBorrows(readFileSync(join(work, "borrows.wasm")))
+    run(0, [...route, "build", "fixed-borrow.watt", "-o", "fixed-borrow.wasm"])
+    const fixedModule = new WebAssembly.Module(readFileSync(join(work, "fixed-borrow.wasm")))
+    const { memory, read } = new WebAssembly.Instance(fixedModule).exports
+    const data = new DataView(memory.buffer)
+    data.setBigInt64(472, 11n, true)
+    data.setBigInt64(984, 22n, true)
+    assert.equal(read(0), 11n)
+    assert.equal(read(512), 22n)
+    for (const address of [-1, 513]) {
+      assert.throws(() => read(address), WebAssembly.RuntimeError)
+    }
     for (const [text, diagnostic] of [
       [source.replace(offset, "offset=(offsetof $Coast $absent)"), /UNKNOWN_FIELD/],
       [source.replace(offset, "offset=(offsetof $Absent $bores)"), /near byte/],

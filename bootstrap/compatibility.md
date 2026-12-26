@@ -96,6 +96,8 @@ The CLI and C3 share the [MVP 4 checker](types.md). It checks semantic types and
 
 The [field memory immediate](types.md#access-a-record) uses the declared record layout. The compatibility check compares full modules with the same record declaration and literal offsets, then tests aligned and unaligned accesses and memory32 address overflow. Raw WAT keeps its numeric memory immediates.
 
+A [fixed external record](types.md#fixed-external-records) declares its size and field offsets explicitly. The same check compares a sparse 512-byte record with an equivalent natural layout and rejects invalid placement before emission.
+
 The compatibility script compares typed suites, executes both builds under Node and checks memory bytes, offsets, traps, specialization reuse and immutable values. C3 must diagnose each [invalid typed input](../tests/types-invalid.txt) without replacing the existing output. CLI tests check the same failures and compare an erased identity function with its plain WAT equivalent byte for byte.
 
 ## Local bindings

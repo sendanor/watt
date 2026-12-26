@@ -176,7 +176,7 @@ A user ID and a file ID can both fit in an `i32`. Declare them as distinct types
 
 Save this as `ids.watt` and run `target/debug/watt check ids.watt`. Change the local's type to `$FileId` and check again. The call now fails with `TYPE_MISMATCH`. Both types still compile to plain `i32`.
 
-Try `target/debug/watt test examples/types/records.watt` for a memory example. The [types and memory guide](bootstrap/types.md) covers interfaces, generics, record layouts and immutable values.
+Try `target/debug/watt test examples/types/records.watt` for a memory example. The [types and memory guide](bootstrap/types.md) covers interfaces, generics, natural and fixed record layouts, and immutable values.
 
 ## Reuse a test suite
 

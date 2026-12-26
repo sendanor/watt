@@ -1446,6 +1446,13 @@
   (data (i32.const 6500) "ADDRESS_OVERFLOW: \00")
   (data (i32.const 6540) "INVALID_LIFETIME: \00")
   (data (i32.const 6580) "UNKNOWN_FIELD: \00")
+  ;; Fixed-layout vocabulary and diagnostics each have their own slot.
+  (data (i32.const 37300) "size\00")
+  (data (i32.const 37332) "RECORD_LAYOUT: \00")
+  (data (i32.const 37364) "RECORD_OFFSET: \00")
+  (data (i32.const 37396) "RECORD_OVERLAP: \00")
+  (data (i32.const 37428) "RECORD_ALIGNMENT: \00")
+  (data (i32.const 37460) "RECORD_SIZE: \00")
 
   ;; Prefix a failed source check with a semantic diagnostic.
   (func $check (param $ok i32) (param $error i32) (param $t i32)
@@ -1498,6 +1505,8 @@
   ;; Look up a named field among direct members.
   (func $member (param $def i32) (param $name i32) (result i32) (local $f i32)
     (local.set $f (call $members (local.get $def)))
+    (if (call $form (local.get $f) (i32.const 37300))
+      (then (local.set $f (call $next (local.get $f)))))
     (loop $more
       (if (i32.eqz (call $kind (local.get $f))) (then (return (i32.const 0))))
       (if (call $matches (call $first (local.get $f)) (local.get $name)) (then (return (local.get $f))))
@@ -1508,14 +1517,35 @@
   ;; Read the declared type after any field modifiers.
   (func $field-type (param $f i32) (result i32) (local $p i32)
     (local.set $p (call $members (local.get $f)))
-    (call $finish (call $next (local.get $p)))
     (if (call $readonly (local.get $f)) (then (local.set $p (call $one (local.get $p)))))
     (call $type (local.get $p)))
+
+  ;; Check the ordered field range before computing any end in memory32.
+  (func $explicit-offset (param $arg i32) (param $previous-end i32)
+    (param $width i32) (param $total i32) (result i32) (local $offset i32)
+    (call $check (i32.and (i32.eq (call $kind (local.get $arg)) (i32.const 1))
+        (i32.and (i32.ge_u (call $size (local.get $arg)) (i32.const 8))
+          (call $equal (i32.load (local.get $arg)) (i32.const 5360) (i32.const 7))))
+      (i32.const 37364) (local.get $arg))
+    (local.set $offset (call $attribute (local.get $arg) (i32.const 7)))
+    (call $check (i32.ge_u (local.get $offset) (local.get $previous-end)) (i32.const 37396) (local.get $arg))
+    (call $check (i32.eqz (i32.and (local.get $offset) (i32.sub (local.get $width) (i32.const 1))))
+      (i32.const 37428) (local.get $arg))
+    (call $check (i64.le_u (i64.add (i64.extend_i32_u (local.get $offset)) (i64.extend_i32_u (local.get $width)))
+        (i64.extend_i32_u (local.get $total))) (i32.const 37460) (local.get $arg))
+    local.get $offset)
 
   ;; Record fields cache their byte offset in the unused list length.
   (func $layout (param $d i32) (param $t i32) (local $f i32) (local $size i32)
     (local $align i32) (local $w i32) (local $method i32)
+    (local $declared i32) (local $total i32) (local $arg i32)
     (local.set $f (call $members (local.get $t)))
+    (if (call $form (local.get $f) (i32.const 37300))
+      (then
+        (call $check (call $form (local.get $t) (i32.const 6040)) (i32.const 37332) (local.get $f))
+        (local.set $declared (call $one (local.get $f)))
+        (local.set $total (call $nat (local.get $declared)))
+        (local.set $f (call $next (local.get $f)))))
     (call $require (call $kind (local.get $f)) (local.get $t))
     (local.set $method (call $form (local.get $f) (i32.const 5020)))
     (if (local.get $method)
@@ -1529,14 +1559,25 @@
           (call $finish (call $parse-signature (call $members (local.get $f)) (i32.const 7600000))))
         (else
           (call $require (call $form (local.get $f) (i32.const 6060)) (local.get $f))
+          (local.set $arg (call $next (call $members (local.get $f))))
+          (if (i32.eqz (local.get $declared)) (then (call $finish (local.get $arg))))
           (local.set $w (call $width (call $field-type (local.get $f))))
           (local.set $align (select (local.get $w) (local.get $align) (i32.gt_u (local.get $w) (local.get $align))))
-          (local.set $size (call $aligned (local.get $size) (local.get $w)))
+          (if (local.get $declared)
+            (then
+              (local.set $size (call $explicit-offset (local.get $arg) (local.get $size) (local.get $w) (local.get $total)))
+              (call $finish (call $next (local.get $arg))))
+            (else (local.set $size (call $aligned (local.get $size) (local.get $w)))))
           (i32.store offset=4 (local.get $f) (local.get $size))
           (local.set $size (i32.add (local.get $size) (local.get $w)))))
       (local.set $f (call $next (local.get $f)))
       (br_if $fields (call $kind (local.get $f))))
-    (i32.store offset=12 (local.get $d) (call $aligned (local.get $size) (local.get $align)))
+    (if (local.get $declared)
+      (then
+        (call $check (i32.eqz (i32.and (local.get $total) (i32.sub (local.get $align) (i32.const 1))))
+          (i32.const 37428) (local.get $declared)))
+      (else (local.set $total (call $aligned (local.get $size) (local.get $align)))))
+    (i32.store offset=12 (local.get $d) (local.get $total))
     (i32.store offset=16 (local.get $d) (local.get $align)))
 
   ;; Require a known record type before accessing its layout.
