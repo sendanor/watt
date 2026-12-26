@@ -404,13 +404,14 @@ fn prepare_snapshot(
             })
         }
     };
+    let coverage_revision = linker.coverage_revision.map(|hash| hash.finalize().into());
     Ok((
         SourceSnapshot {
             entry,
             root,
             raw,
             expansion,
-            coverage_revision: linker.coverage_revision.map(|hash| hash.finalize().into()),
+            coverage_revision,
         },
         seed,
     ))
