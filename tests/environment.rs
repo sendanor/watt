@@ -3858,6 +3858,92 @@ fn shared_rooted_source_tools_validate_before_publication() {
 }
 
 #[test]
+fn shared_reports_reject_entries_outside_an_explicit_root() {
+    let p = workspace("report-root", false);
+    for (file, text) in [
+        ("src/inside.watt", "(module $inside)"),
+        ("src/last.watt", "(module $last (func (export \"last\")))"),
+        ("src-other/outside.watt", "(module $outside)"),
+    ] {
+        p.put(file, text);
+        put(&p, file, text);
+    }
+
+    let before = p.read("dev");
+    for command in ["doc", "lint"] {
+        let valid = [command, "src/inside.watt", "--root", "src/.", "--json"];
+        assert_eq!(p.cli(&valid, 0), shell(&p, &valid, 0));
+        let valid_text = [command, "src/inside.watt", "--root", "src"];
+        let unscoped_text = [command, "src/inside.watt"];
+        assert_eq!(p.cli(&valid_text, 0), p.cli(&unscoped_text, 0));
+        assert_eq!(shell(&p, &valid_text, 0), shell(&p, &unscoped_text, 0));
+        for options in [&[][..], &["--json"][..]] {
+            for (root, file, diagnostic) in [
+                (
+                    "src",
+                    "src-other/outside.watt",
+                    "source outside requested root",
+                ),
+                ("missing", "src/inside.watt", "source directory not found"),
+                (
+                    "src/inside.watt",
+                    "src/inside.watt",
+                    "source directory not found",
+                ),
+            ] {
+                let args = [&[command, file, "--root", root][..], options].concat();
+                let guest = ["run", "--shell", "--disk", "dev", "shell.wasm", "--"];
+                for invocation in [args.clone(), [&guest, args.as_slice()].concat()] {
+                    let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+                        .current_dir(&p.0)
+                        .args(&invocation)
+                        .output()
+                        .unwrap();
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    assert_eq!(output.status.code(), Some(2), "{invocation:?}: {error}");
+                    assert!(output.stdout.is_empty(), "{invocation:?}");
+                    assert!(error.contains(diagnostic), "{invocation:?}: {error}");
+                    assert!(
+                        !error.contains("command trapped"),
+                        "{invocation:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    for flags in ["--json", "--style --json"] {
+        let log = session(
+            &p,
+            &["--lint-batch"],
+            &format!(
+                "lint {flags} --root src src/inside.watt\n\
+                 lint {flags} --root missing src/inside.watt\n\
+                 lint {flags} --root src src-other/outside.watt\n\
+                 lint {flags} --root src src/last.watt\n"
+            ),
+            2,
+        );
+        let expected: Vec<_> = ["src/inside.watt", "src/last.watt"]
+            .into_iter()
+            .map(|file| {
+                let mut args = vec!["lint", "--root", "src", file];
+                args.extend(flags.split_ascii_whitespace());
+                shell(&p, &args, 0)
+            })
+            .collect();
+        let reports: Vec<_> = log.lines().filter(|line| line.starts_with('{')).collect();
+        assert_eq!(reports, [expected[0].trim_end(), expected[1].trim_end()]);
+        assert!(log.contains("source directory not found"), "{log}");
+        assert!(log.contains("source outside requested root"), "{log}");
+        assert!(!log.contains("command trapped"), "{log}");
+    }
+    let unscoped = ["check", "src/inside.watt"];
+    let private = [&["watt", "--compiler", "compiler.wasm"][..], &unscoped].concat();
+    assert_eq!(shell(&p, &private, 0), shell(&p, &unscoped, 0));
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
 fn guest_snapshots_preserve_external_alias_inputs() {
     let p = workspace("alias-inputs", false);
     let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();

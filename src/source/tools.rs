@@ -420,9 +420,9 @@ fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) ->
     Ok(())
 }
 
-// A checked query must authorize the entry before reading a saved file or
+// A checked source command must authorize the entry before reading a saved file or
 // accepting an editor buffer. Resolve aliases and the parent of a new draft.
-fn scoped_query_path(path: &Path, root: &Path, stdin: bool) -> Result<std::path::PathBuf> {
+fn scoped_source_path(path: &Path, root: &Path, stdin: bool) -> Result<std::path::PathBuf> {
     let root = root
         .canonicalize()
         .with_context(|| format!("source directory not found: {}", root.display()))?;
@@ -444,7 +444,7 @@ fn scoped_query_path(path: &Path, root: &Path, stdin: bool) -> Result<std::path:
 }
 
 struct ReportOptions {
-    root: String,
+    root: Option<String>,
     format: String,
     external: Option<String>,
     lint: bool,
@@ -456,8 +456,14 @@ struct ReportOptions {
 impl ReportOptions {
     fn run(&self, file: &str) -> Result<u8> {
         let path = Path::new(file);
+        let root = Path::new(self.root.as_deref().unwrap_or("."));
+        let scoped = self
+            .root
+            .as_ref()
+            .map(|_| scoped_source_path(path, root, false))
+            .transpose()?;
+        let path = scoped.as_deref().unwrap_or(path);
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let root = Path::new(&self.root);
         let json = self.format == "json";
         if self.source_only {
             return host::inspect_source(file, &text, self.strict, self.style, json);
@@ -497,7 +503,7 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
         !source_only || !args.iter().any(|arg| arg == "--root"),
         "source-only checks do not resolve imports"
     );
-    let root = option(&mut args, "--root")?.unwrap_or_else(|| ".".into());
+    let root = option(&mut args, "--root")?;
     let lint = command == "lint";
     let style = lint && flag(&mut args, "--style");
     let strict = flag(&mut args, "--strict");
@@ -559,9 +565,9 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
     Ok(status)
 }
 
-// TODO(portability): Reject out-of-root doc and lint input before reading it.
-// Match imported-source diagnostics and port native parameter hints to
-// guest queries, formatter previews and bounded language-server sessions.
+// TODO(portability): Match compiler diagnostics, including doc JSON on invalid
+// source and locations in imports. Port native parameter hints to guest
+// queries, formatter previews and bounded language-server sessions.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if command == "lint" && args.first().is_some_and(|arg| arg == "--batch") {
         let separator = args
@@ -631,7 +637,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     let file = &args[usize::from(command == "tool")];
     let path = Path::new(file);
     let scoped_path = (command == "query" && format == "json" && root_option.is_some())
-        .then(|| scoped_query_path(path, root, stdin))
+        .then(|| scoped_source_path(path, root, stdin))
         .transpose()?;
     let path = scoped_path.as_deref().unwrap_or(path);
     let disk = disk.map(|p| Disk::open(Path::new(&p))).transpose()?;

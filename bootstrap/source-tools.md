@@ -54,6 +54,8 @@ src=examples/source/docs.watt
 
 In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks support text and JSON. Use [`--root DIR`](mvp2.md#limit-source-imports) to limit imports during validation. Use `--external STUB` to include external comments in regular documentation and lint reports.
 
+An explicit `--root DIR` must be an existing directory containing the source file. A scope rejection returns status 2 before opening the file or emitting a report. A lint batch continues with later files and returns the highest status. Both commands take a saved source file. Use `query --stdin` to inspect a draft from standard input.
+
 [The example](../examples/source/docs.watt) doubles a price in cents. Place consecutive `;;` comments or a `(; … ;)` block immediately before a function. Leave a blank line to detach the comment. Put each tag on its own line. Lines inside nested block comments are ignored.
 
 - `@param cents Price before doubling.` documents `$cents`. Add an optional type before the name, as in `@param {i32} cents`. An unknown name produces `UNKNOWN_DOC_PARAM` at that name. A mismatched type produces `DOC_PARAM_TYPE`.

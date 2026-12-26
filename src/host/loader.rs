@@ -265,19 +265,21 @@ fn candidate(
     temporary: bool,
     builtin: bool,
 ) -> Result<u32> {
-    let mut prefix = String::new();
-    if let [_, verb, _, _, _, flag, root] = args.as_slice() {
+    let scoped = if let [_, verb, file, _, _, flag, root] = args.as_slice() {
         ensure!(
             verb == "build" && flag == "--root" && !root.is_empty(),
             "invalid build grant"
         );
-        let folder = resolve(&mount.disk, &mount.cwd, root)?;
-        ensure!(mount.disk.is_dir(&folder), "source directory not found");
-        if !folder.is_empty() {
-            prefix = format!("{folder}/");
-        }
+        let (path, prefix) = match rooted_source(mount, file, root) {
+            Ok(source) => source,
+            Err(error) => return Ok(crate::output::command_error(&error, Some("run")).into()),
+        };
         args.truncate(5);
-    }
+        args[2] = path;
+        Some(prefix)
+    } else {
+        None
+    };
     let source = match args.get(1).map(String::as_str) {
         Some("build" | "cover" | "target") if args.len() == 5 => 2,
         Some("bench") if matches!(args.len(), 6 | 8) => 3,
@@ -288,13 +290,11 @@ fn candidate(
         args[0] = resolve(&mount.disk, &mount.cwd, &args[0])?;
     }
     crate::module_name(args[0].as_ref())?;
-    for index in (source..args.len()).step_by(2) {
+    // The rooted entry is already resolved against the mount's current directory.
+    let first = source + 2 * usize::from(scoped.is_some());
+    for index in (first..args.len()).step_by(2) {
         args[index] = resolve(&mount.disk, &mount.cwd, &args[index])?;
     }
-    ensure!(
-        args[source].starts_with(&prefix),
-        "source outside build root"
-    );
     let out = &args[source + 2];
     let mut extra = &args[source + 3..];
     // A suite is a read-only source in the candidate snapshot. It never
@@ -350,7 +350,7 @@ fn candidate(
     } else {
         &mut mount.disk
     };
-    let outputs = compile_under(disk, &args, &prefix)?;
+    let outputs = compile_under(disk, &args, scoped.as_deref().unwrap_or(""))?;
     for path in binaries {
         let bytes = outputs.get(path)?;
         super::validate(bytes)?;
@@ -504,6 +504,12 @@ fn source_prefix(mount: &Mount, path: &str, root: &str) -> Result<String> {
     Ok(prefix)
 }
 
+fn rooted_source(mount: &Mount, file: &str, root: &str) -> Result<(String, String)> {
+    let path = resolve(&mount.disk, &mount.cwd, file)?;
+    let prefix = source_prefix(mount, &path, root)?;
+    Ok((path, prefix))
+}
+
 // WATT owns the field grammar, revision checks and diff. Stage only
 // the requested file after a successful build on an isolated overlay.
 fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
@@ -651,12 +657,12 @@ fn inspect(
     flags: &[String],
 ) -> Result<u32> {
     use std::io::Read;
-    let path = resolve(&mount.disk, &mount.cwd, file)?;
+    let (path, prefix) = rooted_source(mount, file, root)
+        .map_err(|error| Rejection(error.to_string().escape_default().to_string()))?;
     ensure!(
         path.ends_with(".watt") || path.ends_with(".wat"),
         "expected WATT or WAT source"
     );
-    let prefix = source_prefix(mount, &path, root)?;
     let bytes = if stream == "--stdin" {
         let mut bytes = Vec::new();
         std::io::stdin().take(4_194_305).read_to_end(&mut bytes)?;
@@ -955,7 +961,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             &args[4],
             &args[5..],
         );
-        // A missing lint input is an ordinary command failure. Give the
+        // A rejected lint input is an ordinary command failure. Give the
         // shell its status so a read-only lint batch can continue.
         return match result {
             Err(error)

@@ -307,6 +307,43 @@ fn lint_batch_preserves_single_file_reports_and_status() {
 }
 
 #[test]
+fn rooted_lint_batch_reports_later_files_after_scope_rejection() {
+    let p = Project::new("rooted-lint-batch");
+    p.put("src/clean.watt", "(module $clean)");
+    p.put("src/warn.watt", "(module (func $warn (local $unused i32)))");
+    p.put("src/last.watt", "(module $last)");
+    p.put("src-other/outside.watt", "(module $outside)");
+
+    let flags = ["--root", "src", "--json", "--strict"];
+    let mut batch = vec!["lint", "--batch"];
+    batch.extend(flags);
+    batch.extend(["--", "src/clean.watt", "src/warn.watt"]);
+    let (clean, warn) = {
+        let (clean, error) = streams(&p, &[&["lint", "src/clean.watt"][..], &flags].concat(), 0);
+        assert!(error.is_empty());
+        let (warn, error) = streams(&p, &[&["lint", "src/warn.watt"][..], &flags].concat(), 1);
+        assert!(error.is_empty());
+        assert!(warn.contains("UNUSED_LOCAL"));
+        (clean, warn)
+    };
+    assert_eq!(
+        streams(&p, &batch, 1),
+        (format!("{clean}{warn}"), String::new())
+    );
+
+    let invalid = [&["lint", "src-other/outside.watt"][..], &flags].concat();
+    let (out, denied) = streams(&p, &invalid, 2);
+    assert!(out.is_empty() && denied.contains("source outside requested root"));
+    let (last, error) = streams(&p, &[&["lint", "src/last.watt"][..], &flags].concat(), 0);
+    assert!(error.is_empty());
+    batch.extend(["src-other/outside.watt", "src/last.watt"]);
+    assert_eq!(
+        streams(&p, &batch, 2),
+        (format!("{clean}{warn}{last}"), denied)
+    );
+}
+
+#[test]
 fn lint_batch_checks_saved_suites_and_continues_after_style_validation() {
     let p = Project::new("lint-batch-inputs");
     p.put(
