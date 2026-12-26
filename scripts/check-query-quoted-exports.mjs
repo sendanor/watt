@@ -302,6 +302,43 @@ function checkDollar(prefix) {
   }
 }
 
+// The quotes in $"copy" delimit an identifier. A literal quote in an
+// export name is data, even when its spelling resembles a quoted identifier.
+const implementation = '(module $m (func $copy (export "intended") (result i32) i32.const 5) ' +
+  '(func $decoy (export "\\22copy\\22") (result i32) i32.const 9))'
+const describe = name => [
+  "(module $m",
+  "  ;; Return the amount.",
+  "  (func " + name + " (result i32)))",
+  "",
+].join("\r\n")
+const functionDocs = {
+  "amount.wat": implementation,
+  "renamed.wat": implementation.replace("$copy", '$"co\\70y"'),
+  "unrelated.wat": implementation.replace("$copy", "$other"),
+  "ambiguous.wat": implementation.replace("\\22copy\\22", "copy"),
+  "bare-doc.wat": describe("$copy"),
+  "quoted-doc.wat": describe('$"copy"'),
+  "escaped-doc.wat": describe('$"co\\70y"'),
+  "literal-doc.wat": describe('$"\\22copy\\22"'),
+}
+
+function checkFunctionDocs(prefix) {
+  const doc = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
+  for (const [file, stub, target] of [
+    ["amount.wat", "quoted-doc.wat", "intended"],
+    ["amount.wat", "escaped-doc.wat", "intended"],
+    ["renamed.wat", "bare-doc.wat", "intended"],
+    ["amount.wat", "literal-doc.wat", '"copy"'],
+  ]) {
+    const report = JSON.parse(utf8.decode(run(doc(file, stub))))
+    const docs = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
+      .map(f => [s.exports, f.file, f.value]))
+    assert.deepEqual(docs, [[[target], stub, "Return the amount."]], file + " " + stub)
+  }
+  for (const file of ["unrelated.wat", "ambiguous.wat"]) run(doc(file, "quoted-doc.wat"), undefined, 2)
+}
+
 // Compare the parameter names by slot. Both scalar types are i32, so a
 // type-only check would accept a swap. Keep source spellings in the report.
 function declaration(first, second, type = "i32") {
@@ -334,6 +371,7 @@ function checkDeclaration(prefix) {
 const byteCases = {
   ...copies,
   ...dollars,
+  ...functionDocs,
   ...declarations,
   "prices.wat": prices,
   "same-doc.wat": stub,
@@ -389,6 +427,7 @@ try {
   for (const prefix of [[], guest]) {
     checkDeclaration(prefix)
     checkDollar(prefix)
+    checkFunctionDocs(prefix)
     checkExternal(prefix, "same-doc.wat", 0)
     checkExternal(prefix, "conflict.wat", 1)
   }
