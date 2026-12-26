@@ -181,11 +181,20 @@
   (global $point_byte (mut i32) (i32.const 0))
   (global $point_value (mut i64) (i64.const 0))
 
+  ;; Count CRLF at its LF byte. A bare CR is a complete line ending.
+  (func $end-of-line (param $byte i32) (param $at i32) (param $end i32) (result i32)
+    (if (result i32) (i32.eq (local.get $byte) (i32.const 13))
+      (then
+        (if (i32.eq (i32.add (local.get $at) (i32.const 1)) (local.get $end))
+          (then (return (i32.const 1))))
+        (i32.ne (i32.load8_u offset=1 (local.get $at)) (i32.const 10)))
+      (else (i32.eq (local.get $byte) (i32.const 10)))))
+
   ;; Return the zero-based line in the high word and UTF-16 column in
   ;; the low word. Clamp to EOF and round partial UTF-8 scalars down.
   (func $position (param $slot i32) (param $at i32) (result i64)
     (local $base i32) (local $size i32) (local $i i32) (local $point i64)
-    (local $c i32) (local $word i64) (local $lf i64)
+    (local $c i32) (local $word i64) (local $lf i64) (local $cr i64)
     (local.set $base (call $active (local.get $slot)))
     (call $require (local.get $base))
     (local.set $size (i32.load offset=4 (local.get $slot)))
@@ -206,20 +215,23 @@
       (loop $scan
         (br_if $done (i32.eq (local.get $i) (local.get $at)))
         ;; Skip eight plain ASCII bytes within the session fuel limit.
-        ;; XOR maps LF to zero. A borrow into a high bit flags a zero
-        ;; byte, and any original high bit also forces scalar handling.
+        ;; XOR maps LF or CR to zero. A borrow into a high bit flags a
+        ;; zero byte, and an original high bit also forces scalar handling.
         (if (i32.ge_u (i32.sub (local.get $at) (local.get $i)) (i32.const 8))
           (then
             (local.set $word (i64.load align=1 (i32.add (local.get $base) (local.get $i))))
             (local.set $lf (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
+            (local.set $cr (i64.xor (local.get $word) (i64.const 0x0d0d0d0d0d0d0d0d)))
             (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
-                  (i64.or (local.get $word) (i64.sub (local.get $lf) (i64.const 0x0101010101010101)))))
+                  (i64.or (local.get $word)
+                    (i64.or (i64.sub (local.get $lf) (i64.const 0x0101010101010101))
+                      (i64.sub (local.get $cr) (i64.const 0x0101010101010101))))))
               (then
                 (local.set $point (i64.add (local.get $point) (i64.const 8)))
                 (local.set $i (i32.add (local.get $i) (i32.const 8)))
                 (br $scan)))))
         (local.set $c (i32.load8_u (i32.add (local.get $base) (local.get $i))))
-        (if (i32.eq (local.get $c) (i32.const 10))
+        (if (call $end-of-line (local.get $c) (i32.add (local.get $base) (local.get $i)) (i32.add (local.get $base) (local.get $size)))
           (then (local.set $point (i64.add (i64.and (local.get $point) (i64.const 0xffffffff00000000)) (i64.const 4294967296))))
           (else
             (if (i32.ne (i32.and (local.get $c) (i32.const 192)) (i32.const 128))
@@ -898,10 +910,10 @@
         (local.set $c (i32.load8_u (i32.add (local.get $start) (local.get $i))))
         (if (local.get $line)
           (then
-            (if (i32.eq (local.get $c) (i32.const 10))
+            (if (call $end-of-line (local.get $c) (i32.add (local.get $start) (local.get $i)) (i32.add (local.get $start) (local.get $size)))
               (then (local.set $line (i32.sub (local.get $line) (i32.const 1))))))
           (else
-            (br_if $done (i32.eq (local.get $c) (i32.const 10)))
+            (br_if $done (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))))
             (if (i32.ne (i32.and (local.get $c) (i32.const 192)) (i32.const 128))
               (then
                 (local.set $units (i32.add (i32.const 1) (i32.ge_u (local.get $c) (i32.const 240))))
