@@ -2761,3 +2761,36 @@ fn coverage_rejects_a_changed_transitive_dependency_before_reporting() {
         assert_eq!(p.read("out.json"), report);
     }
 }
+
+#[test]
+fn saved_suite_alone_can_require_coverage_of_a_source_target() {
+    let p = Project::new("saved-suite-coverage");
+    let probe = r#"(module
+  (func (export "probe") (result i32)
+    (test $ok (args) (expect 17))
+    (if (i32.const 0)
+      (then (nop)))
+    (i32.const 17)))"#;
+    p.put(
+        "source.watt",
+        &format!(";; @coverage lines >= 100%\n{probe}"),
+    );
+    p.cli(
+        &["test", "source.watt", "--emit-wasm", "-o", "suite.wasm"],
+        0,
+    );
+    for (flag, code, coverage) in [
+        ("0", 1, "FAIL coverage 2/3 lines, missing [5]"),
+        ("1", 0, "PASS coverage 3/3 lines"),
+    ] {
+        p.put(
+            "target.watt",
+            &probe.replace("const 0", &format!("const {flag}")),
+        );
+        let mut args = vec!["test", "suite.wasm", "--target", "target.watt"];
+        let implicit = p.cli(&args, code);
+        assert!(implicit.contains(coverage), "{implicit}");
+        args.push("--coverage");
+        assert_eq!(p.cli(&args, code), implicit);
+    }
+}
