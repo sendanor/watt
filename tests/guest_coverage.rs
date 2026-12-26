@@ -857,9 +857,16 @@ fn shell_and_tools_source_lines() -> Result<()> {
             store.set_fuel(10_000_000)?;
             let mut linker = Linker::new(&engine);
             preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
-            linker.func_wrap("watt_host_v1", "launch", |mode: i32, _: i32, _: i32| {
-                i32::from(mode == 1)
-            })?;
+            let lint_batch = args.first() == Some(&"--lint-batch");
+            linker.func_wrap(
+                "watt_host_v1",
+                "launch",
+                move |mode: i32, _: i32, _: i32| match mode {
+                    4 if lint_batch => 2,
+                    20 if lint_batch => 1,
+                    _ => i32::from(mode == 1),
+                },
+            )?;
             let snapshot = args.first() == Some(&"snapshot");
             let transfer = matches!(args.first(), Some(&"put" | &"preview"));
             let paths = args.first() == Some(&"list");
@@ -897,6 +904,15 @@ fn shell_and_tools_source_lines() -> Result<()> {
             Ok(out.contents().to_vec())
         };
         if name == "shell.watt" {
+            let batch = ["--lint-batch"];
+            run(&batch, "pwd\n", 2)?;
+            run(&batch, "lint main.watt --json\n", 0)?;
+            run(&batch, "lint a --style --source-only --strict\nexit\n", 1)?;
+            run(
+                &batch,
+                "lint a\nwatt lint b --style --source-only --strict",
+                2,
+            )?;
             run(&["bench", "x", "--emit-wasm", "-o", "y.wasm"], "", 0)?;
             run(
                 &["bench", "--emit-wasm", "x", "--suite", "s", "-o", "y.wasm"],

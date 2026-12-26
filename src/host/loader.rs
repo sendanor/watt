@@ -913,7 +913,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         && args[0] == "source.wasm"
         && matches!(args[1].as_str(), "inspect" | "inspect2")
     {
-        return inspect(
+        let result = inspect(
             mount,
             args[1] == "inspect2",
             &args[2],
@@ -921,6 +921,16 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             &args[4],
             &args[5..],
         );
+        // A missing lint input is an ordinary command failure. Give the
+        // shell its status so a read-only lint batch can continue.
+        return match result {
+            Err(error)
+                if args.get(5).is_some_and(|verb| verb == "lint") && error.is::<Rejection>() =>
+            {
+                Ok(crate::output::command_error(&error, Some("run")).into())
+            }
+            result => result,
+        };
     }
     let builtin = matches!(mode, 0 | 4)
         && args.len() == 7

@@ -115,6 +115,8 @@
   (global $compile-mode (mut i32) (i32.const 0))
   (global $current (mut i32) (i32.const 6050))
   (global $scratch (mut i32) (i32.const 0))
+  (global $lint-batch (mut i32) (i32.const 0))
+  (global $batch-status (mut i32) (i32.const 0))
 
   ;; Find a command in a double-NUL-terminated table of names.
   (func $listed (param $name i32) (param $table i32) (result i32)
@@ -152,19 +154,26 @@
   (func $build (param $src i32) (param $out i32)
     (call $compile (i32.const 4240) (local.get $src) (local.get $out)))
 
-  ;; A temporary target retains its policy for independent suites.
+  ;; Abort the command on a failed production or temporary target build.
   (func $compile (param $verb i32) (param $src i32) (param $out i32)
+    (call $invoke (global.get $compile-mode)
+      (call $compile_arguments (local.get $verb) (local.get $src) (local.get $out))
+      (i32.const 6000)))
+
+  ;; Preserve the granted source root in the child compiler vector.
+  ;; @returns {i32} Argument count for the vector at byte 6000.
+  (func $compile_arguments (param $verb i32) (param $src i32) (param $out i32) (result i32)
     (i32.store (i32.const 6000) (global.get $compiler))
     (i32.store (i32.const 6004) (local.get $verb))
     (i32.store (i32.const 6008) (local.get $src))
     (i32.store (i32.const 6012) (i32.const 4250))
     (i32.store (i32.const 6016) (local.get $out))
-    (if (global.get $source-root)
+    (if (result i32) (global.get $source-root)
       (then
         (i32.store (i32.const 6020) (i32.const 18310))
         (i32.store (i32.const 6024) (global.get $source-root))
-        (call $invoke (global.get $compile-mode) (i32.const 7) (i32.const 6000)))
-      (else (call $invoke (global.get $compile-mode) (i32.const 5) (i32.const 6000)))))
+        (i32.const 7))
+      (else (i32.const 5))))
 
   ;; One compiler launch emits the suite and optionally its implementation.
   ;; A zero implementation pointer selects extraction without execution.
@@ -349,6 +358,7 @@
 
   (data (i32.const 19200) "profile\00main\001\00--no-sampling\00")
   (data (i32.const 19240) "--pprof\00.pb\00.pprof\00")
+  (data (i32.const 19264) "--lint-batch\00")
   ;; Reuse the measurement request area only for this synchronous launch.
   ;; The host receives compiler, input, export, repeat count, format, root, both output paths and sampling override.
   (func $profile (param $count i32) (param $args i32)
@@ -585,7 +595,7 @@
     "run\00 [SOURCE|MODULE.wasm] [--root DIR] [--invoke] [EXPORT] [ARGS...]\0a  watt run --disk DISK MODULE.wasm [--invoke EXPORT] [ARGS...]\0a  watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...]\0a\0aRun a scalar export (default main) or a WASI command. Use --root for a folder or --disk for a disk with the command on it. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
     "test\00 [SOURCE] [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  watt test --emit-wasm SOURCE [--suite FILE] -o SUITE.wasm [--report JSON]\0a  watt test SUITE --target MODULE | test SUITE --impl SOURCE\0a  watt test --disk DISK SUITE.wasm --target MODULE.wasm\0a\0aUse --coverage to measure the source implementation. Add --suite to combine inline and external cases. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
     "doc\00 [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a\0aRead documentation or list source tasks. Use --format tasks --source-only to skip linking. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
-    "lint\00 [FILE] [--root DIR] [--external FILE] [--style] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  watt lint --duplicates FILE FILE... --json\0a\0aCheck annotations and instructions. Use --style for missing comments and tests. Add --source-only to skip linking.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
+    "lint\00 [FILE] [--root DIR] [--external FILE] [--style] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  watt lint --duplicates FILE FILE... --json\0a\0aCheck annotations and instructions. Use --style for missing comments and tests. Add --source-only to skip linking.\0aStart the shell with --lint-batch for a read-only stdin batch.\0a\0aExample\0a  watt lint --strict main.watt\0a\00"
     "fmt\00 [FILE] [--root DIR] [--check | --write]\0a\0aPreview by default. Check for changes or save a validated edit.\0a\0aExample\0a  watt fmt main.watt --check\0a\00"
     "repl\00 [[:check] [i32|i64|f32|f64] EXPR]\0a\0aEvaluate one expression or enter a session. Default i32. Use :check to skip execution, :doc MODULE to inspect source and :quit to leave.\0a\0aExample\0a  watt repl (i32.add (i32.const 2) (i32.const 3))\0a\00"
     "disk\00 create [--dir] DEST [SOURCE...] | list | cat FILE | snapshot | put\0a\0aRead or write the mounted disk.\0a\0aExample\0a  watt disk list\0a\00"
@@ -1081,12 +1091,32 @@
     (i32.store (i32.const 18416) (select (local.get $json) (i32.const 18607) (local.get $json)))
     (call $invoke (i32.const 0) (i32.const 5) (i32.const 18400)))
 
+  ;; Report a child status using the current source command policy.
+  ;; A regular command retains fail-fast transaction behavior. Only an
+  ;; explicit read-only lint batch can collect a failed child status.
+  ;; @param mode Loader mode before applying the temporary-build flag.
+  ;; @param argc Number of pointers in the child vector.
+  ;; @param argv Byte address of the first child pointer.
+  ;; @returns {i32} Child status, or zero after a successful ordinary command.
+  (func $source_status (param $mode i32) (param $argc i32) (param $argv i32) (result i32)
+    (local $status i32)
+    (if (i32.eqz (global.get $lint-batch))
+      (then
+        (call $invoke (local.get $mode) (local.get $argc) (local.get $argv))
+        (return (i32.const 0))))
+    (local.set $status
+      (call $launch (i32.or (local.get $mode) (global.get $scratch)) (local.get $argc) (local.get $argv)))
+    (if (i32.gt_u (local.get $status) (global.get $batch-status))
+      (then (global.set $batch-status (local.get $status))))
+    (local.get $status))
+
   ;; Normalize options around a single path. Keep the child vector at
   ;; 18400..18439 while a validation build uses its own scratch vector.
   (func $source_command (param $command i32) (param $count i32) (param $args i32)
     (local $file i32) (local $arg i32) (local $n i32) (local $validate i32) (local $flags i32) (local $format i32) (local $bit i32)
     (local $query i32) (local $stream i32) (local $raw i32)
     (local $source-only i32) (local $style i32) (local $tasks i32) (local $json i32) (local $report i32)
+    (local $status i32)
     (if (call $same (local.get $command) (i32.const 6730))
       (then (if (call $duplicate_command (local.get $count) (local.get $args)) (then (return)))))
     (local.set $query (call $same (local.get $command) (i32.const 18260)))
@@ -1192,7 +1222,7 @@
         (i32.store (i32.const 18400) (select (global.get $source-root) (i32.const 18607) (global.get $source-root)))
         (i32.store (i32.const 18404) (i32.const 18607))
         (i32.store (i32.const 18408) (local.get $command))
-        (call $invoke (i32.const 0) (i32.add (local.get $n) (i32.const 3)) (i32.const 18388))
+        (drop (call $source_status (i32.const 0) (i32.add (local.get $n) (i32.const 3)) (i32.const 18388)))
         (return)))
     ;; Prefix the rendering options with the compiler scope and input
     ;; grant. Raw source skips compilation and retains the old query ABI.
@@ -1218,9 +1248,17 @@
     (if (local.get $validate)
       (then
         (global.set $scratch (i32.const 4))
-        (call $build (local.get $file) (i32.const 6060))
-        (global.set $scratch (i32.const 0))))
-    (call $invoke (i32.const 0) (local.get $n) (i32.const 18400))
+        (local.set $status
+          (call $source_status (global.get $compile-mode)
+            (call $compile_arguments (i32.const 4240) (local.get $file) (i32.const 6060))
+            (i32.const 6000)))
+        (global.set $scratch (i32.const 0))
+        (if (local.get $status) (then (return)))))
+    ;; Mode 20 grants a fresh temporary disk. Even a replaced source
+    ;; renderer cannot publish writes from this read-only batch.
+    (drop (call $source_status (select (i32.const 20) (i32.const 0) (global.get $lint-batch))
+        (local.get $n) (i32.const 18400)))
+    (if (global.get $lint-batch) (then (return)))
     (if (i32.eq (local.get $n) (i32.const 4))
       (then
         (if (call $same (i32.load (i32.const 18412)) (i32.const 6740))
@@ -1283,7 +1321,7 @@
     (i32.store (i32.const 6004) (i32.const 18562))
     (i32.store (i32.const 6008) (i32.const 18555))
     (i32.store (i32.const 6012) (i32.const 36864))
-    (call $invoke (i32.const 3) (i32.const 4) (i32.const 6000))
+    (drop (call $source_status (i32.const 3) (i32.const 4) (i32.const 6000)))
     i32.const 1)
 
   ;; Split a writable --name=value argument at the first equals sign.
@@ -1773,6 +1811,14 @@
       (then
         (local.set $argc (i32.sub (local.get $argc) (i32.const 1)))
         (local.set $argv (i32.add (local.get $argv) (i32.const 4)))))
+    ;; Do not dispatch any commands other than lint and exit in this mode.
+    (if (global.get $lint-batch)
+      (then
+        (if (i32.eqz (local.get $argc)) (then (call $usage)))
+        (local.set $command (i32.load (local.get $argv)))
+        (if (i32.eqz (i32.or (call $same (local.get $command) (i32.const 6730))
+              (call $same (local.get $command) (i32.const 4320))))
+          (then (call $usage)))))
     ;; A candidate applies only to this command. Bit 3 asks for the
     ;; restricted compiler adapter, even for a file named compiler.wasm.
     (global.set $compiler (i32.const 4200))
@@ -1799,7 +1845,7 @@
         (call $invoke (i32.const 0) (i32.add (local.get $argc) (i32.const 1)) (i32.sub (local.get $argv) (i32.const 4)))
         (return)))
     (if (i32.and (i32.eq (local.get $argc) (i32.const 1)) (call $same (local.get $command) (i32.const 4320)))
-      (then (call $exit (i32.const 0))))
+      (then (call $exit (global.get $batch-status))))
     (if (i32.and (i32.gt_u (local.get $argc) (i32.const 1)) (call $same (local.get $command) (i32.const 4300)))
       (then (call $invoke (i32.const 0) (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))
     (if (call $same (local.get $command) (i32.const 19200))
@@ -1894,7 +1940,10 @@
   (func (export "_start") (local $argc i32) (local $cursor i32) (local $byte i32) (local $in_word i32) (local $quote i32)
     (local $raw i32)
     (local.set $argc (call $arguments))
-    (if (i32.gt_u (local.get $argc) (i32.const 1))
+    (if (i32.and (i32.eq (local.get $argc) (i32.const 2))
+        (call $same (i32.load (i32.const 260)) (i32.const 19264)))
+      (then (global.set $lint-batch (i32.const 1))))
+    (if (i32.and (i32.gt_u (local.get $argc) (i32.const 1)) (i32.eqz (global.get $lint-batch)))
       (then
         (if (i32.and (i32.eq (local.get $argc) (i32.const 3)) (call $same (i32.load (i32.const 260)) (i32.const 6110)))
           (then (global.set $current (i32.load (i32.const 264))))
@@ -1918,6 +1967,7 @@
               (call $check (local.get $quote))
               (i32.store8 (local.get $cursor) (i32.const 0))
               (call $dispatch (local.get $argc) (i32.const 7000))
+              (if (global.get $batch-status) (then (call $exit (global.get $batch-status))))
               (return)))
           (local.set $byte (i32.load8_u (local.get $cursor)))
           (call $check (i32.eqz (local.get $byte)))

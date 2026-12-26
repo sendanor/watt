@@ -60,6 +60,30 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 - Use `watt lint --batch --strict --json -- first.watt second.watt` to check several files in one native CLI process. Files run in argument order, even after failures. Each produced report occupies one JSON line. File errors go to stderr, and the highest file exit status becomes the batch status.
 - Pass arguments to a guest after `--`. For example, `watt run --shell --disk my-disk shell.wasm -- --help` prints the guest shell's help.
 
+## Lint a WATTLE stdin batch
+
+Start the local shell with `--lint-batch` to collect the results of several
+`lint` lines in one read-only session.
+
+```sh
+printf '%s\n' \
+  'lint first.watt --style --source-only --strict --json' \
+  'lint second.watt --style --source-only --strict --json' \
+  'exit' |
+  watt run --shell --disk my-disk watt.wasm -- --lint-batch
+```
+
+The shell prints the same results and diagnostics as running those commands
+separately. It continues after a child returns a failed check or input
+status. At EOF or `exit` it returns the highest status. Empty lines are
+allowed. Other commands, malformed shell syntax and host traps stop the
+session. The existing limit of 32 child launches per shell still applies.
+A lint that validates the source and renders a separate report can use
+more than one launch. Start another batch for a longer input list.
+
+The regular shell still stops on a failed command and discards disk changes
+from that session.
+
 ## Compare selected files
 
 - `watt lint --duplicates ui.watt command.watt --json` compares selected local files offline. In WATTLE and Studio, use saved paths relative to the current directory. Include shared libraries and their dependencies in the selection to compare imported calls.
