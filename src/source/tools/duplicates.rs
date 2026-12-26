@@ -289,6 +289,7 @@ impl<'a> Function<'a> {
         module: &Module<'_>,
         nodes: impl Iterator<Item = &'b Form<'a>>,
         out: &mut Vec<Atom>,
+        record_regions: bool,
     ) -> Option<()>
     where
         'a: 'b,
@@ -303,16 +304,22 @@ impl<'a> Function<'a> {
                 if scoped {
                     out.push(Atom::Token(node.head().into()));
                     let label = body.get(1).map(|n| n.text).filter(|s| s.starts_with('$'));
-                    self.labels.push(label);
                     body = &body[1 + usize::from(label.is_some())..];
+                    if node.head() == "if" {
+                        // Folded operands run before the if's label enters scope.
+                        let arms = body.iter().position(|child| child.head() == "then")?;
+                        self.sequence(module, body[..arms].iter(), out, false)?;
+                        body = &body[arms..];
+                    }
+                    self.labels.push(label);
                 }
-                self.sequence(module, body.iter(), out)?;
+                self.sequence(module, body.iter(), out, record_regions)?;
                 out.push(Atom::Close);
                 if scoped {
                     self.labels.pop();
                     // A nested region may branch to a different enclosing
                     // target. Only group independent outer regions.
-                    if self.labels.is_empty() {
+                    if record_regions && self.labels.is_empty() {
                         self.blocks.push((
                             node.start,
                             node.start + node.text.len(),
@@ -454,7 +461,7 @@ fn collect(tree: &Tree<'_>, path: &str, module: &Module<'_>, matches: &mut Match
         if !valid
             || body.is_empty()
             || function
-                .sequence(module, body.into_iter(), &mut shape)
+                .sequence(module, body.into_iter(), &mut shape, true)
                 .is_none()
         {
             continue;

@@ -3723,9 +3723,9 @@
   ;; Record disjoint outer regions only. Nested branches can refer to an
   ;; enclosing label. One 20-byte record per pair of syntax nodes fits
   ;; the retired comment and symbol tables in pages 130 through 179.
-  (func $copy_fold (param $form i32) (result i32)
+  (func $copy_fold (param $form i32) (param $record_regions i32) (result i32)
     (local $head i32) (local $start i32) (local $values i32) (local $ok i32)
-    (local $outer i32) (local $record i32) (local $region i32) (local $p i32)
+    (local $outer i32) (local $record i32) (local $region i32) (local $p i32) (local $arms i32)
     (local.set $head (call $next (local.get $form)))
     (if (i32.ge_u (local.get $head) (call $after (local.get $form))) (then (return (i32.const 0))))
     (local.set $start (global.get $write_at))
@@ -3734,17 +3734,26 @@
     (if (call $copy_token (local.get $head) (i32.const 52820))
       (then
         (local.set $outer (global.get $copy_scope))
-        (local.set $record (i32.eqz (local.get $outer)))
+        (local.set $record (i32.and (i32.eqz (local.get $outer)) (local.get $record_regions)))
         (i32.store offset=4 (local.get $form) (local.get $outer))
-        (global.set $copy_scope (local.get $form))
         (call $put (i32.const 55069))
         (call $node_text (local.get $head))
         (local.set $p (call $next (local.get $head)))
         (if (call $copy_label (local.get $form)) (then (local.set $p (call $next (local.get $p)))))
-        (local.set $ok (call $copy_sequence (local.get $p) (call $after (local.get $form))))
+        (if (call $is (local.get $head) (i32.const 4170))
+          (then
+            ;; Resolve folded operands outside the if's label. They still
+            ;; belong to this region and are never reported independently.
+            (local.set $arms (call $child (local.get $form) (i32.const 52435)))
+            (if (i32.eqz (local.get $arms)) (then (return (i32.const 0))))
+            (if (i32.eqz (call $copy_sequence (local.get $p) (local.get $arms) (i32.const 0)))
+              (then (return (i32.const 0))))
+            (local.set $p (local.get $arms))))
+        (global.set $copy_scope (local.get $form))
+        (local.set $ok (call $copy_sequence (local.get $p) (call $after (local.get $form)) (local.get $record_regions)))
         (global.set $copy_scope (local.get $outer)))
       (else
-        (local.set $ok (call $copy_sequence (local.get $head) (call $after (local.get $form))))))
+        (local.set $ok (call $copy_sequence (local.get $head) (call $after (local.get $form)) (local.get $record_regions)))))
     (call $put (i32.const 52270))
     (if (local.get $record)
       (then
@@ -4058,7 +4067,7 @@
 
   ;; Preserve folded boundaries and operand order. A failure invalidates
   ;; the entire enclosing function, including any earlier valid prefix.
-  (func $copy_sequence (param $p i32) (param $endp i32) (result i32)
+  (func $copy_sequence (param $p i32) (param $endp i32) (param $record_regions i32) (result i32)
     (local $op i32) (local $i i32) (local $local_op i32) (local $branch i32)
     (block $done
       (loop $more
@@ -4067,7 +4076,7 @@
         (local.set $p (call $after (local.get $op)))
         (if (i32.eq (call $initial (local.get $op)) (i32.const 40))
           (then
-            (if (i32.eqz (call $copy_fold (local.get $op))) (then (return (i32.const 0))))
+            (if (i32.eqz (call $copy_fold (local.get $op) (local.get $record_regions))) (then (return (i32.const 0))))
             (br $more)))
         (call $put (i32.const 55069))
         (call $node_text (local.get $op))
@@ -4146,7 +4155,7 @@
             (local.set $p (call $after (local.get $p)))
             (if (i32.lt_u (local.get $p) (local.get $endp))
               (then (br_if $run (i32.eqz (call $form (local.get $p) (i32.const 4230)))))))
-          (if (i32.eqz (call $copy_sequence (local.get $start) (local.get $p))) (then (return (i32.const 0))))
+          (if (i32.eqz (call $copy_sequence (local.get $start) (local.get $p) (i32.const 1))) (then (return (i32.const 0))))
           (br $more))
         (local.set $p (call $after (local.get $p)))
         (br $more)))
