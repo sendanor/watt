@@ -515,6 +515,15 @@ fn compiler_source_lines() -> Result<()> {
         let (_, source) = line.split_once(' ').unwrap();
         run(source, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{source}: {e:#}"));
     }
+    run(
+        "(module (record $R (field $x i64)) (memory 1)
+          (func (param $addr i32) (param $value i64) (result i64)
+            (i64.store offset=(offsetof $R $x) (local.get $addr) (local.get $value))
+            (i64.load offset=(offsetof $R $x) align=1 (local.get $addr))))",
+        &build,
+        0,
+        Host::Normal,
+    )?;
     fs::write(
         dir.0.join("library.watt"),
         include_str!("../examples/compat/library.watt"),

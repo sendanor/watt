@@ -75,6 +75,10 @@ Each explicit request checks the concrete body. The compiler keys the result by 
 
 Fields use natural alignment and little-endian storage. The largest field determines the record alignment. The compiler rounds the total size up to that alignment. `sizeof $Person`, `alignof $Person` and `offsetof $Person $salary` emit the constants 16, 8 and 8.
 
+Use `offset=(offsetof $Person $salary)` in a full-width scalar memory instruction whose representation matches the field. For example, `f64.load offset=(offsetof $Person $salary) align=1` encodes the same instruction as `f64.load offset=8 align=1`. The named offset uses the instruction's memory immediate, so out-of-bounds and unaligned accesses keep their ordinary Wasm behavior. It works in flat and folded code. Named stores require a writable field. Narrow loads and stores still accept numeric offsets.
+
+The named offset describes the declared layout. Use a layout that accounts for every byte before the field when binding an external format. Sparse field positions and explicit record sizes require a separate layout declaration feature. The guest currently reserves a borrow scratch local per function when memory and semantic declarations coexist. Adding a record to a raw WAT module can therefore change its local declarations.
+
 ```watt
 (with-object $people $Person 64 32 (result i32)
   (record.get $Person $age (object.at $people 16)))
