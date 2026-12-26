@@ -180,7 +180,11 @@ impl<'a> Tree<'a> {
             if line {
                 // Flat sequences do not pass through the parser's nesting limit.
                 out.push_str(&"  ".repeat(depth.min(256)));
-            } else if last != Some(TokenKind::LParen) && t.kind != TokenKind::RParen {
+            } else if t.kind == TokenKind::LineComment
+                || (last != Some(TokenKind::LParen) && t.kind != TokenKind::RParen)
+            {
+                // Joining '(' and ';;' would start a block comment. A
+                // later ';)' in the line could expose new instructions.
                 out.push(' ');
             }
             out.push_str(raw);

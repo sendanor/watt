@@ -454,8 +454,11 @@
         (local.set $spaces (i32.mul (global.get $indent) (i32.const 2)))
         (if (i32.gt_u (local.get $spaces) (i32.const 512)) (then (local.set $spaces (i32.const 512)))))
       (else
-        (local.set $spaces (i32.and (i32.ne (global.get $previous) (i32.const 40))
-            (i32.ne (local.get $kind) (i32.const 41))))))
+        ;; Keep a line comment separate from an opening parenthesis.
+        ;; Joining them would turn a semicolon into a block delimiter.
+        (local.set $spaces (i32.or (i32.eq (i32.load8_u (local.get $start)) (i32.const 59))
+            (i32.and (i32.ne (global.get $previous) (i32.const 40))
+              (i32.ne (local.get $kind) (i32.const 41)))))))
     (memory.fill (call $reserve (local.get $spaces)) (i32.const 32) (local.get $spaces))
     (local.set $n (i32.sub (global.get $cursor) (local.get $start)))
     (memory.copy (call $reserve (local.get $n)) (local.get $start) (local.get $n))
