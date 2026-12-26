@@ -780,6 +780,74 @@ fn secondary_exports_preserve_the_implementation_contract() {
 }
 
 #[test]
+fn inline_tests_bind_the_replacement_source_contract_by_export() {
+    let p = Project::new("inline-target-alias");
+    p.put(
+        "target.watt",
+        r#"(module
+          (func (export "a") (export "z") (param $v i32) (result i32)
+            (requires (i32.gt_s (local.get $v) (i32.const 0)))
+            (ensures (i32.eq (local.get $result) (local.get $v)))
+            local.get $v))"#,
+    );
+    p.put(
+        "relay.watt",
+        r#"(module
+          (import-source "target.watt" "z" (func $id (param i32) (result i32)))
+          (export "a" (func $id)) (export "z" (func $id)))"#,
+    );
+    let run = |target: &str, name: &str, input: i32, expected: &str, code| {
+        p.put(
+            "original.watt",
+            &format!(
+                r#"(module
+                  (func (export "{name}") (param i32) (result i32)
+                    (test $sample (args {input}) (expect {expected}))
+                    (if (i32.eqz (local.get 0)) (then unreachable))
+                    local.get 0))"#
+            ),
+        );
+        p.cli(
+            &[
+                "test",
+                "original.watt",
+                "--target",
+                target,
+                "--report",
+                "report.json",
+            ],
+            code,
+        )
+    };
+    for target in ["target.watt", "relay.watt"] {
+        for name in ["a", "z"] {
+            let id = format!("test_{name}@sample");
+            assert!(run(target, name, 5, "5", 0).contains(&format!("PASS {id}")));
+            let prior = p.read("report.json");
+            for (input, expected, reason) in [
+                (0, "(trap unreachable)", "PRECONDITION_FAILED"),
+                (5, "6", "contradicts postcondition"),
+            ] {
+                let err = run(target, name, input, expected, 2);
+                assert!(err.contains(reason) && err.contains(&id), "{target}: {err}");
+                assert_eq!(p.read("report.json"), prior);
+            }
+        }
+    }
+    // A separate function may intentionally trap on zero without a precondition.
+    p.put(
+        "separate.watt",
+        r#"(module
+          (func (export "a") (param i32) (result i32)
+            (requires (local.get 0)) local.get 0)
+          (func (export "z") (param i32) (result i32)
+            (if (i32.eqz (local.get 0)) (then unreachable))
+            local.get 0))"#,
+    );
+    assert!(run("separate.watt", "z", 0, "(trap unreachable)", 0).contains("PASS test_z@sample"));
+}
+
+#[test]
 fn saved_suite_checks_effects_only_for_bound_aliases() {
     let p = Project::new("suite-alias-effects");
     let source = r#"(module
