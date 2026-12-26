@@ -1175,3 +1175,65 @@ fn merged_suite_emission_checks_even_untested_interface_members_before_writing()
         assert_eq!(p.read("cases.json"), report);
     }
 }
+
+#[test]
+fn profile_source_lines_and_pprof_preserve_physical_rows_and_byte_columns() {
+    let p = Project::new("profile-newlines");
+    let rows = [
+        "(module ;; 𝄞",
+        "  (func (export \"main\") (result i32)",
+        "    (; € 🌍 ;) (i32.add",
+        "      (i32.const 5)",
+        "      (i32.const 6))))",
+    ];
+    // Operands precede the folded add in Wasm. Columns count UTF-8 bytes.
+    let expected = [3, 4, 2].map(|i| (i + 1, rows[i].find("i32.").unwrap() + 1));
+    let mut baseline = None;
+    for endings in [
+        ["\n"; 4],
+        ["\r\n"; 4],
+        ["\r"; 4],
+        ["\r\n", "\r", "\n", "\r"],
+    ] {
+        let mut source = rows[0].to_owned();
+        for (sep, line) in endings.into_iter().zip(&rows[1..]) {
+            source.push_str(sep);
+            source.push_str(line);
+        }
+        p.put("case.watt", &source);
+        p.put("case.pb", "prior");
+        // Keep the source name constant. Changing it would change pprof labels.
+        let text = p.cli(
+            &[
+                "profile",
+                "case.watt",
+                "--no-sampling",
+                "--json",
+                "--pprof",
+                "case.pb",
+            ],
+            0,
+        );
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["results"], serde_json::json!([11]));
+        assert_eq!(report["instructions"], 3);
+        let sites = report["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), expected.len());
+        for (site, (line, column)) in sites.iter().zip(expected) {
+            assert_eq!(site["file"], "case.watt");
+            assert_eq!(site["line"], line, "{endings:?}: {site}");
+            assert_eq!(site["column"], column, "{endings:?}: {site}");
+            assert_eq!(site["hits"], 1);
+        }
+        let profile = p.read("case.pb");
+        assert!(!profile.is_empty());
+        assert_ne!(profile, b"prior");
+        let pair = (report["wasm_sha256"].clone(), profile);
+        assert_eq!(
+            baseline.get_or_insert_with(|| pair.clone()),
+            &pair,
+            "{endings:?}"
+        );
+        assert_eq!(p.read("case.watt"), source.as_bytes());
+    }
+}
