@@ -3803,6 +3803,27 @@ test("local doc JSON retains a saved source report on type mismatch", async () =
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
 });
 
+test("query validates standalone test suites in their check mode", async () => {
+  const owner = "checked-suite-query";
+  const suite = '(interface $Mission\n  (func $award (param $rescued i32) (result i32)))\n' +
+    '(test-suite $Awards\n  (target $Mission)\n  ;; café\n  (test $award $earned (args 3) (expect 12)))\n';
+  await post({ action: "write_source", path: "suite.watt", source: suite, revision: 0 }, owner);
+  const { revision } = await post({
+    action: "write_source", path: "wrong.watt", source: suite.replace("(test $award", "(test $other"), revision: 1
+  }, owner);
+  const query = file => post({ action: "shell", raw: "query " + file + " --symbol award", revision }, owner);
+  const valid = await query("suite.watt");
+  assert.equal(valid.passed, true, valid.error);
+  assert.deepEqual(JSON.parse(valid.output).diagnostics, []);
+  const wrong = await query("wrong.watt");
+  assert.equal(wrong.passed, true, wrong.error);
+  const view = JSON.parse(wrong.output);
+  assert.equal(view.diagnostics[0].code, "INVALID_SOURCE");
+  assert.equal(view.diagnostics[0].file, "wrong.watt");
+  assert.equal(view.diagnostics[0].span.line, 6);
+  assert.equal((await snapshot(env.DB, owner)).revision, revision);
+});
+
 test("external doc JSON retains declarations on implementation type mismatch", async () => {
   const owner = "external-doc-json-type-error";
   const path = "src/main.watt";

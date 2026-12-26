@@ -681,9 +681,10 @@ export async function shell(env, owner, body, modules) {
               } else {
                 requireInput(!prepared || prepared.startsWith("T"), "Invalid query preparation record.");
                 const code = prepared ? prepared.slice(1) : sources[path];
+                const command = ["doc", "lint"].includes(flags[0]) ? "build" : "check";
                 try {
                   await prepareImports(imports, path, edges);
-                  compileWith(modules, toolset, ["compiler.wasm", "build", path, "-o", "out.wasm"],
+                  compileWith(modules, toolset, ["compiler.wasm", command, path, "-o", "out.wasm"],
                     { ...loaded(imports), [path]: code }, ["out.wasm"]);
                 } catch (error) {
                   detail = compilerMessage(error);

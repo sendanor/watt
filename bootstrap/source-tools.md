@@ -158,6 +158,8 @@ In either shell, use `query FILE` to inspect symbols, signatures, exports, tests
 
 For a checked JSON query, an explicit `--root DIR` must name an existing directory containing the selected path. The parent of a new draft must exist. A scope error stops the query before it produces a snapshot. Compiler errors for sources inside the root still appear in the snapshot.
 
+Querying a standalone test suite checks its declarations without running the tests or building a production module. A validity error points to the original source location when the compiler supplies one.
+
 In Studio, edit a file and run `query` or `query --symbol NAME`. The report revision identifies the editor text. The disk revision and saved file stay unchanged. Querying another file reads its saved contents and leaves the editor alone. The Studio limit is 320 KiB per source, subject to the request size limit.
 
 With the native CLI or the virtual shell, pipe UTF-8 text to `query --stdin`. The file argument labels the report. Try the second command with a development disk containing `watt.wasm`, `compiler.wasm` and `source.wasm`.

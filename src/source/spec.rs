@@ -139,12 +139,12 @@ pub fn external(text: &str, file: &str) -> Result<External> {
             "{span}: expected a named test target"
         );
         let name = &entry.identifier()[1..];
-        // TODO(diagnostics): Carry the test's byte offset into the checked
-        // query. A text-only location leaves the editor pointing at byte zero
-        // when this target does not exist in the interface.
-        let ty = functions
-            .get(name)
-            .with_context(|| format!("{span}: unknown interface member {name}"))?;
+        let ty = functions.get(name).ok_or_else(|| {
+            super::expand::Located(
+                span.start,
+                format!("{span}: unknown interface member {name}"),
+            )
+        })?;
         let ordinal = counts.entry(name).or_insert(0);
         let mut case = Case::new(name, *ordinal, ty, entry.inline_from(0, span, 2)?)?;
         case.file = Some(file.to_owned());

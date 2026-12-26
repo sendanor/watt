@@ -580,7 +580,7 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
         "invalid patch expansion"
     );
     let code = body.strip_prefix(b"T").unwrap_or(candidate.as_bytes());
-    let message = check_prepared(mount, &path, "", Some(disk), code.to_vec(), edges)?;
+    let message = check_prepared(mount, "build", &path, "", Some(disk), code.to_vec(), edges)?;
     ensure!(message.is_empty(), "invalid patch: {message}");
     if args[4] == "--write" {
         if let Some((root, mut child)) = selected {
@@ -619,6 +619,7 @@ fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Re
         .as_bytes();
     let message = check_prepared(
         mount,
+        "build",
         &path,
         &prefix,
         Some(&mount.disk),
@@ -720,8 +721,15 @@ fn inspect(
         [b'E', diagnostic @ ..] => ("rejected-query", compiler_message(diagnostic)),
         [] | [b'T', ..] => {
             let code = prepared.strip_prefix(b"T").map_or(bytes, <[u8]>::to_vec);
+            let command = match flags.first().map(String::as_str) {
+                Some("doc" | "lint") => "build",
+                // A standalone suite is checkable, but it is not a
+                // production module. Query needs only the validation result.
+                _ => "check",
+            };
             let detail = check_prepared(
                 mount,
+                command,
                 &path,
                 &prefix,
                 (!isolated).then_some(&mount.disk),
@@ -825,6 +833,7 @@ fn prepare_imports(
 // overlay. No compiler output becomes a workspace file.
 fn check_prepared(
     mount: &Mount,
+    command: &str,
     path: &str,
     prefix: &str,
     sources: Option<&Disk>,
@@ -840,12 +849,8 @@ fn check_prepared(
     if let Some(detail) = prepare_imports(&mut copy, source, path, edges)? {
         return Ok(compiler_message(detail.as_bytes()));
     }
-    // TODO(portability): Validate standalone test suites in checked queries
-    // with the compiler's check mode. A production build rejects the interface
-    // at byte zero even when the suite runs. Keep patch and expand validation
-    // separate. See scripts/check-suite-query.mjs.
     let args = [
-        "build".into(),
+        command.into(),
         path.to_owned(),
         "-o".into(),
         "out.wasm".into(),
