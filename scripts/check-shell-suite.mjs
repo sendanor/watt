@@ -60,6 +60,13 @@ try {
     write(file, ";; π 🥝\r\n" + policy + "\r\n" + body)
     run(["disk", "put", "qa.disk", file, file])
   }
+  // The compiler sees an expanded call, but the diagnostic belongs to the
+  // raw comment. Its byte offset would fall inside the generated call.
+  const macro = "(module\r\n  (macro $k (result i32) (i32.const 5))\r\n  (func (result i32) ($k))\r\n"
+  const policy = macro + "  ;; @coverage lines >= 101%\r\n)\r\n"
+  const macroStart = Buffer.byteLength(macro) + 2
+  write("macro.watt", policy)
+  run(["disk", "put", "qa.disk", "macro.watt", "macro.watt"])
   const before = read("qa.disk")
   // Compare each spelling to its own native digest. The identifier binding
   // is the same, but the implementation digest preserves the source tokens.
@@ -85,10 +92,11 @@ try {
     assert.ok(read("qa.disk").equals(before), command)
   }
   const queries = policyCases.map(([file]) => "query " + JSON.stringify(file) + "\n").join("")
-  const snapshots = invoke(shell, 0, queries).stdout.toString().trim().split("\n")
-  assert.equal(snapshots.length, policyCases.length)
+  const snapshots = invoke(shell, 0, queries + "query macro.watt\n").stdout
+    .toString().trim().split("\n").map(line => JSON.parse(line))
+  assert.equal(snapshots.length, policyCases.length + 1)
   for (const [i, [file, , , reason]] of policyCases.entries()) {
-    const guest = JSON.parse(snapshots[i]).diagnostics
+    const guest = snapshots[i].diagnostics
     const native = JSON.parse(invoke(["query", file], 0).stdout).diagnostics
     run(["check", file], reason ? 2 : 0)
     if (!reason) {
@@ -106,6 +114,15 @@ try {
       assert.deepEqual(error?.span, span, file)
     }
     assert.equal(guest.find(d => d.code === "INVALID_SOURCE").message, `${file}: ${reason} at byte ${start}`)
+  }
+  for (const snapshot of [
+    JSON.parse(invoke(["query", "macro.watt"], 0).stdout),
+    JSON.parse(invoke(["query", "draft.watt", "--stdin"], 0, policy).stdout),
+    snapshots.at(-1),
+  ]) {
+    const error = snapshot.diagnostics.find(d => d.code === "INVALID_SOURCE")
+    assert.deepEqual(error?.span, { line: 4, column: 3, start: macroStart, end: macroStart + 1 })
+    assert.ok(!error.related)
   }
   assert.ok(read("qa.disk").equals(before), "query changed the saved disk")
   console.log("WATTLE checks suites without publishing them or accepting them as builds.")
