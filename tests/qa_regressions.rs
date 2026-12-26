@@ -3,6 +3,52 @@ use common::Project;
 use std::fs;
 
 #[test]
+fn generated_cases_use_decoded_property_names() {
+    let p = Project::new("property-names");
+    let property = "(property NAME (seed 42) (cases 2) (range 0 10) (oracle (local.get $x)))";
+    let source = |properties: &str| {
+        format!(
+            "(interface $Math (func $id (param $x i32) (result i32) {properties}))
+             (test-suite $Checks (target $Math))"
+        )
+    };
+    let args = [
+        "test",
+        "suite.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "cases.json",
+    ];
+    let mut baseline = None;
+    for spelling in ["$identity", r#"$"identity""#, r#"$"i\64entity""#] {
+        p.put("suite.watt", &source(&property.replace("NAME", spelling)));
+        p.cli(&args, 0);
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        let cases = report["tests"].as_array().unwrap();
+        assert_eq!(cases.len(), 2);
+        for (index, case) in cases.iter().enumerate() {
+            assert_eq!(case["id"], format!("test_id@identity-{index}"));
+            assert_eq!(case["generated"]["property"], "identity");
+        }
+        let suite = p.read("suite.wasm");
+        assert_eq!(baseline.get_or_insert_with(|| suite.clone()), &suite);
+    }
+
+    let duplicate = format!(
+        "{} {}",
+        property.replace("NAME", "$identity"),
+        property.replace("NAME", r#"$"i\64entity""#),
+    );
+    p.put("suite.watt", &source(&duplicate));
+    let old_report = p.read("cases.json");
+    assert!(p.cli(&args, 2).contains("duplicate case identity"));
+    assert_eq!(p.read("suite.wasm"), baseline.unwrap());
+    assert_eq!(p.read("cases.json"), old_report);
+}
+
+#[test]
 fn contract_inputs_use_wat_names_and_keep_result_reserved() {
     let p = Project::new("contract-bindings");
     let plain = r#"(module

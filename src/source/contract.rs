@@ -1,7 +1,7 @@
 //! A small, closed expression language for i32 contracts and generators.
 //! Compile each expression in isolation. It has no target import, memory
 //! or mutable state and can only read the declared inputs and result.
-use super::{index, same_identifier, Form, Span};
+use super::{identifier_key, index, same_identifier, Form, Span};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -291,7 +291,7 @@ pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
 }
 
 fn property(text: &str, item: &Form<'_>, params: &[String]) -> Result<Property> {
-    ensure!(!item.identifier().is_empty(), "expected property name");
+    let name = identifier_key(item.identifier()).context("expected property name")?;
     let mut seed = None;
     let mut cases = None;
     let mut ranges = vec![];
@@ -323,7 +323,7 @@ fn property(text: &str, item: &Form<'_>, params: &[String]) -> Result<Property> 
     ensure!(cases > 0, "invalid generation count");
     crate::suite::check_count(cases as usize)?;
     Ok(Property {
-        name: item.identifier()[1..].into(),
+        name: name.into_owned(),
         seed: seed.context("missing seed")?,
         cases,
         ranges,
