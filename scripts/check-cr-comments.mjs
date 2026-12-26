@@ -13,11 +13,42 @@ const dir = mkdtempSync(join(tmpdir(), "watt-cr-comments-"))
 const endings = { lf: "\n", crlf: "\r\n", cr: "\r" }
 const names = Object.keys(endings)
 
-function run(args, input) {
+function run(args, input, expected = 0) {
   const result = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, input, timeout: 60000 })
   if (result.error) throw result.error
-  assert.equal(result.status, 0, args.join(" ") + "\n" + result.stderr)
+  assert.equal(result.status, expected, args.join(" ") + "\n" + result.stderr)
+  if (expected !== 0) {
+    assert.equal(result.stdout.length, 0)
+    return result.stderr.toString()
+  }
   return result.stdout
+}
+
+// C0 reports lexer failures directly. A parsed but invalid instruction
+// also has a query snapshot whose text and byte range must agree.
+function checkNativeDiagnostics(first, second) {
+  const prefix = "(module ;; ää 🌍" + first + "  (func" + second + "    "
+  const file = "broken.wat"
+  const start = Buffer.byteLength(prefix)
+  for (const [body, column] of [["i32.unknown 7", 5], ['(export "\\q")', 15]]) {
+    const line = body + "))"
+    writeFileSync(join(dir, file), prefix + line)
+    function checkText(text) {
+      assert.ok(text.includes(`:3:${column}\n`), text)
+      assert.ok(text.includes("3 |     " + line + "\n"), text)
+      assert.ok(!text.includes("\r"), text)
+    }
+    checkText(run(["check", file], undefined, 2))
+    if (body.startsWith("i32.")) {
+      const { diagnostics } = JSON.parse(run(["query", file]))
+      assert.equal(diagnostics.length, 1)
+      assert.equal(diagnostics[0].code, "INVALID_SOURCE")
+      assert.deepEqual(diagnostics[0].span, { line: 3, column, start, end: start + 1 })
+      checkText(diagnostics[0].message)
+    } else {
+      checkText(run(["query", file], undefined, 2))
+    }
+  }
 }
 
 function check(read, route) {
@@ -35,6 +66,8 @@ function check(read, route) {
 }
 
 try {
+  for (const ending of Object.values(endings)) checkNativeDiagnostics(ending, ending)
+  checkNativeDiagnostics("\r\n", "\r")
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   for (const [name, ending] of Object.entries(endings)) {
     // If a line comment swallows the add, this module still validates but returns 5.
