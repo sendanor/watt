@@ -94,6 +94,25 @@ impl<'a> Form<'a> {
             })
     }
 
+    // Explicit function specializations each reserve a source index,
+    // even when the compiler reuses the body for equivalent type arguments.
+    fn specialized_functions(&self) -> impl Iterator<Item = &Self> {
+        let templates: std::collections::BTreeSet<_> = self
+            .children
+            .iter()
+            .filter(|form| form.head() == "generic" && form.function_body().is_some())
+            .filter_map(|form| identifier_key(form.identifier()))
+            .collect();
+        self.children.iter().filter(move |form| {
+            form.head() == "specialize"
+                && form
+                    .children
+                    .get(2)
+                    .and_then(|template| identifier_key(template.text))
+                    .is_some_and(|template| templates.contains(&template))
+        })
+    }
+
     fn span(&self, source: &str) -> Span {
         Span::at(source, self.start, self.text.len())
     }

@@ -422,7 +422,8 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                     || (matches!(f.head(), "import" | "import-source")
                         && f.children.get(3).is_some_and(|ty| ty.head() == "func"))
             })
-            .count();
+            .count()
+            + root.specialized_functions().count();
         for field in root.children.iter().filter(|f| f.head() == "export") {
             if let [_, _, target] = field.children.as_slice() {
                 if let [kind, id] = target.children.as_slice() {

@@ -245,8 +245,18 @@ impl<'a> Tree<'a> {
             .iter()
             .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
             .collect();
+        let mut specialized_functions = self.root.specialized_functions().peekable();
         let mut next_index = 0;
         for (ordinal, (top, func)) in declarations.iter().enumerate() {
+            // Every function specialization reserves a source index,
+            // including aliases of an already compiled body. It has no
+            // independently editable function declaration in this source.
+            while specialized_functions
+                .next_if(|specialization| specialization.start < top.start)
+                .is_some()
+            {
+                next_index += 1;
+            }
             let index = (top.head() != "generic").then(|| {
                 let i = next_index;
                 next_index += 1;
