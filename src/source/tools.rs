@@ -188,6 +188,17 @@ impl<'a> Tree<'a> {
                     .any(|def| def.head() == "param" && def.identifier() == name))
     }
 
+    fn function_declarations(&self) -> impl Iterator<Item = (&Form<'a>, &Form<'a>)> {
+        self.root.children.iter().filter_map(|top| {
+            let function = top.function_body().or_else(|| {
+                top.children.get(3).filter(|child| {
+                    child.head() == "func" && matches!(top.head(), "import" | "import-source")
+                })
+            })?;
+            Some((top, function))
+        })
+    }
+
     fn analyze(&self, file: &str) -> Result<Snapshot> {
         let src = self.text;
         let mut view = Snapshot {
@@ -198,19 +209,7 @@ impl<'a> Tree<'a> {
             diagnostics: vec![],
             tasks: vec![],
         };
-        let mut declarations = vec![];
-        for top in &self.root.children {
-            if let Some(func) = top.function_body() {
-                declarations.push((top, func));
-            }
-            if let Some(func) = top
-                .children
-                .get(3)
-                .filter(|n| n.head() == "func" && matches!(top.head(), "import" | "import-source"))
-            {
-                declarations.push((top, func));
-            }
-        }
+        let declarations: Vec<_> = self.function_declarations().collect();
         let mut names: std::collections::BTreeSet<_> = declarations
             .iter()
             .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
@@ -328,15 +327,18 @@ fn same_identifier(a: &str, b: &str) -> bool {
     if !a.starts_with("$\"") && !b.starts_with("$\"") {
         return a == b;
     }
-    fn decode(text: &str) -> Option<std::borrow::Cow<'_, str>> {
-        let mut end = 0;
-        let token = wast::lexer::Lexer::new(text).parse(&mut end).ok()??;
-        if token.kind != TokenKind::Id || end != text.len() {
-            return None;
-        }
-        token.id(text).ok()
+    identifier_key(a)
+        .zip(identifier_key(b))
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn identifier_key(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let mut end = 0;
+    let token = wast::lexer::Lexer::new(text).parse(&mut end).ok()??;
+    if token.kind != TokenKind::Id || end != text.len() {
+        return None;
     }
-    decode(a).zip(decode(b)).is_some_and(|(a, b)| a == b)
+    token.id(text).ok()
 }
 
 impl Form<'_> {

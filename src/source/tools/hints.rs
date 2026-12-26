@@ -1,5 +1,5 @@
 //! Present verified parameter names at explicit argument positions.
-use super::{Serialize, Snapshot, TokenKind, Tree};
+use super::{identifier_key, Serialize, Snapshot, TokenKind, Tree};
 use anyhow::Result;
 use std::collections::BTreeMap;
 
@@ -14,11 +14,15 @@ pub(super) struct ParameterHint<'a> {
 
 impl<'a> Tree<'a> {
     pub(super) fn parameter_hints<'b>(&self, view: &'b Snapshot) -> Vec<ParameterHint<'b>> {
-        let parameters: BTreeMap<_, _> = view
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.index.is_some())
-            .map(|symbol| (symbol.name.as_str(), &symbol.params))
+        // The analyzed view follows declaration order. Export display names
+        // and synthetic names for anonymous functions are not WAT bindings.
+        let parameters: BTreeMap<_, _> = self
+            .function_declarations()
+            .zip(&view.symbols)
+            .filter_map(|((_, function), symbol)| {
+                symbol.index?;
+                Some((identifier_key(function.identifier())?, symbol))
+            })
             .collect();
         let mut pending: Vec<_> = self
             .root
@@ -36,16 +40,16 @@ impl<'a> Tree<'a> {
             let [operator, target, args @ ..] = form.children.as_slice() else {
                 continue;
             };
-            let Some(name) = target
-                .text
-                .strip_prefix('$')
-                .filter(|_| operator.text == "call")
-            else {
+            if operator.text != "call" {
+                continue;
+            }
+            let Some(name) = identifier_key(target.text) else {
                 continue;
             };
-            let Some((&callee, &params)) = parameters.get_key_value(name) else {
+            let Some(symbol) = parameters.get(name.as_ref()) else {
                 continue;
             };
+            let params = &symbol.params;
 
             // A folded numeric literal produces exactly one value. A shorter
             // call may consume stack operands, and a nested call may produce
@@ -64,7 +68,7 @@ impl<'a> Tree<'a> {
             for (index, (arg, (parameter, _))) in args.iter().zip(params.iter()).enumerate() {
                 if !parameter.is_empty() {
                     hints.push(ParameterHint {
-                        callee,
+                        callee: &symbol.name,
                         parameter,
                         argument: index + 1,
                         start: arg.start,
