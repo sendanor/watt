@@ -21,12 +21,7 @@ pub fn minimum(text: &str) -> Result<Option<u8>> {
             }
             let span = Span::at(text, t.offset, raw.len());
             ensure!(
-                text[..t.offset]
-                    .rsplit('\n')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty(),
+                super::line_prefix(text, t.offset).1.trim().is_empty(),
                 "{span}: coverage requires a standalone comment"
             );
             ensure!(value.is_none(), "{span}: duplicate coverage minimum");

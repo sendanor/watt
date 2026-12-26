@@ -86,7 +86,7 @@ pub(crate) fn newline_at(bytes: &[u8], index: usize) -> bool {
 pub(crate) fn line_prefix(text: &str, at: usize) -> (usize, &str) {
     let mut line = 0;
     let mut start = 0;
-    for index in 0..at {
+    for (index, _) in text[..at].match_indices(['\r', '\n']) {
         if newline_at(text.as_bytes(), index) {
             line += 1;
             start = index + 1;
@@ -216,7 +216,7 @@ impl<'a> Form<'a> {
 
 fn blank(bytes: &mut [u8]) {
     for b in bytes {
-        if *b != b'\n' {
+        if !matches!(*b, b'\r' | b'\n') {
             *b = b' ';
         }
     }

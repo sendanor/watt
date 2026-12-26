@@ -618,11 +618,15 @@
     (i32.add (i32.const 12386304) (i32.shr_u (local.get $t) (i32.const 2))))
 
   ;; Preserve the location before folded operands reverse emission order.
-  (func $mark-row (param $p i32) (param $t i32)
+  (func $mark-row (param $p i32) (param $t i32) (local $c i32)
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (global.get $cursor)))
-        (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))
+        (local.set $c (i32.load8_u (local.get $p)))
+        ;; CRLF contributes one row at LF. Bare CR contributes its own row.
+        (if (i32.or (i32.eq (local.get $c) (i32.const 10))
+            (i32.and (i32.eq (local.get $c) (i32.const 13))
+              (i32.ne (i32.load8_u offset=1 (local.get $p)) (i32.const 10))))
           (then
             (global.set $line-start (i32.add (local.get $p) (i32.const 1)))
             (global.set $row (i32.add (global.get $row) (i32.const 1)))))

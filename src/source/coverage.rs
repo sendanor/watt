@@ -34,7 +34,11 @@ impl Probes {
         buf.track_instr_spans(true);
         let wat = wast::parser::parse::<wast::Wat>(&buf)?;
         let mut starts = vec![0];
-        starts.extend(raw.match_indices('\n').map(|(i, _)| i + 1));
+        starts.extend(
+            raw.match_indices(['\r', '\n'])
+                .filter(|&(i, _)| super::newline_at(raw.as_bytes(), i))
+                .map(|(i, _)| i + 1),
+        );
         if let wast::Wat::Module(wast::core::Module {
             kind: ModuleKind::Text(fields),
             ..
