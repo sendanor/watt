@@ -295,7 +295,16 @@ pub(super) fn parse(text: &str, func: &Form<'_>) -> Result<Option<Rule>> {
                 }
                 c.effects = Some(set);
             }
-            "property" => rule.properties.push(property(text, item, &params)?),
+            "property" => {
+                let property = property(text, item, &params).with_context(|| {
+                    let span = item.span(text);
+                    super::expand::Located(
+                        span.start,
+                        format!("{span}: invalid property declaration"),
+                    )
+                })?;
+                rule.properties.push(property);
+            }
             _ => bail!("{}: duplicate contract clause", item.span(text)),
         }
     }

@@ -1,7 +1,10 @@
 //! Generation v1. Endpoints first, then the closest value to zero,
 //! followed by a fixed SplitMix64 sequence over inclusive signed ranges.
 use super::*;
-use crate::source::contract::{Expression, Property, Rule};
+use crate::source::{
+    contract::{Evaluator, Expression, Property, Rule},
+    expand::Located,
+};
 
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
@@ -35,67 +38,84 @@ pub fn apply(name: &str, ty: &FuncType, rule: &Rule, cases: &mut Vec<Case>) -> R
         .map(Expression::evaluator)
         .transpose()?;
     for property in &rule.properties {
-        let mut oracle = property
-            .oracle
-            .as_ref()
-            .map(Expression::evaluator)
-            .transpose()?;
-        ensure!(
-            oracle.is_some() || rule.contract.ensures.is_some(),
-            "missing independent oracle for {}",
-            property.name
-        );
-        let count = cases
-            .len()
-            .checked_add(property.cases as usize)
-            .with_context(|| format!("{}: test case count exceeds this platform", property.span))?;
-        super::check_count(count).with_context(|| property.span.to_string())?;
-        let mut state = property.seed;
-        // A host may grant the full u32 case range. Its attempt budget is wider.
-        let budget = u64::from(property.cases) * 64 + 128;
-        let mut attempts = 0;
-        for index in 0..property.cases {
-            let args = loop {
-                ensure!(
-                    attempts < budget,
-                    "unsatisfiable constraints or generation budget exhausted"
-                );
-                let values = inputs(property, attempts, &mut state);
-                attempts += 1;
-                if let Some(check) = &mut pre {
-                    if check.call(&values)? == 0 {
-                        continue;
-                    }
-                }
-                break values;
-            };
-            let expect = match &mut oracle {
-                Some(oracle) => oracle.call(&args)?,
-                None => 0,
-            };
-            let inline = Inline {
-                label: Some(format!("{}-{index}", property.name)),
-                trap: None,
-                function: 0,
-                span: property.span.clone(),
-                args: args.iter().map(i64::to_string).collect(),
-                expect: expect.to_string(),
-            };
-            let mut case = Case::new(name, 0, ty, inline)?;
-            case.generated = Some(Sample {
-                property: property.name.clone(),
-                seed: property.seed,
-                index,
-                version: 1,
-            });
-            if oracle.is_none() {
-                case.expect = None;
-                case.predicate = rule.contract.ensures.clone();
-            }
-            cases.push(case);
-        }
+        generate_cases(name, ty, rule, property, &mut pre, cases).with_context(|| {
+            Located(
+                property.span.start,
+                format!("{}: property {:?}", property.span, property.name),
+            )
+        })?;
     }
     validate(name, rule, cases)
+}
+
+fn generate_cases(
+    name: &str,
+    ty: &FuncType,
+    rule: &Rule,
+    property: &Property,
+    pre: &mut Option<Evaluator>,
+    cases: &mut Vec<Case>,
+) -> Result<()> {
+    let mut oracle = property
+        .oracle
+        .as_ref()
+        .map(Expression::evaluator)
+        .transpose()?;
+    ensure!(
+        oracle.is_some() || rule.contract.ensures.is_some(),
+        "missing independent oracle for {}",
+        property.name
+    );
+    let count = cases
+        .len()
+        .checked_add(property.cases as usize)
+        .context("test case count exceeds this platform")?;
+    super::check_count(count)?;
+    let mut state = property.seed;
+    // A host may grant the full u32 case range. Its attempt budget is wider.
+    let budget = u64::from(property.cases) * 64 + 128;
+    let mut attempts = 0;
+    for index in 0..property.cases {
+        let args = loop {
+            ensure!(
+                attempts < budget,
+                "unsatisfiable constraints or generation budget exhausted"
+            );
+            let values = inputs(property, attempts, &mut state);
+            attempts += 1;
+            if let Some(check) = pre {
+                if check.call(&values)? == 0 {
+                    continue;
+                }
+            }
+            break values;
+        };
+        let expect = match &mut oracle {
+            Some(oracle) => oracle.call(&args)?,
+            None => 0,
+        };
+        let inline = Inline {
+            label: Some(format!("{}-{index}", property.name)),
+            trap: None,
+            function: 0,
+            span: property.span.clone(),
+            args: args.iter().map(i64::to_string).collect(),
+            expect: expect.to_string(),
+        };
+        let mut case = Case::new(name, 0, ty, inline)?;
+        case.generated = Some(Sample {
+            property: property.name.clone(),
+            seed: property.seed,
+            index,
+            version: 1,
+        });
+        if oracle.is_none() {
+            case.expect = None;
+            case.predicate = rule.contract.ensures.clone();
+        }
+        cases.push(case);
+    }
+    Ok(())
 }
 
 // Check the final set too. A precondition in an interface applies to inline
