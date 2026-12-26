@@ -139,6 +139,9 @@ pub fn external(text: &str, file: &str) -> Result<External> {
             "{span}: expected a named test target"
         );
         let name = &entry.identifier()[1..];
+        // TODO(diagnostics): Carry the test's byte offset into the checked
+        // query. A text-only location leaves the editor pointing at byte zero
+        // when this target does not exist in the interface.
         let ty = functions
             .get(name)
             .with_context(|| format!("{span}: unknown interface member {name}"))?;

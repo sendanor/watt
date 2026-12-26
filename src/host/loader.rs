@@ -840,6 +840,10 @@ fn check_prepared(
     if let Some(detail) = prepare_imports(&mut copy, source, path, edges)? {
         return Ok(compiler_message(detail.as_bytes()));
     }
+    // TODO(portability): Validate standalone test suites in checked queries
+    // with the compiler's check mode. A production build rejects the interface
+    // at byte zero even when the suite runs. Keep patch and expand validation
+    // separate. See scripts/check-suite-query.mjs.
     let args = [
         "build".into(),
         path.to_owned(),
