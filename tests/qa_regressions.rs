@@ -778,3 +778,65 @@ fn secondary_exports_preserve_the_implementation_contract() {
         }
     }
 }
+
+#[test]
+fn saved_suite_checks_effects_only_for_bound_aliases() {
+    let p = Project::new("suite-alias-effects");
+    let source = r#"(module
+      (func (export "a") (export "z") (param i32) (result i32)
+        (effects)
+        (test $ok (args 5) (expect 5))
+        local.get 0))"#;
+    p.put("both.watt", source);
+    p.put("one.watt", &source.replace(r#" (export "z")"#, ""));
+    p.put(
+        "other.watt",
+        r#"(module (memory 1)
+          (func (export "a") (param i32) (result i32) local.get 0)
+          (func (export "z") (param i32) (result i32) i32.const 0 i32.load))"#,
+    );
+    for name in ["one", "both", "other"] {
+        p.cli(
+            &[
+                "build",
+                &format!("{name}.watt"),
+                "-o",
+                &format!("{name}.wasm"),
+            ],
+            0,
+        );
+    }
+    // With no external case for z the suite imports only a.
+    p.cli(
+        &["test", "one.watt", "--emit-wasm", "-o", "one-tests.wasm"],
+        0,
+    );
+    p.cli(&["test", "both.watt", "--emit-wasm", "-o", "tests.wasm"], 0);
+    p.cli(&["test", "tests.wasm", "--target", "one.wasm"], 0);
+    p.cli(&["test", "tests.wasm", "--target", "other.wasm"], 0);
+    assert_eq!(p.read("tests.wasm"), p.read("one-tests.wasm"));
+    // Once z is bound, the original effect restriction must follow it.
+    p.put(
+        "z.watt",
+        "(interface $Api (func $z (param i32) (result i32)))
+        (test-suite $Checks (target $Api) (test $z (args 0) (expect 0)))",
+    );
+    p.cli(
+        &[
+            "test",
+            "both.watt",
+            "--suite",
+            "z.watt",
+            "--emit-wasm",
+            "-o",
+            "tests.wasm",
+        ],
+        0,
+    );
+    p.cli(&["test", "tests.wasm", "--target", "both.wasm"], 0);
+    let error = p.cli(&["test", "tests.wasm", "--target", "other.wasm"], 2);
+    assert!(
+        error.contains("UNDECLARED_EFFECT z: memory.read"),
+        "{error}"
+    );
+}
