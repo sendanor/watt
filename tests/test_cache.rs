@@ -43,6 +43,56 @@ fn entries(store: &Project) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn reused_addition_suite_tracks_only_the_replaced_target() {
+    let project = Project::new("reuse-addition-suite");
+    let store = Project::new("reuse-addition-store");
+    let math = include_str!("../examples/agent/math.watt");
+    project.put("checks.watt", include_str!("../examples/agent/checks.watt"));
+    project.put("math.watt", math);
+    project.put("wrong.watt", &math.replacen("i32.add", "i32.sub", 1));
+    project.cli(
+        &["test", "--emit-wasm", "checks.watt", "-o", "suite.wasm"],
+        0,
+    );
+    project.cli(&["build", "math.watt", "-o", "target.wasm"], 0);
+    project.cli(&["build", "wrong.watt", "-o", "wrong.wasm"], 0);
+    let suite = project.read("suite.wasm");
+    let add = project.read("target.wasm");
+    let sub = project.read("wrong.wasm");
+    assert_eq!(add.len(), sub.len());
+    assert_ne!(add, sub);
+
+    // Keep the path, length and modification time fixed across the README example.
+    let target = project.0.join("target.wasm");
+    let modified = target.metadata().unwrap().modified().unwrap();
+    let replace = |bytes: &[u8]| {
+        fs::write(&target, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let run = |status, reason: &str| {
+        let output = test(&project, &store).output().unwrap();
+        assert_eq!(project.read("suite.wasm"), suite);
+        assert_eq!(entries(&store).len(), 1);
+        expect(output, status, reason)
+    };
+    let pass = b"PASS test_add (1)\nPASS test_add#2 (1)\n";
+    assert_eq!(run(0, "test cache: miss"), pass);
+    assert_eq!(run(0, "test cache: hit"), pass);
+    replace(&sub);
+    assert_eq!(
+        run(1, "test cache: miss"),
+        b"FAIL test_add (0)\nFAIL test_add#2 (0)\n"
+    );
+    replace(&add);
+    assert_eq!(run(0, "test cache: hit"), pass);
+}
+
+#[test]
 fn caches_only_passing_results_for_exact_suite_target_and_grants() {
     let project = Project::new("cached-tests");
     let store = Project::new("cached-tests-storage");
