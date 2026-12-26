@@ -254,13 +254,23 @@ impl Case {
     }
 
     pub fn normalize(cases: &mut [Self]) -> Result<()> {
+        Self::normalize_with_location(cases, Span::clone)
+    }
+
+    pub(crate) fn normalize_with_location(
+        cases: &mut [Self],
+        display: impl Fn(&Span) -> Span,
+    ) -> Result<()> {
         let limit = case_limit()?;
         if let Some(first) = cases.get(limit) {
-            bail!(
-                "{}: test limit exceeded: {} cases (limit {limit}, WATT_TEST_CASES)",
-                first.span,
-                cases.len()
-            );
+            bail!(crate::source::expand::Located(
+                first.span.start,
+                format!(
+                    "{}: test limit exceeded: {} cases (limit {limit}, WATT_TEST_CASES)",
+                    display(&first.span),
+                    cases.len()
+                ),
+            ));
         }
         let mut names = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
@@ -271,16 +281,26 @@ impl Case {
                 case.export = std::mem::take(&mut case.id);
                 case.id = automatic_id(&case.target, &case.args);
             }
-            ensure!(case.export.len() <= MAX_NAME, "test name too long");
+            let located = |message| {
+                crate::source::expand::Located(
+                    case.span.start,
+                    format!("{}: {message}", display(&case.span)),
+                )
+            };
+            ensure!(
+                case.export.len() <= MAX_NAME,
+                located("test name too long".to_owned())
+            );
             ensure!(
                 ids.insert(case.id.clone()),
-                "duplicate case identity for {}, add distinct test names",
-                case.target
+                located(format!(
+                    "duplicate case identity for {}, add distinct test names",
+                    case.target
+                ))
             );
             ensure!(
                 names.insert(case.export.clone()),
-                "duplicate suite export {}",
-                case.export
+                located(format!("duplicate suite export {}", case.export))
             );
         }
         Ok(())

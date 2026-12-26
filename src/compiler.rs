@@ -201,13 +201,18 @@ impl SourceSnapshot {
     }
 
     fn finish(&self, mut build: Build) -> Result<Build> {
+        // Keep the expanded byte in diagnostic context for the editor map.
+        // Render the corresponding line and column from the original source.
+        Case::normalize_with_location(&mut build.tests, |span| {
+            Span::at(&self.raw, self.expansion.original(span.start), 1)
+        })
+        .map_err(|error| self.expansion.annotate(error))?;
         if !self.expansion.origins.is_empty() {
             for case in &mut build.tests {
                 let start = self.expansion.original(case.span.start);
                 case.span = Span::at(&self.raw, start, case.span.end - case.span.start);
             }
         }
-        Case::normalize(&mut build.tests)?;
         Ok(build)
     }
     // Reuse only results for the same source bytes handed to the guest.
@@ -364,18 +369,18 @@ pub fn isolated(raw: &str) -> Result<()> {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
-            let mut build = crate::host::typed(
+            let build = crate::host::typed(
                 disk,
                 file,
                 crate::host::TypedCommand::Build { tests: cases },
             )?;
-            Case::normalize(&mut build.tests)
+            linker.tests = build.tests;
         }
-        result => {
-            validate(&result?.1)?;
-            Case::normalize(&mut linker.tests)
-        }
+        result => validate(&result?.1)?,
     }
+    Case::normalize_with_location(&mut linker.tests, |span| {
+        Span::at(raw, expansion.original(span.start), 1)
+    })
 }
 
 // Share one WATT checker between the CLI and the self-hosted compiler.

@@ -1338,3 +1338,34 @@ fn inline_test_errors_point_to_the_original_case() {
     p.cli(&emit, 0);
     assert_eq!(p.read("suite.wasm"), suite);
 }
+
+#[test]
+fn duplicate_case_names_point_to_the_second_original_case() {
+    let p = Project::new("duplicate-inline-diagnostic");
+    let source = [
+        "(module ;; 🌍",
+        "  (macro $one (result i32) (i32.const 1))",
+        r#"  (func (result i32) ($one)) (func (export "id") (param i32) (result i32) (test $again (args 5) (expect 5)) (test $"ag\61in" (args 7) (expect 7))"#,
+        "    local.get 0))",
+    ]
+    .join("\r\n");
+    let byte = source.rfind("(test").unwrap();
+    let column = source[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
+    let build = ["build", "entry.watt", "-o", "entry.wasm"];
+    p.put("entry.watt", &source.replace(r#"$"ag\61in""#, "$next"));
+    p.cli(&build, 0);
+    let production = p.read("entry.wasm");
+    p.put("entry.watt", &source);
+    let error = p.cli(&build, 2);
+    assert!(
+        error.contains(&format!("3:{column}: duplicate case identity")),
+        "{error}"
+    );
+    assert_eq!(p.read("entry.wasm"), production);
+    let out = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["diagnostics"][0]["span"],
+        serde_json::json!({"line": 3, "column": column, "start": byte, "end": byte + 1})
+    );
+}
