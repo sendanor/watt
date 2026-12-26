@@ -516,6 +516,51 @@ fn effect_bounds_cover_transitive_indirect_and_native_calls() {
 }
 
 #[test]
+fn replacement_conflict_names_the_file_that_declared_the_contract() {
+    let p = Project::new("merged-contract-origin");
+    let entry = r#"(module
+  ;; 🍊
+  (func (export "f")
+    (param i32) (result i32)
+    (effects)
+    local.get 0))
+"#
+    .replace('\n', "\r\n");
+    let suite = "(interface $Api (func $f (param i32) (result i32)))\n\
+                 (test-suite $Tests (target $Api) (test $f (args 8) (expect 8)))\n";
+    let target = r#"(module
+  (func (export "f") (param i32) (result i32)
+    (effects global.read) local.get 0))"#;
+    p.put("main.watt", &entry);
+    p.put("extra.watt", suite);
+    p.put("replacement.watt", target);
+    let args = [
+        "test",
+        "main.watt",
+        "--suite",
+        "extra.watt",
+        "--target",
+        "replacement.watt",
+    ];
+    let check = |file: &str| {
+        let error = p.cli(&args, 2);
+        let expected = format!("conflicting contracts at {file} and replacement.watt:3:5");
+        assert!(error.contains(&expected), "{error}");
+    };
+    check("main.watt:5:5");
+
+    // Move the same declaration to the other source and keep the case unchanged.
+    p.put("main.watt", &entry.replace("(effects)", ""));
+    p.put(
+        "extra.watt",
+        &suite.replace("(result i32)", "(result i32) (effects)"),
+    );
+    check("extra.watt:1:51");
+    p.put("replacement.watt", &target.replace(" global.read", ""));
+    assert!(p.cli(&args, 0).contains("PASS test_f (1)"));
+}
+
+#[test]
 fn interface_checks_all_members_and_pins_declarations() {
     let p = Project::new("interface");
     p.put("main.watt", GOOD);
