@@ -253,7 +253,7 @@ impl<'a> Tree<'a> {
                 i
             });
             let mut exports = vec![];
-            for alias in func.children.iter().filter(|f| f.head() == "export") {
+            for alias in func.function_header().filter(|f| f.head() == "export") {
                 exports.push(
                     alias
                         .children
@@ -295,8 +295,7 @@ impl<'a> Tree<'a> {
                 fields: vec![],
             };
             let signature = func
-                .children
-                .iter()
+                .function_header()
                 .find(|f| f.head() == "type")
                 .and_then(|f| f.children.get(1))
                 .and_then(|id| {
@@ -314,12 +313,11 @@ impl<'a> Tree<'a> {
                 .and_then(|ty| ty.children.last())
                 .filter(|_| {
                     !func
-                        .children
-                        .iter()
+                        .function_header()
                         .any(|f| matches!(f.head(), "param" | "result"))
                 })
                 .unwrap_or(func);
-            for f in &signature.children {
+            for f in signature.function_header() {
                 if f.head() == "param" {
                     let named = self.named_binding(f, top);
                     for item in &f.children[1 + usize::from(named)..] {
@@ -399,7 +397,10 @@ impl Snapshot {
                     }
                 }
             }
-            let mut locals = f.children.iter().filter(|n| n.head() == "local").peekable();
+            let mut locals = f
+                .function_header()
+                .filter(|n| n.head() == "local")
+                .peekable();
             if locals.peek().is_none() {
                 continue;
             }

@@ -251,7 +251,7 @@ pub(super) fn parse(
     };
     let mut params = vec![];
     let mut names = BTreeSet::new();
-    for group in func.children.iter().filter(|n| n.head() == "param") {
+    for group in func.function_header().filter(|n| n.head() == "param") {
         let name = group.identifier();
         if name.is_empty() {
             params.extend(group.children.iter().skip(1).map(|_| String::new()));

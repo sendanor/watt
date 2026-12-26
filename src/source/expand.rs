@@ -222,8 +222,7 @@ fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<
             })
             .context("unknown pipeline stage")?;
         let types = |head| {
-            f.children
-                .iter()
+            f.function_header()
                 .filter(|n| n.head() == head)
                 .flat_map(|group| {
                     group

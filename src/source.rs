@@ -73,6 +73,27 @@ impl<'a> Form<'a> {
         }
     }
 
+    // Flat instructions can have a type use and parameter or result groups
+    // of their own. Function declarations end before the first instruction.
+    fn function_header(&self) -> impl Iterator<Item = &Self> {
+        self.children
+            .iter()
+            .skip(1 + usize::from(!self.identifier().is_empty()))
+            .take_while(|form| {
+                matches!(
+                    form.head(),
+                    "export"
+                        | "import"
+                        | "type"
+                        | "param"
+                        | "result"
+                        | "local"
+                        | "test"
+                        | "benchmark"
+                ) || contract::annotation(form.head())
+            })
+    }
+
     fn span(&self, source: &str) -> Span {
         Span::at(source, self.start, self.text.len())
     }

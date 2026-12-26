@@ -707,23 +707,59 @@
         (return (i32.const 1))))
     local.get $count)
 
-  ;; Only an omitted inline signature inherits parameter and result types.
-  (func $signature (param $f i32) (result i32) (local $p i32)
-    (local.set $p (call $child (local.get $f) (i32.const 5110)))
-    (if (local.get $p)
+  ;; Stop at the first instruction. A flat instruction may have its own
+  ;; type use or parameter and result groups at this same syntax depth.
+  (func $header_end (param $f i32) (result i32) (local $p i32) (local $head i32)
+    (if (i32.eqz (local.get $f)) (then (return (i32.const 0))))
+    (local.set $p (i32.add (local.get $f) (i32.const 32)))
+    (if (i32.lt_u (local.get $p) (call $after (local.get $f)))
       (then
-        (if (i32.eqz (i32.or (call $child (local.get $f) (i32.const 5100)) (call $child (local.get $f) (i32.const 4910))))
-          (then
-            (local.set $p (call $type_definition (i32.add (local.get $p) (i32.const 32)) (i32.const 0)))
-            (local.set $f (call $child (local.get $p) (i32.const 4200)))))))
+        (if (i32.eq (call $initial (local.get $p)) (i32.const 36))
+          (then (local.set $p (call $after (local.get $p)))))))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $f))))
+        (br_if $done (i32.ne (call $initial (local.get $p)) (i32.const 40)))
+        (local.set $head (call $next (local.get $p)))
+        (br_if $done (i32.eq (local.get $head) (call $after (local.get $p))))
+        (br_if $done (i32.eqz
+            (i32.or
+              (i32.or (call $is (local.get $head) (i32.const 4220)) (call $is (local.get $head) (i32.const 4290)))
+              (i32.or
+                (i32.or (call $is (local.get $head) (i32.const 5110)) (call $is (local.get $head) (i32.const 5100)))
+                (i32.or
+                  (i32.or (call $is (local.get $head) (i32.const 4910)) (call $is (local.get $head) (i32.const 5090)))
+                  (call $section (local.get $p) (i32.const 1)))))))
+        (local.set $p (call $after (local.get $p)))
+        (br $more)))
+    local.get $p)
+
+  ;; Only an omitted inline signature inherits parameter and result types.
+  (func $signature (param $f i32) (result i32) (local $p i32) (local $endp i32) (local $type i32)
+    (local.set $endp (call $header_end (local.get $f)))
+    (local.set $p (call $next (local.get $f)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
+        (if (i32.or (call $form (local.get $p) (i32.const 5100)) (call $form (local.get $p) (i32.const 4910)))
+          (then (return (local.get $f))))
+        (if (i32.and (i32.eqz (local.get $type)) (call $form (local.get $p) (i32.const 5110)))
+          (then (local.set $type (local.get $p))))
+        (local.set $p (call $after (local.get $p)))
+        (br $more)))
+    (if (local.get $type)
+      (then
+        (local.set $type (call $type_definition (i32.add (local.get $type) (i32.const 32)) (i32.const 0)))
+        (return (call $child (local.get $type) (i32.const 4200)))))
     local.get $f)
 
   ;; Numeric locals follow all parameters, including an inherited signature.
-  (func $parameters (param $f i32) (result i32) (local $p i32) (local $count i32)
+  (func $parameters (param $f i32) (result i32) (local $p i32) (local $count i32) (local $endp i32)
     (local.set $f (call $signature (local.get $f)))
+    (local.set $endp (call $header_end (local.get $f)))
     (local.set $p (call $next (local.get $f)))
     (loop $more
-      (if (i32.lt_u (local.get $p) (call $after (local.get $f)))
+      (if (i32.lt_u (local.get $p) (local.get $endp))
         (then
           (if (i32.eq (call $initial (local.get $p)) (i32.const 40))
             (then
@@ -768,12 +804,13 @@
   ;; Reserve a slot for each declared local in ordinal order. Each slot
   ;; holds the name node (zero for anonymous) and previous bucket member.
   (func $locals (param $f i32) (result i32) (local $p i32) (local $name i32) (local $slot i32)
-    (local $count i32) (local $bucket i32)
+    (local $count i32) (local $bucket i32) (local $endp i32)
     (local.set $slot (global.get $slots))
+    (local.set $endp (call $header_end (local.get $f)))
     (local.set $p (call $next (local.get $f)))
     (block $done
       (loop $more
-        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $f))))
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
         (block $skip
           (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
           (br_if $skip (i32.eqz (call $is (call $next (local.get $p)) (i32.const 5090))))
@@ -1317,7 +1354,7 @@
   (func $parameter (param $name i32) (param $end i32) (param $decoded i32) (result i32)
     (local $f i32) (local $p i32) (local $id i32)
     (local $tag i32) (local $n i32) (local $scratch i32) (local $saved i32) (local $bound i32) (local $m i32)
-    (local $ordinal i32) (local $count i32) (local $matches i32)
+    (local $ordinal i32) (local $count i32) (local $matches i32) (local $endp i32)
     (global.set $parameter_ordinal (i32.const 0))
     (local.set $tag (local.get $name))
     (local.set $n (i32.sub (local.get $end) (local.get $name)))
@@ -1333,10 +1370,11 @@
         (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
         (local.set $scratch (i32.add (local.get $scratch) (local.get $n)))))
     (local.set $f (i32.load offset=12 (global.get $symbol)))
+    (local.set $endp (call $header_end (local.get $f)))
     (local.set $p (call $next (local.get $f)))
     (block $done
       (loop $more
-        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $f))))
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
         (block $skip
           (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
           (br_if $skip (i32.eqz (call $is (call $next (local.get $p)) (i32.const 5100))))
@@ -1367,13 +1405,14 @@
     i32.const 0)
 
   ;; Join all result groups in order for the tag comparison and message.
-  (func $results (result i32) (local $f i32) (local $p i32) (local $t i32) (local $n i32) (local $out i32)
+  (func $results (result i32) (local $f i32) (local $p i32) (local $t i32) (local $n i32) (local $out i32) (local $endp i32)
     (local.set $f (call $signature (i32.load offset=12 (global.get $symbol))))
     (local.set $out (i32.const 10747904))
+    (local.set $endp (call $header_end (local.get $f)))
     (local.set $p (call $next (local.get $f)))
     (block $done
       (loop $more
-        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $f))))
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
         (block $skip
           (br_if $skip (i32.ne (call $initial (local.get $p)) (i32.const 40)))
           (br_if $skip (i32.eqz (call $is (call $next (local.get $p)) (i32.const 4910))))
@@ -2235,12 +2274,13 @@
   ;; Walk every group in the effective signature. A type use supplies
   ;; types only. It never gives local names to the using function.
   (func $types (param $f i32) (param $key i32) (param $canonical i32) (local $sig i32) (local $p i32)
-    (local $id i32) (local $t i32) (local $first i32) (local $count i32)
+    (local $id i32) (local $t i32) (local $first i32) (local $count i32) (local $endp i32)
     (local.set $sig (call $signature (local.get $f)))
+    (local.set $endp (call $header_end (local.get $sig)))
     (local.set $p (call $next (local.get $sig)))
     (block $done
       (loop $more
-        (br_if $done (i32.ge_u (local.get $p) (call $after (local.get $sig))))
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
         (block $skip
           (br_if $skip (i32.eqz (call $form (local.get $p) (local.get $key))))
           (local.set $t (i32.add (local.get $p) (i32.const 32)))
@@ -5427,10 +5467,11 @@
 
   ;; Count explicit i32 types across grouped and named parameters.
   (func $pipe_types (param $f i32) (param $key i32) (result i32)
-    (local $group i32) (local $p i32) (local $n i32)
+    (local $group i32) (local $p i32) (local $n i32) (local $endp i32)
+    (local.set $endp (call $header_end (local.get $f)))
     (local.set $group (call $next (local.get $f)))
     (loop $groups
-      (if (i32.lt_u (local.get $group) (call $after (local.get $f)))
+      (if (i32.lt_u (local.get $group) (local.get $endp))
         (then
           (if (call $form (local.get $group) (local.get $key))
             (then
