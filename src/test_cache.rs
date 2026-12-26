@@ -120,6 +120,7 @@ fn key(suite: &[u8], target: &[u8]) -> Key {
         std::env::consts::ARCH.as_bytes(),
         include_bytes!("../Cargo.lock").as_slice(),
         include_bytes!("host.rs").as_slice(),
+        include_bytes!("host/cache.rs").as_slice(),
         include_bytes!("suite.rs").as_slice(),
         include_bytes!("suite/command.rs").as_slice(),
         include_bytes!("source/effects.rs").as_slice(),

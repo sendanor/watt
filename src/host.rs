@@ -160,7 +160,7 @@ pub fn measure(
     minimum: Option<u8>,
     cases: &[suite::Case],
 ) -> Result<Run> {
-    let engine = engine()?;
+    let engine = cache::test_engine()?;
     let suite = load(&engine, bytes)?;
     let meta = metadata(bytes)?;
     let minimum = minimum.max(meta.minimum);

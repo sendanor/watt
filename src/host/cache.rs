@@ -14,6 +14,7 @@ thread_local! {
     static PURE: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static COMMAND: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static BUNDLED: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static TEST: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static CODE: RefCell<Cache> = const { RefCell::new(Cache::new()) };
 }
 
@@ -26,6 +27,13 @@ pub(super) fn bundled_engine() -> Result<Engine> {
     // The CLI usually runs a bundled tool once. Avoid optimizing its native
     // code for longer execution, while keeping fuel and deadlines enabled.
     engine_for(&BUNDLED, true, OptLevel::None)
+}
+
+pub(super) fn test_engine() -> Result<Engine> {
+    // Fresh development tests spend most of their time compiling the suite
+    // and target. Keep the existing fuel and instance limits, while leaving
+    // run, benchmark and profile on their own engine configurations.
+    engine_for(&TEST, false, OptLevel::None)
 }
 
 fn engine_for(
