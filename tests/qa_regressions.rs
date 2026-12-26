@@ -1986,24 +1986,11 @@ fn report_locates_rules_properties_and_samples_before_macro_expansion() {
 #[test]
 fn private_contract_diagnostic_marks_the_original_clause() {
     let p = Project::new("hidden-contract");
-    for (definition, value) in [
-        ("", "(i32.const 3)"),
-        ("(macro $k (result i32) (i32.const 3))", "($k)"),
-    ] {
-        let text = format!(
-            "(module\r\n  {definition}\r\n  (func (result i32) {value}) (; 🦉 ä ;) \
-             (func $guard (param $n i32) (result i32) \
-             (requires (i32.gt_s (local.get $n) (i32.const 0))) (local.get $n)))"
-        );
+    let reject = |text: &str, reason: &str| {
         let start = text.find("(requires").unwrap();
         let column = text[..start].rsplit('\n').next().unwrap().chars().count() + 1;
-        p.put(
-            "guard.watt",
-            &text.replace("$guard", "$guard (export \"guard\")"),
-        );
-        p.cli(&["check", "guard.watt"], 0);
-        p.put("guard.watt", &text);
-        let msg = format!("3:{column}: contract requires an exported function");
+        p.put("guard.watt", text);
+        let msg = format!("3:{column}: {reason}");
         let err = p.cli(&["check", "guard.watt"], 2);
         assert!(err.contains(&msg), "{err}");
         let report: serde_json::Value =
@@ -2019,5 +2006,28 @@ fn private_contract_diagnostic_marks_the_original_clause() {
             serde_json::json!({"line":3,"column":column,"start":start,"end":start+1})
         );
         assert!(diag["message"].as_str().unwrap().contains(&msg), "{diag}");
+    };
+    let clause = "(requires (i32.gt_s (local.get $n) (i32.const 0)))";
+    let import = format!(
+        "(module\r\n  ;; 🦉\r\n  (func $dep (import \"env\" \"dep\") (param $n i32) (result i32) {clause}))"
+    );
+    p.put("guard.watt", &import.replace(clause, ""));
+    p.cli(&["check", "guard.watt"], 0);
+    reject(&import, "cannot attach a contract to an imported function");
+    for (definition, value) in [
+        ("", "(i32.const 3)"),
+        ("(macro $k (result i32) (i32.const 3))", "($k)"),
+    ] {
+        let text = format!(
+            "(module\r\n  {definition}\r\n  (func (result i32) {value}) (; 🦉 ä ;) \
+             (func $guard (param $n i32) (result i32) \
+             {clause} (local.get $n)))"
+        );
+        p.put(
+            "guard.watt",
+            &text.replace("$guard", "$guard (export \"guard\")"),
+        );
+        p.cli(&["check", "guard.watt"], 0);
+        reject(&text, "contract requires an exported function");
     }
 }
