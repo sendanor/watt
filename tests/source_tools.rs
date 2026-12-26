@@ -253,6 +253,44 @@ fn formatting_and_lint() {
 }
 
 #[test]
+fn offline_guest_editor_checks_standalone_suites_before_publishing() {
+    let p = Project::new("editor-suite");
+    // Keep the example's field ID length and one-byte replacement intact.
+    p.put(
+        "edit.watt",
+        &TOOL.replace("main/code/const/1", "price/doc/returns"),
+    );
+    p.cli(&["build", "edit.watt", "-o", "edit.wasm"], 0);
+    let source = "(interface $Api\r\n  ;; @returns {i32} 2\r\n  (func $price (result i32)))\r\n\
+                  (test-suite $Checks (target $Api) (test $price (args) (expect 2)))\r\n";
+    let invalid = source.replace("expect 2", "expect 2.5");
+    p.put("cases.watt", source);
+    p.put("bad.watt", &invalid);
+    let host = p.cli(&["tool", "edit.wasm", "cases.watt", "--json"], 0);
+    let expected = source.replace("{i32} 2", "{i32} 3");
+    for disk in ["image", "directory"] {
+        let mut create = vec!["disk", "create"];
+        if disk == "directory" {
+            create.push("--dir");
+        }
+        create.extend([disk, "edit.wasm", "cases.watt", "bad.watt"]);
+        p.cli(&create, 0);
+        let cat = |path| p.cli(&["disk", "cat", disk, path], 0);
+        let edit =
+            |path, mode, code| p.cli(&["tool", "edit.wasm", path, "--disk", disk, mode], code);
+        assert_eq!(edit("cases.watt", "--json", 0), host);
+        assert_eq!(cat("cases.watt"), source);
+        edit("cases.watt", "--write", 0);
+        assert_eq!(cat("cases.watt"), expected);
+        let err = edit("bad.watt", "--write", 2);
+        assert!(err.contains("invalid expectation"), "{err}");
+        assert_eq!(cat("bad.watt"), invalid);
+        assert_eq!(cat("cases.watt"), expected);
+        assert_eq!(p.read("cases.watt"), source.as_bytes());
+    }
+}
+
+#[test]
 fn offline_guest_editor() {
     let p = Project::new("source-guest");
     p.put("a.wat", MAIN);
