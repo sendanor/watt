@@ -98,7 +98,7 @@ impl Options {
                 match cache.discard(&key) {
                     Ok(()) => eprintln!("test cache: verification mismatch; cached pass discarded"),
                     Err(error) => eprintln!(
-                        "test cache: verification mismatch; could not discard cached pass ({error:#})"
+                        "test cache: verification mismatch; could not discard cached pass ({error:#}); use --no-cache and clear the cache before enabling hits"
                     ),
                 }
             }

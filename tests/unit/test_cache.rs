@@ -47,7 +47,10 @@ fn storage_rejects_an_unusable_directory_and_respects_its_budget() -> Result<()>
     let project = store.0.join("project");
     std::fs::create_dir(&project)?;
     let disabled = crate::build_cache::Options::Disabled { explicit: true };
-    assert_eq!(disabled.build(&project, [0; 32], || Ok(vec![1]))?, [1]);
+    assert_eq!(
+        disabled.record(&project, [0; 32], |_| true, || Ok(vec![1]))?,
+        [1]
+    );
     let base_file = store.0.join("file");
     std::fs::write(&base_file, b"unrelated file")?;
     assert!(Cache::open(&base_file, &project, 4096, DIRECTORY).is_err());
@@ -98,5 +101,40 @@ fn readonly_namespace_bypasses_hits_and_invalidates_writable_records() -> Result
     fs::set_permissions(&namespace, permissions)?;
     result?;
     assert_eq!(cache.load(&key)?, None);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn restoring_only_directory_access_cannot_revive_a_read_only_pass() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    fs::create_dir(&project)?;
+    let suite = wat::parse_str("(module (func (export \"test_wrong\") (result i32) i32.const 0))")?;
+    let target = wat::parse_str("(module)")?;
+    let key = key(&suite, &target);
+    let mut options = Options {
+        base: Some(store.0.clone()),
+        budget: 4096,
+        verify: true,
+        bypass: false,
+    };
+    let cache = Cache::open(&store.0, &project, options.budget, DIRECTORY)?;
+    cache.store(&key, PASSED)?;
+    let namespace = store.0.join(DIRECTORY);
+    let record = fs::read_dir(&namespace)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
+        .context("missing cached pass")?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o400))?;
+    let permissions = fs::metadata(&namespace)?.permissions();
+    fs::set_permissions(&namespace, fs::Permissions::from_mode(0o500))?;
+    let verified = options.run(&store.0, &project, &suite, &target);
+    fs::set_permissions(&namespace, permissions)?;
+    assert_eq!(verified?, 1);
+    options.verify = false;
+    assert_eq!(options.run(&store.0, &project, &suite, &target)?, 1);
     Ok(())
 }

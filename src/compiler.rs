@@ -203,16 +203,40 @@ impl SourceSnapshot {
         Case::normalize(&mut build.tests)?;
         Ok(build)
     }
+    // Reuse only results for the same source bytes handed to the guest.
+    // The operation distinguishes a production module from a native test bundle.
+    fn cached(
+        &self,
+        cache: crate::build_cache::Options,
+        action: &[u8],
+        eligible: impl Fn(&[u8]) -> bool,
+        encode: impl FnOnce(Build) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let (disk, name, tests) =
+            typed_disk(&self.entry, &self.root, Some(&self.expansion.text), None)
+                .map_err(|error| self.typed_error(error))?;
+        let compiler = crate::host::bundled_compiler().map_err(|error| self.typed_error(error))?;
+        let key = crate::build_cache::key(action, &self.raw, &disk, name, tests, &compiler)?;
+        cache.record(&self.root, key, eligible, || {
+            let build = crate::host::typed_with_compiler(
+                disk,
+                name,
+                crate::host::TypedCommand::Build { tests },
+                compiler,
+            )
+            .with_context(|| self.entry.display().to_string())
+            .map_err(|error| self.typed_error(error))?;
+            encode(self.finish(build)?)
+        })
+    }
 }
 
-// Use the validated typed snapshot for both the cache key and the guest.
-// The cache never services editors, runs, tests, coverage or proof commands.
 pub(crate) fn build_artifact(
     entry: &Path,
     root: &Path,
     cache: crate::build_cache::Options,
 ) -> Result<Vec<u8>> {
-    if matches!(cache, crate::build_cache::Options::Disabled { .. }) {
+    if !cache.enabled() {
         cache.bypass("disabled");
         return Ok(build(entry, root)?.wasm);
     }
@@ -221,26 +245,34 @@ pub(crate) fn build_artifact(
         cache.bypass("seed compiler");
         return Ok(source.finish(build)?.wasm);
     }
-    let (disk, name, tests) = typed_disk(
-        &source.entry,
-        &source.root,
-        Some(&source.expansion.text),
-        None,
+    source.cached(
+        cache,
+        b"production",
+        |bytes| validate(bytes).is_ok(),
+        |build| Ok(build.wasm),
     )
-    .map_err(|error| source.typed_error(error))?;
-    let compiler = crate::host::bundled_compiler().map_err(|error| source.typed_error(error))?;
-    let key = crate::build_cache::key(&source.raw, &disk, name, tests, &compiler)?;
-    cache.build(&source.root, key, || {
-        let build = crate::host::typed_with_compiler(
-            disk,
-            name,
-            crate::host::TypedCommand::Build { tests },
-            compiler,
-        )
-        .with_context(|| source.entry.display().to_string())
-        .map_err(|error| source.typed_error(error))?;
-        Ok(source.finish(build)?.wasm)
-    })
+}
+
+pub(crate) fn source_test_artifacts(
+    entry: &Path,
+    root: &Path,
+    text: &str,
+    cache: crate::build_cache::Options,
+) -> Result<crate::suite::artifact::CompiledTests> {
+    use crate::suite::artifact::CompiledTests;
+
+    let (source, seed) = prepare_snapshot(entry, root, Some(text), None)?;
+    if let Some(build) = seed {
+        cache.bypass("seed compiler");
+        return CompiledTests::from_build(source.finish(build)?);
+    }
+    let record = source.cached(
+        cache,
+        b"inline-test-artifacts-v1",
+        CompiledTests::eligible,
+        |build| CompiledTests::from_build(build)?.encode(),
+    )?;
+    CompiledTests::decode(&record)
 }
 
 fn prepare_snapshot(

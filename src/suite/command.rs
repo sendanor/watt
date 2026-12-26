@@ -11,7 +11,8 @@ pub struct Options {
     pub external: Option<PathBuf>,
     pub report: Option<PathBuf>,
     pub compare: Option<PathBuf>,
-    pub(crate) cache: crate::test_cache::Options,
+    pub(crate) no_cache: bool,
+    pub(crate) verify_cache: bool,
 }
 
 impl Options {
@@ -28,6 +29,24 @@ impl Options {
             !self.emit || self.output.is_some(),
             "--emit-wasm requires -o"
         );
+        let inline_only = !binary(path)
+            && !self.emit
+            && !self.coverage
+            && self.target.is_none()
+            && self.external.is_none()
+            && self.report.is_none()
+            && self.compare.is_none();
+        let source_cache = inline_only
+            .then(|| {
+                let verify = self.verify_cache
+                    && std::env::var_os("WATT_BUILD_CACHE_DIR").is_some_and(|dir| !dir.is_empty());
+                crate::build_cache::Options::from_host(self.no_cache, verify)
+            })
+            .transpose()?;
+        let cache = crate::test_cache::Options::from_host(
+            self.no_cache,
+            self.verify_cache && !source_cache.as_ref().is_some_and(|cache| cache.enabled()),
+        )?;
         let mut tests = vec![];
         let mut rules = Rules::new();
         let mut production = vec![];
@@ -48,6 +67,16 @@ impl Options {
                 ensure!(external.is_none(), "expected a single external suite");
                 external = Some(path);
             } else {
+                if let Some(source_cache) = source_cache {
+                    if !source_cache.enabled() {
+                        source_cache.bypass("disabled");
+                    } else if minimum.is_none() {
+                        return compiler::source_test_artifacts(path, root, &text, source_cache)?
+                            .run();
+                    } else {
+                        source_cache.bypass("required coverage");
+                    }
+                }
                 let build = compiler::snapshot(path, root, Some(&text))?;
                 tests = build.tests;
                 rules = build.rules;
@@ -152,10 +181,10 @@ impl Options {
             && minimum.is_none()
             && self.report.is_none()
             && self.compare.is_none();
-        if let Some(base) = self.cache.directory().filter(|_| compiled_pair) {
-            return self.cache.run(base, root, &bytes, &production);
+        if let Some(base) = cache.directory().filter(|_| compiled_pair) {
+            return cache.run(base, root, &bytes, &production);
         }
-        self.cache.bypass(if compiled_pair {
+        cache.bypass(if compiled_pair {
             "disabled"
         } else {
             "requires an ordinary compiled suite and target"

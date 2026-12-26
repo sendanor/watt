@@ -1,3 +1,4 @@
+pub(crate) mod artifact;
 pub mod command;
 pub mod generate;
 // The compiler grant and the Wasm export vector length are unsigned i32.

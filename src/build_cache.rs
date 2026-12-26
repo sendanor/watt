@@ -44,10 +44,15 @@ impl Options {
         }
     }
 
-    pub(crate) fn build(
+    pub(crate) fn enabled(&self) -> bool {
+        matches!(self, Self::Enabled { .. })
+    }
+
+    pub(crate) fn record(
         self,
         workspace: &Path,
         key: Key,
+        eligible: impl Fn(&[u8]) -> bool,
         compile: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         let Self::Enabled {
@@ -67,7 +72,7 @@ impl Options {
         };
         let previous = match cache
             .load(&key)
-            .map(|artifact| artifact.filter(|bytes| crate::compiler::validate(bytes).is_ok()))
+            .map(|artifact| artifact.filter(|bytes| eligible(bytes)))
         {
             Ok(Some(bytes)) if !verify => {
                 if let Err(error) = cache.check_writable(&key) {
@@ -94,17 +99,25 @@ impl Options {
                 eprintln!("build cache: verified");
                 return Ok(bytes);
             }
-            // Remove an entry we now know is wrong even if publishing
-            // the replacement fails, for example when storage is full.
-            if let Err(error) = cache.discard(&key).and_then(|_| cache.store(&key, &bytes)) {
-                unavailable(&error);
+            // Invalidate the bad entry even if there is no space to repair it.
+            match cache.discard(&key) {
+                Ok(()) => store_eligible(&cache, &key, &bytes, eligible),
+                Err(error) => eprintln!(
+                    "build cache: could not discard the invalid entry ({error:#}); use --no-cache and clear the cache before enabling hits"
+                ),
             }
             anyhow::bail!("build cache: verification mismatch; rebuilt artifact differs");
         }
-        if let Err(error) = cache.store(&key, &bytes) {
-            unavailable(&error);
-        }
+        store_eligible(&cache, &key, &bytes, eligible);
         Ok(bytes)
+    }
+}
+
+fn store_eligible(cache: &Cache, key: &Key, bytes: &[u8], eligible: impl Fn(&[u8]) -> bool) {
+    if !eligible(bytes) {
+        eprintln!("build cache: bypass (artifact is outside the cache profile)");
+    } else if let Err(error) = cache.store(key, bytes) {
+        unavailable(&error);
     }
 }
 
@@ -113,6 +126,7 @@ fn unavailable(error: &anyhow::Error) {
 }
 
 pub(crate) fn key(
+    action: &[u8],
     raw: &str,
     disk: &Disk,
     entry: &str,
@@ -122,6 +136,7 @@ pub(crate) fn key(
     let mut hash = Sha256::new();
     for bytes in [
         DIRECTORY.as_bytes(),
+        action,
         env!("CARGO_PKG_VERSION").as_bytes(),
         std::env::consts::OS.as_bytes(),
         std::env::consts::ARCH.as_bytes(),
@@ -136,6 +151,7 @@ pub(crate) fn key(
         include_bytes!("source/expand.rs").as_slice(),
         include_bytes!("source/spec.rs").as_slice(),
         include_bytes!("suite.rs").as_slice(),
+        include_bytes!("suite/artifact.rs").as_slice(),
         compiler,
         entry.as_bytes(),
         &[u8::from(tests)],

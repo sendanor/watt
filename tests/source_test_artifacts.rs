@@ -1,0 +1,216 @@
+mod common;
+use common::Project;
+use std::fs::{self, File, FileTimes};
+use std::path::Path;
+use std::process::{Command, Output};
+
+const ENTRY: &str = r#"(module
+  (distinct $Count i32)
+  (import-source "lib/number.watt" "number" (func $number (result i32)))
+  (func (export "probe") (result i32)
+    (test $known (args) (expect 7))
+    (call $number)))"#;
+const LEAF: &str = r#"(module (func (export "number") (result i32) (i32.const 7)))"#;
+
+fn command(project: &Project, store: &Project) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_watt"));
+    command
+        .current_dir(&project.0)
+        .env("WATT_BUILD_CACHE_DIR", &store.0)
+        .env_remove("WATT_BUILD_CACHE_BYTES")
+        .env_remove("WATT_TEST_CACHE_DIR")
+        .env_remove("WATT_TEST_FUEL");
+    command
+}
+
+fn result(output: Output, status: i32) -> (String, String) {
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(status), "{err}");
+    (String::from_utf8(output.stdout).unwrap(), err.into_owned())
+}
+
+fn test(project: &Project, store: &Project, extra: &[&str], status: i32) -> (String, String) {
+    result(
+        command(project, store)
+            .args(["test", "main.watt"])
+            .args(extra)
+            .output()
+            .unwrap(),
+        status,
+    )
+}
+
+fn count(store: &Path) -> usize {
+    fs::read_dir(store.join("watt-build-v1"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "entry")
+        })
+        .count()
+}
+
+#[test]
+fn native_source_tests_reuse_artifacts_and_run_fresh_on_every_hit() {
+    let project = Project::new("source-test-artifacts");
+    let store = Project::new("source-test-artifact-store");
+    project.put("main.watt", ENTRY);
+    project.put("lib/number.watt", LEAF);
+    let no_cache = test(&project, &store, &["--no-cache"], 0);
+    assert!(no_cache.1.contains("build cache: bypass"));
+    assert!(!store.0.join("watt-build-v1").exists());
+
+    for (flags, reason) in [
+        (&[][..], "miss"),
+        (&[][..], "hit"),
+        (&["--verify-cache"][..], "verified"),
+    ] {
+        let (out, err) = test(&project, &store, flags, 0);
+        assert!(err.contains(&format!("build cache: {reason}")), "{err}");
+        assert_eq!(out, no_cache.0);
+    }
+    assert_eq!(count(&store.0), 1);
+
+    // Keep both size and mtime identical. The linked implementation changes,
+    // so the test fails even on the next compilation-artifact hit.
+    let path = project.0.join("lib/number.watt");
+    let before = path.metadata().unwrap();
+    project.put("lib/number.watt", &LEAF.replace("const 7", "const 8"));
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    let after = path.metadata().unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+    for reason in ["miss", "hit"] {
+        let (out, err) = test(&project, &store, &[], 1);
+        assert!(err.contains(&format!("build cache: {reason}")), "{err}");
+        assert!(out.contains("FAIL"));
+    }
+
+    // Only the expectation changes. The implementation is unchanged and
+    // the new suite still needs its own entry.
+    project.put("main.watt", &ENTRY.replace("expect 7", "expect 8"));
+    let (out, err) = test(&project, &store, &[], 0);
+    assert!(err.contains("build cache: miss"), "{err}");
+    assert_eq!(out, no_cache.0);
+    let (_, err) = result(
+        command(&project, &store)
+            .env("WATT_TEST_FUEL", "1")
+            .args(["test", "main.watt"])
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert!(
+        err.contains("build cache: hit") && err.contains("all fuel consumed"),
+        "{err}"
+    );
+    assert_eq!(count(&store.0), 3);
+
+    fs::remove_file(path).unwrap();
+    let (_, err) = test(&project, &store, &[], 2);
+    assert!(
+        err.contains("lib/number.watt") && !err.contains("build cache: hit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn measured_and_open_source_tests_stay_out_of_the_artifact_cache() {
+    let project = Project::new("source-test-fresh");
+    let store = Project::new("source-test-fresh-store");
+    project.put("main.watt", ENTRY);
+    project.put("lib/number.watt", LEAF);
+    test(&project, &store, &["--coverage"], 0);
+    test(&project, &store, &["--report", "tests.json"], 0);
+    assert!(project.read("tests.json").starts_with(b"{"));
+    test(&project, &store, &["--emit-wasm", "-o", "suite.wasm"], 0);
+    assert!(!store.0.join("watt-build-v1").exists());
+
+    project.put("main.watt", &format!(";; @coverage lines >= 100%\n{ENTRY}"));
+    let (_, err) = test(&project, &store, &[], 0);
+    assert!(
+        err.contains("build cache: bypass (required coverage)"),
+        "{err}"
+    );
+    assert!(!store.0.join("watt-build-v1").exists());
+
+    project.put(
+        "main.watt",
+        &ENTRY.replace("import-source \"lib/number.watt\"", "import \"host\""),
+    );
+    let (_, err) = test(&project, &store, &[], 2);
+    assert!(
+        err.contains("outside the cache profile") && err.contains("target instantiation failed"),
+        "{err}"
+    );
+    assert_eq!(count(&store.0), 0);
+}
+
+#[test]
+fn a_malformed_bundle_is_rebuilt_and_cannot_replace_the_production_module() {
+    use sha2::{Digest, Sha256};
+
+    let project = Project::new("source-test-record-integrity");
+    let store = Project::new("source-test-record-integrity-store");
+    project.put("main.watt", ENTRY);
+    project.put("lib/number.watt", LEAF);
+    let pass = test(&project, &store, &[], 0).0;
+    let namespace = store.0.join("watt-build-v1");
+    let record = fs::read_dir(namespace)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
+        .unwrap();
+    let correct = fs::read(&record).unwrap();
+    let malformed = u64::MAX.to_le_bytes();
+    let mut blob = correct[..32].to_vec();
+    blob.extend(Sha256::digest(malformed));
+    blob.extend(malformed);
+    fs::write(&record, blob).unwrap();
+    let (out, err) = test(&project, &store, &[], 0);
+    assert!(err.contains("build cache: miss"), "{err}");
+    assert_eq!(out, pass);
+    assert_eq!(fs::read(record).unwrap(), correct);
+
+    let (_, err) = result(
+        command(&project, &store)
+            .args(["build", "main.watt", "-o", "target.wasm"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(err.contains("build cache: miss"), "{err}");
+    let (suite, rest) = artifact_bytes(&correct[64..]);
+    let (target, _) = artifact_bytes(rest);
+    test(
+        &project,
+        &store,
+        &["--emit-wasm", "-o", "fresh-tests.wasm"],
+        0,
+    );
+    assert_eq!(project.read("fresh-tests.wasm"), suite);
+    assert_eq!(project.read("target.wasm"), target);
+    assert_eq!(count(&store.0), 2);
+    assert_eq!(
+        project.cli(&["run", "target.wasm", "--invoke", "probe"], 0),
+        "7\n"
+    );
+    assert_eq!(test(&project, &store, &[], 0).0, pass);
+}
+
+fn artifact_bytes(record: &[u8]) -> (&[u8], &[u8]) {
+    let (length, rest) = record.split_first_chunk().unwrap();
+    let size = usize::try_from(u64::from_le_bytes(*length)).unwrap();
+    rest.split_at(size)
+}

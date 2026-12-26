@@ -39,17 +39,34 @@ invalidate the stale entry before saving the corrected artifact. If there
 is no usable entry, verification reports a miss and builds a fresh artifact.
 
 If verification reports a mismatch and a storage error, use `--no-cache`
-for fresh builds. Clear `watt-build-v1` while WATT is idle before allowing
-hits again. Restoring write access alone can leave a stale entry in place.
+for fresh builds or inline-test compilations. Clear `watt-build-v1` while
+WATT is idle before allowing hits again. Restoring write access alone can
+leave a stale entry in place.
 
 The reserved `watt-build-v1` subdirectory holds the cache. Use an existing
 absolute path on a trusted local filesystem. Ordinary hits require writable
-cache storage. The default budget is
-64 MiB. Set `WATT_BUILD_CACHE_BYTES` to change it. Entries are charged at
+cache storage. The default budget is 64 MiB. Set `WATT_BUILD_CACHE_BYTES`
+to change it. Entries are charged at
 least 4 KiB each. Writes evict older entries when making room and publish
 whole files atomically. Removing the subdirectory when WATT is idle clears
 the cache. Seed builds, proof builds, coverage and profiling continue to run
 fresh. WATTLE and Studio use their own execution paths.
+
+### Reuse artifacts when running inline tests
+
+With `WATT_BUILD_CACHE_DIR` configured, the native CLI can reuse the suite
+and target for a typed source file with inline tests.
+
+```sh
+watt test examples/types/records.watt
+watt test examples/types/records.watt --verify-cache
+```
+
+The suite and target are saved together from one source snapshot. Each run
+still executes the tests and prints the current result. The artifact cache
+only applies to ordinary inline tests on closed targets. Coverage, reports,
+comparisons, external suites, explicit targets and suite export compile
+fresh. Use `--no-cache` to force a fresh compilation of inline tests.
 
 ## Reuse compiled test results
 
@@ -80,9 +97,9 @@ the parent directory and any separate build cache intact.
 
 The cache accepts suites that import only target functions and targets
 with no imports. Floating-point operations and memory or table growth
-always run fresh. Source-based tests, coverage, reports and comparisons
-also run fresh. Failures and traps outside expected passing tests are
-never saved as results.
+always run fresh. Source-based tests always execute, including on an
+artifact hit. Coverage, reports and comparisons also run fresh. Failures
+and traps outside expected passing tests are never saved as results.
 
 ## Make one change
 

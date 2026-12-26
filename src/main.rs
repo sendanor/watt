@@ -442,7 +442,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 external,
                 coverage,
                 target,
-                cache: test_cache::Options::from_host(no_cache, verify_cache)?,
+                no_cache,
+                verify_cache,
             }
             .run(&path, &root);
         }
