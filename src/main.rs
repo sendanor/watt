@@ -44,16 +44,25 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
-// Resolve existing aliases and normalize the parent of a new output file.
+// Resolve aliases before creating an output. A dangling symlink may
+// become an alias as soon as another output is written.
 fn destination(path: &Path) -> Result<PathBuf> {
-    if path.try_exists()? {
-        return Ok(path.canonicalize()?);
+    let mut path = env::current_dir()?.join(path);
+    loop {
+        if path.try_exists()? {
+            return Ok(path.canonicalize()?);
+        }
+        let parent = path.parent().context("missing output directory")?;
+        match fs::read_link(&path) {
+            Ok(target) => path = parent.join(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(parent
+                    .canonicalize()?
+                    .join(path.file_name().context("missing output name")?));
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    let path = env::current_dir()?.join(path);
-    let parent = path.parent().context("missing output directory")?;
-    Ok(parent
-        .canonicalize()?
-        .join(path.file_name().context("missing output name")?))
 }
 
 // Reject multiply linked destinations before opening them for truncation.
