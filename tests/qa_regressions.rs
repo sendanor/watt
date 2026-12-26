@@ -1082,3 +1082,58 @@ fn pure_library_calls_follow_source_links_without_granting_host_effects() {
     );
     assert_eq!(p.read("entry.wasm"), production);
 }
+
+#[test]
+fn merged_suite_emission_checks_even_untested_interface_members_before_writing() {
+    let p = Project::new("suite-emission-bindings");
+    p.put(
+        "impl.watt",
+        r#"(module
+          (func (export "id") (param i32) (result i32) local.get 0)
+          (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))"#,
+    );
+    let interface = "(interface $Api
+          (func $id (param i32) (result i32))
+          (func $twice (param i32) (result i32)))
+        (test-suite $Checks (target $Api)
+          (test $twice $double (args 4) (expect 8)))";
+    let merged = [
+        "test",
+        "impl.watt",
+        "--suite",
+        "cases.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "cases.json",
+    ];
+    let standalone = ["test", "cases.watt", "--emit-wasm", "-o", "external.wasm"];
+    p.put("cases.watt", interface);
+    p.cli(&standalone, 0);
+    p.cli(&merged, 0);
+    let suite = p.read("suite.wasm");
+    let report = p.read("cases.json");
+    assert_eq!(suite, p.read("external.wasm"));
+    p.cli(&["build", "impl.watt", "-o", "impl.wasm"], 0);
+    let log = p.cli(&["test", "suite.wasm", "--target", "impl.wasm"], 0);
+    assert!(log.contains("PASS test_twice@double"), "{log}");
+
+    for (spec, name) in [
+        (interface.replace("$id", "$absent"), "absent"),
+        (interface.replace("$id (param i32", "$id (param i64"), "id"),
+        (interface.replace("$twice", "$missing"), "missing"),
+        (
+            interface.replace("$twice (param i32", "$twice (param i64"),
+            "twice",
+        ),
+    ] {
+        p.put("cases.watt", &spec);
+        // The interface remains valid on its own. Only this pairing is invalid.
+        p.cli(&standalone, 0);
+        let error = p.cli(&merged, 2);
+        assert!(error.contains(name), "{error}");
+        assert_eq!(p.read("suite.wasm"), suite);
+        assert_eq!(p.read("cases.json"), report);
+    }
+}
