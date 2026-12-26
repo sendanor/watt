@@ -810,6 +810,41 @@ fn maps_linking_expansion_guards_and_failed_growth() {
 }
 
 #[test]
+fn typed_profile_points_to_the_original_macro_call_and_argument() {
+    let p = Project::new("typed-macro-profile");
+    // Keep the entire input on one physical line. The compiler appends the
+    // private helper on another line and lengthens the call before its argument.
+    let source = concat!(
+        "(module (distinct $Token i32) ",
+        "(macro $inc (param $x i32) (result i32) (i32.add (local.get $x) (i32.const 1))) ",
+        "(func (export \"main\") (result i32) ($inc (i32.const 6))))"
+    );
+    p.put("typed.watt", source);
+    let report = json_run(
+        &p,
+        &[
+            "profile",
+            "typed.watt",
+            "--no-sampling",
+            "--pprof",
+            "typed.pb",
+        ],
+    );
+    assert_eq!(report["results"], json!([7]));
+    let call = source.rfind("$inc").unwrap() + 1;
+    let argument = source.find("i32.const 6").unwrap() + 1;
+    let sites = report["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 5);
+    for (site, column) in sites.iter().zip([argument, call, call, call, call]) {
+        assert_eq!(site["file"], "typed.watt");
+        assert_eq!(site["line"], 1, "{site}");
+        assert_eq!(site["column"], column, "{site}");
+        assert_eq!(site["hits"], 1);
+    }
+    check_pprof(&p.read("typed.pb"), &report);
+}
+
+#[test]
 fn typed_and_binary_profiles_share_watt_counters() {
     let p = project("typed-profile");
     p.put(
