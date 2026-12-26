@@ -43,7 +43,7 @@ pub struct TypeImport {
 }
 
 pub struct Source {
-    pub benchmarks: Vec<(u32, crate::measure::Case)>,
+    pub benchmarks: Vec<(u32, Span, crate::measure::Case)>,
     pub rules: BTreeMap<u32, contract::Rule>,
     pub type_imports: Vec<TypeImport>,
     pub wasm: Vec<u8>,
@@ -580,8 +580,15 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                     }
                 }
                 for bench in field.children.iter().filter(|f| f.head() == "benchmark") {
-                    benchmarks.push((function, spec::benchmark(bench, 1)?));
-                    blank(&mut wat[bench.start..bench.start + bench.text.len()]);
+                    let span = bench.span(source);
+                    let case = spec::benchmark(bench, 1).with_context(|| {
+                        expand::Located(
+                            span.start,
+                            format!("{}: invalid inline benchmark", display(&span)),
+                        )
+                    })?;
+                    blank(&mut wat[span.start..span.end]);
+                    benchmarks.push((function, span, case));
                 }
                 for test in field.children.iter().filter(|f| f.head() == "test") {
                     let span = test.span(source);

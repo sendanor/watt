@@ -300,10 +300,13 @@ pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Ca
 }
 
 pub fn benchmarks(text: &str) -> Result<Vec<crate::measure::Case>> {
-    benchmark_cases(declarations(text)?)
+    benchmark_cases(text, declarations(text)?)
 }
 
-fn benchmark_cases([interface, suite]: [Form<'_>; 2]) -> Result<Vec<crate::measure::Case>> {
+fn benchmark_cases(
+    text: &str,
+    [interface, suite]: [Form<'_>; 2],
+) -> Result<Vec<crate::measure::Case>> {
     ensure!(
         suite.head() == "benchmark-suite",
         "expected benchmark-suite"
@@ -319,14 +322,21 @@ fn benchmark_cases([interface, suite]: [Form<'_>; 2]) -> Result<Vec<crate::measu
     }
     let mut cases = vec![];
     for entry in &suite.children[3..] {
-        ensure!(entry.head() == "benchmark", "expected benchmark");
-        let target =
-            identifier_key(entry.identifier()).context("expected a named benchmark target")?;
-        let ty = types
-            .get(target.as_ref())
-            .context("unknown benchmark target")?;
-        let mut case = benchmark(entry, 2)?;
-        case.bind(target.as_ref(), ty)?;
+        let case = (|| -> Result<_> {
+            ensure!(entry.head() == "benchmark", "expected benchmark");
+            let target =
+                identifier_key(entry.identifier()).context("expected a named benchmark target")?;
+            let ty = types
+                .get(target.as_ref())
+                .context("unknown benchmark target")?;
+            let mut case = benchmark(entry, 2)?;
+            case.bind(target.as_ref(), ty)?;
+            Ok(case)
+        })()
+        .with_context(|| {
+            let span = entry.span(text);
+            super::expand::Located(span.start, format!("{span}: invalid benchmark case"))
+        })?;
         cases.push(case);
     }
     ensure!(!cases.is_empty(), "empty benchmark suite");
@@ -338,7 +348,7 @@ pub fn check(text: &str, file: &str) -> Result<()> {
     minimum(text)?;
     let forms = declarations(text)?;
     if forms[1].head() == "benchmark-suite" {
-        benchmark_cases(forms)?;
+        benchmark_cases(text, forms)?;
     } else {
         external_cases(text, file, forms)?;
     }
