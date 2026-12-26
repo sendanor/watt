@@ -3264,3 +3264,24 @@ fn measurement_driver_source_lines() -> Result<()> {
     report("measure.watt", source, &missing, lines.len());
     Ok(())
 }
+
+#[test]
+#[should_panic(expected = "alias.watt overlapping data at 4294967295")]
+fn bootstrap_data_ranges_use_unsigned_memory32_addresses() {
+    // Validate without allocating the 65,536 pages. The last byte ends at
+    // 2^32, and its signed and unsigned spellings name the same address.
+    let check = |file, fields: &str| {
+        let bytes = wat::parse_str(format!("(module (memory 65536) {fields})")).unwrap();
+        Validator::new().validate_all(&bytes).unwrap();
+        check_data_ranges(file, &bytes).unwrap();
+    };
+    check(
+        "adjacent.watt",
+        r#"(data (i32.const 65535) "A") (data (i32.const 65536) "B")
+           (data (i32.const 4294967294) "C") (data (i32.const -1) "D")"#,
+    );
+    check(
+        "alias.watt",
+        r#"(data (i32.const 4294967295) "A") (data (i32.const -1) "B")"#,
+    );
+}
