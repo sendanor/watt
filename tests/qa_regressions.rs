@@ -707,3 +707,70 @@ fn test_result_lines_escape_controls_without_changing_report_identity() {
         );
     }
 }
+
+#[test]
+fn secondary_exports_preserve_the_implementation_contract() {
+    let p = Project::new("secondary-contract");
+    p.put(
+        "id.watt",
+        r#"(module
+          (func $id (export "z") (param $v i32) (result i32)
+            (requires (i32.gt_s (local.get $v) (i32.const 0)))
+            (ensures (i32.eq (local.get $result) (local.get $v)))
+            (property $same (seed 11) (cases 1) (range 7 9) (oracle (local.get $v)))
+            (local.get $v))
+          (export "a" (func $id)))"#,
+    );
+    let suite = |name: &str, arg: i32, expected: &str| {
+        format!(
+            "(interface $Api (func ${name} (param i32) (result i32)))
+         (test-suite $Checks (target $Api) (test ${name} $probe (args {arg}) (expect {expected})))"
+        )
+    };
+    let merged = [
+        "test",
+        "id.watt",
+        "--suite",
+        "tests.watt",
+        "--report",
+        "cases.json",
+    ];
+    let external = ["test", "tests.watt", "--impl", "id.watt"];
+    let emit = [
+        "test",
+        "id.watt",
+        "--suite",
+        "tests.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+    ];
+    p.put("tests.watt", &suite("z", 5, "5"));
+    p.cli(&merged, 0);
+    p.cli(&external, 0);
+    p.cli(&emit, 0);
+    let bytes = p.read("suite.wasm");
+    let report = p.read("cases.json");
+    let data: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    // Only the first export generates the property. The external test keeps its own binding.
+    let tests = data["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2);
+    assert_eq!(tests[0]["id"], "test_a@same-0");
+    assert_eq!(tests[1]["id"], "test_z@probe");
+    for name in ["a", "z"] {
+        for (arg, expected, message) in [
+            (0, "(trap unreachable)", "PRECONDITION_FAILED"),
+            (5, "6", "contradicts postcondition"),
+        ] {
+            // An expected trap must not turn a rejected input into a passing test.
+            p.put("tests.watt", &suite(name, arg, expected));
+            for args in [&merged[..], &external[..], &emit[..]] {
+                let err = p.cli(args, 2);
+                assert!(err.contains(message), "{err}");
+                assert!(err.contains(&format!("test_{name}@probe")), "{err}");
+            }
+            assert_eq!(p.read("suite.wasm"), bytes);
+            assert_eq!(p.read("cases.json"), report);
+        }
+    }
+}
