@@ -2595,6 +2595,11 @@
   (data (i32.const 63000) "--hover\00call\00return_call\00ref.func\00")
   (global $hover (mut i32) (i32.const 0))
 
+  ;; These operators take one direct function reference.
+  (func $function_reference_op (param $p i32) (result i32)
+    (i32.or (call $is (local.get $p) (i32.const 63008))
+      (i32.or (call $is (local.get $p) (i32.const 63013)) (call $is (local.get $p) (i32.const 63025)))))
+
   ;; Syntax records skip comments and preserve quoted strings as atoms.
   (func $hover_reference (param $at i32) (result i32) (local $p i32) (local $prev i32)
     (local.set $p (call $next (global.get $output)))
@@ -2606,8 +2611,7 @@
         (if (i32.and (i32.ne (call $initial (local.get $p)) (i32.const 40))
             (i32.lt_u (i32.sub (local.get $at) (i32.load (local.get $p))) (i32.load offset=4 (local.get $p))))
           (then
-            (if (i32.or (call $is (local.get $prev) (i32.const 63008))
-                (i32.or (call $is (local.get $prev) (i32.const 63013)) (call $is (local.get $prev) (i32.const 63025))))
+            (if (call $function_reference_op (local.get $prev))
               (then (return (local.get $p))))
             (br $done)))
         (local.set $p (call $next (local.get $p)))
@@ -5102,6 +5106,8 @@
   (data (i32.const 60670) "Expected a unique private macro.\0a\00")
   (data (i32.const 60710) "Cannot export a generated helper.\0a\00")
   (data (i32.const 60750) "Invalid i32 pipeline.\0a\00")
+  (data (i32.const 63400) "Function index cannot select a generated helper.\0a\00")
+  (data (i32.const 63452) "elem\00start\00")
   (data (i32.const 60800) "{\22text\22:\00")
   (data (i32.const 60820) ",\22origins\22:[\00")
   (data (i32.const 60840) "{\22generated\22:{\22start\22:\00")
@@ -5642,6 +5648,53 @@
           (local.set $p (call $after (local.get $p)))
           (br $more)))))
 
+  ;; The final module retains source indices and appends generated helpers.
+  ;; Check only references that would gain a binding from that appended range.
+  (func $original_function_index (param $id i32) (param $first i32) (param $endp i32)
+    (local $index i32)
+    (if (i32.gt_u (i32.sub (call $initial (local.get $id)) (i32.const 48)) (i32.const 9))
+      (then (return)))
+    (local.set $index (call $index (local.get $id)))
+    (if (i32.and (i32.ge_u (local.get $index) (local.get $first))
+        (i32.lt_u (local.get $index) (local.get $endp)))
+      (then
+        (global.set $lowering_site (local.get $id))
+        (if (i32.eqz (global.get $preparing))
+          (then
+            (call $location (i32.const 2) (local.get $id))
+            (call $print (i32.const 2) (i32.const 5280))))
+        (call $reject (i32.const 1) (i32.const 63400)))))
+
+  ;; Lists in element segments contain offsets, selectors or reference
+  ;; expressions. Only the segment's direct atoms can be function indices.
+  (func $private_references (param $first i32) (param $endp i32)
+    (local $p i32) (local $id i32)
+    (local.set $p (global.get $output))
+    (loop $more
+      (if (i32.lt_u (local.get $p) (global.get $free))
+        (then
+          (if (call $form (local.get $p) (i32.const 63452))
+            (then
+              (local.set $id (i32.add (local.get $p) (i32.const 32)))
+              (loop $elements
+                (if (i32.lt_u (local.get $id) (call $after (local.get $p)))
+                  (then
+                    (call $original_function_index (local.get $id) (local.get $first) (local.get $endp))
+                    (local.set $id (call $after (local.get $id)))
+                    (br $elements))))))
+          (if (call $form (local.get $p) (i32.const 63457))
+            (then
+              (local.set $id (i32.add (local.get $p) (i32.const 32)))
+              (if (i32.lt_u (local.get $id) (call $after (local.get $p)))
+                (then (call $original_function_index (local.get $id) (local.get $first) (local.get $endp))))))
+          (if (call $function_reference_op (local.get $p))
+            (then
+              (local.set $id (call $next (local.get $p)))
+              (if (i32.lt_u (local.get $id) (global.get $free))
+                (then (call $original_function_index (local.get $id) (local.get $first) (local.get $endp))))))
+          (local.set $p (call $next (local.get $p)))
+          (br $more)))))
+
   ;; Move definitions after the last user field so numeric references
   ;; keep their original indices. Helpers retain the full original suffix.
   (func $append_helpers (param $close_at i32) (local $h i32) (local $def i32) (local $id i32) (local $mark i32)
@@ -5825,7 +5878,11 @@
           (local.set $p (call $after (local.get $p)))
           (br $collect_defs))))
     (call $reserve_pipelines)
-    (if (i32.ne (global.get $helpers) (i32.const 11665408)) (then (call $private_exports (local.get $count))))
+    (if (i32.ne (global.get $helpers) (i32.const 11665408))
+      (then
+        (call $private_exports (local.get $count))
+        (call $private_references (local.get $count) (i32.add (local.get $count)
+            (i32.shr_u (i32.sub (global.get $helpers) (i32.const 11665408)) (i32.const 4))))))
     (local.set $p (call $next (global.get $output)))
     (loop $fields
       (if (i32.lt_u (local.get $p) (global.get $free))

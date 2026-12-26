@@ -100,6 +100,60 @@ fn macro_identifier(raw: &str) -> Option<std::result::Result<Cow<'_, str>, &str>
     })
 }
 
+fn check_helper_index(src: &str, id: &Form<'_>, helpers: &std::ops::Range<usize>) -> Result<()> {
+    ensure!(
+        super::index(id.text).is_none_or(|index| !helpers.contains(&index)),
+        Located(
+            id.start,
+            format!(
+                "{}: function index cannot select a generated helper near byte {}",
+                id.span(src),
+                id.start
+            )
+        )
+    );
+    Ok(())
+}
+
+// Inspect the original operands before appending functions. An otherwise
+// unresolved numeric reference must still fail after source expansion.
+fn check_helper_references(
+    src: &str,
+    form: &Form<'_>,
+    helpers: &std::ops::Range<usize>,
+) -> Result<()> {
+    match form.head() {
+        "start" => {
+            if let Some(id) = form.children.get(1) {
+                check_helper_index(src, id, helpers)?;
+            }
+        }
+        "elem" => {
+            // Selectors, offsets and expression items are nested forms.
+            for id in form.children[1..]
+                .iter()
+                .filter(|id| id.children.is_empty())
+            {
+                check_helper_index(src, id, helpers)?;
+            }
+        }
+        _ => {}
+    }
+    for pair in form.children.windows(2) {
+        if matches!(pair[0].text, "call" | "return_call" | "ref.func") {
+            check_helper_index(src, &pair[1], helpers)?;
+        }
+    }
+    for child in form
+        .children
+        .iter()
+        .filter(|child| !child.children.is_empty())
+    {
+        check_helper_references(src, child, helpers)?;
+    }
+    Ok(())
+}
+
 fn pure(f: &Form<'_>) -> bool {
     // Whitelist total operations. A call, memory read or possibly trapping
     // division could make stage reordering observable.
@@ -381,6 +435,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 }
             }
         }
+        check_helper_references(src, &root, &(declared..declared + helpers.len()))?;
     }
     for (definition, helper) in helpers {
         let start = result.text.len();
