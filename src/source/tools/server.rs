@@ -136,8 +136,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
             return Ok(());
         }
     }
-    let expanded = expand::lower(text, true)?;
-    compiler::isolated(&expanded.text)
+    compiler::isolated(text)
 }
 
 fn check_snapshot(

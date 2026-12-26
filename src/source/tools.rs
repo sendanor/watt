@@ -548,7 +548,7 @@ fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) ->
     if super::spec::is_suite(src)? {
         super::spec::check(src, file)?;
     } else if stdin && !path.is_file() {
-        compiler::isolated(&expand::lower(src, true)?.text)?;
+        compiler::isolated(src)?;
     } else {
         compiler::snapshot(path, root, Some(src))?;
     }

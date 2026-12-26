@@ -55,6 +55,7 @@ impl Reencode for Indices {
 struct Linker<'a> {
     selected_only: bool,
     buffers: Option<&'a BTreeMap<PathBuf, &'a str>>,
+    entry_expansion: Option<(&'a str, &'a source::expand::Expansion)>,
     root: PathBuf,
     stack: Vec<PathBuf>,
     libraries: BTreeMap<PathBuf, Exports>,
@@ -116,6 +117,7 @@ fn instrument_native(
         root: root.to_owned(),
         stack: vec![entry.to_owned()],
         probes: Some(probes),
+        entry_expansion: Some((raw, expansion)),
         ..Linker::default()
     };
     let (_, wasm) = linker.compile(entry, true, Some(&expansion.text))?;
@@ -309,6 +311,7 @@ fn prepare_snapshot(
     let mut linker = Linker {
         root: root.clone(),
         buffers,
+        entry_expansion: Some((&raw, &expansion)),
         ..Default::default()
     };
     linker.stack.push(entry.clone());
@@ -346,12 +349,17 @@ fn prepare_snapshot(
 }
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
-pub fn isolated(text: &str) -> Result<()> {
+pub fn isolated(raw: &str) -> Result<()> {
+    let expansion = source::expand::lower(raw, true)?;
+    let text = &expansion.text;
     source::spec::minimum(text)?;
     let (paths, cases) = source::dependencies(text)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
-    let mut linker = Linker::default();
+    let mut linker = Linker {
+        entry_expansion: Some((raw, &expansion)),
+        ..Default::default()
+    };
     match linker.compile(Path::new(file), true, Some(text)) {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
@@ -829,12 +837,13 @@ impl Linker<'_> {
             functions,
         };
 
-        if let (Some(map), Some(raw), Some(expanded)) = (&mut self.locations, original, expansion) {
+        let local_expansion = original.as_deref().zip(expansion.as_ref());
+        if let (Some(map), Some((raw, expanded))) = (&mut self.locations, local_expansion) {
             if entry {
                 source::spec::minimum(&raw)?;
             }
             let file = path.strip_prefix(&self.root)?;
-            map.record(start, file, &source.wat, &raw, &expanded)?;
+            map.record(start, file, &source.wat, raw, expanded)?;
         }
         let mut benchmarks = vec![];
         for (index, mut case) in source.benchmarks {
@@ -937,7 +946,16 @@ impl Linker<'_> {
             source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
         {
             if let Some(at) = source::instruction_location(&source.wat, &source.wasm, offset) {
-                let span = Span::at(&source.wat, at, 1);
+                let location = if entry {
+                    self.entry_expansion.or(local_expansion)
+                } else {
+                    local_expansion
+                };
+                let span = location.map_or_else(
+                    || Span::at(&source.wat, at, 1),
+                    |(raw, expansion)| Span::at(raw, expansion.original(at), 1),
+                );
+                // Keep the expanded byte for the existing query and editor map.
                 return Err(source::expand::Located(
                     at,
                     format!("{span}: PRECONDITION_FAILED at call"),
