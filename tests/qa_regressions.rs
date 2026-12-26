@@ -2746,6 +2746,65 @@ fn comparing_saved_suites_does_not_invent_test_or_contract_changes() {
 }
 
 #[test]
+fn comparison_keeps_history_separate_from_the_current_test_grant() {
+    let p = Project::new("compare-history-budget");
+    let both = r#"(module (func (export "id") (param i32) (result i32)
+  (test $one (args 1) (expect 1))
+  (test $two (args 2) (expect 2))
+  local.get 0))"#;
+    let run = |limit: &str, args: &[&str], code| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_TEST_CASES", limit)
+            .env_remove("WATT_TEST_CACHE_DIR")
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .args(["test", "id.watt"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        if code == 0 {
+            String::from_utf8(out.stdout).unwrap()
+        } else {
+            assert!(out.stdout.is_empty());
+            String::from_utf8(out.stderr).unwrap()
+        }
+    };
+    p.put("id.watt", both);
+    run("2", &["--report", "old.json"], 0);
+    let original = p.read("old.json");
+    p.put(
+        "id.watt",
+        &both.replace("(test $two (args 2) (expect 2))", ""),
+    );
+    let compare = ["--compare", "old.json", "--report", "current.json"];
+    let log = run("1", &compare, 0);
+    assert!(
+        log.lines().any(|line| line == "test_id@two: removed"),
+        "{log}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.starts_with("PASS "))
+            .collect::<Vec<_>>(),
+        ["PASS test_id@one (1)"]
+    );
+    let saved = p.read("current.json");
+
+    // Historical cases still need unique identities even above today's limit.
+    let mut invalid: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    invalid["tests"][1]["id"] = invalid["tests"][0]["id"].clone();
+    p.put("old.json", &invalid.to_string());
+    assert!(run("1", &compare, 2).contains("duplicate case identity"));
+    assert_eq!(p.read("current.json"), saved);
+
+    p.put("old.json", std::str::from_utf8(&original).unwrap());
+    p.put("id.watt", both);
+    assert!(run("1", &compare, 2).contains("test limit exceeded"));
+    assert_eq!(p.read("current.json"), saved);
+}
+
+#[test]
 fn duplicate_case_diagnostics_keep_the_decoded_export_on_one_line() {
     let p = Project::new("duplicate-case-lines");
     let emit = ["test", "f.watt", "--emit-wasm", "-o", "suite.wasm"];
