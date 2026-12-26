@@ -2155,3 +2155,68 @@ fn imported_coverage_directives_are_validated_without_raising_the_entry_minimum(
         assert_eq!(p.read("read.wasm"), b"prior output");
     }
 }
+
+#[test]
+fn benchmark_errors_mark_the_original_declaration() {
+    let p = Project::new("benchmark-origin");
+    let module = "(module\r\n  (macro $k (result i32) (i32.const 5))\r\n  \
+                  (func (result i32) ($k)) (func $id (export \"id\") (param i32) (result i32) ";
+    let standalone = "(interface $Api (func $id (param i32) (result i32)))\r\n\
+                      (benchmark-suite $B (target $Api)\r\n  ";
+    let emit = ["bench", "id.watt", "--emit-wasm", "-o", "bench.wasm"];
+    for (open, target, close) in [(module, "", " local.get 0))"), (standalone, "$id ", ")")] {
+        let prefix = format!("{open}(benchmark {target}\"first\" (args 1)) (; 🦎 ø ;) ");
+        let good = format!("{prefix}(benchmark {target}\"next\" (args 6) (expect 6)){close}");
+        p.put("id.watt", &good);
+        p.cli(&["check", "id.watt"], 0);
+        p.cli(&emit, 0);
+        let prior = p.read("bench.wasm");
+        for (text, marker, reason) in [
+            (
+                good.replace("(param i32) (result i32)", "(param i64) (result i64)"),
+                "first",
+                "benchmark requires",
+            ),
+            (
+                good.replace("(args 6)", "(args 6 7)"),
+                "next",
+                "invalid benchmark clause",
+            ),
+            (
+                good.replace("(args 6)", "(range 7 3) (args 6)"),
+                "next",
+                "reversed benchmark range",
+            ),
+            (
+                good.replace("next", r"\66irst"),
+                r"\66irst",
+                "duplicate benchmark name",
+            ),
+        ] {
+            let start = text
+                .find(&format!("(benchmark {target}\"{marker}\""))
+                .unwrap();
+            let column = text[..start].rsplit('\n').next().unwrap().chars().count() + 1;
+            p.put("id.watt", &text);
+            let error = p.cli(&["check", "id.watt"], 2);
+            assert!(
+                error.contains(reason) && error.contains(&format!("3:{column}:")),
+                "{error}"
+            );
+            let result: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "id.watt"], 0)).unwrap();
+            let diag = result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "INVALID_SOURCE")
+                .unwrap();
+            assert_eq!(
+                diag["span"],
+                serde_json::json!({"line":3,"column":column,"start":start,"end":start+1})
+            );
+            p.cli(&emit, 2);
+            assert_eq!(p.read("bench.wasm"), prior);
+        }
+    }
+}
