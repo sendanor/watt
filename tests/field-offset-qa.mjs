@@ -10,6 +10,12 @@ import { WASI } from "node:wasi"
 const compiler = new WebAssembly.Module(readFileSync(process.argv[2]))
 const root = mkdtempSync(join(tmpdir(), "field-offset-qa-"))
 const output = join(root, "probe.wasm")
+for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+  process.once(signal, () => {
+    rmSync(root, { recursive: true, force: true })
+    process.kill(process.pid, signal)
+  })
+}
 
 function compile(text, failure) {
   writeFileSync(join(root, "probe.watt"), text)
