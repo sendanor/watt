@@ -3156,7 +3156,7 @@ test("Studio trap diagnostics keep the failed test name on one line", async () =
   }
 });
 
-test("Studio link diagnostics keep the missing suite binding on one line", () => {
+test("Studio link diagnostics keep missing bindings on one line", () => {
   const assemble = text => compile(modules.compiler, { "input.wat": text }, "input.wat");
   const empty = assemble("(module)");
   for (const [member, display] of [
@@ -3167,9 +3167,12 @@ test("Studio link diagnostics keep the missing suite binding on one line", () =>
       (import "target" "${member}" (func $unit (result i32)))
       (func (export "test_smoke") (result i32) (call $unit)))`);
     const target = assemble(`(module (func (export "${member}") (result i32) i32.const 1))`);
-    const error = invoke(modules.runtime, empty, suite);
-    assert.ok(error.startsWith(`Error: cannot find definition for import target::${display} with type `), error);
-    assert.doesNotMatch(error, /[\r\n\u2028\u2029]/u);
+    const external = assemble(`(module (import "env" "${member}" (func (result i32))))`);
+    for (const [module, namespace] of [[empty, "target"], [external, "env"]]) {
+      const error = invoke(modules.runtime, module, suite);
+      assert.ok(error.startsWith(`Error: cannot find definition for import ${namespace}::${display} with type `), error);
+      assert.doesNotMatch(error, /[\r\n\u2028\u2029]/u);
+    }
     assert.equal(invoke(modules.runtime, target, suite), "PASS test_smoke");
   }
 });

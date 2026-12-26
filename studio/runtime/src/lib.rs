@@ -257,7 +257,8 @@ fn instantiate(
         linker.func_wrap("watt", "tick", record_event)?;
     }
     let instance = linker
-        .instantiate(&mut store, module)?
+        .instantiate(&mut store, module)
+        .map_err(link_diagnostic)?
         .ensure_no_start(&mut store)?;
     Ok((store, instance, linker))
 }
@@ -589,6 +590,12 @@ fn append_single_line(line: &mut String, text: &str) {
     }
 }
 
+fn link_diagnostic(error: wasmi::Error) -> String {
+    let mut line = String::new();
+    append_single_line(&mut line, &error.to_string());
+    line
+}
+
 fn run(
     engine: &Engine,
     module: &Module,
@@ -610,11 +617,7 @@ fn run(
             linker.instance(&mut store, "target", instance)?;
             let linked = linker
                 .instantiate(&mut store, tests.module)
-                .map_err(|error| {
-                    let mut line = String::new();
-                    append_single_line(&mut line, &error.to_string());
-                    line
-                })?
+                .map_err(link_diagnostic)?
                 .ensure_no_start(&mut store)?;
             let check = linked.get_typed_func::<(), i32>(&store, name)?;
             let result = check.call(&mut store, ());
