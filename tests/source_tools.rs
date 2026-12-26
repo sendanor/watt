@@ -389,6 +389,73 @@ fn lsp(p: &Project, messages: Vec<Value>) -> Vec<Value> {
     result
 }
 
+// Proposed editor contract for #9. Map arguments by position even when
+// port and zone have the same value. Count the preceding emoji as two
+// UTF-16 units. Keep hints out of the source and production module.
+const ROUTE: &str = r#"(module
+  (func $route (param $origin i32) (param $port i32) (param $zone i32)
+    (param $grant i32) (param $fare i32) (param $mode i32) (result i32)
+    (local.get $port))
+  (func (export "main") (result i32)
+    (; 🛰 ;) (call $route (i32.const 5) (i32.const 2) (i32.const 2) (i32.const 1) (i32.const 3) (i32.const 0))))
+"#;
+const NAMES: [&str; 6] = ["origin", "port", "zone", "grant", "fare", "mode"];
+
+#[test]
+fn parameter_hints_preserve_source_and_wasm() {
+    let p = Project::new("hint-source");
+    p.put("main.watt", ROUTE);
+    p.cli(&["build", "main.watt", "-o", "before.wasm"], 0);
+    let query = parse(&p.cli(&["query", "main.watt", "--symbol", "route"], 0));
+    let params = NAMES.map(|name| [name, "i32"]);
+    assert_eq!(query["symbols"][0]["params"], json!(params));
+    let preview = p.cli(&["fmt", "main.watt"], 0);
+    assert_eq!(p.read("main.watt"), ROUTE.as_bytes());
+    p.cli(&["fmt", "main.watt", "--write"], 0);
+    assert_eq!(p.read("main.watt"), preview.as_bytes());
+    p.cli(&["fmt", "main.watt", "--check"], 0);
+    p.cli(&["build", "main.watt", "-o", "after.wasm"], 0);
+    assert_eq!(p.read("before.wasm"), p.read("after.wasm"));
+}
+
+#[test]
+fn parameter_hints_label_each_folded_call_argument() {
+    let p = Project::new("hint-editor");
+    p.put("main.watt", ROUTE);
+    let doc = json!({"uri":format!("file://{}/main.watt", p.0.display())});
+    let open = json!({"uri":doc["uri"],"version":1,"languageId":"watt","text":ROUTE});
+    let (line, call) = ROUTE
+        .lines()
+        .enumerate()
+        .find(|(_, s)| s.contains("(call"))
+        .unwrap();
+    let at = |i| json!({"line":line,"character":call[..i].encode_utf16().count()});
+    let range = json!({"start":at(0),"end":at(call.len())});
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":1,"params":{"capabilities":{"textDocument":{"inlayHint":{}}}}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":open}}),
+            json!({"method":"textDocument/inlayHint","id":2,"params":{"textDocument":doc,"range":range}}),
+            json!({"method":"shutdown","id":3}),
+            json!({"method":"exit"}),
+        ],
+    );
+    assert_eq!(p.read("main.watt"), ROUTE.as_bytes());
+    let reply = replies.iter().find(|r| r["id"] == 2).unwrap();
+    let hints = reply["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(hints.len(), NAMES.len());
+    for (((i, _), name), hint) in call.match_indices("(i32.const").zip(NAMES).zip(hints) {
+        assert_eq!(hint["position"], at(i));
+        assert_eq!(hint["label"], format!("{name}:"));
+    }
+    let provider = &replies[0]["result"]["capabilities"]["inlayHintProvider"];
+    assert!(provider == true || provider.is_object());
+}
+
 #[test]
 fn editor_imports_keep_host_paths_out_of_diagnostics() {
     let p = Project::new("editor-imports");

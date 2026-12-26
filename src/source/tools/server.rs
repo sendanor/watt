@@ -229,6 +229,8 @@ impl Editor {
                         let whole = range(text, &Span::at(text, 0, text.len()));
                         json!([{"range":whole,"newText":tree.formatted()}])
                     }
+                    // TODO(#9): Show parameter names at folded call arguments. Resolve
+                    // aliases by binding, preserve unnamed slots and skip invalid calls.
                     "textDocument/hover" => {
                         let cursor = &params["position"];
                         let line = cursor["line"].as_u64().context("missing line")?;
