@@ -180,12 +180,15 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
         "external docs require the same named module"
     );
     for sym in external.symbols {
-        let name = view.symbol(&sym.name)?.name.clone();
-        let target = view
+        // The stub parser already removed the identifier's leading dollar.
+        // A remaining dollar is part of the name, including for export aliases.
+        let mut matches = view
             .symbols
             .iter_mut()
-            .find(|s| s.name == name)
-            .context("unknown external symbol")?;
+            .filter(|s| s.name == sym.name || s.exports.contains(&sym.name));
+        let target = matches.next().context("unknown symbol")?;
+        ensure!(matches.next().is_none(), "ambiguous symbol");
+        let name = &target.name;
         ensure!(
             sym.params == target.params && sym.results == target.results,
             "external signature mismatch for {name}"

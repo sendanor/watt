@@ -80,6 +80,8 @@ Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must nam
 
 When two `@param` tags resolve to the same declared parameter, their descriptions are compared even if their WAT identifier spellings differ. The retained field keeps its original ID.
 
+A stub declaration such as `$$tax` has the name `$tax`. It resolves to an implementation with that name or an export with that exact spelling. Two different matching implementations are ambiguous.
+
 ### Resolve external declarations in WATT
 
 In the virtual shell and Studio, try these commands with an implementation and a matching declaration file.
