@@ -334,3 +334,87 @@ fn runs_coverage_reports_open_modules_floats_and_growth_fresh() {
     expect(invoke().output().unwrap(), 2, "unexpected suite export");
     assert_eq!(entries(&store).len(), 1);
 }
+
+#[test]
+fn ambiguous_suite_metadata_cannot_reuse_or_record_a_pass() {
+    use wasm_encoder::{CustomSection, Section};
+
+    let p = Project::new("suite-map-keys");
+    let store = Project::new("suite-map-keys-store");
+    wasm(
+        &p,
+        "target.wasm",
+        r#"(module (memory 1)
+        (func (export "read") (result i32) i32.const 0 i32.load))"#,
+    );
+    let code = wat::parse_str(
+        r#"(module
+        (import "target" "read" (func $read (result i32)))
+        (func (export "test_probe") (result i32) call $read drop unreachable))"#,
+    )
+    .unwrap();
+    // Build the map as text. A JSON object builder would remove duplicate keys.
+    let set = |traps: &str, effects: &str| {
+        let data = format!(
+            r#"{{"traps":{{{traps}}},"effects":{{{effects}}},"samples":{{}},"minimum":null}}"#
+        );
+        let mut suite = code.clone();
+        CustomSection {
+            name: "watt.tests.v1".into(),
+            data: data.as_bytes().into(),
+        }
+        .append_to(&mut suite);
+        fs::write(p.0.join("suite.wasm"), suite).unwrap();
+    };
+    let valid = r#""test_probe":"unreachable""#;
+    let wrong = r#""test_probe":"out-of-bounds""#;
+    let allowed = r#""read":["memory.read"]"#;
+    let denied = r#""read":[]"#;
+    let pass = b"PASS test_probe (1)\n";
+    set(valid, allowed);
+    let run = || test(&p, &store).output().unwrap();
+    assert_eq!(expect(run(), 0, "test cache: miss"), pass);
+    assert_eq!(expect(run(), 0, "test cache: hit"), pass);
+    let saved = entries(&store);
+    assert_eq!(saved.len(), 1);
+    let reject = |reason: &str| {
+        let out = run();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(
+            out.stdout.is_empty() && !err.contains("test cache: hit"),
+            "{err}"
+        );
+        assert!(err.contains(reason), "{err}");
+        assert_eq!(entries(&store), saved);
+    };
+    for extra in [valid, wrong, r#""test_pr\u006fbe":"out-of-bounds""#] {
+        set(&format!("{extra},{valid}"), allowed);
+        reject("duplicate suite metadata key");
+    }
+    set(&format!("{valid},{wrong}"), allowed);
+    reject("duplicate suite metadata key");
+    for extra in [denied, r#""re\u0061d":[]"#] {
+        set(valid, &format!("{extra},{allowed}"));
+        reject("duplicate suite metadata key");
+    }
+    set(valid, &format!("{allowed},{denied}"));
+    reject("duplicate suite metadata key");
+    for (value, reason) in [
+        ("unreachable", "unknown trap test test_other"),
+        ("unsupported", "unsupported expected trap unsupported"),
+    ] {
+        set(&format!(r#"{valid},"test_other":"{value}""#), allowed);
+        reject(reason);
+    }
+    set(valid, allowed);
+    assert_eq!(expect(run(), 0, "test cache: hit"), pass);
+    assert_eq!(
+        expect(
+            test(&p, &store).arg("--verify-cache").output().unwrap(),
+            0,
+            "test cache: verified"
+        ),
+        pass
+    );
+}
