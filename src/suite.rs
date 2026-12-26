@@ -560,14 +560,35 @@ impl Report {
                 old.minimum, self.minimum
             ));
         }
-        let names = old
-            .contracts
+        // A saved suite has executable cases, but replay does not carry
+        // their source declarations. Source targets can still supply rules.
+        let has_cases = !old.tests.is_empty() && !self.tests.is_empty();
+        Self::compare_contracts(&old.contracts, &self.contracts, has_cases, changes)?;
+        if has_cases {
+            Self::compare_cases(&old.tests, &self.tests, changes);
+        }
+        for change in changes {
+            println!("{}", crate::output::single_line(change));
+        }
+        Ok(())
+    }
+
+    fn compare_contracts(
+        before: &Rules,
+        after: &Rules,
+        declarations_available: bool,
+        changes: &mut Vec<String>,
+    ) -> Result<()> {
+        let names = before
             .keys()
-            .chain(self.contracts.keys())
+            .chain(after.keys())
             .collect::<std::collections::BTreeSet<_>>();
         for name in names {
-            let before = old.contracts.get(name);
-            let after = self.contracts.get(name);
+            let before = before.get(name);
+            let after = after.get(name);
+            if !declarations_available && (before.is_none() || after.is_none()) {
+                continue;
+            }
             let empty = crate::source::contract::Contract::default();
             if before.map_or(&empty, |r| &r.contract) != after.map_or(&empty, |r| &r.contract) {
                 let describe = |rule: Option<&crate::source::contract::Rule>| {
@@ -589,9 +610,13 @@ impl Report {
                 changes.push(format!("{name}: generator changed"));
             }
         }
-        let current: std::collections::BTreeSet<_> = self.tests.iter().map(|c| &c.id).collect();
-        let mut previous: BTreeMap<_, _> = old.tests.iter().map(|c| (&c.id, c)).collect();
-        for test in &self.tests {
+        Ok(())
+    }
+
+    fn compare_cases(before: &[Case], after: &[Case], changes: &mut Vec<String>) {
+        let current: std::collections::BTreeSet<_> = after.iter().map(|c| &c.id).collect();
+        let mut previous: BTreeMap<_, _> = before.iter().map(|c| (&c.id, c)).collect();
+        for test in after {
             let export = &test.export;
             // Do not match by the old position when insertion moved that
             // case elsewhere. Fall back only for changed anonymous inputs.
@@ -632,9 +657,5 @@ impl Report {
         for case in previous.values() {
             changes.push(format!("{}: removed", case.export));
         }
-        for change in changes {
-            println!("{}", crate::output::single_line(change));
-        }
-        Ok(())
     }
 }
