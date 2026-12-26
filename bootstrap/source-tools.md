@@ -78,7 +78,9 @@ To add external documentation, save this signature stub as `target/prices-docs.w
   (func $double (param $cents i32) (result i32)))
 ```
 
-Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. If two declarations in the external file refer to one function by its name and export alias, both locations can point into that file. [The alias fixture](../tests/external-docs.json) shows the exact spans. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
+Run `"$watt" doc "$src" --external target/prices-docs.watt`. Both files must name the same module. Each external function must resolve uniquely and match the parameter names, types and results. WAT identifier escapes are decoded for this comparison. For example, `$"co\70y"` matches `$copy` or the export `"copy"`. A literal quote in an export name remains part of that name.
+
+A conflicting field leaves the original in place and reports both locations with `DOC_CONFLICT`. If two declarations in the external file refer to one function by its name and export alias, both locations can point into that file. [The alias fixture](../tests/external-docs.json) shows the exact spans. The external file supplies documentation only. Merged JSON fields carry the external path in `file`. Tasks contain the tag, text, span and source path in that order.
 
 When two `@param` tags resolve to the same declared parameter, their descriptions are compared even if their WAT identifier spellings differ. The retained field keeps its original ID.
 

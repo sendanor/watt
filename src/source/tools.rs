@@ -51,6 +51,8 @@ struct Field {
 struct Symbol {
     name: String,
     #[serde(skip)]
+    named: bool,
+    #[serde(skip)]
     index: Option<usize>,
     exports: Vec<String>,
     span: Span,
@@ -313,6 +315,7 @@ impl<'a> Tree<'a> {
             };
             let mut symbol = Symbol {
                 name,
+                named: !func.identifier().is_empty(),
                 index,
                 exports,
                 span: self.form_span(func),

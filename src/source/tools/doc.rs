@@ -66,7 +66,8 @@ fn typed(text: &str) -> (&str, &str) {
     }
 }
 
-fn parameter_key(name: &str) -> Option<std::borrow::Cow<'_, str>> {
+// Callers already removed the syntactic dollar. Any further dollar is data.
+fn binding_key(name: &str) -> Option<std::borrow::Cow<'_, str>> {
     if name.starts_with('"') {
         identifier_key(&format!("${name}")).map(|key| key.into_owned().into())
     } else {
@@ -157,9 +158,9 @@ pub(super) fn bind(
                         .iter()
                         .position(|p| !id.is_empty() && p.0 == id)
                         .or_else(|| {
-                            let key = parameter_key(id)?;
+                            let key = binding_key(id)?;
                             sym.params.iter().position(|(param, _)| {
-                                parameter_key(param).is_some_and(|param| param == key)
+                                binding_key(param).is_some_and(|param| param == key)
                             })
                         });
                     if parameter.is_none() {
@@ -210,22 +211,31 @@ pub(super) fn bind(
     }
 }
 
+// A named function keeps its source spelling in field IDs. An anonymous
+// function's display name may already contain decoded export bytes.
+fn declaration_name(symbol: &Symbol) -> Result<std::borrow::Cow<'_, str>> {
+    if symbol.named {
+        binding_key(&symbol.name).context("invalid declaration name")
+    } else {
+        Ok(std::borrow::Cow::Borrowed(&symbol.name))
+    }
+}
+
 pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
     let read = || format!("read external documentation {path}");
     let file = fs::File::open(path).with_context(read)?;
     let text = read_source(file, read)?;
     let external = Tree::parse(&text)?.analyze(path)?;
     ensure!(
-        external.module == view.module && !view.module.is_empty(),
+        !view.module.is_empty() && same_identifier(&external.module, &view.module),
         "external docs require the same named module"
     );
     for sym in external.symbols {
-        // The stub parser already removed the identifier's leading dollar.
-        // A remaining dollar is part of the name, including for export aliases.
-        let mut matches = view
-            .symbols
-            .iter_mut()
-            .filter(|s| s.name == sym.name || s.exports.contains(&sym.name));
+        let key = declaration_name(&sym)?;
+        let mut matches = view.symbols.iter_mut().filter(|s| {
+            declaration_name(s).is_ok_and(|name| name == key)
+                || s.exports.iter().any(|name| name == key.as_ref())
+        });
         let target = matches.next().context("unknown symbol")?;
         ensure!(matches.next().is_none(), "ambiguous symbol");
         let name = &target.name;

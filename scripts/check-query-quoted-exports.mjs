@@ -315,12 +315,15 @@ const describe = name => [
 const functionDocs = {
   "amount.wat": implementation,
   "renamed.wat": implementation.replace("$copy", '$"co\\70y"'),
+  "anonymous.wat": implementation.replace("$decoy ", ""),
+  "zero.wat": implementation.replace("$copy", '$"co\\00py"').replace("$decoy", "$co"),
   "unrelated.wat": implementation.replace("$copy", "$other"),
   "ambiguous.wat": implementation.replace("\\22copy\\22", "copy"),
   "bare-doc.wat": describe("$copy"),
   "quoted-doc.wat": describe('$"copy"'),
   "escaped-doc.wat": describe('$"co\\70y"'),
   "literal-doc.wat": describe('$"\\22copy\\22"'),
+  "zero-doc.wat": describe('$"co\\u{0}py"').replace("$m", '$"\\6d"'),
 }
 
 function checkFunctionDocs(prefix) {
@@ -330,6 +333,8 @@ function checkFunctionDocs(prefix) {
     ["amount.wat", "escaped-doc.wat", "intended"],
     ["renamed.wat", "bare-doc.wat", "intended"],
     ["amount.wat", "literal-doc.wat", '"copy"'],
+    ["anonymous.wat", "quoted-doc.wat", "intended"],
+    ["zero.wat", "zero-doc.wat", "intended"],
   ]) {
     const report = JSON.parse(utf8.decode(run(doc(file, stub))))
     const docs = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
