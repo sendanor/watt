@@ -279,3 +279,58 @@ fn cache_controls_keep_other_native_paths_fresh() {
     assert!(test.stderr.is_empty());
     assert!(!at.join("watt-build-v1").exists());
 }
+
+#[test]
+fn build_cache_storage_failures_leave_fresh_builds_available() {
+    let project = Project::new("build-cache-storage-errors");
+    let store = Project::new("build-cache-storage-errors-local");
+    fixture(&project);
+    let at = &store.0;
+    let compile = || build(&project, at, "out.wasm");
+    let fresh = compile()
+        .env_remove("WATT_BUILD_CACHE_DIR")
+        .output()
+        .unwrap();
+    assert!(fresh.status.success() && fresh.stderr.is_empty());
+    let original = project.read("out.wasm");
+    expect(compile().output().unwrap(), 0, "build cache: miss");
+    let record = entries(at).remove(0);
+    let bytes = fs::read(&record).unwrap();
+    let namespace = record.parent().unwrap();
+    let lock = namespace.join("lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    expect(compile().output().unwrap(), 0, "invalid cache lock");
+    assert_eq!(project.read("out.wasm"), original);
+    fs::remove_dir(&lock).unwrap();
+
+    let pending = namespace.join("pending");
+    fs::create_dir(&pending).unwrap();
+    fs::write(&record, b"truncated").unwrap();
+    let err = expect(compile().output().unwrap(), 0, "build cache: miss");
+    assert!(err.contains("build cache: bypass"));
+    assert_eq!(project.read("out.wasm"), original);
+    assert_eq!(fs::read(&record).unwrap(), b"truncated");
+
+    let wrong = wat::parse_str("(module)").unwrap();
+    let mut forged = bytes[..32].to_vec();
+    forged.extend(Sha256::digest(&wrong));
+    forged.extend(wrong);
+    fs::write(&record, &forged).unwrap();
+    let err = expect(
+        compile().arg("--verify-cache").output().unwrap(),
+        2,
+        "verification mismatch",
+    );
+    assert!(err.contains("build cache: bypass"));
+    assert_eq!(project.read("out.wasm"), original);
+    assert!(!record.exists());
+    fs::remove_dir(&pending).unwrap();
+
+    fs::create_dir(&record).unwrap();
+    let err = expect(compile().output().unwrap(), 0, "build cache: miss");
+    assert!(err.contains("build cache: bypass"));
+    assert!(record.is_dir());
+    assert!(!pending.exists());
+    assert_eq!(project.read("out.wasm"), original);
+}

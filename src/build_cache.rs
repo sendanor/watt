@@ -70,6 +70,10 @@ impl Options {
             .map(|artifact| artifact.filter(|bytes| crate::compiler::validate(bytes).is_ok()))
         {
             Ok(Some(bytes)) if !verify => {
+                if let Err(error) = cache.check_writable(&key) {
+                    unavailable(&error);
+                    return compile();
+                }
                 eprintln!("build cache: hit");
                 return Ok(bytes);
             }
@@ -90,7 +94,9 @@ impl Options {
                 eprintln!("build cache: verified");
                 return Ok(bytes);
             }
-            if let Err(error) = cache.store(&key, &bytes) {
+            // Remove an entry we now know is wrong even if publishing
+            // the replacement fails, for example when storage is full.
+            if let Err(error) = cache.discard(&key).and_then(|_| cache.store(&key, &bytes)) {
                 unavailable(&error);
             }
             anyhow::bail!("build cache: verification mismatch; rebuilt artifact differs");

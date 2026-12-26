@@ -40,3 +40,63 @@ fn verification_discards_a_passing_record_if_the_fresh_test_fails() -> Result<()
     assert_eq!(cache.load(&key)?, None);
     Ok(())
 }
+
+#[test]
+fn storage_rejects_an_unusable_directory_and_respects_its_budget() -> Result<()> {
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    std::fs::create_dir(&project)?;
+    let disabled = crate::build_cache::Options::Disabled { explicit: true };
+    assert_eq!(disabled.build(&project, [0; 32], || Ok(vec![1]))?, [1]);
+    let base_file = store.0.join("file");
+    std::fs::write(&base_file, b"unrelated file")?;
+    assert!(Cache::open(&base_file, &project, 4096, DIRECTORY).is_err());
+
+    let key = [0; 32];
+    let cache = Cache::open(&store.0, &project, 1, DIRECTORY)?;
+    cache.store(&key, PASSED)?;
+    assert_eq!(cache.load(&key)?, None);
+
+    let namespace = store.0.join(DIRECTORY);
+    std::fs::remove_file(namespace.join("lock"))?;
+    std::fs::remove_dir(&namespace)?;
+    assert!(cache.load(&key).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_namespace_bypasses_hits_and_invalidates_writable_records() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    fs::create_dir(&project)?;
+    let key = [1; 32];
+    let cache = Cache::open(&store.0, &project, 4096, DIRECTORY)?;
+    cache.store(&key, PASSED)?;
+    let record = store.0.join(DIRECTORY).join(format!(
+        "{:x}.entry",
+        sha2::digest::Output::<Sha256>::from(key)
+    ));
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o400))?;
+    assert!(cache.check_writable(&key).is_err());
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+    let namespace = store.0.join(DIRECTORY);
+    let permissions = fs::metadata(&namespace)?.permissions();
+    fs::set_permissions(&namespace, fs::Permissions::from_mode(0o500))?;
+    let result = (|| -> Result<()> {
+        // Privileged runs can still write through a read-only mode.
+        if cache.check_writable(&key).is_err() {
+            ensure!(cache.load(&key)?.as_deref() == Some(PASSED));
+            cache.discard(&key)?;
+            ensure!(cache.load(&key)?.is_none());
+        } else {
+            cache.discard(&key)?;
+        }
+        Ok(())
+    })();
+    fs::set_permissions(&namespace, permissions)?;
+    result?;
+    assert_eq!(cache.load(&key)?, None);
+    Ok(())
+}

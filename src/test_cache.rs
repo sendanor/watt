@@ -74,6 +74,10 @@ impl Options {
             }
         };
         if hit && !self.verify {
+            if let Err(error) = cache.check_writable(&key) {
+                eprintln!("test cache: bypass ({error:#})");
+                return fresh();
+            }
             let metadata = crate::host::metadata(suite)?;
             crate::source::effects::check(target, &metadata.effects)?;
             crate::suite::check_count(names.len())?;
@@ -91,10 +95,12 @@ impl Options {
             if status.as_ref().is_ok_and(|status| *status == 0) {
                 eprintln!("test cache: verified");
             } else {
-                if let Err(error) = cache.discard(&key) {
-                    eprintln!("test cache: bypass ({error:#})");
+                match cache.discard(&key) {
+                    Ok(()) => eprintln!("test cache: verification mismatch; cached pass discarded"),
+                    Err(error) => eprintln!(
+                        "test cache: verification mismatch; could not discard cached pass ({error:#})"
+                    ),
                 }
-                eprintln!("test cache: verification mismatch; cached pass discarded");
             }
         } else if status.as_ref().is_ok_and(|status| *status == 0) {
             if let Err(error) = cache.store(&key, PASSED) {

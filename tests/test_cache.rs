@@ -90,6 +90,20 @@ fn caches_only_passing_results_for_exact_suite_target_and_grants() {
         2,
         "requires WATT_TEST_CACHE_DIR",
     );
+    let record_path = entries(&store).remove(0);
+    let namespace = record_path.parent().unwrap();
+    let pending = namespace.join("pending");
+    fs::remove_file(&record_path).unwrap();
+    fs::create_dir(&pending).unwrap();
+    let out = invoke().output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("test cache: bypass"));
+    assert_eq!(expect(out, 0, "test cache: miss"), passed);
+    assert!(!record_path.exists());
+    fs::remove_dir(&pending).unwrap();
+    assert_eq!(
+        expect(invoke().output().unwrap(), 0, "test cache: miss"),
+        passed
+    );
     assert_eq!(entries(&store).len(), 1);
     let entry = entries(&store).remove(0);
     let record = fs::read(&entry).unwrap();
@@ -228,5 +242,11 @@ fn runs_coverage_reports_open_modules_floats_and_growth_fresh() {
         2,
         "unsupported suite import module",
     );
+    wasm(
+        &project,
+        "suite.wasm",
+        &SUITE.replace("test_zulu", "unexpected"),
+    );
+    expect(invoke().output().unwrap(), 2, "unexpected suite export");
     assert_eq!(entries(&store).len(), 1);
 }

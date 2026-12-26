@@ -34,12 +34,17 @@ any runtime assertion setting. Cache hits verify the artifact before use.
 
 Use `--no-cache` to compile fresh without reading or writing the cache.
 Use `--verify-cache` to compile fresh and compare against a cached artifact.
-A mismatch fails before replacing the requested output and refreshes the
-cache when storage is available. If there is no usable entry, verification
-reports a miss and saves the fresh artifact.
+A mismatch fails before replacing the requested output, removes the stale
+entry and saves the corrected artifact when storage is available. If there
+is no usable entry, verification reports a miss and saves the fresh artifact.
+
+If a mismatch cannot be discarded because the cache is entirely read-only,
+clear the cache while WATT is idle before using hits again. Use `--no-cache`
+to continue with fresh runs in the meantime.
 
 The reserved `watt-build-v1` subdirectory holds the cache. Use an existing
-absolute path on a trusted local filesystem. The default budget is
+absolute path on a trusted local filesystem. Ordinary hits require writable
+cache storage. The default budget is
 64 MiB. Set `WATT_BUILD_CACHE_BYTES` to change it. Entries are charged at
 least 4 KiB each. Writes evict older entries when making room and publish
 whole files atomically. Removing the subdirectory when WATT is idle clears

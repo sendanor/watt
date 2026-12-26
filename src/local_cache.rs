@@ -131,9 +131,53 @@ impl Cache {
         result
     }
 
+    pub(crate) fn check_writable(&self, key: &Key) -> Result<()> {
+        let _lock = self.lock()?;
+        let record = self.path(key);
+        let metadata = record.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && !metadata.permissions().readonly(),
+            "cache record is read-only"
+        );
+        OpenOptions::new().write(true).open(record)?;
+        let probe = self.directory.join("access");
+        // A previous process may have stopped between creating and removing
+        // this empty probe. A read-only cache must not serve unchecked hits.
+        remove_file(&probe)?;
+        drop(private_file(&probe).context("check cache write access")?);
+        Ok(fs::remove_file(probe)?)
+    }
+
     pub(crate) fn discard(&self, key: &Key) -> Result<()> {
         let _lock = self.lock()?;
-        Ok(remove_file(&self.path(key))?)
+        let path = self.path(key);
+        match remove_file(&path) {
+            Ok(()) => Ok(()),
+            #[cfg(unix)]
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // A directory can be read-only while its private records
+                // remain writable. Invalidate the record in place without
+                // following a replacement or truncating a hard link.
+                use std::os::unix::fs::MetadataExt;
+                let before = path.symlink_metadata()?;
+                ensure!(
+                    before.is_file() && before.nlink() == 1,
+                    "cannot invalidate cache record"
+                );
+                let record = OpenOptions::new().write(true).open(&path)?;
+                let opened = record.metadata()?;
+                ensure!(
+                    opened.nlink() == 1
+                        && opened.dev() == before.dev()
+                        && opened.ino() == before.ino(),
+                    "cache record changed before invalidation"
+                );
+                record.set_len(0)?;
+                record.sync_all()?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn evict(&self, ceiling: u64) -> Result<()> {
