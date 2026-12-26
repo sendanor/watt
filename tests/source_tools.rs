@@ -1728,6 +1728,36 @@ fn standalone_member_errors_use_original_bytes_and_editor_columns() {
     }
 }
 
+#[test]
+fn formatted_source_stays_within_the_read_limit() {
+    const LIMIT: usize = 4 << 20;
+    let p = Project::new("formatted-source-limit");
+    // Indenting a single comment adds exactly two bytes to a valid source.
+    for (size, status) in [(LIMIT, 0), (LIMIT + 1, 2)] {
+        let mut input = String::from("(module\n;;");
+        let end = "\n)\n";
+        input.push_str(&"x".repeat(size - 2 - input.len() - end.len()));
+        input.push_str(end);
+        p.put("input.wat", &input);
+        let log = p.cli(&["fmt", "input.wat", "--write"], status);
+        let expected = if status == 0 {
+            let formatted = input.replacen(";;", "  ;;", 1);
+            assert_eq!(formatted.len(), LIMIT);
+            p.cli(&["fmt", "input.wat", "--check"], 0);
+            formatted
+        } else {
+            assert!(log.contains("4 MiB"), "{log}");
+            input
+        };
+        assert_eq!(p.read("input.wat"), expected.as_bytes());
+        assert!(!p.0.join("input.wat.writing").exists());
+        assert_eq!(
+            p.cli(&["query", "input.wat", "--format", "source"], 0),
+            expected
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn raw_query_rejects_an_oversized_fifo_before_eof() {
