@@ -300,6 +300,7 @@ pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Ca
 }
 
 pub fn benchmarks(text: &str) -> Result<Vec<crate::measure::Case>> {
+    minimum(text)?;
     benchmark_cases(text, declarations(text)?)
 }
 
