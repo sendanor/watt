@@ -291,8 +291,21 @@ test('WATTLE resolves aliases and module slots without sharing state across file
 
 test('the public WATTLE lint command groups files deterministically without writes', t => {
     const {resolve} = require('node:path');
-    const files = {...copies, ...blocks, 'state.wat':require('node:fs').readFileSync('tests/duplicate-state.txt', 'utf8')};
+    // Slot 0 belongs to the specialization even though its template is not
+    // an ordinary function body in the duplicate analysis.
+    const slots = `(module
+      (generic $fn (param $T scalar) (func $fn (result i32) i32.const 5))
+      (specialize $first $fn i32)
+      (func $other (result i32) i32.const 11)
+      (func $indexed (export "indexed") (result i32) call 0 i32.const 1 i32.add)
+      (func $actual (export "actual") (result i32) call $first i32.const 1 i32.add)
+      (func $decoy (export "decoy") (result i32) call $other i32.const 1 i32.add)
+      (func $last (export "last") (result i32) call 1 i32.const 1 i32.add))`;
+    const files = {...copies, ...blocks, 'slots.watt': slots,
+        'state.wat': require('node:fs').readFileSync('tests/duplicate-state.txt', 'utf8')};
     const p = project(t, {...files, 'unselected.watt':copies['first.watt'], 'bad.watt':'(module'});
+    const {indexed, actual, decoy, last} = p.build('slots.watt');
+    assert.deepEqual([indexed(), actual(), decoy(), last()], [6, 6, 12, 12]);
     for (const name of ['shell', 'source'])
         p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap', name + '.watt'), '-o', name + '.wasm');
     const paths = Object.keys(files);
@@ -300,6 +313,12 @@ test('the public WATTLE lint command groups files deterministically without writ
     const before = p.read('dev');
     const lint = (...args) => p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--', 'lint', ...args);
     const expected = analyze(p, files);
+    const pairs = expected.groups.filter(group => group.kind === 'exact' && group.unit === 'function'
+        && group.occurrences.some(item => item.path === 'slots.watt'));
+    assert.deepEqual(pairs.map(members).sort(), [
+        ['slots.watt:actual', 'slots.watt:indexed'],
+        ['slots.watt:decoy', 'slots.watt:last'],
+    ]);
     assert.deepEqual(JSON.parse(lint('--duplicates', ...paths, '--json')), expected);
     assert.deepEqual(JSON.parse(lint('--json', '--duplicates', ...paths.toReversed())), expected);
     for (const file of ['first.watt', './first.watt', 'bad.watt', 'missing.watt', 'second.watt@pin']) {
