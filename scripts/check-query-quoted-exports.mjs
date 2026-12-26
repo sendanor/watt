@@ -236,10 +236,39 @@ function checkDollar(prefix) {
   }
 }
 
+// Compare the parameter names by slot. Both scalar types are i32, so a
+// type-only check would accept a swap. Keep source spellings in the report.
+function declaration(first, second, type = "i32") {
+  return [
+    "(module $invoice",
+    "  ;; Payment in cents.",
+    "  (func $pay (param " + first + " i32) (param " + second + " " + type + ") (result i32)))",
+  ].join("\r\n")
+}
+const declarations = {
+  "invoice.wat": '(module $invoice (func $pay (param $cost i32) (param $"fee" i32) (result i32) local.get 0))',
+  "decl.wat": declaration('$"co\\73t"', "$fee"),
+  "unnamed.wat": declaration("", '$"fee"'),
+  "reordered.wat": declaration('$"fee"', "$cost"),
+  "different.wat": declaration("$costs", '$"fee"'),
+  "wrong-type.wat": declaration("$cost", '$"fee"', "i64"),
+}
+function checkDeclaration(prefix) {
+  const doc = file => [...prefix, "doc", "invoice.wat", "--external", file, "--json", "--strict"]
+  const report = JSON.parse(utf8.decode(run(doc("decl.wat"))))
+  assert.deepEqual(report.symbols[0].params, [["cost", "i32"], ['"fee"', "i32"]])
+  assert.deepEqual(report.symbols[0].fields.filter(f => f.kind === "doc").map(f => [f.file, f.value]),
+    [["decl.wat", "Payment in cents."]])
+  for (const file of ["unnamed.wat", "reordered.wat", "different.wat", "wrong-type.wat"]) {
+    run(doc(file), undefined, 2)
+  }
+}
+
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
 const byteCases = {
   ...copies,
   ...dollars,
+  ...declarations,
   "prices.wat": prices,
   "same-doc.wat": stub,
   "conflict.wat": conflicting,
@@ -274,6 +303,7 @@ try {
   }
   const before = read("qa.disk")
   for (const prefix of [[], guest]) {
+    checkDeclaration(prefix)
     checkDollar(prefix)
     checkExternal(prefix, "same-doc.wat", 0)
     checkExternal(prefix, "conflict.wat", 1)
