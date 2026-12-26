@@ -39,12 +39,15 @@ fn output_preflight_preserves_artifacts_and_suppresses_success_reports() {
     p.put("square.watt", &square.replace("expect 25", "expect 26"));
     for (args, file) in [(profile, "counts.pb"), (suite, "suite.wasm")] {
         let previous = p.read(file);
-        let mut args = args.to_vec();
-        args.extend(["--report", "reports"]);
-        let (out, err) = streams(&p, &args, 2);
-        assert!(out.is_empty() && err.contains("reports"), "{args:?}");
-        assert!(p.read(file) == previous, "replaced {file} on error");
+        for path in ["reports", "novel.json/"] {
+            let mut args = args.to_vec();
+            args.extend(["--report", path]);
+            let (out, err) = streams(&p, &args, 2);
+            assert!(out.is_empty() && !err.is_empty(), "{args:?}");
+            assert!(p.read(file) == previous, "replaced {file} on error");
+        }
     }
+    assert!(!p.0.join("novel.json").exists());
 
     p.put("id.watt", include_str!("../examples/proof/inline.watt"));
     let prove = &["prove", "id.watt"][..];
@@ -72,6 +75,11 @@ fn output_preflight_preserves_artifacts_and_suppresses_success_reports() {
             assert_eq!(p.read("result.json"), b"{}");
         }
     }
+    // Verification reads an existing certificate and needs no output path.
+    let verify = ["verify", "id.watt", "--certificate", "id.cert", "--json"];
+    let (out, _) = streams(&p, &verify, 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["accepted"], true);
 }
 
 #[test]
