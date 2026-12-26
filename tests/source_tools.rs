@@ -1608,3 +1608,66 @@ fn duplicates_link_only_selected_pure_source_dependencies() {
         assert_eq!(report(both), json!([]), "{changed}");
     }
 }
+
+#[test]
+fn standalone_member_errors_use_original_bytes_and_editor_columns() {
+    let p = Project::new("suite-member-locations");
+    let interface = "(interface $Api (func $id (param i32) (result i32))\r\n (; 🐧 ;) ";
+    let tests = "(test-suite $T (target $Api) (test $id (args 1) (expect 1))\r\n (; 🐧 ;) ";
+    let bench = r#"(benchmark-suite $B (target $Api) (benchmark $id "one" (args 1)))"#;
+    let good = format!("{interface})\r\n{tests}(test $id (args 2) (expect 2)))");
+    p.put("cases.watt", &good);
+    p.cli(&["check", "cases.watt"], 0);
+    for (prefix, suffix, reason) in [
+        (
+            format!("{interface})\r\n{tests}"),
+            "(bad (args 2)))".to_owned(),
+            "expected a named test target",
+        ),
+        (
+            interface.to_owned(),
+            format!("(func $\"\\69d\"))\r\n{tests})"),
+            "duplicate interface function",
+        ),
+        (
+            interface.to_owned(),
+            format!("(func $other (param k32)))\r\n{bench}"),
+            "signature",
+        ),
+    ] {
+        let text = format!("{prefix}{suffix}");
+        let start = prefix.len();
+        let line = prefix.matches('\n').count();
+        let column = prefix.rsplit('\n').next().unwrap();
+        let utf16 = column.encode_utf16().count();
+        let span =
+            json!({"start":start,"end":start+1,"line":line+1,"column":column.chars().count()+1});
+        p.put("cases.watt", &text);
+        let err = p.cli(&["check", "cases.watt"], 2);
+        assert!(err.contains(reason), "{err}");
+        let query = parse(&p.cli(&["query", "cases.watt"], 0));
+        assert_eq!(query["diagnostics"][0]["code"], "INVALID_SOURCE");
+        assert_eq!(query["diagnostics"][0]["span"], span);
+        let uri = "untitled:cases.watt";
+        let out = lsp(
+            &p,
+            vec![
+                json!({"method":"initialize","id":0}),
+                json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":text,"version":1}}}),
+                json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":uri}}}),
+                json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}}),
+                json!({"method":"shutdown","id":2}),
+                json!({"method":"exit"}),
+            ],
+        );
+        assert_eq!(
+            out[1]["params"]["diagnostics"][0]["range"],
+            json!({
+                "start":{"line":line,"character":utf16},"end":{"line":line,"character":utf16+1}
+            })
+        );
+        assert_eq!(out[2]["result"]["diagnostics"][0]["span"], span);
+        assert_eq!(out[3]["params"]["diagnostics"], json!([]));
+        assert_eq!(p.read("cases.watt"), text.as_bytes());
+    }
+}
