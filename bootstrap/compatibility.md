@@ -78,7 +78,7 @@ The WATT compiler's `cover` command adds a mutable i32 flag for each executable 
 
 Flags follow user globals. Their export names start with `__watt_coverage_` and end with the decimal line number. If user exports already occupy the namespace, the compiler adds the fewest `x` characters needed after `__watt`. It checks decoded names. Numeric source indices still address only user globals. The compiler tracks one line per token in the unused report arena and indexes flags by line in the binary arena until assembly. The limit is 16,384 probes, subject to the section size limits.
 
-Each case runs on fresh instances of the original and measured programs. Results must agree before the host combines the hits. The summary shows how many lines ran and lists any missing line numbers. `PASS coverage` without a minimum means the measurement succeeded. A failing case still fails the test run. Use a trusted compiler to evaluate a change. A modified compiler controls both builds.
+Each case runs on fresh instances of the original and measured programs. Results must agree before the host combines the hits. The native CLI rejects the run if the production and measured builds read different source snapshots. The summary shows how many lines ran and lists any missing line numbers. `PASS coverage` without a minimum means the measurement succeeded. A failing case still fails the test run. Use a trusted compiler to evaluate a change. A modified compiler controls both builds.
 
 ## Host test extensions
 
