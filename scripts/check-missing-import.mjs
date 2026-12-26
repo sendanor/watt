@@ -65,14 +65,44 @@ try {
 
   writeFileSync(join(work, "lib/middle.watt"), middle)
   run(["disk", "put", "qa.disk", "lib/middle.watt", "lib/middle.watt"])
-  writeFileSync(join(work, "lib/absent.watt"), '(module (func (export "value") (result i32) i32.const 5))')
-  run(["disk", "put", "qa.disk", "lib/absent.watt", "lib/absent.watt"])
+
+  // An invalid library directive has its own byte location. An editor
+  // showing the entry must point to the import that reached this library.
+  const library = '(module (func (export "value") (result i32) i32.const 5))'
+  const leaf = "lib/absent.watt"
+  const saveLibrary = text => {
+    writeFileSync(join(work, leaf), text)
+    run(["disk", "put", "qa.disk", leaf, leaf])
+  }
+  for (const [prefix, directive, reason] of [
+    [";; π 🧭\r\n  ", ";; @coverage lines >= 101%", "invalid @coverage lines >= N%"],
+    [";; @coverage lines >= 0%\r", ";; @coverage lines >= 5%", "duplicate coverage minimum"],
+    ["(; note ;) ", ";; @coverage lines >= 0%", "coverage requires a standalone comment"],
+  ]) {
+    saveLibrary(prefix + directive + "\n" + library)
+    const disk = readFileSync(join(work, "qa.disk"))
+    const location = leaf + ": " + reason + " at byte " + Buffer.byteLength(prefix)
+    const message = run([...direct, "build", "entry.watt", "-o", "out.wasm"], 2)
+    assert.ok(message.includes(location), message)
+    assert.ok(message.includes("entry.watt: compiler: invalid or unsupported source near byte " + entryByte + "\n"), message)
+    assert.equal(readFileSync(join(work, "out.wasm"), "utf8"), "prior output")
+    for (const route of [[], guest]) {
+      const { diagnostics } = JSON.parse(run([...route, "query", "entry.watt"]))
+      assert.equal(diagnostics.length, 1)
+      assert.equal(diagnostics[0].code, "INVALID_SOURCE")
+      assert.deepEqual(diagnostics[0].span, issue.span)
+      if (route === guest) assert.ok(diagnostics[0].message.includes(location))
+    }
+    assert.deepEqual(readFileSync(join(work, "qa.disk")), disk)
+  }
+
+  saveLibrary(";; @coverage lines >= 100%\n" + library)
   assert.deepEqual(JSON.parse(run([...guest, "query", "entry.watt", "--format", "json"])).diagnostics, [])
   for (const prefix of [direct, guest]) run([...prefix, "build", "entry.watt", "-o", "out.wasm"])
   const binary = readFileSync(join(work, "out.wasm"))
   assert.deepEqual(run(["disk", "cat", "qa.disk", "out.wasm"]), binary)
   assert.equal(new WebAssembly.Instance(new WebAssembly.Module(binary)).exports.main(), 5)
-  console.log("Missing imports name the dependency and preserve the entry location.")
+  console.log("Missing imports and invalid library directives preserve the entry location.")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

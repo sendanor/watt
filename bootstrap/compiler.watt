@@ -367,12 +367,11 @@
         (then (local.set $p (i32.add (local.get $p) (local.get $n))) (br $more))))
     local.get $p)
 
-  ;; Reject invalid policy before a compiler can open any output.
+  ;; The cursor still points at the first semicolon. As for token errors,
+  ;; include the entry import when rejecting a dependency's directive.
   (func $policy-check (param $ok i32) (param $message i32)
     (if (i32.eqz (local.get $ok))
-      (then
-        (call $location (global.get $source) (i32.const 0) (local.get $message))
-        (call $exit (i32.const 2)) unreachable)))
+      (then (call $reject (i32.const 0) (local.get $message)))))
 
   ;; Recognize a complete tag in a line comment. Ignore longer identifiers,
   ;; strings and nested block comments. Each input has its own minimum.
