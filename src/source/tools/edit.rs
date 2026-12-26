@@ -154,11 +154,9 @@ pub(super) fn operand<'a>(tree: &Tree<'_>, view: &'a Snapshot, query: &str) -> R
             && matches!(op.split_once('.'),Some((t,"add"|"sub"|"mul")) if t==ty),
         "unsupported selector"
     );
-    let sym = view
-        .symbols
-        .iter()
-        .find(|s| s.exports.contains(&name))
-        .context("expected exported function")?;
+    let mut exported = view.symbols.iter().filter(|s| s.exports.contains(&name));
+    let sym = exported.next().context("expected exported function")?;
+    ensure!(exported.next().is_none(), "ambiguous exported function");
     let f = tree
         .root
         .children
