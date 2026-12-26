@@ -2,6 +2,48 @@ mod common;
 use common::Project;
 use std::fs;
 
+#[test]
+fn contract_inputs_use_wat_names_and_keep_result_reserved() {
+    let p = Project::new("contract-bindings");
+    let plain = r#"(module
+      (func (export "diff") (param $a i32) (param $b i32) (result i32)
+        (requires (i32.gt_s (local.get $a) (local.get $b)))
+        (ensures (i32.eq (local.get $result) (i32.sub (local.get $a) (local.get $b))))
+        (test $known (args 31 7) (expect 24))
+        (i32.sub (local.get 0) (local.get 1))))"#;
+    let build = ["build", "diff.watt", "-o", "diff.wasm"];
+    p.put("diff.watt", plain);
+    p.cli(&build, 0);
+    let original = p.read("diff.wasm");
+    for text in [
+        plain.replace("param $b", r#"param $"\62""#),
+        plain.replace("get $a", r#"get $"\61""#),
+        plain.replace("$result", r#"$"res\75lt""#),
+        plain
+            .replace("get $a", "get 0x0")
+            .replace("get $b", "get 0_1"),
+    ] {
+        p.put("diff.watt", &text);
+        p.cli(&build, 0);
+        assert_eq!(p.read("diff.wasm"), original);
+        assert!(p
+            .cli(&["test", "diff.watt"], 0)
+            .contains("PASS test_diff@known"));
+    }
+    for name in ["$result", r#"$"result""#, r#"$"resu\6ct""#] {
+        p.put("diff.watt", &plain.replace("$a", name));
+        assert!(p.cli(&build, 2).contains("reserved contract name $result"));
+        assert_eq!(p.read("diff.wasm"), original);
+    }
+    // The result binding is visible only to the postcondition.
+    p.put(
+        "diff.watt",
+        &plain.replacen("get $a", r#"get $"\72esult""#, 1),
+    );
+    assert!(p.cli(&build, 2).contains("unknown contract input"));
+    assert_eq!(p.read("diff.wasm"), original);
+}
+
 #[cfg(unix)]
 #[test]
 fn suite_and_report_reject_aliases_before_the_destination_exists() {
