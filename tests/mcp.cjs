@@ -170,6 +170,39 @@ test('read-only WATT inspection ignores project tools and does not compile impor
     assert.deepEqual(fs.readFileSync(disk),saved);
 });
 
+test('edit previews report the same physical line across newline styles', async t => {
+    const {disk, cli, tmp} = project(t);
+    const files = {
+        lf: ['\n', '\n', '\n', '\n'],
+        crlf: ['\r\n', '\r\n', '\r\n', '\r\n'],
+        cr: ['\r', '\r', '\r', '\r'],
+        mixed: ['\r\n', '\r', '\n', '\r'],
+    };
+    const body = ['(module', '  ;; 🌍', '  (func (result i32)', '    (i32.const 5)))'];
+    for (const [name, endings] of Object.entries(files)) {
+        const path = name + '.watt';
+        const input = join(tmp, path);
+        fs.writeFileSync(input, body.map((line, i) => line + endings[i]).join(''));
+        cli('put', disk, path, input);
+    }
+    const before = fs.readFileSync(disk);
+    const {call} = await stdio(t, disk, '--write');
+    for (const [name, endings] of Object.entries(files)) {
+        const path = name + '.watt';
+        const {text, revision} = await call('read_source', {path});
+        const {diff} = await call('preview_edit', {path, revision, text:text.replace('const 5', 'const 6')});
+        const removed = body[3] + endings[3].replace('\n', '');
+        assert.deepEqual(diff, {line:4, removed:[removed], added:[removed.replace('const 5', 'const 6')]}, path);
+    }
+    const path = 'mixed.watt';
+    const {text, revision} = await call('read_source', {path});
+    for (const ending of ['\n', '\r\n']) {
+        const {diff} = await call('preview_edit', {path, revision, text:text.replace('🌍\r', '🌍' + ending)});
+        assert.deepEqual(diff, {line:2, removed:['  ;; 🌍\r'], added:['  ;; 🌍' + ending]});
+    }
+    assert.deepEqual(fs.readFileSync(disk), before);
+});
+
 test('scopes, review, stale writes and cancellation preserve disk bytes', async t => {
     const {disk,cli,tmp} = project(t);
     const reader = await stdio(t,disk);
