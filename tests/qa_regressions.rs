@@ -3261,8 +3261,13 @@ fn nested_macro_calls_keep_their_own_coverage_lines() {
 }
 
 #[cfg(unix)]
-#[test]
-fn testing_a_source_against_itself_keeps_the_first_snapshot() {
+fn cli_with_replaced_input(
+    p: &Project,
+    args: &[&str],
+    path: &str,
+    first: &str,
+    replacement: &str,
+) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -3270,6 +3275,42 @@ fn testing_a_source_against_itself_keeps_the_first_snapshot() {
         time::Duration,
     };
 
+    let entry = p.0.join(path);
+    fs::remove_file(&entry).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&entry)
+        .status()
+        .unwrap()
+        .success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .args(args)
+        .env_remove("WATT_BUILD_CACHE_DIR")
+        .env_remove("WATT_TEST_CACHE_DIR")
+        .current_dir(&p.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let pipe = entry.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(fs::OpenOptions::new().write(true).open(pipe));
+    });
+    let Ok(Ok(mut writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("CLI did not open the entry");
+    };
+    // Any reopen sees the second revision before the first read finishes.
+    fs::rename(p.0.join(replacement), &entry).unwrap();
+    writer.write_all(first.as_bytes()).unwrap();
+    drop(writer);
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn testing_a_source_against_itself_keeps_the_first_snapshot() {
     let p = Project::new("source-self-target");
     let revision = |value| {
         format!(
@@ -3277,7 +3318,6 @@ fn testing_a_source_against_itself_keeps_the_first_snapshot() {
         1 - value
     )
     };
-    let entry = p.0.join("in.watt");
     for (value, target, coverage) in [(0, "in.watt", false), (1, "./in.watt", true)] {
         let first = revision(value);
         let second = revision(1 - value);
@@ -3317,37 +3357,61 @@ fn testing_a_source_against_itself_keeps_the_first_snapshot() {
         assert!(other.contains("PASS test_f@one"), "{other}");
 
         fs::remove_file(p.0.join("cases.json")).unwrap();
-        fs::remove_file(&entry).unwrap();
-        assert!(Command::new("mkfifo")
-            .arg(&entry)
-            .status()
-            .unwrap()
-            .success());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_watt"))
-            .args(&args)
-            .current_dir(&p.0)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (tx, rx) = mpsc::channel();
-        let pipe = entry.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(fs::OpenOptions::new().write(true).open(pipe));
-        });
-        let Ok(Ok(mut writer)) = rx.recv_timeout(Duration::from_secs(10)) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("CLI did not open the entry");
-        };
-        // Any reopen sees the second revision before the first read finishes.
-        fs::rename(p.0.join("other.watt"), &entry).unwrap();
-        writer.write_all(first.as_bytes()).unwrap();
-        drop(writer);
-        let output = child.wait_with_output().unwrap();
+        let output = cli_with_replaced_input(&p, &args, "in.watt", &first, "other.watt");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!([output.stdout, output.stderr].concat(), log.as_bytes());
         assert_eq!(p.read("cases.json"), report);
         assert_eq!(p.read("in.watt"), second.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_source_cannot_overwrite_its_imports() {
+    let p = Project::new("piped-source-outputs");
+    let source = include_str!("../examples/link/src/main.watt");
+    let library = include_str!("../examples/link/lib/math.watt");
+    let entry = "src/main.watt";
+    let leaf = "lib/math.watt";
+    p.put(entry, source);
+    p.put(leaf, library);
+    p.cli(&["build", entry, "-o", "reference.wasm"], 0);
+    let from_pipe = |args: &[&str]| {
+        // Reopening the path would miss the import seen by the compiler.
+        p.put("next.watt", "(module)");
+        cli_with_replaced_input(&p, args, entry, source, "next.watt")
+    };
+
+    for args in [
+        &["build", entry, "-o", leaf][..],
+        &["test", entry, "--report", leaf],
+        &[
+            "test",
+            entry,
+            "--emit-wasm",
+            "-o",
+            "suite.wasm",
+            "--report",
+            leaf,
+        ],
+    ] {
+        let out = from_pipe(args);
+        assert_eq!(p.read(leaf), library.as_bytes(), "{args:?}");
+        assert!(!p.0.join("suite.wasm").try_exists().unwrap());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("refusing to overwrite input"),
+            "{out:?}"
+        );
+    }
+    for existing in [false, true] {
+        if existing {
+            p.put("other.wasm", "previous");
+        }
+        let out = from_pipe(&["build", entry, "-o", "other.wasm"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(p.read("other.wasm"), p.read("reference.wasm"));
+        assert_eq!(p.read(leaf), library.as_bytes());
     }
 }
