@@ -311,12 +311,15 @@ impl Case {
                 ids.insert(case.id.clone()),
                 located(format!(
                     "duplicate case identity for {}, add distinct test names",
-                    case.target
+                    crate::output::single_line(&case.target)
                 ))
             );
             ensure!(
                 names.insert(case.export.clone()),
-                located(format!("duplicate suite export {}", case.export))
+                located(format!(
+                    "duplicate suite export {}",
+                    crate::output::single_line(&case.export)
+                ))
             );
         }
         Ok(())
