@@ -92,6 +92,9 @@ impl Options {
             minimum = minimum.max(spec::minimum(&text)?);
             let extra = spec::external(&text, &file.to_string_lossy())?;
             interface = extra.functions;
+            if self.emit && !production.is_empty() {
+                check_interface(&production, &interface)?;
+            }
             // Keep implementation-only aliases out of a suite that never
             // imports them. An effect limit would otherwise require a binding.
             rules.extend(
@@ -229,4 +232,37 @@ impl Options {
         }
         Ok(status)
     }
+}
+
+fn check_interface(bytes: &[u8], interface: &BTreeMap<String, FuncType>) -> Result<()> {
+    use wasmparser::{types::EntityType, Parser, Payload, Validator};
+
+    // The target was validated by the compiler. Resolve its export types
+    // without reading bodies, compiling machine code or instantiating it.
+    let mut validator = Validator::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload?;
+        if matches!(payload, Payload::CodeSectionStart { .. } | Payload::End(_)) {
+            break;
+        }
+        validator.payload(&payload)?;
+        if matches!(payload, Payload::ExportSection(_)) {
+            break;
+        }
+    }
+    let types = validator.types(0).context("missing target module")?;
+    let exports: BTreeMap<_, _> = types
+        .core_exports()
+        .context("missing target exports")?
+        .collect();
+    for (name, expected) in interface {
+        let actual = exports
+            .get(name.as_str())
+            .with_context(|| format!("missing binding target.{name}"))?;
+        match actual {
+            EntityType::Func(id) if types[*id].unwrap_func() == expected => {}
+            _ => bail!("incompatible binding target.{name}"),
+        }
+    }
+    Ok(())
 }
