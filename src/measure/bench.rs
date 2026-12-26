@@ -453,6 +453,24 @@ fn pair(base: &Report, new: &Report) -> Value {
     json!({"workload_sha256":new.workload_sha256,"cases":cases})
 }
 
+// The benchmark root grants access to source, including standalone suites.
+// Check the resolved path before reading so an alias cannot widen the grant.
+fn read_source(path: &Path, root: &Path) -> Result<String> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("benchmark root {}", root.display()))?;
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("benchmark source {}", path.display()))?;
+    ensure!(
+        resolved.starts_with(root),
+        "source outside benchmark root: {}",
+        path.display()
+    );
+    std::fs::read_to_string(resolved)
+        .with_context(|| format!("benchmark source {}", path.display()))
+}
+
 pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
     ensure!(o.emit == o.output.is_some(), "use --emit-wasm with -o");
     ensure!(
@@ -486,11 +504,11 @@ pub(super) fn run(input: Option<&Path>, o: &Options) -> Result<u8> {
     let mut built = None;
     let cases = if let Some(suite) = &o.suite {
         ensure!(o.target.is_none(), "cannot combine --suite and --target");
-        spec::benchmarks(&std::fs::read_to_string(suite)?)?
+        spec::benchmarks(&read_source(suite, &o.root)?)?
     } else if binary(path) {
         extract(path)?
     } else {
-        let text = std::fs::read_to_string(path)?;
+        let text = read_source(path, &o.root)?;
         if spec::is_suite(&text)? {
             spec::benchmarks(&text)?
         } else {

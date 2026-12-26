@@ -132,6 +132,66 @@ fn separate_harness_roundtrips_and_runs_two_implementations() {
 }
 
 #[test]
+fn benchmark_root_confines_source_suites() {
+    let p = Project::new("bench-source-root");
+    p.put("src/square.watt", SQUARE);
+    p.put("src/suite.watt", SUITE);
+    p.put("src-extra/suite.watt", SUITE);
+    p.cli(&["build", "src/square.watt", "-o", "app.wasm"], 0);
+
+    let emit = |suite, status| {
+        p.cli(
+            &[
+                "bench",
+                "src/square.watt",
+                "--root",
+                "src",
+                "--suite",
+                suite,
+                "--emit-wasm",
+                "-o",
+                "harness.wasm",
+            ],
+            status,
+        )
+    };
+    emit("src/suite.watt", 0);
+    let original = p.read("harness.wasm");
+    assert!(emit("src-extra/suite.watt", 2).contains("source outside benchmark root"));
+    assert_eq!(p.read("harness.wasm"), original);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../src-extra/suite.watt", p.0.join("src/alias.watt")).unwrap();
+        assert!(emit("src/alias.watt", 2).contains("source outside benchmark root"));
+        assert_eq!(p.read("harness.wasm"), original);
+    }
+
+    // The source root contains the workload. Its compiled implementation
+    // may reside elsewhere in the workspace.
+    let run = |suite, status| {
+        p.cli(
+            &[
+                "bench",
+                suite,
+                "--root",
+                "src",
+                "--target",
+                "app.wasm",
+                "--iterations",
+                "1",
+                "--samples",
+                "1",
+                "--json",
+            ],
+            status,
+        )
+    };
+    let report: Value = serde_json::from_str(&run("src/suite.watt", 0)).unwrap();
+    assert_eq!(report["runtime"][0]["result"], 1764);
+    assert!(run("src-extra/suite.watt", 2).contains("source outside benchmark root"));
+}
+
+#[test]
 fn workload_and_criteria_have_independent_history() {
     let p = project("compare");
     let log = p.cli(
