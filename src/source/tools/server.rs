@@ -120,16 +120,20 @@ fn coordinates(src: &str, at: usize) -> (u64, u64) {
     (line as u64, prefix.encode_utf16().count() as u64)
 }
 
+fn advance_position(src: &str, at: usize, ch: char, position: &mut (u64, u64)) {
+    if crate::source::newline_at(src.as_bytes(), at) {
+        *position = (position.0 + 1, 0);
+    } else {
+        position.1 += ch.len_utf16() as u64;
+    }
+}
+
 // Convert once before searching tokens. Recomputing positions from the
 // beginning of the file for every preceding call makes hover quadratic.
 fn source_byte(src: &str, cursor: (u64, u64)) -> usize {
     let mut position = (0, 0);
     for (at, ch) in src.char_indices() {
-        position = if crate::source::newline_at(src.as_bytes(), at) {
-            (position.0 + 1, 0)
-        } else {
-            (position.0, position.1 + ch.len_utf16() as u64)
-        };
+        advance_position(src, at, ch, &mut position);
         if cursor < position {
             return at;
         }
@@ -144,6 +148,32 @@ fn position(src: &str, at: usize) -> Value {
 fn range(src: &str, span: &Span) -> Value {
     json!({"start":position(src,span.start),"end":position(src,span.end)})
 }
+
+fn document_symbols(src: &str, symbols: &[Symbol]) -> Value {
+    // The source view preserves the order of its non-overlapping declarations.
+    // Advance through the source once for the whole editor response.
+    let mut previous = 0;
+    let mut position = (0, 0);
+    let mut next = |at| {
+        for (index, ch) in src[previous..at].char_indices() {
+            advance_position(src, previous + index, ch, &mut position);
+        }
+        previous = at;
+        json!({"line":position.0,"character":position.1})
+    };
+    Value::Array(
+        symbols
+            .iter()
+            .map(|symbol| {
+                let start = next(symbol.span.start);
+                let end = next(symbol.span.end);
+                let range = json!({"start":start,"end":end});
+                json!({"name":symbol.name,"kind":12,"range":range,"selectionRange":range})
+            })
+            .collect(),
+    )
+}
+
 fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
     let diagnostics = match inspect(uri, text, documents) {
         Ok(view) => view
@@ -250,13 +280,7 @@ impl Editor {
                 let tree = Tree::parse(text)?;
                 let view = tree.analyze(uri)?;
                 match method {
-                    "textDocument/documentSymbol" => {
-                        let symbols = view.symbols.iter().map(|s| {
-                            let range = range(text, &s.span);
-                            json!({"name":s.name,"kind":12,"range":range,"selectionRange":range})
-                        });
-                        Value::Array(symbols.collect())
-                    }
+                    "textDocument/documentSymbol" => document_symbols(text, &view.symbols),
                     "textDocument/formatting" => {
                         let whole = range(text, &Span::at(text, 0, text.len()));
                         json!([{"range":whole,"newText":tree.formatted()}])
