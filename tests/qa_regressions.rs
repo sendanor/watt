@@ -1415,3 +1415,44 @@ fn generation_attempt_budget_covers_the_full_case_count_range() {
         assert_eq!(p.read("suite.wasm"), original);
     }
 }
+
+#[test]
+fn trap_and_fuel_diagnostics_keep_case_names_on_one_line() {
+    let p = Project::new("trap-case-lines");
+    let source = r#"(module
+      (func (export "id") (param i32) (result i32)
+        (test $"first\0aPASS test_extra (1)\0a\09\7f\c2\85\e2\80\a8Ω" (args 1) (expect EXPECT))
+        unreachable))"#;
+    let printed = r"test_id@first\nPASS test_extra (1)\n\t\u{7f}\u{85}\u{2028}Ω";
+    let test = |fuel: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["test", "id.watt"])
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .env_remove("WATT_TEST_CACHE_DIR")
+            .env("WATT_TEST_FUEL", fuel)
+            .output()
+            .unwrap()
+    };
+    for (expect, fuel, prefix) in [
+        ("1", "100000", "trap in"),
+        ("(trap integer-overflow)", "100000", "unexpected trap in"),
+        ("(trap unreachable)", "1", "test"),
+    ] {
+        p.put("id.watt", &source.replace("EXPECT", expect));
+        let out = test(fuel);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            err.starts_with(&format!("error: {prefix} {printed}")),
+            "{err}"
+        );
+        assert!(!err.lines().any(|line| line.starts_with("PASS ")), "{err}");
+        assert_eq!(err.contains("WATT_TEST_FUEL"), fuel == "1");
+    }
+    // With normal fuel the last case observes the expected trap.
+    let pass = test("100000");
+    assert!(pass.status.success() && pass.stderr.is_empty());
+    assert_eq!(pass.stdout, format!("PASS {printed} (1)\n").as_bytes());
+}
