@@ -99,15 +99,15 @@ impl Matches {
 #[derive(Default)]
 struct Namespace<'a> {
     count: usize,
-    names: BTreeMap<&'a str, Option<usize>>,
+    names: BTreeMap<Cow<'a, str>, Option<usize>>,
 }
 
 impl<'a> Namespace<'a> {
     fn add(&mut self, form: &Form<'a>) {
-        if let Some(name) = form.children.get(1).filter(|n| n.text.starts_with('$')) {
+        if let Some(name) = form.children.get(1).and_then(|n| identifier_key(n.text)) {
             // Duplicate declarations make named references ambiguous.
             self.names
-                .entry(name.text)
+                .entry(name)
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(self.count));
         }
@@ -116,7 +116,7 @@ impl<'a> Namespace<'a> {
 
     fn resolve(&self, operand: &str) -> Option<usize> {
         if operand.starts_with('$') {
-            return *self.names.get(operand)?;
+            return *self.names.get(identifier_key(operand)?.as_ref())?;
         }
         index(operand).filter(|&i| i < self.count)
     }

@@ -747,19 +747,23 @@
     (local.set $p (i32.load (local.get $name)))
     (call $bucket_bytes (local.get $p) (i32.add (local.get $p) (i32.load offset=4 (local.get $name))) (i32.const 0)))
 
-  ;; Quoted locals share the bucket of the decoded identifier, including
-  ;; the leading dollar sign. Leave the other binding tables on raw tokens.
-  (func $local_bucket (param $name i32) (result i32)
+  ;; A quoted binding shares the bucket of the decoded identifier, including
+  ;; the leading dollar sign. The caller provides temporary space for decoding.
+  (func $identifier_bucket (param $name i32) (param $scratch i32) (result i32)
     (local $saved i32) (local $p i32) (local $n i32)
     (if (i32.ne (i32.load8_u offset=1 (i32.load (local.get $name))) (i32.const 34))
       (then (return (call $bucket (local.get $name)))))
     (local.set $saved (global.get $cursor))
-    (call $identifier_bytes (local.get $name) (global.get $names))
+    (call $identifier_bytes (local.get $name) (local.get $scratch))
     local.set $n
     local.set $p
     (global.set $cursor (local.get $saved))
     (if (i32.eqz (local.get $n)) (then (return (i32.const 16384))))
     (call $bucket_bytes (local.get $p) (i32.add (local.get $p) (local.get $n)) (i32.const 36)))
+
+  ;; Lint uses the unoccupied portion of the names arena.
+  (func $local_bucket (param $name i32) (result i32)
+    (call $identifier_bucket (local.get $name) (global.get $names)))
 
   ;; Reserve a slot for each declared local in ordinal order. Each slot
   ;; holds the name node (zero for anonymous) and previous bucket member.
@@ -2103,7 +2107,7 @@
 
   ;; Compare decoded binding names while keeping the lexical spelling and
   ;; original source positions in the symbol and field reports.
-  (func $same_identifier (param $a i32) (param $b i32) (result i32)
+  (func $same_identifier_at (param $a i32) (param $b i32) (param $scratch i32) (param $limit i32) (result i32)
     (local $saved i32) (local $p i32) (local $n i32) (local $q i32) (local $m i32)
     (if (i32.or (i32.ne (call $initial (local.get $a)) (i32.const 36))
         (i32.ne (call $initial (local.get $b)) (i32.const 36)))
@@ -2111,17 +2115,25 @@
     (if (i32.eqz (i32.or (i32.eq (i32.load8_u offset=1 (i32.load (local.get $a))) (i32.const 34))
           (i32.eq (i32.load8_u offset=1 (i32.load (local.get $b))) (i32.const 34))))
       (then (return (call $same_name (local.get $a) (local.get $b)))))
+    (if (i32.and (i32.ne (local.get $limit) (i32.const 0))
+        (i32.gt_u (i32.add (local.get $scratch)
+            (i32.add (i32.load offset=4 (local.get $a)) (i32.load offset=4 (local.get $b)))) (local.get $limit)))
+      (then (return (i32.const 0))))
     (local.set $saved (global.get $cursor))
-    (call $identifier_bytes (local.get $a) (global.get $names))
+    (call $identifier_bytes (local.get $a) (local.get $scratch))
     local.set $n
     local.set $p
-    (call $identifier_bytes (local.get $b) (i32.add (global.get $names)
-        (select (local.get $n) (i32.const 0) (i32.eq (local.get $p) (global.get $names)))))
+    (call $identifier_bytes (local.get $b) (i32.add (local.get $scratch)
+        (select (local.get $n) (i32.const 0) (i32.eq (local.get $p) (local.get $scratch)))))
     local.set $m
     local.set $q
     (global.set $cursor (local.get $saved))
     (if (i32.or (i32.eqz (local.get $n)) (i32.ne (local.get $n) (local.get $m))) (then (return (i32.const 0))))
     (call $equal (local.get $p) (local.get $q) (local.get $n)))
+
+  ;; Query lookups use temporary space after the display names.
+  (func $same_identifier (param $a i32) (param $b i32) (result i32)
+    (call $same_identifier_at (local.get $a) (local.get $b) (global.get $names) (i32.const 0)))
 
   ;; Match standalone exports by function identifier or Wasm index.
   (func $exports (param $f i32) (param $emit i32) (local $p i32) (local $ref i32) (local $id i32)
@@ -3406,19 +3418,36 @@
   (global $copy_globals (mut i32) (i32.const 0))
   (global $copy_memories (mut i32) (i32.const 0))
 
+  ;; Borrow the free tail of the block-region table until the next insert.
+  ;; The compiled source-import identities immediately above it stay intact.
+  (global $copy_region_end i32 (i32.const 10551296))
+
+  ;; Use decoded WAT names for module bindings. Typed aliases remain lexical.
+  (func $copy_bucket (param $name i32) (param $bindings i32) (result i32)
+    (if (i32.and (local.get $bindings)
+        (i32.le_u (i32.add (global.get $copy_regions) (i32.load offset=4 (local.get $name))) (global.get $copy_region_end)))
+      (then (return (call $identifier_bucket (local.get $name) (global.get $copy_regions)))))
+    (call $bucket (local.get $name)))
+
+  ;; A name that cannot fit in scratch is conservatively unmatched.
+  (func $copy_same_identifier (param $a i32) (param $b i32) (result i32)
+    (call $same_identifier_at (local.get $a) (local.get $b) (global.get $copy_regions) (global.get $copy_region_end)))
+
   ;; Alias and distinct declarations share a namespace. A second matching
   ;; declaration makes a named lookup ambiguous even if the types agree.
   (func $copy_lookup (param $name i32) (param $kind i32) (result i32)
     (local $p i32) (local $found i32)
-    (local.set $p (i32.load (call $bucket (local.get $name))))
+    (local.set $p (i32.load (call $copy_bucket (local.get $name) (i32.ne (local.get $kind) (i32.const 0)))))
     (block $done
       (loop $more
         (br_if $done (i32.eqz (local.get $p)))
         (block $skip
-          (br_if $skip (i32.eqz (call $same_name (local.get $name) (i32.add (local.get $p) (i32.const 32)))))
           (if (local.get $kind)
-            (then (br_if $skip (i32.eqz (call $form (local.get $p) (local.get $kind)))))
+            (then
+              (br_if $skip (i32.eqz (call $form (local.get $p) (local.get $kind))))
+              (br_if $skip (i32.eqz (call $copy_same_identifier (local.get $name) (i32.add (local.get $p) (i32.const 32))))))
             (else
+              (br_if $skip (i32.eqz (call $same_name (local.get $name) (i32.add (local.get $p) (i32.const 32)))))
               (br_if $skip (i32.eqz (i32.or (call $form (local.get $p) (i32.const 5120))
                     (call $form (local.get $p) (i32.const 5130)))))))
           (if (local.get $found) (then (return (i32.const 0))))
@@ -3483,9 +3512,10 @@
   ;; One word per function above the region table. Zero means local, one
   ;; unresolved, and a pointer identifies a checked source import.
   (func $copy_register (param $p i32) (param $source i32)
-    (local $name i32) (local $slot i32) (local $bucket i32)
+    (local $name i32) (local $slot i32) (local $bucket i32) (local $bindings i32)
     (if (i32.ne (call $initial (local.get $p)) (i32.const 40)) (then (return)))
     (local.set $name (i32.add (local.get $p) (i32.const 32)))
+    (local.set $bindings (i32.const 1))
     (block $record
       (if (call $form (local.get $p) (i32.const 4200))
         (then
@@ -3506,12 +3536,13 @@
       (if (i32.eqz (i32.or (call $form (local.get $p) (i32.const 5120))
             (call $form (local.get $p) (i32.const 5130)))) (then (return)))
       (if (i32.ne (i32.add (local.get $name) (i32.const 32)) (call $after (local.get $p))) (then (return)))
+      (local.set $bindings (i32.const 0))
       (local.set $slot (call $copy_origin (call $next (local.get $name))))
       (if (i32.and (i32.ne (local.get $slot) (i32.const 0)) (call $form (local.get $p) (i32.const 5130)))
         (then (local.set $slot (local.get $p)))))
     (if (i32.ge_u (local.get $name) (call $after (local.get $p))) (then (return)))
     (if (i32.ne (call $initial (local.get $name)) (i32.const 36)) (then (return)))
-    (local.set $bucket (call $bucket (local.get $name)))
+    (local.set $bucket (call $copy_bucket (local.get $name) (local.get $bindings)))
     (i32.store offset=4 (local.get $p) (i32.load (local.get $bucket)))
     (i32.store offset=24 (local.get $p) (local.get $slot))
     (i32.store (local.get $bucket) (local.get $p)))
@@ -3519,6 +3550,7 @@
   ;; Index imports and definitions before resolving forward calls.
   (func $copy_module (local $p i32) (local $item i32) (local $source i32)
     (memory.fill (i32.const 16384) (i32.const 0) (i32.const 16384))
+    (global.set $copy_regions (i32.const 8519680))
     (local.set $p (call $next (global.get $output)))
     (block $done
       (loop $more
@@ -3650,7 +3682,7 @@
         (br_if $done (i32.ge_u (local.get $i) (global.get $copy_count)))
         (local.set $name (i32.load (i32.add (global.get $slots) (i32.mul (local.get $i) (i32.const 4)))))
         (if (local.get $name)
-          (then (if (call $same_identifier (local.get $name) (local.get $p)) (then (return (local.get $i))))))
+          (then (if (call $copy_same_identifier (local.get $name) (local.get $p)) (then (return (local.get $i))))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $more)))
     i32.const -1)
@@ -3714,7 +3746,7 @@
         (if (i32.eq (local.get $target) (local.get $depth)) (then (return (local.get $depth))))
         (local.set $label (call $copy_label (local.get $scope)))
         (if (local.get $label)
-          (then (if (call $same_identifier (local.get $label) (local.get $operand)) (then (return (local.get $depth))))))
+          (then (if (call $copy_same_identifier (local.get $label) (local.get $operand)) (then (return (local.get $depth))))))
         (local.set $scope (i32.load offset=4 (local.get $scope)))
         (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
         (br $more)))
@@ -3758,6 +3790,8 @@
     (if (local.get $record)
       (then
         (local.set $region (global.get $copy_regions))
+        (if (i32.gt_u (i32.add (local.get $region) (i32.const 20)) (global.get $copy_region_end))
+          (then (return (i32.const 0))))
         (i32.store (local.get $region) (local.get $form))
         (i32.store offset=4 (local.get $region) (local.get $start))
         (i32.store offset=8 (local.get $region) (i32.sub (global.get $write_at) (local.get $start)))
