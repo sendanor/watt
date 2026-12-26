@@ -249,7 +249,7 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         count.parse()?,
         format,
         profile.is_some(),
-        mapped,
+        mapped.then_some(std::path::Path::new("")),
         sampling.is_empty(),
     )?;
     if let Some(path) = profile {

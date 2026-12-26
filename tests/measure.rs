@@ -801,3 +801,132 @@ fn typed_and_binary_profiles_share_watt_counters() {
     );
     assert_eq!(production, p.read("main.wasm"));
 }
+
+#[test]
+fn profile_paths_resolve_from_the_invocation_directory() {
+    let p = Project::new("profile-source-paths");
+    let entry = r#"(module
+      (import-source "lib/age.watt" "delay" (func $delay (param i32) (result i32)))
+      (func (export "main") (result i32) (call $delay (i32.const 5))))"#;
+    p.put("pkg/main.watt", entry);
+    p.put(
+        "pkg/typed.watt",
+        &entry.replace("(module", "(module (distinct $Years i32)"),
+    );
+    p.put(
+        "pkg/lib/age.watt",
+        r#"(module (func $delay (export "delay") (param $year i32) (result i32)
+          (i32.sub (local.get $year) (i32.const 1))))"#,
+    );
+    let source_paths = |report: &Value| {
+        let paths = report["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["file"].as_str().unwrap().replace('\\', "/"))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            paths.iter().all(|file| p.0.join(file).is_file()),
+            "{paths:?}"
+        );
+        paths
+    };
+    let absolute = p.0.join("pkg");
+    let mut typed = None;
+    for (file, root) in [
+        ("main.watt", "pkg"),
+        ("typed.watt", absolute.to_str().unwrap()),
+    ] {
+        let source = format!("pkg/{file}");
+        let report = json_run(
+            &p,
+            &[
+                "profile",
+                &source,
+                "--root",
+                root,
+                "--no-sampling",
+                "--pprof",
+                "counts.pb",
+            ],
+        );
+        assert_eq!(report["results"], json!([4]));
+        assert_eq!(
+            source_paths(&report),
+            [source, "pkg/lib/age.watt".into()].into()
+        );
+        check_pprof(&p.read("counts.pb"), &report);
+        if file == "typed.watt" {
+            typed = Some(report);
+        }
+    }
+
+    p.put("shell.watt", include_str!("../bootstrap/shell.watt"));
+    p.put("compiler.watt", include_str!("../bootstrap/compiler.watt"));
+    p.cli(&["build", "shell.watt", "-o", "watt.wasm"], 0);
+    p.cli(&["build", "compiler.watt", "-o", "compiler.wasm"], 0);
+    p.cli(
+        &[
+            "disk",
+            "create",
+            "--indexed",
+            "dev",
+            "watt.wasm",
+            "compiler.wasm",
+        ],
+        0,
+    );
+    for file in ["pkg/typed.watt", "pkg/lib/age.watt"] {
+        p.cli(&["disk", "put", "dev", file, file], 0);
+    }
+    let guest = json_run(
+        &p,
+        &[
+            "run",
+            "--shell",
+            "--disk",
+            "dev",
+            "watt.wasm",
+            "--",
+            "profile",
+            "pkg/typed.watt",
+            "--root",
+            "pkg",
+            "--no-sampling",
+        ],
+    );
+    let typed = typed.unwrap();
+    assert_eq!(source_paths(&guest), source_paths(&typed));
+    for key in [
+        "wasm_sha256",
+        "instrumented_sha256",
+        "instructions",
+        "results",
+    ] {
+        assert_eq!(guest[key], typed[key], "{key}");
+    }
+    p.put(
+        "age.watt",
+        std::str::from_utf8(&p.read("pkg/lib/age.watt")).unwrap(),
+    );
+    p.put(
+        "pkg/denied.watt",
+        &entry.replace("lib/age.watt", "../age.watt"),
+    );
+    let previous = p.read("counts.pb");
+    assert!(p
+        .cli(
+            &[
+                "profile",
+                "pkg/denied.watt",
+                "--root",
+                "pkg",
+                "--no-sampling",
+                "--pprof",
+                "counts.pb"
+            ],
+            2,
+        )
+        .contains("source escapes workspace"));
+    assert_eq!(p.read("counts.pb"), previous);
+}

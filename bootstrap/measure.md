@@ -180,6 +180,10 @@ The optional `--pprof` file uses the [uncompressed profile format](https://githu
 The default view shows CPU samples when the runtime captured a stack. With `--no-sampling` or no samples, the default switches to instructions and the profile omits the CPU column. A zero in the growth column means the program did not grow memory at that site.
 
 Run these commands from the same directory as the profile command so pprof can find the WATT source.
+Native profiles label source files relative to that directory, including
+when `--root` selects a nested import root. On systems with separate
+filesystem volumes, labels remain relative to the import root if it lives
+on a different volume. Use `-source_path` pointing to that root to read them.
 
 ```sh
 go tool pprof -top -lines target/profile.pb

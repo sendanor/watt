@@ -124,14 +124,40 @@ fn durations(plain: u64, counted: u64, sampling: Option<u64>) -> Value {
         "sampled_ns":sampling,"sampled_ratio":sampling.map(|s|s as f64/plain as f64)})
 }
 
+// Compiler maps are relative to the import root. Reports are read from
+// the invocation directory. Keep labels relative even outside that tree.
+fn source_root(root: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let root = root.canonicalize()?;
+    let Some(shared) = cwd.ancestors().find(|ancestor| root.starts_with(ancestor)) else {
+        // Different volumes have no relative path between them.
+        return Ok(PathBuf::new());
+    };
+    let mut relative = PathBuf::new();
+    for _ in cwd.strip_prefix(shared)?.components() {
+        relative.push("..");
+    }
+    relative.push(root.strip_prefix(shared)?);
+    Ok(relative)
+}
+
+fn source_label(root: &Path, file: &str) -> String {
+    if file.is_empty() || root.as_os_str().is_empty() {
+        file.to_owned()
+    } else {
+        root.join(file).display().to_string()
+    }
+}
+
 pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
-    let (bytes, map) = if binary(path) {
-        (read(path)?, None)
+    let (bytes, map, root) = if binary(path) {
+        (read(path)?, None, None)
     } else {
-        compiler::mapped(path, &o.root)?
+        let (bytes, map) = compiler::mapped(path, &o.root)?;
+        (bytes, map, Some(source_root(&o.root)?))
     };
     // Only C0 has a native location table. Typed sources carry the WATT
     // map, while standalone binaries use instruction offsets.
@@ -142,7 +168,7 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
             n,
             if o.json { "json" } else { "text" },
             o.pprof.is_some(),
-            !binary(path),
+            root.as_deref(),
             !o.no_sampling,
         )?;
         if let Some(file) = &o.pprof {
@@ -155,6 +181,11 @@ pub(super) fn run(path: &Path, o: &Options) -> Result<u8> {
     };
     let prefix = crate::source::coverage::probe_prefix(&bytes)?;
     let (copy, mut sites) = map.instrument(&bytes, &prefix)?;
+    if let Some(root) = root {
+        for site in &mut sites {
+            site.file = source_label(&root, &site.file);
+        }
+    }
     let policy = Policy::read()?;
     let (results, plain, _) = policy.execute(&bytes, name, n, &mut [], false, &prefix)?;
     let (observed, counted, _) = policy.execute(&copy, name, n, &mut sites, false, &prefix)?;
@@ -235,7 +266,7 @@ pub(crate) fn profile_guest(
     n: u32,
     format: &str,
     pprof: bool,
-    mapped: bool,
+    root: Option<&Path>,
     sample: bool,
 ) -> Result<(String, Vec<u8>)> {
     let policy = Policy::read()?;
@@ -249,7 +280,7 @@ pub(crate) fn profile_guest(
     let module = Module::from_binary(&engine, &code)?;
     let mut locations = BTreeMap::new();
     let mut bytes = bytes;
-    if mapped {
+    if let Some(root) = root {
         ensure!(bytes.len() <= 2097152, "mapped module too large");
         let mut store = host::store(&engine)?;
         store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
@@ -269,7 +300,10 @@ pub(crate) fn profile_guest(
             let at = 2097152 + i * 16;
             let file = word(at + 4);
             let label = std::str::from_utf8(&data[file + 4..file + 4 + word(file)])?;
-            locations.insert(word(at), (label.to_owned(), word(at + 8), word(at + 12)));
+            locations.insert(
+                word(at),
+                (source_label(root, label), word(at + 8), word(at + 12)),
+            );
         }
     }
     ensure!(
