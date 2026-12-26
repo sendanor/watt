@@ -1864,3 +1864,53 @@ fn contract_diagnostics_select_the_failing_case_in_the_original_source() {
         "invalid generation count",
     );
 }
+
+#[test]
+fn report_locates_rules_properties_and_samples_before_macro_expansion() {
+    let p = Project::new("report-property-source");
+    let first = "(property $first (seed 11) (cases 1) (range 1 1) (oracle (local.get $v)))";
+    let next = "(property $next (seed 7) (cases 2) (range 0 0) (oracle (local.get $v)))";
+    let mut baseline = None;
+    // The same generated call grows one spelling and shortens the other.
+    for name in ["$k", "$aLongerMacroSpelling"] {
+        let source = format!(
+            "(module\r\n  (macro {name} (result i32) (i32.const 7))\r\n  \
+             (func (result i32) ({name})) (func (export \"id\") (param $v i32) (result i32) \
+             {first} (; 🗝 € ;) {next} (local.get $v)))"
+        );
+        p.put("sample.watt", &source);
+        p.cli(&["build", "sample.watt", "-o", "id.wasm"], 0);
+        p.cli(
+            &[
+                "test",
+                "sample.watt",
+                "--emit-wasm",
+                "-o",
+                "suite.wasm",
+                "--report",
+                "report.json",
+            ],
+            0,
+        );
+        let artifacts = (p.read("id.wasm"), p.read("suite.wasm"));
+        assert_eq!(
+            baseline.get_or_insert_with(|| artifacts.clone()),
+            &artifacts
+        );
+        let report: serde_json::Value = serde_json::from_slice(&p.read("report.json")).unwrap();
+        let original = |text: &str| {
+            let start = source.find(text).unwrap();
+            let column = source[..start].rsplit('\n').next().unwrap().chars().count() + 1;
+            serde_json::json!({"line":3,"column":column,"start":start,"end":start+text.len()})
+        };
+        let rule = &report["contracts"]["id"];
+        assert_eq!(rule["span"], original(first));
+        assert_eq!(rule["properties"][0]["span"], original(first));
+        assert_eq!(rule["properties"][1]["span"], original(next));
+        let cases = report["tests"].as_array().unwrap();
+        assert_eq!(cases.len(), 3);
+        for (case, text) in cases.iter().zip([first, next, next]) {
+            assert_eq!(case["span"], original(text));
+        }
+    }
+}
