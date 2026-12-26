@@ -1,6 +1,7 @@
 // WATT=... node scripts/check-query-quoted-exports.mjs shell.wasm source.wasm compiler.wasm
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -66,6 +67,29 @@ function checkSignatures(report, incorrect) {
   }
   assert.deepEqual(report.diagnostics.map(d => d.code), incorrect ? ["DOC_RETURN_TYPE"] : [])
   if (incorrect) assert.equal(report.diagnostics[0].span.line, 5)
+}
+
+// Flat instruction type uses are siblings of the function's declarations.
+// Counting a block parameter would move the first local away from index zero.
+const controlsSource = [
+  "(module",
+  "  (type $T (func (param i32) (result i32)))",
+  "  (table 1 funcref)",
+  "  ;; @returns {i32} A value.",
+  '  (func $flat (export "value") (result i32) block (result i32) i32.const 7 end)',
+  "  (func $folded (result i32) (block (result i32) (i32.const 7)))",
+  "  (func $slot (result i32) (local $v i32) local.get 0 block (param i32) (result i32) end)",
+  "  (func $via (type $T) loop (result i32) local.get 0 end)",
+  "  (func $empty i32.const 5 block (type $T) end drop)",
+  "  (func $indirect i32.const 1 i32.const 0 call_indirect (type $T) drop))",
+  "",
+].join("\r\n")
+function checkControlTypes(report) {
+  assert.deepEqual(report.symbols.map(s => [s.name, s.params, s.results]), [
+    ["flat", [], ["i32"]], ["folded", [], ["i32"]], ["slot", [], ["i32"]],
+    ["via", [["", "i32"]], ["i32"]], ["empty", [], []], ["indirect", [], []],
+  ])
+  assert.deepEqual(report.diagnostics, [])
 }
 
 // $Aa and $B@ share a local-name bucket. Check the full decoded name
@@ -291,6 +315,11 @@ const byteCases = {
   "locals.wat": locals,
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
   "types.wat": signatures,
+  "controls.wat": controlsSource,
+  "controls.json": JSON.stringify({
+    revision: createHash("sha256").update(controlsSource).digest("hex"),
+    edits: [{ id: "flat/code/const/0", old: "7", value: "8" }],
+  }),
   "wrong.wat": signatures.replace("{i32}", "{i64}"),
   "valid.wat": '(module (func (export "p\\c3\\a4")) (func (export "p\\00")) (memory 1) (data (i32.const 0) "\\ff"))',
   "invalid.wat": '(module (func (export "p\\ff")))',
@@ -335,10 +364,17 @@ try {
   for (const [i, file] of docs.entries()) {
     checkParams(JSON.parse(utf8.decode(run(lint(file), undefined, i))), i === 1)
   }
-  const batch = [...files, "locals.wat", "bad-use.wat", ...docs].map(file => lint(file).join(" ")).join("\n") + "\n"
+  const batch = [...files, "locals.wat", "bad-use.wat", ...docs, "controls.wat"].map(file => lint(file).join(" ")).join("\n") + "\n"
   const reports = utf8.decode(run([...guest, "--lint-batch"], batch, 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 6)
+  assert.equal(reports.length, 7)
   docs.forEach((_, i) => checkParams(JSON.parse(reports[4 + i]), i === 1))
+  checkControlTypes(JSON.parse(utf8.decode(run(lint("controls.wat")))))
+  checkControlTypes(JSON.parse(reports[6]))
+  for (const prefix of [[], guest]) {
+    const preview = run([...prefix, "patch", "controls.wat", "controls.json"])
+    assert.equal(utf8.decode(preview), 'code "flat/code/const/0"\n- "7"\n+ "8"\n')
+  }
+  assert.equal(utf8.decode(read("controls.wat")), controlsSource)
   files.forEach((_, i) => checkSignatures(JSON.parse(reports[i]), i === 1))
   checkLocals(JSON.parse(reports[2]))
   // The guest retains its snapshot and the compiler's malformed escape.
