@@ -222,21 +222,32 @@ pub fn mapped(
 ) -> Result<(Vec<u8>, Option<crate::measure::Locations>)> {
     let (entry, root) = scoped_entry(entry, workspace.root)?;
     files.set_root(&root)?;
+    // Both frontends must see the revision we opened, including when a
+    // library first reveals that the typed compiler is needed.
+    let raw = read_input(&entry, None, workspace.outputs)?;
+    let expansion = checked_expansion(&raw)?;
     let mut linker = Linker {
+        entry_expansion: Some((&raw, &expansion)),
         outputs: workspace.outputs,
         root,
         stack: vec![entry.clone()],
         locations: Some(Default::default()),
         ..Linker::default()
     };
-    let (_, bytes) = match linker.compile(&entry, true, None) {
+    let (_, bytes) = match linker.compile(&entry, true, Some(&expansion.text)) {
         Err(err) if err.is::<source::Typed>() => {
             // The guest emits its own map in a private custom section.
             let resolved = Workspace {
                 root: &linker.root,
                 ..workspace
             };
-            let (disk, name, _) = typed_disk(&entry, resolved, None, None, Some(files))?;
+            let (disk, name, _) = typed_disk(
+                &entry,
+                resolved,
+                (&raw, Cow::Owned(expansion)),
+                None,
+                Some(files),
+            )?;
             let build = crate::host::typed(disk, name, crate::host::TypedCommand::Mapped)?;
             return Ok((build.wasm, None));
         }
@@ -351,7 +362,7 @@ impl SourceSnapshot {
                 root: &self.root,
                 outputs,
             },
-            Some((&self.raw, &self.expansion)),
+            (&self.raw, Cow::Borrowed(&self.expansion)),
             None,
             None,
         )
@@ -437,6 +448,13 @@ pub(crate) fn scoped_entry(entry: &Path, root: &Path) -> Result<(PathBuf, PathBu
     Ok((entry, root))
 }
 
+// Every module validates its directives before expansion. Only the entry
+// or standalone suite contributes a coverage minimum to the run.
+fn checked_expansion(raw: &str) -> Result<source::expand::Expansion> {
+    source::spec::minimum(raw)?;
+    source::expand::lower(raw, true)
+}
+
 fn prepare_snapshot(
     entry: &Path,
     workspace: Workspace<'_>,
@@ -449,8 +467,7 @@ fn prepare_snapshot(
         Some(text) => text.to_owned(),
         None => fs::read_to_string(&entry)?,
     };
-    source::spec::minimum(&raw)?;
-    let expansion = source::expand::lower(&raw, true)?;
+    let expansion = checked_expansion(&raw)?;
     let mut linker = Linker {
         root: root.clone(),
         outputs: workspace.outputs,
@@ -497,8 +514,7 @@ fn prepare_snapshot(
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
 pub fn isolated(raw: &str) -> Result<()> {
-    source::spec::minimum(raw)?;
-    let expansion = source::expand::lower(raw, true)?;
+    let expansion = checked_expansion(raw)?;
     let text = &expansion.text;
     let (paths, cases) = source::dependency_sites(raw, &expansion)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
@@ -537,7 +553,13 @@ fn typed(
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    let (disk, name, tests) = typed_disk(entry, workspace, Some(prepared), buffers, None)?;
+    let (disk, name, tests) = typed_disk(
+        entry,
+        workspace,
+        (prepared.0, Cow::Borrowed(prepared.1)),
+        buffers,
+        None,
+    )?;
     let revision = if track_coverage {
         let mut hash = Sha256::new_with_prefix(b"guest");
         for path in disk.file_names() {
@@ -577,15 +599,18 @@ impl ImportSite {
 }
 
 // Collect exactly the same confined source graph for builds and profiling.
+// A build retains the entry map for diagnostics. A profile can transfer
+// the text to the disk and the map to the profiler without another copy.
 fn typed_disk<'a>(
     entry: &'a Path,
     workspace: Workspace<'_>,
-    prepared: Option<(&str, &source::expand::Expansion)>,
+    prepared: (&str, Cow<'_, source::expand::Expansion>),
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     mut profile: Option<&mut crate::measure::ProfileSources>,
 ) -> Result<(crate::disk::Disk, &'a str, bool)> {
     let root = workspace.root;
     let mut disk = crate::disk::Disk::new(Path::new(""))?;
+    let mut prepared = Some(prepared);
     let mut pending: Vec<(PathBuf, Option<ImportSite>)> = vec![(entry.to_path_buf(), None)];
     let mut tests = false;
     while let Some((file, site)) = pending.pop() {
@@ -600,28 +625,22 @@ fn typed_disk<'a>(
             Some(site) => site.locate(error),
             None => error,
         };
-        let (raw, ready) = (|| {
+        let (raw, expanded) = (|| {
             ensure!(
                 file.is_file() && file.canonicalize()? == file,
                 "expected a regular source inside the workspace: {name}"
             );
-            if let Some((raw, expanded)) = prepared.filter(|_| file == entry) {
-                return Ok((Cow::Borrowed(raw), Some(expanded)));
+            if let Some((raw, expanded)) = prepared.take() {
+                debug_assert_eq!(file, entry);
+                return Ok((Cow::Borrowed(raw), expanded));
             }
-            Ok((
-                read_input(&file, buffers, workspace.outputs).with_context(|| name.to_owned())?,
-                None,
-            ))
+            let raw =
+                read_input(&file, buffers, workspace.outputs).with_context(|| name.to_owned())?;
+            let expanded = source::expand::lower(&raw, true).with_context(|| name.to_owned())?;
+            Ok((raw, Cow::Owned(expanded)))
         })()
         .map_err(locate)?;
-        let lowered = ready
-            .is_none()
-            .then(|| source::expand::lower(&raw, true))
-            .transpose()
-            .with_context(|| name.to_owned())
-            .map_err(locate)?;
-        let expanded = ready.or(lowered.as_ref()).expect("source is lowered");
-        let (paths, cases) = source::dependency_sites(&raw, expanded)
+        let (paths, cases) = source::dependency_sites(&raw, &expanded)
             .with_context(|| name.to_owned())
             .map_err(locate)?;
         tests |= file == entry && cases;
@@ -637,12 +656,12 @@ fn typed_disk<'a>(
             let dep = typed_import_path(&file, root, &path).map_err(|error| edge.locate(error))?;
             pending.push((dep, Some(edge)));
         }
-        let bytes = match lowered {
-            Some(expanded) => match profile.as_deref_mut() {
+        let bytes = match expanded {
+            Cow::Owned(expanded) => match profile.as_deref_mut() {
                 Some(files) => files.record(name, &raw, expanded),
                 None => expanded.text.into_bytes(),
             },
-            None => expanded.text.as_bytes().to_vec(),
+            Cow::Borrowed(expanded) => expanded.text.as_bytes().to_vec(),
         };
         disk.insert(name, bytes)?;
     }
@@ -853,10 +872,7 @@ impl Linker<'_> {
             if let Some(hash) = &mut self.coverage_revision {
                 revision_field(hash, raw.as_bytes());
             }
-            // Validate policy in every source module. Only the entry or
-            // standalone suite contributes a coverage minimum to the run.
-            source::spec::minimum(&raw)?;
-            let expansion = source::expand::lower(&raw, true)?;
+            let expansion = checked_expansion(&raw)?;
             let parsed = source::parse_with_location(&expansion.text, |span| {
                 display_span(span, Some((&raw, &expansion)))
             })?;
@@ -1024,7 +1040,7 @@ impl Linker<'_> {
             local_expansion
         };
         let display = |span: &Span| display_span(span, location);
-        if let (Some(map), Some((raw, expanded))) = (&mut self.locations, local_expansion) {
+        if let (Some(map), Some((raw, expanded))) = (&mut self.locations, location) {
             let file = path.strip_prefix(&self.root)?;
             map.record(start, file, &source.wat, raw, expanded)?;
         }

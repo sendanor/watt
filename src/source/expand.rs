@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Expansion {
     pub text: String,
     pub origins: Vec<Origin>,
@@ -16,7 +16,7 @@ pub struct Expansion {
     nested_calls: BTreeMap<usize, usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Origin {
     pub generated: std::ops::Range<usize>,
     pub site: Span,
