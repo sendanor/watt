@@ -222,10 +222,41 @@ fn blank(bytes: &mut [u8]) {
     }
 }
 
+// wast counts LF when displaying an error. For display only, replace
+// each bare CR with one LF so the original byte span still applies.
+fn render_wast_error(error: wast::Error, source: &str, restore_text: bool) -> wast::Error {
+    let mut breaks = source
+        .match_indices('\r')
+        .filter(|&(offset, _)| newline_at(source.as_bytes(), offset))
+        .peekable();
+    let mut display;
+    let text = if breaks.peek().is_some() {
+        display = String::with_capacity(source.len());
+        let mut start = 0;
+        for (offset, _) in breaks {
+            display.push_str(&source[start..offset]);
+            display.push('\n');
+            start = offset + 1;
+        }
+        display.push_str(&source[start..]);
+        &display
+    } else if restore_text {
+        source
+    } else {
+        return error;
+    };
+    let mut original = wast::Error::new(error.span(), error.message());
+    original.set_text(text);
+    original
+}
+
 // Keep every token in source order. The compiler and source tools share
 // the same form parser. Tools can also inspect the gaps between forms.
 fn lex(source: &str) -> Result<Vec<Token>> {
-    Ok(Lexer::new(source).iter(0).collect::<Result<Vec<_>, _>>()?)
+    Ok(Lexer::new(source)
+        .iter(0)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| render_wast_error(error, source, false))?)
 }
 
 // Match WAT unsigned indices, including hex and digit separators.
@@ -524,15 +555,7 @@ pub fn parse(source: &str) -> Result<Source> {
     }
     let wat = String::from_utf8(wat)?;
     let wasm = encode(&wat)
-        .map_err(|error| {
-            if !normalized {
-                return error;
-            }
-            // The input ranges did not move. Render the original spelling.
-            let mut original = wast::Error::new(error.span(), error.message());
-            original.set_text(source);
-            original
-        })
+        .map_err(|error| render_wast_error(error, source, normalized))
         .context("invalid or unsupported WAT")?;
     Ok(Source {
         benchmarks,
