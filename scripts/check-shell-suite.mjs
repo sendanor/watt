@@ -67,7 +67,32 @@ try {
   const macroStart = Buffer.byteLength(macro) + 2
   write("macro.watt", policy)
   run(["disk", "put", "qa.disk", "macro.watt", "macro.watt"])
+  // An external suite can require bindings while the entry supplies every case.
+  const declarations = "(interface $Gauge (func $read (param i32) (result i32)))\r\n" +
+    "(test-suite $Readings (target $Gauge))\r\n"
+  const declarationCases = [
+    ["bindings.watt", declarations, true],
+    ["empty.watt", declarations.replace(" (func $read (param i32) (result i32))", ""), true],
+    ["bad-member.watt", declarations.replace("param i32", "param invalid"), false],
+    ["empty-bench.watt", declarations.replace("test-suite", "benchmark-suite"), false],
+  ]
+  for (const [file, text, valid] of declarationCases) {
+    write(file, text)
+    run(["disk", "put", "qa.disk", file, file])
+    run(["check", file], valid ? 0 : 2)
+  }
   const before = read("qa.disk")
+  const checks = declarationCases.map(([file]) => "query " + file + "\n").join("")
+  const responses = invoke(shell, 0, "check bindings.watt\ncheck empty.watt\n" + checks)
+    .stdout.toString().trim().split("\n").map(line => JSON.parse(line))
+  assert.equal(responses.length, declarationCases.length)
+  for (const [i, [file, , valid]] of declarationCases.entries()) {
+    assert.equal(responses[i].file, file)
+    assert.equal(responses[i].diagnostics.some(d => d.code === "INVALID_SOURCE"), !valid, file)
+  }
+  // Accepting a declaration for checking must not publish a zero-case suite.
+  run([...shell, "--", "test", "bindings.watt", "--emit-wasm", "-o", "out.wasm"], 2)
+  assert.ok(read("qa.disk").equals(before), "declaration checks or failed emission changed the disk")
   // Compare each spelling to its own native digest. The identifier binding
   // is the same, but the implementation digest preserves the source tokens.
   const names = ["decl.watt", "use.watt"]
