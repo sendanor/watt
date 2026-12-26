@@ -2120,7 +2120,7 @@ fn shared_source_snapshots_match_native_fields_revisions_and_diagnostics() {
         vec!["query", "comments.watt", "--select", rhs],
         vec!["query", "sample.watt", "--symbol", "a", "--symbol", "f"],
         vec!["query", "sample.watt", "--format", "markdown"],
-        vec!["doc", "sample.watt", "--json", "--json"],
+        vec!["doc", "sample.watt", "--json", "--format", "tasks"],
         vec!["lint", "sample.watt", "--style", "--json", "--json"],
     ] {
         shell(&p, &args, 2);
@@ -3940,6 +3940,74 @@ fn shared_reports_reject_entries_outside_an_explicit_root() {
     let unscoped = ["check", "src/inside.watt"];
     let private = [&["watt", "--compiler", "compiler.wasm"][..], &unscoped].concat();
     assert_eq!(shell(&p, &private, 0), shell(&p, &unscoped, 0));
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn shared_doc_formats_reject_conflicts_before_file_access() {
+    let p = workspace("doc-format-options", false);
+    let source = "(module $sample\n ;; Read a sample.\n ;; @todo Review limits.\n (func $read))\n";
+    p.put("main.watt", source);
+    put(&p, "main.watt", source);
+    let before = p.read("dev");
+
+    for (flags, marker) in [
+        (&["--json"][..], "\"revision\":"),
+        (&["--format", "json"][..], "\"revision\":"),
+        (&["--json", "--format", "json"][..], "\"revision\":"),
+        (
+            &["--format", "json", "--json", "--json"][..],
+            "\"revision\":",
+        ),
+        (&["--format", "tasks"][..], "Review limits."),
+        (
+            &["--format", "tasks", "--format", "tasks"][..],
+            "Review limits.",
+        ),
+        (&["--format", "markdown"][..], "Read a sample."),
+        (&[][..], "Read a sample."),
+    ] {
+        let args = [&["doc", "main.watt"][..], flags].concat();
+        let report = p.cli(&args, 0);
+        assert!(report.contains(marker), "{args:?}: {report}");
+        assert_eq!(shell(&p, &args, 0), report, "{args:?}");
+        if marker == "\"revision\":" {
+            assert_eq!(p.cli(&["doc", "main.watt", "--json"], 0), report);
+        }
+    }
+
+    for flags in [
+        &["--json", "--format", "tasks"][..],
+        &["--format", "markdown", "--json"][..],
+        &["--format", "tasks", "--format", "markdown"][..],
+        &["--json", "--format", "unknown"][..],
+        &["--format", "unknown"][..],
+        &["--format"][..],
+        &["--format", "--strict", "tasks"][..],
+        &["--format", "--root", ".", "json"][..],
+        &["--format", "--external", "stub.watt", "json"][..],
+    ] {
+        let args = [
+            &["doc", "missing.watt", "--external", "missing-stub.watt"][..],
+            flags,
+        ]
+        .concat();
+        let guest = ["run", "--shell", "--disk", "dev", "shell.wasm", "--"];
+        for invocation in [args.clone(), [&guest, args.as_slice()].concat()] {
+            let result = Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .args(&invocation)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(2), "{invocation:?}: {error}");
+            assert!(result.stdout.is_empty(), "{invocation:?}");
+            assert!(
+                !error.contains("missing.watt") && !error.contains("missing-stub.watt"),
+                "{invocation:?}: {error}"
+            );
+        }
+    }
     assert_eq!(p.read("dev"), before);
 }
 

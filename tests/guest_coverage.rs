@@ -1238,7 +1238,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["build", "--help"], "", 0)?;
             run(&["doc", "--format", "tasks", "file", "--strict"], "", 0)?;
             run(&["doc", "file", "--json"], "", 0)?;
-            run(&["doc", "file", "--json", "--format", "json"], "", 2)?;
+            run(&["doc", "file", "--json", "--format", "json"], "", 0)?;
+            run(&["doc", "file", "--json", "--format", "tasks"], "", 2)?;
+            run(&["doc", "file", "--format", "other"], "", 2)?;
             run(&["doc", "file", "--json", "--symbol", "f"], "", 2)?;
             run(&["doc", "file", "--json", "--stdin"], "", 2)?;
             run(
@@ -1254,7 +1256,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["doc", "--source-only", "--root", "."], "", 2)?;
             run(&["doc", "--source-only", "--source-only"], "", 2)?;
             run(&["doc", "--format"], "", 2)?;
-            run(&["doc", "--format", "tasks", "--format", "tasks"], "", 2)?;
+            run(&["doc", "--format", "tasks", "--format", "tasks"], "", 0)?;
             run(
                 &[
                     "lint", "--style", "--strict", "--format", "markdown", "--strict",

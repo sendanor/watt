@@ -497,22 +497,65 @@ impl ReportOptions {
     }
 }
 
+fn doc_format(args: &mut Vec<String>) -> Result<String> {
+    let mut format = None;
+    let mut index = 0;
+    // Validate the value next to each selector before other options can
+    // remove it or cause a following argument to shift into its place.
+    while let Some(arg) = args.get(index) {
+        let next = match arg.as_str() {
+            "--json" => {
+                args.remove(index);
+                "json".into()
+            }
+            "--format" => {
+                args.remove(index);
+                ensure!(index < args.len(), "missing value for --format");
+                args.remove(index)
+            }
+            "--root" | "--external" => {
+                index += 2;
+                continue;
+            }
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        ensure!(
+            matches!(next.as_str(), "markdown" | "json" | "tasks"),
+            "unknown documentation format"
+        );
+        ensure!(
+            format.as_ref().is_none_or(|selected| selected == &next),
+            "conflicting documentation formats"
+        );
+        format = Some(next);
+    }
+    Ok(format.unwrap_or_else(|| "markdown".into()))
+}
+
 fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Result<u8> {
+    let lint = command == "lint";
+    let requested_doc_format = (!lint).then(|| doc_format(&mut args)).transpose()?;
     let source_only = flag(&mut args, "--source-only");
     ensure!(
         !source_only || !args.iter().any(|arg| arg == "--root"),
         "source-only checks do not resolve imports"
     );
     let root = option(&mut args, "--root")?;
-    let lint = command == "lint";
     let style = lint && flag(&mut args, "--style");
     let strict = flag(&mut args, "--strict");
     let external = option(&mut args, "--external")?;
-    let format = option(&mut args, "--format")?;
-    let format = if flag(&mut args, "--json") {
-        "json".into()
+    let format = if let Some(format) = requested_doc_format {
+        format
     } else {
-        format.unwrap_or_else(|| "markdown".into())
+        let format = option(&mut args, "--format")?;
+        if flag(&mut args, "--json") {
+            "json".into()
+        } else {
+            format.unwrap_or_else(|| "markdown".into())
+        }
     };
     let files = if let Some(files) = batch {
         ensure!(args.is_empty(), "invalid watt lint batch options");
@@ -566,9 +609,8 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
 }
 
 // TODO(portability): Match compiler diagnostics for external documentation
-// reports and locations in imports. Reject conflicting doc report formats
-// as in WATTLE. Port native parameter hints to guest queries, formatter
-// previews and bounded language-server sessions.
+// reports and locations in imports. Port native parameter hints to guest
+// queries, formatter previews and bounded language-server sessions.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if command == "lint" && args.first().is_some_and(|arg| arg == "--batch") {
         let separator = args

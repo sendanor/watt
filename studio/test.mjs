@@ -3748,6 +3748,7 @@ test("source snapshots preserve fields, revision, types and locations across ter
   assert.deepEqual(view.symbols[0].params, [["", "i32"]]);
   assert.equal(view.symbols[1].fields.at(-1).id, "multi/code/const/0");
   assert.deepEqual(JSON.parse((await cmd("doc --json")).output), view);
+  assert.deepEqual(JSON.parse((await cmd("doc --json --format json --json")).output), view);
   assert.deepEqual(
     JSON.parse((await cmd("lint code.watt --format json")).output),
     view,
@@ -3766,7 +3767,7 @@ test("source snapshots preserve fields, revision, types and locations across ter
     "query --symbol a --symbol b",
     "query --format tasks",
     "lint --style --json --json",
-    "doc --json --json",
+    "doc --json --format tasks",
   ])
     assert((await cmd(raw)).error, raw);
   const line =
