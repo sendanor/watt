@@ -649,3 +649,32 @@ fn shared_cargo_target_refreshes_embedded_tools_on_worktree_switch() {
         assert_eq!(result.stdout, expected, "{checkout}");
     }
 }
+
+#[test]
+fn test_result_lines_escape_controls_without_changing_report_identity() {
+    let p = Project::new("one-line-per-result");
+    let text = r#"(module
+      (func (export "id") (param i32) (result i32)
+        (test $plain (args 5) (expect 5))
+        (test $"a\0ab\0d\09\00\7f\c2\85\e2\80\a8\e2\80\a9§@%" (args 6) (expect 6))
+        (local.get 0)))"#;
+    for (expected, status, verdict) in [(6, 0, "PASS"), (7, 1, "FAIL")] {
+        p.put(
+            "id.watt",
+            &text.replace("expect 6", &format!("expect {expected}")),
+        );
+        let output = p.cli(&["test", "id.watt", "--report", "cases.json"], status);
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        let identity = "test_id@a\nb\r\t\0\u{7f}\u{85}\u{2028}\u{2029}§%40%25";
+        assert_eq!(report["tests"][1]["id"], identity);
+        assert_eq!(report["tests"][1]["export"], identity);
+        let printed = r"test_id@a\nb\r\t\0\u{7f}\u{85}\u{2028}\u{2029}§%40%25";
+        assert_eq!(
+            output,
+            format!(
+                "PASS test_id@plain (1)\n{verdict} {printed} ({})\n",
+                1 - status
+            )
+        );
+    }
+}
