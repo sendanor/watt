@@ -563,7 +563,7 @@ impl Report {
             changes.push(format!("{}: removed", case.export));
         }
         for change in changes {
-            println!("{change}");
+            println!("{}", crate::output::single_line(change));
         }
         Ok(())
     }

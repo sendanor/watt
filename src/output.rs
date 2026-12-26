@@ -1,5 +1,6 @@
 //! The CLI owns one stdout stream for the lifetime of the process.
 //! Keep output failures separate from filesystem and transport errors.
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::OnceLock;
 
@@ -51,6 +52,24 @@ pub(crate) fn finish(status: anyhow::Result<u8>) -> anyhow::Result<u8> {
         Some(error) => anyhow::bail!("write stdout: {error}"),
         None => status,
     }
+}
+
+// Test identifiers can contain controls. Keep the report data intact and
+// escape those characters wherever an identifier appears on a logged line.
+pub(crate) fn single_line(text: &str) -> Cow<'_, str> {
+    let needs_escape = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+    if !text.chars().any(needs_escape) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if needs_escape(ch) {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 pub(crate) fn command_error(error: &anyhow::Error, hint: Option<&str>) -> u8 {

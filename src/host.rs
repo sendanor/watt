@@ -131,23 +131,7 @@ pub struct Run {
 }
 
 pub(crate) fn print_test_result(name: &str, result: i32) {
-    // Export names are also report identities. Escape only their terminal
-    // presentation so one case always occupies one physical line.
-    let needs_escape = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
-    let mut escaped = String::new();
-    let name = if name.chars().any(needs_escape) {
-        escaped.reserve(name.len());
-        for ch in name.chars() {
-            if needs_escape(ch) {
-                escaped.extend(ch.escape_debug());
-            } else {
-                escaped.push(ch);
-            }
-        }
-        escaped.as_str()
-    } else {
-        name
-    };
+    let name = crate::output::single_line(name);
     println!(
         "{} {name} ({result})",
         if result == 1 { "PASS" } else { "FAIL" }
