@@ -757,6 +757,10 @@ fn secondary_exports_preserve_the_implementation_contract() {
     assert_eq!(tests.len(), 2);
     assert_eq!(tests[0]["id"], "test_a@same-0");
     assert_eq!(tests[1]["id"], "test_z@probe");
+    p.cli(&["build", "id.watt", "-o", "id.wasm"], 0);
+    let replay = p.cli(&["test", "suite.wasm", "--target", "id.wasm"], 0);
+    assert!(replay.contains("PASS test_a@same-0 (1)"));
+    assert!(replay.contains("PASS test_z@probe (1)"));
     for name in ["a", "z"] {
         for (arg, expected, message) in [
             (0, "(trap unreachable)", "PRECONDITION_FAILED"),
