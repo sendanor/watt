@@ -180,7 +180,10 @@ impl<'a> Form<'a> {
     fn inline_from(&self, function: u32, span: Span, first: usize) -> Result<Inline> {
         let mut items = &self.children[first..];
         let label = if items.first().is_some_and(|t| t.text.starts_with('$')) {
-            let name = items[0].text[1..].to_string();
+            let token = &items[0];
+            let name = identifier_key(token.text)
+                .with_context(|| format!("{span}: invalid test name near byte {}", token.start))?
+                .into_owned();
             items = &items[1..];
             Some(name)
         } else {
