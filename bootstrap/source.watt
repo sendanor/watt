@@ -5205,11 +5205,16 @@
 
   ;; Reuse the snapshot encoder so parameter names and inherited types
   ;; have the same meaning for signature comparison and source queries.
-  (func $doc_signature (param $slot i32) (local $f i32)
+  ;; A leading template type is an unnamed argument, even when it has
+  ;; the same spelling as a named parameter in the next declaration.
+  (func $doc_signature (param $slot i32) (local $top i32) (local $f i32)
+    (local.set $top (i32.load offset=8 (local.get $slot)))
+    (if (call $form (local.get $top) (i32.const 4210)) (then (global.set $template (local.get $top))))
     (local.set $f (i32.load offset=12 (local.get $slot)))
     (call $types (local.get $f) (i32.const 5100) (i32.const 1))
     (call $put (i32.const 55556))
-    (call $types (local.get $f) (i32.const 4910) (i32.const 0)))
+    (call $types (local.get $f) (i32.const 4910) (i32.const 0))
+    (global.set $template (i32.const 0)))
 
   ;; Drop the first syntax tree. Clear occupied symbol records and name
   ;; buckets, including anonymous export references, before reusing them.

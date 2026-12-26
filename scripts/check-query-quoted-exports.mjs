@@ -390,6 +390,17 @@ const declarations = {
   "reordered.wat": declaration('$"fee"', "$cost"),
   "different.wat": declaration("$costs", '$"fee"'),
   "wrong-type.wat": declaration("$cost", '$"fee"', "i64"),
+  "generic.watt": `(module $M
+  (generic $g (param $T scalar)
+    (func $g (param $"T" i32) (result i32) local.get 1))
+  (specialize $ints $g i32)
+  (func $plain (param $T i32) (result i32) local.get $T))`,
+  "generic-doc.watt": `(module $M
+  ;; Return the second value.
+  (generic $g (param $T scalar)
+    (func $g (param $"T" i32) (result i32)))
+  (func $plain (param $T i32) (result i32)))`,
+  "single.wat": '(module $M (func $g (param $T i32) (result i32) local.get $T))',
 }
 function checkDeclaration(prefix) {
   const doc = file => [...prefix, "doc", "invoice.wat", "--external", file, "--json", "--strict"]
@@ -400,6 +411,14 @@ function checkDeclaration(prefix) {
   for (const file of ["unnamed.wat", "reordered.wat", "different.wat", "wrong-type.wat"]) {
     run(doc(file), undefined, 2)
   }
+  const bind = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
+  const generic = JSON.parse(utf8.decode(run(bind("generic.watt", "generic-doc.watt"))))
+  assert.deepEqual(generic.symbols.map(s => s.params), [
+    [["", '$"T"'], ["", "i32"]], [["T", "i32"]],
+  ])
+  assert.ok(generic.symbols[0].fields.some(f => f.file === "generic-doc.watt" && f.value === "Return the second value."))
+  run(bind("generic.watt", "single.wat"), undefined, 2)
+  run(bind("single.wat", "generic.watt"), undefined, 2)
 }
 
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
