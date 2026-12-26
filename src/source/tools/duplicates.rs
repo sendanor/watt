@@ -1,5 +1,5 @@
 //! Offline structural comparison. Never resolve a path outside the selection.
-use super::{flag, identifier_key, same_identifier, Form, Tree};
+use super::{flag, identifier_key, read_source, same_identifier, Form, Tree};
 use crate::source::index;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -494,10 +494,9 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
     let mut matches = Matches::default();
     let mut inputs = Vec::new();
     for path in args {
-        use std::io::Read;
         // Check the open descriptor, so a second spelling or hard link
         // cannot turn one definition into two independent occurrences.
-        let mut file = std::fs::File::open(&path).with_context(|| format!("read {path}"))?;
+        let file = std::fs::File::open(&path).with_context(|| format!("read {path}"))?;
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -510,8 +509,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
             identities.insert(identity),
             "repeated duplicate analysis input: {path}"
         );
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+        let text = read_source(file, || format!("read {path}"))?;
         for value in [&path, &text] {
             revision.update((value.len() as u64).to_le_bytes());
             revision.update(value.as_bytes());

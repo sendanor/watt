@@ -54,7 +54,7 @@ src=examples/source/docs.watt
 
 In Studio or the virtual shell, use `doc FILE` for Markdown and `doc FILE --format tasks` for the task list. Both commands validate the source with the guest compiler. Add `--strict` to fail on a warning. Use `doc FILE --json` or `lint FILE --format json` for a source snapshot with diagnostics. Both spellings work for both commands. Style checks support text and JSON. Use [`--root DIR`](mvp2.md#limit-source-imports) to limit imports during validation. Use `--external STUB` to include external comments in regular documentation and lint reports.
 
-An explicit `--root DIR` must be an existing directory containing the source file. A scope rejection returns status 2 before opening the file or emitting a report. A lint batch continues with later files and returns the highest status. Native `doc` and `lint` limit the primary source to 4 MiB and stop reading at the first excess byte. Use `query --stdin` to inspect a draft from standard input.
+An explicit `--root DIR` must be an existing directory containing the source file. A scope rejection returns status 2 before opening the file or emitting a report. A lint batch continues with later files and returns the highest status. The native source tools limit each source and documentation file to 4 MiB and stop reading at the first excess byte. Use `query --stdin` to inspect a draft from standard input.
 
 A local `doc --json` report keeps the revision, symbols and documentation of a parseable source when compiler validation fails. It includes an `INVALID_SOURCE` diagnostic and returns status 1, with or without `--strict`. Compiler details can differ between hosts. Usage and file access errors return status 2 without a report.
 

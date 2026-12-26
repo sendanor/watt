@@ -189,8 +189,9 @@ pub(super) fn bind(tree: &Tree<'_>, f: &Form<'_>, sym: &mut Symbol, view: &mut S
 }
 
 pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("read external documentation {path}"))?;
+    let read = || format!("read external documentation {path}");
+    let file = fs::File::open(path).with_context(read)?;
+    let text = read_source(file, read)?;
     let external = Tree::parse(&text)?.analyze(path)?;
     ensure!(
         external.module == view.module && !view.module.is_empty(),

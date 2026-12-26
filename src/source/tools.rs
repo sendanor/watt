@@ -595,12 +595,16 @@ struct ReportOptions {
 
 fn read_saved_source(path: &Path) -> Result<String> {
     let read = || format!("read {}", path.display());
+    let file = fs::File::open(path).with_context(read)?;
+    read_source(file, read)
+}
+
+fn read_source(source: impl Read, read: impl Fn() -> String) -> Result<String> {
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .with_context(read)?
+    source
         .take(SOURCE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .with_context(read)?;
+        .with_context(&read)?;
     ensure!(bytes.len() <= SOURCE_BYTES, "source exceeds 4 MiB");
     String::from_utf8(bytes)
         .map_err(|_| {
