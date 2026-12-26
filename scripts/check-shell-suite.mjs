@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { defaultHostEnv } from "./default-host-env.mjs"
@@ -45,7 +45,9 @@ try {
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
   write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
   run(["disk", "create", "qa.disk", ...tools, "out.wasm", "decl.watt", "use.watt", "wrong.watt"])
+  mkdirSync(join(work, "src"))
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
+    write("src/" + file, read(file))
     run(["disk", "put", "qa.disk", "src/" + file, file])
   }
   run(["disk", "put", "qa.disk", "src-other/case.watt", "case.watt"])
