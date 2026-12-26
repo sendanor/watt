@@ -545,3 +545,51 @@ fn effect_only_contract_still_requires_total_return() {
         .cli(&["prove", "f.watt", "-o", "cert"], 1)
         .contains("unreachable"));
 }
+
+#[test]
+fn verification_scopes_sources_before_decoding_them() {
+    let p = setup("proof-source-root");
+    p.put("src/id.wat", ID);
+    p.put("src-copy/bad.wat", "");
+    std::fs::write(p.0.join("src-copy/bad.wat"), [0xff]).unwrap();
+    let run = |op: &str, file: &str, options: &[&str], code| {
+        let mut args = vec![op, file, "--root", "src", "--claims", "spec.watt"];
+        args.extend_from_slice(options);
+        p.cli(&args, code)
+    };
+    let prove = ["-o", "cert"];
+    let verify = ["--certificate", "cert"];
+    let build = [
+        "--require-verified",
+        "--certificate",
+        "cert",
+        "-o",
+        "id.wasm",
+    ];
+
+    // With no previous output the overwrite guard does not inspect the input.
+    // The source boundary must still take precedence over a decoding error.
+    for (op, options) in [("prove", &prove[..]), ("verify", &[]), ("build", &build)] {
+        let err = run(op, "src-copy/bad.wat", options, 2);
+        assert!(err.contains("outside workspace"), "{err}");
+    }
+    for file in ["cert", "id.wasm"] {
+        assert!(!p.0.join(file).exists());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../src-copy/bad.wat", p.0.join("src/link.wat")).unwrap();
+        let err = run("verify", "src/link.wat", &[], 2);
+        assert!(err.contains("outside workspace"), "{err}");
+    }
+
+    // Explicit claims, certificates and binary artifacts can live outside src.
+    run("prove", "src/id.wat", &prove, 0);
+    run("verify", "src/id.wat", &verify, 0);
+    run("build", "src/id.wat", &build, 0);
+    run("verify", "id.wasm", &verify, 0);
+    let before = (p.read("cert"), p.read("id.wasm"));
+    run("prove", "id.wat", &prove, 2);
+    run("build", "id.wat", &build, 2);
+    assert_eq!(before, (p.read("cert"), p.read("id.wasm")));
+}
