@@ -24,6 +24,7 @@ cmp "$work/c2.wasm" "$work/c3.wasm"
 node scripts/check-library-bindings.mjs "$work/c3.wasm"
 WATT="$watt" node scripts/check-field-memargs.mjs "$work/c3.wasm"
 node tests/field-offset-qa.mjs "$work/c3.wasm"
+node tests/external-layout-qa.mjs "$work/c3.wasm"
 for src in "$work"/*.wat "$work"/*.watt; do
     file=${src##*/}
     name=${file%.*}
