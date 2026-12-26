@@ -432,12 +432,13 @@
             (br_if $comment (local.get $n)))
           (br $more)))))
 
-  ;; Decode one hexadecimal digit in either case.
-  (func $hex (param $c i32) (result i32)
+  ;; Decode one hexadecimal digit in either case. Use the current input
+  ;; cursor when the scanner has not yet finished building a token.
+  (func $hex (param $c i32) (param $t i32) (result i32)
     (local.set $c (i32.sub (local.get $c) (i32.const 48)))
     (if (i32.lt_u (local.get $c) (i32.const 10)) (then (return (local.get $c))))
     (local.set $c (i32.sub (i32.or (local.get $c) (i32.const 32)) (i32.const 39)))
-    (call $require (i32.lt_u (i32.sub (local.get $c) (i32.const 10)) (i32.const 6)) (i32.const 0))
+    (call $require (i32.lt_u (i32.sub (local.get $c) (i32.const 10)) (i32.const 6)) (local.get $t))
     local.get $c)
 
   ;; Text and names require UTF-8. Escaped bytes in data segments may
@@ -485,7 +486,7 @@
         (br_if $done (i32.eq (local.get $c) (i32.const 125)))
         (if (i32.eq (local.get $c) (i32.const 95))
           (then (call $require (local.get $digit) (local.get $t)) (local.set $digit (i32.const 0)) (br $hexes)))
-        (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 4)) (call $hex (local.get $c))))
+        (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 4)) (call $hex (local.get $c) (i32.const 0))))
         (call $require (i32.le_u (local.get $cp) (i32.const 0x10ffff)) (local.get $t))
         (local.set $digit (i32.const 1)) (br $hexes)))
     (call $require (local.get $digit) (local.get $t))
@@ -512,7 +513,7 @@
     (if (i32.eq (local.get $c) (i32.const 39)) (then (return (local.get $c))))
     (if (i32.eq (local.get $c) (i32.const 34)) (then (return (local.get $c))))
     (if (i32.eq (local.get $c) (i32.const 92)) (then (return (local.get $c))))
-    (i32.add (i32.mul (call $hex (local.get $c)) (i32.const 16)) (call $hex (call $take))))
+    (i32.add (i32.mul (call $hex (local.get $c) (i32.const 0)) (i32.const 16)) (call $hex (call $take) (i32.const 0))))
 
   ;; The cover command reuses the report arena for one u32 per token.
   ;; Count physical newlines in skipped text before decoding string escapes.
@@ -750,7 +751,7 @@
           (local.set $need (i32.const 1)))
         (else
           (local.set $need (i32.const 0))
-          (local.set $digit (i64.extend_i32_u (call $hex (i32.load8_u (local.get $p)))))
+          (local.set $digit (i64.extend_i32_u (call $hex (i32.load8_u (local.get $p)) (local.get $t))))
           (call $require (i64.lt_u (local.get $digit) (local.get $base)) (local.get $t))
           (call $require (i64.le_u (local.get $v)
               (i64.div_u (i64.sub (local.get $max) (local.get $digit)) (local.get $base))) (local.get $t))
@@ -903,7 +904,7 @@
             (local.set $point (i32.const 1)) (local.set $prev (i32.const 0)) (br $more)))
         (if (i32.eq (local.get $c) (i32.const 95))
           (then (call $require (local.get $prev) (local.get $t)) (local.set $prev (i32.const 0)) (br $more)))
-        (local.set $c (call $hex (local.get $c)))
+        (local.set $c (call $hex (local.get $c) (local.get $t)))
         (call $require (i32.lt_u (local.get $c) (local.get $base)) (local.get $t))
         (call $mul-add (i32.const 40000) (local.get $base) (local.get $c))
         (local.set $fraction (i32.add (local.get $fraction) (local.get $point)))

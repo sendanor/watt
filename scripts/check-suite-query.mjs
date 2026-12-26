@@ -22,6 +22,10 @@ const wrong = suite.replace("(test $award", "(test $other")
 const files = {
   "suite.watt": suite,
   "wrong.watt": wrong,
+  "missing-argument.watt": suite.replace("(args 3)", "(args)"),
+  "invalid-argument.watt": suite.replace("(args 3)", "(args 1.5)"),
+  "invalid-expectation.watt": suite.replace("(expect 12)", "(expect 1.5)"),
+  "invalid-trap.watt": suite.replace("(expect 12)", "(expect (trap missing-kind))"),
   "award.watt": `(module
   (func $award (export "award") (param $rescued i32) (result i32)
     (i32.mul (local.get $rescued) (i32.const 4))))\n`,
@@ -46,7 +50,7 @@ try {
     // The test runner accepts the same standalone source as a numeric suite.
     const log = run(...prefix, "test", "suite.watt", "--impl", "award.watt")
     for (const name of ["earned", "empty"]) assert.ok(log.includes(`PASS test_award@${name} `), log)
-    for (const file of ["suite.watt", "wrong.watt"]) {
+    for (const file of ["suite.watt", "wrong.watt", "missing-argument.watt", "invalid-argument.watt", "invalid-expectation.watt", "invalid-trap.watt"]) {
       const report = JSON.parse(run(...prefix, "query", file, "--symbol", "award"))
       assert.equal(report.file, file)
       assert.deepEqual(report.symbols.map(s => s.name), ["award"])
@@ -56,10 +60,10 @@ try {
         if (errors.length) failures.push(`${label} rejected: ${errors[0].message}`)
         continue
       }
-      // The error belongs to the first test or its target. Accept either
-      // location, but never the interface, the comment or the next test.
-      const bytes = Buffer.from(wrong)
-      const first = bytes.indexOf("(test $other")
+      // The error belongs to the first test or one of its tokens. It must
+      // never point at the interface, the comment or the next test.
+      const bytes = Buffer.from(files[file])
+      const first = bytes.indexOf("(test $")
       const end = bytes.indexOf("\r\n", first)
       const [issue] = errors
       const span = issue?.span

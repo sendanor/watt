@@ -111,7 +111,10 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
 }
 
 pub fn external(text: &str, file: &str) -> Result<External> {
-    let [interface, suite] = declarations(text)?;
+    external_cases(text, file, declarations(text)?)
+}
+
+fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> Result<External> {
     ensure!(suite.head() == "test-suite", "expected test-suite");
     let mut functions = BTreeMap::new();
     let mut rules = contract::Rules::new();
@@ -146,7 +149,13 @@ pub fn external(text: &str, file: &str) -> Result<External> {
             )
         })?;
         let ordinal = counts.entry(name).or_insert(0);
-        let mut case = Case::new(name, *ordinal, ty, entry.inline_from(0, span, 2)?)?;
+        let start = span.start;
+        let mut case = entry
+            .inline_from(0, span, 2)
+            .and_then(|test| Case::new(name, *ordinal, ty, test))
+            .with_context(|| {
+                super::expand::Located(start, format!("invalid standalone test for ${name}"))
+            })?;
         case.file = Some(file.to_owned());
         tests.push(case);
         *ordinal += 1;
@@ -284,7 +293,10 @@ pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Ca
 }
 
 pub fn benchmarks(text: &str) -> Result<Vec<crate::measure::Case>> {
-    let [interface, suite] = declarations(text)?;
+    benchmark_cases(declarations(text)?)
+}
+
+fn benchmark_cases([interface, suite]: [Form<'_>; 2]) -> Result<Vec<crate::measure::Case>> {
     ensure!(
         suite.head() == "benchmark-suite",
         "expected benchmark-suite"
@@ -316,10 +328,11 @@ pub fn benchmarks(text: &str) -> Result<Vec<crate::measure::Case>> {
 
 pub fn check(text: &str, file: &str) -> Result<()> {
     minimum(text)?;
-    if declarations(text)?[1].head() == "benchmark-suite" {
-        benchmarks(text)?;
+    let forms = declarations(text)?;
+    if forms[1].head() == "benchmark-suite" {
+        benchmark_cases(forms)?;
     } else {
-        external(text, file)?;
+        external_cases(text, file, forms)?;
     }
     Ok(())
 }
