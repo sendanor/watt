@@ -440,6 +440,37 @@ fn parameter_hints_preserve_source_and_wasm() {
 }
 
 #[test]
+fn parameter_hints_follow_the_selected_symbol_scope() {
+    let p = Project::new("hint-symbol");
+    let source = r#"(module
+      (func $set (param $value i32))
+      (func $a (call $set (i32.const 1)))
+      (func $b (call $set (i32.const 2))))"#;
+    p.put("scope.watt", source);
+    let query = |symbol| {
+        parse(&p.cli(
+            &[
+                "query",
+                "scope.watt",
+                "--symbol",
+                symbol,
+                "--parameter-hints",
+            ],
+            0,
+        ))
+    };
+    for (symbol, literal) in [("a", "(i32.const 1)"), ("b", "(i32.const 2)")] {
+        let report = query(symbol);
+        assert_eq!(report["symbols"][0]["name"], symbol);
+        let hints = report["parameterHints"].as_array().unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["parameter"], "value");
+        assert_eq!(hints[0]["start"], source.find(literal).unwrap());
+    }
+    assert_eq!(query("set")["parameterHints"], json!([]));
+}
+
+#[test]
 fn parameter_hints_label_each_folded_call_argument() {
     let p = Project::new("hint-editor");
     p.put("main.watt", ROUTE);

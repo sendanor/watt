@@ -117,7 +117,8 @@ The native CLI can label explicit arguments in direct named calls. Use
 `watt query FILE --parameter-hints` to add a `parameterHints` array to the
 JSON snapshot. Each item names the callee and parameter, gives the one-based
 argument number and includes the argument's half-open UTF-8 byte range
-(`start`, `end`). The order follows the source.
+(`start`, `end`). The order follows the source. With `--symbol NAME`,
+the report includes hints only inside the selected symbol.
 
 Clients that advertise LSP inlay hints can request
 `textDocument/inlayHint` from the native language server. Labels appear before

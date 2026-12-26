@@ -663,10 +663,22 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             ensure!(format == "json", "unknown query format");
             let mut view = tree.analyze(file)?;
             let checked = check(&text);
+            let selected = symbol
+                .as_deref()
+                .map(|name| view.symbol(name).cloned())
+                .transpose()?;
             let hints = parameter_hints
                 .then(|| {
                     if checked.is_ok() {
-                        serde_json::to_value(tree.parameter_hints(&view))
+                        // Resolve callees using every declaration, then keep
+                        // only arguments inside the requested symbol.
+                        let mut hints = tree.parameter_hints(&view);
+                        if let Some(symbol) = &selected {
+                            hints.retain(|hint| {
+                                hint.start >= symbol.span.start && hint.end <= symbol.span.end
+                            });
+                        }
+                        serde_json::to_value(hints)
                     } else {
                         Ok(json!([]))
                     }
@@ -675,8 +687,8 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             if let Err(e) = checked {
                 view.compile_error(&text, &e);
             }
-            if let Some(name) = symbol {
-                view.symbols = vec![view.symbol(&name)?.clone()];
+            if let Some(selected) = selected {
+                view.symbols = vec![selected];
             }
             if let Some(q) = select {
                 println!("{}", edit::select(&tree, &view, &q)?);

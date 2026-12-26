@@ -8,8 +8,8 @@ pub(super) struct ParameterHint<'a> {
     callee: &'a str,
     parameter: &'a str,
     argument: usize,
-    start: usize,
-    end: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 impl<'a> Tree<'a> {
