@@ -3056,3 +3056,47 @@ fn explicit_source_root_precedes_standalone_suite_reads_and_writes() {
     assert_eq!(p.read(inside), preview.as_bytes());
     p.cli(&["fmt", "--check", inside, "--root", "src"], 0);
 }
+
+#[test]
+fn shared_macro_body_does_not_cover_an_uncalled_call_site() {
+    let p = Project::new("macro-call-site-coverage");
+    let source = r#";; @coverage lines >= 100%
+(module
+  (macro $seven (result i32) (i32.const 7))
+  (func $left (export "left") (result i32)
+    ($seven))
+  (func $right (export "right") (result i32)
+    ($seven)))
+"#;
+    // The helper has one body but the two original call sites are independent.
+    // In particular, running only the second must not mark the first as hit.
+    for (left, right, missing) in [
+        (false, true, vec![5]),
+        (true, false, vec![7]),
+        (true, true, vec![]),
+    ] {
+        let mut text = source.to_owned();
+        for (tested, name) in [(left, "left"), (right, "right")] {
+            if tested {
+                let signature = format!("(export \"{name}\") (result i32)");
+                text = text.replace(&signature, &format!("{signature} (test (args) (expect 7))"));
+            }
+        }
+        p.put("calls.watt", &text);
+        let passed = missing.is_empty();
+        let log = p.cli(
+            &["test", "calls.watt", "--report", "run.json", "--no-cache"],
+            if passed { 0 } else { 1 },
+        );
+        let report: serde_json::Value = serde_json::from_slice(&p.read("run.json")).unwrap();
+        assert_eq!(report["run"]["passed"], passed, "{log}");
+        assert_eq!(
+            report["run"]["coverage"],
+            serde_json::json!({
+                "minimum": 100, "total": 2, "covered": 2 - missing.len(),
+                "missing": missing, "passed": passed
+            }),
+            "{log}"
+        );
+    }
+}
