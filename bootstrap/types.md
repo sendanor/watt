@@ -111,6 +111,21 @@ A false constant produces `ASSERT_FALSE` at the declaration. Constant
 operations that trap produce `ASSERT_TRAP` at the operation. A runtime
 condition at module scope produces `ASSERT_NON_CONSTANT`.
 
+Use `(runtime-assertions off)` at module scope to omit dynamic checks
+from a production build. The default and `(runtime-assertions on)` both
+keep the checks. The entry module may declare the setting once and it
+applies to linked source modules. It works with build, check and editor
+validation without a host-specific option. An explicit setting selects the
+shared compiler on the native CLI. A plain WAT build with no explicit
+setting can continue to use the native encoding.
+
+With checks off, the compiler validates each dynamic condition and omits
+both the condition and the guard. Use folded scalar expressions built from
+local or global reads, constants, layout queries and operations that cannot
+trap. Calls, writes, memory access, control flow and potentially trapping
+arithmetic in dynamic conditions fail with `ASSERT_EFFECT`. Constant
+conditions still follow the same compile-time rules in either mode.
+
 ### Fixed external records
 
 Put a size before the fields and give each field an explicit byte offset when a file format or ABI defines their positions.

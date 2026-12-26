@@ -33,9 +33,11 @@ scripts/environment.sh
 
 ## Shared source profile
 
-The native CLI and guest compiler support [assertions](types.md#assertions).
+The native CLI and guest compiler support [assertions](types.md#assertions), including the entry module setting `(runtime-assertions off)`.
 Constant conditions emit no instructions. A function's dynamic condition
-lowers to an ordinary Wasm conditional trap.
+lowers to an ordinary Wasm conditional trap by default. With the setting off,
+eligible dynamic checks emit no instructions and remain subject to type
+validation.
 
 The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the reference-types extension disabled. Use explicit function signatures. The following forms work in both compilers.
 

@@ -98,7 +98,7 @@ Use `fmt main.watt` to preview changes and `fmt main.watt --write` to save a val
 
 Use `query main.watt --symbol square` to inspect the function’s signature, tests and source locations as JSON. In Studio, `query` reads your unsaved editor text without saving it. The query checks macros and pipelines in the selected file and follows its `import-source` declarations, including nested imports. Symbols and locations refer to your original text. If a library fails during expansion or compilation, follow the highlighted import and check the library location in the message. For an error in a generated helper, look for `INVALID_SOURCE` at the call and `related` at the definition. Use `query --root src src/main.watt` to limit imports to `src`. Save a new file once before querying its imports. From a local terminal, try `printf '(module $draft)' | watt query draft.watt --stdin`. Try `repl :doc (module (func $price (result i32) i32.const 5))` to inspect a draft without saving it. See [source queries](bootstrap/source-tools.md#preview-a-precise-change) for selecting a single operand.
 
-[`assert`](bootstrap/types.md#assertions) checks constant invariants during compilation and lowers dynamic function conditions to Wasm branches.
+[`assert`](bootstrap/types.md#assertions) checks constant invariants during compilation and lowers dynamic function conditions to Wasm branches. Use `(runtime-assertions off)` in the entry module to omit eligible dynamic checks from production builds.
 
 Use `query FILE --type NAME` to see a record’s size, alignment, field offsets and original source spans in the CLI, WATTLE or Studio. See [record layout queries](bootstrap/source-tools.md#inspect-a-record-layout).
 

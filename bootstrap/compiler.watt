@@ -1470,6 +1470,12 @@
   (data (i32.const 37664) "compiler: ASSERT_FALSE: assertion evaluated to zero near byte \00")
   (data (i32.const 37760) "compiler: ASSERT_NON_CONSTANT: expected a folded constant expression near byte \00")
   (data (i32.const 37856) "compiler: ASSERT_TRAP: constant operation would trap near byte \00")
+  (data (i32.const 37960) "runtime-assertions\00")
+  (data (i32.const 37984) "on\00")
+  (data (i32.const 37990) "off\00")
+  (data (i32.const 38000) "compiler: ASSERT_EFFECT: disabling this assertion would discard a potentially trapping or effectful operation near byte \00")
+  (data (i32.const 38128) "compiler: ASSERT_MODE: expected one entry setting (runtime-assertions on|off) near byte \00")
+  (global $assert-mode (mut i32) (i32.const 0))
 
   ;; Prefix a failed source check with a semantic diagnostic.
   (func $check (param $ok i32) (param $error i32) (param $t i32)
@@ -2379,11 +2385,64 @@
     (call $check (i32.eq (local.get $ty) (i32.const 127)) (i32.const 6300) (call $head (local.get $p)))
     (call $assert-check (i32.wrap_i64 (local.get $v)) (i32.const 37664) (local.get $t)))
 
+  ;; Off mode may discard only folded scalar operations that cannot
+  ;; change state or trap. Operand types are still checked by the emitter.
+  (func $discardable-assert (param $t i32)
+    (local $site i32) (local $op i32) (local $p i32) (local $numeric i32)
+    (call $assert-check (call $list (local.get $t)) (i32.const 38000) (local.get $t))
+    (local.set $site (call $head (local.get $t)))
+    (local.set $op (call $opcode (local.get $site) (i32.const 1)))
+    (local.set $p (call $first (local.get $t)))
+    (if (i32.or (i32.or (i32.eq (local.get $op) (i32.const 32)) (i32.eq (local.get $op) (i32.const 35)))
+        (i32.or (call $range (local.get $op) (i32.const 65) (i32.const 68))
+          (call $range (local.get $op) (i32.const 214) (i32.const 216))))
+      (then
+        (call $check (call $range (call $kind (local.get $p)) (i32.const 1) (i32.const 2))
+          (i32.const 6300) (local.get $site))
+        (local.set $p (call $next (local.get $p)))
+        (if (i32.eq (local.get $op) (i32.const 216))
+          (then
+            (call $check (call $range (call $kind (local.get $p)) (i32.const 1) (i32.const 2))
+              (i32.const 6300) (local.get $site))
+            (local.set $p (call $next (local.get $p)))))
+        (call $finish (local.get $p))
+        (return)))
+    (if (call $range (local.get $op) (i32.const 212) (i32.const 213))
+      (then
+        (call $check (call $range (call $kind (local.get $p)) (i32.const 1) (i32.const 2))
+          (i32.const 6300) (local.get $site))
+        (local.set $p (call $next (local.get $p))))
+      (else
+        (local.set $numeric (i32.and (call $range (local.get $op) (i32.const 69) (i32.const 204))
+            (i32.eqz (i32.or (call $range (local.get $op) (i32.const 109) (i32.const 112))
+                (i32.or (call $range (local.get $op) (i32.const 127) (i32.const 130))
+                  (i32.or (call $range (local.get $op) (i32.const 168) (i32.const 171))
+                    (call $range (local.get $op) (i32.const 174) (i32.const 177))))))))
+        (call $assert-check (i32.or (local.get $numeric) (i32.eq (local.get $op) (i32.const 27)))
+          (i32.const 38000) (local.get $site))))
+    (loop $more
+      (if (call $kind (local.get $p))
+        (then
+          (call $discardable-assert (local.get $p))
+          (local.set $p (call $next (local.get $p)))
+          (br $more)))))
+
+  ;; Read one entry policy before linking its dependencies.
+  (func $assert-setting (param $t i32) (param $via i32) (local $p i32)
+    (call $assert-check (i32.eqz (i32.or (global.get $assert-mode) (local.get $via)))
+      (i32.const 38128) (local.get $t))
+    (local.set $p (call $one (local.get $t)))
+    (if (call $is (local.get $p) (i32.const 37984))
+      (then (global.set $assert-mode (i32.const 1)) (return)))
+    (call $assert-check (call $is (local.get $p) (i32.const 37990)) (i32.const 38128) (local.get $p))
+    (global.set $assert-mode (i32.const 2)))
+
   ;; A dynamic condition must leave one i32 without consuming surrounding
   ;; operands. Emit an empty if only after the expression, so its label
   ;; cannot affect branches within that expression.
   (func $function-assert (param $t i32)
     (local $p i32) (local $site i32) (local $base i32) (local $old-floor i32) (local $was-dead i32)
+    (local $discard i32) (local $code i32) (local $coverage i32) (local $mapped i32)
     (local.set $p (call $one (local.get $t)))
     (if (call $constant-form (local.get $p))
       (then (call $module-assert (local.get $t)) (return)))
@@ -2392,6 +2451,17 @@
     (local.set $old-floor (global.get $floor))
     (local.set $was-dead (global.get $dead))
     (global.set $floor (local.get $base))
+    (local.set $discard (i32.eq (global.get $assert-mode) (i32.const 2)))
+    (if (local.get $discard)
+      (then
+        (call $discardable-assert (local.get $p))
+        ;; Validate the original expression in context. The discardable
+        ;; subset does not change module state or the selected code section.
+        (local.set $code (call $pos))
+        (local.set $coverage (global.get $coverage))
+        (local.set $mapped (global.get $mapped))
+        (global.set $coverage (i32.const 0))
+        (global.set $mapped (i32.const 0))))
     (call $seq (local.get $p))
     (call $check (i32.or (i32.eq (global.get $sp) (i32.add (local.get $base) (i32.const 1)))
         (i32.and (global.get $dead) (i32.eq (global.get $sp) (local.get $base))))
@@ -2400,6 +2470,12 @@
     (global.set $floor (local.get $old-floor))
     (if (i32.and (global.get $dead) (i32.eqz (local.get $was-dead)))
       (then (global.set $sp (local.get $old-floor))))
+    (if (local.get $discard)
+      (then
+        (i32.store (call $descriptor (global.get $section)) (local.get $code))
+        (global.set $coverage (local.get $coverage))
+        (global.set $mapped (local.get $mapped))
+        (return)))
     (call $probe (local.get $site))
     (call $generated (local.get $site) (i32.const 69)) ;; i32.eqz
     (call $generated (local.get $site) (i32.const 4)) ;; if
@@ -4593,6 +4669,8 @@
       (loop $imports
         (br_if $imports-done (i32.eqz (call $kind (local.get $t))))
         (call $require (call $list (local.get $t)) (local.get $t))
+        (if (call $form (local.get $t) (i32.const 37960))
+          (then (call $assert-setting (local.get $t) (local.get $via))))
         (local.set $import (call $native (local.get $t)))
         (if (local.get $import)
           (then
@@ -4630,6 +4708,7 @@
         (block $next-field
           (if (call $form (local.get $t) (i32.const 37640))
             (then (call $module-assert (local.get $t)) (br $next-field)))
+          (br_if $next-field (call $form (local.get $t) (i32.const 37960)))
           (if (call $form (local.get $t) (i32.const 5400))
             (then
               (if (i32.eqz (call $form (call $import-decl (local.get $t)) (i32.const 5420)))

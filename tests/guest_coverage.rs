@@ -203,6 +203,44 @@ fn compiler_source_lines() -> Result<()> {
         0,
         Host::Normal,
     )?;
+    run(
+        r#"(module
+          (runtime-assertions off)
+          (distinct $Count i32)
+          (record $Coast (field $id i32))
+          (global $n i32 (i32.const 1))
+          (func (param $v i32)
+            (assert (select (global.get $n) (local.get $v) (i32.const 1)))
+            (assert (i32.add (local.get $v) (offsetof $Coast $id)))
+            (assert (unwrap $Count (wrap $Count (local.get $v))))))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        "(module (runtime-assertions on) (func (param i32) (assert (local.get 0))))",
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    for (policy, expression) in [
+        ("off", "(call 0)"),
+        ("off", "(i32.div_s (i32.const 1) (local.get 0))"),
+        ("off", "(i64.extend_i32_s (local.get 0))"),
+        ("off", "(i32.add (local.get (nop)) (local.get 0))"),
+        ("off", "(i32.add (local.get 0) nop)"),
+        ("off", "(i32.add (local.get 0) (offsetof $R (nop)))"),
+        ("off", "(i32.add (local.get 0) (wrap (nop) (local.get 0)))"),
+        ("invalid", "(local.get 0)"),
+        ("off) (runtime-assertions on", "(local.get 0)"),
+    ] {
+        run(
+            &format!("(module (record $R (field $id i32)) (runtime-assertions {policy}) (func (param i32) (assert {expression})))"),
+            &build,
+            2,
+            Host::Normal,
+        )?;
+    }
     for expression in [
         "(i32.const 0)",
         "(local.get 0)",

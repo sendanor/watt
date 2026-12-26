@@ -3850,9 +3850,10 @@ test("assertions check saved source and unsaved editor text", async () => {
   const checked = await post({ action: "shell", raw: "check coast.watt", revision }, owner);
   assert.equal(checked.passed, true, checked.error);
   const dynamic = '(module (func (param $v i32) (assert (local.get $v))))';
+  const disabled = dynamic.replace("(module", "(module (runtime-assertions off)");
   const dynamicFile = "dynamic.watt";
   const { revision: populated } = await post({
-    action: "write_source", path: dynamicFile, source: dynamic, revision,
+    action: "write_source", path: dynamicFile, source: disabled, revision,
   }, owner);
   const dynamicCheck = await post({
     action: "shell", raw: "check dynamic.watt", revision: populated,
@@ -3875,6 +3876,15 @@ test("assertions check saved source and unsaved editor text", async () => {
       textDocument: { uri, version: 4 }, contentChanges: [{ text: dynamic.replace("i32", "i64") }],
     } },
     { method: "watt/query", id: 4, params: { textDocument: { uri } } },
+    { method: "textDocument/didChange", params: {
+      textDocument: { uri, version: 5 }, contentChanges: [{ text: disabled }],
+    } },
+    { method: "watt/query", id: 5, params: { textDocument: { uri } } },
+    { method: "textDocument/didChange", params: {
+      textDocument: { uri, version: 6 },
+      contentChanges: [{ text: disabled.replace("(local.get $v)", "(i32.const 0)") }],
+    } },
+    { method: "watt/query", id: 6, params: { textDocument: { uri } } },
   ];
   const lsp = await post({
     action: "shell", raw: "lsp", stdin: requests.map(lspFrame).join(""), revision: populated,
@@ -3888,6 +3898,8 @@ test("assertions check saved source and unsaved editor text", async () => {
   assert.deepEqual(replies.find(message => message.id === 2).result.diagnostics, []);
   assert.deepEqual(replies.find(message => message.id === 3).result.diagnostics, []);
   assert.match(replies.find(message => message.id === 4).result.diagnostics[0].message, /TYPE_MISMATCH/);
+  assert.deepEqual(replies.find(message => message.id === 5).result.diagnostics, []);
+  assert.match(replies.find(message => message.id === 6).result.diagnostics[0].message, /ASSERT_FALSE/);
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 

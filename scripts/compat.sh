@@ -231,3 +231,4 @@ WATT="$watt" TMPDIR="$work" node scripts/check-query-layout-boundary.mjs "$work/
 WATT="$watt" TMPDIR="$work" node scripts/check-assert.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-assert-layout.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-assert-evaluation.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" node scripts/check-assert-policy.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"

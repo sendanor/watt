@@ -352,7 +352,14 @@ pub fn parse(source: &str) -> Result<Source> {
     if module.children.iter().any(|field| {
         matches!(
             field.head(),
-            "alias" | "distinct" | "interface" | "record" | "generic" | "specialize" | "implements"
+            "alias"
+                | "distinct"
+                | "interface"
+                | "record"
+                | "generic"
+                | "specialize"
+                | "implements"
+                | "runtime-assertions"
         ) || field.head() == "func"
             && field
                 .children
