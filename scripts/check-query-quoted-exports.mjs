@@ -135,13 +135,29 @@ const branches = [
   ["shadow", '$"x"', "$x"], ["escape", '$"\\78"', "$x"],
   ["same", "$x", "$x"], ["inner", "$y", "0"], ["outer", "$y", "1"],
 ]
+// Folded conditions run before the if label enters scope. Inside the
+// condition's block, $mid is depth 1 and the enclosing $x is depth 2.
+// In either arm the new $x shadows the outer $x and has depth 0.
+const controls = [
+  ...branches.map(([name, label, target]) => [
+    name, "(block " + label + " (br_if " + target + " (local.get $v)))", 7, name === "outer" ? 0 : 7,
+  ]),
+  ...[["mid", "$mid", 7], ["one", "1", 7], ["exit", "$x", 0], ["two", "2", 0]].map(([name, target, result]) => [
+    name, "(block $mid (if $x (block (result i32) (br_if " + target + " (local.get $v)) (i32.const 0)) (then nop)))",
+    7, result,
+  ]),
+  ...[["arm", "$x", 7], ["zero", "0", 7], ["skip", "1", 0]].map(([name, target, result]) => [
+    name, "(if $x (local.get $v) (then (br " + target + ")) (else (br " + target + ")))",
+    result, result,
+  ]),
+]
 copies["branches.wat"] = [
   "(module",
-  ...branches.flatMap(([name, label, target]) => [
+  ...controls.flatMap(([name, body]) => [
     '  (func $' + name + ' (export "' + name + '") (param $v i32) (result i32)',
     "    (local $answer i32)",
     "    (block $x",
-    "      (block " + label + " (br_if " + target + " (local.get $v)))",
+    "      " + body,
     "      (local.set $answer (i32.const 7)))",
     "    (local.get $answer))",
   ]),
@@ -150,10 +166,13 @@ copies["branches.wat"] = [
 
 function checkCopies(report) {
   const members = unit => report.groups.filter(g => g.unit === unit && g.kind === "exact")
-    .map(g => g.occurrences.map(o => o.symbol).sort()).sort((a, b) => a[0].localeCompare(b[0]))
-  const inner = ["$escape", "$inner", "$same", "$shadow"]
-  assert.deepEqual(members("function"), [inner, ["$local", "$param", "$peer", "$plain"]])
-  assert.deepEqual(members("block"), [inner])
+    .map(g => g.occurrences.map(o => o.symbol).sort()).sort()
+  const blocks = [
+    ["$escape", "$inner", "$same", "$shadow"],
+    ["$mid", "$one"], ["$exit", "$two"], ["$arm", "$zero"],
+  ]
+  assert.deepEqual(members("function"), [...blocks, ["$local", "$param", "$peer", "$plain"]].sort())
+  assert.deepEqual(members("block"), blocks.sort())
 }
 
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
@@ -184,9 +203,9 @@ try {
 
   run(["build", "branches.wat", "-o", "branches.wasm"])
   const probes = new WebAssembly.Instance(new WebAssembly.Module(read("branches.wasm"))).exports
-  for (const [name] of branches) {
-    assert.equal(probes[name](0), 7, name)
-    assert.equal(probes[name](1), name === "outer" ? 0 : 7, name)
+  for (const [name, , zero, one] of controls) {
+    assert.equal(probes[name](0), zero, name)
+    assert.equal(probes[name](1), one, name)
   }
   const before = read("qa.disk")
   const duplicates = ["lint", "--duplicates", ...Object.keys(copies), "--json"]
