@@ -1,0 +1,232 @@
+mod common;
+use common::Project;
+use std::fs;
+use std::process::{Command, Output};
+
+const SUITE: &str = r#"(module
+  (import "target" "probe" (func $probe (param i32) (result i32)))
+  (func (export "test_zulu") (result i32)
+    (i32.eq (call $probe (i32.const 3)) (i32.const 4)))
+  (func (export "test_alpha") (result i32)
+    (i32.eq (call $probe (i32.const 5)) (i32.const 6))))"#;
+const TARGET: &str = r#"(module
+  (func (export "probe") (param i32) (result i32)
+    (i32.add (local.get 0) (i32.const 1))))"#;
+
+fn wasm(project: &Project, name: &str, text: &str) {
+    fs::write(project.0.join(name), wat::parse_str(text).unwrap()).unwrap();
+}
+
+fn test(project: &Project, store: &Project) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_watt"));
+    command
+        .current_dir(&project.0)
+        .env("WATT_TEST_CACHE_DIR", &store.0)
+        .env_remove("WATT_TEST_CACHE_BYTES")
+        .args(["test", "suite.wasm", "--target", "target.wasm"]);
+    command
+}
+
+fn expect(output: Output, status: i32, reason: &str) -> Vec<u8> {
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(status), "{err}");
+    assert!(err.contains(reason), "expected {reason:?}, got {err:?}");
+    output.stdout
+}
+
+fn entries(store: &Project) -> Vec<std::path::PathBuf> {
+    fs::read_dir(store.0.join("watt-test-v1"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "entry"))
+        .collect()
+}
+
+#[test]
+fn caches_only_passing_results_for_exact_suite_target_and_grants() {
+    let project = Project::new("cached-tests");
+    let store = Project::new("cached-tests-storage");
+    wasm(&project, "suite.wasm", SUITE);
+    wasm(&project, "target.wasm", TARGET);
+    let invoke = || test(&project, &store);
+
+    let passed = expect(invoke().output().unwrap(), 0, "test cache: miss");
+    assert_eq!(passed, b"PASS test_zulu (1)\nPASS test_alpha (1)\n");
+    for expected in [
+        ("hit", ""),
+        ("verified", "--verify-cache"),
+        ("bypass", "--no-cache"),
+    ] {
+        let mut cmd = invoke();
+        if !expected.1.is_empty() {
+            cmd.arg(expected.1);
+        }
+        assert_eq!(
+            expect(
+                cmd.output().unwrap(),
+                0,
+                &format!("test cache: {}", expected.0)
+            ),
+            passed
+        );
+    }
+    assert_eq!(
+        expect(
+            invoke()
+                .env("WATT_TEST_CACHE_DIR", store.0.join("missing"))
+                .output()
+                .unwrap(),
+            0,
+            "open configured cache directory",
+        ),
+        passed
+    );
+    expect(
+        invoke()
+            .env_remove("WATT_TEST_CACHE_DIR")
+            .arg("--verify-cache")
+            .output()
+            .unwrap(),
+        2,
+        "requires WATT_TEST_CACHE_DIR",
+    );
+    assert_eq!(entries(&store).len(), 1);
+    let entry = entries(&store).remove(0);
+    let record = fs::read(&entry).unwrap();
+    // A changed result record is a miss even though its action key is intact.
+    let mut corrupt = record.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&entry, corrupt).unwrap();
+    assert_eq!(
+        expect(invoke().output().unwrap(), 0, "test cache: miss"),
+        passed
+    );
+    assert_eq!(fs::read(&entry).unwrap(), record);
+
+    let out = invoke().env("WATT_TEST_FUEL", "1").output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("test cache: hit"));
+    expect(out, 2, "all fuel consumed");
+    assert_eq!(entries(&store).len(), 1);
+
+    let target_path = project.0.join("target.wasm");
+    let before = target_path.metadata().unwrap();
+    wasm(
+        &project,
+        "target.wasm",
+        &TARGET.replace("const 1", "const 2"),
+    );
+    fs::File::options()
+        .write(true)
+        .open(&target_path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let after = target_path.metadata().unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+    for _ in 0..2 {
+        assert!(expect(invoke().output().unwrap(), 1, "test cache: miss").starts_with(b"FAIL"));
+    }
+    wasm(&project, "target.wasm", TARGET);
+    assert_eq!(
+        expect(invoke().output().unwrap(), 0, "test cache: hit"),
+        passed
+    );
+
+    wasm(&project, "suite.wasm", &SUITE.replace("const 4", "const 5"));
+    for _ in 0..2 {
+        assert!(expect(invoke().output().unwrap(), 1, "test cache: miss").starts_with(b"FAIL"));
+    }
+    assert_eq!(entries(&store), [entry]);
+}
+
+#[test]
+fn runs_coverage_reports_open_modules_floats_and_growth_fresh() {
+    let project = Project::new("cached-tests-exclusions");
+    let store = Project::new("cached-tests-exclusions-storage");
+    wasm(&project, "suite.wasm", SUITE);
+    wasm(&project, "target.wasm", TARGET);
+    let invoke = || test(&project, &store);
+    let pass = expect(invoke().output().unwrap(), 0, "test cache: miss");
+
+    let out = invoke().arg("--coverage").output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("test cache: hit"));
+    expect(out, 2, "required coverage unavailable");
+    assert_eq!(
+        expect(
+            invoke().args(["--report", "tests.json"]).output().unwrap(),
+            0,
+            "test cache: bypass"
+        ),
+        pass
+    );
+    assert!(serde_json::from_slice::<serde_json::Value>(&project.read("tests.json")).is_ok());
+    project.put(
+        "inline.watt",
+        include_str!("../examples/square/square.watt"),
+    );
+    let fresh = project.cli(&["test", "inline.watt"], 0);
+    let mut source_test = Command::new(env!("CARGO_BIN_EXE_watt"));
+    source_test
+        .current_dir(&project.0)
+        .env("WATT_TEST_CACHE_DIR", &store.0)
+        .args(["test", "inline.watt"]);
+    assert_eq!(
+        expect(source_test.output().unwrap(), 0, "test cache: bypass"),
+        fresh.as_bytes()
+    );
+
+    wasm(
+        &project,
+        "target.wasm",
+        &TARGET.replace("(i32.add", "(drop (f32.const nan)) (i32.add"),
+    );
+    assert_eq!(
+        expect(
+            invoke().output().unwrap(),
+            0,
+            "outside the deterministic profile"
+        ),
+        pass
+    );
+    wasm(
+        &project,
+        "target.wasm",
+        &TARGET
+            .replace("(module", "(module (memory 1 2)")
+            .replace("(i32.add", "(drop (memory.grow (i32.const 1))) (i32.add"),
+    );
+    assert_eq!(
+        expect(
+            invoke().output().unwrap(),
+            0,
+            "outside the deterministic profile"
+        ),
+        pass
+    );
+    wasm(
+        &project,
+        "target.wasm",
+        &TARGET.replace("(module", "(module (import \"host\" \"io\" (func))"),
+    );
+    expect(
+        invoke().output().unwrap(),
+        2,
+        "outside the deterministic profile",
+    );
+
+    wasm(&project, "target.wasm", TARGET);
+    wasm(
+        &project,
+        "suite.wasm",
+        &SUITE.replace("\"target\" \"probe\"", "\"host\" \"probe\""),
+    );
+    expect(
+        invoke().output().unwrap(),
+        2,
+        "unsupported suite import module",
+    );
+    assert_eq!(entries(&store).len(), 1);
+}

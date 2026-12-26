@@ -118,6 +118,13 @@ pub struct Run {
     pub failures: Vec<serde_json::Value>,
 }
 
+pub(crate) fn print_test_result(name: &str, result: i32) {
+    println!(
+        "{} {name} ({result})",
+        if result == 1 { "PASS" } else { "FAIL" }
+    );
+}
+
 pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
     let mut meta = None;
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
@@ -173,10 +180,7 @@ pub fn measure(
     for (export, result) in suite.exports().zip(results) {
         let name = export.name();
         run.passed &= result == 1;
-        println!(
-            "{} {name} ({result})",
-            if result == 1 { "PASS" } else { "FAIL" }
-        );
+        print_test_result(name, result);
         if result == 0 {
             if let Some(case) = cases.iter().find(|case| case.export == name) {
                 // The portable suite returns a boolean. Reproduce the actual

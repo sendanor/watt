@@ -11,6 +11,7 @@ pub struct Options {
     pub external: Option<PathBuf>,
     pub report: Option<PathBuf>,
     pub compare: Option<PathBuf>,
+    pub(crate) cache: crate::test_cache::Options,
 }
 
 impl Options {
@@ -145,6 +146,20 @@ impl Options {
             }
             emit(&tests, minimum, &interface, &rules)?
         };
+        let compiled_pair = binary(path)
+            && self.target.as_deref().is_some_and(binary)
+            && !self.coverage
+            && minimum.is_none()
+            && self.report.is_none()
+            && self.compare.is_none();
+        if let Some(base) = self.cache.directory().filter(|_| compiled_pair) {
+            return self.cache.run(base, root, &bytes, &production);
+        }
+        self.cache.bypass(if compiled_pair {
+            "disabled"
+        } else {
+            "requires an ordinary compiled suite and target"
+        });
         let mut current = Report::new(tests, &bytes, &production, minimum, rules, code);
         if let Some(old) = self.compare {
             current.compare(serde_json::from_slice(&read(&old)?)?)?;

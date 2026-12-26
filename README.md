@@ -86,7 +86,7 @@ watt test main.watt
 
 For a large typed build, the host can [configure compiler fuel and timeouts](bootstrap/mvp2.md#configure-host-command-budgets) without changing the project's source or its Wasm output.
 
-Repeat typed builds across native CLI invocations with the opt-in [local build cache](docs/cli.md#reuse-a-typed-build). Use `--no-cache` to force a fresh build.
+Repeat typed builds across native CLI invocations with the opt-in [local build cache](docs/cli.md#reuse-a-typed-build). The native CLI also supports a separate opt-in [passing test result cache](docs/cli.md#reuse-compiled-test-results) for compiled suites and targets. Use `--no-cache` to force a fresh run.
 
 Check several files in one native CLI process with `watt lint --batch --strict -- first.watt second.watt`. Add `--json` before the separator for one report per line. The [batch command](bootstrap/source-tools.md#lint-several-files-from-the-native-cli) continues after a failed check and returns the highest file status.
 

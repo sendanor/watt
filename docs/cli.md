@@ -43,8 +43,36 @@ absolute path on a trusted local filesystem. The default budget is
 64 MiB. Set `WATT_BUILD_CACHE_BYTES` to change it. Entries are charged at
 least 4 KiB each. Writes evict older entries when making room and publish
 whole files atomically. Removing the subdirectory when WATT is idle clears
-the cache. Seed builds, proof builds, tests, coverage and profiling continue
-to run fresh. WATTLE and Studio use their own execution paths.
+the cache. Seed builds, proof builds, coverage and profiling continue to run
+fresh. WATTLE and Studio use their own execution paths.
+
+## Reuse compiled test results
+
+The native CLI can also remember a passing run for an existing Wasm suite
+and target. Set `WATT_TEST_CACHE_DIR` to an existing absolute private
+directory outside the source workspace. This uses a separate
+`watt-test-v1` subdirectory. You can use the same parent directory as for
+the build cache.
+
+```sh
+export WATT_TEST_CACHE_DIR="$HOME/.cache/watt"
+watt build examples/square/square.watt -o target/square.wasm
+watt test --emit-wasm examples/square/square.watt -o target/square-tests.wasm
+watt test target/square-tests.wasm --target target/square.wasm
+```
+
+A hit prints the ordinary PASS lines and reports `test cache: hit` on
+stderr. The key includes the exact suite and implementation bytes and
+host test settings. Changing an expectation or generated input changes
+the suite. Set `WATT_TEST_CACHE_BYTES` to change the default 4 MiB budget.
+Use `--no-cache` to force a fresh run or `--verify-cache` to rerun and
+check a saved pass.
+
+The cache accepts suites that import only target functions and targets
+with no imports. Floating-point operations and memory or table growth
+always run fresh. Source-based tests, coverage, reports and comparisons
+also run fresh. Failures and traps outside expected passing tests are
+never saved as results.
 
 ## Make one change
 

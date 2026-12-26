@@ -22,11 +22,13 @@ mod disk_wasi;
 mod help;
 mod host;
 mod library;
+mod local_cache;
 mod measure;
 mod output;
 mod proof;
 mod source;
 mod suite;
+mod test_cache;
 
 use anyhow::{bail, ensure, Context, Result};
 use std::env;
@@ -236,8 +238,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
         }
         match arg.as_str() {
             "--require-verified" if command == "build" => proof.require = true,
-            "--no-cache" if command == "build" => no_cache = true,
-            "--verify-cache" if command == "build" => verify_cache = true,
+            "--no-cache" if matches!(command.as_str(), "build" | "test") => no_cache = true,
+            "--verify-cache" if matches!(command.as_str(), "build" | "test") => verify_cache = true,
             "--claims" if can_verify && proof.claims.is_none() => {
                 proof.claims = Some(PathBuf::from(value()?))
             }
@@ -302,6 +304,10 @@ fn cli(args: Vec<String>) -> Result<u8> {
     ensure!(
         !verifying || !verify_cache,
         "--verify-cache is for ordinary builds"
+    );
+    ensure!(
+        !verify_cache || image.is_none(),
+        "--verify-cache requires native files"
     );
     let path = input.context("missing input file")?;
     ensure!(
@@ -436,6 +442,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 external,
                 coverage,
                 target,
+                cache: test_cache::Options::from_host(no_cache, verify_cache)?,
             }
             .run(&path, &root);
         }
