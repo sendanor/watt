@@ -1270,6 +1270,16 @@ fn diagnostic_locations(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> 
         );
     }
 
+    // Review must validate the suite name even when it is never referenced.
+    for (name, status) in [(r#"$"\00""#, 0), (r#"$"""#, 2), ("$", 2)] {
+        fs::write(
+            &file,
+            format!(r#"(interface $API) (test-suite {name} (target $"A\50I"))"#),
+        )?;
+        let report = run(&["review", "example"], "", status)?;
+        assert_eq!(report.is_empty(), status == 2);
+    }
+
     // Decode the path before validating the complete UTF-8 scalar.
     for path in [r"\e2\82", r"\e2\82A", r"\e2\82\ac"] {
         let source = format!(r#"(module (import-source "{path}" "f" (func $f)))"#);
@@ -2137,6 +2147,20 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 let detail = run(&[verb, "example", &error], "", 0)?;
                 assert!(String::from_utf8_lossy(&detail).contains("defined at example:10:5"));
                 assert_eq!(run(&[verb, "example", "unknown"], "", 0)?, b"unknown");
+            }
+            // A scalar type can shadow a generated local, including after
+            // decoding its name. Reserve only the slots the helper needs.
+            let aliases = r#"(module (alias $"a\63c" i32) (distinct $_acc i32)
+                (alias $__x i32) (alias $__k1 i32) (alias $___k01 i32)
+                (alias $___v3 i32) (alias $___aa i32) (alias $___aardvark i32)"#;
+            fs::write(&file, source.replace("(module", aliases))?;
+            for verb in ["staged", "expand"] {
+                let report = run(&[verb, "example"], "", 0)?;
+                let view: serde_json::Value = serde_json::from_slice(&report)?;
+                let text = view["text"].as_str().unwrap();
+                assert!(text.contains("(local $___acc i32)"));
+                assert!(text.contains("(local.get $___acc)"));
+                assert!(text.contains("(call $positive "));
             }
             for bad in [
                 source.replace("values -2 1 3", "values +"),
