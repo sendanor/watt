@@ -196,9 +196,9 @@ impl<'a> Tree<'a> {
     fn parse_parts<const FULL: bool>(text: &'a str) -> Result<(Vec<Token>, Form<'a>)> {
         ensure!(text.len() <= SOURCE_BYTES, "source exceeds 4 MiB");
         let tokens = lex(text)?;
-        let root = if super::spec::is_suite(text)? {
+        let root = if super::spec::is_suite_tokens(text, &tokens) {
             // Even raw output checks the interface and the suite's target.
-            let [interface, _] = super::spec::declarations(text)?;
+            let [interface, _] = super::spec::parse_declarations(text, &tokens)?;
             interface
         } else {
             single_form::<FULL>(text, &tokens, "module")?
@@ -218,12 +218,10 @@ impl<'a> Tree<'a> {
     }
 
     fn input(&self) -> Input<'_> {
-        if self.root.head() != "module" {
-            return self.text.into();
-        }
         Input {
             text: self.text,
-            root: Some(&self.root),
+            // A standalone suite has an interface here, not a module.
+            root: (self.root.head() == "module").then_some(&self.root),
             editor: Some((&self.tokens, &self.positions)),
         }
     }
@@ -651,10 +649,10 @@ impl QueryOptions {
 }
 
 fn check_source(path: &Path, file: &str, root: &Path, input: Input<'_>, stdin: bool) -> Result<()> {
-    let src = input.text();
-    if super::spec::is_suite(src)? {
-        super::spec::check(src, file)?;
-    } else if stdin && !path.is_file() {
+    if super::spec::check_if_suite(input, file)? {
+        return Ok(());
+    }
+    if stdin && !path.is_file() {
         compiler::isolated(input)?;
     } else {
         compiler::editor_snapshot(path, root, Some(input), None)?;
@@ -1086,9 +1084,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             let (next, diff) = edit::apply(&text, &view, patch)?;
             if let Some(mut disk) = disk {
                 disk.insert(file, next.clone().into_bytes())?;
-                if super::spec::is_suite(&next)? {
-                    super::spec::check(&next, file)?;
-                } else {
+                if !super::spec::check_if_suite(next.as_str().into(), file)? {
                     let expanded = expand::lower(&next, true)?;
                     let (_, tests) =
                         super::dependency_sites(expanded.text.as_str().into(), &next, &expanded)?;

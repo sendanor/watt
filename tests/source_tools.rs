@@ -1857,6 +1857,59 @@ fn incomplete_buffers_do_not_break_later_requests() {
 }
 
 #[test]
+fn editor_checks_suite_directives_only_on_the_current_text() {
+    let p = Project::new("suite-directive-tokens");
+    let marker = ";; @coverage lines >= 50%\r\n";
+    let module =
+        format!("{marker}(module (memory 1) (data (i32.const 0) \"test-suite @coverage\"))");
+    let suite = format!(
+        "(; 🌊 ;)\r\n{marker}{}",
+        include_str!("../examples/agent/checks.watt")
+    );
+    let bad = format!("{suite}{marker}");
+    p.put("input.watt", &bad);
+    // Raw requests check structure without enforcing coverage policy.
+    assert_eq!(
+        p.cli(&["query", "input.watt", "--format", "source"], 0),
+        bad
+    );
+    let view = parse(&p.cli(&["query", "input.watt"], 0));
+    let d = &view["diagnostics"][0];
+    assert_eq!(d["code"], "INVALID_SOURCE");
+    assert_eq!(d["span"]["start"], suite.len());
+    assert!(p
+        .cli(&["fmt", "input.watt", "--write"], 2)
+        .contains("duplicate coverage minimum"));
+    assert_eq!(p.read("input.watt"), bad.as_bytes());
+    let uri = "untitled:policy";
+    let change = |text: &str, version: u32| {
+        json!({"method":"textDocument/didChange","params":{
+        "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}] }})
+    };
+    let responses = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":0}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":module}}}),
+            change(&bad, 2),
+            change(&suite, 3),
+            change(&module, 4),
+            json!({"method":"shutdown","id":1}),
+            json!({"method":"exit"}),
+        ],
+    );
+    for i in [1, 3, 4] {
+        assert_eq!(responses[i]["params"]["diagnostics"], json!([]));
+    }
+    let repeated = &responses[2]["params"]["diagnostics"][0];
+    assert_eq!(repeated["code"], "INVALID_SOURCE");
+    assert_eq!(
+        repeated["range"]["start"],
+        json!({"line":suite.lines().count(),"character":0})
+    );
+}
+
+#[test]
 fn standalone_suite_is_a_valid_editor_document() {
     let p = Project::new("external-editor");
     let text = include_str!("../examples/contracts/percentage-tests.watt");

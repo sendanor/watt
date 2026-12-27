@@ -474,7 +474,7 @@ pub(crate) fn scoped_entry(entry: &Path, root: &Path) -> Result<(PathBuf, PathBu
 // Every module validates its directives before expansion. Only the entry
 // or standalone suite contributes a coverage minimum to the run.
 fn checked_expansion(input: Input<'_>) -> Result<source::expand::Expansion> {
-    source::spec::minimum(input.text())?;
+    source::spec::minimum_input(input)?;
     source::expand::lower_input(input, true)
 }
 
