@@ -57,12 +57,9 @@ pub fn minimum(text: &str) -> Result<Option<u8>> {
     Ok(value)
 }
 
-fn signature(func: &Form<'_>) -> Result<FuncType> {
+fn signature<'a>(items: impl IntoIterator<Item = &'a Form<'a>>) -> Result<FuncType> {
     let mut wat = String::from("(module (type (func");
-    for item in &func.children[2..] {
-        if contract::annotation(item.head()) {
-            continue;
-        }
+    for item in items {
         ensure!(
             matches!(item.head(), "param" | "result"),
             "expected a function signature"
@@ -143,7 +140,12 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         if let Some(rule) = contract::parse(&positions, func, Span::clone)? {
             declarations.push((name.to_string(), rule));
         }
-        let ty = signature(func).with_context(|| located("invalid interface signature"))?;
+        // Only test suites validate and retain contract declarations. A
+        // benchmark harness carries signatures and cannot enforce a contract.
+        let fields = func.children[2..]
+            .iter()
+            .filter(|item| !contract::annotation(item.head()));
+        let ty = signature(fields).with_context(|| located("invalid interface signature"))?;
         ensure!(
             functions.insert(name.into_owned(), ty).is_none(),
             located("duplicate interface function")
@@ -327,7 +329,8 @@ fn benchmark_cases(
         ensure!(func.head() == "func", located("expected named function"));
         let name = identifier_key(func.identifier())
             .with_context(|| located("expected named function"))?;
-        let ty = signature(func).with_context(|| located("invalid interface signature"))?;
+        let ty = signature(&func.children[2..])
+            .with_context(|| located("invalid interface signature"))?;
         ensure!(
             types.insert(name, ty).is_none(),
             located("duplicate benchmark target")
