@@ -2,14 +2,15 @@
 use super::{flag, identifier_key, read_source, same_identifier, Form, Tree};
 use crate::source::index;
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use serde::{ser::SerializeStruct, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
+// Occurrences sort by path and source position. The wire format uses
+// alphabetical keys, independent of the order used for comparison.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Location {
     path: String,
     start: usize,
@@ -19,11 +20,30 @@ struct Location {
     symbol: String,
 }
 
+impl Serialize for Location {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("Location", 6)?;
+        row.serialize_field("end", &self.end)?;
+        row.serialize_field("endLine", &self.end_line)?;
+        row.serialize_field("path", &self.path)?;
+        row.serialize_field("start", &self.start)?;
+        row.serialize_field("startLine", &self.start_line)?;
+        row.serialize_field("symbol", &self.symbol)?;
+        row.end()
+    }
+}
+
 #[derive(Serialize)]
 struct Group {
     kind: &'static str,
-    unit: &'static str,
     occurrences: Vec<Location>,
+    unit: &'static str,
+}
+
+#[derive(Serialize)]
+struct Report {
+    groups: Vec<Group>,
+    revision: String,
 }
 
 // Keep structural delimiters distinct from every possible source token.
@@ -562,9 +582,12 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
         );
         collect(&tree, path, &module, &mut matches);
     }
-    println!(
-        "{}",
-        serde_json::json!({"revision":format!("{:x}",revision.finalize()),"groups":matches.groups()})
-    );
+    // Serialize once. Building a JSON value first would copy every path
+    // and symbol and allocate a sorted map for each occurrence.
+    let report = Report {
+        groups: matches.groups(),
+        revision: format!("{:x}", revision.finalize()),
+    };
+    println!("{}", serde_json::to_string(&report)?);
     Ok(0)
 }

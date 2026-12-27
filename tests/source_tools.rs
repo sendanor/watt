@@ -2584,7 +2584,14 @@ fn duplicates_resolve_shadowed_labels_and_keep_source_revisions() {
     p.put("a.watt", source);
     p.put("b.watt", other);
     let args = ["lint", "--duplicates", "b.watt", "a.watt", "--json"];
-    let report = parse(&p.cli(&args, 0));
+    let bytes = p.cli(&args, 0);
+    let report = parse(&bytes);
+    // Keep the compact sorted JSON produced by the original value encoder.
+    assert_eq!(bytes, format!("{report}\n"));
+    assert_eq!(
+        p.cli(&["lint", "--duplicates", "a.watt", "b.watt", "--json"], 0),
+        bytes
+    );
     let groups = report["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 4, "{report}");
     for unit in ["block", "function"] {
