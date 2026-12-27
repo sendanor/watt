@@ -1272,7 +1272,12 @@
               (local.set $export (i32.load offset=20 (local.get $s)))
               (loop $try
                 (if (local.get $export)
-                  (then (call $export_name (local.get $export)) (local.set $export (i32.const 0)))
+                  (then
+                    (call $export_name (local.get $export))
+                    ;; Replace the token pointer with the decoded end before
+                    ;; appending any display suffix. Even "" has a nonzero end.
+                    (i32.store offset=20 (local.get $s) (global.get $names))
+                    (local.set $export (i32.const 0)))
                   (else (call $suffix (i32.load offset=16 (local.get $s)))))
                 (i32.store offset=4 (local.get $s) (i32.sub (global.get $names) (i32.load (local.get $s))))
                 (br_if $try (i32.eqz (call $claim (local.get $s)))))))
@@ -2962,12 +2967,15 @@
 
   ;; Resolve a symbol exactly once. A dollar prefix applies only to
   ;; identifiers, while public names may themselves begin with a dollar.
-  (func $choose (param $s i32) (param $strip_dollar i32) (local $saved i32)
+  (func $choose (param $s i32) (param $strip_dollar i32) (local $saved i32) (local $id i32)
     (if (local.get $strip_dollar)
       (then (call $select_name (i32.load (local.get $s)) (i32.load offset=4 (local.get $s))))
       (else
-        (call $doc_name (local.get $s))
-        call $select_name))
+        ;; Documentation uses declared identifiers and the exports below.
+        (if (local.tee $id (call $identifier (i32.load offset=12 (local.get $s))))
+          (then
+            (call $checked_identifier (local.get $id) (i32.const 4500))
+            call $select_name))))
     (local.set $saved (global.get $filter))
     (if (i32.and (local.get $strip_dollar) (i32.eq (i32.load8_u (local.get $saved)) (i32.const 36)))
       (then
@@ -5360,11 +5368,14 @@
     local.get $p
     local.get $n)
 
-  ;; The display name of an anonymous function is already decoded.
+  ;; A stub needs an identifier or a real export, even when its generated
+  ;; display name happens to match a declaration in the implementation.
   (func $doc_name (param $s i32) (result i32 i32) (local $id i32)
     (if (local.tee $id (call $identifier (i32.load offset=12 (local.get $s))))
       (then (return (call $checked_identifier (local.get $id) (i32.const 4500)))))
-    (i32.load (local.get $s)) (i32.load offset=4 (local.get $s)))
+    (call $reject (i32.eqz (i32.load offset=20 (local.get $s))) (i32.const 55586))
+    (i32.load (local.get $s))
+    (i32.sub (i32.load offset=20 (local.get $s)) (i32.load (local.get $s))))
 
   ;; @returns {i32} First declaration record in the bounded JSON arena.
   ;; Each record contains its end address, byte length, decoded selector

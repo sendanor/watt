@@ -88,6 +88,8 @@ When two `@param` tags resolve to the same declared parameter, their description
 
 A stub declaration such as `$$tax` has the name `$tax`. It resolves to an implementation with that name or an export with that exact spelling. Two different matching implementations are ambiguous.
 
+An anonymous stub must have an export. Its first export selects the implementation. Generated names such as `#0` and suffixes added to distinguish field IDs remain visible in queries but do not participate in this lookup. A declared `$#0` or an explicit export `"#0"` can still match a stub.
+
 ### Resolve external declarations in WATT
 
 In the virtual shell and Studio, try these commands with an implementation and a matching declaration file.

@@ -260,13 +260,15 @@ pub(super) fn bind(
     }
 }
 
-// A named function keeps its source spelling in field IDs. An anonymous
-// function's display name may already contain decoded export bytes.
-fn declaration_name(symbol: &Symbol) -> Result<std::borrow::Cow<'_, str>> {
+// Display names can include synthetic ordinals. Only a declared identifier
+// or the first decoded export of an anonymous stub can select its owner.
+fn declaration_name(symbol: &Symbol) -> Result<Cow<'_, str>> {
     if symbol.named {
         binding_key(&symbol.name).context("invalid declaration name")
     } else {
-        Ok(std::borrow::Cow::Borrowed(&symbol.name))
+        Ok(Cow::Borrowed(
+            symbol.exports.first().context("unknown symbol")?,
+        ))
     }
 }
 
@@ -275,7 +277,11 @@ fn declaration_name(symbol: &Symbol) -> Result<std::borrow::Cow<'_, str>> {
 fn declaration_owners(symbols: &[Symbol]) -> BTreeMap<String, Option<usize>> {
     let mut owners = BTreeMap::new();
     for (index, symbol) in symbols.iter().enumerate() {
-        let declared = declaration_name(symbol).ok().map(Cow::into_owned);
+        let declared = if symbol.named {
+            binding_key(&symbol.name).map(Cow::into_owned)
+        } else {
+            None
+        };
         for name in declared.into_iter().chain(symbol.exports.iter().cloned()) {
             owners
                 .entry(name)

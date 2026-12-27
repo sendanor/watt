@@ -360,6 +360,15 @@ const functionDocs = {
   "ordinal-only.wat": ordinalTarget("$other"),
   "ordinal-export.wat": ordinalTarget("$other", true),
   "ordinal-both.wat": ordinalTarget('$"#0"', true),
+  "missing-name.wat": describe(""),
+  "real-name.wat": '(module $m (func $#0 (result i32) i32.const 5))',
+  // The stub's second function has display ID read#1 but exports read.
+  "collision.wat": '(module $m (func $read (export "value") (result i32) i32.const 5) ' +
+    '(func $read#1 (export "decoy") (result i32) i32.const 9))',
+  "alias-doc.wat": '(module $m (func $read (result i32))\r\n  ;; Return the amount.\r\n' +
+    '  (func (result i32)) (export "r\\65ad" (func 1)))',
+  "empty-export.wat": '(module $m (func (export "") (result i32) i32.const 5))',
+  "empty-doc.wat": describe('(export "")'),
   "amount.wat": implementation,
   "renamed.wat": implementation.replace("$copy", '$"co\\70y"'),
   "anonymous.wat": implementation.replace("$decoy ", ""),
@@ -384,6 +393,8 @@ function checkFunctionDocs(prefix) {
     ["zero.wat", "zero-doc.wat", "intended"],
     ["ordinal-named.wat", "ordinal-doc.wat", "actual"],
     ["ordinal-export.wat", "ordinal-doc.wat", "#0"],
+    ["collision.wat", "alias-doc.wat", "value"],
+    ["empty-export.wat", "empty-doc.wat", ""],
   ]) {
     const report = JSON.parse(utf8.decode(run(doc(file, stub))))
     const docs = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
@@ -392,6 +403,7 @@ function checkFunctionDocs(prefix) {
   }
   for (const file of ["unrelated.wat", "ambiguous.wat"]) run(doc(file, "quoted-doc.wat"), undefined, 2)
   for (const file of ["ordinal-only.wat", "ordinal-both.wat"]) run(doc(file, "ordinal-doc.wat"), undefined, 2)
+  run(doc("real-name.wat", "missing-name.wat"), undefined, 2)
   const query = run([...prefix, "query", "ordinal-only.wat", "--symbol", "#0"])
   const symbols = JSON.parse(utf8.decode(query)).symbols
   assert.deepEqual(symbols.map(s => [s.name, s.exports]), [["#0", []]])
