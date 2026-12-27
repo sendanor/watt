@@ -58,9 +58,23 @@ pub fn offset(error: &anyhow::Error) -> usize {
 }
 
 impl Expansion {
+    // Lowering emits disjoint replacements in source order. The gap after
+    // each one is copied verbatim, so its two end offsets already account
+    // for every earlier length change. Probes query this for each instruction.
+    fn lookup(&self, pos: usize) -> (usize, Option<&Origin>) {
+        let next = self.origins.partition_point(|o| o.generated.start <= pos);
+        let Some(origin) = self.origins[..next].last() else {
+            return (pos, None);
+        };
+        if pos < origin.generated.end {
+            return (origin.site.start, Some(origin));
+        }
+        let unchanged = pos - origin.generated.end;
+        (origin.replaced.end.saturating_add(unchanged), None)
+    }
+
     pub fn annotate(&self, error: anyhow::Error) -> anyhow::Error {
-        let start = offset(&error);
-        if let Some(origin) = self.origins.iter().find(|o| o.generated.contains(&start)) {
+        if let (_, Some(origin)) = self.lookup(offset(&error)) {
             return error.context(format!(
                 "{} (defined at {})",
                 origin.site, origin.definition
@@ -70,24 +84,15 @@ impl Expansion {
     }
 
     pub fn original(&self, pos: usize) -> usize {
-        let mut delta = 0isize;
-        for origin in &self.origins {
-            if origin.generated.contains(&pos) {
-                return origin.site.start;
-            }
-            if origin.generated.end <= pos {
-                delta += origin.replaced.len() as isize - origin.generated.len() as isize;
-            }
-        }
-        pos.saturating_add_signed(delta)
+        self.lookup(pos).0
     }
 
     pub(super) fn coverage_site(&self, pos: usize) -> Option<usize> {
-        let next = self.origins.partition_point(|o| o.generated.end <= pos);
-        if let Some(origin) = self.origins.get(next) {
+        let (original, origin) = self.lookup(pos);
+        if let Some(origin) = origin {
             // Appended helpers occupy no range in the input. Executing a
             // shared body says nothing about which caller reached it.
-            if origin.replaced.is_empty() && origin.generated.contains(&pos) {
+            if origin.replaced.is_empty() {
                 if let Some(&call) = self.nested_calls.get(&pos) {
                     return Some(call);
                 }
@@ -96,7 +101,7 @@ impl Expansion {
                 return (origin.site.start == origin.definition.start).then_some(origin.site.start);
             }
         }
-        Some(self.original(pos))
+        Some(original)
     }
 }
 

@@ -1487,6 +1487,56 @@ fn profile_source_lines_and_pprof_preserve_physical_rows_and_byte_columns() {
 }
 
 #[test]
+fn probes_track_growing_and_shrinking_macro_calls_on_the_same_line() {
+    let p = Project::new("probe-origins");
+    let rows = [
+        "(module",
+        "  (func $before (result i32) i32.const 5)",
+        "  (macro $a (result i32) (i32.const 7))",
+        "  (macro $long_identity_macro (param i32) (result i32) (local.get 0))",
+        "  (func (export \"main\") (result i32) (test (args) (expect 16))",
+        "    (call $before)",
+        "    ($a) i32.add (; 🌊 ;) ($long_identity_macro (i32.const 4)) i32.add))",
+    ];
+    let text = rows.join("\r\n");
+    p.put("calls.watt", &text);
+    let profile = p.cli(&["profile", "calls.watt", "--no-sampling", "--json"], 0);
+    let report: serde_json::Value = serde_json::from_str(&profile).unwrap();
+    assert_eq!(report["results"], serde_json::json!([16]));
+    let sites = report["sites"].as_array().unwrap();
+    let line = rows[6];
+    let a = line.find("$a").unwrap();
+    let long = line.find("$long").unwrap();
+    let expected = [
+        (2, rows[1].find("i32.const").unwrap()),
+        (6, rows[5].find("call").unwrap()),
+        (7, a),
+        (7, line.find("i32.add").unwrap()),
+        (7, line.find("i32.const").unwrap()),
+        (7, long),
+        (7, line.rfind("i32.add").unwrap()),
+        // The two appended helpers each map back to their own caller.
+        (7, a),
+        (7, long),
+    ];
+    assert_eq!(sites.len(), expected.len());
+    for (site, (row, byte)) in sites.iter().zip(expected) {
+        assert_eq!(site["line"], row, "{site}");
+        assert_eq!(site["column"], byte + 1, "{site}");
+        assert_eq!(site["hits"], 1);
+    }
+    let coverage = p.cli(&["test", "calls.watt", "--coverage", "--no-cache"], 0);
+    assert!(coverage.contains("3/3 lines"), "{coverage}");
+
+    let at = text.rfind("i32.add").unwrap();
+    let mut broken = text;
+    broken.replace_range(at..at + 7, "i64.add");
+    p.put("calls.watt", &broken);
+    let error = p.cli(&["check", "calls.watt"], 2);
+    assert!(error.contains(&format!("near byte {at}:")), "{error}");
+}
+
+#[test]
 fn report_comparison_keeps_each_change_on_one_line_and_preserves_case_ids() {
     let p = Project::new("compare-log");
     let source = r#"(module
