@@ -883,6 +883,51 @@ fn check_pprof(bytes: &[u8], report: &Value) {
 }
 
 #[test]
+fn invocation_errors_escape_the_name_after_resolving_the_export() {
+    let p = Project::new("invoke-label");
+    p.put(
+        "names.wat",
+        r#"(module
+          (func (export "toimi\0aPASS forged (1)") (param i32) (result i32) local.get 0)
+          (func (export "toimi\\nPASS forged (1)") (result i32) i32.const 77)
+          (func (export "ok\0aFAIL detail") (result i32) i32.const 42))"#,
+    );
+    p.cli(&["build", "names.wat", "-o", "names.wasm"], 0);
+    for command in ["run", "profile"] {
+        let invoke = |name, status| {
+            let mut args = vec![command, "names.wasm", "--invoke", name];
+            if command == "profile" {
+                args.extend(["--no-sampling", "--report", "prior.json"]);
+            }
+            p.cli(&args, status)
+        };
+        p.put("prior.json", "prior");
+        let wrong = invoke("toimi\nPASS forged (1)", 2);
+        assert!(wrong.contains("failed to convert function"), "{wrong:?}");
+        assert!(wrong.contains(r"toimi\nPASS forged (1)") && !wrong.contains("\nPASS "));
+        let missing = invoke("puuttuu\r\nFAIL detail\u{2029}", 2);
+        assert!(
+            missing.contains("failed to find function export"),
+            "{missing:?}"
+        );
+        assert!(missing.contains(r"puuttuu\r\nFAIL detail\u{2029}"));
+        assert!(!missing.contains(['\r', '\u{2029}']) && !missing.contains("\nFAIL "));
+        assert_eq!(p.read("prior.json"), b"prior");
+        for (name, value) in [(r"toimi\nPASS forged (1)", 77), ("ok\nFAIL detail", 42)] {
+            let text = invoke(name, 0);
+            assert!(!text.contains("\nFAIL "));
+            if command == "run" {
+                assert_eq!(text, format!("{value}\n"));
+            } else {
+                let report: Value = serde_json::from_slice(&p.read("prior.json")).unwrap();
+                assert_eq!(report["export"], name);
+                assert_eq!(report["results"], json!([value]));
+            }
+        }
+    }
+}
+
+#[test]
 fn profile_site_names_stay_on_one_line_without_changing_json_or_pprof() {
     let p = Project::new("profile-site-label");
     p.put(

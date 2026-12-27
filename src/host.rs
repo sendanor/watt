@@ -109,12 +109,36 @@ fn pure_store_with_fuel(engine: &Engine, key: &str) -> Result<(Store<StoreLimits
 
 const TEST_FUEL_SETTING: &str = "WATT_TEST_FUEL";
 
+// Wasmtime's combined typed lookup includes the raw export name in
+// errors. Resolve the exact name and escape only its diagnostic spelling.
+pub(crate) fn entry_point(
+    instance: &Instance,
+    store: &mut Store<StoreLimits>,
+    name: &str,
+) -> Result<wasmtime::TypedFunc<(), i32>> {
+    instance
+        .get_func(&mut *store, name)
+        .with_context(|| {
+            format!(
+                "failed to find function export `{}`",
+                crate::output::single_line(name)
+            )
+        })?
+        .typed::<(), i32>(&*store)
+        .with_context(|| {
+            format!(
+                "failed to convert function `{}` to given type",
+                crate::output::single_line(name)
+            )
+        })
+}
+
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let engine = engine()?;
     let module = load(&engine, bytes)?;
     let mut store = pure_store(&engine, "WATT_RUN_FUEL")?;
     let instance = Instance::new(&mut store, &module, &[])?;
-    let function = instance.get_typed_func::<(), i32>(&mut store, name)?;
+    let function = entry_point(&instance, &mut store, name)?;
     function.call(&mut store, ()).context("execution failed")
 }
 
@@ -293,23 +317,7 @@ fn execute_cases(
         let tests = Instance::new(&mut store, suite, &bindings)
             .context("suite instantiation failed")
             .map_err(fuel_error)?;
-        // Keep the lookup byte-exact. Wasmtime's combined typed lookup
-        // includes the raw export name in its error context.
-        let case = tests
-            .get_func(&mut store, name)
-            .with_context(|| {
-                format!(
-                    "failed to find function export `{}`",
-                    crate::output::single_line(name)
-                )
-            })?
-            .typed::<(), i32>(&store)
-            .with_context(|| {
-                format!(
-                    "failed to convert function `{}` to given type",
-                    crate::output::single_line(name)
-                )
-            })?;
+        let case = entry_point(&tests, &mut store, name)?;
         let actual = case.call(&mut store, ());
         let result = if let Some(expected) = meta.traps.get(name) {
             let kind = suite::expected_trap(expected)?;

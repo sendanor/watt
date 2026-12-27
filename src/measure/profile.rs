@@ -46,7 +46,7 @@ impl Policy {
         store.set_fuel(self.fuel)?;
         store.set_epoch_deadline(1);
         let instance = Instance::new(&mut store, &module, &[])?;
-        let function = instance.get_typed_func::<(), i32>(&mut store, name)?;
+        let function = host::entry_point(&instance, &mut store, name)?;
         let stacks = Arc::new(Mutex::new(Vec::new()));
         if sample {
             let stacks = stacks.clone();
