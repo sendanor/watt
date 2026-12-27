@@ -209,7 +209,39 @@ function libraryNameLimits() {
   }
 }
 
+function conflictingExports() {
+  const entry = '(module (import-source "names.watt" "hé" (func $read (result i32))))'
+  put("app.watt", entry)
+  // The separate export may precede the inline one, despite emission order.
+  for (const forward of [false, true]) {
+    const inline = '(func $f (export "hé") (result i32) i32.const 5)'
+    const separate = '(export "h\\c3\\a9" (func 0))'
+    const fields = forward ? [separate, inline] : [inline, separate]
+    const source = "(module\r\n  ;; café 🍀\r\n  " + fields.join("\r\n  ") + ")"
+    const offset = Buffer.from(source).lastIndexOf('(export "') + 9
+    put("names.watt", source)
+    for (const input of ["names.watt", "app.watt"]) {
+      put("out.wasm", "prior")
+      invoke(input, ["build", input, "-o", "out.wasm"], 2)
+      const log = readFileSync(join(root, "errors"), "utf8")
+      assert.ok(log.includes("names.watt: compiler: invalid or unsupported source near byte " + offset + "\n"), log)
+      if (input === "app.watt") {
+        assert.ok(log.endsWith("app.watt: compiler: invalid or unsupported source near byte " +
+          entry.indexOf("(import-source") + "\n"), log)
+      }
+      assert.equal(readFileSync(join(root, "out.wasm"), "utf8"), "prior")
+    }
+    put("names.watt", source.replace("h\\c3\\a9", "h\\c3\\a8"))
+    invoke("two distinct names", ["build", "names.watt", "-o", "out.wasm"], 0)
+    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(root, "out.wasm"))))
+    assert.equal(exports["hé"], exports["hè"])
+    assert.equal(exports["hé"](), 5)
+    invoke("distinct library exports", ["build", "app.watt", "-o", "out.wasm"], 0)
+  }
+}
+
 try {
+  conflictingExports()
   libraryCases()
   libraryNameLimits()
   specializedFields()
