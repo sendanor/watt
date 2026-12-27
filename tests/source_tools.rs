@@ -2307,6 +2307,50 @@ fn generic_functions_keep_source_fields_outside_numeric_indices() {
 }
 
 #[test]
+fn external_docs_count_owners_once_and_resolve_only_requested_names() {
+    let p = Project::new("external-owner");
+    p.put(
+        "main.watt",
+        r#"(module $m
+            (func $"re\61d" (export "read") (export "alias") (result i32) i32.const 5)
+            (func $alias (export "other"))
+            (func (export "\22read\22")))"#,
+    );
+    let args = ["doc", "main.watt", "--external", "docs.watt", "--json"];
+    // The overlap on "alias" is harmless when neither stub requests it.
+    p.put(
+        "docs.watt",
+        r#"(module $m
+            ;; @since Literal quotes
+            (func $"\22read\22")
+            ;; @returns Value
+            (func $read (result i32)))"#,
+    );
+    let report = parse(&p.cli(&args, 0));
+    let documented = |index: usize| {
+        report["symbols"][index]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file"] == "docs.watt")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(documented(0), "Value");
+    assert_eq!(documented(2), "Literal quotes");
+    for (declarations, reason) in [
+        (r#"(func $"al\69as")"#, "ambiguous symbol"),
+        ("(func $unknown)", "unknown symbol"),
+        ("(func $read) (func $alias)", "external signature mismatch"),
+    ] {
+        p.put("docs.watt", &format!("(module $m {declarations})"));
+        let error = p.cli(&args, 2);
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn external_alias_conflicts_keep_both_original_locations() {
     let p = Project::new("external-alias");
     let case = parse(include_str!("external-docs.json"));

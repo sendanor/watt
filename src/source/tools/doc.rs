@@ -270,6 +270,26 @@ fn declaration_name(symbol: &Symbol) -> Result<std::borrow::Cow<'_, str>> {
     }
 }
 
+// Decode each implementation name once per file. A declaration and an
+// export may name the same function. Only distinct owners are ambiguous.
+fn declaration_owners(symbols: &[Symbol]) -> BTreeMap<String, Option<usize>> {
+    let mut owners = BTreeMap::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        let declared = declaration_name(symbol).ok().map(Cow::into_owned);
+        for name in declared.into_iter().chain(symbol.exports.iter().cloned()) {
+            owners
+                .entry(name)
+                .and_modify(|owner| {
+                    if *owner != Some(index) {
+                        *owner = None;
+                    }
+                })
+                .or_insert(Some(index));
+        }
+    }
+    owners
+}
+
 pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
     let read = || format!("read external documentation {path}");
     let file = fs::File::open(path).with_context(read)?;
@@ -279,14 +299,14 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
         !view.module.is_empty() && same_identifier(&external.module, &view.module),
         "external docs require the same named module"
     );
+    let owners = declaration_owners(&view.symbols);
     for sym in external.symbols {
         let key = declaration_name(&sym)?;
-        let mut matches = view.symbols.iter_mut().filter(|s| {
-            declaration_name(s).is_ok_and(|name| name == key)
-                || s.exports.iter().any(|name| name == key.as_ref())
-        });
-        let target = matches.next().context("unknown symbol")?;
-        ensure!(matches.next().is_none(), "ambiguous symbol");
+        let index = owners
+            .get(key.as_ref())
+            .context("unknown symbol")?
+            .context("ambiguous symbol")?;
+        let target = &mut view.symbols[index];
         let name = &target.name;
         ensure!(
             sym.params.len() == target.params.len()
