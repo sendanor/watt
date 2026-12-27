@@ -1302,6 +1302,46 @@ fn editor_imports_keep_host_paths_out_of_diagnostics() {
 }
 
 #[test]
+fn incomplete_editor_lists_locate_the_innermost_opening_parenthesis() {
+    let p = Project::new("editor-unclosed");
+    let doc = json!({"uri":"untitled:lists"});
+    let change = |version, text| {
+        json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":doc["uri"],"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let draft = "(module\r\n  (; 🌊 ;) (func $f (nop)";
+    let at = draft.find("(func").unwrap();
+    let wire = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":doc["uri"],"version":1,"text":"("}
+            }}),
+            json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":doc}}),
+            change(2, draft),
+            change(3, &format!("{draft}))")),
+        ],
+    );
+    let first = &wire[0]["params"]["diagnostics"][0];
+    assert_eq!(first["message"], "unclosed parenthesis");
+    assert_eq!(wire[1]["error"]["message"], first["message"]);
+    assert_eq!(first["range"]["start"], json!({"line":0,"character":0}));
+    let nested = &wire[2]["params"]["diagnostics"][0];
+    assert_eq!(
+        nested["range"],
+        json!({
+            "start":{"line":1,"character":11},"end":{"line":1,"character":12}
+        })
+    );
+    let message = format!("2:11: unclosed parenthesis (bytes [{at},{}))", at + 1);
+    assert_eq!(nested["message"], message);
+    p.put("draft.watt", draft);
+    assert!(p.cli(&["check", "draft.watt"], 2).contains(&message));
+    assert_eq!(wire[3]["params"]["diagnostics"], json!([]));
+}
+
+#[test]
 fn editor_diagnostics_keep_utf16_ranges_out_of_source_order() {
     let p = Project::new("editor-diagnostic-ranges");
     let uri = "untitled:labels.wat";
