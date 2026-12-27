@@ -210,8 +210,29 @@ function checkInvalidSettings() {
   assert.deepEqual(readFileSync(join(work, "result.wasm")), before)
 }
 
+// A benchmark root limits compiler inputs. A ready harness and target
+// need only the shell, even when both binaries are outside that root.
+function checkBinaryBenchmarkRoot() {
+  run(["build", "square.watt", "-o", "square.wasm"])
+  run(["bench", "square.watt", "--emit-wasm", "-o", "cases.wasm"])
+  run(["disk", "create", "binary.disk", "watt.wasm", "square.wasm", "cases.wasm"])
+  run(["disk", "put", "binary.disk", "src/square.watt", "square.watt"])
+  const before = readFileSync(join(work, "binary.disk"))
+  const args = ["run", "--shell", "--disk", "binary.disk", "watt.wasm", "--",
+    "bench", "cases.wasm", "--target", "square.wasm", "--iterations", "7", "--samples", "1", "--json"]
+  const plain = JSON.parse(run(args))
+  const scoped = JSON.parse(run([...args, "--root", "src"]))
+  assert.equal(scoped.passed, true)
+  assert.deepEqual(scoped.runtime.map(row => row.result), [1764, 1849])
+  assert.equal(scoped.harness_sha256, plain.harness_sha256)
+  assert.equal(scoped.target_sha256, plain.target_sha256)
+  assert.equal(run([...args, "--root", "missing"], {}, /directory not found/i).length, 0)
+  assert.deepEqual(readFileSync(join(work, "binary.disk")), before)
+}
+
 function checkBenchSettings() {
   copyFileSync(join(root, "examples/measure/square.watt"), join(work, "square.watt"))
+  checkBinaryBenchmarkRoot()
   run(["disk", "put", "qa.disk", "square.watt", "square.watt"])
   for (const prefix of [[], shell]) {
     const args = [...prefix, "bench", "square.watt", "--iterations", "7", "--samples", "3", "--json"]
