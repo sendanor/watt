@@ -3965,13 +3965,21 @@ fn standalone_suites_check_unused_interface_types_before_emission() {
         let saved = p.read("saved.wasm");
         assert!(saved.starts_with(b"\0asm"));
 
-        for signature in [
-            "(param i32 v128) (result i32)",
-            "(param funcref) (result i32)",
-            "(param i32) (result i32 externref)",
+        for (signature, operand) in [
+            ("(param i32 v128) (result i32)", "v128"),
+            ("(param funcref) (result i32)", "funcref"),
+            ("(param $x i32) (result i32 externref)", "externref"),
         ] {
             suite(signature);
             p.cli(&["check", "cases.watt"], 2);
+            let text = String::from_utf8(p.read("cases.watt")).unwrap();
+            let start = text.find(operand).unwrap();
+            let view: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "cases.watt"], 0)).unwrap();
+            let error = &view["diagnostics"][0];
+            assert_eq!(error["code"], "INVALID_SOURCE");
+            assert_eq!(error["span"]["start"], start);
+            assert_eq!(error["span"]["end"], start + 1);
             p.cli(&emit, 2);
             assert_eq!(p.read("saved.wasm"), saved, "{command} {signature}");
         }

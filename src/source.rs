@@ -953,13 +953,24 @@ fn local_type_location(
     None
 }
 
+// The C0 profile excludes SIMD and reference types. Parameter slots
+// precede result slots in both the binary and the source declaration.
+fn unsupported_signature_operand(signature: &wasmparser::FuncType) -> Option<usize> {
+    use wasmparser::ValType;
+    signature
+        .params()
+        .iter()
+        .chain(signature.results())
+        .position(|ty| matches!(ty, ValType::V128 | ValType::Ref(_)))
+}
+
 fn signature_location<'a>(
     wat: &str,
     index: usize,
     group: wasmparser::RecGroup,
     mut sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
 ) -> Option<usize> {
-    use wasmparser::{CompositeInnerType, Payload, TypeRef, ValType};
+    use wasmparser::{CompositeInnerType, Payload, TypeRef};
     let root = module(wat).ok()?;
     // C0 rejects explicit recursion groups before checking their contents.
     if group.is_explicit_rec_group() {
@@ -973,11 +984,7 @@ fn signature_location<'a>(
     let CompositeInnerType::Func(signature) = &group.types().next()?.composite_type.inner else {
         return None;
     };
-    let operand = signature
-        .params()
-        .iter()
-        .chain(signature.results())
-        .position(|ty| matches!(ty, ValType::V128 | ValType::Ref(_)))?;
+    let operand = unsupported_signature_operand(signature)?;
     let locate_operand = |f: &Form<'_>| header_type_location(f, &["param", "result"], operand);
     // Explicit types precede synthesized types, including declarations
     // written after their first use.
