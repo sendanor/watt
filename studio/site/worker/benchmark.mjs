@@ -9,6 +9,14 @@ const hex = n => n.toString(16).padStart(2, "0");
 const sha = async bytes =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), hex).join("");
 
+// Keep the names used for linkage, JSON and pprof intact. In human-readable
+// output each observation or diagnostic must occupy just one terminal line.
+const controls = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu;
+const escapes = { "\0": "\\0", "\t": "\\t", "\r": "\\r", "\n": "\\n" };
+export function measurementLine(text) {
+  return text.replace(controls, c => escapes[c] ?? "\\u{" + c.charCodeAt(0).toString(16) + "}");
+}
+
 // Rendering decimal i64 fields separately keeps all their bits when
 // the report is consumed by a native tool. Never interpolate user text.
 function exact(object) {
@@ -70,7 +78,7 @@ function execute(modules, target, harness, iterations, samples, seed, max) {
     const result = vm.bench_call(entry.input);
     check();
     if (entry.expected !== null && result !== entry.expected)
-      throw Error(entry.name + ": expected " + entry.expected + ", got " + result);
+      throw Error(measurementLine(entry.name) + ": expected " + entry.expected + ", got " + result);
     meter.prepare(iterations, seed, ...entry.range);
     check();
     let checksum;
@@ -205,11 +213,13 @@ async function compare(modules, meter, saved, report, target, harness, before) {
 
 function finish(report, path, format) {
   const { runtime, passed, max_ns: limit, workload: { iterations, samples } } = report;
-  const lines = runtime.map(t => t.name + " result=" + t.result + " iterations=" + iterations + " samples=" + samples +
+  const lines = runtime.map(t => measurementLine(t.name) + " result=" + t.result + " iterations=" + iterations + " samples=" + samples +
     (t.median_ns_per_op === null ? " timing unavailable" :
       " median=" + t.median_ns_per_op.toFixed(2) + " ns/op MAD=" + t.mad_ns_per_op.toFixed(2) +
       " throughput=" + t.ops_per_second.toFixed(0) + " ops/s"));
-  for (const row of [...report.changes, ...report.comparisons]) lines.push(exact(row));
+  // Comparison rows are themselves JSON. Use four-digit JSON escapes.
+  for (const row of [...report.changes, ...report.comparisons])
+    lines.push(exact(row).replace(controls, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
   lines.push((passed ? "PASS" : "FAIL") + (limit ? " max_ns=" + limit : ""));
   const json = exact(report);
   return { path, json, passed, output: format === "json" ? json : lines.join("\n") };

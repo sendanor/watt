@@ -5,7 +5,7 @@ import { editablePath, snapshot, loadTools, loadSources, loadArtifacts, projectS
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { openMount, readMount, readMounted, replaceEntries } from "./mount.mjs";
-import { benchmark } from "./benchmark.mjs";
+import { benchmark, measurementLine } from "./benchmark.mjs";
 import { allowed } from "./access.mjs";
 
 const utf8 = new TextEncoder();
@@ -487,7 +487,7 @@ export async function shell(env, owner, body, modules) {
             }
             const json = JSON.stringify(data);
             const output = format === "json" ? json :
-              `${entry} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}\n${rows.join("\n")}`;
+              `${measurementLine(entry)} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}\n${rows.map(measurementLine).join("\n")}`;
             // Stage both artifacts in one revision, even if only pprof was requested.
             report = { path, json, output, passed: true };
             if (pb && !path) Object.assign(result, await commit(env.DB, owner, disk));

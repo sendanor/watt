@@ -2121,6 +2121,39 @@ test("the shared profile command counts source and binary instructions and saves
     "2afda9c562accb811d28bd43937c7717db85fceb7cb60cd1d3671d48b0597dc8");
 });
 
+test("measurement labels cannot add verdicts to a terminal transcript", async () => {
+  const owner = "measurement-labels";
+  const cmd = (raw, revision = 1) => post({ action: "shell", raw, revision }, owner);
+  const name = "latency\u2028FAIL forged (0)\u2029next";
+  const display = "latency\\u{2028}FAIL forged (0)\\u{2029}next";
+  const quoted = "latency\\e2\\80\\a8FAIL forged (0)\\e2\\80\\a9next";
+  const source = '(module (func (export "echo") (param i32) (result i32) (benchmark "' +
+    quoted + '" (args 5) (expect 5)) local.get 0))';
+  const entries = [
+    ["echo.watt", source],
+    ["wrong.watt", source.replace("expect 5", "expect 6")],
+    ["profile.watt", '(module (func (export "' + quoted + '") (result i32) i32.const 37))'],
+  ];
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const profile = 'profile profile.watt --invoke "' + name + '" --no-sampling';
+  const header = (await cmd(profile)).output;
+  assert.ok(header.startsWith(display + " results=[37] "), header);
+  assert.equal(JSON.parse((await cmd(profile + " --json")).output).export, name);
+  const wrong = await cmd("bench wrong.watt --iterations 1 --samples 1");
+  assert.ok(wrong.error.includes(display + ": expected 6, got 5"), wrong.error);
+  const bench = "bench echo.watt --samples 1 --iterations ";
+  const result = await cmd(bench + "1 --report original.json");
+  assert.equal(result.passed, true, result.error);
+  assert.ok(result.output.startsWith(display + " result=5 "), result.output);
+  const comparison = await cmd(bench + "2 --baseline original.json", 2);
+  const lines = comparison.output.split("\n");
+  const change = JSON.parse(lines.find(line => line.includes("WORKLOAD_CHANGED")));
+  assert.equal(change.old.cases[0].name, name);
+  assert.equal(change.new.cases[0].name, name);
+  for (const text of [header, wrong.error, result.output, comparison.output])
+    assert.doesNotMatch(text, /[\u2028\u2029]|\nFAIL forged/u);
+});
+
 test("WATT measurements preserve names, checksums and the last passing report", async t => {
   const owner = "timed";
   const cmd = (raw, revision = 4, extra = {}) => post({ action: "shell", raw, revision, cwd: "pkg", ...extra }, owner);
