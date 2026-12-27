@@ -135,7 +135,7 @@ struct Linker<'a> {
     stack: Vec<PathBuf>,
     libraries: BTreeMap<PathBuf, Exports>,
     checking_types: bool,
-    probes: Option<source::coverage::Probes>,
+    probes: Option<&'a mut source::coverage::Probes>,
     coverage_revision: Option<Sha256>,
     code_hash: Sha256,
     benchmarks: Vec<crate::measure::Case>,
@@ -209,19 +209,19 @@ fn instrument_native(
     revision: CoverageRevision,
 ) -> Result<source::coverage::Instrumented> {
     let source = source::parse(&expansion.text)?;
-    let probes = source::coverage::Probes::plan(&source, raw, expansion)?;
-    let lines = probes.lines.clone();
-    let prefix = probes.prefix.clone();
+    let mut probes = source::coverage::Probes::plan(&source, raw, expansion)?;
     let mut linker = Linker {
         root: workspace.root.to_owned(),
         outputs: workspace.outputs,
         stack: vec![entry.to_owned()],
-        probes: Some(probes),
+        probes: Some(&mut probes),
         coverage_revision: Some(Sha256::new_with_prefix(b"seed")),
         entry_expansion: Some((raw, expansion)),
         ..Linker::default()
     };
-    let (_, wasm) = linker.compile(entry, Some(expansion.text.as_str().into()))?;
+    // Instrument the very module used to plan the probes. Reassembling the
+    // same input here would also repeat constant checks and WAT encoding.
+    let (_, wasm) = linker.link(entry, Some((raw, source)))?;
     check_coverage_revision(
         linker.coverage_revision.map(|hash| hash.finalize().into()),
         revision,
@@ -229,8 +229,8 @@ fn instrument_native(
     validate(&wasm)?;
     Ok(source::coverage::Instrumented {
         wasm,
-        lines,
-        prefix,
+        lines: probes.lines,
+        prefix: probes.prefix,
     })
 }
 
@@ -255,7 +255,7 @@ pub fn mapped(
         locations: Some(Default::default()),
         ..Linker::default()
     };
-    let (_, bytes) = match linker.compile(&entry, Some(expansion.text.as_str().into())) {
+    let (_, bytes) = match linker.compile_entry(&entry, expansion.text.as_str().into()) {
         Err(err) if err.is::<source::Typed>() => {
             // The guest emits its own map in a private custom section.
             let resolved = Workspace {
@@ -504,7 +504,7 @@ fn prepare_snapshot(
     let input = buffer
         .unwrap_or_else(|| raw.as_str().into())
         .expanded(&expansion.text);
-    let seed = match linker.compile(&entry, Some(input)) {
+    let seed = match linker.compile_entry(&entry, input) {
         Err(err) if err.is::<source::Typed>() => None,
         result => {
             let result = result.map_err(|e| expansion.annotate(e));
@@ -550,7 +550,7 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
         entry_expansion: Some((raw, &expansion)),
         ..Default::default()
     };
-    match linker.compile(Path::new(file), Some(input.expanded(text))) {
+    match linker.compile_entry(Path::new(file), input.expanded(text)) {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
@@ -783,7 +783,7 @@ pub(crate) fn selected_library(
         stack: vec![file.to_owned()],
         ..Default::default()
     };
-    let (exports, _) = linker.compile(file, None)?;
+    let (exports, _) = linker.link(file, None)?;
     linker.check_library_effects()?;
     Ok(exports
         .into_iter()
@@ -849,7 +849,7 @@ impl Linker<'_> {
         if !self.libraries.contains_key(&file) {
             ensure!(self.stack.len() < 64, "source import depth exceeds 64");
             self.stack.push(file.clone());
-            let result = self.compile(&file, None);
+            let result = self.link(&file, None);
             let (exports, _) = if self.buffers.is_some() {
                 let name = file.strip_prefix(&self.root)?.display();
                 result.map_err(|error| {
@@ -876,42 +876,48 @@ impl Linker<'_> {
         Ok(target.index)
     }
 
-    fn compile(&mut self, path: &Path, buffer: Option<Input<'_>>) -> Result<(Exports, Vec<u8>)> {
-        let entry = buffer.is_some();
-        let mut parse = || -> Result<_> {
-            if let Some(hash) = &mut self.coverage_revision {
-                revision_field(hash, path.as_os_str().as_encoded_bytes());
-            }
-            if let Some(input) = buffer {
-                if let Some(hash) = &mut self.coverage_revision {
-                    let raw = self.entry_expansion.map_or(input.text(), |(raw, _)| raw);
-                    revision_field(hash, raw.as_bytes());
-                }
-                let source = source::parse_with_location(input, |span| {
-                    display_span(span, self.entry_expansion)
-                })?;
-                return Ok((source, None, None));
-            }
-            let raw = read_input(path, self.buffers, self.outputs)?;
+    fn compile_entry(&mut self, path: &Path, input: Input<'_>) -> Result<(Exports, Vec<u8>)> {
+        let source =
+            source::parse_with_location(input, |span| display_span(span, self.entry_expansion))?;
+        let raw = self.entry_expansion.map_or(input.text(), |(raw, _)| raw);
+        self.link(path, Some((raw, source)))
+    }
+
+    // The entry pairs its original text (for revision checks) with the
+    // assembled module. Dependencies still resolve and read their own inputs.
+    fn link(
+        &mut self,
+        path: &Path,
+        prepared: Option<(&str, source::Source)>,
+    ) -> Result<(Exports, Vec<u8>)> {
+        let entry = prepared.is_some();
+        if let Some(hash) = &mut self.coverage_revision {
+            revision_field(hash, path.as_os_str().as_encoded_bytes());
+        }
+        let (source, original, expansion) = if let Some((raw, source)) = prepared {
             if let Some(hash) = &mut self.coverage_revision {
                 revision_field(hash, raw.as_bytes());
             }
-            let expansion = checked_expansion(&raw)?;
-            let parsed = source::parse_with_location(expansion.text.as_str().into(), |span| {
-                display_span(span, Some((&raw, &expansion)))
-            })?;
-            // Keep the original only if a source map can change positions
-            // or profiling needs to record this module.
-            if self.locations.is_some() || !expansion.origins.is_empty() {
-                Ok((parsed, Some(raw), Some(expansion)))
-            } else {
-                Ok((parsed, None, None))
-            }
-        };
-        let (source, original, expansion) = if entry {
-            parse()?
+            (source, None, None)
         } else {
-            parse().with_context(|| {
+            (|| -> Result<_> {
+                let raw = read_input(path, self.buffers, self.outputs)?;
+                if let Some(hash) = &mut self.coverage_revision {
+                    revision_field(hash, raw.as_bytes());
+                }
+                let expansion = checked_expansion(&raw)?;
+                let parsed = source::parse_with_location(expansion.text.as_str().into(), |span| {
+                    display_span(span, Some((&raw, &expansion)))
+                })?;
+                // Keep the original only if a source map can change positions
+                // or profiling needs to record this module.
+                if self.locations.is_some() || !expansion.origins.is_empty() {
+                    Ok((parsed, Some(raw), Some(expansion)))
+                } else {
+                    Ok((parsed, None, None))
+                }
+            })()
+            .with_context(|| {
                 path.strip_prefix(&self.root)
                     .unwrap_or(path)
                     .display()
