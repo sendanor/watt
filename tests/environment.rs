@@ -6356,3 +6356,128 @@ fn failed_source_passes_do_not_publish_partial_reports_or_edits() {
     );
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn rejected_profile_destinations_preserve_the_disk() {
+    let p = Project::new("profile-paths");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    command(
+        &p,
+        "count",
+        r#"(module (func (export "main") (result i32) i32.const 83))"#,
+    );
+    let ok = shell(
+        &p,
+        &[
+            "profile",
+            "count.wasm",
+            "--no-sampling",
+            "--report",
+            "log.json",
+            "--pprof",
+            "count.pb",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ok).unwrap()["results"],
+        serde_json::json!([83])
+    );
+
+    // The current shell checks suffixes itself. An eight-field request
+    // from an older shell must also preserve the input and existing reports.
+    command(
+        &p,
+        "badprofile",
+        r#"(module
+          (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+          ;; Bytes 0..32 hold argv. Empty options point at the NUL after profile.
+          ;; The report slot aliases count.wasm, which has the wrong suffix.
+          (memory (export "memory") 1)
+          (data (i32.const 0) "\40\00\00\00\47\00\00\00\50\00\00\00\60\00\00\00")
+          (data (i32.const 16) "\65\00\00\00\47\00\00\00\47\00\00\00\50\00\00\00")
+          (data (i32.const 64) "profile\00")
+          (data (i32.const 80) "count.wasm\00")
+          (data (i32.const 96) "main\001\00")
+          (func (export "_start")
+            (drop (call $launch (i32.const 3) (i32.const 8) (i32.const 0)))))"#,
+    );
+    let saved = p.read("dev");
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "badprofile.wasm"], 2);
+    assert!(error.contains("expected JSON report"), "{error}");
+    assert!(!error.contains("command trapped"), "{error}");
+    assert_eq!(p.read("dev"), saved);
+    for (root, output, reason) in [
+        ("..", "count.pb", "path escapes /home"),
+        (
+            ".",
+            "../count.pb",
+            r#"write "../count.pb": path escapes /home"#,
+        ),
+    ] {
+        let error = shell(
+            &p,
+            &[
+                "profile",
+                "count.wasm",
+                "--no-sampling",
+                "--root",
+                root,
+                "--report",
+                "log.json",
+                "--pprof",
+                output,
+            ],
+            2,
+        );
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("command trapped"), "{error}");
+        assert_eq!(p.read("dev"), saved);
+    }
+}
+
+#[test]
+fn benchmark_output_cannot_replace_a_directory() {
+    let p = workspace("bench-dir-output", true);
+    put(
+        &p,
+        "pkg/square.watt",
+        include_str!("../examples/measure/square.watt"),
+    );
+    shell(
+        &p,
+        &[
+            "bench",
+            "pkg/square.watt",
+            "--root",
+            "pkg",
+            "--emit-wasm",
+            "-o",
+            "candidate.wasm",
+        ],
+        0,
+    );
+
+    put(&p, "used.wasm/keep", "preserve");
+    let saved = p.read("dev/files/candidate.wasm");
+    let error = shell(
+        &p,
+        &[
+            "bench",
+            "pkg/square.watt",
+            "--root",
+            "pkg",
+            "--emit-wasm",
+            "-o",
+            "used.wasm",
+        ],
+        2,
+    );
+    assert!(error.contains(r#"write "used.wasm""#), "{error}");
+    assert!(error.contains("conflicting disk path"), "{error}");
+    assert!(!error.contains("command trapped"), "{error}");
+    assert_eq!(p.read("dev/files/used.wasm/keep"), b"preserve");
+    assert_eq!(p.read("dev/files/candidate.wasm"), saved);
+}
