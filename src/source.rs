@@ -883,6 +883,82 @@ fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<us
     Some(token.unwrap_or(field).start)
 }
 
+// Validation reports a resource type at its first binary byte, including
+// when the error is in its maximum. Use the decoded limits so that hex
+// spellings, comments and repeated numbers cannot affect the source lookup.
+fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
+    use wasmparser::TypeRef;
+    let mut operands = field.children.iter().skip(1).skip_while(|c| {
+        c.text.starts_with('$')
+            || matches!(c.head(), "import" | "export")
+            || matches!(c.text, "i32" | "shared")
+    });
+    let index = match ty {
+        TypeRef::Memory(memory) if !memory.memory64 => {
+            // A memory32 holds up to 2^16 standard 64 KiB pages.
+            const MAX_PAGES: u64 = 1 << 16;
+            match memory.maximum {
+                Some(max) if max < memory.initial => 1,
+                _ if memory.initial > MAX_PAGES => 0,
+                Some(max) if max > MAX_PAGES => 1,
+                _ => return field.start,
+            }
+        }
+        TypeRef::Table(table) if !table.table64 => {
+            if table.element_type != wasmparser::RefType::FUNCREF {
+                1 + usize::from(table.maximum.is_some())
+            } else if table.maximum.is_some_and(|max| max < table.initial) {
+                1
+            } else {
+                return field.start;
+            }
+        }
+        _ => return field.start,
+    };
+    operands.nth(index).unwrap_or(field).start
+}
+
+fn import_location(wat: &str, ordinal: usize, ty: wasmparser::TypeRef) -> Option<usize> {
+    // Import indices count all kinds, in the order of the original fields.
+    let root = module(wat).ok()?;
+    let field = root
+        .children
+        .iter()
+        .filter_map(|field| {
+            if field.head() == "import" {
+                field.children.get(3)
+            } else {
+                field
+                    .children
+                    .iter()
+                    .any(|c| c.head() == "import")
+                    .then_some(field)
+            }
+        })
+        .nth(ordinal)?;
+    Some(resource_location(field, ty))
+}
+
+fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
+    wat: &str,
+    kind: &str,
+    section: wasmparser::SectionLimited<'a, T>,
+    offset: usize,
+    ty: impl FnOnce(T) -> wasmparser::TypeRef,
+) -> Option<usize> {
+    let root = module(wat).ok()?;
+    // C0 permits one memory and one table. An excess definition fails at
+    // the section count, before any item. Imports consume a slot as well.
+    if offset < section.original_position() {
+        return Some(root.declaration(kind, &["import"], 1)?.start);
+    }
+    let (ordinal, item) = section_item(section.into_iter_with_offsets(), offset)?;
+    Some(resource_location(
+        root.declaration(kind, &[], ordinal)?,
+        ty(item),
+    ))
+}
+
 fn segment_location(
     wat: &str,
     kind: &str,
@@ -910,11 +986,23 @@ fn segment_location(
 // Decode locations only on errors. Binary section order differs from
 // source order, and the data section follows the function bodies.
 pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
-    use wasmparser::Payload;
+    use wasmparser::{Payload, TypeRef};
     use wast::core::{FuncKind, ModuleField, ModuleKind};
     let mut sections = wasmparser::Parser::new(0).parse_all(wasm);
     for section in sections.by_ref() {
         match section.ok()? {
+            Payload::ImportSection(imports) if imports.range().contains(&offset) => {
+                let (ordinal, import) = section_item(imports.into_iter_with_offsets(), offset)?;
+                return import_location(wat, ordinal, import.ty);
+            }
+            Payload::MemorySection(memories) if memories.range().contains(&offset) => {
+                return defined_resource_location(wat, "memory", memories, offset, TypeRef::Memory);
+            }
+            Payload::TableSection(tables) if tables.range().contains(&offset) => {
+                return defined_resource_location(wat, "table", tables, offset, |t| {
+                    TypeRef::Table(t.ty)
+                });
+            }
             Payload::StartSection { range, .. } if range.contains(&offset) => {
                 return Some(module(wat).ok()?.declaration("start", &[], 0)?.start);
             }

@@ -5427,12 +5427,13 @@
     (global.set $lowering_site (local.get $def))
     (local.set $id (i32.add (local.get $def) (i32.const 32)))
     (call $reject (i32.ge_u (local.get $id) (call $after (local.get $def))) (i32.const 60670))
-    (call $reject (i32.ne (call $initial (local.get $id)) (i32.const 36)) (i32.const 60670))
-    ;; Locate a repeated name at its second identifier, not the module root.
-    (if (call $macro_lookup (local.get $id))
-      (then
-        (global.set $lowering_site (local.get $id))
-        (call $reject (i32.const 1) (i32.const 62970))))
+    ;; Validate at the identifier before a helper replaces its spelling.
+    (global.set $lowering_site (local.get $id))
+    (call $checked_identifier (local.get $id) (i32.const 60670))
+    drop
+    drop
+    (call $reject (call $macro_lookup (local.get $id)) (i32.const 62970))
+    (global.set $lowering_site (local.get $def))
     (call $reject (i32.or (call $child (local.get $def) (i32.const 4220))
         (i32.or (call $child (local.get $def) (i32.const 4230)) (call $child (local.get $def) (i32.const 4290)))) (i32.const 60670))
     (call $reserve_helper (local.get $def)))
