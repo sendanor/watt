@@ -2494,3 +2494,44 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
         assert_eq!(p.read("case.wasm"), previous, "{field}");
     }
 }
+
+#[test]
+fn ordinary_import_path_errors_point_to_the_original_source_declaration() {
+    let p = Project::new("ordinary-import-path");
+    p.put(
+        "api.watt",
+        r#"(module (func (export "tag") (result i32) i32.const 8))"#,
+    );
+    let prefix = "(module\r\n  (macro $bonus (result i32) (i32.const 5))\r\n  (; π 🍐 ;) ";
+    let good = format!(
+        r#"{prefix}(import-source "a\70i.watt" "tag" (func $tag (result i32)))
+  (func (export "price") (result i32) (i32.add (call $tag) ($bonus))))"#
+    );
+    let output = ["build", "price.watt", "--no-cache", "-o", "price.wasm"];
+    p.put("price.watt", &good);
+    p.cli(&output, 0);
+    let original = p.read("price.wasm");
+    assert_eq!(
+        parse(&p.cli(&["query", "price.watt"], 0))["diagnostics"],
+        json!([])
+    );
+
+    // The WAT assembler sees a rewritten import, but users see import-source.
+    let bad = good.replace(r"a\70i.watt", r"\ff.watt");
+    p.put("price.watt", &bad);
+    let error = p.cli(&output, 2);
+    assert_eq!(p.read("price.wasm"), original);
+    let view = parse(&p.cli(&["query", "price.watt"], 0));
+    let issue = &view["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    let start = prefix.len();
+    let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+    assert_eq!(
+        issue["span"],
+        json!({"start": start, "end": start+1, "line": 3, "column": column})
+    );
+    for message in [error.as_str(), issue["message"].as_str().unwrap()] {
+        assert!(message.contains("malformed UTF-8 encoding"), "{message}");
+        assert!(!message.contains("(import "), "{message}");
+    }
+}
