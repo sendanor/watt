@@ -87,6 +87,10 @@ Write `(assert CONDITION)` with a folded expression yielding one plain
 `i32`. A nonzero value passes. At module scope the condition must be
 computable at compile time. Pure numeric expressions also run at compile
 time inside functions. A passing constant assertion emits no instructions.
+Inside a function, place it where a complete instruction can appear.
+For example, `i32.const 17 (assert (i32.const 1))` leaves 17 on the stack.
+The assertion cannot split `i32.const` from its immediate or appear inside
+a parameter, result or local declaration.
 
 ```watt
 (record $Coast (size 512) (field $bores i64 offset=472))

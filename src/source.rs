@@ -478,8 +478,9 @@ fn collect_dependencies<T>(
 // Keep the seed's ordinary Wasm encoding for modules with only constant
 // assertions. The shared guest checks these small, isolated expressions.
 // A dynamic condition uses the guest's function stack and code lowering.
-fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
+fn check_assertions(module: &Form<'_>, wat: &mut [u8]) -> Result<Vec<usize>> {
     let mut assertions = Vec::new();
+    let mut instructions = Vec::new();
     for field in &module.children {
         if field.head() == "assert" {
             assertions.push(field);
@@ -490,7 +491,10 @@ fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
         let mut pending = field.children.iter().rev().collect::<Vec<_>>();
         while let Some(form) = pending.pop() {
             match form.head() {
-                "assert" => assertions.push(form),
+                "assert" => {
+                    assertions.push(form);
+                    instructions.push(form.start);
+                }
                 "test" | "benchmark" => {}
                 _ => pending.extend(form.children.iter().rev()),
             }
@@ -533,10 +537,23 @@ fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
     if plan.contains(&b'D') {
         return Err(anyhow::anyhow!(Typed));
     }
-    Ok(origins
-        .into_iter()
-        .map(|(range, start)| start..start + range.len())
-        .collect())
+    for (range, start) in origins {
+        blank(&mut wat[start..start + range.len()]);
+    }
+    Ok(instructions)
+}
+
+// Erasure alone would accept e.g. i32.const (assert ...) 17. Check the
+// surrounding WAT grammar with one stack-neutral instruction per site.
+// Each blanked assertion has room for (nop) without shifting any bytes.
+// The probe is only parsed, never encoded or used for source mapping.
+fn check_assertion_sites(wat: &str, sites: &[usize]) -> std::result::Result<(), wast::Error> {
+    let mut probe = wat.to_owned();
+    for &start in sites {
+        probe.replace_range(start..start + "(nop)".len(), "(nop)");
+    }
+    let buf = wast::parser::ParseBuffer::new(&probe)?;
+    wast::parser::parse::<wast::Wat>(&buf).map(drop)
 }
 
 // wast 217 parses memarg values with from_str_radix, which rejects WAT's
@@ -620,8 +637,9 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
     }) {
         return Err(anyhow::anyhow!(Typed));
     }
-    let assertions = if source.contains("assert") {
-        check_assertions(&module)?
+    let mut wat = source.as_bytes().to_vec();
+    let assertion_sites = if source.contains("assert") {
+        check_assertions(&module, &mut wat)?
     } else {
         Vec::new()
     };
@@ -632,10 +650,6 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
     let mut type_imports = Vec::new();
     let mut function = 0;
     let positions = Positions::new(source);
-    let mut wat = source.as_bytes().to_vec();
-    for assertion in assertions {
-        blank(&mut wat[assertion]);
-    }
     // Blank extensions in place so WAT diagnostics retain original byte offsets.
     for field in &module.children[1..] {
         match field.head() {
@@ -712,6 +726,11 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
         }
     }
     let wat = String::from_utf8(wat)?;
+    if !assertion_sites.is_empty() {
+        check_assertion_sites(&wat, &assertion_sites)
+            .map_err(|error| render_wast_error(error, source, true))
+            .context("invalid or unsupported WAT")?;
+    }
     let wasm = encode(&wat)
         .map_err(|error| render_wast_error(error, source, normalized))
         .context("invalid or unsupported WAT")?;
