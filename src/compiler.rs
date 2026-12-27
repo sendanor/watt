@@ -581,7 +581,13 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
     // before running the typed compiler.
     let (cases, compiled) = input.with_tree(|input| {
         let (paths, cases) = source::dependency_sites(input, raw, &expansion)?;
-        ensure!(paths.is_empty(), "source imports require a workspace");
+        if let Some((_, start)) = paths.first() {
+            // The editor maps expanded positions back to the original draft.
+            bail!(source::expand::Located(
+                *start,
+                "source imports require a workspace".into()
+            ));
+        }
         Ok((cases, linker.compile_entry(Path::new(file), input)))
     })?;
     match compiled {
