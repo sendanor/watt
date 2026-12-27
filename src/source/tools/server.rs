@@ -3,6 +3,12 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Component, PathBuf};
 
+fn source_character(src: &str, at: usize) -> Span {
+    let start = src.floor_char_boundary(at.min(src.len()));
+    let len = src[start..].chars().next().map_or(0, char::len_utf8);
+    Span::at(src, start, len)
+}
+
 impl Snapshot {
     pub(super) fn compile_error(&mut self, src: &str, error: &anyhow::Error) {
         let message = format!("{error:#}");
@@ -24,12 +30,10 @@ impl Snapshot {
             }
             start = expansion.original(start);
         }
-        let start = src.floor_char_boundary(start.min(src.len()));
-        let len = src[start..].chars().next().map_or(0, char::len_utf8);
         self.diagnostics.push(Diagnostic {
             code: "INVALID_SOURCE".into(),
             message,
-            span: Span::at(src, start, len),
+            span: source_character(src, start),
             file: self.file.clone(),
             related,
         });
@@ -249,9 +253,15 @@ fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
                 value
             })
             .collect::<Vec<_>>(),
-        Err(e) => vec![
-            json!({"code":"INVALID_SOURCE","severity":1,"message":e.to_string(),"range":range(text,&Span::at(text,0,0))}),
-        ],
+        Err(e) => {
+            // A standalone declaration can fail before a snapshot exists.
+            // These offsets refer directly to the open document.
+            let span = e.downcast_ref::<expand::Located>().map_or_else(
+                || Span::at(text, 0, 0),
+                |at| source_character(text, at.0),
+            );
+            vec![json!({"code":"INVALID_SOURCE","severity":1,"message":e.to_string(),"range":range(text,&span)})]
+        }
     };
     json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":diagnostics}})
 }

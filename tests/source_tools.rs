@@ -2181,6 +2181,38 @@ fn duplicates_link_only_selected_pure_source_dependencies() {
 }
 
 #[test]
+fn standalone_suite_names_use_editor_columns_before_analysis() {
+    let p = Project::new("suite-name-location");
+    let prefix = "(; 🐧 ;) (test-suite ";
+    let suite = |name, target| format!("(interface $Api)\r\n{prefix}{name} (target {target}))");
+    let uri = "untitled:api.watt";
+    let results = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":0}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":suite("$\"\\ff\"", "$Api"),"version":1}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":suite("$T", "$api")}]}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":suite("$T", "$\"A\\70i\"")}]}}),
+            json!({"method":"shutdown","id":1}),
+            json!({"method":"exit"}),
+        ],
+    );
+    let start = prefix.encode_utf16().count();
+    for (response, column) in [(1, start), (2, start + "$T ".len())] {
+        let diagnostic = &results[response]["params"]["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE");
+        assert_eq!(
+            diagnostic["range"],
+            json!({
+                "start":{"line":1, "character":column},
+                "end":{"line":1, "character":column + 1}
+            })
+        );
+    }
+    assert_eq!(results[3]["params"]["diagnostics"], json!([]));
+}
+
+#[test]
 fn standalone_member_errors_use_original_bytes_and_editor_columns() {
     let p = Project::new("suite-member-locations");
     let interface = "(interface $Api (func $id (param i32) (result i32))\r\n (; 🐧 ;) ";
