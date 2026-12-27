@@ -21,7 +21,12 @@ An inline case belongs to an exported `(i32) -> i32` function. Give each case a 
 
 When an inline benchmark and its explicit `--target` name the same source file, the native CLI compiles it once. Saving a new version during the run cannot pair the old fixture with the new implementation. Use a separate target file to compare implementations.
 
-The [standalone suite](../examples/measure/square-bench.watt) binds the same cases to an interface. The commands below produce identical harnesses and run one of them against another implementation.
+The [standalone suite](../examples/measure/square-bench.watt) binds the same cases to an interface.
+Use only parameters and results in a benchmark interface. The harness
+cannot enforce a contract on the target. Put contract checks on the
+implementation or in a separate [test suite](contracts.md).
+
+The commands below produce identical harnesses and run one of them against another implementation.
 
 ```sh
 watt=target/debug/watt
@@ -48,6 +53,9 @@ bench square.watt --suite square-bench.watt --emit-wasm -o selected.wasm
 
 All three harnesses have identical bytes. The first uses the entry module's own declarations. The second uses a standalone interface and suite. With `--suite`, the compiler reads only the separate specification and protects both input paths. Inside an implementation, imported libraries keep their own cases. Names must be unique within a module, use 1 to 128 UTF-8 bytes and contain no control characters. Up to 32 cases fit in one harness.
 
+For both compilers, place inline benchmarks after the function's inline exports
+and complete signature, as in [square.watt](../examples/measure/square.watt).
+Tests, benchmarks and locals can appear in any order before the first instruction.
 Extraction checks the declarations without running the workload. To run it in either shell, stay in the example directory and try these commands.
 
 ```sh

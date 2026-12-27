@@ -3582,3 +3582,232 @@ fn profile_keeps_the_root_used_to_open_the_source() {
     }
     assert_eq!(p.read("trace.pb"), profile);
 }
+
+#[test]
+fn constant_assertions_must_occupy_instruction_positions() {
+    let p = Project::new("assert-instruction-positions");
+    // All these bodies become valid WAT if the assertion is erased first.
+    // In particular, a folded operand sequence can include a void instruction,
+    // but an immediate and the instruction expecting it cannot be separated.
+    let valid = [
+        ("raw.wat", "(result i32) i32.const 17"),
+        ("body.watt", "(result i32) @ i32.const 17"),
+        (
+            "block.watt",
+            "(result i32) (block (result i32) @ (i32.const 17))",
+        ),
+        (
+            "folded.watt",
+            "(result i32) (i32.add (i32.const 8) @ (i32.const 9))",
+        ),
+        (
+            "stack.watt",
+            "(result i32) i32.const 8 @ i32.const 9 i32.add",
+        ),
+    ];
+    let invalid = [
+        ("result.watt", "(result @ i32) i32.const 17"),
+        ("param.watt", "(param i32 @ i32) (result i32) i32.const 17"),
+        ("local.watt", "(result i32) (local i32 @ i32) i32.const 17"),
+        // A mistaken write must be distinguishable from the valid result 17.
+        ("literal.watt", "(result i32) i32.const @ 23"),
+        ("list.watt", "(result i32) (i32.const @ 17)"),
+        (
+            "name.watt",
+            "(param $amount i32) (result i32) local.get @ $amount",
+        ),
+        ("call.watt", "(result i32) call @ $helper"),
+        ("late.watt", "(result i32) @ (local $v i32) i32.const 17"),
+    ];
+    let mut args = vec!["lint", "--batch", "--strict", "--json", "--"];
+    for (name, body) in valid.into_iter().chain(invalid) {
+        let body = body.replace('@', "(assert (i32.const 1))");
+        let text = format!(
+            "(module\r\n  ;; café 🍀\r\n  (func $helper (result i32) i32.const 17)\r\n\
+             (func $probe (export \"probe\") {body}))\r\n"
+        );
+        p.put(name, &text);
+        args.push(name);
+    }
+    let report = p.cli(&args, 1);
+    let mut rows = report.lines();
+    for (name, _) in valid.into_iter().chain(invalid) {
+        let row: serde_json::Value = serde_json::from_str(rows.next().unwrap()).unwrap();
+        assert_eq!(row["file"], name);
+        let diagnostics = row["diagnostics"].as_array().unwrap();
+        if valid.iter().any(|(file, _)| *file == name) {
+            assert!(diagnostics.is_empty(), "{row}");
+        } else {
+            assert_eq!(diagnostics.len(), 1, "{row}");
+            assert_eq!(diagnostics[0]["code"], "INVALID_SOURCE", "{row}");
+            assert_eq!(diagnostics[0]["span"]["line"], 4, "{row}");
+        }
+    }
+    assert!(rows.next().is_none());
+
+    let build = |file, code| p.cli(&["build", file, "--no-cache", "-o", "out.wasm"], code);
+    build("raw.wat", 0);
+    let reference = p.read("out.wasm");
+    build("body.watt", 0);
+    assert_eq!(p.read("out.wasm"), reference);
+    build("literal.watt", 2);
+    assert_eq!(p.read("out.wasm"), reference);
+}
+
+#[test]
+fn contract_annotations_cannot_split_a_flat_instruction() {
+    let p = Project::new("contract-declaration-prefix");
+    let write = |body: &str| {
+        p.put(
+            "id.watt",
+            &format!(
+                "(module (func (export \"id\") (param $v i32) (result i32)\r\n\
+                 (test (args 5) (expect 5))\r\n(; π ;) {body}))"
+            ),
+        );
+    };
+    let emit = ["test", "id.watt", "--emit-wasm", "-o", "tests.wasm"];
+    for clause in [
+        "(effects)",
+        "(requires (i32.gt_s (local.get $v) (i32.const 0)))",
+        "(ensures (i32.eq (local.get $result) (local.get $v)))",
+        "(property $id (seed 11) (cases 1) (range 1 1) (oracle (local.get $v)))",
+    ] {
+        write(&format!("{clause} local.get $v"));
+        p.cli(&emit, 0);
+        let suite = p.read("tests.wasm");
+        for invalid in [
+            format!("local.get {clause} $v"),
+            format!("(local.get $v) {clause}"),
+        ] {
+            write(&invalid);
+            p.cli(&emit, 2);
+            assert_eq!(p.read("tests.wasm"), suite);
+            let view: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "id.watt"], 0)).unwrap();
+            let diagnostic = &view["diagnostics"][0];
+            assert_eq!(diagnostic["code"], "INVALID_SOURCE", "{view}");
+            assert_eq!(diagnostic["span"]["line"], 3, "{view}");
+        }
+    }
+}
+
+#[test]
+fn inline_tests_and_benchmarks_must_precede_instructions() {
+    let p = Project::new("declaration-prefix");
+    let example = include_str!("../examples/measure/square.watt");
+    let folded = "(i32.mul (local.get $x) (local.get $x))";
+    let flat = "local.get $x local.get $x i32.mul";
+    let file = "square.watt";
+    let output = "cases.wasm";
+    for (command, prefix) in [("test", "(test "), ("bench", "(benchmark \"small\"")] {
+        let emit = [command, file, "--emit-wasm", "-o", output];
+        p.put(file, example);
+        p.cli(&emit, 0);
+        let reference = p.read(output);
+        let (header, end) = example.split_once(folded).unwrap();
+        p.put(file, &format!("{header}{flat}{end}"));
+        p.cli(&emit, 0);
+        assert_eq!(p.read(output), reference);
+
+        // Move only the declaration. Blind erasure used to recover the
+        // working multiplication and even produce a passing test result.
+        let case = header
+            .lines()
+            .map(str::trim)
+            .find(|s| s.starts_with(prefix))
+            .unwrap();
+        let header = header.replacen(case, "", 1);
+        for body in [
+            format!("{folded} {case}"),
+            format!("local.get {case} $x local.get $x i32.mul"),
+            format!("local.get $x {case} local.get $x i32.mul"),
+        ] {
+            p.put(file, &format!("{header}{body}{end}"));
+            p.put(output, "previous");
+            p.cli(&emit, 2);
+            assert_eq!(p.read(output), b"previous", "{body}");
+            if command == "test" {
+                p.cli(&["test", file, "--no-cache"], 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn suite_identifiers_locate_the_invalid_name_or_target() {
+    let p = Project::new("suite-name-location");
+    let good = ";; 🌍\r\n(interface $Api)\r\n(test-suite $Run (target $\"A\\70i\"))";
+    p.put("api.watt", good);
+    p.cli(&["check", "api.watt"], 0);
+    for (from, to, at) in [
+        ("$Api", "$", "$"),
+        ("$Run", "$\"\"", "$\"\""),
+        ("$Run", "$\"\\ff\"", "$\"\\ff\""),
+        ("$\"A\\70i\"", "$api", "(target"),
+        ("$\"A\\70i\"", "$", "(target"),
+    ] {
+        let text = good.replace(from, to);
+        let before = &text[..text.find(at).unwrap()];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+        p.put("api.watt", &text);
+        for command in ["check", "query", "review"] {
+            let error = p.cli(&[command, "api.watt"], 2);
+            assert!(error.contains(&format!("{line}:{column}:")), "{error}");
+        }
+    }
+}
+
+#[test]
+fn unknown_suite_members_cannot_add_a_verdict_line() {
+    let p = Project::new("suite-member-lines");
+    let source = "(interface $Api (func $read (result i32)))\r\n\
+                  (test-suite $Checks (target $Api)\r\n  (test $read (args) (expect 7)))";
+    let emit = ["test", "checks.watt", "--emit-wasm", "-o", "suite.wasm"];
+    p.put("checks.watt", source);
+    p.cli(&emit, 0);
+    let saved = p.read("suite.wasm");
+    for (name, shown) in [
+        ("$other", "other"),
+        (
+            r#"$"other\0aPASS forged (1)\0d\u{2028}Å""#,
+            r"other\nPASS forged (1)\r\u{2028}Å",
+        ),
+    ] {
+        p.put(
+            "checks.watt",
+            &source.replace("test $read", &format!("test {name}")),
+        );
+        for args in [&["check", "checks.watt"][..], &emit[..]] {
+            let error = p.cli(args, 2);
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!("error: 3:3: unknown interface member {shown}")
+            );
+            assert!(
+                !error.lines().any(|line| line.starts_with("PASS ")),
+                "{error}"
+            );
+        }
+        assert_eq!(p.read("suite.wasm"), saved);
+
+        // A successful binding followed by an invalid expectation
+        // includes the decoded name in a different error context.
+        let bound = source.replace("$read", name);
+        p.put("checks.watt", &bound);
+        p.cli(&["check", "checks.watt"], 0);
+        p.put("checks.watt", &bound.replace("expect 7", "expect 7.5"));
+        let error = p.cli(&emit, 2);
+        assert!(
+            error.contains(&format!("invalid standalone test for ${shown}:")),
+            "{error}"
+        );
+        assert!(error.contains("invalid expectation"), "{error}");
+        assert!(
+            !error.lines().any(|line| line.starts_with("PASS ")),
+            "{error}"
+        );
+        assert_eq!(p.read("suite.wasm"), saved);
+    }
+}

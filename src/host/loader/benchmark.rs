@@ -4,6 +4,25 @@ use super::{compile_under, resolve, save_output, Disk, Mount, Rejection};
 use anyhow::{bail, ensure, Context, Result};
 use std::time::Instant;
 
+// A bad root is an input error, even for an already assembled workload.
+// Only source files are confined by the prefix. Keep real execution traps
+// distinct from directory lookup failures.
+fn measurement_prefix(mount: &Mount, root: &str) -> Result<String> {
+    if root.is_empty() {
+        return Ok(String::new());
+    }
+    let mut folder =
+        resolve(&mount.disk, &mount.cwd, root).map_err(|error| Rejection(error.to_string()))?;
+    ensure!(
+        mount.disk.is_dir(&folder),
+        Rejection("directory not found".into())
+    );
+    if !folder.is_empty() {
+        folder.push('/');
+    }
+    Ok(folder)
+}
+
 fn artifact(
     disk: &Disk,
     compiler: &str,
@@ -48,17 +67,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
         bail!("invalid measurement request")
     };
     let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
-    let prefix = if root.is_empty() {
-        String::new()
-    } else {
-        local(root)?
-    };
-    ensure!(mount.disk.is_dir(&prefix), "directory not found");
-    let prefix = if prefix.is_empty() {
-        prefix
-    } else {
-        format!("{prefix}/")
-    };
+    let prefix = measurement_prefix(mount, root)?;
     let json_path = |path: &str| -> Result<String> {
         let path = local(path)?;
         ensure!(path.ends_with(".json"), "expected JSON report");
@@ -101,7 +110,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
             );
             ensure!(
                 name.ends_with(".wasm") || name.starts_with(&prefix),
-                "source outside benchmark root"
+                Rejection("source outside benchmark root".into())
             );
             Ok(name)
         };
@@ -208,19 +217,11 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         file.ends_with(".watt") || file.ends_with(".wat") || file.ends_with(".wasm"),
         "expected source or Wasm"
     );
-    let folder = if root.is_empty() {
-        String::new()
-    } else {
-        local(root)?
-    };
-    ensure!(mount.disk.is_dir(&folder), "directory not found");
-    let prefix = if folder.is_empty() || file.ends_with(".wasm") {
-        String::new()
-    } else {
-        let prefix = format!("{folder}/");
-        ensure!(file.starts_with(&prefix), "source outside profile root");
-        prefix
-    };
+    let prefix = measurement_prefix(mount, root)?;
+    ensure!(
+        file.ends_with(".wasm") || file.starts_with(&prefix),
+        Rejection("source outside profile root".into())
+    );
     let mapped = !file.ends_with(".wasm") && args.len() >= 9;
     let bytes = if mapped {
         let out = if compiler == "work.wasm" {

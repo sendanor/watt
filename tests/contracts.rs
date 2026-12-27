@@ -112,6 +112,46 @@ fn exact_coverage_thresholds_and_mixed_suites() {
 }
 
 #[test]
+fn coverage_uses_only_the_instructions_left_by_constant_checks() {
+    let p = Project::new("assert-coverage");
+    let raw = ";; @coverage lines >= 100%\r\n\
+               (module\r\n\
+                 (func $five (result i32) i32.const 5)\r\n\
+                 (func $unused (result i32) i32.const 6)\r\n\
+                 (func (export \"probe\") (result i32) (test (args) (expect 5))\r\n\
+                   (assert (i32.const 1))\r\n\
+                   call $five))";
+    let args = [
+        "test",
+        "probe.watt",
+        "--no-cache",
+        "--coverage",
+        "--report",
+        "run.json",
+    ];
+    let check = |text: &str| {
+        p.put("probe.watt", text);
+        let output = p.cli(&args, 1);
+        assert!(
+            output.contains("FAIL coverage 2/3 lines, missing [4]"),
+            "{output}"
+        );
+        let data = report(&p, "run.json");
+        (
+            output,
+            data["implementation_sha256"].clone(),
+            data["suite_sha256"].clone(),
+        )
+    };
+    let bare = raw.replace("(assert (i32.const 1))", "");
+    assert_eq!(check(&bare), check(raw));
+    let before = p.read("run.json");
+    p.put("probe.watt", &raw.replace("i32.const 1", "i32.const 0"));
+    assert!(p.cli(&args, 2).contains("ASSERT_FALSE"));
+    assert_eq!(p.read("run.json"), before);
+}
+
+#[test]
 fn probes_preserve_globals_and_count_unreached_functions_once() {
     let p = Project::new("probes");
     p.put(

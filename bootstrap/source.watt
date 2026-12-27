@@ -2351,6 +2351,10 @@
     (if (i32.eq (call $next (local.get $p)) (call $after (local.get $p))) (then (return (i32.const 0))))
     (call $is (call $next (local.get $p)) (local.get $head)))
 
+  ;; Scalar types can also occur in unnamed parameter and local groups.
+  (func $scalar_declaration (param $p i32) (result i32)
+    (i32.or (call $form (local.get $p) (i32.const 5120)) (call $form (local.get $p) (i32.const 5130))))
+
   ;; Walk every group in the effective signature. A type use supplies
   ;; types only. It never gives local names to the using function.
   (func $types (param $f i32) (param $key i32) (param $canonical i32) (local $sig i32) (local $p i32)
@@ -3380,12 +3384,21 @@
       (then (if (i32.eq (call $initial (local.get $id)) (i32.const 36)) (then (return (local.get $id))))))
     i32.const 0)
 
+  ;; Check the decoded name, but keep the token for binding and hashing.
+  (func $review_name (param $form i32) (result i32) (local $id i32)
+    (local.set $id (call $identifier (local.get $form)))
+    (call $reject (i32.eqz (local.get $id)) (i32.const 57260))
+    (call $checked_identifier (local.get $id) (i32.const 57260))
+    drop
+    drop
+    local.get $id)
+
   ;; A standalone suite must name its interface in the first declaration.
   (func $review_suite (local $s i32) (local $t i32) (local $id i32)
     (local.set $s (call $after (global.get $output)))
     (if (i32.eq (local.get $s) (global.get $free)) (then (return)))
-    (local.set $id (call $identifier (global.get $output)))
-    (call $reject (i32.or (i32.eqz (local.get $id)) (i32.eqz (call $identifier (local.get $s)))) (i32.const 57260))
+    (local.set $id (call $review_name (global.get $output)))
+    (drop (call $review_name (local.get $s)))
     (local.set $t (i32.add (local.get $s) (i32.const 48)))
     (call $reject (i32.ge_u (local.get $t) (call $after (local.get $s))) (i32.const 57260))
     (call $reject (i32.eqz (call $form (local.get $t) (i32.const 57120))) (i32.const 57260))
@@ -3750,8 +3763,7 @@
               (br_if $skip (i32.eqz (call $copy_same_identifier (local.get $name) (i32.add (local.get $p) (i32.const 32))))))
             (else
               (br_if $skip (i32.eqz (call $same_name (local.get $name) (i32.add (local.get $p) (i32.const 32)))))
-              (br_if $skip (i32.eqz (i32.or (call $form (local.get $p) (i32.const 5120))
-                    (call $form (local.get $p) (i32.const 5130)))))))
+              (br_if $skip (i32.eqz (call $scalar_declaration (local.get $p))))))
           (if (local.get $found) (then (return (i32.const 0))))
           (local.set $found (local.get $p)))
         (local.set $p (i32.load offset=4 (local.get $p)))
@@ -3836,8 +3848,7 @@
           (local.set $slot (global.get $copy_memories))
           (global.set $copy_memories (i32.add (local.get $slot) (i32.const 1)))
           (br $record)))
-      (if (i32.eqz (i32.or (call $form (local.get $p) (i32.const 5120))
-            (call $form (local.get $p) (i32.const 5130)))) (then (return)))
+      (if (i32.eqz (call $scalar_declaration (local.get $p))) (then (return)))
       (if (i32.ne (i32.add (local.get $name) (i32.const 32)) (call $after (local.get $p))) (then (return)))
       (local.set $bindings (i32.const 0))
       (local.set $slot (call $copy_origin (call $next (local.get $name))))
@@ -5241,21 +5252,21 @@
     (global.set $aliases_tail (i32.const 0)))
 
   ;; Borrow the decoded identifier until the next use of the names arena.
-  (func $doc_identifier (param $id i32) (result i32 i32)
+  (func $checked_identifier (param $id i32) (param $error i32) (result i32 i32)
     (local $saved i32) (local $p i32) (local $n i32)
     (local.set $saved (global.get $cursor))
     (call $identifier_bytes (local.get $id) (global.get $names))
     local.set $n
     local.set $p
     (global.set $cursor (local.get $saved))
-    (call $reject (i32.eqz (local.get $n)) (i32.const 4500))
+    (call $reject (i32.eqz (local.get $n)) (local.get $error))
     local.get $p
     local.get $n)
 
   ;; The display name of an anonymous function is already decoded.
   (func $doc_name (param $s i32) (result i32 i32) (local $id i32)
     (if (local.tee $id (call $identifier (i32.load offset=12 (local.get $s))))
-      (then (return (call $doc_identifier (local.get $id)))))
+      (then (return (call $checked_identifier (local.get $id) (i32.const 4500)))))
     (i32.load (local.get $s)) (i32.load offset=4 (local.get $s)))
 
   ;; @returns {i32} First declaration record in the bounded JSON arena.
@@ -5304,7 +5315,7 @@
   ;; resolve to one slot, including aliases in the external conflict fixture.
   (func $doc_bind (param $entry i32) (param $stub i32)
     (local $id i32) (local $size i32) (local $actual i32) (local $first i32) (local $p i32) (local $limit i32)
-    (call $doc_identifier (call $doc_module (local.get $stub)))
+    (call $checked_identifier (call $doc_module (local.get $stub)) (i32.const 4500))
     local.set $size
     local.set $id
     (call $raw (local.get $id) (local.get $size))
@@ -5312,7 +5323,7 @@
     (local.set $limit (global.get $write_at))
     (if (global.get $external) (then (call $save_external)))
     (call $reset_doc_index)
-    (call $doc_identifier (call $doc_module (local.get $entry)))
+    (call $checked_identifier (call $doc_module (local.get $entry)) (i32.const 4500))
     local.set $actual
     local.set $id
     (call $reject (i32.ne (local.get $actual) (local.get $size)) (i32.const 60020))
@@ -5707,27 +5718,118 @@
   (data (i32.const 61922) " (result i32) (local $acc i32)\00")
   (data (i32.const 61953) " (local.get $acc))\00")
 
+  (data (i32.const 61974) "acc\00index\00x\00")
+  (data (i32.const 61986) "record\00")
+
+  ;; The compiler resolves every name registered by $semantics before
+  ;; interpreting an identifier as the name of a local.
+  (func $semantic_declaration (param $field i32) (result i32)
+    (if (call $scalar_declaration (local.get $field)) (then (return (i32.const 1))))
+    (i32.or (i32.or (call $form (local.get $field) (i32.const 61986))
+        (call $form (local.get $field) (i32.const 4920)))
+      (i32.or (call $form (local.get $field) (i32.const 4210))
+        (call $form (local.get $field) (i32.const 4970)))))
+
+  ;; After prefix removal, match just the local names emitted for this
+  ;; pipeline. Staged indices are canonical decimal numbers from 0 to 63.
+  (func $pipeline_local (param $p i32) (param $endp i32) (param $count i32) (result i32)
+    (local $first i32)
+    (if (call $matches (local.get $p) (local.get $endp) (i32.const 61974)) (then (return (i32.const 1))))
+    (if (i32.eqz (global.get $staged))
+      (then (return (i32.or (call $matches (local.get $p) (local.get $endp) (i32.const 61978))
+            (call $matches (local.get $p) (local.get $endp) (i32.const 61984))))))
+    (if (i32.gt_u (i32.sub (i32.sub (local.get $endp) (local.get $p)) (i32.const 2)) (i32.const 1))
+      (then (return (i32.const 0))))
+    (local.set $first (i32.load8_u (local.get $p)))
+    (if (i32.and (i32.ne (local.get $first) (i32.const 107)) (i32.ne (local.get $first) (i32.const 118)))
+      (then (return (i32.const 0))))
+    (local.set $p (i32.add (local.get $p) (i32.const 1)))
+    (if (i32.and (i32.eq (i32.load8_u (local.get $p)) (i32.const 48))
+        (i32.ne (i32.add (local.get $p) (i32.const 1)) (local.get $endp)))
+      (then (return (i32.const 0))))
+    (i64.lt_u (call $unsigned (local.get $p) (local.get $endp)) (i64.extend_i32_u (local.get $count))))
+
+  (global $pipe_marks i32 (i32.const 11730944))
+  (global $pipe_padding (mut i32) (i32.const 0))
+
+  ;; A leading type name in a local group denotes an unnamed type use.
+  ;; The pipeline traversal stack is empty during emission. Reuse its
+  ;; 4096 bytes to mark occupied underscore counts, then hold the prefix.
+  ;; Occupying all counts would take over 8 MiB of underscores alone.
+  (func $pipeline_prefix (param $count i32)
+    (local $field i32) (local $id i32) (local $p i32) (local $n i32) (local $skip i32)
+    (memory.fill (global.get $pipe_marks) (i32.const 0) (i32.const 4096))
+    (local.set $field (call $next (global.get $output)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $field) (global.get $free)))
+        (block $next_field
+          (br_if $next_field (i32.eqz (call $semantic_declaration (local.get $field))))
+          (br_if $next_field (i32.eqz (local.tee $id (call $identifier (local.get $field)))))
+          (call $checked_identifier (local.get $id) (i32.const 60750))
+          local.set $n
+          local.set $p
+          (local.set $skip (i32.const 0))
+          (loop $underscores
+            (br_if $next_field (i32.ge_u (local.get $skip) (local.get $n)))
+            (br_if $next_field (i32.ge_u (local.get $skip) (i32.const 4096)))
+            (if (i32.eq (i32.load8_u (i32.add (local.get $p) (local.get $skip))) (i32.const 95))
+              (then
+                (local.set $skip (i32.add (local.get $skip) (i32.const 1)))
+                (br $underscores))))
+          (if (call $pipeline_local (i32.add (local.get $p) (local.get $skip))
+              (i32.add (local.get $p) (local.get $n)) (local.get $count))
+            (then (i32.store8 (i32.add (global.get $pipe_marks) (local.get $skip)) (i32.const 1)))))
+        (local.set $field (call $after (local.get $field)))
+        (br $more)))
+    (local.set $n (i32.const 0))
+    (loop $free_prefix
+      (if (i32.load8_u (i32.add (global.get $pipe_marks) (local.get $n)))
+        (then
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br $free_prefix))))
+    (memory.fill (global.get $pipe_marks) (i32.const 95) (local.get $n))
+    (global.set $pipe_padding (local.get $n)))
+
+  ;; Only constant fragments contain generated bindings. Copy user stage
+  ;; names separately, including any dollar signs inside quoted names.
+  (func $pipe_text (param $start i32) (local $p i32) (local $c i32)
+    (if (global.get $pipe_padding)
+      (then
+        (local.set $p (local.get $start))
+        (loop $more
+          (if (local.tee $c (i32.load8_u (local.get $p)))
+            (then
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (if (i32.eq (local.get $c) (i32.const 36))
+                (then
+                  (call $raw (local.get $start) (i32.sub (local.get $p) (local.get $start)))
+                  (call $raw (global.get $pipe_marks) (global.get $pipe_padding))
+                  (local.set $start (local.get $p))))
+              (br $more))))))
+    (call $put (local.get $start)))
+
   ;; Select a single input per loop iteration. Only the accumulator,
   ;; index and current value survive between fused iterations.
   (func $fused_body (param $first i32) (param $n i32) (param $keep i32)
     (param $transform i32) (param $sum i32) (local $i i32)
-    (call $put (i32.const 61400))
+    (call $pipe_text (i32.const 61400))
     (local.set $i (i32.const 0))
     (loop $more
-      (call $put (i32.const 61449))
+      (call $pipe_text (i32.const 61449))
       (call $number (local.get $i))
-      (call $put (i32.const 61492))
+      (call $pipe_text (i32.const 61492))
       (call $pipe_value (i32.add (local.get $first) (i32.shl (local.get $i) (i32.const 4))))
       (call $put (i32.const 61527))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $i) (local.get $n))))
     (call $put (i32.const 61533))
     (call $raw (i32.load (local.get $keep)) (call $width (local.get $keep)))
-    (call $put (i32.const 61544))
+    (call $pipe_text (i32.const 61544))
     (call $raw (i32.load (local.get $sum)) (call $width (local.get $sum)))
-    (call $put (i32.const 61590))
+    (call $pipe_text (i32.const 61590))
     (call $raw (i32.load (local.get $transform)) (call $width (local.get $transform)))
-    (call $put (i32.const 61615))
+    (call $pipe_text (i32.const 61615))
     (call $number (local.get $n))
     (call $put (i32.const 61734)))
 
@@ -5737,16 +5839,16 @@
     (param $transform i32) (param $sum i32) (local $i i32)
     (local.set $i (i32.const 0))
     (loop $more
-      (call $put (i32.const 61739))
+      (call $pipe_text (i32.const 61739))
       (call $number (local.get $i))
-      (call $put (i32.const 61750))
+      (call $pipe_text (i32.const 61750))
       (call $number (local.get $i))
       (call $put (i32.const 61766))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $i) (local.get $n))))
     (local.set $i (i32.const 0))
     (loop $more
-      (call $put (i32.const 61772))
+      (call $pipe_text (i32.const 61772))
       (call $number (local.get $i))
       (call $put (i32.const 61787))
       (call $raw (i32.load (local.get $keep)) (call $width (local.get $keep)))
@@ -5757,9 +5859,9 @@
       (br_if $more (i32.lt_u (local.get $i) (local.get $n))))
     (local.set $i (i32.const 0))
     (loop $more
-      (call $put (i32.const 61812))
+      (call $pipe_text (i32.const 61812))
       (call $number (local.get $i))
-      (call $put (i32.const 61831))
+      (call $pipe_text (i32.const 61831))
       (call $number (local.get $i))
       (call $put (i32.const 61787))
       (call $raw (i32.load (local.get $transform)) (call $width (local.get $transform)))
@@ -5770,11 +5872,11 @@
       (br_if $more (i32.lt_u (local.get $i) (local.get $n))))
     (local.set $i (i32.const 0))
     (loop $more
-      (call $put (i32.const 61812))
+      (call $pipe_text (i32.const 61812))
       (call $number (local.get $i))
-      (call $put (i32.const 61859))
+      (call $pipe_text (i32.const 61859))
       (call $raw (i32.load (local.get $sum)) (call $width (local.get $sum)))
-      (call $put (i32.const 61890))
+      (call $pipe_text (i32.const 61890))
       (call $number (local.get $i))
       (call $put (i32.const 61853))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
@@ -5798,11 +5900,12 @@
     (local.set $stage (call $after (local.get $stage)))
     (local.set $sum (call $stage_id (local.get $stage) (i32.const 61040) (i32.const 2)))
     (call $reject (i32.ne (call $after (local.get $stage)) (call $after (local.get $def))) (i32.const 60750))
-    (call $put (i32.const 61922))
+    (call $pipeline_prefix (local.get $n))
+    (call $pipe_text (i32.const 61922))
     (if (global.get $staged)
       (then (call $staged_body (local.get $first) (local.get $n) (local.get $keep) (local.get $transform) (local.get $sum)))
       (else (call $fused_body (local.get $first) (local.get $n) (local.get $keep) (local.get $transform) (local.get $sum))))
-    (call $put (i32.const 61953))
+    (call $pipe_text (i32.const 61953))
     (global.set $pipeline_site (i32.const 0)))
 
   ;; The native traversal visits the last function and its last child

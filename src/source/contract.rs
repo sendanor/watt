@@ -246,8 +246,7 @@ pub(super) fn parse(
     display: impl Fn(&Span) -> Span,
 ) -> Result<Option<Rule>> {
     let mut annotations = func
-        .children
-        .iter()
+        .function_header()
         .filter(|n| annotation(n.head()))
         .peekable();
     let Some(first) = annotations.peek() else {

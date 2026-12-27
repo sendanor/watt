@@ -65,6 +65,18 @@ impl<'a> Form<'a> {
         self.children.first().map_or("", |n| n.text)
     }
 
+    // The WAT encoder expands inline declarations in module field order.
+    // Only descend into their actual owners. An annotation may contain
+    // similar-looking lists that never receive a binary index.
+    fn declaration(&self, name: &str, owners: &[&str], ordinal: usize) -> Option<&Self> {
+        self.children
+            .iter()
+            .filter(|field| field.head() == name || owners.contains(&field.head()))
+            .flat_map(|field| std::iter::once(field).chain(&field.children))
+            .filter(|form| form.head() == name)
+            .nth(ordinal)
+    }
+
     // Both forms own a body in the source. Only an ordinary function takes
     // a function index here. Templates are instantiated by the typed compiler.
     fn function_body(&self) -> Option<&Self> {
@@ -113,6 +125,15 @@ impl<'a> Form<'a> {
                     .and_then(|template| identifier_key(template.text))
                     .is_some_and(|template| templates.contains(&template))
         })
+    }
+
+    // Keep this set in sync with $semantics in the guest compiler. Every
+    // registered name affects how the first item of a local group is read.
+    fn semantic_declaration(&self) -> bool {
+        matches!(
+            self.head(),
+            "alias" | "distinct" | "interface" | "record" | "generic" | "specialize"
+        )
     }
 
     fn span(&self, source: &str) -> Span {
@@ -205,17 +226,29 @@ impl<'a> Form<'a> {
     }
 
     fn import_path(&self, display: impl Fn(usize) -> Span) -> Result<String> {
+        self.import_component(1, "path", display)
+    }
+
+    fn import_component(
+        &self,
+        index: usize,
+        part: &str,
+        display: impl Fn(usize) -> Span,
+    ) -> Result<String> {
         // The string parser sees just one token. Its offsets must not
         // be interpreted as positions in the containing document.
         let invalid = |reason: &str| {
             expand::Located(self.start, format!("{}: {reason}", display(self.start)))
         };
-        let path = self
+        let token = self
             .children
-            .get(1)
-            .ok_or_else(|| invalid("missing import path"))?;
-        Ok(path.string().map_err(|error| {
-            invalid(&format!("invalid import-source path: {}", error.message()))
+            .get(index)
+            .ok_or_else(|| invalid(&format!("missing import {part}")))?;
+        Ok(token.string().map_err(|error| {
+            invalid(&format!(
+                "invalid import-source {part}: {}",
+                error.message()
+            ))
         })?)
     }
 
@@ -392,6 +425,53 @@ fn module(source: &str) -> Result<Form<'_>> {
     tree(source, &lex(source)?, "module")
 }
 
+// An editor already has a full syntax tree. Borrow it only for this check
+// and only while every byte, including leading trivia, is unchanged. The
+// standalone suite parser and syntax-only requests do not supply a module.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    text: &'a str,
+    root: Option<&'a Form<'a>>,
+}
+
+impl<'a> From<&'a str> for Input<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, root: None }
+    }
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn text(self) -> &'a str {
+        self.text
+    }
+
+    pub(crate) fn expanded(self, text: &'a str) -> Self {
+        Self {
+            text,
+            root: self.root.filter(|_| text == self.text),
+        }
+    }
+
+    // Keep an entry tree alive through frontend selection. Callers may
+    // inspect it again in the callback, but cannot retain it for another
+    // revision or hold it during execution of the guest compiler.
+    pub(crate) fn with_tree<T>(self, read: impl FnOnce(Input<'_>) -> Result<T>) -> Result<T> {
+        self.with_module(|root| {
+            read(Input {
+                text: self.text,
+                root: Some(root),
+            })
+        })
+    }
+
+    fn with_module<T>(self, read: impl FnOnce(&Form<'_>) -> Result<T>) -> Result<T> {
+        match self.root {
+            Some(root) => read(root),
+            None => read(&module(self.text)?),
+        }
+    }
+}
+
 fn tree<'a>(source: &'a str, tokens: &[Token], head: &str) -> Result<Form<'a>> {
     single_form::<true>(source, tokens, head)
 }
@@ -429,28 +509,35 @@ impl fmt::Display for Typed {
 }
 
 pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
-    collect_dependencies(source, |path, _| path, |at| Span::at(source, at, 1))
-}
-
-pub(crate) fn dependency_sites(
-    raw: &str,
-    expanded: &expand::Expansion,
-) -> Result<(Vec<(String, usize)>, bool)> {
     collect_dependencies(
-        &expanded.text,
-        |path, start| (path, start),
-        |at| Span::at(raw, expanded.original(at), 1),
+        &module(source)?,
+        |path, _| path,
+        |at| Span::at(source, at, 1),
     )
 }
 
+pub(crate) fn dependency_sites(
+    input: Input<'_>,
+    raw: &str,
+    expanded: &expand::Expansion,
+) -> Result<(Vec<(String, usize)>, bool)> {
+    debug_assert_eq!(input.text(), expanded.text);
+    input.with_module(|root| {
+        collect_dependencies(
+            root,
+            |path, start| (path, start),
+            |at| Span::at(raw, expanded.original(at), 1),
+        )
+    })
+}
+
 fn collect_dependencies<T>(
-    source: &str,
+    module: &Form<'_>,
     import: impl Fn(String, usize) -> T,
     display: impl Fn(usize) -> Span,
 ) -> Result<(Vec<T>, bool)> {
     let mut paths = Vec::new();
     let mut tests = false;
-    let module = module(source)?;
     // This decides whether to request cases as well as production bytes
     // from the guest. Match the same decoded template IDs as the compiler.
     let specializations = module
@@ -478,8 +565,9 @@ fn collect_dependencies<T>(
 // Keep the seed's ordinary Wasm encoding for modules with only constant
 // assertions. The shared guest checks these small, isolated expressions.
 // A dynamic condition uses the guest's function stack and code lowering.
-fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
+fn check_assertions(module: &Form<'_>, wat: &mut [u8]) -> Result<Vec<usize>> {
     let mut assertions = Vec::new();
+    let mut instructions = Vec::new();
     for field in &module.children {
         if field.head() == "assert" {
             assertions.push(field);
@@ -490,7 +578,10 @@ fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
         let mut pending = field.children.iter().rev().collect::<Vec<_>>();
         while let Some(form) = pending.pop() {
             match form.head() {
-                "assert" => assertions.push(form),
+                "assert" => {
+                    assertions.push(form);
+                    instructions.push(form.start);
+                }
                 "test" | "benchmark" => {}
                 _ => pending.extend(form.children.iter().rev()),
             }
@@ -533,10 +624,23 @@ fn check_assertions(module: &Form<'_>) -> Result<Vec<std::ops::Range<usize>>> {
     if plan.contains(&b'D') {
         return Err(anyhow::anyhow!(Typed));
     }
-    Ok(origins
-        .into_iter()
-        .map(|(range, start)| start..start + range.len())
-        .collect())
+    for (range, start) in origins {
+        blank(&mut wat[start..start + range.len()]);
+    }
+    Ok(instructions)
+}
+
+// Erasure alone would accept e.g. i32.const (assert ...) 17. Check the
+// surrounding WAT grammar with one stack-neutral instruction per site.
+// Each blanked assertion has room for (nop) without shifting any bytes.
+// The probe is only parsed, never encoded or used for source mapping.
+fn check_assertion_sites(wat: &str, sites: &[usize]) -> std::result::Result<(), wast::Error> {
+    let mut probe = wat.to_owned();
+    for &start in sites {
+        probe.replace_range(start..start + "(nop)".len(), "(nop)");
+    }
+    let buf = wast::parser::ParseBuffer::new(&probe)?;
+    wast::parser::parse::<wast::Wat>(&buf).map(drop)
 }
 
 // wast 217 parses memarg values with from_str_radix, which rejects WAT's
@@ -596,32 +700,35 @@ fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) -> bool {
 }
 
 pub fn parse(source: &str) -> Result<Source> {
-    parse_with_location(source, Span::clone)
+    parse_with_location(source.into(), Span::clone)
 }
 
-pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span) -> Result<Source> {
-    let module = module(source)?;
+pub(crate) fn parse_with_location(
+    input: Input<'_>,
+    display: impl Fn(&Span) -> Span,
+) -> Result<Source> {
+    input.with_module(|root| parse_module(input.text, root, display))
+}
+
+fn parse_module(
+    source: &str,
+    module: &Form<'_>,
+    display: impl Fn(&Span) -> Span,
+) -> Result<Source> {
     if module.children.iter().any(|field| {
-        matches!(
-            field.head(),
-            "alias"
-                | "distinct"
-                | "interface"
-                | "record"
-                | "generic"
-                | "specialize"
-                | "implements"
-                | "runtime-assertions"
-        ) || field.head() == "func"
-            && field
-                .children
-                .iter()
-                .any(|f| matches!(f.head(), "value" | "append"))
+        field.semantic_declaration()
+            || matches!(field.head(), "implements" | "runtime-assertions")
+            || field.head() == "func"
+                && field
+                    .children
+                    .iter()
+                    .any(|f| matches!(f.head(), "value" | "append"))
     }) {
         return Err(anyhow::anyhow!(Typed));
     }
-    let assertions = if source.contains("assert") {
-        check_assertions(&module)?
+    let mut wat = source.as_bytes().to_vec();
+    let assertion_sites = if source.contains("assert") {
+        check_assertions(module, &mut wat)?
     } else {
         Vec::new()
     };
@@ -632,10 +739,6 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
     let mut type_imports = Vec::new();
     let mut function = 0;
     let positions = Positions::new(source);
-    let mut wat = source.as_bytes().to_vec();
-    for assertion in assertions {
-        blank(&mut wat[assertion]);
-    }
     // Blank extensions in place so WAT diagnostics retain original byte offsets.
     for field in &module.children[1..] {
         match field.head() {
@@ -661,6 +764,16 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                             format!("{}: import-source supports only functions", display(&span))
                         )
                     );
+                    // Escaped bytes can spell invalid UTF-8. Diagnose them
+                    // before rewriting this as a WAT import, whose parser
+                    // reports the byte after the string. Unescaped strings
+                    // already borrow valid UTF-8 from the document.
+                    for (index, part) in [(1, "path"), (2, "name")] {
+                        let text = field.children[index].text;
+                        if !text.starts_with('"') || text.contains('\\') {
+                            field.import_component(index, part, |_| display(&span))?;
+                        }
+                    }
                     imports.insert(function, span);
                     let pos = field.children[0].start;
                     wat[pos + 6..pos + 13].fill(b' ');
@@ -668,17 +781,19 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                 function += u32::from(is_func);
             }
             "func" => {
+                // Only declarations in the header can be removed. Leave any
+                // later ones in place so the assembler rejects them, including
+                // declarations between a flat opcode and its immediate.
                 if let Some(rule) = contract::parse(&positions, field, &display)? {
                     rules.insert(function, rule);
                     for clause in field
-                        .children
-                        .iter()
+                        .function_header()
                         .filter(|n| contract::annotation(n.head()))
                     {
                         blank(&mut wat[clause.start..clause.start + clause.text.len()]);
                     }
                 }
-                for bench in field.children.iter().filter(|f| f.head() == "benchmark") {
+                for bench in field.function_header().filter(|f| f.head() == "benchmark") {
                     let span = positions.form_span(bench);
                     let case = spec::benchmark(bench, 1).with_context(|| {
                         expand::Located(
@@ -689,7 +804,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                     blank(&mut wat[span.start..span.end]);
                     benchmarks.push((function, span, case));
                 }
-                for test in field.children.iter().filter(|f| f.head() == "test") {
+                for test in field.function_header().filter(|f| f.head() == "test") {
                     let span = positions.form_span(test);
                     let start = span.start;
                     blank(&mut wat[start..span.end]);
@@ -712,8 +827,13 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
         }
     }
     let wat = String::from_utf8(wat)?;
+    if !assertion_sites.is_empty() {
+        check_assertion_sites(&wat, &assertion_sites)
+            .map_err(|error| render_wast_error(error, source, true))
+            .context("invalid or unsupported WAT")?;
+    }
     let wasm = encode(&wat)
-        .map_err(|error| render_wast_error(error, source, normalized))
+        .map_err(|error| render_wast_error(error, source, normalized || !imports.is_empty()))
         .context("invalid or unsupported WAT")?;
     Ok(Source {
         benchmarks,
@@ -732,38 +852,106 @@ fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
     module.encode()
 }
 
-// Decode locations only on errors. The validator reports byte offsets in
-// the binary, which can point to an export even in a module without code.
+// Within a section, each item owns the bytes up to the start of the
+// next one. This includes the implicit end of a constant expression.
+fn section_item<T>(
+    items: impl Iterator<Item = wasmparser::Result<(usize, T)>>,
+    offset: usize,
+) -> Option<(usize, T)> {
+    items
+        .map_while(Result::ok)
+        .take_while(|(start, _)| *start <= offset)
+        .enumerate()
+        .last()
+        .map(|(ordinal, (_, item))| (ordinal, item))
+}
+
+fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<usize> {
+    let root = module(wat).ok()?;
+    let field = root
+        .children
+        .iter()
+        .filter(|f| f.head() == "global" && !f.children.iter().any(|c| c.head() == "import"))
+        .nth(ordinal)?;
+    // Both a mutable type and a folded initializer occupy one form each.
+    let token = field
+        .children
+        .iter()
+        .skip(1)
+        .skip_while(|c| c.text.starts_with('$') || c.head() == "export")
+        .nth(usize::from(in_initializer));
+    Some(token.unwrap_or(field).start)
+}
+
+fn segment_location(
+    wat: &str,
+    kind: &str,
+    owner: &str,
+    ordinal: usize,
+    in_offset: bool,
+) -> Option<usize> {
+    let root = module(wat).ok()?;
+    // Both passive segments and inline memory/table contents have binary
+    // segment indices, even though neither has a written offset.
+    let field = root.declaration(kind, &[owner], ordinal)?;
+    if in_offset {
+        let expr = field
+            .children
+            .iter()
+            .find(|c| c.text.starts_with('(') && c.head() != owner)?;
+        if expr.head() == "offset" {
+            return Some(expr.children.get(1).unwrap_or(expr).start);
+        }
+        return Some(expr.start);
+    }
+    Some(field.start)
+}
+
+// Decode locations only on errors. Binary section order differs from
+// source order, and the data section follows the function bodies.
 pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
     use wasmparser::Payload;
     use wast::core::{FuncKind, ModuleField, ModuleKind};
     let mut sections = wasmparser::Parser::new(0).parse_all(wasm);
     for section in sections.by_ref() {
         match section.ok()? {
+            Payload::StartSection { range, .. } if range.contains(&offset) => {
+                return Some(module(wat).ok()?.declaration("start", &[], 0)?.start);
+            }
+            Payload::GlobalSection(globals) if globals.range().contains(&offset) => {
+                let (ordinal, global) = section_item(globals.into_iter_with_offsets(), offset)?;
+                let in_initializer = global
+                    .init_expr
+                    .get_binary_reader()
+                    .range()
+                    .contains(&offset);
+                return global_location(wat, ordinal, in_initializer);
+            }
+            Payload::DataSection(data) if data.range().contains(&offset) => {
+                let (ordinal, segment) = section_item(data.into_iter_with_offsets(), offset)?;
+                let in_offset = matches!(segment.kind, wasmparser::DataKind::Active { offset_expr, .. }
+                    if offset_expr.get_binary_reader().range().contains(&offset));
+                return segment_location(wat, "data", "memory", ordinal, in_offset);
+            }
+            Payload::ElementSection(elements) if elements.range().contains(&offset) => {
+                let (ordinal, segment) = section_item(elements.into_iter_with_offsets(), offset)?;
+                let in_offset = matches!(segment.kind, wasmparser::ElementKind::Active { offset_expr, .. }
+                    if offset_expr.get_binary_reader().range().contains(&offset));
+                return segment_location(wat, "elem", "table", ordinal, in_offset);
+            }
             Payload::ExportSection(exports) if exports.range().contains(&offset) => {
                 // The encoder expands inline exports in module field order.
                 // Match by ordinal: even the name and target can both repeat.
-                let ordinal = exports
-                    .into_iter_with_offsets()
-                    .position(|item| item.is_ok_and(|(start, _)| start == offset))?;
-                let root = module(wat).ok()?;
-                // Unknown annotations may contain export-shaped lists that
-                // the WAT encoder skips. Only count real module declarations.
-                return root
-                    .children
-                    .iter()
-                    .filter(|field| {
-                        matches!(
-                            field.head(),
-                            "export" | "func" | "table" | "memory" | "global" | "tag"
-                        )
-                    })
-                    .flat_map(|field| std::iter::once(field).chain(&field.children))
-                    .filter(|form| form.head() == "export")
-                    .nth(ordinal)
-                    .map(|form| form.start);
+                let (ordinal, _) = section_item(exports.into_iter_with_offsets(), offset)?;
+                let owners = ["func", "table", "memory", "global", "tag"];
+                return Some(
+                    module(wat)
+                        .ok()?
+                        .declaration("export", &owners, ordinal)?
+                        .start,
+                );
             }
-            Payload::CodeSectionStart { .. } => break,
+            Payload::CodeSectionStart { range, .. } if range.contains(&offset) => break,
             _ => {}
         }
     }

@@ -84,8 +84,9 @@ fn reencoder_combines_coverage_and_appended_wrappers() -> Result<()> {
     let raw = r#"(module (func (export "value") (result i32) i32.const 12))"#;
     let expansion = source::expand::lower(raw, true)?;
     let entry = source::parse(raw)?;
+    let mut probes = source::coverage::Probes::plan(&entry, raw, &expansion)?;
     let mut linker = Linker {
-        probes: Some(source::coverage::Probes::plan(&entry, raw, &expansion)?),
+        probes: Some(&mut probes),
         ..Linker::default()
     };
     let mut wrapper = enc::Function::new([]);

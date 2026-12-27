@@ -1,7 +1,14 @@
 use super::*;
+use crate::source::positions::EditorPositions;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Component, PathBuf};
+
+fn source_character(src: &str, at: usize) -> Span {
+    let start = src.floor_char_boundary(at.min(src.len()));
+    let len = src[start..].chars().next().map_or(0, char::len_utf8);
+    Span::at(src, start, len)
+}
 
 impl Snapshot {
     pub(super) fn compile_error(&mut self, src: &str, error: &anyhow::Error) {
@@ -24,12 +31,10 @@ impl Snapshot {
             }
             start = expansion.original(start);
         }
-        let start = src.floor_char_boundary(start.min(src.len()));
-        let len = src[start..].chars().next().map_or(0, char::len_utf8);
         self.diagnostics.push(Diagnostic {
             code: "INVALID_SOURCE".into(),
             message,
-            span: Span::at(src, start, len),
+            span: source_character(src, start),
             file: self.file.clone(),
             related,
         });
@@ -120,7 +125,8 @@ fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> 
 
 // Stdio sessions never follow arbitrary file URIs. An existing file under
 // the workspace uses the regular linker. Untitled buffers stay isolated.
-fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
+fn check(uri: &str, input: Input<'_>, documents: &Documents) -> Result<()> {
+    let text = input.text();
     if super::super::spec::is_suite(text)? {
         super::super::spec::check(text, uri)?;
         return Ok(());
@@ -128,7 +134,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
     if let Some(name) = uri.strip_prefix("file://") {
         if let Some(path) = workspace_file(&local_path(name)?)? {
             let buffers = dependency_buffers(documents)?;
-            compiler::editor_snapshot(&path, Path::new("."), Some(text), Some(&buffers)).map_err(
+            compiler::editor_snapshot(&path, Path::new("."), Some(input), Some(&buffers)).map_err(
                 |error| {
                     if let Some(detail) = error.downcast_ref::<compiler::EditorImport>() {
                         return anyhow::Error::new(expand::Located(
@@ -142,7 +148,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
             return Ok(());
         }
     }
-    compiler::isolated(text)
+    compiler::isolated(input)
 }
 
 fn check_snapshot(
@@ -151,7 +157,7 @@ fn check_snapshot(
     mut view: Snapshot,
     documents: &Documents,
 ) -> Snapshot {
-    match check(uri, tree.text, documents) {
+    match check(uri, tree.input(), documents) {
         Ok(()) => view.lint(tree),
         Err(e) => {
             view.compile_error(tree.text, &e);
@@ -167,11 +173,6 @@ fn check_snapshot(
         }
     }
     view
-}
-
-fn coordinates(src: &str, at: usize) -> (u64, u64) {
-    let (line, prefix) = crate::source::line_prefix(src, at);
-    (line as u64, prefix.encode_utf16().count() as u64)
 }
 
 fn advance_position(src: &str, at: usize, ch: char, position: &mut (u64, u64)) {
@@ -195,12 +196,12 @@ fn source_byte(src: &str, cursor: (u64, u64)) -> usize {
     src.len()
 }
 
-fn position(src: &str, at: usize) -> Value {
-    let (line, character) = coordinates(src, at);
+fn position(index: &EditorPositions<'_>, at: usize) -> Value {
+    let (line, character) = index.coordinates(at);
     json!({"line":line,"character":character})
 }
-fn range(src: &str, span: &Span) -> Value {
-    json!({"start":position(src,span.start),"end":position(src,span.end)})
+fn range(index: &EditorPositions<'_>, span: &Span) -> Value {
+    json!({"start":position(index,span.start),"end":position(index,span.end)})
 }
 
 fn document_symbols(src: &str, symbols: &[Symbol]) -> Value {
@@ -233,24 +234,33 @@ fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
         tree.analyze(uri)
             .map(|view| check_snapshot(uri, &tree, view, documents))
     });
+    // Lint passes can report ranges out of order. Share one lazy UTF-16
+    // index across the response instead of rescanning every line prefix.
+    let index = EditorPositions::new(text);
     let diagnostics = match checked {
         Ok(view) => view
             .diagnostics
             .into_iter()
             .map(|d| {
                 let mut value = json!({
-                    "range":range(text,&d.span),"source":"watt","code":d.code,
+                    "range":range(&index,&d.span),"source":"watt","code":d.code,
                     "message":d.message,"severity":if d.code=="INVALID_SOURCE"{1}else{2}
                 });
                 if let Some((file,span))=d.related {
-                    value["relatedInformation"]=json!([{"location":{"uri":file,"range":range(text,&span)},"message":"Defined here"}]);
+                    value["relatedInformation"]=json!([{"location":{"uri":file,"range":range(&index,&span)},"message":"Defined here"}]);
                 }
                 value
             })
             .collect::<Vec<_>>(),
-        Err(e) => vec![
-            json!({"code":"INVALID_SOURCE","severity":1,"message":e.to_string(),"range":range(text,&Span::at(text,0,0))}),
-        ],
+        Err(e) => {
+            // A standalone declaration can fail before a snapshot exists.
+            // These offsets refer directly to the open document.
+            let span = e.downcast_ref::<expand::Located>().map_or_else(
+                || Span::at(text, 0, 0),
+                |at| source_character(text, at.0),
+            );
+            vec![json!({"code":"INVALID_SOURCE","severity":1,"message":e.to_string(),"range":range(&index,&span)})]
+        }
     };
     json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":diagnostics}})
 }
@@ -326,7 +336,8 @@ impl Editor {
                     if let Ok(view) = tree.analyze(uri) {
                         result =
                             hints::lsp_hints(text, &tree.parameter_hints(&view), &params["range"])?;
-                        if !result.is_empty() && check(uri, text, &self.documents).is_err() {
+                        if !result.is_empty() && check(uri, tree.input(), &self.documents).is_err()
+                        {
                             result.clear();
                         }
                     }
@@ -340,7 +351,8 @@ impl Editor {
                 match method {
                     "textDocument/documentSymbol" => document_symbols(text, &view.symbols),
                     "textDocument/formatting" => {
-                        let whole = range(text, &Span::at(text, 0, text.len()));
+                        let whole =
+                            range(&EditorPositions::new(text), &Span::at(text, 0, text.len()));
                         json!([{"range":whole,"newText":tree.formatted()}])
                     }
                     "textDocument/hover" => {
@@ -420,7 +432,7 @@ impl Editor {
                     "watt/patch" => {
                         let patch = serde_json::from_value(params["patch"].clone())?;
                         let (next, diff) = edit::apply(text, &view, patch)?;
-                        check(uri, &next, &self.documents)?;
+                        check(uri, next.as_str().into(), &self.documents)?;
                         json!({"text":next,"diff":diff})
                     }
                     _ => bail!("unsupported method"),

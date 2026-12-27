@@ -415,6 +415,8 @@ A [macro](../examples/source/macro.watt) has a function signature and body. C0 t
 
 The [pipeline](../examples/source/pipeline.watt) filters positive integers, squares them and sums the results from zero. Both versions return 10. The staged version keeps intermediate values in locals. Fusion uses one loop over 1 to 64 signed decimal `i32` literals. Filter and map each take one `i32`. Reduce takes two. All return one `i32`. Fusion accepts only local reads, constants and a small set of total integer operations. Calls, observable effects and potentially trapping operations produce `UNSAFE_FUSION`. Use `--unfused` to inspect the staged program.
 
+The expander keeps generated local names distinct from declared [type names](types.md). For example, if the module declares `(alias $acc i32)`, the helper can use `$_acc` for its accumulator. It adds only as many leading underscores as needed for all of that helper's bindings. Stage calls still use the names in your source.
+
 C0 expands these forms automatically. To compile them directly with C3, pass the expanded files. The [compatibility checks](compatibility.md#source-tools) also compare their results with WABT.
 
 ## Review test changes

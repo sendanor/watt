@@ -103,7 +103,22 @@ try {
     .replace("(func $add ", '(func $"add" ')
   writeFileSync(join(dir, "stages.watt"), stages)
   writeFileSync(join(dir, "wrong.watt"), stages.replace('$"positive"', '$"Positive"'))
-  files.push("stages.watt", "wrong.watt")
+  // The compiler checks semantic declarations before accepting a local
+  // name. A plain function type and noncanonical slot names stay free.
+  const types = [
+    '(alias $"a\\63c" i32)', "(alias $index i32)", "(distinct $x i32)",
+    "(distinct $k0 i32)", "(alias $v1 i32)", '(alias $"_ac\\63" i32)',
+    "(distinct $__x i32)", "(alias $__k1 i32)",
+    "(record $___acc (field $first i32))", "(interface $____acc (func $read (result i32)))",
+    "(generic $_____acc (param $T scalar) (record $_____acc (field $f $T)))",
+    "(specialize $______acc $_____acc i32)", "(type $_______acc (func))",
+    "(alias $_______k01 i32)", "(alias $_______v3 i32)", "(alias $_______accidental i32)",
+  ]
+  const typed = stages.replaceAll("$positive", "$positive$acc")
+    .replace('$"positive"', '$"positive$acc"')
+    .replace("(module", "(module\n  " + types.join("\n  "))
+  writeFileSync(join(dir, "types.watt"), typed)
+  files.push("stages.watt", "wrong.watt", "types.watt")
   function checkPipeline(file, flags) {
     const args = ["expand", file, "--json", ...flags]
     commands.push(args.join(" "))
@@ -113,9 +128,21 @@ try {
     run(["build", "expanded.watt", "-o", "stages.wasm"])
     const module = new WebAssembly.Module(readFileSync(join(dir, "stages.wasm")))
     assert.equal(new WebAssembly.Instance(module).exports.main(), 10)
+    return report.text
   }
   for (const flags of [[], ["--unfused"]]) {
-    checkPipeline("stages.watt", flags)
+    const plain = checkPipeline("stages.watt", flags)
+    const names = flags.length ? ["acc", "k0", "v0", "k1", "v1", "k2", "v2"] : ["acc", "index", "x"]
+    assert.ok(plain.includes(names.map(name => "(local $" + name + " i32)").join(" ")))
+    // Keep both builds on the typed compiler. The native WAT assembler
+    // uses a different, equally valid encoding of the type section.
+    writeFileSync(join(dir, "control.watt"), plain.replace("(module", "(module (alias $Other i32)"))
+    run(["build", "control.watt", "-o", "control.wasm"])
+    const expected = readFileSync(join(dir, "control.wasm"))
+    const renamed = checkPipeline("types.watt", flags)
+    assert.ok(renamed.includes(names.map(name => "(local $_______" + name + " i32)").join(" ")))
+    assert.ok(renamed.includes('(call $"positive$acc" '))
+    assert.deepEqual(readFileSync(join(dir, "stages.wasm")), expected)
     assert.match(run(["expand", "wrong.watt", "--json", ...flags], undefined, 2), /unknown pipeline stage/)
   }
 
