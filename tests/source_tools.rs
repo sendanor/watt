@@ -3337,3 +3337,43 @@ fn unknown_local_after_macro_reports_the_original_byte_in_the_message_and_range(
         );
     }
 }
+
+#[test]
+fn external_signature_errors_keep_anonymous_export_names_on_one_line() {
+    let p = Project::new("external-doc-name");
+    for (spelling, name, printed) in [
+        ("read", "read", "read"),
+        (
+            r"read\0agroup\0dnext\c2\85bytes\e2\80\a8speed\e2\80\a9each",
+            "read\ngroup\rnext\u{85}bytes\u{2028}speed\u{2029}each",
+            r"read\ngroup\rnext\u{85}bytes\u{2028}speed\u{2029}each",
+        ),
+    ] {
+        p.put(
+            "m.wat",
+            &format!(r#"(module $P (func (export "{spelling}") (result i32) i32.const 5))"#),
+        );
+        let stub = format!("(module $P\n  ;; Amount.\n  (func $\"{spelling}\" (result i32)))");
+        p.put("same.wat", &stub);
+        p.put("wrong.wat", &stub.replace("i32", "i64"));
+        for command in ["doc", "lint"] {
+            let run = |file: &str, status| {
+                p.cli(&[command, "m.wat", "--external", file, "--json"], status)
+            };
+            let error = run("wrong.wat", 2);
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!("error: external signature mismatch for {printed}")
+            );
+            let view = parse(&run("same.wat", 0));
+            let symbol = &view["symbols"][0];
+            assert_eq!(symbol["name"], name);
+            assert_eq!(symbol["exports"], json!([name]));
+            assert!(symbol["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| { field["file"] == "same.wat" && field["value"] == "Amount." }));
+        }
+    }
+}
