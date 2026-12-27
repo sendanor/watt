@@ -442,6 +442,52 @@ fn benchmark_labels_cannot_add_result_lines_to_text_or_errors() {
 }
 
 #[test]
+fn recheck_keeps_saved_metadata_on_its_line_and_in_the_json() {
+    let p = project("bench-saved-text");
+    let mut report = json_run(
+        &p,
+        &[
+            "bench",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "3",
+        ],
+    );
+    // Keep the threshold verdict independent of the machine running the test.
+    for case in report["runtime"].as_array_mut().unwrap() {
+        case["samples_ns_per_op"] = json!([99.0, 100.0, 101.0]);
+    }
+    report["environment"] = json!({"runtime": "local\u{85}unit", "cpu": "test\u{2028}CPU"});
+    report["build"] = json!({"unit": "test\u{2029}build"});
+    report["unavailable"] = json!(["allocations\ncopied line\rend", "size\u{85}bytes"]);
+    let saved = report.to_string();
+    p.put("saved.json", &saved);
+
+    let log = p.cli(&["bench", "--recheck", "saved.json", "--max-ns", "101"], 1);
+    assert!(
+        !log.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']),
+        "{log:?}"
+    );
+    let lines: Vec<_> = log.lines().collect();
+    assert!(lines[0].ends_with(r#"runtime="local\u0085unit" cpu="test\u2028CPU""#));
+    assert_eq!(lines[1], r#"build {"unit":"test\u2029build"}"#);
+    assert_eq!(
+        lines[4],
+        r"unavailable: allocations\ncopied line\rend, size\u{85}bytes"
+    );
+    assert_eq!(lines.last(), Some(&"FAIL max_ns=Some(101)"));
+
+    let replay = json_run(&p, &["bench", "--recheck", "saved.json", "--max-ns", "102"]);
+    assert_eq!(replay["passed"], true);
+    for key in ["environment", "build", "unavailable"] {
+        assert_eq!(replay[key], report[key]);
+    }
+    assert_eq!(p.read("saved.json"), saved.as_bytes());
+}
+
+#[test]
 fn recheck_preserves_integer_nanosecond_limits_above_f64_precision() {
     let p = project("bench-precise-limit");
     let mut history = json_run(
