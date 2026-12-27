@@ -3653,3 +3653,45 @@ fn constant_assertions_must_occupy_instruction_positions() {
     build("literal.watt", 2);
     assert_eq!(p.read("out.wasm"), reference);
 }
+
+#[test]
+fn inline_tests_and_benchmarks_must_precede_instructions() {
+    let p = Project::new("declaration-prefix");
+    let example = include_str!("../examples/measure/square.watt");
+    let folded = "(i32.mul (local.get $x) (local.get $x))";
+    let flat = "local.get $x local.get $x i32.mul";
+    let file = "square.watt";
+    let output = "cases.wasm";
+    for (command, prefix) in [("test", "(test "), ("bench", "(benchmark \"small\"")] {
+        let emit = [command, file, "--emit-wasm", "-o", output];
+        p.put(file, example);
+        p.cli(&emit, 0);
+        let reference = p.read(output);
+        let (header, end) = example.split_once(folded).unwrap();
+        p.put(file, &format!("{header}{flat}{end}"));
+        p.cli(&emit, 0);
+        assert_eq!(p.read(output), reference);
+
+        // Move only the declaration. Blind erasure used to recover the
+        // working multiplication and even produce a passing test result.
+        let case = header
+            .lines()
+            .map(str::trim)
+            .find(|s| s.starts_with(prefix))
+            .unwrap();
+        let header = header.replacen(case, "", 1);
+        for body in [
+            format!("{folded} {case}"),
+            format!("local.get {case} $x local.get $x i32.mul"),
+            format!("local.get $x {case} local.get $x i32.mul"),
+        ] {
+            p.put(file, &format!("{header}{body}{end}"));
+            p.put(output, "previous");
+            p.cli(&emit, 2);
+            assert_eq!(p.read(output), b"previous", "{body}");
+            if command == "test" {
+                p.cli(&["test", file, "--no-cache"], 2);
+            }
+        }
+    }
+}
