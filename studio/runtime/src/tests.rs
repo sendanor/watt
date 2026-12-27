@@ -711,6 +711,96 @@ fn editor_only_proposes_changes_for_the_current_snapshot() {
     );
 }
 
+fn frame(v: &serde_json::Value) -> String {
+    let s = v.to_string();
+    format!("Content-Length: {}\r\n\r\n{s}", s.len())
+}
+
+fn replay_editor(driver: &[u8], source: &[u8], compiler: &[u8], input: &str) -> i32 {
+    let mut data = vec![];
+    for bytes in [
+        driver,
+        source,
+        compiler,
+        input.as_bytes(),
+        b"src/main.watt",
+        b"invalid",
+        b"lib/math.watt",
+        include_bytes!("../../../examples/link/lib/math.watt"),
+    ] {
+        data.extend((bytes.len() as u32).to_le_bytes());
+        data.extend(bytes);
+    }
+    INPUT.with_borrow_mut(|mem| *mem = data);
+    candidate::candidate(2, 0, 0, 8)
+}
+
+#[test]
+fn record_queries_use_the_open_document_and_reject_incomplete_tool_output() {
+    use serde_json::json;
+    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
+    let tool = include_str!("../../../bootstrap/source.watt");
+    let compiler = wat::parse_str(include_str!("../../../bootstrap/compiler.watt")).unwrap();
+    let uri = "file:///home/src/main.watt";
+    let input = |text, selectors: &[&str]| {
+        let mut wire = frame(&json!({"id":0,"method":"initialize"}));
+        wire += &frame(&json!({"method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"version":1,"text":text}}}));
+        for (i, selector) in selectors.iter().enumerate() {
+            wire += &frame(&json!({"id":i+1,"method":"watt/query","params":{
+                "textDocument":{"uri":uri},"select":selector}}));
+        }
+        wire
+    };
+    let run = |program: &str, wire: String| {
+        let source = wat::parse_str(program).unwrap();
+        assert!(replay_editor(&driver, &source, &compiler, &wire) > 8);
+        INPUT.with_borrow(|b| String::from_utf8(b[4..b.len() - 4].to_vec()).unwrap())
+    };
+    let draft =
+        "(module (record $Pair (size 24) (field $first i32 offset=0) (field $last i64 offset=16)))";
+    let pair = r#"(type "Pair")"#;
+    let wire = run(
+        tool,
+        input(
+            draft,
+            &[
+                pair,
+                r#"(type "missing")"#,
+                "(type Pair)",
+                r#"(type "$")"#,
+                r#"(type "Pair""#,
+                "(types)",
+            ],
+        ),
+    );
+    for expected in [
+        r#""name":"$Pair""#,
+        r#""offset":16"#,
+        "unknown record missing",
+        "expected a quoted record name",
+        "expected a record name",
+        "expected a record selector",
+        "invalid selector",
+    ] {
+        assert!(wire.contains(expected), "{wire}");
+    }
+    let rejected = run(tool, input("(module (func (result i32)))", &[pair]));
+    assert!(
+        rejected.contains("INVALID_SOURCE") && rejected.contains(r#""type":null"#),
+        "{rejected}"
+    );
+
+    // A private tool must return a real diagnostics array before the
+    // compiler may expose the layout. Keep the WATT data lengths intact.
+    let damaged = tool.replace(r#"\22diagnostics\22"#, r#"\22notices____\22"#);
+    let wire = run(&damaged, input(draft, &[pair]));
+    assert!(
+        wire.contains("invalid selector") && !wire.contains(r#""offset":16"#),
+        "{wire}"
+    );
+}
+
 #[test]
 fn language_server_replays_an_isolated_transcript() {
     let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
@@ -718,28 +808,8 @@ fn language_server_replays_an_isolated_transcript() {
     let compiler = wat::parse_str(include_str!("../../../bootstrap/compiler.watt")).unwrap();
     let requests: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../../../tests/lsp.json")).unwrap();
-    let frame = |v: &serde_json::Value| {
-        let s = v.to_string();
-        format!("Content-Length: {}\r\n\r\n{s}", s.len())
-    };
-    let replay = |driver: &[u8], source: &[u8], input: &str| {
-        let mut data = vec![];
-        for bytes in [
-            driver,
-            source,
-            compiler.as_slice(),
-            input.as_bytes(),
-            b"src/main.watt",
-            b"invalid",
-            b"lib/math.watt",
-            include_bytes!("../../../examples/link/lib/math.watt"),
-        ] {
-            data.extend((bytes.len() as u32).to_le_bytes());
-            data.extend(bytes);
-        }
-        INPUT.with_borrow_mut(|mem| *mem = data);
-        candidate::candidate(2, 0, 0, 8)
-    };
+    let replay =
+        |driver: &[u8], source: &[u8], input: &str| replay_editor(driver, source, &compiler, input);
     // A coordinate trap must abort the session instead of publishing a bogus range.
     let broken = wat::parse_str(
         include_str!("../../../bootstrap/editor.watt")
