@@ -65,6 +65,18 @@ impl<'a> Form<'a> {
         self.children.first().map_or("", |n| n.text)
     }
 
+    // The WAT encoder expands inline declarations in module field order.
+    // Only descend into their actual owners. An annotation may contain
+    // similar-looking lists that never receive a binary index.
+    fn declaration(&self, name: &str, owners: &[&str], ordinal: usize) -> Option<&Self> {
+        self.children
+            .iter()
+            .filter(|field| field.head() == name || owners.contains(&field.head()))
+            .flat_map(|field| std::iter::once(field).chain(&field.children))
+            .filter(|form| form.head() == name)
+            .nth(ordinal)
+    }
+
     // Both forms own a body in the source. Only an ordinary function takes
     // a function index here. Templates are instantiated by the typed compiler.
     fn function_body(&self) -> Option<&Self> {
@@ -803,38 +815,106 @@ fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
     module.encode()
 }
 
-// Decode locations only on errors. The validator reports byte offsets in
-// the binary, which can point to an export even in a module without code.
+// Within a section, each item owns the bytes up to the start of the
+// next one. This includes the implicit end of a constant expression.
+fn section_item<T>(
+    items: impl Iterator<Item = wasmparser::Result<(usize, T)>>,
+    offset: usize,
+) -> Option<(usize, T)> {
+    items
+        .map_while(Result::ok)
+        .take_while(|(start, _)| *start <= offset)
+        .enumerate()
+        .last()
+        .map(|(ordinal, (_, item))| (ordinal, item))
+}
+
+fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<usize> {
+    let root = module(wat).ok()?;
+    let field = root
+        .children
+        .iter()
+        .filter(|f| f.head() == "global" && !f.children.iter().any(|c| c.head() == "import"))
+        .nth(ordinal)?;
+    // Both a mutable type and a folded initializer occupy one form each.
+    let token = field
+        .children
+        .iter()
+        .skip(1)
+        .skip_while(|c| c.text.starts_with('$') || c.head() == "export")
+        .nth(usize::from(in_initializer));
+    Some(token.unwrap_or(field).start)
+}
+
+fn segment_location(
+    wat: &str,
+    kind: &str,
+    owner: &str,
+    ordinal: usize,
+    in_offset: bool,
+) -> Option<usize> {
+    let root = module(wat).ok()?;
+    // Both passive segments and inline memory/table contents have binary
+    // segment indices, even though neither has a written offset.
+    let field = root.declaration(kind, &[owner], ordinal)?;
+    if in_offset {
+        let expr = field
+            .children
+            .iter()
+            .find(|c| c.text.starts_with('(') && c.head() != owner)?;
+        if expr.head() == "offset" {
+            return Some(expr.children.get(1).unwrap_or(expr).start);
+        }
+        return Some(expr.start);
+    }
+    Some(field.start)
+}
+
+// Decode locations only on errors. Binary section order differs from
+// source order, and the data section follows the function bodies.
 pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
     use wasmparser::Payload;
     use wast::core::{FuncKind, ModuleField, ModuleKind};
     let mut sections = wasmparser::Parser::new(0).parse_all(wasm);
     for section in sections.by_ref() {
         match section.ok()? {
+            Payload::StartSection { range, .. } if range.contains(&offset) => {
+                return Some(module(wat).ok()?.declaration("start", &[], 0)?.start);
+            }
+            Payload::GlobalSection(globals) if globals.range().contains(&offset) => {
+                let (ordinal, global) = section_item(globals.into_iter_with_offsets(), offset)?;
+                let in_initializer = global
+                    .init_expr
+                    .get_binary_reader()
+                    .range()
+                    .contains(&offset);
+                return global_location(wat, ordinal, in_initializer);
+            }
+            Payload::DataSection(data) if data.range().contains(&offset) => {
+                let (ordinal, segment) = section_item(data.into_iter_with_offsets(), offset)?;
+                let in_offset = matches!(segment.kind, wasmparser::DataKind::Active { offset_expr, .. }
+                    if offset_expr.get_binary_reader().range().contains(&offset));
+                return segment_location(wat, "data", "memory", ordinal, in_offset);
+            }
+            Payload::ElementSection(elements) if elements.range().contains(&offset) => {
+                let (ordinal, segment) = section_item(elements.into_iter_with_offsets(), offset)?;
+                let in_offset = matches!(segment.kind, wasmparser::ElementKind::Active { offset_expr, .. }
+                    if offset_expr.get_binary_reader().range().contains(&offset));
+                return segment_location(wat, "elem", "table", ordinal, in_offset);
+            }
             Payload::ExportSection(exports) if exports.range().contains(&offset) => {
                 // The encoder expands inline exports in module field order.
                 // Match by ordinal: even the name and target can both repeat.
-                let ordinal = exports
-                    .into_iter_with_offsets()
-                    .position(|item| item.is_ok_and(|(start, _)| start == offset))?;
-                let root = module(wat).ok()?;
-                // Unknown annotations may contain export-shaped lists that
-                // the WAT encoder skips. Only count real module declarations.
-                return root
-                    .children
-                    .iter()
-                    .filter(|field| {
-                        matches!(
-                            field.head(),
-                            "export" | "func" | "table" | "memory" | "global" | "tag"
-                        )
-                    })
-                    .flat_map(|field| std::iter::once(field).chain(&field.children))
-                    .filter(|form| form.head() == "export")
-                    .nth(ordinal)
-                    .map(|form| form.start);
+                let (ordinal, _) = section_item(exports.into_iter_with_offsets(), offset)?;
+                let owners = ["func", "table", "memory", "global", "tag"];
+                return Some(
+                    module(wat)
+                        .ok()?
+                        .declaration("export", &owners, ordinal)?
+                        .start,
+                );
             }
-            Payload::CodeSectionStart { .. } => break,
+            Payload::CodeSectionStart { range, .. } if range.contains(&offset) => break,
             _ => {}
         }
     }
