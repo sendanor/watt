@@ -1504,6 +1504,49 @@ fn checking_an_editor_tree_uses_the_current_expansion_and_original_offsets() {
 }
 
 #[test]
+fn expanded_untitled_buffers_check_imports_before_compiler_selection() {
+    let p = Project::new("isolated-expansion");
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    p.put("leaf.watt", leaf);
+    let header = ";; 🌊\r\n(module\r\n  (macro $k (result i32) (i32.const 7))\r\n";
+    let import = r#"(import-source "leaf.watt" "value" (func $value (result i32)))"#;
+    let body = r#"(func (export "answer") (result i32) (test (args) (expect 7)) ($k)))"#;
+    let entry = format!("{header}{import} {body}");
+    p.put("app.watt", &entry);
+    let saved = parse(&p.cli(&["query", "app.watt"], 0));
+    assert_eq!(saved["diagnostics"], json!([]));
+
+    // The dependency really exists, but an untitled buffer has no workspace.
+    let text = |declaration: &str| format!("{header}{declaration} {body}");
+    let open = |uri: &str, source: &str| {
+        json!({"method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"text":source,"version":1}}})
+    };
+    let results = lsp(
+        &p,
+        vec![
+            open("untitled:plain", &entry),
+            open(
+                "untitled:typed",
+                &text(&format!("(distinct $Price i32) {import}")),
+            ),
+            open("untitled:local", &text("")),
+        ],
+    );
+    for event in &results[..2] {
+        let error = &event["params"]["diagnostics"][0];
+        assert_eq!(error["code"], "INVALID_SOURCE");
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("source imports require a workspace"));
+    }
+    assert_eq!(results[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("leaf.watt"), leaf.as_bytes());
+    assert_eq!(p.read("app.watt"), entry.as_bytes());
+}
+
+#[test]
 fn validation_locations_follow_original_bytes_after_macro_expansion() {
     let p = Project::new("validation-byte");
     let prefix = concat!(

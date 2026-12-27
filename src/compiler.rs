@@ -571,14 +571,20 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
     let expansion = checked_expansion(raw)?;
     let text = &expansion.text;
     let input = input.expanded(text);
-    let (paths, cases) = source::dependency_sites(input, raw, &expansion)?;
-    ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
     let mut linker = Linker {
         entry_expansion: Some((raw, &expansion)),
         ..Default::default()
     };
-    match linker.compile_entry(Path::new(file), input) {
+    // Macro expansion can invalidate the editor tree. Parse the rewritten
+    // buffer once for both the import check and C0, then release that tree
+    // before running the typed compiler.
+    let (cases, compiled) = input.with_tree(|input| {
+        let (paths, cases) = source::dependency_sites(input, raw, &expansion)?;
+        ensure!(paths.is_empty(), "source imports require a workspace");
+        Ok((cases, linker.compile_entry(Path::new(file), input)))
+    })?;
+    match compiled {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
