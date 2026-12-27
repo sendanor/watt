@@ -2788,3 +2788,65 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
         }
     }
 }
+
+#[test]
+fn unsupported_signature_types_point_to_the_original_operand() {
+    let p = Project::new("signature-type-sites");
+    // Implicit signatures can be shared. Explicit types can appear after
+    // functions, so the binary type index need not match source order.
+    let repeated = "(func $a (param i32)) (func $b (param i32))";
+    let import = r#"(import "v128" "f" (func $a (param i32)))"#;
+    let query = ["query", "signature.wat"];
+    let build = [
+        "build",
+        "signature.wat",
+        "--no-cache",
+        "-o",
+        "signature.wasm",
+    ];
+    for (before, left, bad, right) in [
+        (
+            "",
+            "(type $t (func (param f32 ",
+            "v128",
+            "))) (func $a (param i32))",
+        ),
+        (repeated, "(type $t (func (result ", "externref", ")))"),
+        (repeated, "(func $c (param $v ", "v128", "))"),
+        (repeated, "(func $c (result ", "externref", ") unreachable)"),
+        (
+            import,
+            r#"(import "m" "g" (func (param i32 "#,
+            "v128",
+            ")))",
+        ),
+        (
+            import,
+            r#"(func $c (import "m" "g") (result "#,
+            "externref",
+            "))",
+        ),
+    ] {
+        let prefix = format!("(module\r\n  {before}\r\n  (; 🌊 v128 externref ;) {left}");
+        let at = prefix.len();
+        let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        p.put("signature.wat", &format!("{prefix}i32{right})"));
+        assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+        p.cli(&build, 0);
+        let previous = p.read("signature.wasm");
+
+        let source = format!("{prefix}{bad}{right})");
+        p.put("signature.wat", &source);
+        let report = parse(&p.cli(&query, 0));
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{source}");
+        assert_eq!(
+            issue["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":column}),
+            "{source}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        assert_eq!(p.read("signature.wasm"), previous);
+    }
+}
