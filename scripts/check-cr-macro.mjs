@@ -118,7 +118,10 @@ try {
     .replace('$"positive"', '$"positive$acc"')
     .replace("(module", "(module\n  " + types.join("\n  "))
   writeFileSync(join(dir, "types.watt"), typed)
-  files.push("stages.watt", "wrong.watt", "types.watt")
+  // The x in a previously decoded name is outside the one-digit index.
+  const adjacent = '(alias $"box" i32) (distinct $"k0" i32)'
+  writeFileSync(join(dir, "adjacent.watt"), stages.replace("(module", "(module " + adjacent))
+  files.push("stages.watt", "wrong.watt", "types.watt", "adjacent.watt")
   function checkPipeline(file, flags) {
     const args = ["expand", file, "--json", ...flags]
     commands.push(args.join(" "))
@@ -145,6 +148,9 @@ try {
     assert.deepEqual(readFileSync(join(dir, "stages.wasm")), expected)
     assert.match(run(["expand", "wrong.watt", "--json", ...flags], undefined, 2), /unknown pipeline stage/)
   }
+
+  const adjacentReport = checkPipeline("adjacent.watt", ["--unfused"])
+  assert.ok(adjacentReport.includes("(local $_k0 i32)"))
 
   // A block result belongs to the stage body. Its signature is valid but
   // this control flow still falls outside the fusion whitelist.

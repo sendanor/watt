@@ -615,10 +615,14 @@
   (func $unsigned (param $p i32) (param $end i32) (result i64)
     (local $base i32) (local $d i32) (local $value i64) (local $digit i32)
     (local.set $base (i32.const 10))
-    (if (i32.eq (i32.load16_u (local.get $p)) (i32.const 30768))
+    ;; A decoded identifier can end in a single zero followed by stale
+    ;; scratch bytes. Only inspect the hex prefix inside this slice.
+    (if (i32.lt_u (i32.add (local.get $p) (i32.const 1)) (local.get $end))
       (then
-        (local.set $base (i32.const 16))
-        (local.set $p (i32.add (local.get $p) (i32.const 2)))))
+        (if (i32.eq (i32.load16_u (local.get $p)) (i32.const 30768))
+          (then
+            (local.set $base (i32.const 16))
+            (local.set $p (i32.add (local.get $p) (i32.const 2)))))))
     (loop $more
       (if (i32.lt_u (local.get $p) (local.get $end))
         (then
