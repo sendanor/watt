@@ -168,6 +168,7 @@ pub(crate) fn instrument(
     let expansion = source::expand::lower(raw, true)?;
     match instrument_native(&entry, workspace, raw, &expansion, revision) {
         Err(err) if err.is::<source::Typed>() => {
+            // TODO WATT-009 Map typed coverage through expansion before accepting macros in instrumented sources.
             // Use the same typed frontend for both builds, including when
             // only a dependency uses typed syntax. Never report expanded
             // positions as source lines without an origin map.
@@ -853,6 +854,7 @@ impl Linker<'_> {
         Ok(file)
     }
 
+    // TODO WATT-042 Link approved separate units against entry-owned state and reject absent or conflicting definitions.
     fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
         let parent = path.parent().context("missing parent")?;
         let file = if self.buffers.is_some() {
@@ -911,6 +913,7 @@ impl Linker<'_> {
         self.link(path, Some((raw, source)))
     }
 
+    // TODO WATT-041 Define explicit unit ownership and symbol resolution before enabling shared entry state.
     // The entry pairs its original text (for revision checks) with the
     // assembled module. Dependencies still resolve and read their own inputs.
     fn link(
@@ -1335,6 +1338,7 @@ impl Linker<'_> {
         let mut globals = enc::GlobalSection::new();
         let mut start = None;
         let mut count = None;
+        // TODO WATT-043 Check opt-in data reservations using decoded byte ranges and report both source locations.
         let mut data = enc::DataSection::new();
         let mut imported = 0;
         for item in Parser::new(0).parse_all(bytes) {

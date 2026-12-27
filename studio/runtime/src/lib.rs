@@ -97,6 +97,7 @@ fn policy(module: &Module, suite: bool) -> Result<Policy, Box<dyn std::error::Er
         return Err("Duplicate suite metadata".into());
     }
     let policy: Policy = serde_json::from_slice(section.data())?;
+    // TODO WATT-030 Accept effect and generated-case metadata only after both runners enforce the same policy.
     if !policy.effects.is_empty() || !policy.samples.is_empty() || policy.minimum > Some(100) {
         return Err("Unsupported suite metadata".into());
     }

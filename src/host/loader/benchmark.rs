@@ -175,6 +175,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
     })
 }
 
+// TODO WATT-034 Replace Rust profile orchestration with a shared guest driver and keep clocks and sampling on the host.
 pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
     // Older disk shells only requested counters. Preserve their execution budget.
     let mut fields = args.to_vec();

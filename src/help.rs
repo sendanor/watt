@@ -149,6 +149,7 @@ fn similar(a: &str, b: &str) -> bool {
             && a[i + 2..] == b[i + 2..])
 }
 
+// TODO WATT-047 Compare every native option, alias, default and delegated parser against both guest hosts.
 pub fn show(args: &[String]) -> Result<bool> {
     let Some(command) = args.first() else {
         println!("{OVERVIEW}");

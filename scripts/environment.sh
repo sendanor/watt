@@ -41,6 +41,7 @@ seed_disk() {
 shell() {
     PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
 }
+# TODO WATT-002 Reconcile the combined disk and guest controls with editor tests and check the counted launch rollback.
 exercise() {
     for tool in c2 compiler editor shell tools source library; do
         "$watt" disk cat "$disk" "$tool.wasm" > "$work/$tool.wasm"

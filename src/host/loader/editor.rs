@@ -78,6 +78,7 @@ impl Scope {
         crate::host::record_layout(Some(&self.compiler), &self.text, name)
     }
 
+    // TODO WATT-025 Run the same editing tool on both mounts and discard invalid handles, output, traps and timeouts.
     fn invoke(&mut self, verb: &str, extra: &[&str], patch: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut input = Disk::new(std::path::Path::new(""))?;
         input.insert(&self.path, self.text.clone())?;

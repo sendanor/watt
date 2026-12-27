@@ -714,7 +714,7 @@ impl Disk {
     }
 }
 
-// TODO(portability): Expose full disk administration to WATT through scoped virtual mounts instead of native paths.
+// TODO(portability) WATT-035 Expose remaining disk administration through scoped virtual mounts without host paths.
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
         [op, source, dest] if op == "migrate" => {

@@ -107,7 +107,7 @@ impl Options {
     }
 }
 
-// TODO(portability): Move bench and profile into WATT with explicit timer and sampling capabilities.
+// TODO(portability) WATT-033 Match WATT benchmark and profile reports with explicit host grants for timers and sampling.
 pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let profile = command == "profile";
     let mut o = Options {

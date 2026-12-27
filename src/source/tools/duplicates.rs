@@ -137,6 +137,7 @@ impl Selection<'_> {
         let [_, path, name, decl] = import.children.as_slice() else {
             return None;
         };
+        // TODO WATT-020 Resolve re-exports and incomplete callers and account for skipped bodies and differing literals.
         let file = crate::compiler::snapshot_import(parent, &path.string().ok()?)?;
         let source = self.files.get_key_value(&file)?.0;
         let ordinal = self.libraries.len();

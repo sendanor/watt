@@ -13,6 +13,7 @@ pub(super) struct ParameterHint<'a> {
 }
 
 impl<'a> Tree<'a> {
+    // TODO WATT-023 Port native parameter hints to guest queries, formatter previews and bounded language-server sessions.
     pub(super) fn parameter_hints<'b>(&self, view: &'b Snapshot) -> Vec<ParameterHint<'b>> {
         // The analyzed view follows declaration order. Export display names
         // and synthetic names for anonymous functions are not WAT bindings.

@@ -1,6 +1,6 @@
 # What this checkout supports
 
-The [public roadmap](https://wattlang.site/docs/mvp) describes a sequence of milestones. The table below describes the local commands and the checks that exercise them. C0 is the Rust seed and CLI. C1 through C3 are successive builds of the [compiler written in WATT](compiler.watt). The browser Playground can use a different pinned version.
+The [implementation plan](../PLAN.md) tracks work and verification for each part of the toolchain. The [public roadmap](https://wattlang.site/docs/mvp) describes a sequence of milestones. The table below describes the local commands and the checks that exercise them. C0 is the Rust seed and CLI. C1 through C3 are successive builds of the [compiler written in WATT](compiler.watt). The browser Playground can use a different pinned version.
 
 | MVP | What you can do | Reproduce the check from the repository root |
 | --- | --- | --- |
@@ -19,8 +19,8 @@ The [seed compiler](seed.md) provides the MVP 0 build and test workflow. The [MV
 ## Where the limits matter
 
 - C0 and C3 implement the [shared WAT profile](compatibility.md#shared-source-profile) and use the same typed checker. Full WAT conformance remains outside that profile.
-- The Rust CLI provides the wider development tools. Expand macros and pipelines before giving them to C3. Use C0 to extract contracts and benchmark suites. A compatible C3 binary can be the target.
-- Line coverage measures the entry source. Check each library as an entry. The current source maps cover the WAT-based frontend, including local linking and macro expansion. Guest-only typed specialization and arbitrary prebuilt Wasm lack those maps.
+- Expand macros and pipelines before giving them to C3. Use C0 for contracts and generated cases. Both C0 and C3 can [extract benchmark suites](measure.md#save-a-harness-in-studio-or-the-virtual-shell).
+- Line coverage measures the entry source. Check each library as an entry. C0 rejects coverage when a typed build requires an expanded entry. For profiling, the [guest source map](measure.md#guest-source-map) attributes specializations to their template bodies. Raw Wasm inputs bypass map extraction.
 - The proof checker returns `unknown` outside its [initial profile](proof.md#limits-of-the-initial-profile). CPU sampling can miss short runs. Linear memory growth alone cannot measure allocation counts or live bytes. These measurements stay unavailable without allocator instrumentation.
 - The [MVP 9 agent](agent.md) is optional. Its tests use scripted model responses. Accepted source builds offline without an agent or a model credential.
 

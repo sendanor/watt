@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
 mkdir -p target
 . ./scripts/scratch.sh
+# TODO WATT-006 Compare both compiler generations, independent WASI output and private rebuilds from the same sources.
 watt_testdir target/bootstrap.XXXXXXXX
 work=$watt_tmp
 cp bootstrap/compiler.watt examples/hello.wat examples/hello-wasi.wat examples/bytes.watt examples/square/* "$work/"

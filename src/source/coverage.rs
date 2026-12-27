@@ -15,6 +15,7 @@ pub struct Probes {
     indices: BTreeMap<usize, u32>,
 }
 
+// TODO WATT-010 Report taken and untaken edges independently of physical line hits.
 #[derive(Serialize)]
 pub struct Summary {
     pub covered: usize,

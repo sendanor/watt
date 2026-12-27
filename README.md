@@ -382,7 +382,7 @@ Expect `Hello`. The program gets one request. Credentials stay on the host.
 - **Work offline.** The [workspace guide](bootstrap/mvp2.md) shows how to run the shell, compiler and tests on a disk image or ordinary files tracked by Git.
 - **Check compatibility.** The [feature guide](bootstrap/compatibility.md) lists supported WAT forms and limits.
 
-WATT is experimental. Check [what this checkout supports](bootstrap/milestones.md) and the [public roadmap](https://wattlang.site/docs/mvp).
+WATT is experimental. Check [what this checkout supports](bootstrap/milestones.md). The [implementation plan](PLAN.md) tracks priorities, acceptance tests and verified revisions. The [public roadmap](https://wattlang.site/docs/mvp) describes the longer-term milestones.
 
 ## Feedback
 

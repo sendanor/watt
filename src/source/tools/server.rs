@@ -516,6 +516,7 @@ fn frame_size(
     }
 }
 
+// TODO WATT-026 Replay lifecycle, overlay and error frames across both transports with isolated sessions.
 pub(super) fn session(command: &str) -> Result<u8> {
     let mut input = io::stdin().lock();
     let mut output = crate::output::Stdout;

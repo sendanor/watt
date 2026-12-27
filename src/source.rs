@@ -272,6 +272,7 @@ impl<'a> Form<'a> {
         })?)
     }
 
+    // TODO WATT-045 Evaluate explicit selection of a shared nominal declaration without merging types by spelling.
     fn type_import(&self, span: Span) -> Result<TypeImport> {
         let [_, module, name, decl] = self.children.as_slice() else {
             bail!("malformed type import");

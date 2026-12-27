@@ -45,6 +45,7 @@ cargo build --locked "$@"
 find src -type f -name '*.rs' -print | sort > "$work/expected"
 sed -n 's|^SF:.*/src/|src/|p' "$out/rust.lcov" | sort > "$work/measured"
 diff -u "$work/expected" "$work/measured"
+# TODO WATT-004 Remeasure every production file and exercise each remaining missed line and function.
 # Check exact counts. A percentage rounded to 100.00 can hide missed lines.
 awk -F: '
     /^LF:/  { lines += $2 }

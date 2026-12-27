@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
 . ./scripts/scratch.sh
+# TODO WATT-005 Record fresh native and independent assembler checks against one frozen revision.
 watt_scratch verify
 work=$watt_tmp
 wat2wasm examples/hello.wat -o "$work/reference.wasm"

@@ -293,6 +293,7 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
     Ok(())
 }
 
+// TODO WATT-018 Compare scoped documentation formats and strict warnings on incomplete and linked inputs.
 pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
     // Bound warning display only. Always keep a compiler error visible
     // and compute strict status from the complete analysis in the caller.

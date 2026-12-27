@@ -6,6 +6,7 @@ const { mkdtempSync, rmSync, writeFileSync } = require("node:fs")
 
 process.chdir(resolve(__dirname, ".."))
 const watt = process.env.WATT || "target/debug/watt"
+// TODO WATT-048 Audit source tasks, guide claims and public fixtures against the accepted command behavior.
 const files = execFileSync("git", ["ls-files", "-z", "--", "*.watt", "*.wat"], {
   encoding: "utf8"
 }).split("\0").filter(Boolean)

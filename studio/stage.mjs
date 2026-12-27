@@ -7,6 +7,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 if (process.argv.length !== 3) throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT");
 const site = resolve(process.argv[2]);
 const watt = process.env.WATT ? resolve(process.env.WATT) : join(root, "target/debug/watt");
+// TODO WATT-050 Compare the approved staged toolset, catalog and access boundaries with the deployed installation.
 const manifest = join(site, ".openai/hosting.json");
 const settings = JSON.parse(readFileSync(manifest));
 if (!settings.project_id || settings.static) throw Error("Select a registered Worker checkout");

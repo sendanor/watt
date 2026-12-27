@@ -213,6 +213,7 @@ impl Grant {
     }
 }
 
+// TODO WATT-040 Exercise provider adapters with synthetic replies and require a separate host grant for each allowed request.
 pub(super) fn generate(
     mut caller: Caller<'_, Command>,
     input: u32,

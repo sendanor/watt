@@ -47,6 +47,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 // Do not consume a following option as the file to overwrite. A literal
 // dash-leading filename can be written as ./-name. Export names and guest
 // arguments are separate operands and can start with a dash.
+// TODO WATT-028 Cross-check command options and output aliases before committing any build or report.
 fn output_path(flag: &str, value: String) -> Result<PathBuf> {
     ensure!(
         !value.is_empty() && !value.starts_with('-'),
@@ -154,7 +155,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     ) {
         return source::tools::cli(&command, args.collect());
     }
-    // TODO(portability): Extend indexed WATT draft previews with the native retry, session, evidence and workload options.
+    // TODO(portability) WATT-038 Match native proposal history, pinned reuse, retries and resumable sessions in both WATT hosts.
     if matches!(
         command.as_str(),
         "index" | "generate" | "optimize" | "explain"
