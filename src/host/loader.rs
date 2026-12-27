@@ -217,19 +217,16 @@ fn scalar(bytes: &[u8], args: &[String]) -> Result<()> {
     invoke_scalar(&module, args)
 }
 
-fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
-    let mut store = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
-    let instance = wasmtime::Instance::new(&mut store, module, &[])?;
-    let function = instance
-        .get_func(&mut store, &args[0])
-        .context("function not exported")?;
-    let signature = function.ty(&store);
+fn scalar_arguments(
+    signature: &wasmtime::FuncType,
+    words: &[String],
+) -> Result<Vec<wasmtime::Val>> {
     ensure!(
-        signature.params().len() == args.len() - 1,
+        signature.params().len() == words.len(),
         "wrong argument count"
     );
-    let mut values = Vec::new();
-    for (ty, word) in signature.params().zip(&args[1..]) {
+    let mut values = Vec::with_capacity(words.len());
+    for (ty, word) in signature.params().zip(words) {
         use wasmtime::{Val, ValType};
         values.push(match ty {
             ValType::I32 => Val::I32(word.parse()?),
@@ -239,6 +236,20 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
             _ => bail!("expected scalar argument"),
         });
     }
+    Ok(values)
+}
+
+fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
+    let mut store = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
+    let instance = wasmtime::Instance::new(&mut store, module, &[])?;
+    // Shell input errors abort the command without a Wasm backtrace.
+    // Keep instantiation and execution traps on the normal trap path.
+    let function = instance
+        .get_func(&mut store, &args[0])
+        .ok_or_else(|| Rejection("function not exported".into()))?;
+    let signature = function.ty(&store);
+    let values =
+        scalar_arguments(&signature, &args[1..]).map_err(|error| Rejection(error.to_string()))?;
     let mut results = vec![wasmtime::Val::I32(0); signature.results().len()];
     function.call(&mut store, &values, &mut results)?;
     let mut output = Vec::new();

@@ -39,7 +39,9 @@ try {
 `
   write("case.watt", suite)
   write("bad.watt", suite.replace("expect 7", "expect 7.5"))
-  write("entry.watt", '(module (func (export "read") (param i32) (result i32) local.get 0))')
+  write("entry.watt", '(module (func (export "read") (param i32) (result i32) local.get 0)' +
+    ' (func (export "read 7") (result i32) i32.const 42)' +
+    ' (func (export "fail") (result i32) unreachable))')
   run(["build", "entry.watt", "-o", "out.wasm"])
   write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
@@ -122,6 +124,25 @@ try {
     run(["disk", "put", "qa.disk", file, file])
   }
   const before = read("qa.disk")
+  // The trusted shell keeps one quoted export distinct from a name and
+  // a number. Only the body of fail should produce a Wasm trap here.
+  const calls = 'run --invoke "read 7" out.wasm\nrun --disk /home out.wasm read 7\n'
+  assert.equal(invoke(shell, 0, calls).stdout.toString(), "42\n7\n")
+  for (const [args, reason] of [
+    [["src/entry.watt", "--invoke", "read 9"], /function not exported/],
+    [["out.wasm", "read"], /wrong argument count/],
+    [["--disk", "/home", "out.wasm", "read", "7 8"], /invalid digit/],
+  ]) {
+    const error = run([...shell, "--", "run", ...args], 2)
+    assert.match(error, reason)
+    assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
+    assert.deepEqual(read("qa.disk"), before)
+  }
+  const trap = run([...shell, "--", "run", "out.wasm", "fail"], 2)
+  assert.match(trap, /command trapped/)
+  assert.match(trap, /unreachable/)
+  assert.deepEqual(read("qa.disk"), before)
+
   const checks = declarationCases.map(([file]) => "query " + file + "\n").join("")
   const responses = invoke(shell, 0, "check bindings.watt\ncheck empty.watt\n" + checks)
     .stdout.toString().trim().split("\n").map(line => JSON.parse(line))
