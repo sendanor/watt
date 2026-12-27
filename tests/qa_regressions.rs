@@ -3811,3 +3811,78 @@ fn unknown_suite_members_cannot_add_a_verdict_line() {
         assert_eq!(p.read("suite.wasm"), saved);
     }
 }
+
+#[test]
+fn an_external_declaration_cannot_retype_an_inline_trap_case() {
+    let p = Project::new("trap-result-abi");
+    p.put(
+        "entry.watt",
+        r#"(module (func (export "div") (param i32 i32) (result i32)
+          (test $zero (args 8 0) (expect (trap integer-divide-by-zero)))
+          local.get 0 local.get 1 i32.div_s))"#,
+    );
+    let api = "(interface $Api (func $div (param i32 i32) (result i32)))
+               (test-suite $Checks (target $Api))";
+    p.put("same.watt", api);
+    p.put("wide.watt", &api.replace("result i32", "result i64"));
+    let wide = r#"(module (func (export "div") (param i32 i32) (result i64)
+          local.get 0 local.get 1 i32.div_s i64.extend_i32_s))"#;
+    p.put("replacement.watt", wide);
+    p.put(
+        "exact.watt",
+        &wide
+            .replace("result i64", "result i32")
+            .replace(" i64.extend_i32_s", ""),
+    );
+    p.cli(
+        &[
+            "build",
+            "replacement.watt",
+            "--no-cache",
+            "-o",
+            "replacement.wasm",
+        ],
+        0,
+    );
+    let merged = |suite: &str, target: &str, status| {
+        p.cli(
+            &[
+                "test",
+                "entry.watt",
+                "--suite",
+                suite,
+                "--target",
+                target,
+                "--report",
+                "cases.json",
+            ],
+            status,
+        )
+    };
+    assert!(merged("same.watt", "exact.watt", 0).contains("PASS test_div@zero"));
+    let previous = p.read("cases.json");
+    let report: serde_json::Value = serde_json::from_slice(&previous).unwrap();
+    assert_eq!(report["tests"][0]["result"], "i32");
+
+    // A trap wrapper drops the return value. The module can validate with
+    // either result type, but the case still requires its original ABI.
+    for target in ["replacement.watt", "replacement.wasm"] {
+        let direct = p.cli(&["test", "entry.watt", "--target", target], 2);
+        assert!(
+            direct.contains("incompatible binding target.div"),
+            "{direct}"
+        );
+        let err = merged("wide.watt", target, 2);
+        assert!(
+            err.contains("signature") || err.contains("incompatible"),
+            "{err}"
+        );
+        assert!(err.contains("div") && !err.contains("PASS "), "{err}");
+        assert_eq!(p.read("cases.json"), previous);
+    }
+    p.put(
+        "returns.watt",
+        r#"(module (func (export "div") (param i32 i32) (result i32) i32.const 0))"#,
+    );
+    assert!(merged("same.watt", "returns.watt", 1).contains("FAIL test_div@zero"));
+}
