@@ -812,7 +812,7 @@ fn parse_module(
                 // Only declarations in the header can be removed. Leave any
                 // later ones in place so the assembler rejects them, including
                 // declarations between a flat opcode and its immediate.
-                if let Some(rule) = contract::parse(&positions, field, &display)? {
+                if let Some(rule) = contract::parse(&positions, field, display)? {
                     rules.insert(function, rule);
                     for clause in field
                         .function_header()
@@ -837,7 +837,7 @@ fn parse_module(
                     let start = span.start;
                     blank(&mut wat[start..span.end]);
                     let case = test
-                        .inline_from(function, span, 1, &display)
+                        .inline_from(function, span, 1, display)
                         .with_context(|| expand::Located(start, "invalid inline test".into()))?;
                     tests.push(case);
                 }
