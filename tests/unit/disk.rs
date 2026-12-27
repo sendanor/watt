@@ -106,3 +106,29 @@ fn selective_reads_and_publication_have_bounded_payload_io() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn indexed_range_edits_detach_the_staged_copy_and_predict_the_published_revision() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("watt-detach-{}", std::process::id()));
+    let mut image = Disk::new(&path)?;
+    image.indexed = Some(0);
+    image.insert("file", b"price=5\n".to_vec())?;
+    image.publish()?;
+
+    let original = Disk::open(&path)?;
+    let mut staged = original.clone();
+    staged.write("file", 6, b"7")?;
+    assert_eq!(staged.get("file")?, b"price=7\n");
+    assert_eq!(original.get("file")?, b"price=5\n");
+    let preview = staged.revision()?;
+    assert_ne!(preview, original.revision()?);
+    assert_eq!(Disk::open(&path)?.revision()?, original.revision()?);
+    staged.publish()?;
+    let reopened = Disk::open(&path)?;
+    assert_eq!(reopened.revision()?, preview);
+    assert_eq!(reopened.get("file")?, b"price=7\n");
+    assert_eq!(original.get("file")?, b"price=5\n");
+    drop((original, reopened));
+    fs::remove_file(path)?;
+    Ok(())
+}

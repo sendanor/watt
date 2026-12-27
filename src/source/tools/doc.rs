@@ -58,11 +58,57 @@ pub(super) fn tasks(tree: &Tree<'_>, view: &mut Snapshot) {
     }
 }
 
-fn typed(text: &str) -> (&str, &str) {
-    if let Some((ty, rest)) = text.strip_prefix('{').and_then(|s| s.split_once('}')) {
-        (ty, rest.trim_start())
-    } else {
-        ("", text)
+// A quoted type name can contain spaces and braces, including the closing
+// brace of a Unicode escape. Keep the original text for fields and spans.
+fn type_boundary(text: &str, delimiter: char) -> usize {
+    let mut at = 0;
+    while let Some(c) = text[at..].find([delimiter, '$']) {
+        at += c;
+        if text[at..].starts_with(delimiter) {
+            return at;
+        }
+        at += 1;
+        if text[at..].starts_with('"') {
+            let Some(end) = quote_end(&text[at..]) else {
+                return text[at..].find(delimiter).map_or(text.len(), |i| at + i);
+            };
+            at += end;
+        }
+    }
+    text.len()
+}
+
+fn typed(text: &str, signature: bool) -> (&str, &str) {
+    if let Some(body) = text.strip_prefix('{') {
+        let close = if signature {
+            type_boundary(body, '}')
+        } else {
+            body.find('}').unwrap_or(body.len())
+        };
+        if close < body.len() {
+            return (&body[..close], body[close + 1..].trim_start());
+        }
+    }
+    ("", text)
+}
+
+// Keep result order and separators significant. Only identifier spellings
+// can differ, so a named $i32 never matches the primitive i32.
+fn same_types(mut a: &str, mut b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    loop {
+        let (left, rest_a) = a.split_at(type_boundary(a, ' '));
+        let (right, rest_b) = b.split_at(type_boundary(b, ' '));
+        if !same_identifier(left, right) {
+            return false;
+        }
+        if rest_a.is_empty() || rest_b.is_empty() {
+            return rest_a == rest_b;
+        }
+        a = &rest_a[1..];
+        b = &rest_b[1..];
     }
 }
 
@@ -75,16 +121,17 @@ fn binding_key(name: &str) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
+fn quote_end(text: &str) -> Option<usize> {
+    let mut end = 0;
+    let token = wast::lexer::Lexer::new(text).parse(&mut end).ok()??;
+    (token.kind == TokenKind::String).then_some(end)
+}
+
 fn parameter_name(value: &str) -> &str {
     let quoted = value.strip_prefix('$').unwrap_or(value);
     if quoted.starts_with('"') {
-        let mut end = 0;
-        if wast::lexer::Lexer::new(quoted)
-            .parse(&mut end)
-            .ok()
-            .flatten()
-            .is_some_and(|token| token.kind == TokenKind::String)
-            && quoted[end..].chars().next().is_none_or(char::is_whitespace)
+        if let Some(end) = quote_end(quoted)
+            .filter(|&end| quoted[end..].chars().next().is_none_or(char::is_whitespace))
         {
             return &value[..value.len() - quoted.len() + end];
         }
@@ -141,7 +188,7 @@ pub(super) fn bind(
         for (pos, line) in lines(tree, t) {
             let tag = line.split_whitespace().next().unwrap_or("");
             let body = line[tag.len()..].trim_start();
-            let (mut ty, mut value) = typed(body);
+            let (mut ty, mut value) = typed(body, matches!(tag, "@param" | "@returns" | "@return"));
             let mut field = tag.trim_start_matches('@').to_string();
             let mut parameter = None;
             match tag {
@@ -169,7 +216,9 @@ pub(super) fn bind(
                             format!("{} has no parameter named {name}", sym.name),
                             span,
                         );
-                    } else if !ty.is_empty() && parameter.is_some_and(|i| sym.params[i].1 != ty) {
+                    } else if !ty.is_empty()
+                        && parameter.is_some_and(|i| !same_identifier(&sym.params[i].1, ty))
+                    {
                         view.warn("DOC_PARAM_TYPE", format!("Incorrect type for {name}"), span);
                     }
                     field = format!("param/{id}");
@@ -178,7 +227,7 @@ pub(super) fn bind(
                 "@returns" | "@return" => {
                     field = "returns".into();
                     let actual = sym.results.join(" ");
-                    if actual.is_empty() || (!ty.is_empty() && ty != actual) {
+                    if actual.is_empty() || (!ty.is_empty() && !same_types(ty, &actual)) {
                         view.warn(
                             "DOC_RETURN_TYPE",
                             format!("{} returns ({actual})", sym.name),
@@ -211,14 +260,40 @@ pub(super) fn bind(
     }
 }
 
-// A named function keeps its source spelling in field IDs. An anonymous
-// function's display name may already contain decoded export bytes.
-fn declaration_name(symbol: &Symbol) -> Result<std::borrow::Cow<'_, str>> {
+// Display names can include synthetic ordinals. Only a declared identifier
+// or the first decoded export of an anonymous stub can select its owner.
+fn declaration_name(symbol: &Symbol) -> Result<Cow<'_, str>> {
     if symbol.named {
         binding_key(&symbol.name).context("invalid declaration name")
     } else {
-        Ok(std::borrow::Cow::Borrowed(&symbol.name))
+        Ok(Cow::Borrowed(
+            symbol.exports.first().context("unknown symbol")?,
+        ))
     }
+}
+
+// Decode each implementation name once per file. A declaration and an
+// export may name the same function. Only distinct owners are ambiguous.
+fn declaration_owners(symbols: &[Symbol]) -> BTreeMap<String, Option<usize>> {
+    let mut owners = BTreeMap::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        let declared = if symbol.named {
+            binding_key(&symbol.name).map(Cow::into_owned)
+        } else {
+            None
+        };
+        for name in declared.into_iter().chain(symbol.exports.iter().cloned()) {
+            owners
+                .entry(name)
+                .and_modify(|owner| {
+                    if *owner != Some(index) {
+                        *owner = None;
+                    }
+                })
+                .or_insert(Some(index));
+        }
+    }
+    owners
 }
 
 pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
@@ -230,14 +305,14 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
         !view.module.is_empty() && same_identifier(&external.module, &view.module),
         "external docs require the same named module"
     );
+    let owners = declaration_owners(&view.symbols);
     for sym in external.symbols {
         let key = declaration_name(&sym)?;
-        let mut matches = view.symbols.iter_mut().filter(|s| {
-            declaration_name(s).is_ok_and(|name| name == key)
-                || s.exports.iter().any(|name| name == key.as_ref())
-        });
-        let target = matches.next().context("unknown symbol")?;
-        ensure!(matches.next().is_none(), "ambiguous symbol");
+        let index = owners
+            .get(key.as_ref())
+            .context("unknown symbol")?
+            .context("ambiguous symbol")?;
+        let target = &mut view.symbols[index];
         let name = &target.name;
         ensure!(
             sym.params.len() == target.params.len()
@@ -257,7 +332,8 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                     .iter()
                     .zip(&target.results)
                     .all(|(ty, actual)| same_identifier(ty, actual)),
-            "external signature mismatch for {name}"
+            "external signature mismatch for {}",
+            crate::output::single_line(name)
         );
         for mut field in sym.fields.into_iter().filter(|f| f.kind == "doc") {
             field.id = format!("{}{}", name, &field.id[sym.name.len()..]);
@@ -268,7 +344,13 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                     old.id == field.id
                 }
             }) {
-                if old.value != field.value || old.ty != field.ty {
+                let key = &field.id[name.len()..];
+                let same_type = if key == "/doc/returns" || key.starts_with("/doc/param/") {
+                    same_types(&old.ty, &field.ty)
+                } else {
+                    old.ty == field.ty
+                };
+                if old.value != field.value || !same_type {
                     view.diagnostics.push(Diagnostic {
                         code: "DOC_CONFLICT".into(),
                         message: format!("Conflicting {}", field.id),

@@ -2,14 +2,15 @@
 use super::{flag, identifier_key, read_source, same_identifier, Form, Tree};
 use crate::source::index;
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use serde::{ser::SerializeStruct, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
+// Occurrences sort by path and source position. The wire format uses
+// alphabetical keys, independent of the order used for comparison.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Location {
     path: String,
     start: usize,
@@ -19,20 +20,42 @@ struct Location {
     symbol: String,
 }
 
+impl Serialize for Location {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("Location", 6)?;
+        row.serialize_field("end", &self.end)?;
+        row.serialize_field("endLine", &self.end_line)?;
+        row.serialize_field("path", &self.path)?;
+        row.serialize_field("start", &self.start)?;
+        row.serialize_field("startLine", &self.start_line)?;
+        row.serialize_field("symbol", &self.symbol)?;
+        row.end()
+    }
+}
+
 #[derive(Serialize)]
 struct Group {
     kind: &'static str,
-    unit: &'static str,
     occurrences: Vec<Location>,
+    unit: &'static str,
+}
+
+#[derive(Serialize)]
+struct Report {
+    groups: Vec<Group>,
+    revision: String,
 }
 
 // Keep structural delimiters distinct from every possible source token.
 // Bindings and constants have separate namespaces even for numeric operands.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Atom {
+// The selected source strings outlive grouping. Borrow their tokens so
+// recording a block never has to allocate another copy of each opcode.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Atom<'a> {
     Open,
     Close,
-    Token(String),
+    Token(&'a str),
+    MemoryArg(&'static str, usize),
     // The preceding opcode identifies the namespace. The file ordinal
     // distinguishes separate instances even when import names match.
     Binding(usize, usize),
@@ -40,20 +63,20 @@ enum Atom {
     Nominal(usize, usize),
     Local(usize),
     Label(usize),
-    Literal(String),
+    Literal(&'a str),
 }
 
 // Group first by the instruction tree, then by the ordered literal values.
 // The second key distinguishes exact copies within a family of variants.
-type Variants = BTreeMap<Vec<String>, BTreeSet<Location>>;
+type Variants<'a> = BTreeMap<Vec<&'a str>, BTreeSet<Location>>;
 
 #[derive(Default)]
-struct Matches {
-    shapes: BTreeMap<(&'static str, Vec<Atom>), Variants>,
+struct Matches<'a> {
+    shapes: BTreeMap<(&'static str, Vec<Atom<'a>>), Variants<'a>>,
 }
 
-impl Matches {
-    fn record(&mut self, unit: &'static str, mut shape: Vec<Atom>, occurrence: Location) {
+impl<'a> Matches<'a> {
+    fn record(&mut self, unit: &'static str, mut shape: Vec<Atom<'a>>, occurrence: Location) {
         let mut values = Vec::new();
         for atom in &mut shape {
             if let Atom::Literal(value) = atom {
@@ -130,10 +153,10 @@ struct Selection<'a> {
     libraries: BTreeMap<PathBuf, (usize, Exports)>,
 }
 
-impl Selection<'_> {
+impl<'a> Selection<'a> {
     // Resolve against the selected paths only. File identity is part of
     // the key because independent links can assign the same function index.
-    fn binding(&mut self, parent: &Path, import: &Form<'_>) -> Option<Atom> {
+    fn binding(&mut self, parent: &Path, import: &Form<'_>) -> Option<Atom<'a>> {
         let [_, path, name, decl] = import.children.as_slice() else {
             return None;
         };
@@ -163,22 +186,22 @@ struct Module<'a> {
     owner: usize,
     globals: Namespace<'a>,
     functions: Namespace<'a>,
-    imported: BTreeMap<usize, Option<Atom>>,
+    imported: BTreeMap<usize, Option<Atom<'a>>>,
     memories: Namespace<'a>,
-    types: BTreeMap<Cow<'a, str>, Option<Atom>>,
+    types: BTreeMap<Cow<'a, str>, Option<Atom<'a>>>,
 }
 
 impl<'a> Module<'a> {
-    fn scalar(&self, name: &str) -> Option<Atom> {
+    fn scalar(&self, name: &'a str) -> Option<Atom<'a>> {
         match name {
-            "i32" | "i64" | "f32" | "f64" => Some(Atom::Token(name.into())),
-            _ => self.types.get(identifier_key(name)?.as_ref())?.clone(),
+            "i32" | "i64" | "f32" | "f64" => Some(Atom::Token(name)),
+            _ => *self.types.get(identifier_key(name)?.as_ref())?,
         }
     }
 
     // Imports occupy slots in the same index space as definitions. Never
     // open a dependency to infer whether separate instances share state.
-    fn read(tree: &Tree<'a>, owner: usize, parent: &Path, selection: &mut Selection<'_>) -> Self {
+    fn read(tree: &Tree<'a>, owner: usize, parent: &Path, selection: &mut Selection<'a>) -> Self {
         let mut module = Self {
             owner,
             ..Self::default()
@@ -269,18 +292,25 @@ fn access(op: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+enum Sequence {
+    Function,
+    Folded,
+    Condition,
+}
+
 #[derive(Default)]
 struct Function<'a> {
     locals: BTreeMap<Cow<'a, str>, usize>,
     count: usize,
-    signature: Vec<Atom>,
+    signature: Vec<Atom<'a>>,
     labels: Vec<Option<&'a str>>,
-    blocks: Vec<(usize, usize, Vec<Atom>)>,
+    blocks: Vec<(usize, usize, Vec<Atom<'a>>)>,
 }
 
 impl<'a> Function<'a> {
     // Keep declaration order for both named and grouped index slots.
-    fn declare(&mut self, module: &Module<'_>, form: &Form<'a>, named: bool) -> Option<()> {
+    fn declare(&mut self, module: &Module<'a>, form: &Form<'a>, named: bool) -> Option<()> {
         let mut types = &form.children[1..];
         if named {
             let name = identifier_key(types[0].text)?;
@@ -290,24 +320,36 @@ impl<'a> Function<'a> {
             types = &types[1..];
         }
         for ty in types {
-            self.signature.push(Atom::Token(form.head().into()));
+            self.signature.push(Atom::Token(form.head()));
             self.signature.push(module.scalar(ty.text)?);
             self.count += usize::from(form.head() != "result");
         }
         Some(())
     }
 
-    fn sequence<'b>(
+    fn sequence(
         &mut self,
-        module: &Module<'_>,
-        nodes: impl Iterator<Item = &'b Form<'a>>,
-        out: &mut Vec<Atom>,
-        record_regions: bool,
-    ) -> Option<()>
-    where
-        'a: 'b,
-    {
-        let mut iter = nodes.peekable();
+        module: &Module<'a>,
+        nodes: &[Form<'a>],
+        out: &mut Vec<Atom<'a>>,
+        context: Sequence,
+    ) -> Option<()> {
+        // Walk the original slice even on incomplete drafts with intervening
+        // headers. A folded result group belongs to the instruction itself.
+        let mut iter = nodes
+            .iter()
+            .filter(|node| {
+                !matches!(context, Sequence::Function)
+                    || !matches!(
+                        node.head(),
+                        "param" | "local" | "result" | "test" | "benchmark" | "export"
+                    )
+            })
+            .peekable();
+        let nested = match context {
+            Sequence::Condition => Sequence::Condition,
+            _ => Sequence::Folded,
+        };
         while let Some(node) = iter.next() {
             if !node.children.is_empty() {
                 let start = out.len();
@@ -315,24 +357,24 @@ impl<'a> Function<'a> {
                 let mut body = &node.children[..];
                 let scoped = matches!(node.head(), "block" | "loop" | "if");
                 if scoped {
-                    out.push(Atom::Token(node.head().into()));
+                    out.push(Atom::Token(node.head()));
                     let label = body.get(1).map(|n| n.text).filter(|s| s.starts_with('$'));
                     body = &body[1 + usize::from(label.is_some())..];
                     if node.head() == "if" {
                         // Folded operands run before the if's label enters scope.
                         let arms = body.iter().position(|child| child.head() == "then")?;
-                        self.sequence(module, body[..arms].iter(), out, false)?;
+                        self.sequence(module, &body[..arms], out, Sequence::Condition)?;
                         body = &body[arms..];
                     }
                     self.labels.push(label);
                 }
-                self.sequence(module, body.iter(), out, record_regions)?;
+                self.sequence(module, body, out, nested)?;
                 out.push(Atom::Close);
                 if scoped {
                     self.labels.pop();
                     // A nested region may branch to a different enclosing
                     // target. Only group independent outer regions.
-                    if record_regions && self.labels.is_empty() {
+                    if !matches!(context, Sequence::Condition) && self.labels.is_empty() {
                         self.blocks.push((
                             node.start,
                             node.start + node.text.len(),
@@ -343,7 +385,7 @@ impl<'a> Function<'a> {
                 continue;
             }
             let op = node.text;
-            out.push(Atom::Token(op.into()));
+            out.push(Atom::Token(op));
             match op {
                 "local.get" | "local.set" | "local.tee" => {
                     let operand = iter.next()?.text;
@@ -376,7 +418,7 @@ impl<'a> Function<'a> {
                     if value.starts_with('$') {
                         return None;
                     }
-                    out.push(Atom::Literal(value.into()));
+                    out.push(Atom::Literal(value));
                 }
                 "wrap" | "unwrap" => {
                     let ty = module.scalar(iter.next()?.text)?;
@@ -396,7 +438,7 @@ impl<'a> Function<'a> {
                         module
                             .imported
                             .get(&slot)
-                            .cloned()
+                            .copied()
                             .unwrap_or(Some(Atom::Binding(module.owner, slot)))?
                     } else {
                         Atom::Binding(module.owner, slot)
@@ -417,7 +459,7 @@ impl<'a> Function<'a> {
                     for prefix in ["offset=", "align="] {
                         if let Some(arg) = iter.next_if(|n| n.text.starts_with(prefix)) {
                             let value = index(&arg.text[prefix.len()..])?;
-                            out.push(Atom::Token(format!("{prefix}{value}")));
+                            out.push(Atom::MemoryArg(prefix, value));
                         }
                     }
                 }
@@ -436,7 +478,7 @@ impl<'a> Function<'a> {
     }
 }
 
-fn collect(tree: &Tree<'_>, path: &str, module: &Module<'_>, matches: &mut Matches) {
+fn collect<'a>(tree: &Tree<'a>, path: &str, module: &Module<'a>, matches: &mut Matches<'a>) {
     let lines: Vec<_> = tree
         .text
         .match_indices(['\r', '\n'])
@@ -457,25 +499,19 @@ fn collect(tree: &Tree<'_>, path: &str, module: &Module<'_>, matches: &mut Match
             .map(|n| n.text)
             .filter(|s| s.starts_with('$'));
         let mut function = Function::default();
-        let mut body = Vec::new();
-        let mut valid = true;
-        for node in &f.children[1 + usize::from(name.is_some())..] {
-            match node.head() {
-                "test" | "export" => continue,
-                "param" | "local" | "result" => {
-                    valid &= function
-                        .declare(module, node, tree.named_binding(node, f))
-                        .is_some()
-                }
-                _ => body.push(node),
-            }
-        }
+        let body = &f.children[1 + usize::from(name.is_some())..];
+        let valid = body.iter().all(|node| {
+            !matches!(node.head(), "param" | "local" | "result")
+                || function
+                    .declare(module, node, tree.named_binding(node, f))
+                    .is_some()
+        });
         let mut shape = function.signature.clone();
         if !valid
-            || body.is_empty()
             || function
-                .sequence(module, body.into_iter(), &mut shape, true)
+                .sequence(module, body, &mut shape, Sequence::Function)
                 .is_none()
+            || shape.len() == function.signature.len()
         {
             continue;
         }
@@ -546,9 +582,12 @@ pub(super) fn run(mut args: Vec<String>) -> Result<u8> {
         );
         collect(&tree, path, &module, &mut matches);
     }
-    println!(
-        "{}",
-        serde_json::json!({"revision":format!("{:x}",revision.finalize()),"groups":matches.groups()})
-    );
+    // Serialize once. Building a JSON value first would copy every path
+    // and symbol and allocate a sorted map for each occurrence.
+    let report = Report {
+        groups: matches.groups(),
+        revision: format!("{:x}", revision.finalize()),
+    };
+    println!("{}", serde_json::to_string(&report)?);
     Ok(0)
 }

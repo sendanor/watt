@@ -357,6 +357,82 @@ fn documentation_edits_cannot_remove_a_coverage_minimum() {
 }
 
 #[test]
+fn quoted_parameter_docs_bind_to_the_export_without_changing_its_name() {
+    let p = Project::new("external-quoted-param");
+    let source = r#"(module $shop
+      (func (export "price") (param $"unit price" i32) (result i32) local.get 0))"#;
+    let stub = r#"(module $shop
+      ;; @param {i32} $"unit price" Price in cents.
+      (func $price (param $"unit\20price" i32) (result i32)))"#;
+    p.put("price.wat", source);
+    let args = [
+        "doc",
+        "price.wat",
+        "--external",
+        "docs.wat",
+        "--json",
+        "--strict",
+    ];
+    p.put("docs.wat", stub);
+    let report = parse(&p.cli(&args, 0));
+    assert_eq!(report["diagnostics"], json!([]));
+    let symbol = &report["symbols"][0];
+    assert_eq!(symbol["name"], "price");
+    let field = &symbol["fields"][0];
+    assert_eq!(field["file"], "docs.wat");
+    assert_eq!(field["value"], "Price in cents.");
+    assert_eq!(
+        field["span"]["start"],
+        stub.find("Price in cents.").unwrap()
+    );
+    p.put("docs.wat", &stub.replace("unit price", "unit count"));
+    let warning = parse(&p.cli(&args, 1));
+    assert_eq!(warning["diagnostics"][0]["code"], "UNKNOWN_DOC_PARAM");
+    p.put("docs.wat", &stub.replace(r"unit\20price", r"unit\20count"));
+    assert!(p
+        .cli(&args, 2)
+        .contains("external signature mismatch for price"));
+    assert_eq!(p.read("price.wat"), source.as_bytes());
+}
+
+#[test]
+fn source_preview_keeps_separate_line_endings_and_refuses_invalid_utf8() {
+    let p = Project::new("preview-bytes");
+    let src = "(module\r  \t\n(func))";
+    p.put("lines.wat", src);
+    p.cli(&["fmt", "lines.wat", "--write"], 0);
+    assert_eq!(p.read("lines.wat"), b"(module\r \n  (func))");
+    p.cli(&["fmt", "lines.wat", "--check"], 0);
+    let bad = b"(module ;; \xff\n)";
+    std::fs::write(p.0.join("lines.wat"), bad).unwrap();
+    assert!(p
+        .cli(&["fmt", "lines.wat", "--write"], 2)
+        .contains("valid UTF-8"));
+    assert_eq!(p.read("lines.wat"), bad);
+}
+
+#[test]
+fn selectors_do_not_follow_literal_values_across_block_boundaries() {
+    let p = Project::new("selector-block");
+    let select = ["query", "test.wat", "--select", SELECT];
+    let source = |expr| format!(r#"(module (func (export "main") (result i32) {expr}))"#);
+    let direct = source("(block $sum (result i32) (i32.add (i32.const 1) (i32.const 2)))");
+    p.put("test.wat", &direct);
+    let match_at = parse(&p.cli(&select, 0));
+    assert_eq!(match_at["diagnostics"], json!([]));
+    assert_eq!(
+        match_at["node"]["span"]["start"],
+        direct.find(" 2)").unwrap() + 1
+    );
+    let indirect = source("(i32.add (i32.const 1) (block $value (result i32) (i32.const 2)))");
+    p.put("test.wat", &indirect);
+    p.cli(&["check", "test.wat"], 0);
+    assert!(p
+        .cli(&select, 2)
+        .contains("expected one operand match, found 0"));
+}
+
+#[test]
 fn docs_check_names_types_and_external_locations() {
     let p = Project::new("tags");
     let bad = DOC.replace("param cents", "param wrong");
@@ -869,12 +945,13 @@ fn parameter_hints_preserve_source_and_wasm() {
 fn parameter_hints_bind_identifiers_instead_of_export_names() {
     let p = Project::new("hint-identifier");
     // Both calls bind the quoted identifier. The anonymous export has
-    // the same display text as the first call but uses different units.
+    // the same display text as the first named call but uses different units.
+    // A numeric reference gets no hint from either spelling.
     let text = r#"(module
   (func (export "inc") (param $seconds i32) (result i32) (i32.const 77))
   (func $"inc" (param $metres i32) (result i32) (local.get $metres))
   (func $probe (export "probe") (result i32)
-    (; 🌍 ;) (i32.add (call $inc (i32.const 3)) (call $"in\63" (i32.const 5)))))"#
+    (drop (call 1 (i32.const 4))) (; 🌍 ;) (i32.add (call $inc (i32.const 3)) (call $"in\63" (i32.const 5)))))"#
         .replace('\n', "\r\n");
     p.put("calls.wat", &text);
     let report = parse(&p.cli(
@@ -1857,6 +1934,67 @@ fn incomplete_buffers_do_not_break_later_requests() {
 }
 
 #[test]
+fn malformed_argument_forms_cannot_be_edited_as_literal_fields() {
+    let p = Project::new("draft-arguments");
+    let valid = r#"(module (func $id (export "id") (param i32 i32) (result i32)
+        (test (args 7 11) (expect 11)) local.get 1))"#;
+    let invalid = valid.replace("args 7", "args (i32.const 7)");
+    for (text, malformed) in [(invalid.as_str(), true), (valid, false)] {
+        p.put("draft.watt", text);
+        let report = parse(&p.cli(&["query", "draft.watt"], 0));
+        assert_eq!(
+            !report["diagnostics"].as_array().unwrap().is_empty(),
+            malformed
+        );
+        let fields = report["symbols"][0]["fields"].as_array().unwrap();
+        assert_eq!(
+            fields.iter().any(|f| f["id"] == "id/test/0/arg/0"),
+            !malformed
+        );
+        let second = fields
+            .iter()
+            .find(|f| f["id"] == "id/test/0/arg/1")
+            .unwrap();
+        assert_eq!(second["value"], "11");
+        assert_eq!(second["span"]["start"], text.find("11").unwrap());
+    }
+}
+
+#[test]
+fn a_record_selector_drops_the_layout_on_a_broken_revision() {
+    let p = Project::new("layout-revisions");
+    let good = "(module (record $Point (field $x i32)))";
+    let bad = "(module (record $Point (field $x i32 offset=1)))";
+    let doc = json!({"uri":"untitled:point"});
+    let select = |id, name| {
+        json!({"method":"watt/query","id":id,
+        "params":{"textDocument":doc,"select":name}})
+    };
+    let layout = r#"(type "Point")"#;
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":doc["uri"],"version":1,"text":good}}}),
+            select(1, layout),
+            json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":doc["uri"],"version":2},"contentChanges":[{"text":bad}]}}),
+            select(2, layout),
+            select(3, r#"(typename "Point")"#),
+            json!({"method":"textDocument/hover","id":4,"params":{
+            "textDocument":doc,"position":{"line":0,"character":bad.len()}}}),
+        ],
+    );
+    let reply = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(reply(1)["result"]["type"]["size"], 4);
+    let broken = &reply(2)["result"];
+    assert_eq!(broken.get("type"), Some(&Value::Null));
+    assert_eq!(broken["diagnostics"][0]["code"], "INVALID_SOURCE");
+    assert_eq!(reply(3)["error"]["code"], -32602);
+    assert_eq!(reply(4).get("result"), Some(&Value::Null));
+}
+
+#[test]
 fn editor_checks_suite_directives_only_on_the_current_text() {
     let p = Project::new("suite-directive-tokens");
     let marker = ";; @coverage lines >= 50%\r\n";
@@ -2307,6 +2445,83 @@ fn generic_functions_keep_source_fields_outside_numeric_indices() {
 }
 
 #[test]
+fn external_docs_count_owners_once_and_resolve_only_requested_names() {
+    let p = Project::new("external-owner");
+    p.put(
+        "main.watt",
+        r#"(module $m
+            (func $"re\61d" (export "read") (export "alias") (result i32) i32.const 5)
+            (func $alias (export "other"))
+            (func (export "\22read\22")))"#,
+    );
+    let args = ["doc", "main.watt", "--external", "docs.watt", "--json"];
+    // The overlap on "alias" is harmless when neither stub requests it.
+    p.put(
+        "docs.watt",
+        r#"(module $m
+            ;; @since Literal quotes
+            (func $"\22read\22")
+            ;; @returns Value
+            (func $read (result i32)))"#,
+    );
+    let report = parse(&p.cli(&args, 0));
+    let documented = |index: usize| {
+        report["symbols"][index]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file"] == "docs.watt")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(documented(0), "Value");
+    assert_eq!(documented(2), "Literal quotes");
+    for (declarations, reason) in [
+        (r#"(func $"al\69as")"#, "ambiguous symbol"),
+        ("(func $unknown)", "unknown symbol"),
+        ("(func $read) (func $alias)", "external signature mismatch"),
+    ] {
+        p.put("docs.watt", &format!("(module $m {declarations})"));
+        let error = p.cli(&args, 2);
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn external_docs_keep_display_suffixes_out_of_symbol_lookup() {
+    let p = Project::new("external-display");
+    p.put(
+        "main.watt",
+        r#"(module $m
+            (func $read)
+            (func (export "read") (export "write")))"#,
+    );
+    let args = ["doc", "main.watt", "--external", "docs.watt", "--json"];
+    // The second export finds the owner. Its field ID keeps the display suffix.
+    p.put(
+        "docs.watt",
+        r#"(module $m
+            ;; @since Published
+            (func (export "write")))"#,
+    );
+    let report = parse(&p.cli(&args, 0));
+    let owner = &report["symbols"][1];
+    assert_eq!(owner["name"], "read#1");
+    assert_eq!(owner["fields"][0]["id"], "read#1/doc/since");
+    assert_eq!(owner["fields"][0]["value"], "Published");
+    for (stub, reason) in [
+        ("(func $read#1)", "unknown symbol"),
+        ("(func)", "unknown symbol"),
+        ("(func $read)", "ambiguous symbol"),
+    ] {
+        p.put("docs.watt", &format!("(module $m {stub})"));
+        let error = p.cli(&args, 2);
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn external_alias_conflicts_keep_both_original_locations() {
     let p = Project::new("external-alias");
     let case = parse(include_str!("external-docs.json"));
@@ -2369,7 +2584,14 @@ fn duplicates_resolve_shadowed_labels_and_keep_source_revisions() {
     p.put("a.watt", source);
     p.put("b.watt", other);
     let args = ["lint", "--duplicates", "b.watt", "a.watt", "--json"];
-    let report = parse(&p.cli(&args, 0));
+    let bytes = p.cli(&args, 0);
+    let report = parse(&bytes);
+    // Keep the compact sorted JSON produced by the original value encoder.
+    assert_eq!(bytes, format!("{report}\n"));
+    assert_eq!(
+        p.cli(&["lint", "--duplicates", "a.watt", "b.watt", "--json"], 0),
+        bytes
+    );
     let groups = report["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 4, "{report}");
     for unit in ["block", "function"] {
@@ -3184,6 +3406,48 @@ fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
 }
 
 #[test]
+fn rejected_tags_and_type_forms_keep_their_own_source_location() {
+    let p = Project::new("unsupported-declarations");
+    let prefix = "(module ;; λ🌊\r\n  (type $T (func (param i32)))\r\n  ";
+    let query = ["query", "input.wat"];
+    let build = ["build", "--no-cache", "input.wat", "-o", "saved.wasm"];
+    p.put("input.wat", &format!("{prefix}(func (type $T)))"));
+    p.cli(&build, 0);
+    let saved = p.read("saved.wasm");
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+
+    // Tags and functions may use one synthesized signature but appear in
+    // opposite order in the binary. The first written use owns the error.
+    for (before, rejected) in [
+        ("(func) ", "(tag (type $T))"),
+        ("", "(tag (param i32))"),
+        ("(func) ", "(tag (param v128))"),
+        ("(tag (param i32)) ", "(tag (param v128))"),
+        ("", "(tag (param v128)) (func (param v128))"),
+        ("(func (param ", "v128)) (tag (param v128))"),
+        (r#"(import "m" "t" "#, "(tag (param v128)))"),
+        ("", r#"(tag (import "m" "t") (param v128))"#),
+        ("(func) ", "(type (struct (field i32)))"),
+        ("(func) ", "(type (array i32))"),
+        ("", "(type (sub (func)))"),
+    ] {
+        let at = prefix.len() + before.len();
+        let source = format!("{prefix}{before}{rejected})");
+        p.put("input.wat", &source);
+        let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{source}");
+        assert_eq!(
+            issue["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":3+before.len()}),
+            "{source}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        assert_eq!(p.read("saved.wasm"), saved);
+    }
+}
+
+#[test]
 fn single_result_blocks_select_only_unsupported_operands() {
     let p = Project::new("single-block-sites");
     let prefix = concat!(
@@ -3335,5 +3599,343 @@ fn unknown_local_after_macro_reports_the_original_byte_in_the_message_and_range(
                 || message.contains(&format!("byte offset {start}")),
             "{message}"
         );
+    }
+}
+
+fn exact_duplicate_pair(group: &Value, unit: &str, names: [&str; 2]) {
+    assert_eq!(group["kind"], "exact");
+    assert_eq!(group["unit"], unit);
+    let items = group["occurrences"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["symbol"], names[0]);
+    assert_eq!(items[1]["symbol"], names[1]);
+}
+
+#[test]
+fn duplicates_keep_specialization_slots_separate_from_ordinary_calls() {
+    let p = Project::new("duplicate-specialization-slots");
+    p.put(
+        "slots.watt",
+        r#"(module
+  (generic $fixed (param $T scalar) (func $fixed (result i32) i32.const 5))
+  (specialize $five $fixed i32)
+  (func $eleven (result i32) i32.const 11)
+  (func $first (result i32) call 0 i32.const 1 i32.add)
+  (func $named (result i32) call $five i32.const 1 i32.add)
+  (func $second (result i32) call 1 i32.const 1 i32.add)
+  (func $other (result i32) call $eleven i32.const 1 i32.add))"#,
+    );
+    p.cli(&["check", "slots.watt"], 0);
+    p.put("empty.watt", "(module)");
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "slots.watt", "empty.watt", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{report}");
+    exact_duplicate_pair(&groups[0], "function", ["$first", "$named"]);
+    exact_duplicate_pair(&groups[1], "function", ["$second", "$other"]);
+}
+
+#[test]
+fn duplicates_enter_a_folded_if_label_only_after_its_condition() {
+    let p = Project::new("duplicate-if-condition");
+    let branch = |name: &str, from_condition: &str, from_arm: &str| {
+        format!(
+            r#"
+  (func ${name} (export "{name}") (param $v i32) (result i32) (local $answer i32)
+    (block $done
+      (block $middle
+        (if $done
+          (block (result i32) (br_if {from_condition} (local.get $v)) (i32.const 1))
+          (then (br {from_arm}))))
+      (local.set $answer (i32.const 7)))
+    (local.get $answer))"#
+        )
+    };
+    // From the condition, depth 2 skips the write. In the arm the new
+    // label shadows the outer one and a branch to it still reaches the write.
+    let named = branch("named", "$done", "$done");
+    let indexed = branch("indexed", "2", "0");
+    let other = branch("other", "1", "0");
+    p.put("branch.wat", &format!("(module{named}{indexed}{other})"));
+    p.put("empty.wat", "(module)");
+    p.cli(&["build", "branch.wat", "-o", "branch.wasm"], 0);
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::from_binary(&engine, &p.read("branch.wasm")).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    for (name, input, value) in [
+        ("named", 1, 0),
+        ("indexed", 1, 0),
+        ("other", 1, 7),
+        ("named", 0, 7),
+        ("indexed", 0, 7),
+    ] {
+        let function = instance
+            .get_typed_func::<i32, i32>(&mut store, name)
+            .unwrap();
+        assert_eq!(
+            function.call(&mut store, input).unwrap(),
+            value,
+            "{name}({input})"
+        );
+    }
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "branch.wat", "empty.wat", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{report}");
+    for unit in ["function", "block"] {
+        let group = groups.iter().find(|g| g["unit"] == unit).unwrap();
+        exact_duplicate_pair(group, unit, ["$named", "$indexed"]);
+    }
+}
+
+#[test]
+fn duplicates_distinguish_folded_memory_offsets_from_alignments() {
+    let p = Project::new("duplicate-folded-load");
+    p.put(
+        "reads.wat",
+        r#"(module
+  (memory 1)
+  (func $addr (result i32) i32.const 0)
+  (func $a (result i32) (i32.load offset=4 (call $addr)))
+  (func $b (result i32) (i32.load offset=0x4 (call 0)))
+  (func $c (result i32) (i32.load align=4 (call $addr)))
+  (func $d (result i32) (i32.load offset=5 (call $addr))))"#,
+    );
+    p.cli(&["check", "reads.wat"], 0);
+    p.put("empty.wat", "(module)");
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "reads.wat", "empty.wat", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{report}");
+    exact_duplicate_pair(&groups[0], "function", ["$a", "$b"]);
+}
+
+#[test]
+fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
+    let p = Project::new("duplicate-partial-bindings");
+    // A broken extra import operand must prevent binding even with a
+    // selected library whose export and signature would otherwise match.
+    p.put(
+        "lib.wat",
+        r#"(module (func (export "value") (result i32) i32.const 9))"#,
+    );
+    let mut draft = String::from(
+        r#"(module
+  (import-source "lib.wat" "value" (func $read (result i32)) extra)
+  (func $step)
+  (func $"st\65p")
+  (alias $A i32)
+  (alias $A i64)
+  (alias $pending)
+  (alias bad i32)
+  (func $ok nop)
+  (func $peer nop)"#,
+    );
+    for (n, body) in [
+        "call $step",
+        "(param $A) nop",
+        "(result i32) call $read",
+        "(result i32) (wrap i32 (i32.const 2))",
+        "(result i32) memory.size",
+        "(result i32) (local.get 1)",
+        "(result i32) (i32.const $missing)",
+        "(result i32) (memory.size)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        draft.push_str(&format!("\n  (func $a{n} {body}) (func $b{n} {body})"));
+    }
+    draft.push(')');
+    p.put("draft.watt", &draft);
+    let args = ["lint", "--duplicates", "lib.wat", "draft.watt", "--json"];
+    let report = parse(&p.cli(&args, 0));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{report}");
+    exact_duplicate_pair(&groups[0], "function", ["$ok", "$peer"]);
+
+    std::fs::write(p.0.join("lib.wat"), [0xff]).unwrap();
+    let error = p.cli(&args, 2);
+    assert!(
+        error.contains("read lib.wat") && error.contains("UTF-8"),
+        "{error}"
+    );
+    assert!(!error.contains("\"groups\""));
+    assert_eq!(p.read("draft.watt"), draft.as_bytes());
+}
+
+#[test]
+fn editor_only_links_file_uris_that_stay_in_the_workspace() {
+    let p = Project::new("editor-relative-roots");
+    let source = r#"(module (import-source "leaf.watt" "value" (func $get (result i32)))
+        (func (export "main") (result i32) (call $get)))"#;
+    p.put("entry.watt", source);
+    p.put(
+        "leaf.watt",
+        r#"(module (func (export "value") (result i32) i32.const 5))"#,
+    );
+    p.put("sub/keep", "");
+    let root = p.0.canonicalize().unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    // Both paths ultimately refer to the entry file. Only the first one
+    // names a file without leaving the initial workspace along the way.
+    for (middle, accepts) in [
+        ("sub/..".to_string(), true),
+        (format!("%2e%2e/{name}"), false),
+    ] {
+        let uri = format!("file://{}/{middle}/entry.watt", root.display());
+        let reply = lsp(
+            &p,
+            vec![json!({"method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":uri,"text":source,"version":1}
+            }})],
+        );
+        let diagnostics = &reply[0]["params"]["diagnostics"];
+        if accepts {
+            assert_eq!(diagnostics, &json!([]));
+        } else {
+            assert_eq!(diagnostics[0]["code"], "INVALID_SOURCE");
+            let message = diagnostics[0]["message"].as_str().unwrap();
+            assert!(
+                message.contains("source imports require a workspace"),
+                "{message}"
+            );
+            assert!(!message.contains(name));
+        }
+    }
+    assert_eq!(p.read("entry.watt"), source.as_bytes());
+}
+
+#[test]
+fn query_distinguishes_a_missing_symbol_argument_from_an_unfinished_tag() {
+    let p = Project::new("unfinished-tag");
+    let good = r#"(module
+        ;; @param $"in stock" Number available.
+        (func $take (param $"in stock" i32) (result i32) local.get 0))"#;
+    p.put("shop.watt", good);
+    assert!(p
+        .cli(&["query", "shop.watt", "--symbol"], 2)
+        .contains("missing value for --symbol"));
+    let query = ["query", "shop.watt", "--symbol", "take"];
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    let bad = good.replacen(r#"$"in stock""#, r#"$"in stock"#, 1);
+    p.put("shop.watt", &bad);
+    let view = parse(&p.cli(&["query", "shop.watt"], 0));
+    let d = &view["diagnostics"][0];
+    assert_eq!(d["code"], "UNKNOWN_DOC_PARAM");
+    assert_eq!(d["span"]["start"], bad.find("$\"in").unwrap());
+    assert_eq!(d["span"]["end"], bad.find(" stock").unwrap());
+}
+
+#[test]
+fn generated_helpers_never_supply_missing_start_indices() {
+    let p = Project::new("helper-start");
+    let module = MAC.replacen("(module", "(module (func $setup) (start 0)", 1);
+    let build = ["build", "entry.watt", "--no-cache", "-o", "out.wasm"];
+    p.put("entry.watt", &module);
+    p.cli(&build, 0);
+    let saved = p.read("out.wasm");
+    for start in ["(start 3)", "(start)"] {
+        let broken = module.replace("(start 0)", start);
+        p.put("entry.watt", &broken);
+        let err = p.cli(&build, 2);
+        if start == "(start 3)" {
+            assert!(
+                err.contains("function index cannot select a generated helper"),
+                "{err}"
+            );
+        }
+        let view = parse(&p.cli(&["query", "entry.watt"], 0));
+        assert_eq!(view["diagnostics"][0]["code"], "INVALID_SOURCE");
+        assert_eq!(p.read("out.wasm"), saved);
+    }
+}
+
+#[test]
+fn duplicate_functions_keep_folded_conditions_separate_from_their_arms() {
+    let p = Project::new("duplicate-top-level-if");
+    let func = |name: &str, index: &str, n: i32| {
+        format!(
+            r#"
+    (func {name} (param $v i32) (result i32)
+      (if (result i32) (i32.eqz (local.get {index}))
+          (then (i32.const 0))
+          (else (i32.add (local.get {index}) (i32.const {n})))))"#
+        )
+    };
+    p.put(
+        "if.wat",
+        &format!(
+            "(module{}{}{})",
+            func("$first", "$v", 3),
+            func("$other", "0", 4),
+            func("$third", "0", 3)
+        ),
+    );
+    p.put("none.wat", "(module)");
+    p.cli(&["build", "if.wat", "-o", "if.wasm"], 0);
+    let report = parse(&p.cli(&["lint", "--duplicates", "if.wat", "none.wat", "--json"], 0));
+    let functions = report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["unit"] == "function")
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 2, "{report}");
+    assert_eq!(functions[0]["kind"], "parameterizable");
+    let names = functions[0]["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["symbol"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["$first", "$other", "$third"]);
+    exact_duplicate_pair(functions[1], "function", ["$first", "$third"]);
+}
+
+#[test]
+fn external_signature_errors_keep_anonymous_export_names_on_one_line() {
+    let p = Project::new("external-doc-name");
+    for (spelling, name, printed) in [
+        ("read", "read", "read"),
+        (
+            r"read\0agroup\0dnext\c2\85bytes\e2\80\a8speed\e2\80\a9each",
+            "read\ngroup\rnext\u{85}bytes\u{2028}speed\u{2029}each",
+            r"read\ngroup\rnext\u{85}bytes\u{2028}speed\u{2029}each",
+        ),
+    ] {
+        p.put(
+            "m.wat",
+            &format!(r#"(module $P (func (export "{spelling}") (result i32) i32.const 5))"#),
+        );
+        let stub = format!("(module $P\n  ;; Amount.\n  (func $\"{spelling}\" (result i32)))");
+        p.put("same.wat", &stub);
+        p.put("wrong.wat", &stub.replace("i32", "i64"));
+        for command in ["doc", "lint"] {
+            let run = |file: &str, status| {
+                p.cli(&[command, "m.wat", "--external", file, "--json"], status)
+            };
+            let error = run("wrong.wat", 2);
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!("error: external signature mismatch for {printed}")
+            );
+            let view = parse(&run("same.wat", 0));
+            let symbol = &view["symbols"][0];
+            assert_eq!(symbol["name"], name);
+            assert_eq!(symbol["exports"], json!([name]));
+            assert!(symbol["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| { field["file"] == "same.wat" && field["value"] == "Amount." }));
+        }
     }
 }

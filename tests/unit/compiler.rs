@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn non_numeric_signatures_report_the_inline_test_location() -> Result<()> {
+    use wasmparser::ValType::{I32, V128};
+
+    // Validate the case constructor independently of the compiler's SIMD gate.
+    let raw = r#"(module (func (export "id") (param i32) (result i32)
+  (test (args 7) (expect 7)) local.get 0))"#;
+    let case = |param, result| {
+        let test = source::parse(raw)?.tests.remove(0);
+        Case::new("id", 0, &FuncType::new([param], [result]), test)
+    };
+    case(I32, I32)?;
+    for (param, result) in [(V128, I32), (I32, V128)] {
+        let Err(error) = case(param, result) else {
+            panic!("accepted a vector test signature");
+        };
+        assert_eq!(error.to_string(), "2:3");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "tests require numeric types, found v128"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reencoder_refuses_unknown_sections_even_without_the_frontend() {
     let mut module = enc::Module::new();
     module.section(&enc::RawSection { id: 99, data: &[] });

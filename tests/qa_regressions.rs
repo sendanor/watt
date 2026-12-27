@@ -3,6 +3,395 @@ use common::Project;
 use std::fs;
 
 #[test]
+fn contract_parameter_names_must_not_decode_to_an_empty_string() {
+    let p = Project::new("empty-contract-name");
+    let source = r#"(module (func (export "f") (param $"x" i32) (effects)))"#;
+    p.put("input.watt", source);
+    let args = ["build", "input.watt", "-o", "out.wasm", "--no-cache"];
+    p.cli(&args, 0);
+    let prior = p.read("out.wasm");
+    p.put("input.watt", &source.replace(r#"$"x""#, r#"$"""#));
+    let error = p.cli(&args, 2);
+    assert!(error.contains("invalid contract parameter"), "{error}");
+    assert_eq!(p.read("out.wasm"), prior);
+}
+
+#[test]
+fn module_assertions_keep_their_source_sites_and_emit_no_instructions() {
+    let p = Project::new("module-assert-sites");
+    let build = ["build", "guard.watt", "--no-cache", "-o", "guard.wasm"];
+    let body = r#"(func (export "main") (result i32) i32.const 42)"#;
+    p.put("guard.watt", &format!("(module {body})"));
+    p.cli(&build, 0);
+    let bare = p.read("guard.wasm");
+    let prefix = format!("(module (assert (i32.const 1))\r\n  {body}\r\n  (; Δ 🍒 ;) ");
+    let guard = |condition: &str| format!("{prefix}(assert {condition}))");
+    p.put("guard.watt", &guard("(i32.const 1)"));
+    p.cli(&build, 0);
+    assert_eq!(p.read("guard.wasm"), bare);
+
+    // A failure in the checker itself has no synthetic source coordinate.
+    let limited = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env("WATT_COMPILER_FUEL", "1")
+        .args(build)
+        .output()
+        .unwrap();
+    assert_eq!(limited.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&limited.stderr);
+    assert!(
+        error.contains("fuel limit 1, set WATT_COMPILER_FUEL"),
+        "{error}"
+    );
+    assert_eq!(p.read("guard.wasm"), bare);
+
+    p.put("guard.watt", &guard("(i32.const 0)"));
+    let error = p.cli(&build, 2);
+    assert!(error.contains("ASSERT_FALSE"), "{error}");
+    assert!(
+        error.contains(&format!("near byte {}", prefix.len())),
+        "{error}"
+    );
+    assert_eq!(p.read("guard.wasm"), bare);
+
+    // Between the guest's 128-level scanner limit and the seed's 256.
+    // An unlocated capacity error belongs to the last assertion here.
+    let deep = format!(
+        "{}(i32.const 1){}",
+        "(i32.eqz ".repeat(130),
+        ")".repeat(130)
+    );
+    p.put("guard.watt", &guard(&deep));
+    let report: serde_json::Value =
+        serde_json::from_str(&p.cli(&["query", "guard.watt"], 0)).unwrap();
+    let issue = &report["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert!(
+        issue["message"]
+            .as_str()
+            .unwrap()
+            .contains("capacity exceeded"),
+        "{issue}"
+    );
+    assert_eq!(issue["span"]["start"], prefix.len());
+}
+
+#[test]
+fn memory_immediates_do_not_rewrite_test_literals_or_diagnostics() {
+    let p = Project::new("memarg-literals");
+    let build = ["build", "load.watt", "--no-cache", "-o", "load.wasm"];
+    let source = r#"(module (memory 1)
+      (data (i32.const 16) "\2a\00\00\00")
+      (func (export "main") (result i32)
+        (test (args) (expect 42))
+        i32.const 0 i32.load offset=16 align=2))"#;
+    p.put("load.watt", source);
+    p.cli(&build, 0);
+    let saved = p.read("load.wasm");
+    for operands in ["offset=1_6 align=0x0_2", "offset=0x1_0 align=0_2"] {
+        p.put("load.watt", &source.replace("offset=16 align=2", operands));
+        p.cli(&build, 0);
+        assert_eq!(p.read("load.wasm"), saved);
+    }
+    assert_eq!(p.cli(&["run", "load.wasm"], 0), "42\n");
+    for operand in ["offset=+16", "offset=0x+10", "offset=1__6", "offset=0x1_g"] {
+        p.put("load.watt", &source.replace("offset=16", operand));
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("i32.load {operand}")), "{error}");
+        assert_eq!(p.read("load.wasm"), saved);
+    }
+    // The test annotation is erased before the seed normalizes memargs.
+    p.put(
+        "load.watt",
+        &source.replace("expect 42", "expect offset=4_2"),
+    );
+    assert!(p.cli(&build, 2).contains("invalid expectation"));
+    assert_eq!(p.read("load.wasm"), saved);
+}
+
+#[test]
+fn erased_macro_and_test_names_must_be_valid_identifiers() {
+    let p = Project::new("erased-name-errors");
+    let source = r#"(module ;; 🌊
+      (macro $answer (result i32) i32.const 42)
+      (func (export "main") (result i32)
+        (test $"o\6b" (args) (expect 42)) ($answer)))"#;
+    p.put("main.watt", source);
+    assert!(p
+        .cli(&["test", "main.watt"], 0)
+        .contains("PASS test_main@ok"));
+    for (name, kind) in [("$answer", "macro"), (r#"$"o\6b""#, "test")] {
+        for bad in ["$", r#"$"""#, r#"$"\ff""#] {
+            let text = source.replace(name, bad);
+            p.put("main.watt", &text);
+            let error = p.cli(&["check", "main.watt"], 2);
+            let at = source.find(name).unwrap();
+            assert!(
+                error.contains(&format!("invalid {kind} name near byte {at}")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn start_and_element_indices_cannot_capture_private_helpers() {
+    let p = Project::new("private-index-uses");
+    // The table offset 2 is legal even though function index 2 is private.
+    let source = r#"(module ;; λ
+      (macro $init nop)
+      (func ($init))
+      (func (export "main") (result i32) i32.const 7)
+      (start 0)
+      (table 4 funcref)
+      (elem (i32.const 2) func 0 1))"#;
+    let build = ["build", "table.watt", "-o", "table.wasm"];
+    p.put("table.watt", source);
+    p.cli(&build, 0);
+    let saved = p.read("table.wasm");
+    assert_eq!(p.cli(&["run", "table.wasm"], 0), "7\n");
+    for (from, to) in [
+        ("start 0", "start 2"),
+        ("func 0 1", "func 0 2"),
+        ("($init)", "call 0x0_2"),
+    ] {
+        let text = source.replace(from, to);
+        let at = text.find(to).unwrap() + to.rfind(' ').unwrap() + 1;
+        p.put("table.watt", &text);
+        let error = p.cli(&build, 2);
+        assert!(
+            error.contains(&format!("cannot select a generated helper near byte {at}")),
+            "{error}"
+        );
+        assert_eq!(p.read("table.wasm"), saved);
+    }
+}
+
+#[test]
+fn benchmark_extraction_reports_an_unreadable_source_import_at_the_declaration() {
+    let p = Project::new("bench-import-token");
+    p.put(
+        "suite.watt",
+        include_str!("../examples/measure/square-bench.watt"),
+    );
+    let emit = [
+        "bench",
+        "square.watt",
+        "--suite",
+        "suite.watt",
+        "--emit-wasm",
+        "-o",
+        "h.wasm",
+    ];
+    p.put(
+        "square.watt",
+        include_str!("../examples/measure/square.watt"),
+    );
+    p.cli(&emit, 0);
+    let saved = p.read("h.wasm");
+    // Before overwriting an existing harness, inspect the target's dependencies.
+    p.put(
+        "square.watt",
+        "(module ;; π\r\n  (import-source \"\\ff\" \"square\" (func)))",
+    );
+    let error = p.cli(&emit, 2);
+    assert!(error.contains("2:3: invalid import-source path"), "{error}");
+    assert_eq!(p.read("h.wasm"), saved);
+}
+
+#[test]
+fn implicit_indirect_call_types_skip_earlier_index_only_uses() {
+    let p = Project::new("indirect-type-operand");
+    let source = "(module (type $main (func)) (table 1 funcref)
+      (func (type $main) unreachable call_indirect (type 1)
+        call_indirect (param i32)))";
+    p.put("calls.wat", source);
+    p.cli(&["check", "calls.wat"], 0);
+    let bad = source.replace("param i32", "param v128");
+    p.put("calls.wat", &bad);
+    let error = p.cli(&["check", "calls.wat"], 2);
+    assert!(
+        error.contains(&format!("near byte {}:", bad.find("v128").unwrap())),
+        "{error}"
+    );
+}
+
+#[test]
+fn unsupported_or_opaque_bodies_remain_validation_errors() {
+    let p = Project::new("opaque-validation");
+    // A binary () -> () function containing nop has no text instruction
+    // sites. Replacing nop with drop underflows its initially empty stack.
+    let binary = r#"(module binary "\00asm\01\00\00\00" "\01\04\01\60\00\00"
+      "\03\02\01\00" "\0a\05\01\03\00\01\0b")"#;
+    p.put("input.wat", binary);
+    p.cli(&["check", "input.wat"], 0);
+    // Tags introduce an implicit type without a corresponding function
+    // signature or block, whether or not a function section exists.
+    for bad in [
+        binary.replace(r"\01\0b", r"\1a\0b"),
+        "(module (tag (param v128)))".to_owned(),
+        "(module (func) (tag (param v128)))".to_owned(),
+    ] {
+        p.put("input.wat", &bad);
+        let error = p.cli(&["check", "input.wat"], 2);
+        assert!(
+            error.contains("invalid WebAssembly or unsupported C0 feature"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn profile_from_a_sibling_directory_resolves_sites_and_preserves_saved_reports() {
+    let workspace = Project::new("profile-sibling-root");
+    let source = include_str!("../examples/hello.wat");
+    workspace.put("src/hello.wat", source);
+    let p = Project(workspace.0.join("reports"));
+    fs::create_dir_all(&p.0).unwrap();
+    let profile = |input: &str, output: &str, status| {
+        p.cli(
+            &[
+                "profile",
+                input,
+                "--root",
+                "../src",
+                "--no-sampling",
+                "--report",
+                "stats.json",
+                "--pprof",
+                output,
+                "--json",
+            ],
+            status,
+        )
+    };
+    let log = profile("../src/hello.wat", "counts.pb", 0);
+    let saved = p.read("stats.json");
+    let report: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        report,
+        serde_json::from_str::<serde_json::Value>(&log).unwrap()
+    );
+    assert_eq!(report["results"], serde_json::json!([42]));
+    let file = report["sites"][0]["file"].as_str().unwrap();
+    assert_eq!(file.replace('\\', "/"), "../src/hello.wat");
+    assert_eq!(p.read(file), source.as_bytes());
+    let counts = p.read("counts.pb");
+    assert!(counts
+        .windows(file.len())
+        .any(|part| part == file.as_bytes()));
+
+    // A start trap would fire during instantiation if the profiler ran it.
+    let binary = wat::parse_str(
+        r#"(module (func $init unreachable) (start $init)
+          (func (export "main") (result i32) i32.const 42))"#,
+    )
+    .unwrap();
+    fs::write(workspace.0.join("src/start.wasm"), binary).unwrap();
+    let error = profile("../src/start.wasm", "counts.pb", 2);
+    assert!(
+        error.contains("profile disallows start functions"),
+        "{error}"
+    );
+    assert_eq!(p.read("stats.json"), saved);
+    assert_eq!(p.read("counts.pb"), counts);
+
+    // A full destination passes preflight and fails on the actual pprof write.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{symlink, FileTypeExt};
+        assert!(fs::metadata("/dev/full")
+            .unwrap()
+            .file_type()
+            .is_char_device());
+        symlink("/dev/full", p.0.join("full.pb")).unwrap();
+        p.put("stats.json", "previous report");
+        let error = profile("../src/hello.wat", "full.pb", 2);
+        assert!(error.contains("write full.pb"), "{error}");
+        assert_eq!(p.read("stats.json"), b"previous report");
+    }
+}
+
+#[test]
+fn suite_extraction_requires_an_export_even_when_the_private_signature_matches() {
+    let p = Project::new("merged-no-exports");
+    p.put("math.watt", include_str!("../examples/agent/math.watt"));
+    p.put("checks.watt", include_str!("../examples/agent/checks.watt"));
+    let emit = [
+        "test",
+        "math.watt",
+        "--suite",
+        "checks.watt",
+        "--emit-wasm",
+        "-o",
+        "suite.wasm",
+        "--report",
+        "cases.json",
+    ];
+    p.cli(&emit, 0);
+    let suite = p.read("suite.wasm");
+    let report = p.read("cases.json");
+    let log = p.cli(&["test", "suite.wasm", "--target", "math.watt"], 0);
+    assert_eq!(log.matches("PASS test_add").count(), 2, "{log}");
+
+    for source in [
+        "(module (func $add (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))",
+        "(module)",
+    ] {
+        p.put("math.watt", source);
+        let error = p.cli(&emit, 2);
+        assert!(error.contains("missing binding target.add"), "{error}");
+        assert_eq!(p.read("suite.wasm"), suite);
+        assert_eq!(p.read("cases.json"), report);
+    }
+}
+
+#[test]
+fn saved_suite_rejects_non_object_policies_before_reporting_a_pass() {
+    use wasm_encoder::{CustomSection, Section};
+
+    let p = Project::new("suite-policy-shape");
+    let code =
+        wat::parse_str(r#"(module (func (export "test_ok") (result i32) i32.const 1))"#).unwrap();
+    fs::write(p.0.join("target.wasm"), wat::parse_str("(module)").unwrap()).unwrap();
+    let run = |policy: &serde_json::Value, status| {
+        let mut suite = code.clone();
+        let data = serde_json::to_vec(policy).unwrap();
+        CustomSection {
+            name: "watt.tests.v1".into(),
+            data: data.as_slice().into(),
+        }
+        .append_to(&mut suite);
+        fs::write(p.0.join("suite.wasm"), suite).unwrap();
+        p.cli(
+            &[
+                "test",
+                "suite.wasm",
+                "--target",
+                "target.wasm",
+                "--report",
+                "result.json",
+            ],
+            status,
+        )
+    };
+    let valid = serde_json::json!({"traps": {}, "samples": {}, "effects": {}, "minimum": null});
+    assert!(run(&valid, 0).contains("PASS test_ok (1)"));
+    let report = p.read("result.json");
+    for key in ["effects", "traps", "samples"] {
+        let mut policy = valid.clone();
+        policy[key] = serde_json::json!([]);
+        let error = run(&policy, 2);
+        assert!(
+            error.contains("a suite policy map with unique names"),
+            "{key}: {error}"
+        );
+        assert!(!error.contains("PASS test_ok"), "{error}");
+        assert_eq!(p.read("result.json"), report);
+    }
+}
+
+#[test]
 fn contract_parameter_names_must_be_unique_after_decoding() {
     let p = Project::new("unique-contract-inputs");
     let suite = |params: &str| {
@@ -3165,6 +3554,29 @@ fn coverage_rejects_a_changed_transitive_dependency_before_reporting() {
         );
         assert_eq!(p.read("out.json"), report);
     }
+
+    // The typed compiler also needs the complete dependency graph for its
+    // second pass. Removing the leaf must not publish a verdict or report.
+    let entry = String::from_utf8(p.read("probe.watt")).unwrap();
+    p.put(
+        "probe.watt",
+        &entry.replace("(module", "(module (distinct $Flag i32)"),
+    );
+    p.put("leaf.watt", &leaf(1));
+    let report = p.read("out.json");
+    p.put("extra.watt", suite);
+    let out = cli_with_open_input(&p, &args, "gate.watt", suite, || {
+        fs::rename(p.0.join("extra.watt"), &gate).unwrap();
+        fs::remove_file(p.0.join("leaf.watt")).unwrap();
+    });
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("coverage unavailable") && log.contains("leaf.watt"),
+        "{log}"
+    );
+    assert_eq!(p.read("out.json"), report);
 }
 
 #[test]
@@ -4228,5 +4640,138 @@ fn standalone_suites_check_unused_interface_types_before_emission() {
             p.cli(&emit, 2);
             assert_eq!(p.read("saved.wasm"), saved, "{command} {signature}");
         }
+    }
+}
+
+#[test]
+fn suite_extraction_rejects_malformed_unused_members_at_the_declaration() {
+    let p = Project::new("unused-member-declaration");
+    for (command, suite) in [
+        (
+            "test",
+            "(test-suite $Checks (target $Api) (test $id (args 7) (expect 7)))",
+        ),
+        (
+            "bench",
+            r#"(benchmark-suite $Checks (target $Api) (benchmark $id "id" (args 7) (expect 7)))"#,
+        ),
+    ] {
+        let emit = [command, "cases.watt", "--emit-wasm", "-o", "saved.wasm"];
+        let put = |member: &str| {
+            let text = format!(
+                "(interface $Api\r\n  (func $id (param i32) (result i32))\r\n  {member})\r\n{suite}"
+            );
+            p.put("cases.watt", &text);
+        };
+        put("(func $extra (param i32))");
+        p.cli(&emit, 0);
+        let saved = p.read("saved.wasm");
+        for (member, reason) in [
+            ("(func (param i32))", "expected named function"),
+            ("(func $extra (param i33))", "invalid interface signature"),
+        ] {
+            put(member);
+            let error = p.cli(&emit, 2);
+            assert!(error.contains(&format!("3:3: {reason}")), "{error}");
+            assert_eq!(p.read("saved.wasm"), saved);
+        }
+    }
+}
+
+#[test]
+fn a_trapping_postcondition_identifies_the_case_that_supplied_the_result() {
+    let p = Project::new("postcondition-case-trap");
+    let signature =
+        "(param i32) (result i32) (ensures (i32.div_s (i32.const 6) (local.get $result)))";
+    let emit = ["test", "cases.watt", "--emit-wasm", "-o", "saved.wasm"];
+    for (header, case, end) in [
+        (
+            format!(r#"(module (func (export "id") {signature}"#),
+            "(test",
+            "local.get 0))",
+        ),
+        (
+            format!("(interface $Api (func $id {signature})) (test-suite $Checks (target $Api)"),
+            "(test $id",
+            ")",
+        ),
+    ] {
+        let good = format!(
+            "{header}\r\n  {case} $first (args 1) (expect 1)) ;; π\r\n  {case} $last (args 2) (expect 2))\r\n{end}"
+        );
+        p.put("cases.watt", &good);
+        p.cli(&emit, 0);
+        let saved = p.read("saved.wasm");
+        let bad = good.replace("(expect 2)", "(expect 0)");
+        let start = bad.rfind(case).unwrap();
+        p.put("cases.watt", &bad);
+        let error = p.cli(&emit, 2);
+        let reason = "3:3: postcondition evaluation failed for test_id@last";
+        assert!(
+            error.contains(reason) && error.contains("predicate trapped"),
+            "{error}"
+        );
+        assert_eq!(p.read("saved.wasm"), saved);
+        let view: serde_json::Value =
+            serde_json::from_str(&p.cli(&["query", "cases.watt"], 0)).unwrap();
+        let issue = &view["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(
+            issue["span"],
+            serde_json::json!({"line":3,"column":3,"start":start,"end":start+1}),
+            "{issue}"
+        );
+        if case == "(test $id" {
+            for (from, to, reason) in [
+                ("(args 2)", "(args 2.5)", "3:3: invalid argument"),
+                (
+                    "(expect 2)",
+                    "(expect (trap other))",
+                    "3:3: unsupported expected trap other",
+                ),
+            ] {
+                p.put("cases.watt", &good.replace(from, to));
+                let error = p.cli(&emit, 2);
+                assert!(error.contains(reason), "{error}");
+                assert_eq!(p.read("saved.wasm"), saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn command_limits_only_replace_compatible_exported_globals() {
+    let p = Project::new("limit-globals");
+    for (ty, op, cases, explain) in [
+        ("(mut i32)", "i32", 17, 512),
+        ("i32", "i32", 4, 9),
+        ("(mut i64)", "i64", 4, 9),
+    ] {
+        p.put(
+            "cmd.wat",
+            &format!(
+                r#"(module
+          (memory (export "memory") 1)
+          (global $cases (export "watt_test_cases") {ty} ({op}.const 4))
+          (global $bytes (export "watt_explain_bytes") {ty} ({op}.const 9))
+          (func (export "_start")
+            global.get $cases {op}.const {cases} {op}.ne if unreachable end
+            global.get $bytes {op}.const {explain} {op}.ne if unreachable end))"#
+            ),
+        );
+        p.cli(&["build", "cmd.wat", "-o", "cmd.wasm"], 0);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_TEST_CASES", "17")
+            .env("WATT_EXPLAIN_BYTES", "512")
+            .args(["run", "--wasi", "cmd.wasm", "--", "explain"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{ty}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
     }
 }

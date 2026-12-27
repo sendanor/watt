@@ -220,6 +220,31 @@ fn benchmark_interfaces_cannot_silently_discard_contracts() {
     p.cli(&with_suite, 0);
     assert_eq!(p.read("out.wasm"), harness);
 
+    // Extraction must protect sources even when the target is still a declaration
+    // or two bindings resolve to the same file.
+    p.put(
+        "links.watt",
+        r#"(module
+          (import-source "square.watt" "square" (type $T (func (param i32) (result i32))))
+          (import-source "./square.watt" "square" (func $f (type $T)))
+          (export "square" (func $f)))"#,
+    );
+    p.put("declarations.watt", SUITE);
+    let extract = |entry, output, status| {
+        let mut args = with_suite;
+        args[1] = entry;
+        args[6] = output;
+        p.cli(&args, status)
+    };
+    for entry in ["links.watt", "declarations.watt"] {
+        p.put("out.wasm", "previous");
+        extract(entry, "out.wasm", 0);
+        assert_eq!(p.read("out.wasm"), harness);
+    }
+    let log = extract("links.watt", "square.watt", 2);
+    assert!(log.contains("refusing to overwrite input"), "{log}");
+    assert_eq!(p.read("square.watt"), SQUARE.as_bytes());
+
     // Even a well-formed promise cannot be enforced by this harness.
     // In particular, a false precondition must not become an ordinary run.
     for clause in [
@@ -439,6 +464,52 @@ fn benchmark_labels_cannot_add_result_lines_to_text_or_errors() {
         assert!(!output.contains(['\u{2028}', '\u{2029}']));
     }
     assert_eq!(p.read("bench.json"), saved);
+}
+
+#[test]
+fn recheck_keeps_saved_metadata_on_its_line_and_in_the_json() {
+    let p = project("bench-saved-text");
+    let mut report = json_run(
+        &p,
+        &[
+            "bench",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "3",
+        ],
+    );
+    // Keep the threshold verdict independent of the machine running the test.
+    for case in report["runtime"].as_array_mut().unwrap() {
+        case["samples_ns_per_op"] = json!([99.0, 100.0, 101.0]);
+    }
+    report["environment"] = json!({"runtime": "local\u{85}unit", "cpu": "test\u{2028}CPU"});
+    report["build"] = json!({"unit": "test\u{2029}build"});
+    report["unavailable"] = json!(["allocations\ncopied line\rend", "size\u{85}bytes"]);
+    let saved = report.to_string();
+    p.put("saved.json", &saved);
+
+    let log = p.cli(&["bench", "--recheck", "saved.json", "--max-ns", "101"], 1);
+    assert!(
+        !log.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']),
+        "{log:?}"
+    );
+    let lines: Vec<_> = log.lines().collect();
+    assert!(lines[0].ends_with(r#"runtime="local\u0085unit" cpu="test\u2028CPU""#));
+    assert_eq!(lines[1], r#"build {"unit":"test\u2029build"}"#);
+    assert_eq!(
+        lines[4],
+        r"unavailable: allocations\ncopied line\rend, size\u{85}bytes"
+    );
+    assert_eq!(lines.last(), Some(&"FAIL max_ns=Some(101)"));
+
+    let replay = json_run(&p, &["bench", "--recheck", "saved.json", "--max-ns", "102"]);
+    assert_eq!(replay["passed"], true);
+    for key in ["environment", "build", "unavailable"] {
+        assert_eq!(replay[key], report[key]);
+    }
+    assert_eq!(p.read("saved.json"), saved.as_bytes());
 }
 
 #[test]
@@ -1444,13 +1515,24 @@ fn profile_paths_resolve_from_the_invocation_directory() {
         "age.watt",
         std::str::from_utf8(&p.read("pkg/lib/age.watt")).unwrap(),
     );
-    p.put(
-        "pkg/denied.watt",
-        &entry.replace("lib/age.watt", "../age.watt"),
-    );
     let previous = p.read("counts.pb");
-    assert!(p
-        .cli(
+    let typed_entry = entry.replace("(module", "(module (distinct $Years i32)");
+    for (source, reason) in [
+        (
+            entry.replace("lib/age.watt", "../age.watt"),
+            "source escapes workspace",
+        ),
+        (
+            typed_entry.replace("lib/age.watt", "../age.watt"),
+            "source escapes workspace",
+        ),
+        (
+            typed_entry.replace("call $delay", "call $missing"),
+            "unknown function $missing",
+        ),
+    ] {
+        p.put("pkg/denied.watt", &source);
+        let log = p.cli(
             &[
                 "profile",
                 "pkg/denied.watt",
@@ -1458,12 +1540,13 @@ fn profile_paths_resolve_from_the_invocation_directory() {
                 "pkg",
                 "--no-sampling",
                 "--pprof",
-                "counts.pb"
+                "counts.pb",
             ],
             2,
-        )
-        .contains("source escapes workspace"));
-    assert_eq!(p.read("counts.pb"), previous);
+        );
+        assert!(log.contains(reason), "{log}");
+        assert_eq!(p.read("counts.pb"), previous);
+    }
 }
 
 #[test]
@@ -1531,4 +1614,102 @@ fn benchmark_exhaustion_names_the_store_grant_without_replacing_the_report() {
         reject("square.wasm", "1000000", fuel, &cause);
     }
     reject("trap.wasm", "1000000", "1000000", "unreachable");
+}
+
+#[test]
+fn benchmark_input_errors_preserve_the_last_usable_harness() {
+    let p = project("bench-source-reads");
+    let emit = |root: &str, suite: &str, code| {
+        p.cli(
+            &[
+                "bench",
+                "square.watt",
+                "--root",
+                root,
+                "--suite",
+                suite,
+                "--emit-wasm",
+                "-o",
+                "cases.wasm",
+            ],
+            code,
+        )
+    };
+    emit(".", "suite.watt", 0);
+    let harness = p.read("cases.wasm");
+    std::fs::write(p.0.join("broken.watt"), [0xff]).unwrap();
+    let error = p.cli(&["check", "broken.watt"], 2);
+    assert!(error.contains("source broken.watt"), "{error}");
+    for (root, suite, reason) in [
+        ("absent", "suite.watt", "benchmark root absent"),
+        (".", "missing.watt", "benchmark source missing.watt"),
+        (".", "broken.watt", "benchmark source broken.watt"),
+    ] {
+        let error = emit(root, suite, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(p.read("cases.wasm"), harness);
+    }
+    let report = json_run(
+        &p,
+        &[
+            "bench",
+            "cases.wasm",
+            "--target",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+        ],
+    );
+    assert_eq!(report["runtime"][0]["result"], 1764);
+    assert_eq!(report["runtime"][1]["result"], 1849);
+}
+
+#[test]
+fn recheck_validates_the_saved_cases_before_publishing_a_verdict() {
+    let p = project("bench-recheck-cases");
+    let history = json_run(
+        &p,
+        &[
+            "bench",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+        ],
+    );
+    let recheck = |report: &Value, code| {
+        p.put("history.json", &report.to_string());
+        p.cli(
+            &[
+                "bench",
+                "--recheck",
+                "history.json",
+                "--max-ns",
+                "18446744073709551615",
+                "--report",
+                "current.json",
+                "--json",
+            ],
+            code,
+        )
+    };
+    let valid: Value = serde_json::from_str(&recheck(&history, 0)).unwrap();
+    assert_eq!(valid["passed"], true);
+    assert_eq!(valid["workload_sha256"], history["workload_sha256"]);
+    let saved = p.read("current.json");
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), valid);
+
+    for (field, value, reason) in [
+        ("range", json!([8, 3]), "reversed benchmark range"),
+        ("name", json!("small"), "duplicate benchmark name"),
+    ] {
+        let mut bad = history.clone();
+        bad["workload"]["cases"][1][field] = value;
+        let error = recheck(&bad, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(p.read("current.json"), saved);
+    }
 }

@@ -311,9 +311,35 @@ test('the public WATTLE lint command groups files deterministically without writ
             String.raw`(param $v $"L\65ngth") (result $"L\65ngth")`)
         .replace('(wrap $Length (unwrap $Length', String.raw`(wrap $"L\65ngth" (unwrap $"L\65ngth"`);
     assert.notEqual(escaped, units);
+    // Benchmark inputs are absent from production code. Changing the
+    // operation on the same two operands must still change the group.
+    const measured = require('node:fs').readFileSync('examples/measure/square.watt', 'utf8');
+    const plain = measured.split('\n').filter(line => !line.trimStart().startsWith('(benchmark ')).join('\n');
+    assert.notEqual(plain, measured);
+    const doubled = moduleOf('(func $double (export "double") (param $x i32) (result i32) ' +
+        '(i32.add (local.get $x) (local.get $x)))');
+    // Keep the flat reinterpret and folded conversion identical. Saturating
+    // the same infinity instead of trapping must separate the two bodies.
+    const floats = require('node:fs').readFileSync('examples/compat/floats.wat', 'utf8');
+    const saturated = floats.replace('i32.trunc_f32_s', 'i32.trunc_sat_f32_s');
     const files = {...copies, ...blocks, 'slots.watt': slots, 'units.watt': units, 'escaped.watt': escaped,
+        'floats.wat': floats, 'saturated.wat': saturated,
+        'measured.watt': measured, 'plain.watt': plain, 'doubled.watt': doubled,
         'state.wat': require('node:fs').readFileSync('tests/duplicate-state.txt', 'utf8')};
     const p = project(t, {...files, 'unselected.watt':copies['first.watt'], 'bad.watt':'(module'});
+    assert.equal(p.build('measured.watt').square(43), 1849);
+    const production = p.read('app.wasm');
+    assert.equal(p.build('plain.watt').square(43), 1849);
+    assert.deepEqual(p.read('app.wasm'), production);
+    assert.equal(p.build('doubled.watt').double(43), 86);
+    const original = p.build('floats.wat');
+    const changed = p.build('saturated.wat');
+    for (const f of [original, changed]) {
+        assert.equal(f.payload(), 0x7fc00001);
+        assert.equal(f.convert(), 42);
+    }
+    assert.throws(() => original.trap(), WebAssembly.RuntimeError);
+    assert.equal(changed.trap(), 0x7fffffff);
     const {indexed, actual, decoy, last} = p.build('slots.watt');
     assert.deepEqual([indexed(), actual(), decoy(), last()], [6, 6, 12, 12]);
     p.cli('check', 'escaped.watt');
@@ -324,6 +350,17 @@ test('the public WATTLE lint command groups files deterministically without writ
     const before = p.read('dev');
     const lint = (...args) => p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--', 'lint', ...args);
     const expected = analyze(p, files);
+    const floatBytes = Buffer.from(floats);
+    const numeric = name => expected.groups.filter(group => group.occurrences.some(o =>
+        o.path === 'floats.wat' && floatBytes.subarray(o.start, o.end).toString().includes(`(export "${name}")`)));
+    for (const name of ['payload', 'convert']) {
+        assert.deepEqual(numeric(name).map(g => [g.kind, g.unit, g.occurrences.map(o => o.path)]),
+            [['exact', 'function', ['floats.wat', 'saturated.wat']]]);
+    }
+    assert.deepEqual(numeric('trap'), []);
+    const squares = expected.groups.filter(group => group.occurrences.some(o => o.path === 'plain.watt'));
+    assert.deepEqual(squares.map(g => [g.kind, g.unit, members(g)]),
+        [['exact', 'function', ['measured.watt:square', 'plain.watt:square']]]);
     const pairs = expected.groups.filter(group => group.kind === 'exact' && group.unit === 'function'
         && group.occurrences.some(item => item.path === 'slots.watt'));
     assert.deepEqual(pairs.map(members).sort(), [

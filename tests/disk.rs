@@ -1,9 +1,27 @@
 mod common;
 use common::Project;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+#[test]
+fn disk_put_rejects_an_unreadable_socket_without_replacing_the_file() {
+    let p = Project::new("disk-socket");
+    p.put("input", "keep");
+    p.cli(&["disk", "create", "work.disk", "input"], 0);
+    let original = p.read("work.disk");
+    // A socket has a size, but opening it as an ordinary file fails.
+    let cwd = std::env::current_dir().unwrap();
+    let dir = p.0.strip_prefix(cwd).unwrap_or(&p.0);
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+    let error = p.cli(&["disk", "put", "work.disk", "input", "s"], 2);
+    assert!(error.contains("open s"), "{error}");
+    assert_eq!(p.read("work.disk"), original);
+    assert_eq!(p.cli(&["disk", "cat", "work.disk", "input"], 0), "keep");
+}
 
 #[test]
 fn canonical_images_and_workspace_paths() {
@@ -891,4 +909,155 @@ fn unchanged_indexed_put_preserves_generation_and_checks_revision() {
     assert!(p
         .cli(&["disk", "cat", "img", "value.watt"], 0)
         .starts_with("(module)"));
+}
+
+#[test]
+fn disk_preview_keeps_the_saved_entry_but_follows_the_drafts_imports() {
+    let p = Project::new("disk-preview-imports");
+    let old = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 7))"#;
+    let wrapper = |path: &str| {
+        format!(
+            r#"(module (import-source "{path}" "value" (func $read (result i32)))
+  (func (export "value") (result i32) (call $read)))"#
+        )
+    };
+    let entry = wrapper("../old.watt");
+    let middle = wrapper("./leaf.wat");
+    p.put("old.watt", old);
+    p.put("leaf.wat", leaf);
+    p.put("middle.watt", &middle);
+    p.put("entry", &entry);
+    p.put("draft", &wrapper("../middle.watt"));
+    p.put("asset.bin", "unrelated");
+    p.cli(
+        &[
+            "disk",
+            "create",
+            "--indexed",
+            "dev",
+            "old.watt",
+            "leaf.wat",
+            "middle.watt",
+            "asset.bin",
+        ],
+        0,
+    );
+    p.cli(&["disk", "put", "dev", "src/main.watt", "entry"], 0);
+    let before = p.read("dev");
+    let snapshot = |selection: &[&str]| -> Value {
+        let args = [&["disk", "snapshot", "dev"][..], selection].concat();
+        serde_json::from_str(&p.cli(&args, 0)).unwrap()
+    };
+    let listing = snapshot(&["--paths"]);
+    let project = snapshot(&["--project", "src/main.watt", "missing.wat", "old.watt"]);
+    assert_eq!(project["revision"], listing["revision"]);
+    assert_eq!(
+        project["files"],
+        json!([["old.watt", old], ["src/main.watt", entry]])
+    );
+    let preview = ["--preview", "src/main.watt", "draft"];
+    let draft = snapshot(&preview);
+    assert_eq!(draft["revision"], listing["revision"]);
+    assert_eq!(
+        draft["files"],
+        json!([
+            ["leaf.wat", leaf],
+            ["middle.watt", middle],
+            ["src/main.watt", entry]
+        ])
+    );
+
+    // Only relative source imports within the mount belong to the preview.
+    for path in ["../../old.watt", "/old.watt", "../asset.bin"] {
+        p.put("draft", &wrapper(path));
+        assert_eq!(
+            snapshot(&preview)["files"],
+            json!([["src/main.watt", entry]])
+        );
+    }
+    // A partial edit must not follow imports from either an incomplete
+    // syntax tree or the saved version of that document.
+    let incomplete = "(module (import-source \"old.watt\" \"value\" (func))";
+    p.put("draft", incomplete);
+    assert_eq!(
+        snapshot(&preview)["files"],
+        json!([["src/main.watt", entry]])
+    );
+    p.cli(
+        &[
+            "disk",
+            "snapshot",
+            "dev",
+            "--preview",
+            "../main.watt",
+            "draft",
+        ],
+        2,
+    );
+    assert_eq!(p.read("dev"), before);
+
+    p.cli(&["disk", "put", "dev", "partial.watt", "draft"], 0);
+    let before = p.read("dev");
+    let project = snapshot(&["--project", "partial.watt"]);
+    assert_eq!(project["files"], json!([["partial.watt", incomplete]]));
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn migrated_empty_directories_affect_the_revision_and_block_file_replacement() {
+    let p = Project::new("disk-migrate-empty");
+    p.put("item", "abc");
+    p.cli(&["disk", "create", "--dir", "tree", "item"], 0);
+    p.cli(&["disk", "migrate", "tree", "plain"], 0);
+    fs::create_dir(p.0.join("tree/files/empty")).unwrap();
+    p.cli(&["disk", "migrate", "tree", "image"], 0);
+    let snapshot = |name: &str| -> Value {
+        serde_json::from_str(&p.cli(&["disk", "snapshot", name], 0)).unwrap()
+    };
+    let plain = snapshot("plain");
+    let image = snapshot("image");
+    assert_ne!(plain["revision"], image["revision"]);
+    let before = p.read("image");
+    p.cli(&["disk", "put", "image", "empty", "item"], 2);
+    let limited = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env("WATT_DISK_FILE_BYTES", "2")
+        .args(["disk", "list", "image"])
+        .output()
+        .unwrap();
+    assert_eq!(limited.status.code(), Some(2));
+    assert!(limited.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&limited.stderr).contains("WATT_DISK_FILE_BYTES"));
+    assert_eq!(p.read("image"), before);
+    p.cli(&["disk", "put", "image", "empty/child", "item"], 0);
+    assert_eq!(p.cli(&["disk", "cat", "image", "empty/child"], 0), "abc");
+}
+
+#[test]
+fn a_truncated_commit_journal_preserves_both_versions_for_recovery() {
+    let p = Project::new("disk-truncated-commit");
+    p.put("entry", "old");
+    p.cli(&["disk", "create", "--dir", "tree", "entry"], 0);
+    p.put("tree/.watt-stage/0", "new");
+    let pending = r#"[{"name":"entry","before":"#;
+    p.put("tree/.watt-stage/pending", pending);
+    let message = p.cli(&["disk", "list", "tree"], 2);
+    assert!(message.contains("cannot finish directory disk publication"));
+    assert_eq!(p.read("tree/files/entry"), b"old");
+    assert_eq!(p.read("tree/.watt-stage/0"), b"new");
+    assert_eq!(p.read("tree/.watt-stage/pending"), pending.as_bytes());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_directory_setup_leaves_no_mountable_disk() {
+    let p = Project::new("disk-incomplete-setup");
+    // The root fits in Linux's 4096-byte pathname buffer. Its first
+    // metadata file does not. Keep the actual directory tree shallow.
+    let path = format!("{}tree", "./".repeat(2043));
+    p.cli(&["disk", "create", "--dir", &path], 2);
+    assert!(p.0.join("tree").is_dir());
+    assert!(!p.0.join("tree/.watt-disk").exists());
+    p.cli(&["disk", "list", "tree"], 2);
 }

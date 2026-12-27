@@ -58,8 +58,8 @@ Line numbers start at one and include both endpoints. Byte offsets start
 at zero and exclude the end byte. Use the offsets to distinguish blocks
 on the same line.
 
-The comparison ignores comments, exports and inline tests. It resolves
-local names to indices and folded branch labels to relative depths.
+The comparison ignores comments, exports, inline tests and benchmarks.
+It resolves local names to indices and folded branch labels to relative depths.
 Instruction order and operand reuse matter. A parameterizable group
 has the same structure with different scalar literals. A square and a
 sum of two squares differ structurally. No files are rewritten.
