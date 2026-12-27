@@ -1113,6 +1113,33 @@ test("external JSON preserves conflicting alias locations and never writes", asy
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
+test("external signatures compare the full type name and retain the original spelling", async () => {
+  const owner = "external-named-type";
+  const type = '$"unit\\00A"';
+  const stub = name =>
+    "(module $m\n;; @since 1\n(func $id (param $v " + name + ") (result " + name + ")))";
+  const files = {
+    "cost.watt": "(module $m (distinct " + type + " i32) (distinct $\"unit\\00B\" i32)" +
+      " (func $id (param $v " + type + ") (result " + type + ") local.get $v))",
+    "same.watt": stub('$"unit\\00\\41"'),
+    "different.watt": stub('$"unit\\00B"'),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const bind = file => post({
+    action: "shell", raw: "doc cost.watt --external " + file + " --json --strict", revision: 1,
+  }, owner);
+  const result = await bind("same.watt");
+  assert.equal(result.passed, true, result.error);
+  const symbol = JSON.parse(result.output).symbols.find(s => s.name === "id");
+  assert.deepEqual(symbol.params, [["v", type]]);
+  assert.deepEqual(symbol.results, [type]);
+  assert.ok(symbol.fields.some(f => f.file === "same.watt" && f.value === "1"));
+  const mismatch = await bind("different.watt");
+  assert.ok(mismatch.error, JSON.stringify(mismatch));
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("WATT resolves external declarations by symbol and export before rendering", () => {
   const fixture = JSON.parse(read("tests/external-docs.json", "utf8"));
   const bind = (entry, stub) => JSON.parse(executeWasi(modules.source,
