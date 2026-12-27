@@ -834,7 +834,8 @@ fn record_queries_use_the_open_document_and_reject_incomplete_tool_output() {
 
 #[test]
 fn language_server_replays_an_isolated_transcript() {
-    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
+    let editor = include_str!("../../../bootstrap/editor.watt");
+    let driver = wat::parse_str(editor).unwrap();
     let source = wat::parse_str(include_str!("../../../bootstrap/source.watt")).unwrap();
     let compiler = wat::parse_str(include_str!("../../../bootstrap/compiler.watt")).unwrap();
     let requests: Vec<serde_json::Value> =
@@ -842,18 +843,12 @@ fn language_server_replays_an_isolated_transcript() {
     let replay =
         |driver: &[u8], source: &[u8], input: &str| replay_editor(driver, source, &compiler, input);
     // A coordinate trap must abort the session instead of publishing a bogus range.
-    let broken = wat::parse_str(
-        include_str!("../../../bootstrap/editor.watt")
-            .replace("(global.set $point_byte (local.get $at))", "unreachable"),
-    )
-    .unwrap();
-    assert!(
-        replay(
-            &broken,
-            &source,
-            &(frame(&requests[0]) + &frame(&requests[3]))
-        ) < 0
-    );
+    let positions = frame(&requests[0]) + &frame(&requests[3]);
+    assert!(replay(&driver, &source, &positions) > 8);
+    let update = "local.get $at global.set $point_byte";
+    assert_eq!(editor.matches(update).count(), 1);
+    let broken = wat::parse_str(editor.replace(update, "unreachable")).unwrap();
+    assert!(replay(&broken, &source, &positions) < 0);
     // A replacement source module cannot enable active markup. A bad
     // hover is local to this request and must leave the session usable.
     let at = requests.iter().position(|v| v["id"] == 12).unwrap();
