@@ -2404,3 +2404,58 @@ fn duplicate_exports_point_to_the_second_declaration() {
         assert_eq!(view["diagnostics"], json!([]), "{distinct}");
     }
 }
+
+#[test]
+fn module_validation_locates_the_start_and_initializer_expressions() {
+    let p = Project::new("module-validation-locations");
+    // Match the guest compiler at the opening parenthesis. A valid earlier
+    // initializer must not take the location of a later invalid one.
+    for (setup, field, target, from, to) in [
+        (
+            "(func $boot (param i32))",
+            "(start $boot)",
+            "(start",
+            "(param i32)",
+            "(nop)",
+        ),
+        (
+            "(global $first i32 (i32.const 5))",
+            "(global $next i32 (i64.const 3))",
+            "(i64.const",
+            "i64.const",
+            "i32.const",
+        ),
+        (
+            r#"(memory 1) (data (i32.const 0) "x")"#,
+            r#"(data (i64.const 1) "y")"#,
+            "(i64.const",
+            "i64.const",
+            "i32.const",
+        ),
+    ] {
+        let source = format!("(module\r\n  ;; café\r\n  {setup}\r\n  (; π 🍀 ;) {field})\r\n");
+        let at = source.find(target).unwrap();
+        let column = source[..at].rsplit_once('\n').unwrap().1.chars().count() + 1;
+        p.put("case.wat", &source.replace(from, to));
+        let valid = parse(&p.cli(&["query", "case.wat"], 0));
+        assert_eq!(valid["diagnostics"], json!([]), "{field}");
+        let build = ["build", "case.wat", "-o", "case.wasm"];
+        p.cli(&build, 0);
+        let previous = p.read("case.wasm");
+
+        p.put("case.wat", &source);
+        let view = parse(&p.cli(&["query", "case.wat"], 0));
+        let diagnostic = &view["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE", "{field}");
+        assert_eq!(
+            diagnostic["span"],
+            json!({"start": at, "end": at + 1, "line": 4, "column": column}),
+            "{field}"
+        );
+        assert!(
+            p.cli(&build, 2).contains(&format!("near byte {at}:")),
+            "{field}"
+        );
+        assert_eq!(p.read("case.wasm"), previous, "{field}");
+    }
+}
