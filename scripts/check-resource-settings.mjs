@@ -17,11 +17,11 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
   })
 }
 
-function run(args, settings = {}, error) {
+function run(args, settings = {}, error, expected = error ? 2 : 0) {
   const result = spawnSync(watt, args, { cwd: work, env: { ...defaultHostEnv, ...settings }, timeout: 60000 })
   if (result.error) throw result.error
   const context = JSON.stringify(settings) + " " + args.join(" ") + "\n" + result.stderr
-  assert.equal(result.status, error ? 2 : 0, context)
+  assert.equal(result.status, expected, context)
   if (error) assert.match(result.stderr.toString(), error, context)
   if (result.stderr.includes("fuel limit ")) {
     assert.doesNotMatch(result.stderr.toString(), /wasm backtrace|<unknown>|command trapped/, context)
@@ -231,6 +231,41 @@ function checkBenchSettings() {
     assert.deepEqual(saved.runtime, baseline.runtime)
     if (prefix.length) run(recheck, { WATT_BENCH_RECHECK_FUEL: "1" }, fuel)
   }
+  // The five initial files, square.watt and its report fill the grant.
+  // Reject the write before printing either a text verdict or JSON.
+  const image = () => readFileSync(join(work, "qa.disk"))
+  // Keep the 64-bit checksums intact when replacing the three observations.
+  const observations = run(["disk", "cat", "qa.disk", "baseline.json"]).toString()
+    .replace(/"samples_ns_per_op":\s*\[[^\]]+\]/g, '"samples_ns_per_op":[20,20,20]')
+  writeFileSync(join(work, "samples.json"), observations)
+  run(["disk", "put", "qa.disk", "baseline.json", "samples.json"])
+  const before = image()
+  const recheck = [...shell, "bench", "--recheck", "baseline.json", "--max-ns", "21"]
+  const quota = run([...recheck, "--report", "new.json"], { WATT_DISK_FILES: "7" },
+    /^error: write "new\.json": .*WATT_DISK_FILES/m)
+  assert.equal(quota.length, 0)
+  assert.deepEqual(image(), before)
+
+  for (const dir of ["blocked.json", "blocked.wasm"]) {
+    run(["disk", "put", "qa.disk", dir + "/keep", "square.watt"])
+  }
+  const blocked = image()
+  const live = run([...shell, "bench", "square.watt", "--iterations", "7", "--samples", "1",
+    "--report", "blocked.json", "--json"], {}, /^error: write "blocked\.json": /m)
+  assert.equal(live.length, 0)
+  assert.deepEqual(image(), blocked)
+  // The shell routes direct harness extraction through the compiler's WASI disk.
+  const emit = run([...shell, "bench", "square.watt", "--emit-wasm", "-o", "blocked.wasm"],
+    {}, /^compiler: WASI I\/O error$/m)
+  assert.equal(emit.length, 0)
+  assert.deepEqual(image(), blocked)
+  const accepted = run([...recheck, "--report", "current.json", "--json"])
+  assert.deepEqual(accepted, Buffer.concat([run(["disk", "cat", "qa.disk", "current.json"]), Buffer.from("\n")]))
+  const saved = image()
+  const failed = run([...shell, "bench", "--recheck", "baseline.json", "--max-ns", "20",
+    "--report", "current.json"], {}, undefined, 1)
+  assert.match(failed.toString(), /^FAIL max_ns=/m)
+  assert.deepEqual(image(), saved)
 }
 
 function checkProfileSettings() {

@@ -33,6 +33,11 @@ fn scoped(disk: &Disk, compiler: &str, prefix: &str) -> Result<Disk> {
     disk.compiler_snapshot(compiler, prefix)
 }
 
+fn save(disk: &mut Disk, path: &str, bytes: Vec<u8>) -> Result<()> {
+    disk.insert(path, bytes)
+        .map_err(|error| Rejection(format!("write {path:?}: {error}")).into())
+}
+
 pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
     // Pre-comparison shells have no optional report or root fields.
     let mut fields = args.to_vec();
@@ -77,12 +82,12 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
         );
         mount.disk.get(&path)
     };
-    let (status, json) = if !recheck.is_empty() {
+    let result = if !recheck.is_empty() {
         ensure!(
             !emit && file.is_empty() && baseline.is_empty() && previous.is_empty(),
             "invalid recheck request"
         );
-        crate::measure::recheck_guest(read(recheck)?, limit, format)?
+        crate::measure::recheck_guest(read(recheck)?, limit)?
     } else {
         let compiler = if program.is_empty() {
             "compiler.wasm".into()
@@ -142,7 +147,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
                     && (!file.ends_with(".wasm") || !extra.is_empty()),
                 "invalid benchmark output"
             );
-            mount.disk.insert(out, suite)?;
+            save(&mut mount.disk, out, suite)?;
             return Ok(0);
         }
         let base = (!baseline.is_empty()).then(|| read(baseline)).transpose()?;
@@ -162,17 +167,17 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
             &bytes,
             &suite,
             elapsed,
-            [iterations, samples, seed, limit, format],
+            [iterations, samples, seed, limit],
             base,
             before.as_deref(),
         )?
     };
-    if let Some(path) = output {
-        if status == 0 {
-            mount.disk.insert(&path, json)?;
+    result.publish_guest(format == "json", |bytes| {
+        if let Some(path) = output {
+            save(&mut mount.disk, &path, bytes.to_vec())?;
         }
-    }
-    Ok(status)
+        Ok(())
+    })
 }
 
 pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
@@ -255,17 +260,11 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
     )?;
     // The shell publishes its disk only on success. Stage both artifacts
     // before showing the report, including when a quota rejects a write.
-    let mut save = |path: &str, bytes| {
-        mount
-            .disk
-            .insert(path, bytes)
-            .map_err(|error| Rejection(format!("write {path:?}: {error}")))
-    };
     if let Some(path) = profile {
-        save(&path, std::mem::take(&mut result.pprof))?;
+        save(&mut mount.disk, &path, std::mem::take(&mut result.pprof))?;
     }
     if let Some(path) = output {
-        save(&path, result.json.as_bytes().to_vec())?;
+        save(&mut mount.disk, &path, result.json.as_bytes().to_vec())?;
     }
     result.print();
     Ok(0)

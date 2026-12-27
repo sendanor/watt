@@ -229,32 +229,43 @@ fn saved(bytes: &[u8]) -> Result<(Report, Policy)> {
     Ok((report, policy))
 }
 
-fn finish(report: Report, format: &str) -> Result<(u32, Vec<u8>)> {
-    let status = report.finish(&Options {
-        json: format == "json",
-        ..Default::default()
-    })?;
-    Ok((status.into(), serde_json::to_vec_pretty(&report)?))
+impl Report {
+    // A shell threshold failure displays the observations but keeps the
+    // previous file. A rejected write must not show a successful verdict.
+    pub(crate) fn publish_guest(
+        &self,
+        json: bool,
+        save: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<u32> {
+        let text = serde_json::to_string_pretty(self)?;
+        if self.passed {
+            save(text.as_bytes())?;
+        }
+        if json {
+            println!("{text}");
+        }
+        Ok(self.verdict(json).into())
+    }
 }
 
-pub(crate) fn recheck_guest(bytes: &[u8], limit: &str, format: &str) -> Result<(u32, Vec<u8>)> {
+pub(crate) fn recheck_guest(bytes: &[u8], limit: &str) -> Result<Report> {
     let (mut report, mut policy) = saved(bytes)?;
     let (old, passed) = (report.max_ns, report.passed);
     report.max_ns = Some(limit.parse()?);
     policy.evaluate(&mut report)?;
     report.compare_policy(old, passed);
-    finish(report, format)
+    Ok(report)
 }
 
 pub(crate) fn measure_guest(
     target: &[u8],
     suite: &[u8],
     build_ns: Option<u64>,
-    options: [&str; 5],
+    options: [&str; 4],
     baseline: Option<&[u8]>,
     previous: Option<&[u8]>,
-) -> Result<(u32, Vec<u8>)> {
-    let [iterations, samples, seed, limit, format] = options;
+) -> Result<Report> {
+    let [iterations, samples, seed, limit] = options;
     let workload = Workload {
         cases: decode(suite)?,
         iterations: iterations.parse()?,
@@ -271,5 +282,5 @@ pub(crate) fn measure_guest(
         let (old, mut policy) = saved(bytes)?;
         policy.compare(&old, &mut report, previous, target)?;
     }
-    finish(report, format)
+    Ok(report)
 }

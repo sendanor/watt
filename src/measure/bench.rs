@@ -85,7 +85,7 @@ struct Timing {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Report {
+pub(crate) struct Report {
     target_sha256: String,
     harness_sha256: String,
     workload_sha256: String,
@@ -403,7 +403,11 @@ impl Report {
 
     fn finish(&self, o: &Options) -> Result<u8> {
         o.print(self)?;
-        if !o.json {
+        Ok(self.verdict(o.json))
+    }
+
+    fn verdict(&self, json: bool) -> u8 {
+        if !json {
             println!(
                 "workload={} seed={} runtime={} cpu={}",
                 self.workload_sha256,
@@ -426,7 +430,7 @@ impl Report {
                 self.max_ns
             );
         }
-        Ok(u8::from(!self.passed))
+        u8::from(!self.passed)
     }
 }
 
