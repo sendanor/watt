@@ -347,6 +347,7 @@ fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<
         }
     }
     out.push_str(&format!(" (local.get {acc}))"));
+    Ok(out)
 }
 
 pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
