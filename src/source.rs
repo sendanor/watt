@@ -732,11 +732,44 @@ fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
     module.encode()
 }
 
-// Recover instruction positions only on validation failure. The binary
-// reader visits folded and flat operations in the encoder's order. The
-// implicit final end has no token, so use the function declaration.
-pub fn instruction_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
+// Decode locations only on errors. The validator reports byte offsets in
+// the binary, which can point to an export even in a module without code.
+pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
+    use wasmparser::Payload;
     use wast::core::{FuncKind, ModuleField, ModuleKind};
+    let mut sections = wasmparser::Parser::new(0).parse_all(wasm);
+    for section in sections.by_ref() {
+        match section.ok()? {
+            Payload::ExportSection(exports) if exports.range().contains(&offset) => {
+                // The encoder expands inline exports in module field order.
+                // Match by ordinal: even the name and target can both repeat.
+                let ordinal = exports
+                    .into_iter_with_offsets()
+                    .position(|item| item.is_ok_and(|(start, _)| start == offset))?;
+                let root = module(wat).ok()?;
+                // Unknown annotations may contain export-shaped lists that
+                // the WAT encoder skips. Only count real module declarations.
+                return root
+                    .children
+                    .iter()
+                    .filter(|field| {
+                        matches!(
+                            field.head(),
+                            "export" | "func" | "table" | "memory" | "global" | "tag"
+                        )
+                    })
+                    .flat_map(|field| std::iter::once(field).chain(&field.children))
+                    .filter(|form| form.head() == "export")
+                    .nth(ordinal)
+                    .map(|form| form.start);
+            }
+            Payload::CodeSectionStart { .. } => break,
+            _ => {}
+        }
+    }
+
+    // The reader visits folded and flat operations in the encoder's order.
+    // The implicit final end has no token, so use the function declaration.
     let mut buf = wast::parser::ParseBuffer::new(wat).ok()?;
     buf.track_instr_spans(true);
     let module = wast::parser::parse::<wast::Wat>(&buf).ok()?;
@@ -745,12 +778,10 @@ pub fn instruction_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usi
         ..
     }) = module
     {
-        let mut bodies = wasmparser::Parser::new(0)
-            .parse_all(wasm)
-            .filter_map(|p| match p {
-                Ok(wasmparser::Payload::CodeSectionEntry(b)) => Some(b),
-                _ => None,
-            });
+        let mut bodies = sections.filter_map(|p| match p {
+            Ok(Payload::CodeSectionEntry(b)) => Some(b),
+            _ => None,
+        });
         for field in fields {
             if let ModuleField::Func(wast::core::Func {
                 span,

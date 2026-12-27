@@ -1319,6 +1319,86 @@ fn editor_uses_unsaved_text_and_utf16_locations() {
 }
 
 #[test]
+fn validation_names_cannot_insert_a_result_line() {
+    let p = Project::new("validation-name");
+    let name = r"x\0aPASS forged (1)\0d\e2\80\a8Ω";
+    let good = format!(r#"(module (; (export "ignored") ;) (func (export "{name}")))"#);
+    p.put("name.wat", &good);
+    p.cli(&["build", "name.wat", "-o", "saved.wasm"], 0);
+    let saved = p.read("saved.wasm");
+    let view = parse(&p.cli(&["query", "name.wat"], 0));
+    assert_eq!(
+        view["symbols"][0]["exports"][0],
+        "x\nPASS forged (1)\r\u{2028}Ω"
+    );
+
+    let bad = format!(r#"{} (export "{name}" (func 0)))"#, &good[..good.len() - 1]);
+    p.put("name.wat", &bad);
+    let failure = p.cli(&["build", "name.wat", "-o", "saved.wasm"], 2);
+    assert!(
+        failure.contains(r"x\nPASS forged (1)\r\u{2028}Ω"),
+        "{failure}"
+    );
+    assert_eq!(p.read("saved.wasm"), saved);
+    let view = parse(&p.cli(&["query", "name.wat"], 0));
+    let issue = &view["diagnostics"][0];
+    assert_eq!(issue["span"]["start"], bad.rfind("(export").unwrap());
+    assert!(issue["message"]
+        .as_str()
+        .unwrap()
+        .contains(r"x\nPASS forged (1)\r\u{2028}Ω"));
+}
+
+#[test]
+fn validation_locations_follow_original_bytes_after_macro_expansion() {
+    let p = Project::new("validation-byte");
+    let prefix = concat!(
+        "(module\r\n  (macro $k (result i32) (i32.const 7))\r\n",
+        "  (func $f (export \"value\") (result i32) ($k)) (; 🐟 ;) ",
+    );
+    let entry = "(module\r\n  (import-source \"lib.watt\" \"value\" (func (result i32))))";
+    p.put("app.watt", entry);
+    let byte = prefix.len();
+    let column = prefix.rsplit_once('\n').unwrap().1.encode_utf16().count();
+    let bad = format!("{prefix}(export \"value\" (func $f)))");
+    let good = format!("{prefix}(export \"alias\" (func $f)))");
+    p.put("lib.watt", &bad);
+    let failure = p.cli(&["check", "lib.watt"], 2);
+    assert!(failure.contains(&format!("near byte {byte}")), "{failure}");
+    let view = parse(&p.cli(&["query", "lib.watt"], 0));
+    assert_eq!(view["diagnostics"][0]["span"]["start"], byte);
+    let linked = parse(&p.cli(&["query", "app.watt"], 0));
+    assert_eq!(
+        linked["diagnostics"][0]["span"]["start"],
+        entry.find("(import-source").unwrap()
+    );
+    let open = |uri: &str, text: &str| {
+        json!({"method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"text":text,"version":1}}})
+    };
+    let reports = lsp(
+        &p,
+        vec![open("untitled:bad", &bad), open("untitled:good", &good)],
+    );
+    let location = &reports[0]["params"]["diagnostics"][0]["range"];
+    assert_eq!(location["start"], json!({"line":2,"character":column}));
+    assert_eq!(location["end"], json!({"line":2,"character":column+1}));
+    assert_eq!(reports[1]["params"]["diagnostics"], json!([]));
+    // At an implicit end, keep the existing function keyword anchor.
+    let mismatch = format!("{prefix}(func (result i32) i64.const 7))");
+    p.put("lib.watt", &mismatch);
+    let error = p.cli(&["check", "lib.watt"], 2);
+    assert!(
+        error.contains(&format!("near byte {}", byte + 1)),
+        "{error}"
+    );
+    let view = parse(&p.cli(&["query", "lib.watt"], 0));
+    assert_eq!(view["diagnostics"][0]["span"]["start"], byte + 1);
+    p.put("lib.watt", &good);
+    p.cli(&["check", "app.watt"], 0);
+}
+
+#[test]
 fn editor_and_cli_map_generated_errors_to_source() {
     let p = Project::new("origins");
     let bad = MAC.replace("i32.mul (local.get $tmp)", "i64.mul (local.get $tmp)");

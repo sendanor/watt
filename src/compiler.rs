@@ -21,10 +21,24 @@ pub struct Build {
     pub tests: Vec<Case>,
 }
 
+// The validator includes decoded export names verbatim. Keep its binary
+// offset for source mapping, but never let a name add a line to the log.
+#[derive(Debug)]
+struct ValidationError(wasmparser::BinaryReaderError);
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&crate::output::single_line(&self.0.to_string()))
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
 pub fn validate(bytes: &[u8]) -> Result<()> {
     let profile = WasmFeatures::WASM2 - WasmFeatures::SIMD - WasmFeatures::REFERENCE_TYPES;
     Validator::new_with_features(profile)
         .validate_all(bytes)
+        .map_err(ValidationError)
         .context("invalid WebAssembly or unsupported C0 feature")?;
     Ok(())
 }
@@ -894,14 +908,23 @@ impl Linker<'_> {
                     .to_string()
             })?
         };
+        let local_expansion = original.as_deref().zip(expansion.as_ref());
+        let location = if entry {
+            self.entry_expansion.or(local_expansion)
+        } else {
+            local_expansion
+        };
         if let Err(e) = validate(&source.wasm) {
             let at = e
-                .downcast_ref::<wasmparser::BinaryReaderError>()
+                .downcast_ref::<ValidationError>()
                 .and_then(|error| {
-                    source::instruction_location(&source.wat, &source.wasm, error.offset())
+                    source::binary_location(&source.wat, &source.wasm, error.0.offset())
                 })
                 .unwrap_or_default();
-            return Err(e.context(source::expand::Located(at, format!("near byte {at}"))));
+            // Editor diagnostics map the expanded offset back to the original
+            // buffer themselves. Render the original byte in the CLI message.
+            let byte = location.map_or(at, |(_, expansion)| expansion.original(at));
+            return Err(e.context(source::expand::Located(at, format!("near byte {byte}"))));
         }
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.
@@ -1033,12 +1056,6 @@ impl Linker<'_> {
             functions,
         };
 
-        let local_expansion = original.as_deref().zip(expansion.as_ref());
-        let location = if entry {
-            self.entry_expansion.or(local_expansion)
-        } else {
-            local_expansion
-        };
         let display = |span: &Span| display_span(span, location);
         if let (Some(map), Some((raw, expanded))) = (&mut self.locations, location) {
             let file = path.strip_prefix(&self.root)?;
@@ -1194,7 +1211,7 @@ impl Linker<'_> {
         if let Some(offset) =
             source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
         {
-            if let Some(at) = source::instruction_location(&source.wat, &source.wasm, offset) {
+            if let Some(at) = source::binary_location(&source.wat, &source.wasm, offset) {
                 let span = display(&Span::at(&source.wat, at, 1));
                 // Keep the expanded byte for the existing query and editor map.
                 return Err(source::expand::Located(
