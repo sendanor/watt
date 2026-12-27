@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn failure_replay_reports_the_value_or_propagates_the_target_trap() -> Result<()> {
+    let engine = cache::test_engine()?;
+    let bytes = wat::parse_str(
+        r#"(module (func (export "divide") (param i32) (result i32)
+            i32.const 12 local.get 0 i32.div_s))"#,
+    )?;
+    let target = load(&engine, &bytes)?;
+    let replay = |argument| {
+        let suite = crate::source::spec::external(
+            &format!(
+                "(interface $I (func $divide (param i32) (result i32)))
+                 (test-suite $S (target $I) (test $divide (args {argument}) (expect 7)))"
+            ),
+            "suite.watt",
+        )?;
+        replay_failure(&engine, &target, &suite.tests[0])
+    };
+    let failure = replay(2)?;
+    assert_eq!(failure["expected"], 7);
+    assert_eq!(failure["actual"], 6);
+    let error = replay(0).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::IntegerDivisionByZero)
+    );
+    assert_eq!(replay(2)?, failure);
+    Ok(())
+}
+
+#[test]
 fn bundled_tools_match_the_seed_assembler() -> Result<()> {
     for (embedded, text) in [
         (

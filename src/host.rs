@@ -206,6 +206,19 @@ pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
     Ok(meta)
 }
 
+// The portable suite returns a boolean. Reproduce the actual value in a
+// fresh pure instance, outside coverage accounting and result printing.
+fn replay_failure(
+    engine: &Engine,
+    target: &Module,
+    case: &suite::Case,
+) -> Result<serde_json::Value> {
+    let (mut store, fuel) = pure_store(engine, TEST_FUEL_SETTING)?;
+    Instance::new(&mut store, target, &[])
+        .and_then(|instance| case.failure(&mut store, instance))
+        .map_err(|error| fuel.diagnose(error, Some(&case.export)))
+}
+
 pub fn measure(
     bytes: &[u8],
     implementation: &[u8],
@@ -251,13 +264,7 @@ pub fn measure(
         print_test_result(name, result);
         if result == 0 {
             if let Some(case) = cases.iter().find(|case| case.export == name) {
-                // The portable suite returns a boolean. Reproduce the actual
-                // value in a fresh pure instance, outside coverage accounting.
-                let (mut store, fuel) = pure_store(&engine, TEST_FUEL_SETTING)?;
-                let failure = Instance::new(&mut store, &target, &[])
-                    .and_then(|instance| case.failure(&mut store, instance))
-                    .map_err(|error| fuel.diagnose(error, Some(name)))?;
-                run.failures.push(failure);
+                run.failures.push(replay_failure(&engine, &target, case)?);
             }
         }
         if let Some((sample, args)) = meta.samples.get(name).filter(|_| result == 0) {
