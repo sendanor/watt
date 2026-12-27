@@ -415,8 +415,8 @@ fn source_preview_keeps_separate_line_endings_and_refuses_invalid_utf8() {
 fn selectors_do_not_follow_literal_values_across_block_boundaries() {
     let p = Project::new("selector-block");
     let select = ["query", "test.wat", "--select", SELECT];
-    let source = |expr| format!(r#"(module (func $double (export "double") (result i32) {expr}))"#);
-    let direct = source("(block $sum (result i32) (i32.add (i32.const 2) (i32.const 1)))");
+    let source = |expr| format!(r#"(module (func (export "main") (result i32) {expr}))"#);
+    let direct = source("(block $sum (result i32) (i32.add (i32.const 1) (i32.const 2)))");
     p.put("test.wat", &direct);
     let match_at = parse(&p.cli(&select, 0));
     assert_eq!(match_at["diagnostics"], json!([]));
@@ -424,7 +424,7 @@ fn selectors_do_not_follow_literal_values_across_block_boundaries() {
         match_at["node"]["span"]["start"],
         direct.find(" 2)").unwrap() + 1
     );
-    let indirect = source("(i32.add (block $value (result i32) (i32.const 2)) (i32.const 1))");
+    let indirect = source("(i32.add (i32.const 1) (block $value (result i32) (i32.const 2)))");
     p.put("test.wat", &indirect);
     p.cli(&["check", "test.wat"], 0);
     assert!(p
