@@ -6162,3 +6162,197 @@ fn shared_lsp_rejects_private_markup_and_continues() {
         assert_eq!(p.read("dev"), before);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn architecture_preview_selects_paths_and_only_approval_spends_the_grant() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = Project::new("architecture-selection");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    put(&p, "src/a.watt", "(module $a)");
+    put(&p, "b.wat", "(module $b)");
+    let before = p.read("dev");
+    let snapshot: Value = serde_json::from_str(&p.cli(&["disk", "snapshot", "dev"], 0)).unwrap();
+
+    // Only this stdin recorder is on PATH. It never evaluates the adapter,
+    // contacts a server or inherits any host provider configuration.
+    p.put(
+        "node",
+        "#!/bin/sh\nIFS= read -r body || :\nprintf '%s' \"$body\"\n",
+    );
+    std::fs::set_permissions(p.0.join("node"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let review = "review --architecture b.wat /home/src/a.watt --json";
+    let approve = format!("{review} --approve rev --mcp-port=1234");
+    p.put("session", &format!("{review}\n{approve}\n{approve}\n"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+    cmd.env_clear();
+    if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", file);
+    }
+    let out = cmd
+        .current_dir(&p.0)
+        .env("PATH", p.0.canonicalize().unwrap())
+        .env("WATT_MCP_PORT", "1234")
+        .args([
+            "run",
+            "--shell",
+            "--disk",
+            "dev",
+            "--allow-ai",
+            "mcp",
+            "--ai-command",
+            "architecture",
+            "shell.wasm",
+        ])
+        .stdin(std::fs::File::open(p.0.join("session")).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("AI request budget exhausted"), "{error}");
+    let mut selection = json!({"paths":["b.wat","src/a.watt"],"diskRevision":snapshot["revision"]});
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut replies = stdout.lines();
+    for approved in [false, true] {
+        if approved {
+            selection["approve"] = json!("rev");
+        }
+        let body: Value = serde_json::from_str(replies.next().unwrap()).unwrap();
+        assert_eq!(body["method"], "architecture");
+        assert_eq!(body["provider"], "mcp");
+        assert_eq!(body["env"], json!({"WATT_MCP_PORT":"1234"}));
+        let sent: Value = serde_json::from_str(body["prompt"].as_str().unwrap()).unwrap();
+        assert_eq!(sent, selection);
+    }
+    assert!(replies.next().is_none());
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn architecture_requires_a_complete_selection_from_the_shell() {
+    let p = Project::new("short-architecture");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(
+        &p,
+        "short",
+        r#"(module
+          (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "\40") (data (i32.const 64) "architecture")
+          (func (export "_start") i32.const 3 i32.const 1 i32.const 0 call $launch drop))"#,
+    );
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "short.wasm"], 2);
+    assert!(error.contains("invalid architecture request"), "{error}");
+}
+
+#[test]
+fn shared_patch_validates_the_expansion_and_preserves_the_original_syntax() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    let p = Project::new("expanded-patch");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    command(&p, "compiler", include_str!("../bootstrap/compiler.watt"));
+    command(&p, "source", include_str!("../bootstrap/source.watt"));
+    put(
+        &p,
+        "coast.watt",
+        "(module (record $Coast (field $depth i32)))",
+    );
+    let source = include_str!("expand-macro.wat.txt");
+    let duplicate = source.replace("(macro $twice", "(macro $inc) (macro $twice");
+    for (name, text) in [("good", source), ("bad", duplicate.as_str())] {
+        let request = json!({
+            "revision":format!("{:x}", Sha256::digest(text.as_bytes())),
+            "edits":[{"id":"main/code/const/0","old":"39","value":"40"}]
+        });
+        put(&p, &format!("{name}.watt"), text);
+        put(&p, &format!("{name}.json"), &request.to_string());
+    }
+    let output = script(
+        &p,
+        "query coast.watt --format json --type Coast\npatch good.watt good.json --write --json\n",
+        0,
+    );
+    let (layout, diff) = output.split_once('\n').unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(layout).unwrap()["type"]["size"],
+        4
+    );
+    assert!(diff.contains("main/code/const/0"), "{diff}");
+    assert_eq!(
+        p.cli(&["disk", "cat", "dev", "good.watt"], 0),
+        source.replace("39", "40")
+    );
+    let before = p.read("dev");
+    let error = shell(&p, &["patch", "bad.watt", "bad.json", "--write"], 2);
+    assert!(
+        error.contains("invalid patch: bad.watt: duplicate macro"),
+        "{error}"
+    );
+    assert!(!error.contains("backtrace") && !error.contains("main/code/const/0"));
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn failed_source_passes_do_not_publish_partial_reports_or_edits() {
+    let p = Project::new("partial-source-record");
+    p.cli(&["disk", "create", "dev"], 0);
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    // A pinned tool may plan a valid edit but fail or return a malformed
+    // expansion on the second call. The private diff must stay private.
+    command(
+        &p,
+        "source",
+        r#"(module
+          (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 128) "\22(module)\22\0aPRIVATE")
+          (data (i32.const 160) "XE")
+          (func $send (param $ptr i32) (param $len i32)
+            (i32.store (i32.const 0) (local.get $ptr))
+            (i32.store (i32.const 4) (local.get $len))
+            (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+          (func (export "_start") (local $op i32) (local $file i32)
+            (drop (call $args (i32.const 32) (i32.const 256)))
+            (local.set $op (i32.load8_u (i32.load (i32.const 36))))
+            (local.set $file (i32.load8_u (i32.load (i32.const 40))))
+            ;; patch-plan always proposes a replacement and a private diff.
+            (if (i32.eq (local.get $op) (i32.const 112))
+              (then (call $send (i32.const 128) (i32.const 18)) (return)))
+            ;; query-input returns X for malformed, E for rejected, or exits.
+            (if (i32.eq (local.get $op) (i32.const 113))
+              (then
+                (if (i32.eq (local.get $file) (i32.const 109))
+                  (then (call $send (i32.const 160) (i32.const 1)) (return)))
+                (if (i32.eq (local.get $file) (i32.const 114))
+                  (then (call $send (i32.const 161) (i32.const 1)) (return)))
+                (call $exit (i32.const 7))))
+            ;; rejected-query fails after starting its report.
+            (call $send (i32.const 139) (i32.const 7))
+            (call $exit (i32.const 8))))"#,
+    );
+    for name in ["stopped.wat", "malformed.wat", "rejected.wat"] {
+        put(&p, name, "(module $original)");
+    }
+    put(&p, "edit.json", "{}");
+    let before = p.read("dev");
+    assert_eq!(
+        shell(&p, &["patch", "stopped.wat", "edit.json", "--write"], 7),
+        ""
+    );
+    let error = shell(&p, &["patch", "malformed.wat", "edit.json", "--write"], 2);
+    assert!(error.contains("invalid patch expansion"), "{error}");
+    assert!(!error.contains("PRIVATE"));
+    assert_eq!(
+        shell(&p, &["query", "rejected.wat", "--type", "Coast"], 8),
+        ""
+    );
+    assert_eq!(p.read("dev"), before);
+}
