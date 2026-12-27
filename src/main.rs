@@ -427,9 +427,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
             let (entry, root) = compiler::scoped_entry(&path, &root)?;
             let text =
                 fs::read_to_string(&entry).with_context(|| format!("source {}", path.display()))?;
-            if source::spec::is_suite(&text)? {
-                source::spec::check(&text, &path.to_string_lossy())?;
-            } else {
+            if !source::spec::check_if_suite(text.as_str().into(), &path.to_string_lossy())? {
                 compiler::snapshot(&entry, &root, Some(&text))?;
             }
         }
