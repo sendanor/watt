@@ -682,17 +682,19 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                 function += u32::from(is_func);
             }
             "func" => {
+                // Only declarations in the header can be removed. Leave any
+                // later ones in place so the assembler rejects them, including
+                // declarations between a flat opcode and its immediate.
                 if let Some(rule) = contract::parse(&positions, field, &display)? {
                     rules.insert(function, rule);
                     for clause in field
-                        .children
-                        .iter()
+                        .function_header()
                         .filter(|n| contract::annotation(n.head()))
                     {
                         blank(&mut wat[clause.start..clause.start + clause.text.len()]);
                     }
                 }
-                for bench in field.children.iter().filter(|f| f.head() == "benchmark") {
+                for bench in field.function_header().filter(|f| f.head() == "benchmark") {
                     let span = positions.form_span(bench);
                     let case = spec::benchmark(bench, 1).with_context(|| {
                         expand::Located(
@@ -703,7 +705,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
                     blank(&mut wat[span.start..span.end]);
                     benchmarks.push((function, span, case));
                 }
-                for test in field.children.iter().filter(|f| f.head() == "test") {
+                for test in field.function_header().filter(|f| f.head() == "test") {
                     let span = positions.form_span(test);
                     let start = span.start;
                     blank(&mut wat[start..span.end]);

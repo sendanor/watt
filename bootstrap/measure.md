@@ -48,6 +48,7 @@ bench square.watt --suite square-bench.watt --emit-wasm -o selected.wasm
 
 All three harnesses have identical bytes. The first uses the entry module's own declarations. The second uses a standalone interface and suite. With `--suite`, the compiler reads only the separate specification and protects both input paths. Inside an implementation, imported libraries keep their own cases. Names must be unique within a module, use 1 to 128 UTF-8 bytes and contain no control characters. Up to 32 cases fit in one harness.
 
+Place inline benchmarks alongside inline tests before the first instruction.
 Extraction checks the declarations without running the workload. To run it in either shell, stay in the example directory and try these commands.
 
 ```sh

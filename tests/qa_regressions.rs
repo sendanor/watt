@@ -3655,6 +3655,44 @@ fn constant_assertions_must_occupy_instruction_positions() {
 }
 
 #[test]
+fn contract_annotations_cannot_split_a_flat_instruction() {
+    let p = Project::new("contract-declaration-prefix");
+    let write = |body: &str| {
+        p.put(
+            "id.watt",
+            &format!(
+                "(module (func (export \"id\") (param $v i32) (result i32)\r\n\
+                 (test (args 5) (expect 5))\r\n(; π ;) {body}))"
+            ),
+        );
+    };
+    let emit = ["test", "id.watt", "--emit-wasm", "-o", "tests.wasm"];
+    for clause in [
+        "(effects)",
+        "(requires (i32.gt_s (local.get $v) (i32.const 0)))",
+        "(ensures (i32.eq (local.get $result) (local.get $v)))",
+        "(property $id (seed 11) (cases 1) (range 1 1) (oracle (local.get $v)))",
+    ] {
+        write(&format!("{clause} local.get $v"));
+        p.cli(&emit, 0);
+        let suite = p.read("tests.wasm");
+        for invalid in [
+            format!("local.get {clause} $v"),
+            format!("(local.get $v) {clause}"),
+        ] {
+            write(&invalid);
+            p.cli(&emit, 2);
+            assert_eq!(p.read("tests.wasm"), suite);
+            let view: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "id.watt"], 0)).unwrap();
+            let diagnostic = &view["diagnostics"][0];
+            assert_eq!(diagnostic["code"], "INVALID_SOURCE", "{view}");
+            assert_eq!(diagnostic["span"]["line"], 3, "{view}");
+        }
+    }
+}
+
+#[test]
 fn inline_tests_and_benchmarks_must_precede_instructions() {
     let p = Project::new("declaration-prefix");
     let example = include_str!("../examples/measure/square.watt");
