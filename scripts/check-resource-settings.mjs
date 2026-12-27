@@ -285,6 +285,23 @@ function checkBenchSettings() {
     {}, /^error: write "blocked\.wasm": invalid or conflicting disk path/m)
   assert.equal(scoped.length, 0)
   assert.deepEqual(image(), blocked)
+
+  // The private compiler only sees sources. A report can fail on the
+  // destination disk after the corresponding suite has already fit.
+  const extract = [...shell, "--compiler", "compiler.wasm", "test", "--emit-wasm", "square.watt",
+    "-o", "cases.wasm", "--report"]
+  const conflict = run([...extract, "blocked.json"], {},
+    /^error: write "blocked\.json": invalid or conflicting disk path/m)
+  assert.equal(conflict.length, 0)
+  assert.deepEqual(image(), blocked)
+  const full = run([...extract, "cases.json"], { WATT_DISK_FILES: "10" },
+    /^error: write "cases\.json": .*WATT_DISK_FILES/m)
+  assert.equal(full.length, 0)
+  assert.deepEqual(image(), blocked)
+  assert.equal(run([...extract, "cases.json"]).length, 0)
+  assert.equal(run(["disk", "cat", "qa.disk", "cases.wasm"]).readUInt32LE(0), 0x6d736100)
+  assert.equal(JSON.parse(run(["disk", "cat", "qa.disk", "cases.json"])).tests.length, 1)
+
   const accepted = run([...recheck, "--report", "current.json", "--json"])
   assert.deepEqual(accepted, Buffer.concat([run(["disk", "cat", "qa.disk", "current.json"]), Buffer.from("\n")]))
   const saved = image()
