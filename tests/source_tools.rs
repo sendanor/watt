@@ -1547,6 +1547,59 @@ fn expanded_untitled_buffers_check_imports_before_compiler_selection() {
 }
 
 #[test]
+fn isolated_imports_select_the_first_written_declaration() {
+    let p = Project::new("isolated-import-position");
+    let entry = include_str!("../examples/link/src/main.watt");
+    let leaf = include_str!("../examples/link/lib/math.watt");
+    p.put("src/main.watt", entry);
+    p.put("lib/math.watt", leaf);
+    let saved = parse(&p.cli(&["query", "src/main.watt"], 0));
+    assert_eq!(saved["diagnostics"], json!([]));
+
+    // Keep an astral character on the import line so source and editor
+    // columns differ. The second import sorts before the first.
+    let prefix = "  (distinct $Price i32) (; 🌐 ;) ";
+    let draft = entry
+        .replace("  (import-source", &format!("{prefix}(import-source"))
+        .replace("../lib/math.watt", "z.watt")
+        .replace(
+            "  (func (export",
+            "  (import-source \"a.watt\" \"other\" (func $other))\n  (func (export",
+        )
+        .replace('\n', "\r\n");
+    let at = draft.find("(import-source").unwrap();
+    let col = prefix.encode_utf16().count();
+    let uri = "untitled:isolated.watt";
+    let fixed = "(module (func (export \"main\") (result i32) i32.const 8))";
+    let out = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":draft,"version":1}}}),
+            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":uri}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":fixed}]}}),
+        ],
+    );
+    assert_eq!(
+        out[0]["params"]["diagnostics"][0]["range"],
+        json!({
+            "start":{"line":1, "character":col}, "end":{"line":1, "character":col + 1}
+        })
+    );
+    let issue = &out[1]["result"]["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert_eq!(issue["message"], "source imports require a workspace");
+    assert_eq!(
+        issue["span"],
+        json!({
+            "start":at, "end":at + 1, "line":2, "column":prefix.chars().count() + 1
+        })
+    );
+    assert_eq!(out[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("src/main.watt"), entry.as_bytes());
+    assert_eq!(p.read("lib/math.watt"), leaf.as_bytes());
+}
+
+#[test]
 fn validation_locations_follow_original_bytes_after_macro_expansion() {
     let p = Project::new("validation-byte");
     let prefix = concat!(
