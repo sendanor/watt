@@ -311,9 +311,22 @@ test('the public WATTLE lint command groups files deterministically without writ
             String.raw`(param $v $"L\65ngth") (result $"L\65ngth")`)
         .replace('(wrap $Length (unwrap $Length', String.raw`(wrap $"L\65ngth" (unwrap $"L\65ngth"`);
     assert.notEqual(escaped, units);
+    // Benchmark inputs are absent from production code. Changing the
+    // operation on the same two operands must still change the group.
+    const measured = require('node:fs').readFileSync('examples/measure/square.watt', 'utf8');
+    const plain = measured.split('\n').filter(line => !line.trimStart().startsWith('(benchmark ')).join('\n');
+    assert.notEqual(plain, measured);
+    const doubled = moduleOf('(func $double (export "double") (param $x i32) (result i32) ' +
+        '(i32.add (local.get $x) (local.get $x)))');
     const files = {...copies, ...blocks, 'slots.watt': slots, 'units.watt': units, 'escaped.watt': escaped,
+        'measured.watt': measured, 'plain.watt': plain, 'doubled.watt': doubled,
         'state.wat': require('node:fs').readFileSync('tests/duplicate-state.txt', 'utf8')};
     const p = project(t, {...files, 'unselected.watt':copies['first.watt'], 'bad.watt':'(module'});
+    assert.equal(p.build('measured.watt').square(43), 1849);
+    const production = p.read('app.wasm');
+    assert.equal(p.build('plain.watt').square(43), 1849);
+    assert.deepEqual(p.read('app.wasm'), production);
+    assert.equal(p.build('doubled.watt').double(43), 86);
     const {indexed, actual, decoy, last} = p.build('slots.watt');
     assert.deepEqual([indexed(), actual(), decoy(), last()], [6, 6, 12, 12]);
     p.cli('check', 'escaped.watt');
@@ -324,6 +337,9 @@ test('the public WATTLE lint command groups files deterministically without writ
     const before = p.read('dev');
     const lint = (...args) => p.cli('run', '--shell', '--disk', 'dev', 'shell.wasm', '--', 'lint', ...args);
     const expected = analyze(p, files);
+    const squares = expected.groups.filter(group => group.occurrences.some(o => o.path === 'plain.watt'));
+    assert.deepEqual(squares.map(g => [g.kind, g.unit, members(g)]),
+        [['exact', 'function', ['measured.watt:square', 'plain.watt:square']]]);
     const pairs = expected.groups.filter(group => group.kind === 'exact' && group.unit === 'function'
         && group.occurrences.some(item => item.path === 'slots.watt'));
     assert.deepEqual(pairs.map(members).sort(), [
