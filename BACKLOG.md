@@ -2,7 +2,7 @@
 
 These ideas require an owner decision. They have no implementation assignment. To accept an item, move its existing ID to [PLAN.md](PLAN.md) and add a concrete TODO at the responsible source boundary. The original proposals and test details remain in Git at `075430b`. Earlier portability notes from `bf9ad83` are still unresolved. Moving them here does not indicate completion.
 
-Each source link identifies the boundary to review. The previous status describes available evidence, without implying approval. The checks are conditional on acceptance.
+Each source link identifies the boundary to review. The previous status describes available evidence, without implying approval. The checks are conditional on acceptance. See the [changelog](CHANGELOG.md) for completed work referenced by these proposals.
 
 ### WATT-008 · Parser agreement
 

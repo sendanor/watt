@@ -1,6 +1,6 @@
 # What this checkout supports
 
-The [implementation plan](../PLAN.md) tracks work and verification for each part of the toolchain. The [public roadmap](https://wattlang.site/docs/mvp) describes a sequence of milestones. The table below describes the local commands and the checks that exercise them. C0 is the Rust seed and CLI. C1 through C3 are successive builds of the [compiler written in WATT](compiler.watt). The browser Playground can use a different pinned version.
+In a full Git checkout, see the [implementation plan](../PLAN.md) for remaining work and the [changelog](../CHANGELOG.md) for verified results. The [public roadmap](https://wattlang.site/docs/mvp) describes a sequence of milestones. The table below describes the local commands and the checks that exercise them. C0 is the Rust seed and CLI. C1 through C3 are successive builds of the [compiler written in WATT](compiler.watt). The browser Playground can use a different pinned version.
 
 | MVP | What you can do | Reproduce the check from the repository root |
 | --- | --- | --- |
