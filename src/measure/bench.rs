@@ -1,4 +1,5 @@
 use super::*;
+use crate::output::{json_line, single_line};
 pub(super) mod guest;
 use wasmtime::{Instance, Module};
 
@@ -228,7 +229,7 @@ impl Workload {
             ensure!(
                 case.expected.is_none_or(|v| v == result),
                 "{}: expected {:?}, got {result}",
-                case.name,
+                single_line(&case.name),
                 case.expected
             );
             if let Some(driver) = driver {
@@ -413,11 +414,11 @@ impl Report {
             println!("build {}", self.build);
             for t in &self.runtime {
                 println!("{} result={} iterations={} samples={} median={:.2} ns/op MAD={:.2} throughput={:.0} ops/s",
-                    t.name,t.result,self.workload.iterations,self.workload.samples,t.median_ns_per_op,t.mad_ns_per_op,t.ops_per_second);
+                    single_line(&t.name),t.result,self.workload.iterations,self.workload.samples,t.median_ns_per_op,t.mad_ns_per_op,t.ops_per_second);
             }
             println!("unavailable: {}", self.unavailable.join(", "));
             for change in self.changes.iter().chain(&self.comparisons) {
-                println!("{change}");
+                println!("{}", json_line(change));
             }
             println!(
                 "{} max_ns={:?}",

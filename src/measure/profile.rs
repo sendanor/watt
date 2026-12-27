@@ -1,4 +1,5 @@
 use super::*;
+use crate::output::single_line;
 use probes::Site;
 use std::fmt::Write as _;
 use std::sync::{mpsc, Arc, Mutex};
@@ -294,7 +295,11 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     o.print(&json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,"results":results,
         "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
     if !o.json {
-        println!("{name} results={results:?} instructions={instructions} growth_bytes={} timing={timing}",pages*65536);
+        println!(
+            "{} results={results:?} instructions={instructions} growth_bytes={} timing={timing}",
+            single_line(name),
+            pages * 65536
+        );
         if stacks.is_empty() {
             println!("CPU samples unavailable");
         } else {
@@ -303,10 +308,10 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
         for s in &sites {
             println!(
                 "{}:{}:{} {} @{} hits={} exclusive={} inclusive={} growth_pages={:?}",
-                s.file,
+                single_line(&s.file),
                 s.line,
                 s.column,
-                s.name,
+                single_line(&s.name),
                 s.offset,
                 s.hits,
                 s.exclusive,
@@ -491,7 +496,8 @@ pub(crate) fn profile_guest(
         let mut text = String::new();
         writeln!(
             text,
-            "{name} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}"
+            "{} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}",
+            single_line(name)
         )?;
         writeln!(text, "CPU samples={} unattributed={missing}", stacks.len())?;
         let row = site_writer(&meter, &mut store)?;
@@ -512,7 +518,9 @@ pub(crate) fn profile_guest(
             writeln!(
                 text,
                 "{}",
-                std::str::from_utf8(&memory.data(&store)[2097152..2097152 + len])?
+                single_line(std::str::from_utf8(
+                    &memory.data(&store)[2097152..2097152 + len]
+                )?)
             )?;
         }
         writeln!(text, "unavailable: {labels}")?;
