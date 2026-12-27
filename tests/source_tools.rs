@@ -2814,6 +2814,15 @@ fn unsupported_signature_types_point_to_the_original_operand() {
         (repeated, "(type $t (func (result ", "externref", ")))"),
         (repeated, "(func $c (param $v ", "v128", "))"),
         (repeated, "(func $c (result ", "externref", ") unreachable)"),
+        // The first user of this synthesized type has no written parameter.
+        ("(func (type 0))", "(func (param ", "v128", "))"),
+        // Only function imports count in the source function index.
+        (
+            r#"(import "m" "n" (global i32)) (func $a (import "env" "f"))"#,
+            "(func $last (param i32 ",
+            "funcref",
+            "))",
+        ),
         (
             import,
             r#"(import "m" "g" (func (param i32 "#,
@@ -2849,4 +2858,23 @@ fn unsupported_signature_types_point_to_the_original_operand() {
         assert!(error.contains(&format!("near byte {at}:")), "{error}");
         assert_eq!(p.read("signature.wasm"), previous);
     }
+}
+
+#[test]
+fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
+    let p = Project::new("unsupported-type-group");
+    let prefix = "(module\n  (type (func (param f32)))\n  ";
+    let suffix = "\n  (type (func (param i32))))";
+    let query = ["query", "types.wat"];
+    p.put("types.wat", &format!("{prefix}(type (func)){suffix}"));
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.put(
+        "types.wat",
+        &format!("{prefix}(rec (type (func (param v128)))){suffix}"),
+    );
+    let report = parse(&p.cli(&query, 0));
+    let problem = &report["diagnostics"][0];
+    assert_eq!(problem["code"], "INVALID_SOURCE");
+    assert_eq!(problem["span"]["start"], prefix.len(), "{problem}");
+    p.cli(&["check", "types.wat"], 2);
 }

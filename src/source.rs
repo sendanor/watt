@@ -87,6 +87,14 @@ impl<'a> Form<'a> {
         }
     }
 
+    fn declared_function(&self) -> Option<&Self> {
+        self.function_body().or_else(|| {
+            self.children.get(3).filter(|child| {
+                child.head() == "func" && matches!(self.head(), "import" | "import-source")
+            })
+        })
+    }
+
     // Flat instructions can have a type use and parameter or result groups
     // of their own. Function declarations end before the first instruction.
     fn function_header(&self) -> impl Iterator<Item = &Self> {
@@ -866,6 +874,83 @@ fn section_item<T>(
         .map(|(ordinal, (_, item))| (ordinal, item))
 }
 
+fn signature_operand(function: &Form<'_>, operand: usize) -> Option<usize> {
+    // Parameter names occupy no type slot.
+    function
+        .function_header()
+        .filter(|f| matches!(f.head(), "param" | "result"))
+        .flat_map(|f| {
+            f.children
+                .iter()
+                .skip(1 + usize::from(!f.identifier().is_empty()))
+        })
+        .nth(operand)
+        .map(|ty| ty.start)
+}
+
+fn signature_location<'a>(
+    wat: &str,
+    index: usize,
+    group: wasmparser::RecGroup,
+    sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
+) -> Option<usize> {
+    use wasmparser::{CompositeInnerType, Payload, TypeRef, ValType};
+    let root = module(wat).ok()?;
+    // C0 rejects explicit recursion groups before checking their contents.
+    if group.is_explicit_rec_group() {
+        return root
+            .children
+            .iter()
+            .filter(|f| matches!(f.head(), "type" | "rec"))
+            .nth(index)
+            .map(|f| f.start);
+    }
+    let CompositeInnerType::Func(signature) = &group.types().next()?.composite_type.inner else {
+        return None;
+    };
+    let operand = signature
+        .params()
+        .iter()
+        .chain(signature.results())
+        .position(|ty| matches!(ty, ValType::V128 | ValType::Ref(_)))?;
+    // Explicit types precede synthesized types, including declarations
+    // written after their first use.
+    if let Some(decl) = root.declaration("type", &[], index) {
+        let function = decl.children.iter().find(|c| c.head() == "func")?;
+        return signature_operand(function, operand);
+    }
+
+    // A synthesized type has no span. Follow its actual binary uses until
+    // the operand is written: an earlier (type N) can omit the signature.
+    let mut functions = root.children.iter().filter_map(Form::declared_function);
+    let mut locate = |ty: u32| {
+        let function = functions.next()?;
+        if ty as usize == index {
+            signature_operand(function, operand)
+        } else {
+            None
+        }
+    };
+    for section in sections {
+        match section.ok()? {
+            Payload::ImportSection(imports) => {
+                for import in imports {
+                    if let TypeRef::Func(ty) = import.ok()?.ty {
+                        if let Some(at) = locate(ty) {
+                            return Some(at);
+                        }
+                    }
+                }
+            }
+            Payload::FunctionSection(types) => {
+                return types.into_iter().map_while(Result::ok).find_map(locate);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<usize> {
     let root = module(wat).ok()?;
     let field = root
@@ -989,8 +1074,12 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
     use wasmparser::{Payload, TypeRef};
     use wast::core::{FuncKind, ModuleField, ModuleKind};
     let mut sections = wasmparser::Parser::new(0).parse_all(wasm);
-    for section in sections.by_ref() {
+    while let Some(section) = sections.next() {
         match section.ok()? {
+            Payload::TypeSection(types) if types.range().contains(&offset) => {
+                let (index, group) = section_item(types.into_iter_with_offsets(), offset)?;
+                return signature_location(wat, index, group, sections);
+            }
             Payload::ImportSection(imports) if imports.range().contains(&offset) => {
                 let (ordinal, import) = section_item(imports.into_iter_with_offsets(), offset)?;
                 return import_location(wat, ordinal, import.ty);
