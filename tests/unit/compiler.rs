@@ -142,3 +142,60 @@ fn reencoder_combines_coverage_and_appended_wrappers() -> Result<()> {
     assert_eq!(probe.get(&mut store).i32(), Some(1));
     Ok(())
 }
+
+#[test]
+fn local_vector_length_is_not_a_local_type() -> Result<()> {
+    // The local declaration count has no source token. The first run
+    // starts one byte later and does have a written type.
+    let raw = "(module (func $f (local i64 i64) (local f32)))";
+    let bytes = wat::parse_str(raw)?;
+    let mut found = false;
+    for section in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(body) = section? {
+            let at = body.range().start;
+            assert_eq!(source::binary_location(raw, &bytes, at), raw.find("func"));
+            assert_eq!(
+                source::binary_location(raw, &bytes, at + 1),
+                raw.find("i64")
+            );
+            found = true;
+        }
+    }
+    assert!(found);
+    Ok(())
+}
+
+#[test]
+fn an_unmapped_precondition_failure_retains_the_binary_call_offset() -> Result<()> {
+    let raw = r#"(module
+        (func $id (export "id") (param $v i32) (result i32)
+            (requires (i32.gt_s (local.get $v) (i32.const 0))) local.get $v)
+        (func (export "probe") (result i32) i32.const 0 call $id))"#;
+    let mut source = source::parse(raw)?;
+    let mut call = None;
+    for section in Parser::new(0).parse_all(&source.wasm) {
+        if let Payload::CodeSectionEntry(body) = section? {
+            for op in body.get_operators_reader()?.into_iter_with_offsets() {
+                if let (wasmparser::Operator::Call { .. }, at) = op? {
+                    call = Some(at);
+                }
+            }
+        }
+    }
+    let offset = call.context("expected a direct call")?;
+    assert_eq!(
+        source::binary_location(&source.wat, &source.wasm, offset),
+        raw.find("call")
+    );
+    // Simulate a prepared binary whose source map lacks the calling body.
+    source.wat = "(module)".into();
+    let Err(error) = Linker::default().link(Path::new("probe.watt"), Some((raw, source))) else {
+        panic!("lost a failing precondition with its source map");
+    };
+    assert_eq!(error.to_string(), format!("call offset {offset}"));
+    assert_eq!(
+        error.root_cause().to_string(),
+        "PRECONDITION_FAILED at call"
+    );
+    Ok(())
+}

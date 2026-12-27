@@ -4452,6 +4452,23 @@ fn failed_external_and_layout_requests_leave_the_workspace_usable() {
     assert_eq!(p.read("dev"), before);
 }
 
+fn lsp_replies(wire: &str) -> Vec<serde_json::Value> {
+    let mut bytes = wire.as_bytes();
+    let mut replies = Vec::new();
+    while !bytes.is_empty() {
+        let at = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let header = std::str::from_utf8(&bytes[..at]).unwrap();
+        let size: usize = header
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        replies.push(serde_json::from_slice(&bytes[at + 4..at + 4 + size]).unwrap());
+        bytes = &bytes[at + 4 + size..];
+    }
+    replies
+}
+
 #[test]
 fn record_query_reports_layout_for_saved_and_open_sources() {
     use serde_json::{json, Value};
@@ -4514,6 +4531,7 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
     );
 
     let draft = source.replace("472", "480");
+    let bad = source.replace("472", "473");
     let uri = "untitled:coast.watt";
     let frame = |value: Value| {
         let body = value.to_string();
@@ -4532,6 +4550,14 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
         select("(type Coast)"),
         select(r#"(type "Coast""#),
         select(r#"(type "$")"#),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":bad}]}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"watt/query","params":{
+            "textDocument":{"uri":uri},"select":r#"(type "Coast")"#}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":draft}]}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"watt/query","params":{
+            "textDocument":{"uri":uri},"select":r#"(type "Coast")"#}}),
         json!({"jsonrpc":"2.0","id":1,"method":"shutdown"}),
         json!({"jsonrpc":"2.0","method":"exit"}),
     ]
@@ -4542,12 +4568,20 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
         with_input(&p, &["lsp"], &input, 0),
         session(&p, &["lsp"], &input, 0),
     ] {
-        assert!(wire.contains(r#""offset":480"#), "{wire}");
+        let replies = lsp_replies(&wire);
+        let result = |id: u32| &replies.iter().find(|r| r["id"] == id).unwrap()["result"];
+        assert_eq!(result(2).get("type"), Some(&Value::Null));
+        assert_eq!(result(2)["diagnostics"][0]["code"], "INVALID_SOURCE");
+        assert_eq!(result(3)["type"]["fields"][0]["offset"], 480);
+        let initial = replies
+            .iter()
+            .find(|r| r["id"] == r#"(type "Coast")"#)
+            .unwrap();
+        assert_eq!(initial["result"]["type"]["fields"][0]["offset"], 480);
         assert!(wire.contains("unknown record missing"), "{wire}");
         assert_eq!(wire.matches(r#""code":-32602"#).count(), 4, "{wire}");
     }
     let input = ["query", "coast.watt", "--type", "Coast", "--stdin"];
-    let bad = source.replace("472", "473");
     for report in [
         with_input(&p, &input, &bad, 0),
         session(&p, &input, &bad, 0),
@@ -4561,7 +4595,7 @@ fn record_query_reports_layout_for_saved_and_open_sources() {
 
 #[test]
 fn assert_checks_editor_drafts_without_changing_production_wasm() {
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     let p = workspace("static-assert", false);
     let bare = "(module (func (export \"probe\") (result i32) (i32.const 5)))";
@@ -4621,19 +4655,7 @@ fn assert_checks_editor_drafts_without_changing_production_wasm() {
         with_input(&p, &["lsp"], &input, 0),
         session(&p, &["lsp"], &input, 0),
     ] {
-        let mut bytes = wire.as_bytes();
-        let mut replies = Vec::<Value>::new();
-        while !bytes.is_empty() {
-            let at = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let header = std::str::from_utf8(&bytes[..at]).unwrap();
-            let size: usize = header
-                .strip_prefix("Content-Length: ")
-                .unwrap()
-                .parse()
-                .unwrap();
-            replies.push(serde_json::from_slice(&bytes[at + 4..at + 4 + size]).unwrap());
-            bytes = &bytes[at + 4 + size..];
-        }
+        let replies = lsp_replies(&wire);
         let failure = &replies.iter().find(|r| r["id"] == 1).unwrap()["result"]["diagnostics"][0];
         assert_eq!(failure["code"], "INVALID_SOURCE");
         assert!(
@@ -5279,6 +5301,63 @@ fn shared_editor_selects_only_unique_operands() {
             p.read("main.wat")
         );
     }
+
+    // A selector response is valid JSON but lacks the symbols required
+    // for a full snapshot. Replay the same response for both requests.
+    use serde_json::{json, Value};
+    p.put("main.wat", source);
+    let narrow: Value =
+        serde_json::from_str(&p.cli(&["query", "main.wat", "--select", key], 0)).unwrap();
+    assert_eq!(narrow["node"]["value"], "2");
+    assert!(narrow["diagnostics"].is_array() && narrow.get("symbols").is_none());
+    let body = narrow.to_string();
+    let quoted = body.replace('\\', "\\5c").replace('"', "\\22");
+    command(
+        &p,
+        "source",
+        &format!(
+            r#"(module
+              (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              ;; Bytes 0..8 hold argc and argv size, then the stdout iovec.
+              ;; The response at 32 stays immutable for the entire call.
+              (memory (export "memory") 1)
+              (data (i32.const 32) "{quoted}")
+              (func (export "_start")
+                (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
+                ;; Preparation receives only the program, verb and input path.
+                (if (i32.eq (i32.load (i32.const 0)) (i32.const 3)) (then return))
+                (i32.store (i32.const 8) (i32.const 32))
+                (i32.store (i32.const 12) (i32.const {}))
+                (if (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))
+                  (then unreachable))))"#,
+            body.len()
+        ),
+    );
+    let before = p.read("dev");
+    let doc = json!({"uri":"untitled:main.wat"});
+    let input = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":doc["uri"],"version":1,"text":source}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"watt/query","params":{"textDocument":doc}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"watt/query","params":{"textDocument":doc,"select":key}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]
+    .into_iter()
+    .map(|request| {
+        let body = request.to_string();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    })
+    .collect::<String>();
+    let replies = lsp_replies(&session(&p, &["lsp"], &input, 0));
+    let reply = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(reply(1)["error"]["code"], -32602);
+    assert_eq!(reply(1)["error"]["message"], "invalid selector");
+    assert!(reply(1).get("result").is_none());
+    assert_eq!(reply(2)["result"], narrow);
+    assert_eq!(p.read("dev"), before);
 }
 
 #[test]
@@ -5295,28 +5374,14 @@ fn shared_lsp_session_is_ephemeral() {
         "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n{}",
         requests.iter().map(frame).collect::<String>()
     );
-    let parse = |wire: String| {
-        let mut rest = wire.as_str();
-        let mut replies = vec![];
-        while !rest.is_empty() {
-            let (header, tail) = rest.split_once("\r\n\r\n").unwrap();
-            let n = header
-                .strip_prefix("Content-Length: ")
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-            replies.push(serde_json::from_str::<Value>(&tail[..n]).unwrap());
-            rest = &tail[n..];
-        }
-        replies
-    };
+    let parse = |wire: String| lsp_replies(&wire);
     let wire = with_input(
         &p,
         &["run", "--shell", "--disk", "dev", "shell.wasm", "--", "lsp"],
         &input,
         0,
     );
-    let out = parse(wire.clone());
+    let out = lsp_replies(&wire);
     assert_eq!(wire, out.iter().map(frame).collect::<String>());
     // Give the native linker real workspace paths rather than unrelated
     // file:///home URIs. Reframe after rewriting to preserve byte lengths.
@@ -5975,6 +6040,21 @@ fn shared_duplicate_report_matches_native() {
             "{log}"
         );
     }
+    assert_eq!(p.read("dev"), before);
+
+    // Keep both inputs valid so this failure comes from the inspector.
+    command(
+        &p,
+        "source",
+        r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#,
+    );
+    let before = p.read("dev");
+    let error = shell(&p, &args, 2);
+    assert!(
+        error.contains("command trapped") && error.contains("unreachable"),
+        "{error}"
+    );
+    assert!(!error.contains(r#""groups""#), "{error}");
     assert_eq!(p.read("dev"), before);
 }
 

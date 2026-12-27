@@ -132,3 +132,15 @@ fn indexed_range_edits_detach_the_staged_copy_and_predict_the_published_revision
     fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+#[should_panic(expected = "local files must be imported before publication")]
+fn indexed_revision_rejects_unimported_directory_entries() {
+    // A directory version is not a digest of indexed storage blocks.
+    let mut disk = Disk::new(Path::new("unused")).unwrap();
+    disk.files.insert(
+        "file".to_owned(),
+        Payload::local(Path::new("unused"), "file", 0, [0; 32]),
+    );
+    indexed::revision(&disk);
+}

@@ -129,3 +129,38 @@ fn another_timer_does_not_interrupt_a_fresh_store() -> Result<()> {
         .call(&mut store, ())?;
     Ok(())
 }
+
+#[test]
+fn interrupted_output_can_be_retried_without_losing_the_command_status() -> Result<()> {
+    use crate::output::{deliver, finish};
+    use std::io::ErrorKind;
+
+    let error = deliver(Err(ErrorKind::Interrupted.into()), 7usize).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert_eq!(deliver(Ok(7usize), 7)?, 7);
+    assert_eq!(finish(Ok(1))?, 1);
+    Ok(())
+}
+
+#[test]
+fn oversized_explanation_does_not_spend_the_request_grant() -> Result<()> {
+    let grant = ai::Grant::new(
+        "echo".into(),
+        &Workspace::Host(None),
+        true,
+        Some("explain".into()),
+        1,
+    )?;
+    let limit = 8192;
+    assert_eq!(explain_limit()? as usize, limit);
+    let need = limit + 1;
+    let prompt = "x".repeat(limit - 1) + "π";
+    let selection = &serde_json::Value::Null;
+    let error = grant.explain("", &prompt, selection).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("WATT_EXPLAIN_BYTES: need {need} bytes, allowed {limit} bytes")
+    );
+    assert_eq!(grant.explain("", "x", selection)?, "x");
+    Ok(())
+}
