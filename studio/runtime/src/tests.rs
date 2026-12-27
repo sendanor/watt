@@ -799,6 +799,19 @@ fn record_queries_use_the_open_document_and_reject_incomplete_tool_output() {
         wire.contains("invalid selector") && !wire.contains(r#""offset":16"#),
         "{wire}"
     );
+
+    // A replacement compiler can accept check but return no layout JSON.
+    // Keep that failure local to the request, distinct from an absent type.
+    let silent = wat::parse_str(
+        include_str!("../../../bootstrap/compiler.watt")
+            .replace("(call $layout-report (local.get $root))", "nop"),
+    )
+    .unwrap();
+    let source = wat::parse_str(tool).unwrap();
+    assert!(replay_editor(&driver, &source, &silent, &input(draft, &[pair])) > 8);
+    let reply = INPUT.with_borrow(Clone::clone);
+    let wire = String::from_utf8_lossy(&reply);
+    assert!(wire.contains("record layout failed"), "{wire}");
 }
 
 #[test]
