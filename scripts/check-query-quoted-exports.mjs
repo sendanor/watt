@@ -393,6 +393,44 @@ function declaration(first, second, type = "i32") {
 // and the distinct type $i32 shares its spelling with the primitive.
 const escapedAge = '$"A\\67e"'
 const escapedCode = '$"i\\33\\32"'
+
+// The closing brace of a Unicode escape belongs to the quoted identifier.
+// Compare type identities in both directions but keep the author's spelling.
+const unicodeAge = '$"A\\u{67}e"'
+const taggedTypes = [
+  "(module",
+  "  (distinct $Age i32) (distinct $Other i32) (distinct $i32 i32)",
+  "  ;; @param {" + unicodeAge + "} v Åge.",
+  "  ;; @returns {" + unicodeAge + " " + escapedCode + "} Pair.",
+  "  (func $pair (param $v $Age) (param $w $i32) (result $Age $i32) local.get $v local.get $w)",
+  "  ;; @param {$Age} v Years.",
+  "  ;; @returns {$Age} Copy.",
+  "  (func $copy (param $v " + escapedAge + ") (result " + escapedAge + ") local.get $v)",
+  "  ;; @param {$Other} v Wrong name.",
+  "  ;; @returns {i32} Wrong result.",
+  "  (func $wrong (param $v $Age) (result $Age) local.get $v)",
+  "  ;; @param {i32} v Primitive.",
+  "  ;; @returns {$Age $i32} Wrong order.",
+  "  (func $reverse (param $v $i32) (param $w $Age) (result $i32 $Age) local.get $v local.get $w))",
+].join("\r\n")
+
+function checkTaggedTypes(report) {
+  const [pair, copy] = report.symbols
+  assert.deepEqual(pair.fields.map(f => [f.id, f.ty, f.value]), [
+    ["pair/doc/param/v", unicodeAge, "Åge."],
+    ["pair/doc/returns", unicodeAge + " " + escapedCode, "Pair."],
+  ])
+  for (const { span, value } of pair.fields) {
+    assert.equal(Buffer.from(taggedTypes).subarray(span.start, span.end).toString(), value)
+  }
+  assert.deepEqual(copy.params, [["v", escapedAge]])
+  assert.deepEqual(copy.results, [escapedAge])
+  assert.deepEqual(report.diagnostics.map(d => [d.code, d.span.line]), [
+    ["DOC_PARAM_TYPE", 9], ["DOC_RETURN_TYPE", 10],
+    ["DOC_PARAM_TYPE", 12], ["DOC_RETURN_TYPE", 13],
+  ])
+}
+
 function accessSignature(input, results, implementation = false) {
   return [
     "(module $Access",
@@ -475,6 +513,7 @@ const byteCases = {
   "conflict.wat": conflicting,
   "params.wat": documented,
   "incorrect.wat": incorrect,
+  "tagged.watt": taggedTypes,
   "locals.wat": locals,
   "many.wat": "(module " + "(func (local $a i32))".repeat(101) + ")",
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
@@ -548,8 +587,11 @@ try {
   const batch = [...files, "locals.wat", "bad-use.wat", ...docs, "controls.wat"].map(file => lint(file).join(" "))
   batch.push("lint style.wat --style --source-only --json")
   batch.push(lint("many.wat").join(" "))
+  batch.push(lint("tagged.watt").join(" "))
   const reports = utf8.decode(run([...guest, "--lint-batch"], batch.join("\n") + "\n", 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 9)
+  assert.equal(reports.length, 10)
+  checkTaggedTypes(JSON.parse(utf8.decode(run(lint("tagged.watt"), undefined, 1))))
+  checkTaggedTypes(JSON.parse(reports[9]))
   // Repeated signature scans on one line must preserve all visible columns
   // up to the diagnostic limit, including the final reported local.
   for (const text of [reports[8], utf8.decode(run(lint("many.wat"), undefined, 1))]) {
