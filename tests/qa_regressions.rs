@@ -3198,6 +3198,62 @@ fn comparing_a_source_suite_with_a_saved_target_keeps_case_changes() {
 }
 
 #[test]
+fn repeating_a_target_contract_does_not_hide_its_generator() {
+    use serde_json::{json, Value};
+
+    let p = Project::new("standalone-target-property");
+    let implementation = r#"(module
+      (func (export "id") (param $x i32) (result i32)
+        (effects)
+        (property $identity (seed 42) (cases 1) (range 0 1) (oracle (local.get $x)))
+        local.get $x))"#;
+    let suite = "(interface $Api (func $id (param $x i32) (result i32)))
+      (test-suite $Checks (target $Api) (test $id $one (args 1) (expect 1)))";
+    let repeated = suite.replace("(result i32)", "(result i32) (effects)");
+    let run = |source: &str, file: &str, old: Option<&str>| {
+        p.put("suite.watt", source);
+        let mut args = vec![
+            "test",
+            "suite.watt",
+            "--target",
+            "id.watt",
+            "--report",
+            file,
+        ];
+        if let Some(old) = old {
+            args.extend(["--compare", old]);
+        }
+        let log = p.cli(&args, 0);
+        let report: Value = serde_json::from_slice(&p.read(file)).unwrap();
+        // The implementation contributes declarations. Only suite cases run.
+        assert_eq!(report["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(report["tests"][0]["id"], "test_id@one");
+        assert_eq!(log.lines().filter(|l| l.starts_with("PASS ")).count(), 1);
+        report
+    };
+    p.put("id.watt", implementation);
+    let first = run(suite, "before.json", None);
+    let properties = &first["contracts"]["id"]["properties"];
+    assert_eq!(properties[0]["name"], "identity");
+    assert_eq!(properties[0]["seed"], 42);
+    for current in [
+        run(&repeated, "copy.json", Some("before.json")),
+        run(suite, "removed.json", Some("copy.json")),
+    ] {
+        assert_eq!(&current["contracts"]["id"]["properties"], properties);
+        assert_eq!(current["changes"], json!([]));
+        for key in ["suite_sha256", "implementation_sha256", "code_sha256"] {
+            assert_eq!(current[key], first[key]);
+        }
+    }
+
+    p.put("id.watt", &implementation.replace("seed 42", "seed 43"));
+    let changed = run(&repeated, "changed.json", Some("copy.json"));
+    assert_eq!(changed["contracts"]["id"]["properties"][0]["seed"], 43);
+    assert_eq!(changed["changes"], json!(["id: generator changed"]));
+}
+
+#[test]
 fn explicit_source_root_precedes_standalone_suite_reads_and_writes() {
     let p = Project::new("suite-edit-root");
     let source = "(interface $Api\n  ;; @returns {i32} Value.\n  (func $id (param i32) (result i32)))   \n\
