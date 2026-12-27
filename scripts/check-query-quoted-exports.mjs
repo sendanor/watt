@@ -388,7 +388,29 @@ function declaration(first, second, type = "i32") {
     "  (func $pay (param " + first + " i32) (param " + second + " " + type + ") (result i32)))",
   ].join("\r\n")
 }
+
+// Compare the type identifiers in order. All three use i32 for storage,
+// and the distinct type $i32 shares its spelling with the primitive.
+const escapedAge = '$"A\\67e"'
+const escapedCode = '$"i\\33\\32"'
+function accessSignature(input, results, implementation = false) {
+  return [
+    "(module $Access",
+    implementation ? "  (distinct $Age i32) (distinct $Other i32) (distinct $i32 i32)" : "  ;; Read an age and code.",
+    "  (func $read (param $v " + input + ") (param $w $i32) (result " + results + ")" +
+      (implementation ? " local.get $v local.get $w" : "") + "))",
+  ].join("\r\n")
+}
 const declarations = {
+  "access.watt": accessSignature("$Age", "$Age $i32", true),
+  "escaped-access.watt": accessSignature(escapedAge, escapedAge + " " + escapedCode, true),
+  "access-doc.watt": accessSignature("$Age", "$Age $i32"),
+  "escaped-arg.watt": accessSignature(escapedAge, "$Age $i32"),
+  "escaped-results.watt": accessSignature("$Age", escapedAge + " " + escapedCode),
+  "other-arg.watt": accessSignature("$Other", "$Age $i32"),
+  "other-result.watt": accessSignature("$Age", "$Other $i32"),
+  "primitive.watt": accessSignature("$Age", "$Age i32"),
+  "reversed.watt": accessSignature("$Age", "$i32 $Age"),
   "invoice.wat": '(module $invoice (func $pay (param $cost i32) (param $"fee" i32) (result i32) local.get 0))',
   "decl.wat": declaration('$"co\\73t"', "$fee"),
   "unnamed.wat": declaration("", '$"fee"'),
@@ -419,6 +441,20 @@ function checkDeclaration(prefix) {
     run(doc(file), undefined, 2)
   }
   const bind = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
+  for (const [file, stub, first, second] of [
+    ["access.watt", "escaped-arg.watt", "$Age", "$i32"],
+    ["access.watt", "escaped-results.watt", "$Age", "$i32"],
+    ["escaped-access.watt", "access-doc.watt", escapedAge, escapedCode],
+  ]) {
+    const { symbols } = JSON.parse(utf8.decode(run(bind(file, stub))))
+    const reader = symbols.find(symbol => symbol.name === "read")
+    assert.deepEqual(reader.params, [["v", first], ["w", "$i32"]])
+    assert.deepEqual(reader.results, [first, second])
+    assert.ok(reader.fields.some(field => field.file === stub && field.value === "Read an age and code."))
+  }
+  for (const stub of ["other-arg.watt", "other-result.watt", "primitive.watt", "reversed.watt"]) {
+    run(bind("access.watt", stub), undefined, 2)
+  }
   const generic = JSON.parse(utf8.decode(run(bind("generic.watt", "generic-doc.watt"))))
   assert.deepEqual(generic.symbols.map(s => s.params), [
     [["", '$"T"'], ["", "i32"]], [["T", "i32"]],
