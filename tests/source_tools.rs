@@ -2489,6 +2489,39 @@ fn external_docs_count_owners_once_and_resolve_only_requested_names() {
 }
 
 #[test]
+fn external_docs_keep_display_suffixes_out_of_symbol_lookup() {
+    let p = Project::new("external-display");
+    p.put(
+        "main.watt",
+        r#"(module $m
+            (func $read)
+            (func (export "read") (export "write")))"#,
+    );
+    let args = ["doc", "main.watt", "--external", "docs.watt", "--json"];
+    // The second export finds the owner. Its field ID keeps the display suffix.
+    p.put(
+        "docs.watt",
+        r#"(module $m
+            ;; @since Published
+            (func (export "write")))"#,
+    );
+    let report = parse(&p.cli(&args, 0));
+    let owner = &report["symbols"][1];
+    assert_eq!(owner["name"], "read#1");
+    assert_eq!(owner["fields"][0]["id"], "read#1/doc/since");
+    assert_eq!(owner["fields"][0]["value"], "Published");
+    for (stub, reason) in [
+        ("(func $read#1)", "unknown symbol"),
+        ("(func)", "unknown symbol"),
+        ("(func $read)", "ambiguous symbol"),
+    ] {
+        p.put("docs.watt", &format!("(module $m {stub})"));
+        let error = p.cli(&args, 2);
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn external_alias_conflicts_keep_both_original_locations() {
     let p = Project::new("external-alias");
     let case = parse(include_str!("external-docs.json"));
