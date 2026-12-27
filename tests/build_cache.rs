@@ -400,3 +400,38 @@ fn build_cache_storage_failures_leave_fresh_builds_available() {
     assert!(!pending.exists());
     assert_eq!(project.read("out.wasm"), original);
 }
+
+#[test]
+fn seed_inline_tests_check_type_only_dependencies_even_with_a_build_cache() {
+    let p = Project::new("cached-signature");
+    let store = Project::new("cached-signature-store");
+    fixture(&p);
+    p.put(
+        "lib/step.watt",
+        &LIBRARY.replace("(call $base)", "(effects) (call $base)"),
+    );
+    // Only the signature is shared. The library returns 1, our implementation 42.
+    p.put(
+        "main.watt",
+        r#"(module
+          (import-source "lib/step.watt" "step" (type $T (func (result i32))))
+          (func (export "probe") (type $T)
+            (test $local (args) (expect 42))
+            i32.const 42))"#,
+    );
+    let run = || {
+        command(&p, &store.0)
+            .args(["test", "main.watt"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("build cache: bypass (seed compiler)"));
+    assert_eq!(out.stdout, b"PASS test_probe@local (1)\n");
+
+    // Changing only the transitive dependency must invalidate the signature check.
+    p.put("lib/base.watt", &LEAF.replace("i32", "i64"));
+    expect(run(), 2, "incompatible signature");
+    assert!(!store.0.join("watt-build-v1").exists());
+}

@@ -220,6 +220,31 @@ fn benchmark_interfaces_cannot_silently_discard_contracts() {
     p.cli(&with_suite, 0);
     assert_eq!(p.read("out.wasm"), harness);
 
+    // Extraction must protect sources even when the target is still a declaration
+    // or two bindings resolve to the same file.
+    p.put(
+        "links.watt",
+        r#"(module
+          (import-source "square.watt" "square" (type $T (func (param i32) (result i32))))
+          (import-source "./square.watt" "square" (func $f (type $T)))
+          (export "square" (func $f)))"#,
+    );
+    p.put("declarations.watt", SUITE);
+    let extract = |entry, output, status| {
+        let mut args = with_suite;
+        args[1] = entry;
+        args[6] = output;
+        p.cli(&args, status)
+    };
+    for entry in ["links.watt", "declarations.watt"] {
+        p.put("out.wasm", "previous");
+        extract(entry, "out.wasm", 0);
+        assert_eq!(p.read("out.wasm"), harness);
+    }
+    let log = extract("links.watt", "square.watt", 2);
+    assert!(log.contains("refusing to overwrite input"), "{log}");
+    assert_eq!(p.read("square.watt"), SQUARE.as_bytes());
+
     // Even a well-formed promise cannot be enforced by this harness.
     // In particular, a false precondition must not become an ordinary run.
     for clause in [
@@ -1444,13 +1469,24 @@ fn profile_paths_resolve_from_the_invocation_directory() {
         "age.watt",
         std::str::from_utf8(&p.read("pkg/lib/age.watt")).unwrap(),
     );
-    p.put(
-        "pkg/denied.watt",
-        &entry.replace("lib/age.watt", "../age.watt"),
-    );
     let previous = p.read("counts.pb");
-    assert!(p
-        .cli(
+    let typed_entry = entry.replace("(module", "(module (distinct $Years i32)");
+    for (source, reason) in [
+        (
+            entry.replace("lib/age.watt", "../age.watt"),
+            "source escapes workspace",
+        ),
+        (
+            typed_entry.replace("lib/age.watt", "../age.watt"),
+            "source escapes workspace",
+        ),
+        (
+            typed_entry.replace("call $delay", "call $missing"),
+            "unknown function $missing",
+        ),
+    ] {
+        p.put("pkg/denied.watt", &source);
+        let log = p.cli(
             &[
                 "profile",
                 "pkg/denied.watt",
@@ -1458,12 +1494,13 @@ fn profile_paths_resolve_from_the_invocation_directory() {
                 "pkg",
                 "--no-sampling",
                 "--pprof",
-                "counts.pb"
+                "counts.pb",
             ],
             2,
-        )
-        .contains("source escapes workspace"));
-    assert_eq!(p.read("counts.pb"), previous);
+        );
+        assert!(log.contains(reason), "{log}");
+        assert_eq!(p.read("counts.pb"), previous);
+    }
 }
 
 #[test]
