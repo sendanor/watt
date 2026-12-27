@@ -3645,6 +3645,30 @@ fn duplicates_enter_a_folded_if_label_only_after_its_condition() {
 }
 
 #[test]
+fn duplicates_distinguish_folded_memory_offsets_from_alignments() {
+    let p = Project::new("duplicate-folded-load");
+    p.put(
+        "reads.wat",
+        r#"(module
+  (memory 1)
+  (func $addr (result i32) i32.const 0)
+  (func $a (result i32) (i32.load offset=4 (call $addr)))
+  (func $b (result i32) (i32.load offset=0x4 (call 0)))
+  (func $c (result i32) (i32.load align=4 (call $addr)))
+  (func $d (result i32) (i32.load offset=5 (call $addr))))"#,
+    );
+    p.cli(&["check", "reads.wat"], 0);
+    p.put("empty.wat", "(module)");
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "reads.wat", "empty.wat", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{report}");
+    exact_duplicate_pair(&groups[0], "function", ["$a", "$b"]);
+}
+
+#[test]
 fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
     let p = Project::new("duplicate-partial-bindings");
     // A broken extra import operand must prevent binding even with a
@@ -3661,6 +3685,7 @@ fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
   (alias $A i32)
   (alias $A i64)
   (alias $pending)
+  (alias bad i32)
   (func $ok nop)
   (func $peer nop)"#,
     );
@@ -3670,6 +3695,9 @@ fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
         "(result i32) call $read",
         "(result i32) (wrap i32 (i32.const 2))",
         "(result i32) memory.size",
+        "(result i32) (local.get 1)",
+        "(result i32) (i32.const $missing)",
+        "(result i32) (memory.size)",
     ]
     .iter()
     .enumerate()
