@@ -1684,7 +1684,7 @@ test("index checks only selected saved sources and publishes complete reports", 
   assert.deepEqual(await local("workspace"), before);
 });
 
-test("a private toolset indexes the entire bootstrap across the per-call output limit", async () => {
+test("a private toolset indexes the entire bootstrap and installs the complete examples catalog", async () => {
   const folder = "watt/bootstrap";
   const local = (action, params) => post({ action, ...params }, "big-index");
   const names = ["compiler", "shell", "source", "tools", "library"].map(
@@ -1707,7 +1707,18 @@ test("a private toolset indexes the entire bootstrap across the per-call output 
   assert.deepEqual(report.entries.map((entry) => entry.file), names);
   for (const entry of report.entries)
     assert.equal(report.pins[entry.file], await digest(entry.source));
-  assert.equal((await local("workspace")).revision, 2);
+  const before = await local("workspace");
+  assert.equal(before.revision, 2);
+  // The reader, catalog, arguments and all granted paths share one input limit.
+  const examples = group(sources(JSON.parse(modules.catalog)), "watt/examples");
+  const installed = await local("shell", {
+    raw: "library install watt/examples/ --disk /home",
+    revision: 2,
+  });
+  assert.equal(installed.revision, 3, installed.error);
+  const after = await local("workspace");
+  assert.equal(after.revision, 3);
+  assert.deepEqual(after.files, { ...before.files, ...Object.fromEntries(examples) });
 });
 
 test("previously pinned tools retain only the original two compiler grants", () => {
