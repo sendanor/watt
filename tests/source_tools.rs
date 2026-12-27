@@ -3344,16 +3344,24 @@ fn duplicates_enter_a_folded_if_label_only_after_its_condition() {
     p.put("branch.wat", &format!("(module{named}{indexed}{other})"));
     p.put("empty.wat", "(module)");
     p.cli(&["build", "branch.wat", "-o", "branch.wasm"], 0);
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::from_binary(&engine, &p.read("branch.wasm")).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
     for (name, input, value) in [
-        ("named", "1", "0\n"),
-        ("indexed", "1", "0\n"),
-        ("other", "1", "7\n"),
-        ("named", "0", "7\n"),
-        ("indexed", "0", "7\n"),
+        ("named", 1, 0),
+        ("indexed", 1, 0),
+        ("other", 1, 7),
+        ("named", 0, 7),
+        ("indexed", 0, 7),
     ] {
+        let function = instance
+            .get_typed_func::<i32, i32>(&mut store, name)
+            .unwrap();
         assert_eq!(
-            p.cli(&["run", "branch.wasm", "--invoke", name, input], 0),
-            value
+            function.call(&mut store, input).unwrap(),
+            value,
+            "{name}({input})"
         );
     }
     let report = parse(&p.cli(
