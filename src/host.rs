@@ -262,15 +262,7 @@ pub fn measure(
     Ok(run)
 }
 
-fn execute_cases(
-    engine: &Engine,
-    suite: &Module,
-    target: &Module,
-    meta: &Metadata,
-    copy: Option<&Instrumented>,
-    hits: &mut std::collections::BTreeSet<usize>,
-) -> Result<Vec<i32>> {
-    let mut results = vec![];
+fn check_bindings(suite: &Module, target: &Module) -> Result<()> {
     for import in suite.imports() {
         let name = import.name();
         ensure!(
@@ -292,6 +284,26 @@ fn execute_cases(
         }
     }
 
+    Ok(())
+}
+
+fn execute_cases(
+    engine: &Engine,
+    suite: &Module,
+    target: &Module,
+    meta: &Metadata,
+    copy: Option<&Instrumented>,
+    hits: &mut std::collections::BTreeSet<usize>,
+) -> Result<Vec<i32>> {
+    // A mismatch in the submitted pair is a shell input error. If the
+    // instrumented copy alone fails, retain the coverage error context.
+    let bindings = check_bindings(suite, target);
+    if copy.is_some() {
+        bindings?;
+    } else {
+        bindings.map_err(loader::Rejection::input)?;
+    }
+    let mut results = vec![];
     ensure!(suite.exports().len() > 0, "suite has no tests");
     suite::check_count(suite.exports().len())?;
     for export in suite.exports() {

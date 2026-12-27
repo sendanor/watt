@@ -45,6 +45,11 @@ try {
   run(["build", "entry.watt", "-o", "out.wasm"])
   write("wide.watt", '(module (func (export "main") (result i64) i64.const 4294967297))')
   run(["build", "wide.watt", "-o", "wide.wasm"])
+  write("bound.wat", '(module (import "target" "read" (func $read (param i32) (result i32)))' +
+    ' (func (export "test_read") (result i32) i32.const 1 call $read))')
+  write("mismatch.wat", '(module (import "target" "read" (global i32))' +
+    ' (func (export "test_read") (result i32) global.get 0))')
+  for (const name of ["bound", "mismatch"]) run(["build", name + ".wat", "-o", name + ".wasm"])
   write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
   write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
@@ -59,6 +64,7 @@ try {
   run(["disk", "create", "qa.disk", ...tools, "out.wasm", "wide.watt", "wide.wasm", "decl.watt", "use.watt", "wrong.watt",
     "nul.watt", ...invalidNames.map(([file]) => file)])
   mkdirSync(join(work, "src"))
+  for (const name of ["bound.wasm", "mismatch.wasm"]) run(["disk", "put", "qa.disk", name, name])
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
     write("src/" + file, read(file))
     run(["disk", "put", "qa.disk", "src/" + file, file])
@@ -126,6 +132,17 @@ try {
     run(["disk", "put", "qa.disk", file, file])
   }
   const before = read("qa.disk")
+  const replay = "test bound.wasm --target out.wasm\n"
+  assert.match(invoke(shell, 0, replay).stdout.toString(), /^PASS test_read\b/)
+  for (const [command, reason] of [
+    ["test bound.wasm --target wide.wasm", /missing binding target\.read/],
+    ["test --disk /home mismatch.wasm --target out.wasm", /incompatible binding target\.read/],
+  ]) {
+    const error = run([...shell, "--", ...command.split(" ")], 2)
+    assert.match(error, reason)
+    assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
+    assert.deepEqual(read("qa.disk"), before)
+  }
   const wide = ["wide.watt", "wide.wasm", "--disk /home wide.wasm"]
     .map(file => "run " + file + "\nrun " + file + " --invoke main\n").join("")
   assert.equal(invoke(shell, 0, wide).stdout.toString(), "4294967297\n".repeat(6))

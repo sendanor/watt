@@ -250,8 +250,7 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
         .get_func(&mut store, name)
         .ok_or_else(|| Rejection("function not exported".into()))?;
     let signature = function.ty(&store);
-    let values =
-        scalar_arguments(&signature, operands).map_err(|error| Rejection(error.to_string()))?;
+    let values = scalar_arguments(&signature, operands).map_err(Rejection::input)?;
     let mut results = vec![wasmtime::Val::I32(0); signature.results().len()];
     function.call(&mut store, &values, &mut results)?;
     let mut output = Vec::new();
@@ -397,6 +396,12 @@ fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
 // Wasm trap must retain its execution context across the shell boundary.
 #[derive(Debug)]
 pub(super) struct Rejection(String);
+
+impl Rejection {
+    pub(super) fn input(error: anyhow::Error) -> Self {
+        Self(error.to_string())
+    }
+}
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
