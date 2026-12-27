@@ -2534,4 +2534,22 @@ fn ordinary_import_path_errors_point_to_the_original_source_declaration() {
         assert!(message.contains("malformed UTF-8 encoding"), "{message}");
         assert!(!message.contains("(import "), "{message}");
     }
+    // Keep ordinary lexer failures on the actual escape, and restore
+    // the original declaration for WAT errors outside the path.
+    p.put("price.watt", &bad.replace(r"\ff", r"\q"));
+    let error = p.cli(&output, 2);
+    assert!(error.contains("invalid string escape 'q'"), "{error}");
+    let name = good.replace(r#""tag""#, r#""t\ffg""#);
+    p.put("price.watt", &name);
+    let view = parse(&p.cli(&["query", "price.watt"], 0));
+    assert_eq!(view["diagnostics"][0]["span"], issue["span"]);
+    assert!(p.cli(&output, 2).contains("invalid import-source name"));
+    let wrong = good.replace("(func $tag (result i32)", "(func $tag (result badtype)");
+    p.put("price.watt", &wrong);
+    let error = p.cli(&output, 2);
+    assert!(
+        error.contains(r#"(import-source "a\70i.watt" "tag""#),
+        "{error}"
+    );
+    assert_eq!(p.read("price.wasm"), original);
 }
