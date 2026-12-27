@@ -411,7 +411,11 @@ const taggedTypes = [
   "  (func $wrong (param $v $Age) (result $Age) local.get $v)",
   "  ;; @param {i32} v Primitive.",
   "  ;; @returns {$Age $i32} Wrong order.",
-  "  (func $reverse (param $v $i32) (param $w $Age) (result $i32 $Age) local.get $v local.get $w))",
+  "  (func $reverse (param $v $i32) (param $w $Age) (result $i32 $Age) local.get $v local.get $w)",
+  '  (distinct $"Age }\\00a" i32)',
+  '  ;; @param {$"Age }\\00\\61"} v Years.',
+  '  ;; @return {$"Age }\\00b"} Suffix differs.',
+  '  (func $suffix (param $v $"Age }\\00a") (result $"Age }\\00a") local.get $v))',
 ].join("\r\n")
 
 function checkTaggedTypes(report) {
@@ -425,9 +429,14 @@ function checkTaggedTypes(report) {
   }
   assert.deepEqual(copy.params, [["v", escapedAge]])
   assert.deepEqual(copy.results, [escapedAge])
+  assert.deepEqual(report.symbols.at(-1).fields.map(f => [f.ty, f.value]), [
+    ['$"Age }\\00\\61"', "Years."],
+    ['$"Age }\\00b"', "Suffix differs."],
+  ])
   assert.deepEqual(report.diagnostics.map(d => [d.code, d.span.line]), [
     ["DOC_PARAM_TYPE", 9], ["DOC_RETURN_TYPE", 10],
     ["DOC_PARAM_TYPE", 12], ["DOC_RETURN_TYPE", 13],
+    ["DOC_RETURN_TYPE", 17],
   ])
 }
 
@@ -444,6 +453,7 @@ function accessSignature(input, results, implementation = false, tags = []) {
 // sources requires decoding identifiers and comparing the result list.
 const annotatedStub = accessSignature(escapedAge, escapedAge + " " + escapedCode, false, [
   "  ;; @param {" + escapedAge + "} v Years.",
+  "  ;; @param {" + escapedCode + "} w Code.",
   "  ;; @returns {" + escapedAge + " " + escapedCode + "} Pair.",
 ])
 const declarations = {
@@ -498,6 +508,7 @@ function checkDeclaration(prefix) {
     assert.deepEqual(tags.map(f => [f.id, f.ty, f.value, f.file]), [
       ["read/doc/param/v", "$Age", "Years.", undefined],
       ["read/doc/returns", "$Age $i32", "Pair.", undefined],
+      ["read/doc/param/w", escapedCode, "Code.", stub],
     ])
     assert.deepEqual(merged.diagnostics.map(d => d.code), status ? ["DOC_CONFLICT"] : [])
     if (status) {

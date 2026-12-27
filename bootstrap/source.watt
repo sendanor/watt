@@ -1372,18 +1372,24 @@
           (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const 0))))))
       (br $more)))
 
+  ;; Follow one quoted name without consuming the caller's source cursor.
+  (func $doc_quote_end (param $quote i32) (param $endp i32) (result i32)
+    (local $saved i32) (local $stop i32)
+    (local.set $saved (global.get $cursor))
+    (global.set $cursor (i32.add (local.get $quote) (i32.const 1)))
+    (local.set $stop (call $parameter_quote_end (local.get $endp)))
+    (global.set $cursor (local.get $saved))
+    local.get $stop)
+
   ;; A quoted parameter can contain spaces. Keep the existing word
   ;; boundary for ordinary names and incomplete or malformed tags.
   (func $parameter_name_end (param $start i32) (param $endp i32) (result i32)
-    (local $quote i32) (local $stop i32) (local $saved i32)
+    (local $quote i32) (local $stop i32)
     (local.set $quote (i32.add (local.get $start) (i32.eq (i32.load8_u (local.get $start)) (i32.const 36))))
     (if (i32.and (i32.lt_u (local.get $quote) (local.get $endp))
         (i32.eq (i32.load8_u (local.get $quote)) (i32.const 34)))
       (then
-        (local.set $saved (global.get $cursor))
-        (global.set $cursor (i32.add (local.get $quote) (i32.const 1)))
-        (local.set $stop (call $parameter_quote_end (local.get $endp)))
-        (global.set $cursor (local.get $saved))
+        (local.set $stop (call $doc_quote_end (local.get $quote) (local.get $endp)))
         (if (local.get $stop)
           (then
             (if (i32.or (i32.eq (local.get $stop) (local.get $endp)) (call $whitespace (local.get $stop)))
@@ -1471,6 +1477,65 @@
         (br $more)))
     i32.const 0)
 
+  ;; Neither spaces nor braces in a quoted type name end a type or tag.
+  ;; A malformed quote falls back to the original delimiter search.
+  (func $type_boundary (param $p i32) (param $endp i32) (param $delimiter i32) (result i32)
+    (local $next i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $p) (local.get $endp)))
+        (br_if $done (i32.eq (i32.load8_u (local.get $p)) (local.get $delimiter)))
+        (local.set $next (i32.add (local.get $p) (i32.const 1)))
+        (if (i32.and (i32.eq (i32.load8_u (local.get $p)) (i32.const 36))
+            (i32.lt_u (local.get $next) (local.get $endp)))
+          (then
+            (if (i32.eq (i32.load8_u (local.get $next)) (i32.const 34))
+              (then
+                (local.set $next (call $doc_quote_end (local.get $next) (local.get $endp)))
+                (if (i32.eqz (local.get $next))
+                  (then (return (call $until (local.get $p) (local.get $endp) (local.get $delimiter)))))))))
+        (local.set $p (local.get $next))
+        (br $more)))
+    local.get $p)
+
+  ;; Borrow two pointer/length pairs and decoding space after the display
+  ;; names. The original source, result list and stored tags remain intact.
+  (func $same_doc_type (param $a i32) (param $n i32) (param $b i32) (param $m i32) (result i32)
+    (local $scratch i32)
+    (if (i32.eq (local.get $n) (local.get $m))
+      (then (if (call $equal (local.get $a) (local.get $b) (local.get $n)) (then (return (i32.const 1))))))
+    (if (i32.or (i32.lt_u (local.get $n) (i32.const 2)) (i32.lt_u (local.get $m) (i32.const 2)))
+      (then (return (i32.const 0))))
+    (local.set $scratch (i32.add (global.get $names) (i32.const 16)))
+    (if (i32.gt_u (local.get $scratch) (i32.const 10616832)) (then (return (i32.const 0))))
+    (i32.store (global.get $names) (local.get $a))
+    (i32.store offset=4 (global.get $names) (local.get $n))
+    (i32.store offset=8 (global.get $names) (local.get $b))
+    (i32.store offset=12 (global.get $names) (local.get $m))
+    (call $same_identifier_at (global.get $names) (i32.add (global.get $names) (i32.const 8))
+      (local.get $scratch) (i32.const 10616832)))
+
+  ;; Compare result lists in declaration order. Preserve the separators
+  ;; and only permit differences in the spelling of an identifier.
+  (func $same_doc_types (param $a i32) (param $end_a i32) (param $b i32) (param $end_b i32) (result i32)
+    (local $p i32) (local $q i32)
+    (if (i32.eq (i32.sub (local.get $end_a) (local.get $a)) (i32.sub (local.get $end_b) (local.get $b)))
+      (then
+        (if (call $equal (local.get $a) (local.get $b) (i32.sub (local.get $end_a) (local.get $a)))
+          (then (return (i32.const 1))))))
+    (loop $more (result i32)
+      (local.set $p (call $type_boundary (local.get $a) (local.get $end_a) (i32.const 32)))
+      (local.set $q (call $type_boundary (local.get $b) (local.get $end_b) (i32.const 32)))
+      (if (i32.eqz (call $same_doc_type (local.get $a) (i32.sub (local.get $p) (local.get $a))
+            (local.get $b) (i32.sub (local.get $q) (local.get $b))))
+        (then (return (i32.const 0))))
+      (if (i32.eq (local.get $p) (local.get $end_a))
+        (then (return (i32.eq (local.get $q) (local.get $end_b)))))
+      (if (i32.eq (local.get $q) (local.get $end_b)) (then (return (i32.const 0))))
+      (local.set $a (i32.add (local.get $p) (i32.const 1)))
+      (local.set $b (i32.add (local.get $q) (i32.const 1)))
+      (br $more)))
+
   ;; Join all result groups in order for the tag comparison and message.
   (func $results (result i32) (local $f i32) (local $p i32) (local $t i32) (local $n i32) (local $out i32) (local $endp i32)
     (local.set $f (call $signature (i32.load offset=12 (global.get $symbol))))
@@ -1551,7 +1616,8 @@
     (if (local.get $param)
       (then
         (if (i32.eq (global.get $ty) (global.get $ty_end)) (then (return)))
-        (if (call $spells (local.get $param) (i32.const 0) (global.get $ty) (global.get $ty_end)) (then (return)))
+        (if (call $same_doc_type (i32.load (local.get $param)) (i32.load offset=4 (local.get $param))
+            (global.get $ty) (i32.sub (global.get $ty_end) (global.get $ty))) (then (return)))
         (if (call $omit) (then (return)))
         (call $doc_warning (local.get $name) (i32.const 5500)))
       (else
@@ -1571,9 +1637,8 @@
     (if (i32.ne (local.get $end) (i32.const 10747904))
       (then
         (if (i32.eqz (local.get $n)) (then (return)))
-        (if (i32.eq (local.get $n) (i32.sub (local.get $end) (i32.const 10747904)))
-          (then
-            (if (call $equal (global.get $ty) (i32.const 10747904) (local.get $n)) (then (return)))))))
+        (if (call $same_doc_types (global.get $ty) (global.get $ty_end) (i32.const 10747904) (local.get $end))
+          (then (return)))))
     (if (call $omit) (then (return)))
     (call $doc_warning (local.get $p) (i32.const 5550))
     (if (global.get $json) (then (return)))
@@ -1635,12 +1700,14 @@
 
   ;; Parse the optional braced type before the tag value. A brace
   ;; without a closing partner stays part of the value.
-  (func $typed_value (param $start i32) (param $end i32) (result i32) (local $close i32)
+  (func $typed_value (param $start i32) (param $end i32) (param $signature i32) (result i32) (local $close i32)
     (global.set $ty (i32.const 0))
     (global.set $ty_end (i32.const 0))
     (if (i32.eq (i32.load8_u (local.get $start)) (i32.const 123))
       (then
-        (local.set $close (call $until (local.get $start) (local.get $end) (i32.const 125)))
+        (local.set $close (if (result i32) (local.get $signature)
+            (then (call $type_boundary (local.get $start) (local.get $end) (i32.const 125)))
+            (else (call $until (local.get $start) (local.get $end) (i32.const 125)))))
         (if (i32.lt_u (local.get $close) (local.get $end))
           (then
             (global.set $ty (i32.add (local.get $start) (i32.const 1)))
@@ -1668,7 +1735,8 @@
         (if (global.get $pass) (then (return)))
         (if (i32.eqz (call $known_tag (local.get $start) (local.get $key)))
           (then (call $prose (local.get $start) (local.get $end)) (return)))))
-    (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end)) (local.get $end)))
+    (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end))
+        (local.get $end) (i32.or (local.get $param) (local.get $returns))))
     (if (i32.eqz (global.get $pass)) (then (call $literal (i32.const 5240))))
     (if (local.get $param)
       (then
@@ -2628,7 +2696,8 @@
         (call $raw (i32.const 60280) (i32.const 40))
         (i32.store offset=20 (local.get $record) (global.get $capture)))
       (else (call $field (i32.const 55231))))
-    (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end)) (local.get $end)))
+    (local.set $value (call $typed_value (call $skip_space (local.get $key) (local.get $end))
+        (local.get $end) (i32.or (local.get $param) (local.get $returns))))
     (block $ready
       (if (local.get $param)
         (then
@@ -2671,7 +2740,9 @@
         (i32.store offset=8 (local.get $record) (global.get $write_at))
         (call $span (global.get $row) (local.get $value) (i32.sub (local.get $end) (local.get $value)))
         (i32.store offset=12 (local.get $record) (global.get $write_at))
-        (call $string (global.get $ty) (i32.sub (global.get $ty_end) (global.get $ty)))
+        ;; Keep the original WAT spelling for comparison after the source
+        ;; arena is reused. Encode it only when appending the JSON field.
+        (call $raw (global.get $ty) (i32.sub (global.get $ty_end) (global.get $ty)))
         (i32.store offset=32 (local.get $record) (global.get $write_at))
         (if (global.get $text_merge)
           (then
@@ -4989,9 +5060,9 @@
     (call $flush))
 
   ;; The JSON arena holds both inputs' field records before the final
-  ;; report. Each 36-byte header stores the ends of record, key, value and
+  ;; report. Each 40-byte header stores the ends of record, key, value and
   ;; span, the original field on collision, and the canonical symbol slot.
-  ;; The final words hold the value line, column and end of encoded type.
+  ;; The final words hold the value line, column, raw type end and parameter ordinal.
   ;; Staged Markdown follows the type for text reports only.
   (global $text_merge (mut i32) (i32.const 0))
   (global $buffer_text (mut i32) (i32.const 0))
@@ -5054,9 +5125,23 @@
         (i32.eq (local.get $offset) (i32.const 12)))
       (i32.load (i32.add (local.get $p) (local.get $offset)))))
 
-  ;; @returns {i32} Compare encoded values or types without comparing spans.
+  ;; Only parameter and return types identify WAT bindings. A braced part
+  ;; of another tag, like its value, still compares byte for byte.
+  (func $typed_key (param $item i32) (result i32) (local $key i32) (local $endp i32)
+    (local.set $key (i32.add (local.get $item) (i32.const 40)))
+    (local.set $endp (i32.load offset=4 (local.get $item)))
+    (if (i32.lt_u (i32.sub (local.get $endp) (local.get $key)) (i32.const 6)) (then (return (i32.const 0))))
+    (i32.or (call $equal (local.get $key) (i32.const 55237) (i32.const 6))
+      (call $matches (local.get $key) (local.get $endp) (i32.const 55244))))
+
+  ;; @returns {i32} Compare encoded values or raw types without comparing spans.
   (func $same_part (param $a i32) (param $b i32) (param $offset i32) (result i32)
     (local $n i32) (local $m i32)
+    (if (i32.eq (local.get $offset) (i32.const 12))
+      (then
+        (if (call $typed_key (local.get $a))
+          (then (return (call $same_doc_types (i32.load offset=12 (local.get $a)) (i32.load offset=32 (local.get $a))
+                (i32.load offset=12 (local.get $b)) (i32.load offset=32 (local.get $b))))))))
     (local.set $n (call $part_size (local.get $a) (local.get $offset)))
     (local.set $m (call $part_size (local.get $b) (local.get $offset)))
     (local.set $a (i32.add (local.get $a) (local.get $offset)))
@@ -5081,7 +5166,7 @@
     (call $put (i32.const 55086))
     (call $copy_part (i32.load offset=8 (local.get $p)) (i32.load offset=12 (local.get $p)))
     (call $put (i32.const 55095))
-    (call $copy_part (i32.load offset=12 (local.get $p)) (i32.load offset=32 (local.get $p)))
+    (call $string (i32.load offset=12 (local.get $p)) (call $part_size (local.get $p) (i32.const 12)))
     (call $put (i32.const 55047)))
 
   ;; A conflict can refer to an earlier alias in the same file.
