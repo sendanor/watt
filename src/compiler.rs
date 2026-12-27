@@ -246,7 +246,7 @@ pub fn mapped(
     // Both frontends must see the revision we opened, including when a
     // library first reveals that the typed compiler is needed.
     let raw = read_input(&entry, None, workspace.outputs)?;
-    let expansion = checked_expansion(&raw)?;
+    let expansion = checked_expansion(raw.as_ref().into())?;
     let mut linker = Linker {
         entry_expansion: Some((&raw, &expansion)),
         outputs: workspace.outputs,
@@ -473,9 +473,9 @@ pub(crate) fn scoped_entry(entry: &Path, root: &Path) -> Result<(PathBuf, PathBu
 
 // Every module validates its directives before expansion. Only the entry
 // or standalone suite contributes a coverage minimum to the run.
-fn checked_expansion(raw: &str) -> Result<source::expand::Expansion> {
-    source::spec::minimum(raw)?;
-    source::expand::lower(raw, true)
+fn checked_expansion(input: Input<'_>) -> Result<source::expand::Expansion> {
+    source::spec::minimum(input.text())?;
+    source::expand::lower_input(input, true)
 }
 
 fn prepare_snapshot(
@@ -490,7 +490,7 @@ fn prepare_snapshot(
         Some(input) => input.text().to_owned(),
         None => fs::read_to_string(&entry)?,
     };
-    let expansion = checked_expansion(&raw)?;
+    let expansion = checked_expansion(buffer.unwrap_or_else(|| raw.as_str().into()))?;
     let snapshot = SourceSnapshot {
         entry,
         root,
@@ -568,7 +568,7 @@ fn prepare_snapshot(
 // Unsaved buffers have no directory and cannot grant filesystem access.
 pub fn isolated(input: Input<'_>) -> Result<()> {
     let raw = input.text();
-    let expansion = checked_expansion(raw)?;
+    let expansion = checked_expansion(input)?;
     let text = &expansion.text;
     let input = input.expanded(text);
     let file = "buffer.watt";
@@ -933,7 +933,7 @@ impl Linker<'_> {
                 if let Some(hash) = &mut self.coverage_revision {
                     revision_field(hash, raw.as_bytes());
                 }
-                let expansion = checked_expansion(&raw)?;
+                let expansion = checked_expansion(raw.as_ref().into())?;
                 let parsed = source::parse_with_location(
                     expansion.text.as_str().into(),
                     Some((&raw, &expansion)),

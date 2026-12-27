@@ -218,9 +218,13 @@ impl<'a> Tree<'a> {
     }
 
     fn input(&self) -> Input<'_> {
+        if self.root.head() != "module" {
+            return self.text.into();
+        }
         Input {
             text: self.text,
-            root: (self.root.head() == "module").then_some(&self.root),
+            root: Some(&self.root),
+            editor: Some((&self.tokens, &self.positions)),
         }
     }
 
@@ -747,7 +751,7 @@ impl ReportOptions {
             view.lint(&tree);
         }
         if let Err(error) = checked {
-            view.compile_error(&text, &error);
+            view.compile_error(tree.input(), &error);
         }
         doc::render(&view, &self.format, self.lint)?;
         Ok(u8::from(
@@ -1005,8 +1009,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
         }
         "expand" => {
-            Tree::parse(&text)?;
-            let expansion = expand::lower(&text, fuse)?;
+            let expansion = expand::lower_input(Tree::parse(&text)?.input(), fuse)?;
             check(expansion.text.as_str().into()).map_err(|e| expansion.annotate(e))?;
             if format == "json" {
                 println!("{}", serde_json::to_string(&expansion)?);
@@ -1045,7 +1048,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                 })
                 .transpose()?;
             if let Err(e) = checked {
-                view.compile_error(&text, &e);
+                view.compile_error(tree.input(), &e);
             }
             if let Some(selected) = selected {
                 view.symbols = vec![selected];
