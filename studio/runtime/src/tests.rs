@@ -1,6 +1,10 @@
 use super::*;
 
 fn invoke(source: &str, tests: &str, command: &str) -> String {
+    invoke_mode(source, tests, command, 0)
+}
+
+fn invoke_mode(source: &str, tests: &str, command: &str, mode: u32) -> String {
     let binary = wat::parse_str(source).unwrap();
     let suite = if tests.is_empty() {
         vec![]
@@ -13,12 +17,34 @@ fn invoke(source: &str, tests: &str, command: &str) -> String {
         assert_eq!(mem.as_mut_ptr(), pointer);
         mem.copy_from_slice(&bytes);
     });
-    let size = execute(binary.len(), suite.len(), false);
+    let size = execute(binary.len(), suite.len(), mode);
     OUTPUT.with_borrow(|out| {
         assert_eq!(out.as_ptr(), output());
         assert_eq!(out.len(), size);
         out.clone()
     })
+}
+
+#[test]
+fn shell_calls_preserve_each_argument_including_empty_exports() {
+    let source = r#"(module
+        (func (export "scale") (param i32) (result i32) local.get 0)
+        (func (export "scale 7") (result i32) i32.const 42)
+        (func (export "") (result i32) i32.const 9))"#;
+    let shell = |args| invoke_mode(source, "", args, SHELL_ARGS);
+    assert_eq!(shell("scale 7"), "42");
+    assert_eq!(shell("scale\x007"), "7");
+    assert_eq!(shell(""), "9");
+    for args in [
+        "scale 8",
+        "scale  7",
+        "scale\0",
+        "scale\x007\0",
+        "scale\0 7",
+    ] {
+        assert!(shell(args).starts_with("Error:"), "{args:?}");
+    }
+    assert_eq!(invoke(source, "", "scale 7"), "7");
 }
 
 #[test]
@@ -384,7 +410,7 @@ fn compare_real_results_and_union_only_new_probes() {
     let check = |copy: &str| {
         let copy = wat::parse_str(copy).unwrap();
         INPUT.with_borrow_mut(|mem| *mem = [&source[..], &tests[..], &copy[..]].concat());
-        execute(source.len(), tests.len(), true);
+        execute(source.len(), tests.len(), COVERAGE);
         OUTPUT.with_borrow(Clone::clone)
     };
     assert_eq!(
@@ -422,7 +448,7 @@ fn enforce_both_thresholds_before_running_any_case() {
     .unwrap();
     let check = |target: &[u8], suite: &[u8], measured| {
         INPUT.with_borrow_mut(|mem| *mem = [target, suite, &copy].concat());
-        if execute(target.len(), suite.len(), measured) == usize::MAX {
+        if execute(target.len(), suite.len(), u32::from(measured)) == usize::MAX {
             return "request".to_owned();
         }
         OUTPUT.with_borrow(Clone::clone)
@@ -472,7 +498,7 @@ fn trap_expectations_belong_to_the_suite_and_match_only_the_declared_kind() {
         module.extend(b"watt.tests.v1");
         module.extend(json.as_bytes());
         INPUT.with_borrow_mut(|mem| *mem = [&source[..], &suite[..]].concat());
-        execute(source.len(), suite.len(), false);
+        execute(source.len(), suite.len(), 0);
         OUTPUT.with_borrow(Clone::clone)
     };
     for (body, kind) in [

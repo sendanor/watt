@@ -190,7 +190,10 @@ export function evaluate(modules, operation, source) {
 
 export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure) {
   const vm = runtimeExports(runtime);
-  const input = probes ?? utf8.encode(call);
+  // The trusted shell already parsed the arguments. WASI words cannot
+  // contain NUL. Keep an explicit empty export distinct from no export.
+  const argv = Array.isArray(call);
+  const input = probes ?? utf8.encode(argv ? (call.length ? call.join("\0") : "main") : call);
   const size = binary.length + suite.length + input.length;
   if (size > 1048576) throw Error("Module exceeds 1 MiB");
   const start = vm.prepare(size);
@@ -198,7 +201,8 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main",
   bytes.set(binary);
   bytes.set(suite, binary.length);
   bytes.set(input, binary.length + suite.length);
-  const length = vm.execute(binary.length, suite.length, probes !== undefined);
+  // Match execute in studio/runtime. Text calls retain their original format.
+  const length = vm.execute(binary.length, suite.length, probes !== undefined ? 1 : argv ? 2 : 0);
   if (length === -1) {
     if (!measure) return "Error: required coverage unavailable: provide source";
     return invoke(runtime, binary, suite, call, measure());

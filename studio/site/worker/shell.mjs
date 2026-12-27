@@ -411,7 +411,7 @@ export async function shell(env, owner, body, modules) {
           // Only module bytes enter the scalar interpreter. No WASI grant.
           result.output = op === "disk-test"
             ? invoke(modules.runtime, module(args[3]), module(args[2]), "")
-            : invoke(modules.runtime, module(args[2]), undefined, args.slice(3).join(" ") || "main");
+            : invoke(modules.runtime, module(args[2]), undefined, args.slice(3));
           result.passed = !/^Error:|^FAIL /m.test(result.output);
           return result;
         }
@@ -788,7 +788,7 @@ export async function shell(env, owner, body, modules) {
             args.length === 7 ? measure : undefined,
           );
         } else {
-          result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1).join(" ") || "main");
+          result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1));
         }
         result.passed = !/^Error:|^FAIL /m.test(result.output);
       }

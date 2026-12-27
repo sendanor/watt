@@ -43,6 +43,8 @@ cat report.json
 
 Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
 
+Quote an export name that contains spaces. For example, `run app.wasm --invoke "price 7"` calls the export named `price 7` with no arguments. The command `run app.wasm --invoke price 7` passes the number 7 to `price`. Quoting also preserves spaces within a single argument.
+
 Try `test main.watt --coverage`. The [coverage summary](../bootstrap/compatibility.md#line-coverage) lists untested lines in the implementation. A saved suite works with a source target, for example `test tests.wasm --target main.watt --coverage`. Each pass runs in isolated interpreter instances. The instrumented copy stays in memory.
 
 Add `;; @coverage lines >= 100%` on a separate line to require every executable line. The terminal, editor, MCP tests and AI draft checks then measure automatically. An optimization must meet the original suite's minimum even if the draft lowers it. Supply the implementation source when replaying a saved suite with a minimum. Rebuild older private compilers and shells together to use these checks.
@@ -233,6 +235,10 @@ Set the Sites runtime secret `WATT_SETTINGS_KEY` to 32 random bytes encoded as 6
 Copyright 2026 Sendanor <info@sendanor.fi>. The Studio code in this directory uses [FSL-1.1-MIT](LICENSE.md). Under its [terms](https://fsl.software/), each version is also licensed under MIT on the second anniversary of its first availability. The change applies to new Studio versions. Earlier MIT releases retain their terms.
 
 The bundled WATT compiler, command sources, starter programs and library entries retain their [MIT license](../LICENSE). Third-party dependencies retain their respective licenses. The public deployment serves [Studio terms](https://studio.wattlang.site/STUDIO-LICENSE.txt) and [library terms](https://studio.wattlang.site/LICENSE.txt) separately.
+
+## Interpreter inputs
+
+The Worker calls the bundled interpreter's `execute(moduleBytes, suiteBytes, mode)` with three i32 values. The shared input buffer holds the module and optional suite followed by a payload. Mode 0 retains the whitespace-delimited MCP call or ordinary suite execution. Mode 1 supplies the coverage module. Mode 2 carries the trusted shell's scalar argument vector as UTF-8 words separated by NUL, starting with the export name. The shell excludes embedded NUL. The Worker supplies `main` only when the vector is empty. Stage the Worker and interpreter together.
 
 ## Test suite budget
 

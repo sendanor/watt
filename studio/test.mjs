@@ -988,14 +988,37 @@ test("WASI commands get only argv and stdin and report both streams and status",
   assert.ok((await post({ action: "shell", raw: "run --wasi bin/hello.wasm", revision: 0 }, "other-wasi")).error);
 });
 
+const scalarCalls = `(module
+  (func (export "main") (result i32) (test (args) (expect 12)) i32.const 12)
+  (func (export "twice 8") (result i32) i32.const 42)
+  (func (export "sum") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+  (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))`;
+
+test("scalar calls preserve quoted names and argument boundaries", async () => {
+  const owner = "scalar-arguments";
+  const files = { "math.watt": scalarCalls };
+  const artifacts = { "math.wasm": encode(compile(modules.compiler, files, "math.watt")) };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
+  const before = await snapshot(env.DB, owner);
+  const cmd = raw => post({ action: "shell", raw, revision: before.revision }, owner);
+  for (const input of ["math.watt", "math.wasm"]) {
+    assert.equal((await cmd('run --invoke "twice 8" ' + input)).output, "42");
+    assert.equal((await cmd("run " + input + " twice 8")).output, "16");
+    assert.equal((await cmd("run " + input + " sum 7 8")).output, "15");
+    for (const words of ['--invoke ""', 'twice "" 8', '"twice  8"', 'sum "7 8"', '--invoke "twice 9"']) {
+      const result = await cmd("run " + input + " " + words);
+      assert.equal(result.passed, false, words);
+      assert.match(result.output, /^Error:/, words);
+    }
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 for (const root of ["image", "tree", "/home"]) {
   test("binary execution and replay only read " + root, async () => {
     const owner = "disk-binary-" + root;
-    const source = `(module
-      (func (export "main") (result i32) (test (args) (expect 12)) i32.const 12)
-      (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))`;
     const bad = '(module (func (export "main") (result i32) i32.const 1))';
-    await commit(env.DB, owner, { revision: 0, directories: [], files: { "math.watt": source },
+    await commit(env.DB, owner, { revision: 0, directories: [], files: { "math.watt": scalarCalls },
       artifacts: { "bad.wasm": encode(compile(modules.compiler, { "bad.watt": bad }, "bad.watt")) } });
     let revision = 1;
     const cmd = raw => post({ action: "shell", raw, revision }, owner);
@@ -1014,6 +1037,8 @@ for (const root of ["image", "tree", "/home"]) {
     assert.equal((await cmd("run --disk " + root + " math.wasm")).output.trim(), "12");
     assert.equal((await cmd("run --invoke twice --disk " + root + " /home/math.wasm -3")).output.trim(), "-6");
     assert.equal((await cmd("run math.wasm twice 8 --disk " + root)).output.trim(), "16");
+    assert.equal((await cmd('run math.wasm --invoke "twice 8" --disk ' + root)).output, "42");
+    assert.equal((await cmd('run --disk ' + root + ' math.wasm sum "7 8"')).passed, false);
     const replay = "test --disk " + root + " suite.wasm ";
     assert.equal((await cmd(replay + "--target math.wasm")).passed, true);
     const failed = await cmd(replay + "--impl bad.wasm");
