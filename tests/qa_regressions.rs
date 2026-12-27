@@ -3936,3 +3936,44 @@ fn an_external_declaration_cannot_retype_an_inline_trap_case() {
     );
     assert!(merged("same.watt", "returns.watt", 1).contains("FAIL test_div@zero"));
 }
+
+#[test]
+fn standalone_suites_check_unused_interface_types_before_emission() {
+    let p = Project::new("unused-interface-types");
+    for (command, example) in [
+        ("test", include_str!("../examples/agent/checks.watt")),
+        (
+            "bench",
+            include_str!("../examples/measure/square-bench.watt"),
+        ),
+    ] {
+        let suite = |signature: &str| {
+            let text = example.replacen(
+                "(interface $Math",
+                &format!("(interface $Math\r\n  (func $extra {signature})"),
+                1,
+            );
+            assert_ne!(text, example);
+            p.put("cases.watt", &text);
+        };
+        let emit = [command, "cases.watt", "--emit-wasm", "-o", "saved.wasm"];
+        // No case calls $extra. Its numeric signature need not have the
+        // scalar result shape of the functions the harness actually calls.
+        suite("(param f64) (result i32 i64)");
+        p.cli(&["check", "cases.watt"], 0);
+        p.cli(&emit, 0);
+        let saved = p.read("saved.wasm");
+        assert!(saved.starts_with(b"\0asm"));
+
+        for signature in [
+            "(param i32 v128) (result i32)",
+            "(param funcref) (result i32)",
+            "(param i32) (result i32 externref)",
+        ] {
+            suite(signature);
+            p.cli(&["check", "cases.watt"], 2);
+            p.cli(&emit, 2);
+            assert_eq!(p.read("saved.wasm"), saved, "{command} {signature}");
+        }
+    }
+}
