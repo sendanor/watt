@@ -1393,6 +1393,20 @@ fn duplicate_regions(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     assert_eq!(after["symbol"], "$after");
     assert_eq!(after["blocks"][0]["values"], serde_json::json!(["1"]));
 
+    // Test arguments and benchmark samples never enter the production body.
+    fs::write(&file, include_str!("../examples/measure/square.watt"))?;
+    let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+    let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(view["skipped"], 0);
+    let row = &view["functions"][0];
+    assert_eq!(row["symbol"], "$square");
+    assert_eq!(row["values"], serde_json::json!([]));
+    assert!(row["shape"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| op == "i32.mul"));
+
     // At 165 bytes the names fit separately but not together. At 321
     // even one spelling would run into the source-import table.
     for len in [165, 321] {

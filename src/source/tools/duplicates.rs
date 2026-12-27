@@ -461,7 +461,7 @@ fn collect(tree: &Tree<'_>, path: &str, module: &Module<'_>, matches: &mut Match
         let mut valid = true;
         for node in &f.children[1 + usize::from(name.is_some())..] {
             match node.head() {
-                "test" | "export" => continue,
+                "test" | "benchmark" | "export" => continue,
                 "param" | "local" | "result" => {
                     valid &= function
                         .declare(module, node, tree.named_binding(node, f))
