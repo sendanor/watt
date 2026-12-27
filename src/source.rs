@@ -874,11 +874,9 @@ fn section_item<T>(
         .map(|(ordinal, (_, item))| (ordinal, item))
 }
 
-fn header_type_location(function: &Form<'_>, groups: &[&str], operand: usize) -> Option<usize> {
+fn type_operand<'a>(groups: impl Iterator<Item = &'a Form<'a>>, operand: usize) -> Option<usize> {
     // Parameter and local names occupy no type slot.
-    function
-        .function_header()
-        .filter(|f| groups.contains(&f.head()))
+    groups
         .flat_map(|f| {
             f.children
                 .iter()
@@ -886,6 +884,36 @@ fn header_type_location(function: &Form<'_>, groups: &[&str], operand: usize) ->
         })
         .nth(operand)
         .map(|ty| ty.start)
+}
+
+fn header_type_location(function: &Form<'_>, groups: &[&str], operand: usize) -> Option<usize> {
+    type_operand(
+        function
+            .function_header()
+            .filter(|f| groups.contains(&f.head())),
+        operand,
+    )
+}
+
+// For both flat and folded instructions the signature is a sequence of
+// siblings following the opcode, after an optional label or table index.
+fn instruction_type_location(mut form: &Form<'_>, opcode: usize, operand: usize) -> Option<usize> {
+    loop {
+        let next = form.children.partition_point(|child| child.start <= opcode);
+        let child = form.children.get(next.checked_sub(1)?)?;
+        if child.start == opcode {
+            let mut rest = &form.children[next..];
+            if rest.first().is_some_and(|f| !f.text.starts_with('(')) {
+                rest = &rest[1..];
+            }
+            let signature = rest
+                .iter()
+                .skip_while(|f| f.head() == "type")
+                .take_while(|f| matches!(f.head(), "param" | "result"));
+            return type_operand(signature, operand);
+        }
+        form = child;
+    }
 }
 
 fn local_type_location(
@@ -917,7 +945,7 @@ fn signature_location<'a>(
     wat: &str,
     index: usize,
     group: wasmparser::RecGroup,
-    sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
+    mut sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
 ) -> Option<usize> {
     use wasmparser::{CompositeInnerType, Payload, TypeRef, ValType};
     let root = module(wat).ok()?;
@@ -957,7 +985,7 @@ fn signature_location<'a>(
             None
         }
     };
-    for section in sections {
+    while let Some(section) = sections.next() {
         match section.ok()? {
             Payload::ImportSection(imports) => {
                 for import in imports {
@@ -969,7 +997,20 @@ fn signature_location<'a>(
                 }
             }
             Payload::FunctionSection(types) => {
-                return types.into_iter().map_while(Result::ok).find_map(locate);
+                if let Some(at) = types.into_iter().map_while(Result::ok).find_map(locate) {
+                    return Some(at);
+                }
+                // Multi-value blocks and indirect calls can introduce
+                // function types even if no function has that signature.
+                return code_location(
+                    wat,
+                    sections,
+                    CodeSite::Signature {
+                        root: &root,
+                        index,
+                        operand,
+                    },
+                );
             }
             _ => {}
         }
@@ -1098,7 +1139,6 @@ fn segment_location(
 // source order, and the data section follows the function bodies.
 pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
     use wasmparser::{Payload, TypeRef};
-    use wast::core::{FuncKind, ModuleField, ModuleKind};
     let mut sections = wasmparser::Parser::new(0).parse_all(wasm);
     while let Some(section) = sections.next() {
         match section.ok()? {
@@ -1154,49 +1194,102 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
                         .start,
                 );
             }
-            Payload::CodeSectionStart { range, .. } if range.contains(&offset) => break,
+            Payload::CodeSectionStart { range, .. } if range.contains(&offset) => {
+                return code_location(wat, sections, CodeSite::Offset(offset));
+            }
             _ => {}
         }
     }
+    None
+}
 
+enum CodeSite<'a> {
+    Offset(usize),
+    Signature {
+        root: &'a Form<'a>,
+        index: usize,
+        operand: usize,
+    },
+}
+
+fn code_location<'a>(
+    wat: &str,
+    sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
+    site: CodeSite<'_>,
+) -> Option<usize> {
+    use wasmparser::{BlockType, Operator, Payload, ValType};
+    use wast::core::{FuncKind, ModuleField, ModuleKind};
     // The reader visits folded and flat operations in the encoder's order.
     // The implicit final end has no token, so use the function declaration.
     let mut buf = wast::parser::ParseBuffer::new(wat).ok()?;
     buf.track_instr_spans(true);
-    let module = wast::parser::parse::<wast::Wat>(&buf).ok()?;
-    if let wast::Wat::Module(wast::core::Module {
+    let wast::Wat::Module(wast::core::Module {
         kind: ModuleKind::Text(fields),
         ..
-    }) = module
-    {
-        let mut bodies = sections.filter_map(|p| match p {
-            Ok(Payload::CodeSectionEntry(b)) => Some(b),
-            _ => None,
-        });
-        for field in fields {
-            if let ModuleField::Func(wast::core::Func {
-                span,
-                kind: FuncKind::Inline { expression, .. },
-                ..
-            }) = field
-            {
-                let body = bodies.next()?;
-                if body.range().contains(&offset) {
-                    let ops = body.get_operators_reader().ok()?;
-                    if offset < ops.original_position() {
-                        return Some(
-                            local_type_location(wat, span.offset(), &body, offset)
-                                .unwrap_or(span.offset()),
-                        );
-                    }
-                    let token = ops
-                        .into_iter_with_offsets()
-                        .enumerate()
-                        .find(|(_, op)| op.as_ref().is_ok_and(|(_, pos)| *pos == offset))
-                        .and_then(|(i, _)| expression.instr_spans.as_ref()?.get(i));
-                    return Some(token.copied().unwrap_or(span).offset());
-                }
+    }) = wast::parser::parse::<wast::Wat>(&buf).ok()?
+    else {
+        return None;
+    };
+    let mut bodies = sections.filter_map(|p| match p {
+        Ok(Payload::CodeSectionEntry(b)) => Some(b),
+        _ => None,
+    });
+    for field in fields {
+        let ModuleField::Func(wast::core::Func {
+            span,
+            kind: FuncKind::Inline { expression, .. },
+            ..
+        }) = field
+        else {
+            continue;
+        };
+        let body = bodies.next()?;
+        if matches!(site, CodeSite::Offset(at) if !body.range().contains(&at)) {
+            continue;
+        }
+        let ops = body.get_operators_reader().ok()?;
+        if let CodeSite::Offset(offset) = site {
+            if offset < ops.original_position() {
+                return local_type_location(wat, span.offset(), &body, offset)
+                    .or(Some(span.offset()));
             }
+        }
+        for (i, op) in ops.into_iter_with_offsets().enumerate() {
+            let (op, pos) = op.ok()?;
+            let token = || expression.instr_spans.as_ref()?.get(i).map(|s| s.offset());
+            let ty = match op {
+                Operator::Block { blockty }
+                | Operator::Loop { blockty }
+                | Operator::If { blockty } => blockty,
+                Operator::CallIndirect { type_index, .. } => BlockType::FuncType(type_index),
+                _ => BlockType::Empty,
+            };
+            match site {
+                CodeSite::Offset(at) if at == pos => {
+                    let opcode = token().unwrap_or(span.offset());
+                    // A single result is encoded directly on the opcode.
+                    // A stack mismatch at a supported type still belongs to
+                    // the instruction, not its signature.
+                    if matches!(ty, BlockType::Type(ValType::V128 | ValType::Ref(_))) {
+                        return instruction_type_location(&module(wat).ok()?, opcode, 0)
+                            .or(Some(opcode));
+                    }
+                    return Some(opcode);
+                }
+                CodeSite::Signature {
+                    root,
+                    index,
+                    operand,
+                } if ty == BlockType::FuncType(index as u32) => {
+                    if let Some(at) = instruction_type_location(root, token()?, operand) {
+                        return Some(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(site, CodeSite::Offset(_)) {
+            return Some(span.offset());
         }
     }
     None

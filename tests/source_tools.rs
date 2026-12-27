@@ -2919,6 +2919,43 @@ fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
 }
 
 #[test]
+fn single_result_blocks_select_only_unsupported_operands() {
+    let p = Project::new("single-block-sites");
+    let prefix = concat!(
+        "(module\r\n  (macro $k (result i32) (i32.const 5))\r\n",
+        "  (func ($k) drop (; 🌊 v128 ;) ",
+    );
+    for (body, ty) in [
+        ("block (result v128) unreachable end", "v128"),
+        ("(loop $again (result funcref) (unreachable))", "funcref"),
+        (
+            "(if (result v128) (i32.const 1) (then unreachable) (else unreachable))",
+            "v128",
+        ),
+    ] {
+        let valid = format!("{prefix}{} drop))", body.replace(ty, "i32"));
+        p.put("block.watt", &valid);
+        p.cli(&["check", "block.watt"], 0);
+        p.put("block.watt", &format!("{prefix}{body} drop))"));
+        let at = prefix.len() + body.find(ty).unwrap();
+        let issue = &parse(&p.cli(&["query", "block.watt"], 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(issue["span"]["start"], at, "{issue}");
+        assert!(p
+            .cli(&["check", "block.watt"], 2)
+            .contains(&format!("near byte {at}:")));
+    }
+
+    // The condition is missing, but the result type itself is valid.
+    p.put(
+        "block.watt",
+        &format!("{prefix}if (result i32) unreachable else unreachable end drop))"),
+    );
+    let issue = &parse(&p.cli(&["query", "block.watt"], 0))["diagnostics"][0];
+    assert_eq!(issue["span"]["start"], prefix.len(), "{issue}");
+}
+
+#[test]
 fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     let p = Project::new("instruction-type-sites");
     let source = include_str!("../examples/compat/multivalue.wat");
