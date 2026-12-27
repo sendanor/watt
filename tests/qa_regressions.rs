@@ -3582,3 +3582,74 @@ fn profile_keeps_the_root_used_to_open_the_source() {
     }
     assert_eq!(p.read("trace.pb"), profile);
 }
+
+#[test]
+fn constant_assertions_must_occupy_instruction_positions() {
+    let p = Project::new("assert-instruction-positions");
+    // All these bodies become valid WAT if the assertion is erased first.
+    // In particular, a folded operand sequence can include a void instruction,
+    // but an immediate and the instruction expecting it cannot be separated.
+    let valid = [
+        ("raw.wat", "(result i32) i32.const 17"),
+        ("body.watt", "(result i32) @ i32.const 17"),
+        (
+            "block.watt",
+            "(result i32) (block (result i32) @ (i32.const 17))",
+        ),
+        (
+            "folded.watt",
+            "(result i32) (i32.add (i32.const 8) @ (i32.const 9))",
+        ),
+        (
+            "stack.watt",
+            "(result i32) i32.const 8 @ i32.const 9 i32.add",
+        ),
+    ];
+    let invalid = [
+        ("result.watt", "(result @ i32) i32.const 17"),
+        ("param.watt", "(param i32 @ i32) (result i32) i32.const 17"),
+        ("local.watt", "(result i32) (local i32 @ i32) i32.const 17"),
+        // A mistaken write must be distinguishable from the valid result 17.
+        ("literal.watt", "(result i32) i32.const @ 23"),
+        ("list.watt", "(result i32) (i32.const @ 17)"),
+        (
+            "name.watt",
+            "(param $amount i32) (result i32) local.get @ $amount",
+        ),
+        ("call.watt", "(result i32) call @ $helper"),
+        ("late.watt", "(result i32) @ (local $v i32) i32.const 17"),
+    ];
+    let mut args = vec!["lint", "--batch", "--strict", "--json", "--"];
+    for (name, body) in valid.into_iter().chain(invalid) {
+        let body = body.replace('@', "(assert (i32.const 1))");
+        let text = format!(
+            "(module\r\n  ;; café 🍀\r\n  (func $helper (result i32) i32.const 17)\r\n\
+             (func $probe (export \"probe\") {body}))\r\n"
+        );
+        p.put(name, &text);
+        args.push(name);
+    }
+    let report = p.cli(&args, 1);
+    let mut rows = report.lines();
+    for (name, _) in valid.into_iter().chain(invalid) {
+        let row: serde_json::Value = serde_json::from_str(rows.next().unwrap()).unwrap();
+        assert_eq!(row["file"], name);
+        let diagnostics = row["diagnostics"].as_array().unwrap();
+        if valid.iter().any(|(file, _)| *file == name) {
+            assert!(diagnostics.is_empty(), "{row}");
+        } else {
+            assert_eq!(diagnostics.len(), 1, "{row}");
+            assert_eq!(diagnostics[0]["code"], "INVALID_SOURCE", "{row}");
+            assert_eq!(diagnostics[0]["span"]["line"], 4, "{row}");
+        }
+    }
+    assert!(rows.next().is_none());
+
+    let build = |file, code| p.cli(&["build", file, "--no-cache", "-o", "out.wasm"], code);
+    build("raw.wat", 0);
+    let reference = p.read("out.wasm");
+    build("body.watt", 0);
+    assert_eq!(p.read("out.wasm"), reference);
+    build("literal.watt", 2);
+    assert_eq!(p.read("out.wasm"), reference);
+}
