@@ -44,7 +44,16 @@ try {
   write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
   write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
-  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "decl.watt", "use.watt", "wrong.watt"])
+  write("nul.watt", suite.replaceAll("$Gauge", '$"\\00"').replace("$Readings", '$"Jäät"'))
+  const invalidNames = [
+    ["bare.watt", suite.replaceAll("$Gauge", "$")],
+    ["empty-name.watt", suite.replace("$Readings", '$""')],
+    ["utf8.watt", suite.replace("$Readings", '$"\\ff"').replace("test-suite", "benchmark-suite")
+      .replace('(test $read $sample', '(benchmark $read "sample"')],
+  ]
+  for (const [file, text] of invalidNames) write(file, text)
+  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "decl.watt", "use.watt", "wrong.watt",
+    "nul.watt", ...invalidNames.map(([file]) => file)])
   mkdirSync(join(work, "src"))
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
     write("src/" + file, read(file))
@@ -126,13 +135,18 @@ try {
   assert.ok(read("qa.disk").equals(before), "declaration checks or failed emission changed the disk")
   // Compare each spelling to its own native digest. The identifier binding
   // is the same, but the implementation digest preserves the source tokens.
-  const names = ["decl.watt", "use.watt"]
+  const names = ["decl.watt", "use.watt", "nul.watt"]
   const reports = names.map(name => JSON.parse(invoke(["review", name], 0).stdout))
   const commands = names.map(name => "review " + name + "\n").join("")
   const output = invoke(shell, 0, commands).stdout.toString().trim().split("\n")
   assert.deepEqual(output.map(line => JSON.parse(line)), reports)
   assert.ok(read("qa.disk").equals(before), "review changed the saved disk")
   assert.match(run(["review", "wrong.watt"], 2), /interface/)
+  for (const [file] of invalidNames) {
+    assert.match(run(["review", file], 2), /identifier/)
+    assert.match(run([...shell, "--", "review", file], 2), /named suite/)
+    assert.deepEqual(read("qa.disk"), before)
+  }
   // The scratch output is also named out.wasm. A check must never publish it.
   run(shell, 0, "check src/entry.watt\ncheck src/case.watt\ncheck --root src src/case.watt\n")
   assert.ok(read("qa.disk").equals(before), "check changed the saved disk")

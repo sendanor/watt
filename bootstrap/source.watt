@@ -3380,12 +3380,21 @@
       (then (if (i32.eq (call $initial (local.get $id)) (i32.const 36)) (then (return (local.get $id))))))
     i32.const 0)
 
+  ;; Check the decoded name, but keep the token for binding and hashing.
+  (func $review_name (param $form i32) (result i32) (local $id i32)
+    (local.set $id (call $identifier (local.get $form)))
+    (call $reject (i32.eqz (local.get $id)) (i32.const 57260))
+    (call $checked_identifier (local.get $id) (i32.const 57260))
+    drop
+    drop
+    local.get $id)
+
   ;; A standalone suite must name its interface in the first declaration.
   (func $review_suite (local $s i32) (local $t i32) (local $id i32)
     (local.set $s (call $after (global.get $output)))
     (if (i32.eq (local.get $s) (global.get $free)) (then (return)))
-    (local.set $id (call $identifier (global.get $output)))
-    (call $reject (i32.or (i32.eqz (local.get $id)) (i32.eqz (call $identifier (local.get $s)))) (i32.const 57260))
+    (local.set $id (call $review_name (global.get $output)))
+    (drop (call $review_name (local.get $s)))
     (local.set $t (i32.add (local.get $s) (i32.const 48)))
     (call $reject (i32.ge_u (local.get $t) (call $after (local.get $s))) (i32.const 57260))
     (call $reject (i32.eqz (call $form (local.get $t) (i32.const 57120))) (i32.const 57260))
@@ -5241,21 +5250,21 @@
     (global.set $aliases_tail (i32.const 0)))
 
   ;; Borrow the decoded identifier until the next use of the names arena.
-  (func $doc_identifier (param $id i32) (result i32 i32)
+  (func $checked_identifier (param $id i32) (param $error i32) (result i32 i32)
     (local $saved i32) (local $p i32) (local $n i32)
     (local.set $saved (global.get $cursor))
     (call $identifier_bytes (local.get $id) (global.get $names))
     local.set $n
     local.set $p
     (global.set $cursor (local.get $saved))
-    (call $reject (i32.eqz (local.get $n)) (i32.const 4500))
+    (call $reject (i32.eqz (local.get $n)) (local.get $error))
     local.get $p
     local.get $n)
 
   ;; The display name of an anonymous function is already decoded.
   (func $doc_name (param $s i32) (result i32 i32) (local $id i32)
     (if (local.tee $id (call $identifier (i32.load offset=12 (local.get $s))))
-      (then (return (call $doc_identifier (local.get $id)))))
+      (then (return (call $checked_identifier (local.get $id) (i32.const 4500)))))
     (i32.load (local.get $s)) (i32.load offset=4 (local.get $s)))
 
   ;; @returns {i32} First declaration record in the bounded JSON arena.
@@ -5304,7 +5313,7 @@
   ;; resolve to one slot, including aliases in the external conflict fixture.
   (func $doc_bind (param $entry i32) (param $stub i32)
     (local $id i32) (local $size i32) (local $actual i32) (local $first i32) (local $p i32) (local $limit i32)
-    (call $doc_identifier (call $doc_module (local.get $stub)))
+    (call $checked_identifier (call $doc_module (local.get $stub)) (i32.const 4500))
     local.set $size
     local.set $id
     (call $raw (local.get $id) (local.get $size))
@@ -5312,7 +5321,7 @@
     (local.set $limit (global.get $write_at))
     (if (global.get $external) (then (call $save_external)))
     (call $reset_doc_index)
-    (call $doc_identifier (call $doc_module (local.get $entry)))
+    (call $checked_identifier (call $doc_module (local.get $entry)) (i32.const 4500))
     local.set $actual
     local.set $id
     (call $reject (i32.ne (local.get $actual) (local.get $size)) (i32.const 60020))
