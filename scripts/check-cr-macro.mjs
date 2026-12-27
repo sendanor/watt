@@ -15,6 +15,7 @@ function run(args, input, status = 0) {
   const r = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, input, encoding: "utf8", timeout: 60000 })
   if (r.error) throw r.error
   assert.equal(r.status, status, args.join(" ") + "\n" + r.stderr)
+  if (status && args.includes("--json")) assert.equal(r.stdout, "", args.join(" "))
   return status ? r.stderr : r.stdout
 }
 
@@ -188,6 +189,39 @@ try {
   ].join("\r\n"))
   assert.match(run(["expand", "duplicate.watt", "--json"], undefined, 2), /duplicate macro/)
 
+  // Both names contain a NUL. Keep the suffix significant, and resolve
+  // repeated calls through the decoded Unicode spelling.
+  writeFileSync(join(dir, "names.watt"), [
+    "(module",
+    '  (macro $"λ\\00a" (result i32) (i32.const 5))',
+    '  (macro $"λ\\00b" (result i32) (i32.const 8))',
+    '  (func (export "probe") (result i32)',
+    '    (i32.add ($"λ\\00a") (i32.add ($"λ\\00b") ($"\\ce\\bb\\00a")))))',
+  ].join("\r\n"))
+  files.push("names.watt")
+  commands.push("expand names.watt --json")
+  native.push(JSON.parse(run(["expand", "names.watt", "--json"])))
+  run(["build", "names.watt", "--no-cache", "-o", "names.wasm"])
+  const saved = readFileSync(join(dir, "names.wasm"))
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(saved)).exports.probe(), 18)
+
+  // A bad definition must fail before lowering erases the original name,
+  // even when an equally malformed call would match its exact bytes.
+  const rejected = []
+  function rejectName(id, body = "(" + id + ")") {
+    const file = "bad-id-" + rejected.length + ".watt"
+    writeFileSync(join(dir, file), "(module\n  (macro " + id + " (result i32) (i32.const 42))\n" +
+      '  (func (export "probe") (result i32) ' + body + "))")
+    files.push(file)
+    const args = ["expand", file, "--json"]
+    assert.ok(run(args, undefined, 2).trim())
+    run(["build", file, "--no-cache", "-o", "names.wasm"], undefined, 2)
+    assert.deepEqual(readFileSync(join(dir, "names.wasm")), saved)
+    rejected.push(args)
+  }
+  for (const id of ["$", '$""', '$"\\ff"', '$"\\c2"', '$"p\\q"']) rejectName(id)
+  rejectName('$"\\ff"', "(i32.const 42)") // Unused definition.
+
   modules.forEach((name, i) => copyFileSync(process.argv[i + 2], join(dir, name)))
   run(["disk", "create", "qa.disk", ...modules, ...files])
   const disk = join(dir, "qa.disk")
@@ -205,6 +239,11 @@ try {
     "expand", "flat.watt"], undefined, 2), /UNSAFE_FUSION/)
   assert.match(run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", "duplicate.watt", "--json"], undefined, 2), /duplicate macro/)
+  for (const args of rejected) {
+    const error = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", ...args], undefined, 2)
+    assert.ok(error.trim())
+    assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
+  }
   assert.deepEqual(readFileSync(disk), before)
   console.log("Macro locations, private helpers and pipeline stage bindings verified.")
 } finally {
