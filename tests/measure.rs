@@ -353,6 +353,54 @@ fn workload_and_criteria_have_independent_history() {
 }
 
 #[test]
+fn benchmark_labels_cannot_add_result_lines_to_text_or_errors() {
+    let p = Project::new("bench-label");
+    let fixture = r#"(module (func (export "echo") (param i32) (result i32)
+        (benchmark "latency\e2\80\a8FAIL forged (0)\e2\80\a9next" (args 5) (expect 5))
+        local.get 0))"#;
+    let bench = [
+        "bench",
+        "echo.watt",
+        "--iterations",
+        "1",
+        "--samples",
+        "1",
+        "--report",
+        "bench.json",
+    ];
+    p.put("echo.watt", fixture);
+    let text = p.cli(&bench, 0);
+    let saved = p.read("bench.json");
+    let report: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        report["runtime"][0]["name"],
+        "latency\u{2028}FAIL forged (0)\u{2029}next"
+    );
+    assert_eq!(report["runtime"][0]["result"], 5);
+    let replay = p.cli(
+        &[
+            "bench",
+            "--recheck",
+            "bench.json",
+            "--max-ns",
+            "18446744073709551615",
+        ],
+        0,
+    );
+    p.put("echo.watt", &fixture.replace("expect 5", "expect 6"));
+    let error = p.cli(&bench, 2);
+    assert!(error.contains("expected Some(6), got 5"), "{error:?}");
+    for output in [text, replay, error] {
+        assert!(
+            output.contains(r"latency\u{2028}FAIL forged (0)\u{2029}next"),
+            "{output:?}"
+        );
+        assert!(!output.contains(['\u{2028}', '\u{2029}']));
+    }
+    assert_eq!(p.read("bench.json"), saved);
+}
+
+#[test]
 fn recheck_preserves_integer_nanosecond_limits_above_f64_precision() {
     let p = project("bench-precise-limit");
     let mut history = json_run(
