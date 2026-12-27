@@ -92,13 +92,13 @@ fn interface_signature<'a>(
         .with_context(|| interface_error(text, member, "invalid interface signature"))?;
     // Decoding a type does not check the compiler profile. An unused
     // member may disappear before the harness itself is validated.
-    if let Some(operand) = super::unsupported_signature_operand(&ty) {
+    if let Some((operand, unsupported)) = super::unsupported_signature_operand(&ty) {
         let start = super::header_type_location(member, &["param", "result"], operand)
             .unwrap_or(member.start);
         let span = Span::at(text, start, 1);
         bail!(Located(
             start,
-            format!("{span}: unsupported interface signature type")
+            format!("{span}: interface signatures require numeric types, found {unsupported}")
         ));
     }
     Ok(ty)

@@ -955,13 +955,16 @@ fn local_type_location(
 
 // The C0 profile excludes SIMD and reference types. Parameter slots
 // precede result slots in both the binary and the source declaration.
-fn unsupported_signature_operand(signature: &wasmparser::FuncType) -> Option<usize> {
+fn unsupported_signature_operand(
+    signature: &wasmparser::FuncType,
+) -> Option<(usize, &wasmparser::ValType)> {
     use wasmparser::ValType;
     signature
         .params()
         .iter()
         .chain(signature.results())
-        .position(|ty| matches!(ty, ValType::V128 | ValType::Ref(_)))
+        .enumerate()
+        .find(|(_, ty)| matches!(ty, ValType::V128 | ValType::Ref(_)))
 }
 
 fn signature_location<'a>(
@@ -984,7 +987,7 @@ fn signature_location<'a>(
     let CompositeInnerType::Func(signature) = &group.types().next()?.composite_type.inner else {
         return None;
     };
-    let operand = unsupported_signature_operand(signature)?;
+    let (operand, _) = unsupported_signature_operand(signature)?;
     let locate_operand = |f: &Form<'_>| header_type_location(f, &["param", "result"], operand);
     // Explicit types precede synthesized types, including declarations
     // written after their first use.

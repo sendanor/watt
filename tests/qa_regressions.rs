@@ -3971,7 +3971,11 @@ fn standalone_suites_check_unused_interface_types_before_emission() {
             ("(param $x i32) (result i32 externref)", "externref"),
         ] {
             suite(signature);
-            p.cli(&["check", "cases.watt"], 2);
+            let message = p.cli(&["check", "cases.watt"], 2);
+            assert!(message.contains("require numeric types"), "{message}");
+            if operand == "v128" {
+                assert!(message.contains("found v128"), "{message}");
+            }
             let text = String::from_utf8(p.read("cases.watt")).unwrap();
             let start = text.find(operand).unwrap();
             let view: serde_json::Value =
