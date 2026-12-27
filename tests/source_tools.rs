@@ -2549,8 +2549,8 @@ fn duplicate_exports_point_to_the_second_declaration() {
 #[test]
 fn module_validation_locates_the_start_and_initializer_expressions() {
     let p = Project::new("module-validation-locations");
-    // Match the guest compiler at the opening parenthesis. A valid earlier
-    // initializer must not take the location of a later invalid one.
+    // Select the invalid declaration, type operand or initializer. Earlier
+    // imports and initializers must not take its place.
     for (setup, field, target, from, to) in [
         (
             "(func $boot (param i32))",
@@ -2572,6 +2572,41 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
             "v128",
             "v128 (v128.const i32x4 0 0 0 0)",
             "i32 (i32.const 0)",
+        ),
+        (
+            r#"(import "env" "read" (func $read))"#,
+            r#"(import "state" "size" (global $size externref))"#,
+            "externref",
+            "externref",
+            "i32",
+        ),
+        (
+            r#"(global $count (import "state" "count") i32)"#,
+            r#"(import "state" "next" (global $next (mut v128)))"#,
+            "v128",
+            "v128",
+            "i64",
+        ),
+        (
+            r#"(import "state" "count" (global i32))"#,
+            r#"(global $value (import "state" "value") v128)"#,
+            "v128",
+            "v128",
+            "f64",
+        ),
+        (
+            r#"(import "env" "read" (func $read))"#,
+            r#"(global $value (import "state" "value") (mut externref))"#,
+            "externref",
+            "externref",
+            "f32",
+        ),
+        (
+            r#"(import "state" "count" (global i32))"#,
+            r#"(global $next (export "next") (mut v128) (v128.const i32x4 0 0 0 0))"#,
+            "v128",
+            "v128) (v128.const i32x4 0 0 0 0)",
+            "i32) (i32.const 0)",
         ),
         (
             "(func $f)",
