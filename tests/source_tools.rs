@@ -2696,6 +2696,40 @@ fn ordinary_import_path_errors_point_to_the_original_source_declaration() {
 }
 
 #[test]
+fn memory_and_table_operand_errors_use_the_original_spelling() {
+    let p = Project::new("resource-operands");
+    for (field, needle, valid) in [
+        ("(memory 65_537)", "65_537", "(memory 1)"),
+        ("(memory 1 0x1_0001)", "0x1_0001", "(memory 1 0x1_0000)"),
+        ("(memory i32 0x30 0x2)", "0x2", "(memory i32 2 3)"),
+        ("(table 1 externref)", "externref", "(table 1 funcref)"),
+        (
+            "(table $t i32 1 5 externref)",
+            "externref",
+            "(table $t i32 1 5 funcref)",
+        ),
+        ("(memory 1 2 shared)", "(memory", "(memory 1 2)"),
+        ("(memory i64 1)", "(memory", "(memory i32 1)"),
+    ] {
+        let prefix = "(module\r\n  (; κ 🌊 ;) ";
+        let at = prefix.len() + field.find(needle).unwrap();
+        let check = ["query", "limits.wat"];
+        p.put("limits.wat", &format!("{prefix}{field})"));
+        let report = parse(&p.cli(&check, 0));
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{field}");
+        assert_eq!(issue["span"]["start"], at, "{issue}");
+        assert_eq!(issue["span"]["end"], at + 1);
+        p.put("limits.wat", &format!("{prefix}{valid})"));
+        assert_eq!(
+            parse(&p.cli(&check, 0))["diagnostics"],
+            json!([]),
+            "{valid}"
+        );
+    }
+}
+
+#[test]
 fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
     let p = Project::new("resource-limit-sites");
     // Interleaved import kinds have distinct resource indices. A quoted
