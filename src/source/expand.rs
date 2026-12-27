@@ -209,6 +209,39 @@ fn total(op: &str) -> bool {
     )
 }
 
+// The compiler would interpret a registered name as an unnamed type use.
+// Reserve a common prefix for the emitted bindings only. In particular,
+// never substitute in a stage name, even if it looks like a local.
+fn pipeline_prefix(root: &Form<'_>, fuse: bool, count: usize) -> String {
+    let mut occupied = BTreeSet::new();
+    for name in root
+        .children
+        .iter()
+        .filter(|f| f.semantic_declaration())
+        .filter_map(|f| identifier_key(f.children.get(1)?.text))
+    {
+        let bare = name.trim_start_matches('_');
+        let used = if fuse {
+            matches!(bare, "index" | "x")
+        } else {
+            bare.strip_prefix(['k', 'v']).is_some_and(|suffix| {
+                suffix.len() <= 2
+                    && suffix
+                        .parse::<usize>()
+                        .is_ok_and(|i| i < count && suffix == i.to_string())
+            })
+        };
+        if bare == "acc" || used {
+            occupied.insert(name.len() - bare.len());
+        }
+    }
+    let mut prefix = String::new();
+    while occupied.contains(&prefix.len()) {
+        prefix.push('_');
+    }
+    prefix
+}
+
 fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<String> {
     let [_, input, filter, map, reduce] = node.children.as_slice() else {
         anyhow::bail!("expected pipeline input, filter, map and reduce");
@@ -267,31 +300,53 @@ fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<
         stages.push(id);
     }
     let (keep, transform, sum) = (stages[0], stages[1], stages[2]);
-    let mut out = format!("(func {name} (result i32) (local $acc i32)");
+    let local = format!("${}", pipeline_prefix(root, fuse, values.len()));
+    let acc = format!("{local}acc");
+    let mut out = format!("(func {name} (result i32) (local {acc} i32)");
     if fuse {
-        out.push_str(" (local $index i32) (local $x i32) (loop $again ");
+        let index = format!("{local}index");
+        let x = format!("{local}x");
+        out.push_str(&format!(
+            " (local {index} i32) (local {x} i32) (loop {local}again "
+        ));
         // Literal sources need no memory or data segment. Select one input
         // per iteration. No filtered or mapped array survives fusion.
         for (i, v) in values.iter().enumerate() {
-            out.push_str(&format!("(if (i32.eq (local.get $index) (i32.const {i})) (then (local.set $x (i32.const {v})))) "));
+            out.push_str(&format!(
+                "(if (i32.eq (local.get {index}) (i32.const {i})) \
+                 (then (local.set {x} (i32.const {v})))) "
+            ));
         }
-        out.push_str(&format!("(if (call {keep} (local.get $x)) (then (local.set $acc (call {sum} (local.get $acc) (call {transform} (local.get $x)))))) (br_if $again (i32.lt_u (local.tee $index (i32.add (local.get $index) (i32.const 1))) (i32.const {}))))",values.len()));
+        out.push_str(&format!(
+            "(if (call {keep} (local.get {x})) (then (local.set {acc} \
+             (call {sum} (local.get {acc}) (call {transform} (local.get {x})))))) \
+             (br_if {local}again (i32.lt_u (local.tee {index} \
+             (i32.add (local.get {index}) (i32.const 1))) (i32.const {}))))",
+            values.len()
+        ));
     } else {
         for i in 0..values.len() {
-            out.push_str(&format!(" (local $k{i} i32) (local $v{i} i32)"));
+            out.push_str(&format!(" (local {local}k{i} i32) (local {local}v{i} i32)"));
         }
         for (i, v) in values.iter().enumerate() {
-            out.push_str(&format!(" (local.set $k{i} (call {keep} (i32.const {v})))"));
+            out.push_str(&format!(
+                " (local.set {local}k{i} (call {keep} (i32.const {v})))"
+            ));
         }
         for (i, v) in values.iter().enumerate() {
-            out.push_str(&format!(" (if (local.get $k{i}) (then (local.set $v{i} (call {transform} (i32.const {v})))))"));
+            out.push_str(&format!(
+                " (if (local.get {local}k{i}) (then (local.set {local}v{i} \
+                 (call {transform} (i32.const {v})))))"
+            ));
         }
         for i in 0..values.len() {
-            out.push_str(&format!(" (if (local.get $k{i}) (then (local.set $acc (call {sum} (local.get $acc) (local.get $v{i})))))"));
+            out.push_str(&format!(
+                " (if (local.get {local}k{i}) (then (local.set {acc} \
+                 (call {sum} (local.get {acc}) (local.get {local}v{i})))))"
+            ));
         }
     }
-    out.push_str(" (local.get $acc))");
-    Ok(out)
+    out.push_str(&format!(" (local.get {acc}))"));
 }
 
 pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {

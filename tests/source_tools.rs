@@ -1432,6 +1432,34 @@ fn validation_locations_follow_original_bytes_after_macro_expansion() {
 }
 
 #[test]
+fn pipeline_locals_reserve_only_the_indices_they_emit() {
+    let p = Project::new("pipeline-slots");
+    // At 64 inputs the last staged slot is v63. Neither an out-of-range
+    // slot nor a name containing a leading zero claims the next prefix.
+    let input = PIPE
+        .replace("values -2", &format!("values {}-2", "0 ".repeat(61)))
+        .replace(
+            "(module",
+            r#"(module (alias $"v6\33" i32) (distinct $_k64 i32) (alias $_v01 i32)"#,
+        );
+    p.put("input.watt", &input);
+    let fused = p.cli(&["expand", "input.watt"], 0);
+    assert!(fused.contains("(local $acc i32)"));
+    let staged = p.cli(&["expand", "input.watt", "--unfused"], 0);
+    assert!(staged.contains("(local $_v63 i32)"));
+    assert!(staged.contains("(local.get $_acc)"));
+    p.put("output.watt", &staged);
+    assert_eq!(p.cli(&["run", "output.watt"], 0), "10\n");
+    p.put(
+        "input.watt",
+        &input.replace("(map $square)", "(map $missing)"),
+    );
+    assert!(p
+        .cli(&["expand", "input.watt"], 2)
+        .contains("unknown pipeline stage"));
+}
+
+#[test]
 fn editor_and_cli_map_generated_errors_to_source() {
     let p = Project::new("origins");
     let bad = MAC.replace("i32.mul (local.get $tmp)", "i64.mul (local.get $tmp)");
