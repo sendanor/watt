@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::{
     fs,
@@ -107,6 +107,89 @@ struct Tree<'a> {
     root: Form<'a>,
     positions: Positions<'a>,
     scalar_names: OnceCell<BTreeSet<Cow<'a, str>>>,
+}
+
+// WAT references may use either a numeric slot or a decoded identifier.
+// Keep the namespaces separate even for a quoted name such as $"0".
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Binding<'a> {
+    Slot(usize),
+    Name(Cow<'a, str>),
+    Incomplete(&'a str),
+}
+
+impl<'a> Binding<'a> {
+    fn parse(token: &'a str) -> Option<Self> {
+        match token {
+            "" => None,
+            // A draft may contain just a dollar sign. As in same_identifier,
+            // keep matching identical unquoted spellings until it is complete.
+            name if name.starts_with('$') => identifier_key(name)
+                .map(Self::Name)
+                .or_else(|| (!name.starts_with("$\"")).then_some(Self::Incomplete(name))),
+            number => super::index(number).map(Self::Slot),
+        }
+    }
+}
+
+// Decode each separate export and type declaration once. Scanning every
+// declaration for every function repeatedly parsed the same WAT indices.
+#[derive(Default)]
+struct ModuleIndex<'a> {
+    exports: BTreeMap<Binding<'a>, Vec<&'a Form<'a>>>,
+    types: BTreeMap<Binding<'a>, &'a Form<'a>>,
+}
+
+impl<'a> ModuleIndex<'a> {
+    fn new(root: &'a Form<'a>) -> Self {
+        let mut index = Self::default();
+        let mut slot = 0;
+        for field in &root.children {
+            let ty = match (field.head(), field.children.as_slice()) {
+                ("export", [_, name, target]) if target.head() == "func" => {
+                    if let Some(key) = target
+                        .children
+                        .get(1)
+                        .and_then(|id| Binding::parse(id.text))
+                    {
+                        index.exports.entry(key).or_default().push(name);
+                    }
+                    continue;
+                }
+                ("type", _) => field,
+                ("import-source", [_, _, _, ty, ..]) if ty.head() == "type" => ty,
+                _ => continue,
+            };
+            index.types.insert(Binding::Slot(slot), ty);
+            slot += 1;
+            if let Some(name) = Binding::parse(ty.identifier()) {
+                // A draft with duplicate names still describes the first declaration.
+                index.types.entry(name).or_insert(ty);
+            }
+        }
+        index
+    }
+
+    fn append_exports(
+        &self,
+        func: &Form<'_>,
+        slot: usize,
+        exports: &mut Vec<String>,
+    ) -> Result<()> {
+        if self.exports.is_empty() {
+            return Ok(());
+        }
+        let numbered = self.exports.get(&Binding::Slot(slot));
+        let named = Binding::parse(func.identifier()).and_then(|id| self.exports.get(&id));
+        // Inline exports come first. Interleave both kinds of separate
+        // exports by source offset, including on ambiguous drafts.
+        let mut aliases: Vec<_> = numbered.into_iter().chain(named).flatten().collect();
+        aliases.sort_unstable_by_key(|name| name.start);
+        for name in aliases {
+            exports.push(name.string()?);
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Tree<'a> {
@@ -257,20 +340,7 @@ impl<'a> Tree<'a> {
             tasks: vec![],
         };
         let declarations: Vec<_> = self.function_declarations().collect();
-        // Most generated modules use inline exports. Collect separate
-        // exports once instead of scanning the declarations for every function.
-        let standalone_exports: Vec<_> = self
-            .root
-            .children
-            .iter()
-            .filter(|form| form.head() == "export")
-            .filter_map(|form| {
-                let [_, name, target] = form.children.as_slice() else {
-                    return None;
-                };
-                (target.head() == "func").then_some((name, target.children.get(1)?))
-            })
-            .collect();
+        let module = ModuleIndex::new(&self.root);
         let mut names: BTreeSet<_> = declarations
             .iter()
             .filter_map(|(_, func)| func.identifier().strip_prefix('$').map(str::to_owned))
@@ -303,13 +373,7 @@ impl<'a> Tree<'a> {
                 );
             }
             if let Some(index) = index {
-                for (name, id) in &standalone_exports {
-                    if same_identifier(id.text, func.identifier())
-                        || super::index(id.text) == Some(index)
-                    {
-                        exports.push(name.string()?);
-                    }
-                }
+                module.append_exports(func, index, &mut exports)?;
             }
             let name = if func.identifier().is_empty() {
                 let index = index.unwrap_or(ordinal);
@@ -339,22 +403,7 @@ impl<'a> Tree<'a> {
                 .function_header()
                 .find(|f| f.head() == "type")
                 .and_then(|f| f.children.get(1))
-                .and_then(|id| {
-                    self.root
-                        .children
-                        .iter()
-                        .filter_map(|form| match form.head() {
-                            "type" => Some(form),
-                            "import-source" => form.children.get(3).filter(|f| f.head() == "type"),
-                            _ => None,
-                        })
-                        .enumerate()
-                        .find(|(i, f)| {
-                            same_identifier(f.identifier(), id.text)
-                                || super::index(id.text) == Some(*i)
-                        })
-                        .map(|(_, f)| f)
-                })
+                .and_then(|id| module.types.get(&Binding::parse(id.text)?))
                 .and_then(|ty| ty.children.last())
                 .filter(|_| {
                     !func
@@ -421,9 +470,30 @@ impl Snapshot {
             let Some(f) = top.function_body() else {
                 continue;
             };
+            let mut locals = f
+                .function_header()
+                .filter(|n| n.head() == "local")
+                .peekable();
+            let has_locals = locals.peek().is_some();
+            let mut uses = BTreeSet::new();
             let mut blocks = vec![f];
             while let Some(block) = blocks.pop() {
                 blocks.extend(block.children.iter().filter(|n| !n.children.is_empty()));
+                // Flat and folded local instructions both have their index
+                // in the next child. Resolve it once during the lint walk.
+                if has_locals {
+                    uses.extend(
+                        block
+                            .children
+                            .windows(2)
+                            .filter_map(|pair| match pair[0].text {
+                                "local.get" | "local.set" | "local.tee" => {
+                                    Binding::parse(pair[1].text)
+                                }
+                                _ => None,
+                            }),
+                    );
+                }
                 for seq in block.children.windows(3) {
                     if seq[0].text == "i32.const" && seq[1].text == "0" && seq[2].text == "i32.add"
                     {
@@ -439,41 +509,22 @@ impl Snapshot {
                     }
                 }
             }
-            let mut locals = f
-                .function_header()
-                .filter(|n| n.head() == "local")
-                .peekable();
-            if locals.peek().is_none() {
+            if !has_locals {
                 continue;
             }
+            // Symbols follow declaration order, including imports and generics.
             let mut index = self
                 .symbols
-                .iter()
-                .find(|s| s.span.start == f.start)
-                .map_or(0, |s| s.params.len());
-            let first = tree.tokens.partition_point(|token| token.offset < f.start);
-            let tokens = &tree.tokens[first..];
-            let end = tokens.partition_point(|token| token.offset < f.start + f.text.len());
-            let refs = tokens[..end]
-                .iter()
-                .filter(|t| {
-                    !matches!(
-                        t.kind,
-                        TokenKind::Whitespace | TokenKind::BlockComment | TokenKind::LineComment
-                    )
-                })
-                .map(|t| t.src(tree.text))
-                .collect::<Vec<_>>();
+                .binary_search_by_key(&f.start, |s| s.span.start)
+                .map_or(0, |i| self.symbols[i].params.len());
             for loc in locals {
                 if !tree.named_binding(loc, top) {
                     index += loc.children.len() - 1;
                     continue;
                 }
                 let name = loc.identifier();
-                let used = refs.windows(2).any(|pair| {
-                    matches!(pair[0], "local.get" | "local.tee" | "local.set")
-                        && (same_identifier(pair[1], name) || super::index(pair[1]) == Some(index))
-                });
+                let used = uses.contains(&Binding::Slot(index))
+                    || Binding::parse(name).is_some_and(|id| uses.contains(&id));
                 index += 1;
                 if !used {
                     self.warn(
