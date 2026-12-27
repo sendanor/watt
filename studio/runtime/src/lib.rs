@@ -573,6 +573,16 @@ impl<'a> TestSuite<'a> {
                 format!("Suite has {count} test cases, limit {limit} (WATT_TEST_CASES)").into(),
             );
         }
+        // Wasmi's instance linker exposes every target export. The suite
+        // ABI permits only functions, even when both modules agree on a
+        // memory, table or global. Check once before running any case.
+        for binding in module.imports() {
+            if binding.module() == "target" && binding.ty().func().is_none() {
+                let mut message = String::from("incompatible binding target.");
+                append_single_line(&mut message, binding.name());
+                return Err(message.into());
+            }
+        }
         let mut exports = Vec::with_capacity(count);
         // Wasmi validates the binary and indexes exports for name lookup.
         // Read their recorded order once for all test executions.

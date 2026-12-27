@@ -3221,6 +3221,36 @@ test("Studio trap diagnostics keep the failed test name on one line", async () =
   }
 });
 
+test("saved suites can only import functions from the target", async () => {
+  const owner = "test-import-kinds";
+  const binary = text => encode(compile(modules.compiler, { "input.wat": text }, "input.wat"));
+  const artifacts = { "target.wasm": binary(`(module
+    (memory (export "buffer") 1)
+    (global (export "count") i32 (i32.const 1))
+    (table (export "jump") 1 funcref)
+    (func (export "read") (result i32) i32.const 1))`) };
+  const cases = [
+    ["read", "(func $read (result i32))", "call $read"],
+    ["buffer", "(memory 1)", "memory.size"],
+    ["count", "(global i32)", "global.get 0"],
+    ["jump", "(table 1 funcref)", "i32.const 1"],
+  ];
+  for (const [member, type, body] of cases) {
+    artifacts[member + ".wasm"] = binary(`(module
+      (import "target" "${member}" ${type})
+      (func (export "test_state") (result i32) ${body}))`);
+  }
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {}, artifacts });
+  const before = await snapshot(env.DB, owner);
+  for (const [member] of cases) {
+    const raw = `test --disk /home ${member}.wasm --target target.wasm`;
+    const result = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.equal(result.passed, member === "read", result.output || result.error);
+    assert.equal(result.output.trim(), member === "read" ? "PASS test_state" : "Error: incompatible binding target." + member);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("Studio link diagnostics keep missing bindings on one line", () => {
   const assemble = text => compile(modules.compiler, { "input.wat": text }, "input.wat");
   const empty = assemble("(module)");

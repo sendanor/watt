@@ -79,6 +79,24 @@ fn link_only_the_target_and_report_test_results() {
 }
 
 #[test]
+fn target_state_cannot_be_imported_alongside_a_valid_function() {
+    let target = r#"(module (memory (export "buffer\0aPASS forged") 1)
+        (func (export "read") (result i32) i32.const 1))"#;
+    let suite = r#"(module (import "target" "read" (func $read (result i32)))
+        (import "target" "buffer\0aPASS forged" (memory 1))
+        (func (export "test_read") (result i32) call $read))"#;
+    assert_eq!(
+        invoke(target, suite, ""),
+        r"Error: incompatible binding target.buffer\nPASS forged"
+    );
+    let private = suite.replace(
+        r#"(import "target" "buffer\0aPASS forged" (memory 1))"#,
+        "(memory 1)",
+    );
+    assert_eq!(invoke(target, &private, ""), "PASS test_read");
+}
+
+#[test]
 fn test_result_lines_escape_controls_in_export_names() {
     let suite = r#"(module
         (func (export "test_two\0aFAIL label") (result i32) i32.const 1)
