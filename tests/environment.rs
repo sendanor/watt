@@ -119,7 +119,14 @@ fn shell_commits_one_batch_and_propagates_child_status() {
     shell(&p, &["unknown"], 2);
     p.cli(&["run", "--wasi", "--disk", "dev", "shell.wasm"], 2);
     p.cli(&["run", "--shell", "shell.wasm"], 2);
-    assert!(script(&p, &"ls\n".repeat(33), 2).contains("launch limit"));
+    let exhausted = script(&p, &"ls\n".repeat(33), 2);
+    assert_eq!(exhausted.matches("name with spaces\n").count(), 32);
+    assert!(
+        exhausted.contains("shell launch 33 exceeds limit 32"),
+        "{exhausted}"
+    );
+    assert!(exhausted.contains("WATT_SHELL_LAUNCHES"), "{exhausted}");
+    assert!(!exhausted.contains("backtrace"), "{exhausted}");
 }
 
 #[test]
