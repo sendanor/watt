@@ -3111,3 +3111,52 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
         assert_eq!(p.read("multi.wasm"), previous);
     }
 }
+
+#[test]
+fn unknown_local_after_macro_reports_the_original_byte_in_the_message_and_range() {
+    let p = Project::new("macro-local-location");
+    // The final read belongs to the caller, after the longer generated call.
+    let (before, after) = MAC.rsplit_once("(local.get $tmp)").unwrap();
+    let prefix = format!("{before}(; α 🦋 ;) (local.get ").replace('\n', "\r\n");
+    let suffix = after.replace('\n', "\r\n");
+    let source = |name| format!("{prefix}{name}){suffix}");
+    let draft = source("$lost");
+    let start = prefix.len();
+    let row = prefix.lines().count() - 1;
+    let col = prefix.rsplit('\n').next().unwrap();
+    let utf16 = col.encode_utf16().count();
+    let query = ["query", "draft.watt"];
+    p.put("draft.watt", &draft);
+    let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert_eq!(
+        issue["span"],
+        json!({"start":start,"end":start + 1,"line":row + 1,"column":col.chars().count() + 1})
+    );
+    let fixed = source("$tmp");
+    p.put("draft.watt", &fixed);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    let uri = "untitled:draft.watt";
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":draft}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":fixed}]}}),
+        ],
+    );
+    let diagnostic = &replies[0]["params"]["diagnostics"][0];
+    assert_eq!(
+        diagnostic["range"],
+        json!({"start":{"line":row,"character":utf16},"end":{"line":row,"character":utf16 + 1}})
+    );
+    assert_eq!(replies[1]["params"]["diagnostics"], json!([]));
+    for error in [issue, diagnostic] {
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("$lost"), "{message}");
+        assert!(
+            message.contains(&format!("byte {start}"))
+                || message.contains(&format!("byte offset {start}")),
+            "{message}"
+        );
+    }
+}
