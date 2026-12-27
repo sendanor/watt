@@ -1264,6 +1264,49 @@ fn editor_imports_keep_host_paths_out_of_diagnostics() {
 }
 
 #[test]
+fn editor_diagnostics_keep_utf16_ranges_out_of_source_order() {
+    let p = Project::new("editor-diagnostic-ranges");
+    let uri = "untitled:labels.wat";
+    let mut text = String::from("(module\r\n");
+    let mut expected = Vec::new();
+    for i in 0..32 {
+        let line = format!(" (func $f{i} (; 🐚é ;) (result i32) (local $v{i} i32) i32.const 5 i32.const 0 i32.add)");
+        // The instruction warning is emitted before the unused local.
+        for (code, token) in [
+            ("REDUNDANT_ADD_ZERO", "i32.const 0 i32.add".to_string()),
+            ("UNUSED_LOCAL", format!("$v{i}")),
+        ] {
+            let start = line[..line.find(&token).unwrap()].encode_utf16().count();
+            let end = start + token.encode_utf16().count();
+            expected.push((
+                code,
+                json!({
+                    "start":{"line":i+1, "character":start},
+                    "end":{"line":i+1, "character":end}
+                }),
+            ));
+        }
+        text.push_str(&line);
+        text.push_str(["\n", "\r\n", "\r"][i % 3]);
+    }
+    text.push(')');
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":text,"version":1}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"(module)"}]}}),
+        ],
+    );
+    let diagnostics = replies[0]["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), expected.len());
+    for (diagnostic, (code, range)) in diagnostics.iter().zip(expected) {
+        assert_eq!(diagnostic["code"], code);
+        assert_eq!(diagnostic["range"], range);
+    }
+    assert_eq!(replies[1]["params"]["diagnostics"], json!([]));
+}
+
+#[test]
 fn editor_uses_unsaved_text_and_utf16_locations() {
     let p = Project::new("editor");
     p.put("a.watt", MAIN);
@@ -2178,6 +2221,38 @@ fn duplicates_link_only_selected_pure_source_dependencies() {
         p.put("lib.watt", &changed);
         assert_eq!(report(both), json!([]), "{changed}");
     }
+}
+
+#[test]
+fn standalone_suite_names_use_editor_columns_before_analysis() {
+    let p = Project::new("suite-name-location");
+    let prefix = "(; 🐧 ;) (test-suite ";
+    let suite = |name, target| format!("(interface $Api)\r\n{prefix}{name} (target {target}))");
+    let uri = "untitled:api.watt";
+    let results = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":0}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":suite("$\"\\ff\"", "$Api"),"version":1}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":suite("$T", "$api")}]}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":suite("$T", "$\"A\\70i\"")}]}}),
+            json!({"method":"shutdown","id":1}),
+            json!({"method":"exit"}),
+        ],
+    );
+    let start = prefix.encode_utf16().count();
+    for (response, column) in [(1, start), (2, start + "$T ".len())] {
+        let diagnostic = &results[response]["params"]["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE");
+        assert_eq!(
+            diagnostic["range"],
+            json!({
+                "start":{"line":1, "character":column},
+                "end":{"line":1, "character":column + 1}
+            })
+        );
+    }
+    assert_eq!(results[3]["params"]["diagnostics"], json!([]));
 }
 
 #[test]

@@ -1541,3 +1541,46 @@ fn validate_library_case_identities_without_exporting_its_tests() {
         assert_eq!(p.read("cases.json"), report);
     }
 }
+
+#[test]
+fn standalone_suites_require_valid_interface_and_suite_identifiers() {
+    let p = Project::new("suite-declaration-ids");
+    for (command, declaration, case) in [
+        ("test", "test-suite", "(test $square (args 3) (expect 9))"),
+        (
+            "bench",
+            "benchmark-suite",
+            r#"(benchmark $square "small" (args 3) (expect 9))"#,
+        ),
+    ] {
+        let suite = |api: &str, name: &str, target: &str| {
+            format!(
+                "(interface {api} (func $square (param i32) (result i32)))\n\
+                 ({declaration} {name} (target {target}) {case})"
+            )
+        };
+        let emit = [command, "suite.watt", "--emit-wasm", "-o", "cases.wasm"];
+        p.put("suite.watt", &suite("$Math", "$Checks", "$Math"));
+        p.cli(&emit, 0);
+        let saved = p.read("cases.wasm");
+
+        // A decoded NUL is a character. An empty identifier has none.
+        for valid in [
+            suite("$Math", r#"$"Ch\65cks""#, r#"$"\4dath""#),
+            suite(r#"$"\00""#, r#"$"Jäät""#, r#"$"\00""#),
+        ] {
+            p.put("suite.watt", &valid);
+            p.cli(&["check", "suite.watt"], 0);
+            p.cli(&emit, 0);
+            assert_eq!(p.read("cases.wasm"), saved);
+        }
+        for bad in ["$", r#"$"""#, r#"$"\ff""#] {
+            for source in [suite("$Math", bad, "$Math"), suite(bad, "$Checks", bad)] {
+                p.put("suite.watt", &source);
+                p.cli(&["check", "suite.watt"], 2);
+                p.cli(&emit, 2);
+                assert_eq!(p.read("cases.wasm"), saved, "{source}");
+            }
+        }
+    }
+}

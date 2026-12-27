@@ -3733,3 +3733,81 @@ fn inline_tests_and_benchmarks_must_precede_instructions() {
         }
     }
 }
+
+#[test]
+fn suite_identifiers_locate_the_invalid_name_or_target() {
+    let p = Project::new("suite-name-location");
+    let good = ";; 🌍\r\n(interface $Api)\r\n(test-suite $Run (target $\"A\\70i\"))";
+    p.put("api.watt", good);
+    p.cli(&["check", "api.watt"], 0);
+    for (from, to, at) in [
+        ("$Api", "$", "$"),
+        ("$Run", "$\"\"", "$\"\""),
+        ("$Run", "$\"\\ff\"", "$\"\\ff\""),
+        ("$\"A\\70i\"", "$api", "(target"),
+        ("$\"A\\70i\"", "$", "(target"),
+    ] {
+        let text = good.replace(from, to);
+        let before = &text[..text.find(at).unwrap()];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+        p.put("api.watt", &text);
+        for command in ["check", "query", "review"] {
+            let error = p.cli(&[command, "api.watt"], 2);
+            assert!(error.contains(&format!("{line}:{column}:")), "{error}");
+        }
+    }
+}
+
+#[test]
+fn unknown_suite_members_cannot_add_a_verdict_line() {
+    let p = Project::new("suite-member-lines");
+    let source = "(interface $Api (func $read (result i32)))\r\n\
+                  (test-suite $Checks (target $Api)\r\n  (test $read (args) (expect 7)))";
+    let emit = ["test", "checks.watt", "--emit-wasm", "-o", "suite.wasm"];
+    p.put("checks.watt", source);
+    p.cli(&emit, 0);
+    let saved = p.read("suite.wasm");
+    for (name, shown) in [
+        ("$other", "other"),
+        (
+            r#"$"other\0aPASS forged (1)\0d\u{2028}Å""#,
+            r"other\nPASS forged (1)\r\u{2028}Å",
+        ),
+    ] {
+        p.put(
+            "checks.watt",
+            &source.replace("test $read", &format!("test {name}")),
+        );
+        for args in [&["check", "checks.watt"][..], &emit[..]] {
+            let error = p.cli(args, 2);
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!("error: 3:3: unknown interface member {shown}")
+            );
+            assert!(
+                !error.lines().any(|line| line.starts_with("PASS ")),
+                "{error}"
+            );
+        }
+        assert_eq!(p.read("suite.wasm"), saved);
+
+        // A successful binding followed by an invalid expectation
+        // includes the decoded name in a different error context.
+        let bound = source.replace("$read", name);
+        p.put("checks.watt", &bound);
+        p.cli(&["check", "checks.watt"], 0);
+        p.put("checks.watt", &bound.replace("expect 7", "expect 7.5"));
+        let error = p.cli(&emit, 2);
+        assert!(
+            error.contains(&format!("invalid standalone test for ${shown}:")),
+            "{error}"
+        );
+        assert!(error.contains("invalid expectation"), "{error}");
+        assert!(
+            !error.lines().any(|line| line.starts_with("PASS ")),
+            "{error}"
+        );
+        assert_eq!(p.read("suite.wasm"), saved);
+    }
+}

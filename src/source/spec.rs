@@ -1,9 +1,6 @@
 //! Shared parsing of standalone suites and source acceptance policies.
-use super::{
-    contract, expand::Located, identifier_key, lex, same_identifier, Form, Positions, Span,
-    TokenKind,
-};
-use crate::suite::Case;
+use super::{contract, expand::Located, identifier_key, lex, Form, Positions, Span, TokenKind};
+use crate::{output::single_line, suite::Case};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use wasmparser::{FuncType, Parser, Payload};
@@ -113,12 +110,18 @@ pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
             && !suite.identifier().is_empty(),
         "invalid test-suite declaration"
     );
+    // Both names disappear during extraction. Validate them even when
+    // the interface and target use the very same spelling.
+    let invalid_name = |name| interface_error(text, name, "expected a nonempty UTF-8 identifier");
+    let key = identifier_key(interface.identifier())
+        .with_context(|| invalid_name(&interface.children[1]))?;
+    identifier_key(suite.identifier()).with_context(|| invalid_name(&suite.children[1]))?;
     let target = suite.children.get(2).context("missing suite target")?;
     ensure!(
         target.head() == "target"
             && target.children.len() == 2
-            && same_identifier(target.identifier(), interface.identifier()),
-        "unresolved suite interface"
+            && identifier_key(target.identifier()).is_some_and(|name| name == key),
+        interface_error(text, target, "unresolved suite interface")
     );
     Ok([interface, suite])
 }
@@ -165,7 +168,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         let (name, ty) = functions.get_key_value(target.as_ref()).ok_or_else(|| {
             super::expand::Located(
                 span.start,
-                format!("{span}: unknown interface member {target}"),
+                format!("{span}: unknown interface member {}", single_line(&target)),
             )
         })?;
         let ordinal = counts.entry(name).or_insert(0);
@@ -174,7 +177,10 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
             .inline_from(0, span, 2, Span::clone)
             .and_then(|test| Case::new(name, *ordinal, ty, test))
             .with_context(|| {
-                super::expand::Located(start, format!("invalid standalone test for ${name}"))
+                super::expand::Located(
+                    start,
+                    format!("invalid standalone test for ${}", single_line(name)),
+                )
             })?;
         case.file = Some(file.to_owned());
         tests.push(case);

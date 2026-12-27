@@ -217,6 +217,7 @@ function checkBinaryBenchmarkRoot() {
   run(["bench", "square.watt", "--emit-wasm", "-o", "cases.wasm"])
   run(["disk", "create", "binary.disk", "watt.wasm", "square.wasm", "cases.wasm"])
   run(["disk", "put", "binary.disk", "src/square.watt", "square.watt"])
+  run(["disk", "put", "binary.disk", "other/keep", "square.watt"])
   const before = readFileSync(join(work, "binary.disk"))
   const args = ["run", "--shell", "--disk", "binary.disk", "watt.wasm", "--",
     "bench", "cases.wasm", "--target", "square.wasm", "--iterations", "7", "--samples", "1", "--json"]
@@ -226,7 +227,14 @@ function checkBinaryBenchmarkRoot() {
   assert.deepEqual(scoped.runtime.map(row => row.result), [1764, 1849])
   assert.equal(scoped.harness_sha256, plain.harness_sha256)
   assert.equal(scoped.target_sha256, plain.target_sha256)
-  assert.equal(run([...args, "--root", "missing"], {}, /directory not found/i).length, 0)
+  const missing = run([...args, "--root", "missing"], {}, /^error: directory not found$/m)
+  assert.equal(missing.length, 0)
+  const binaryShell = args.slice(0, args.indexOf("bench"))
+  for (const [verb, label] of [["bench", "benchmark"], ["profile", "profile"]]) {
+    const outside = run([...binaryShell, verb, "src/square.watt", "--root", "other"], {},
+      new RegExp(`^error: source outside ${label} root$`, "m"))
+    assert.equal(outside.length, 0)
+  }
   assert.deepEqual(readFileSync(join(work, "binary.disk")), before)
 }
 
