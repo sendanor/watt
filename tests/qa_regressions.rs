@@ -203,6 +203,10 @@ fn missing_output_paths_never_consume_the_next_flag() {
         include_str!("../examples/measure/square.watt"),
     );
     p.put(
+        "identity.watt",
+        include_str!("../examples/proof/inline.watt"),
+    );
+    p.put(
         "probe.wat",
         r#"(module (func (export "main") (result i32) i32.const 45)
                    (func (export "--json") (result i32) i32.const 83))"#,
@@ -226,6 +230,9 @@ fn missing_output_paths_never_consume_the_next_flag() {
     for line in [
         "build square.watt -o --no-cache",
         "build square.watt -o --json",
+        "prove identity.watt -o --json --report kept.json",
+        "verify identity.watt --report --json",
+        "build identity.watt --require-verified -o kept.wasm --report --json",
         "test square.watt --emit-wasm -o --coverage",
         "test square.watt --report --coverage",
         "test square.watt --emit-wasm -o kept.wasm --report --no-cache",
@@ -255,6 +262,8 @@ fn missing_output_paths_never_consume_the_next_flag() {
     // An explicit relative path selects the file. --invoke takes the literal export name.
     cli("build square.watt -o ./--no-cache", 0);
     assert_eq!(p.read("--no-cache"), p.read("impl.wasm"));
+    cli("prove identity.watt -o ./--json", 0);
+    cli("verify identity.watt --certificate ./--json", 0);
     cli("bench square.watt --emit-wasm -o expected.wasm", 0);
     cli("bench square.watt --emit-wasm -o ./--json", 0);
     assert_eq!(p.read("--json"), p.read("expected.wasm"));
