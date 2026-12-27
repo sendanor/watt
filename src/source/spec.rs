@@ -83,6 +83,27 @@ fn interface_error(text: &str, member: &Form<'_>, message: &str) -> Located {
     Located(span.start, format!("{span}: {message}"))
 }
 
+fn interface_signature<'a>(
+    text: &str,
+    member: &Form<'_>,
+    fields: impl IntoIterator<Item = &'a Form<'a>>,
+) -> Result<FuncType> {
+    let ty = signature(fields)
+        .with_context(|| interface_error(text, member, "invalid interface signature"))?;
+    // Decoding a type does not check the compiler profile. An unused
+    // member may disappear before the harness itself is validated.
+    if let Some((operand, unsupported)) = super::unsupported_signature_operand(&ty) {
+        let start = super::header_type_location(member, &["param", "result"], operand)
+            .unwrap_or(member.start);
+        let span = Span::at(text, start, 1);
+        bail!(Located(
+            start,
+            format!("{span}: interface signatures require numeric types, found {unsupported}")
+        ));
+    }
+    Ok(ty)
+}
+
 pub struct External {
     pub rules: contract::Rules,
     pub tests: Vec<Case>,
@@ -148,7 +169,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         let fields = func.children[2..]
             .iter()
             .filter(|item| !contract::annotation(item.head()));
-        let ty = signature(fields).with_context(|| located("invalid interface signature"))?;
+        let ty = interface_signature(text, func, fields)?;
         ensure!(
             functions.insert(name.into_owned(), ty).is_none(),
             located("duplicate interface function")
@@ -335,8 +356,7 @@ fn benchmark_cases(
         ensure!(func.head() == "func", located("expected named function"));
         let name = identifier_key(func.identifier())
             .with_context(|| located("expected named function"))?;
-        let ty = signature(&func.children[2..])
-            .with_context(|| located("invalid interface signature"))?;
+        let ty = interface_signature(text, func, &func.children[2..])?;
         ensure!(
             types.insert(name, ty).is_none(),
             located("duplicate benchmark target")

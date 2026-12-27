@@ -39,8 +39,20 @@ try {
 `
   write("case.watt", suite)
   write("bad.watt", suite.replace("expect 7", "expect 7.5"))
-  write("entry.watt", '(module (func (export "read") (param i32) (result i32) local.get 0))')
+  write("entry.watt", '(module (func (export "read") (param i32) (result i32) local.get 0)' +
+    ' (func (export "read 7") (result i32) i32.const 42)' +
+    ' (func (export "fail") (result i32) unreachable))')
   run(["build", "entry.watt", "-o", "out.wasm"])
+  write("wide.watt", '(module (func (export "main") (result i64) i64.const 4294967297))')
+  run(["build", "wide.watt", "-o", "wide.wasm"])
+  write("bound.wat", '(module (import "target" "read" (func $read (param i32) (result i32)))' +
+    ' (func (export "test_read") (result i32) i32.const 1 call $read))')
+  write("mismatch.wat", '(module (import "target" "read" (global i32))' +
+    ' (func (export "test_read") (result i32) global.get 0))')
+  write("parameter.wat", '(module (func (export "test_param") (param i32) (result i32) local.get 0))')
+  write("global.wat", '(module (global (export "test_number") i32 (i32.const 1)))')
+  const prebuilt = ["bound", "mismatch", "parameter", "global"]
+  for (const name of prebuilt) run(["build", name + ".wat", "-o", name + ".wasm"])
   write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
   write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
@@ -52,9 +64,10 @@ try {
       .replace('(test $read $sample', '(benchmark $read "sample"')],
   ]
   for (const [file, text] of invalidNames) write(file, text)
-  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "decl.watt", "use.watt", "wrong.watt",
+  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "wide.watt", "wide.wasm", "decl.watt", "use.watt", "wrong.watt",
     "nul.watt", ...invalidNames.map(([file]) => file)])
   mkdirSync(join(work, "src"))
+  for (const file of prebuilt.map(name => name + ".wasm")) run(["disk", "put", "qa.disk", file, file])
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
     write("src/" + file, read(file))
     run(["disk", "put", "qa.disk", "src/" + file, file])
@@ -122,6 +135,44 @@ try {
     run(["disk", "put", "qa.disk", file, file])
   }
   const before = read("qa.disk")
+  const replay = "test bound.wasm --target out.wasm\n"
+  assert.match(invoke(shell, 0, replay).stdout.toString(), /^PASS test_read\b/)
+  for (const [command, reason] of [
+    ["test bound.wasm --target wide.wasm", /missing binding target\.read/],
+    ["test --disk /home mismatch.wasm --target out.wasm", /incompatible binding target\.read/],
+    ["test global.wasm --target out.wasm", /failed to find function export `test_number`/],
+    ["test parameter.wasm --target out.wasm", /failed to convert function `test_param` to given type/],
+  ]) {
+    const error = run([...shell, "--", ...command.split(" ")], 2)
+    assert.match(error, reason)
+    assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
+    assert.deepEqual(read("qa.disk"), before)
+  }
+  const wide = ["wide.watt", "wide.wasm", "--disk /home wide.wasm"]
+    .map(file => "run " + file + "\nrun " + file + " --invoke main\n").join("")
+  assert.equal(invoke(shell, 0, wide).stdout.toString(), "4294967297\n".repeat(6))
+  assert.deepEqual(read("qa.disk"), before)
+  // The trusted shell keeps one quoted export distinct from a name and
+  // a number. Only the body of fail should produce a Wasm trap here.
+  const calls = 'run --invoke "read 7" out.wasm\nrun --disk /home out.wasm read 7\n'
+  assert.equal(invoke(shell, 0, calls).stdout.toString(), "42\n7\n")
+  for (const [args, reason] of [
+    [["src/entry.watt", "--invoke", "read 9"], /function not exported/],
+    [["out.wasm"], /function not exported/],
+    [["--disk", "/home", "out.wasm"], /function not exported/],
+    [["out.wasm", "read"], /wrong argument count/],
+    [["--disk", "/home", "out.wasm", "read", "7 8"], /invalid digit/],
+  ]) {
+    const error = run([...shell, "--", "run", ...args], 2)
+    assert.match(error, reason)
+    assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
+    assert.deepEqual(read("qa.disk"), before)
+  }
+  const trap = run([...shell, "--", "run", "out.wasm", "fail"], 2)
+  assert.match(trap, /command trapped/)
+  assert.match(trap, /unreachable/)
+  assert.deepEqual(read("qa.disk"), before)
+
   const checks = declarationCases.map(([file]) => "query " + file + "\n").join("")
   const responses = invoke(shell, 0, "check bindings.watt\ncheck empty.watt\n" + checks)
     .stdout.toString().trim().split("\n").map(line => JSON.parse(line))

@@ -229,8 +229,24 @@ fn document_symbols(src: &str, symbols: &[Symbol]) -> Value {
     )
 }
 
+fn document_tree(text: &str) -> Result<Tree<'_>> {
+    Tree::parse(text).map_err(|error| {
+        let Some(open) = error.downcast_ref::<crate::source::Unclosed>() else {
+            return error;
+        };
+        // WATTLE reports an unfinished document at the initial cursor with
+        // a short message. A later opener needs its own range, even if the
+        // tree was incomplete and could not produce a snapshot.
+        if open.0.start == 0 {
+            error.context("unclosed parenthesis")
+        } else {
+            anyhow::Error::new(expand::Located(open.0.start, open.to_string()))
+        }
+    })
+}
+
 fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
-    let checked = Tree::parse(text).and_then(|tree| {
+    let checked = document_tree(text).and_then(|tree| {
         tree.analyze(uri)
             .map(|view| check_snapshot(uri, &tree, view, documents))
     });
@@ -346,7 +362,7 @@ impl Editor {
             }
             _ => {
                 let (_, text) = self.documents.get(uri).context("document not open")?;
-                let tree = Tree::parse(text)?;
+                let tree = document_tree(text)?;
                 let view = tree.analyze(uri)?;
                 match method {
                     "textDocument/documentSymbol" => document_symbols(text, &view.symbols),

@@ -297,7 +297,7 @@ Feed each event in order to `capture(event, due)` on a dedicated driver instance
 
 The [WATT measurement module](measure.watt) exports `pprof` for hosts that already have instruction counters and sampled stacks. Both shells pass captured stacks alongside counters and supply an empty list when no sample was recorded.
 
-Instantiate a fresh module for each profile. The host owns the input buffer starting at offset 0. Call `pprof(input_bytes, site_count, function_count, stack_count)` with four unsigned 32-bit arguments. On success, read the returned number of bytes at offset 2,097,152. Discard the instance and any partial output on a trap. The encoder has no imports and does not run the program.
+Create a fresh encoder instance for each profile. The host can reuse the compiled measurement module while giving the encoder its own memory and fuel budget. The host owns the input buffer starting at offset 0. Call `pprof(input_bytes, site_count, function_count, stack_count)` with four unsigned 32-bit arguments. On success, read the returned number of bytes at offset 2,097,152. Discard the instance and any partial output on a trap. The encoder has no imports and does not run the program.
 
 Write the following regions in order using little-endian integers. All lengths are byte counts unless noted.
 

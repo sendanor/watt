@@ -326,14 +326,10 @@ impl<'a> Tree<'a> {
     }
 
     fn function_declarations(&self) -> impl Iterator<Item = (&Form<'a>, &Form<'a>)> {
-        self.root.children.iter().filter_map(|top| {
-            let function = top.function_body().or_else(|| {
-                top.children.get(3).filter(|child| {
-                    child.head() == "func" && matches!(top.head(), "import" | "import-source")
-                })
-            })?;
-            Some((top, function))
-        })
+        self.root
+            .children
+            .iter()
+            .filter_map(|top| Some((top, top.declared_function()?)))
     }
 
     fn analyze(&self, file: &str) -> Result<Snapshot> {

@@ -199,18 +199,19 @@ impl Workload {
         store.limiter(|limits| limits);
         // Both drivers use the same grants. Capture them once so the
         // comparison metadata always describes the actual run.
-        let setup_fuel = host::allowance("WATT_BENCH_SETUP_FUEL", 1_000_000)?;
-        let fuel_per_case = host::allowance("WATT_BENCH_FUEL", 500_000_000)?;
-        store.set_fuel(setup_fuel)?;
+        let setup = host::FuelBudget::read("WATT_BENCH_SETUP_FUEL", 1_000_000)?;
+        let per_case = host::FuelBudget::read("WATT_BENCH_FUEL", 500_000_000)?;
+        store.set_fuel(setup.limit)?;
         let driver = if guest {
-            Some(guest::driver(&mut store, self)?)
+            Some(guest::driver(&mut store, self).map_err(setup.on_error())?)
         } else {
             None
         };
         let mut passed = true;
         let start = Instant::now();
-        let instance = Instance::new(&mut store, &target, &[])?;
+        let instance = Instance::new(&mut store, &target, &[]);
         let instantiate = start.elapsed().as_nanos() as u64;
+        let instance = instance.map_err(setup.on_error())?;
         let mut bindings = vec![];
         for c in &self.cases {
             bindings.push(
@@ -219,43 +220,31 @@ impl Workload {
                     .context("missing benchmark export")?,
             );
         }
-        let runner = Instance::new(&mut store, &wrapper, &bindings)?;
+        let runner = Instance::new(&mut store, &wrapper, &bindings).map_err(setup.on_error())?;
         let mut runtime = vec![];
         for case in &self.cases {
             let func =
                 runner.get_typed_func::<i32, i32>(&mut store, &format!("bench_{}", case.name))?;
-            store.set_fuel(fuel_per_case)?;
-            let result = func.call(&mut store, case.input)?;
+            store.set_fuel(per_case.limit)?;
+            let result = func
+                .call(&mut store, case.input)
+                .map_err(per_case.on_error())?;
             ensure!(
                 case.expected.is_none_or(|v| v == result),
                 "{}: expected {:?}, got {result}",
                 single_line(&case.name),
                 case.expected
             );
-            if let Some(driver) = driver {
-                let (timing, ok) =
-                    guest::sample(&mut store, driver, func, self, case, result, limit)?;
-                runtime.push(timing);
-                passed &= ok;
-                continue;
+            // Translate errors once per series, outside the timed loop.
+            let (timing, ok) = if let Some(driver) = driver {
+                guest::sample(&mut store, driver, func, self, case, result, limit)
+            } else {
+                self.native_sample(&mut store, func, case, result)
+                    .map(|timing| (timing, true))
             }
-            let arguments = inputs(case, self);
-            for i in 0..32 {
-                func.call(&mut store, arguments[i % arguments.len()])?;
-            }
-            let mut checksum = 0i64;
-            let mut times = vec![];
-            for _ in 0..self.samples {
-                let clock = Instant::now();
-                for &arg in &arguments {
-                    let value = func.call(&mut store, std::hint::black_box(arg))?;
-                    checksum = checksum
-                        .wrapping_mul(31)
-                        .wrapping_add(i64::from(std::hint::black_box(value)));
-                }
-                times.push(clock.elapsed().as_nanos().max(1) as f64 / f64::from(self.iterations));
-            }
-            runtime.push(Timing::new(case.name.clone(), result, checksum, times));
+            .map_err(per_case.on_error())?;
+            runtime.push(timing);
+            passed &= ok;
         }
         let mut report = Report {
             target_sha256: sha(bytes),
@@ -263,7 +252,7 @@ impl Workload {
             workload_sha256: sha(&serde_json::to_vec(self)?),
             workload: self.clone(),
             max_ns: limit,
-            environment: environment(setup_fuel, fuel_per_case),
+            environment: environment(setup.limit, per_case.limit),
             build: json!({"source_build_ns":build_ns,"cold_compile_ns":compile,"instantiate_ns":instantiate,"wasm_bytes":bytes.len()}),
             runtime,
             unavailable: vec!["allocations_per_op".into(), "allocated_bytes_per_op".into()],
@@ -278,6 +267,32 @@ impl Workload {
             report.evaluate();
         }
         Ok(report)
+    }
+
+    fn native_sample(
+        &self,
+        store: &mut wasmtime::Store<wasmtime::StoreLimits>,
+        func: wasmtime::TypedFunc<i32, i32>,
+        case: &Case,
+        result: i32,
+    ) -> Result<Timing> {
+        let arguments = inputs(case, self);
+        for i in 0..32 {
+            func.call(&mut *store, arguments[i % arguments.len()])?;
+        }
+        let mut checksum = 0i64;
+        let mut times = vec![];
+        for _ in 0..self.samples {
+            let clock = Instant::now();
+            for &arg in &arguments {
+                let value = func.call(&mut *store, std::hint::black_box(arg))?;
+                checksum = checksum
+                    .wrapping_mul(31)
+                    .wrapping_add(i64::from(std::hint::black_box(value)));
+            }
+            times.push(clock.elapsed().as_nanos().max(1) as f64 / f64::from(self.iterations));
+        }
+        Ok(Timing::new(case.name.clone(), result, checksum, times))
     }
 }
 

@@ -23,7 +23,7 @@ Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two pa
 
 A revision keeps the existing 2,000,000-byte encoded quota across [D1 rows](https://developers.cloudflare.com/d1/platform/limits/). Sources, directories, artifacts and private tools share this space. JSON escaping, owner ID and revision metadata count toward the total. There is no separate file or directory count quota. A failed save keeps the previous revision. Browser imports and source writes through the editor or MCP accept requests up to 2,000,000 bytes. Other requests have a 400,000-byte limit. Compiler and execution budgets still apply independently. Use relative paths or paths under `/home`. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
-Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Tests can import the target module. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
+Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and an 8 MiB limit per guest memory. Test suites can import functions from `target`. The target's memory, globals and tables remain private to it. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
 
 ## The shared WATT CLI
 
@@ -42,6 +42,8 @@ cat report.json
 ```
 
 Expect 81, two passing tests on both runs and a final program result of 144. The named artifacts survive a reload. Click a Wasm or JSON file in Explorer to download it. Use `rm FILE` and confirm to remove it. Compiled artifacts count toward disk quotas, including their base64 storage overhead. The default `build FILE` output is `out.wasm`. Rebuilding replaces that artifact. Short forms `run FILE.watt`, `test FILE.watt` and `check FILE.watt` leave no build files behind.
+
+Quote an export name that contains spaces. For example, `run app.wasm --invoke "price 7"` calls the export named `price 7` with no arguments. The command `run app.wasm --invoke price 7` passes the number 7 to `price`. Quoting also preserves spaces within a single argument.
 
 Try `test main.watt --coverage`. The [coverage summary](../bootstrap/compatibility.md#line-coverage) lists untested lines in the implementation. A saved suite works with a source target, for example `test tests.wasm --target main.watt --coverage`. Each pass runs in isolated interpreter instances. The instrumented copy stays in memory.
 
@@ -233,6 +235,10 @@ Set the Sites runtime secret `WATT_SETTINGS_KEY` to 32 random bytes encoded as 6
 Copyright 2026 Sendanor <info@sendanor.fi>. The Studio code in this directory uses [FSL-1.1-MIT](LICENSE.md). Under its [terms](https://fsl.software/), each version is also licensed under MIT on the second anniversary of its first availability. The change applies to new Studio versions. Earlier MIT releases retain their terms.
 
 The bundled WATT compiler, command sources, starter programs and library entries retain their [MIT license](../LICENSE). Third-party dependencies retain their respective licenses. The public deployment serves [Studio terms](https://studio.wattlang.site/STUDIO-LICENSE.txt) and [library terms](https://studio.wattlang.site/LICENSE.txt) separately.
+
+## Interpreter inputs
+
+The Worker calls the bundled interpreter's `execute(moduleBytes, suiteBytes, mode)` with three i32 values. The shared input buffer holds the module and optional suite followed by a payload. Mode 0 retains the whitespace-delimited MCP call or ordinary suite execution. Mode 1 supplies the coverage module. Mode 2 carries the trusted shell's scalar argument vector as UTF-8 words separated by NUL, starting with the export name. The shell excludes embedded NUL. The Worker supplies `main` only when the vector is empty. Stage the Worker and interpreter together.
 
 ## Test suite budget
 

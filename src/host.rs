@@ -20,6 +20,7 @@ pub(crate) mod expression;
 pub(crate) mod type_query;
 use cache::load;
 mod loader;
+pub(crate) use loader::Rejection;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -95,15 +96,18 @@ pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
 
 // Keep user exports and individual suite cases independent from compiler,
 // editor and profiling budgets even when they share the same engine.
-fn pure_store(engine: &Engine, key: &str) -> Result<Store<StoreLimits>> {
-    let (store, _) = pure_store_with_fuel(engine, key)?;
-    Ok(store)
+fn pure_store(engine: &Engine, key: &'static str) -> Result<(Store<StoreLimits>, FuelBudget)> {
+    store_with_fuel(engine, key, 1_000_000)
 }
 
-fn pure_store_with_fuel(engine: &Engine, key: &str) -> Result<(Store<StoreLimits>, u64)> {
+pub(crate) fn store_with_fuel(
+    engine: &Engine,
+    key: &'static str,
+    default: u64,
+) -> Result<(Store<StoreLimits>, FuelBudget)> {
     let mut store = store(engine)?;
-    let fuel = allowance(key, 1_000_000)?;
-    store.set_fuel(fuel)?;
+    let fuel = FuelBudget::read(key, default)?;
+    store.set_fuel(fuel.limit)?;
     Ok((store, fuel))
 }
 
@@ -119,27 +123,30 @@ pub(crate) fn entry_point(
     instance
         .get_func(&mut *store, name)
         .with_context(|| {
-            format!(
+            Rejection(format!(
                 "failed to find function export `{}`",
                 crate::output::single_line(name)
-            )
+            ))
         })?
         .typed::<(), i32>(&*store)
         .with_context(|| {
-            format!(
+            Rejection(format!(
                 "failed to convert function `{}` to given type",
                 crate::output::single_line(name)
-            )
+            ))
         })
 }
 
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let engine = engine()?;
     let module = load(&engine, bytes)?;
-    let mut store = pure_store(&engine, "WATT_RUN_FUEL")?;
-    let instance = Instance::new(&mut store, &module, &[])?;
+    let (mut store, fuel) = pure_store(&engine, "WATT_RUN_FUEL")?;
+    let instance = Instance::new(&mut store, &module, &[]).map_err(fuel.on_error())?;
     let function = entry_point(&instance, &mut store, name)?;
-    function.call(&mut store, ()).context("execution failed")
+    function
+        .call(&mut store, ())
+        .context("execution failed")
+        .map_err(fuel.on_error())
 }
 
 pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
@@ -246,10 +253,10 @@ pub fn measure(
             if let Some(case) = cases.iter().find(|case| case.export == name) {
                 // The portable suite returns a boolean. Reproduce the actual
                 // value in a fresh pure instance, outside coverage accounting.
-                let (mut store, fuel) = pure_store_with_fuel(&engine, TEST_FUEL_SETTING)?;
+                let (mut store, fuel) = pure_store(&engine, TEST_FUEL_SETTING)?;
                 let failure = Instance::new(&mut store, &target, &[])
                     .and_then(|instance| case.failure(&mut store, instance))
-                    .map_err(|error| test_fuel_error(error, fuel, name))?;
+                    .map_err(|error| fuel.diagnose(error, Some(name)))?;
                 run.failures.push(failure);
             }
         }
@@ -262,15 +269,7 @@ pub fn measure(
     Ok(run)
 }
 
-fn execute_cases(
-    engine: &Engine,
-    suite: &Module,
-    target: &Module,
-    meta: &Metadata,
-    copy: Option<&Instrumented>,
-    hits: &mut std::collections::BTreeSet<usize>,
-) -> Result<Vec<i32>> {
-    let mut results = vec![];
+fn check_bindings(suite: &Module, target: &Module) -> Result<()> {
     for import in suite.imports() {
         let name = import.name();
         ensure!(
@@ -292,6 +291,26 @@ fn execute_cases(
         }
     }
 
+    Ok(())
+}
+
+fn execute_cases(
+    engine: &Engine,
+    suite: &Module,
+    target: &Module,
+    meta: &Metadata,
+    copy: Option<&Instrumented>,
+    hits: &mut std::collections::BTreeSet<usize>,
+) -> Result<Vec<i32>> {
+    // A mismatch in the submitted pair is a shell input error. If the
+    // instrumented copy alone fails, retain the coverage error context.
+    let bindings = check_bindings(suite, target);
+    if copy.is_some() {
+        bindings?;
+    } else {
+        bindings.map_err(Rejection::input)?;
+    }
+    let mut results = vec![];
     ensure!(suite.exports().len() > 0, "suite has no tests");
     suite::check_count(suite.exports().len())?;
     for export in suite.exports() {
@@ -301,8 +320,8 @@ fn execute_cases(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
-        let (mut store, fuel) = pure_store_with_fuel(engine, TEST_FUEL_SETTING)?;
-        let fuel_error = |error| test_fuel_error(error, fuel, name);
+        let (mut store, fuel) = pure_store(engine, TEST_FUEL_SETTING)?;
+        let fuel_error = |error| fuel.diagnose(error, Some(name));
         let instance = Instance::new(&mut store, target, &[])
             .context("target instantiation failed")
             .map_err(fuel_error)?;
@@ -625,25 +644,60 @@ pub(crate) fn lsp_limits() -> Result<(usize, usize)> {
     Ok((header as usize, body as usize))
 }
 
-fn command_budget(compiler: bool, grant: Option<&ai::Grant>) -> Result<(u64, std::time::Duration)> {
-    let mut fuel = allowance("WATT_COMMAND_FUEL", 500_000_000)?;
+fn command_budget(
+    compiler: bool,
+    grant: Option<&ai::Grant>,
+) -> Result<(FuelBudget, std::time::Duration)> {
+    let mut fuel = FuelBudget::read("WATT_COMMAND_FUEL", 500_000_000)?;
     let mut millis = allowance(
         "WATT_COMMAND_TIMEOUT_MS",
         grant.map_or(30, ai::Grant::seconds) * 1000,
     )?;
     if compiler {
-        fuel = allowance("WATT_COMPILER_FUEL", fuel)?;
+        fuel = FuelBudget::read("WATT_COMPILER_FUEL", fuel.limit)?;
         millis = allowance("WATT_COMPILER_TIMEOUT_MS", millis)?;
     }
     Ok((fuel, std::time::Duration::from_millis(millis)))
 }
 
-// Keep the original grant through nested Wasmtime host calls. Only this
-// typed signal may discard a parent Wasm backtrace.
+// Read the grant once. A nested command or a later phase of the same
+// store may have a different budget, even with the same numeric limit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FuelBudget {
+    pub(crate) limit: u64,
+    setting: &'static str,
+}
+
+impl FuelBudget {
+    pub(crate) fn read(setting: &'static str, default: u64) -> Result<Self> {
+        Ok(Self {
+            setting,
+            limit: allowance(setting, default)?,
+        })
+    }
+
+    fn diagnose(self, error: anyhow::Error, test: Option<&str>) -> anyhow::Error {
+        // Only a typed signal from a nested store can override this grant.
+        if let Some(inner) = error.downcast_ref::<FuelExhausted>() {
+            anyhow::Error::new(inner.clone())
+        } else if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) {
+            anyhow::Error::new(FuelExhausted {
+                budget: self,
+                test: test.map(str::to_owned),
+            })
+        } else {
+            error
+        }
+    }
+
+    pub(crate) fn on_error(self) -> impl Fn(anyhow::Error) -> anyhow::Error + Copy {
+        move |error| self.diagnose(error, None)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FuelExhausted {
-    limit: u64,
-    setting: &'static str,
+    budget: FuelBudget,
     test: Option<String>,
 }
 
@@ -655,24 +709,12 @@ impl std::fmt::Display for FuelExhausted {
         write!(
             f,
             "all fuel consumed by WebAssembly (fuel limit {}, set {} on the host)",
-            self.limit, self.setting
+            self.budget.limit, self.budget.setting
         )
     }
 }
 
 impl std::error::Error for FuelExhausted {}
-
-fn test_fuel_error(error: anyhow::Error, limit: u64, name: &str) -> anyhow::Error {
-    if error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) {
-        anyhow::Error::new(FuelExhausted {
-            limit,
-            setting: TEST_FUEL_SETTING,
-            test: Some(name.into()),
-        })
-    } else {
-        error
-    }
-}
 
 fn execute(
     path: &std::path::Path,
@@ -855,7 +897,7 @@ fn execute_command(
     );
     store.limiter(|state| &mut state.limits);
     // Reassembling the entire compiler needs more fuel than a scalar test.
-    store.set_fuel(fuel)?;
+    store.set_fuel(fuel.limit)?;
     let mut linker = wasmtime::Linker::new(engine);
     if allow_ai {
         linker.func_wrap(ai::ABI, "generate", ai::generate)?;
@@ -867,30 +909,7 @@ fn execute_command(
     }
     // Bound the wall clock by the host allowance, never by guest arguments.
     let _cancel = deadline(&mut store, timeout)?;
-    // Translate the trap at the store that exhausted its own allowance.
-    // The outer shell sees an ordinary diagnostic, so its larger grant
-    // cannot replace the nested compiler's or test's setting or amount.
-    let budget_error = |error: anyhow::Error| {
-        if let Some(inner) = error.downcast_ref::<FuelExhausted>() {
-            anyhow::Error::new(inner.clone())
-        } else if matches!(
-            error.downcast_ref::<wasmtime::Trap>(),
-            Some(wasmtime::Trap::OutOfFuel)
-        ) {
-            let key = if compiler {
-                "WATT_COMPILER_FUEL"
-            } else {
-                "WATT_COMMAND_FUEL"
-            };
-            anyhow::Error::new(FuelExhausted {
-                limit: fuel,
-                setting: key,
-                test: None,
-            })
-        } else {
-            error
-        }
-    };
+    let budget_error = fuel.on_error();
     let instance = linker
         .instantiate(&mut store, &module)
         .map_err(budget_error)?;
@@ -937,11 +956,17 @@ fn execute_command(
     let status = match start.call(&mut store, ()).map_err(budget_error) {
         Ok(()) => 0,
         Err(error) if error.is::<FuelExhausted>() => return Err(error),
-        Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),
-        Err(error) => match error.downcast_ref::<I32Exit>() {
-            Some(code) => u8::try_from(code.0).context("invalid command exit status")?,
-            None => return Err(error.context("command trapped")),
-        },
+        Err(error) => {
+            // A typed lookup may have a lower-level Wasmtime cause. The
+            // rejection carries the user-facing name and expected operation.
+            if let Some(reason) = error.downcast_ref::<Rejection>() {
+                bail!("{reason}");
+            }
+            match error.downcast_ref::<I32Exit>() {
+                Some(code) => u8::try_from(code.0).context("invalid command exit status")?,
+                None => return Err(error.context("command trapped")),
+            }
+        }
     };
     Ok((status, store.into_data().mount))
 }

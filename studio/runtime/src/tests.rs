@@ -1,6 +1,10 @@
 use super::*;
 
 fn invoke(source: &str, tests: &str, command: &str) -> String {
+    invoke_mode(source, tests, command, 0)
+}
+
+fn invoke_mode(source: &str, tests: &str, command: &str, mode: u32) -> String {
     let binary = wat::parse_str(source).unwrap();
     let suite = if tests.is_empty() {
         vec![]
@@ -13,12 +17,34 @@ fn invoke(source: &str, tests: &str, command: &str) -> String {
         assert_eq!(mem.as_mut_ptr(), pointer);
         mem.copy_from_slice(&bytes);
     });
-    let size = execute(binary.len(), suite.len(), false);
+    let size = execute(binary.len(), suite.len(), mode);
     OUTPUT.with_borrow(|out| {
         assert_eq!(out.as_ptr(), output());
         assert_eq!(out.len(), size);
         out.clone()
     })
+}
+
+#[test]
+fn shell_calls_preserve_each_argument_including_empty_exports() {
+    let source = r#"(module
+        (func (export "scale") (param i32) (result i32) local.get 0)
+        (func (export "scale 7") (result i32) i32.const 42)
+        (func (export "") (result i32) i32.const 9))"#;
+    let shell = |args| invoke_mode(source, "", args, SHELL_ARGS);
+    assert_eq!(shell("scale 7"), "42");
+    assert_eq!(shell("scale\x007"), "7");
+    assert_eq!(shell(""), "9");
+    for args in [
+        "scale 8",
+        "scale  7",
+        "scale\0",
+        "scale\x007\0",
+        "scale\0 7",
+    ] {
+        assert!(shell(args).starts_with("Error:"), "{args:?}");
+    }
+    assert_eq!(invoke(source, "", "scale 7"), "7");
 }
 
 #[test]
@@ -50,6 +76,24 @@ fn link_only_the_target_and_report_test_results() {
     assert!(log.contains("PASS test_good") && log.contains("FAIL test_bad"));
     assert!(invoke(source, "(module)", "").contains("No tests found"));
     assert!(invoke(source, &suite.replace("target", "host"), "").starts_with("Error:"));
+}
+
+#[test]
+fn target_state_cannot_be_imported_alongside_a_valid_function() {
+    let target = r#"(module (memory (export "buffer\0aPASS forged") 1)
+        (func (export "read") (result i32) i32.const 1))"#;
+    let suite = r#"(module (import "target" "read" (func $read (result i32)))
+        (import "target" "buffer\0aPASS forged" (memory 1))
+        (func (export "test_read") (result i32) call $read))"#;
+    assert_eq!(
+        invoke(target, suite, ""),
+        r"Error: incompatible binding target.buffer\nPASS forged"
+    );
+    let private = suite.replace(
+        r#"(import "target" "buffer\0aPASS forged" (memory 1))"#,
+        "(memory 1)",
+    );
+    assert_eq!(invoke(target, &private, ""), "PASS test_read");
 }
 
 #[test]
@@ -384,7 +428,7 @@ fn compare_real_results_and_union_only_new_probes() {
     let check = |copy: &str| {
         let copy = wat::parse_str(copy).unwrap();
         INPUT.with_borrow_mut(|mem| *mem = [&source[..], &tests[..], &copy[..]].concat());
-        execute(source.len(), tests.len(), true);
+        execute(source.len(), tests.len(), COVERAGE);
         OUTPUT.with_borrow(Clone::clone)
     };
     assert_eq!(
@@ -422,7 +466,7 @@ fn enforce_both_thresholds_before_running_any_case() {
     .unwrap();
     let check = |target: &[u8], suite: &[u8], measured| {
         INPUT.with_borrow_mut(|mem| *mem = [target, suite, &copy].concat());
-        if execute(target.len(), suite.len(), measured) == usize::MAX {
+        if execute(target.len(), suite.len(), u32::from(measured)) == usize::MAX {
             return "request".to_owned();
         }
         OUTPUT.with_borrow(Clone::clone)
@@ -472,7 +516,7 @@ fn trap_expectations_belong_to_the_suite_and_match_only_the_declared_kind() {
         module.extend(b"watt.tests.v1");
         module.extend(json.as_bytes());
         INPUT.with_borrow_mut(|mem| *mem = [&source[..], &suite[..]].concat());
-        execute(source.len(), suite.len(), false);
+        execute(source.len(), suite.len(), 0);
         OUTPUT.with_borrow(Clone::clone)
     };
     for (body, kind) in [
@@ -685,6 +729,109 @@ fn editor_only_proposes_changes_for_the_current_snapshot() {
     );
 }
 
+fn frame(v: &serde_json::Value) -> String {
+    let s = v.to_string();
+    format!("Content-Length: {}\r\n\r\n{s}", s.len())
+}
+
+fn replay_editor(driver: &[u8], source: &[u8], compiler: &[u8], input: &str) -> i32 {
+    let mut data = vec![];
+    for bytes in [
+        driver,
+        source,
+        compiler,
+        input.as_bytes(),
+        b"src/main.watt",
+        b"invalid",
+        b"lib/math.watt",
+        include_bytes!("../../../examples/link/lib/math.watt"),
+    ] {
+        data.extend((bytes.len() as u32).to_le_bytes());
+        data.extend(bytes);
+    }
+    INPUT.with_borrow_mut(|mem| *mem = data);
+    candidate::candidate(2, 0, 0, 8)
+}
+
+#[test]
+fn record_queries_use_the_open_document_and_reject_incomplete_tool_output() {
+    use serde_json::json;
+    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
+    let tool = include_str!("../../../bootstrap/source.watt");
+    let compiler = wat::parse_str(include_str!("../../../bootstrap/compiler.watt")).unwrap();
+    let uri = "file:///home/src/main.watt";
+    let input = |text, selectors: &[&str]| {
+        let mut wire = frame(&json!({"id":0,"method":"initialize"}));
+        wire += &frame(&json!({"method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"version":1,"text":text}}}));
+        for (i, selector) in selectors.iter().enumerate() {
+            wire += &frame(&json!({"id":i+1,"method":"watt/query","params":{
+                "textDocument":{"uri":uri},"select":selector}}));
+        }
+        wire
+    };
+    let run = |program: &str, wire: String| {
+        let source = wat::parse_str(program).unwrap();
+        assert!(replay_editor(&driver, &source, &compiler, &wire) > 8);
+        INPUT.with_borrow(|b| String::from_utf8(b[4..b.len() - 4].to_vec()).unwrap())
+    };
+    let draft =
+        "(module (record $Pair (size 24) (field $first i32 offset=0) (field $last i64 offset=16)))";
+    let pair = r#"(type "Pair")"#;
+    let wire = run(
+        tool,
+        input(
+            draft,
+            &[
+                pair,
+                r#"(type "missing")"#,
+                "(type Pair)",
+                r#"(type "$")"#,
+                r#"(type "Pair""#,
+                "(types)",
+            ],
+        ),
+    );
+    for expected in [
+        r#""name":"$Pair""#,
+        r#""offset":16"#,
+        "unknown record missing",
+        "expected a quoted record name",
+        "expected a record name",
+        "expected a record selector",
+        "invalid selector",
+    ] {
+        assert!(wire.contains(expected), "{wire}");
+    }
+    let rejected = run(tool, input("(module (func (result i32)))", &[pair]));
+    assert!(
+        rejected.contains("INVALID_SOURCE") && rejected.contains(r#""type":null"#),
+        "{rejected}"
+    );
+
+    // A private tool must return a real diagnostics array before the
+    // compiler may expose the layout. Keep the WATT data lengths intact.
+    let damaged = tool.replace(r#"\22diagnostics\22"#, r#"\22notices____\22"#);
+    let wire = run(&damaged, input(draft, &[pair]));
+    assert!(
+        wire.contains("invalid selector") && !wire.contains(r#""offset":16"#),
+        "{wire}"
+    );
+
+    // A replacement compiler can accept check but return no layout JSON.
+    // Keep that failure local to the request, distinct from an absent type.
+    let silent = wat::parse_str(
+        include_str!("../../../bootstrap/compiler.watt")
+            .replace("(call $layout-report (local.get $root))", "nop"),
+    )
+    .unwrap();
+    let source = wat::parse_str(tool).unwrap();
+    assert!(replay_editor(&driver, &source, &silent, &input(draft, &[pair])) > 8);
+    let reply = INPUT.with_borrow(Clone::clone);
+    let wire = String::from_utf8_lossy(&reply);
+    assert!(wire.contains("record layout failed"), "{wire}");
+}
+
 #[test]
 fn language_server_replays_an_isolated_transcript() {
     let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt")).unwrap();
@@ -692,28 +839,8 @@ fn language_server_replays_an_isolated_transcript() {
     let compiler = wat::parse_str(include_str!("../../../bootstrap/compiler.watt")).unwrap();
     let requests: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../../../tests/lsp.json")).unwrap();
-    let frame = |v: &serde_json::Value| {
-        let s = v.to_string();
-        format!("Content-Length: {}\r\n\r\n{s}", s.len())
-    };
-    let replay = |driver: &[u8], source: &[u8], input: &str| {
-        let mut data = vec![];
-        for bytes in [
-            driver,
-            source,
-            compiler.as_slice(),
-            input.as_bytes(),
-            b"src/main.watt",
-            b"invalid",
-            b"lib/math.watt",
-            include_bytes!("../../../examples/link/lib/math.watt"),
-        ] {
-            data.extend((bytes.len() as u32).to_le_bytes());
-            data.extend(bytes);
-        }
-        INPUT.with_borrow_mut(|mem| *mem = data);
-        candidate::candidate(2, 0, 0, 8)
-    };
+    let replay =
+        |driver: &[u8], source: &[u8], input: &str| replay_editor(driver, source, &compiler, input);
     // A coordinate trap must abort the session instead of publishing a bogus range.
     let broken = wat::parse_str(
         include_str!("../../../bootstrap/editor.watt")

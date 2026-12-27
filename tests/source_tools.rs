@@ -1302,6 +1302,46 @@ fn editor_imports_keep_host_paths_out_of_diagnostics() {
 }
 
 #[test]
+fn incomplete_editor_lists_locate_the_innermost_opening_parenthesis() {
+    let p = Project::new("editor-unclosed");
+    let doc = json!({"uri":"untitled:lists"});
+    let change = |version, text| {
+        json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":doc["uri"],"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let draft = "(module\r\n  (; 🌊 ;) (func $f (nop)";
+    let at = draft.find("(func").unwrap();
+    let wire = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":doc["uri"],"version":1,"text":"("}
+            }}),
+            json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":doc}}),
+            change(2, draft),
+            change(3, &format!("{draft}))")),
+        ],
+    );
+    let first = &wire[0]["params"]["diagnostics"][0];
+    assert_eq!(first["message"], "unclosed parenthesis");
+    assert_eq!(wire[1]["error"]["message"], first["message"]);
+    assert_eq!(first["range"]["start"], json!({"line":0,"character":0}));
+    let nested = &wire[2]["params"]["diagnostics"][0];
+    assert_eq!(
+        nested["range"],
+        json!({
+            "start":{"line":1,"character":11},"end":{"line":1,"character":12}
+        })
+    );
+    let message = format!("2:11: unclosed parenthesis (bytes [{at},{}))", at + 1);
+    assert_eq!(nested["message"], message);
+    p.put("draft.watt", draft);
+    assert!(p.cli(&["check", "draft.watt"], 2).contains(&message));
+    assert_eq!(wire[3]["params"]["diagnostics"], json!([]));
+}
+
+#[test]
 fn editor_diagnostics_keep_utf16_ranges_out_of_source_order() {
     let p = Project::new("editor-diagnostic-ranges");
     let uri = "untitled:labels.wat";
@@ -1461,6 +1501,102 @@ fn checking_an_editor_tree_uses_the_current_expansion_and_original_offsets() {
         assert_eq!(out[3]["result"]["revision"], saved["revision"]);
     }
     assert_eq!(p.read("entry.watt"), good.as_bytes());
+}
+
+#[test]
+fn expanded_untitled_buffers_check_imports_before_compiler_selection() {
+    let p = Project::new("isolated-expansion");
+    let leaf = r#"(module (func (export "value") (result i32) i32.const 5))"#;
+    p.put("leaf.watt", leaf);
+    let header = ";; 🌊\r\n(module\r\n  (macro $k (result i32) (i32.const 7))\r\n";
+    let import = r#"(import-source "leaf.watt" "value" (func $value (result i32)))"#;
+    let body = r#"(func (export "answer") (result i32) (test (args) (expect 7)) ($k)))"#;
+    let entry = format!("{header}{import} {body}");
+    p.put("app.watt", &entry);
+    let saved = parse(&p.cli(&["query", "app.watt"], 0));
+    assert_eq!(saved["diagnostics"], json!([]));
+
+    // The dependency really exists, but an untitled buffer has no workspace.
+    let text = |declaration: &str| format!("{header}{declaration} {body}");
+    let open = |uri: &str, source: &str| {
+        json!({"method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"text":source,"version":1}}})
+    };
+    let results = lsp(
+        &p,
+        vec![
+            open("untitled:plain", &entry),
+            open(
+                "untitled:typed",
+                &text(&format!("(distinct $Price i32) {import}")),
+            ),
+            open("untitled:local", &text("")),
+        ],
+    );
+    for event in &results[..2] {
+        let error = &event["params"]["diagnostics"][0];
+        assert_eq!(error["code"], "INVALID_SOURCE");
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("source imports require a workspace"));
+    }
+    assert_eq!(results[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("leaf.watt"), leaf.as_bytes());
+    assert_eq!(p.read("app.watt"), entry.as_bytes());
+}
+
+#[test]
+fn isolated_imports_select_the_first_written_declaration() {
+    let p = Project::new("isolated-import-position");
+    let entry = include_str!("../examples/link/src/main.watt");
+    let leaf = include_str!("../examples/link/lib/math.watt");
+    p.put("src/main.watt", entry);
+    p.put("lib/math.watt", leaf);
+    let saved = parse(&p.cli(&["query", "src/main.watt"], 0));
+    assert_eq!(saved["diagnostics"], json!([]));
+
+    // Keep an astral character on the import line so source and editor
+    // columns differ. The second import sorts before the first.
+    let prefix = "  (distinct $Price i32) (; 🌐 ;) ";
+    let draft = entry
+        .replace("  (import-source", &format!("{prefix}(import-source"))
+        .replace("../lib/math.watt", "z.watt")
+        .replace(
+            "  (func (export",
+            "  (import-source \"a.watt\" \"other\" (func $other))\n  (func (export",
+        )
+        .replace('\n', "\r\n");
+    let at = draft.find("(import-source").unwrap();
+    let col = prefix.encode_utf16().count();
+    let uri = "untitled:isolated.watt";
+    let fixed = "(module (func (export \"main\") (result i32) i32.const 8))";
+    let out = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":draft,"version":1}}}),
+            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":uri}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":fixed}]}}),
+        ],
+    );
+    assert_eq!(
+        out[0]["params"]["diagnostics"][0]["range"],
+        json!({
+            "start":{"line":1, "character":col}, "end":{"line":1, "character":col + 1}
+        })
+    );
+    let issue = &out[1]["result"]["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert_eq!(issue["message"], "source imports require a workspace");
+    assert_eq!(
+        issue["span"],
+        json!({
+            "start":at, "end":at + 1, "line":2, "column":prefix.chars().count() + 1
+        })
+    );
+    assert_eq!(out[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("src/main.watt"), entry.as_bytes());
+    assert_eq!(p.read("lib/math.watt"), leaf.as_bytes());
 }
 
 #[test]
@@ -2549,8 +2685,8 @@ fn duplicate_exports_point_to_the_second_declaration() {
 #[test]
 fn module_validation_locates_the_start_and_initializer_expressions() {
     let p = Project::new("module-validation-locations");
-    // Match the guest compiler at the opening parenthesis. A valid earlier
-    // initializer must not take the location of a later invalid one.
+    // Select the invalid declaration, type operand or initializer. Earlier
+    // imports and initializers must not take its place.
     for (setup, field, target, from, to) in [
         (
             "(func $boot (param i32))",
@@ -2572,6 +2708,41 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
             "v128",
             "v128 (v128.const i32x4 0 0 0 0)",
             "i32 (i32.const 0)",
+        ),
+        (
+            r#"(import "env" "read" (func $read))"#,
+            r#"(import "state" "size" (global $size externref))"#,
+            "externref",
+            "externref",
+            "i32",
+        ),
+        (
+            r#"(global $count (import "state" "count") i32)"#,
+            r#"(import "state" "next" (global $next (mut v128)))"#,
+            "v128",
+            "v128",
+            "i64",
+        ),
+        (
+            r#"(import "state" "count" (global i32))"#,
+            r#"(global $value (import "state" "value") v128)"#,
+            "v128",
+            "v128",
+            "f64",
+        ),
+        (
+            r#"(import "env" "read" (func $read))"#,
+            r#"(global $value (import "state" "value") (mut externref))"#,
+            "externref",
+            "externref",
+            "f32",
+        ),
+        (
+            r#"(import "state" "count" (global i32))"#,
+            r#"(global $next (export "next") (mut v128) (v128.const i32x4 0 0 0 0))"#,
+            "v128",
+            "v128) (v128.const i32x4 0 0 0 0)",
+            "i32) (i32.const 0)",
         ),
         (
             "(func $f)",
@@ -2786,5 +2957,289 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
                 assert_eq!(p.read("limits.wasm"), prior, "{source}");
             }
         }
+    }
+}
+
+#[test]
+fn rejected_local_types_follow_the_first_member_of_a_binary_run() {
+    let p = Project::new("local-type-sites");
+    let query = ["query", "locals.wat"];
+    let build = ["build", "locals.wat", "--no-cache", "-o", "locals.wasm"];
+    for (before, bad, after) in [
+        ("(local ", "v128", " i64)"),
+        ("(local $first i32) (local i32 i32) (local $v ", "v128", ")"),
+        ("(local i64 f32 ", "externref", " externref)"),
+        ("(local $a f32) (local ", "funcref", ")"),
+    ] {
+        let prefix = format!(
+            "(module\r\n  (import \"env\" \"v128\" (func $prior)) (func (local i32))\r\n  \
+             (func $probe (param i64) (; 🌊 ;) {before}"
+        );
+        let at = prefix.len();
+        let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        let source = format!("{prefix}{bad}{after} nop))\r\n");
+        p.put(
+            "locals.wat",
+            &format!("{prefix}i32{} nop))\r\n", after.replace(bad, "i32")),
+        );
+        assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+        p.cli(&build, 0);
+        let prior = p.read("locals.wasm");
+        p.put("locals.wat", &source);
+        let report = parse(&p.cli(&query, 0));
+        let problem = &report["diagnostics"][0];
+        assert_eq!(problem["code"], "INVALID_SOURCE");
+        assert_eq!(
+            problem["span"],
+            json!({"start":at,"end":at+1,"line":3,"column":column}),
+            "{problem}"
+        );
+        assert!(p.cli(&build, 2).contains(&format!("near byte {at}:")));
+        assert_eq!(p.read("locals.wasm"), prior);
+    }
+}
+
+#[test]
+fn unsupported_signature_types_point_to_the_original_operand() {
+    let p = Project::new("signature-type-sites");
+    // Implicit signatures can be shared. Explicit types can appear after
+    // functions, so the binary type index need not match source order.
+    let repeated = "(func $a (param i32)) (func $b (param i32))";
+    let import = r#"(import "v128" "f" (func $a (param i32)))"#;
+    let query = ["query", "signature.wat"];
+    let build = [
+        "build",
+        "signature.wat",
+        "--no-cache",
+        "-o",
+        "signature.wasm",
+    ];
+    for (before, left, bad, right) in [
+        (
+            "",
+            "(type $t (func (param f32 ",
+            "v128",
+            "))) (func $a (param i32))",
+        ),
+        (repeated, "(type $t (func (result ", "externref", ")))"),
+        (repeated, "(func $c (param $v ", "v128", "))"),
+        (repeated, "(func $c (result ", "externref", ") unreachable)"),
+        // The first user of this synthesized type has no written parameter.
+        ("(func (type 0))", "(func (param ", "v128", "))"),
+        // Only function imports count in the source function index.
+        (
+            r#"(import "m" "n" (global i32)) (func $a (import "env" "f"))"#,
+            "(func $last (param i32 ",
+            "funcref",
+            "))",
+        ),
+        (
+            import,
+            r#"(import "m" "g" (func (param i32 "#,
+            "v128",
+            ")))",
+        ),
+        (
+            import,
+            r#"(func $c (import "m" "g") (result "#,
+            "externref",
+            "))",
+        ),
+    ] {
+        let prefix = format!("(module\r\n  {before}\r\n  (; 🌊 v128 externref ;) {left}");
+        let at = prefix.len();
+        let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        p.put("signature.wat", &format!("{prefix}i32{right})"));
+        assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+        p.cli(&build, 0);
+        let previous = p.read("signature.wasm");
+
+        let source = format!("{prefix}{bad}{right})");
+        p.put("signature.wat", &source);
+        let report = parse(&p.cli(&query, 0));
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{source}");
+        assert_eq!(
+            issue["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":column}),
+            "{source}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        assert_eq!(p.read("signature.wasm"), previous);
+    }
+}
+
+#[test]
+fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
+    let p = Project::new("unsupported-type-group");
+    let prefix = "(module\n  (type (func (param f32)))\n  ";
+    let suffix = "\n  (type (func (param i32))))";
+    let query = ["query", "types.wat"];
+    p.put("types.wat", &format!("{prefix}(type (func)){suffix}"));
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.put(
+        "types.wat",
+        &format!("{prefix}(rec (type (func (param v128)))){suffix}"),
+    );
+    let report = parse(&p.cli(&query, 0));
+    let problem = &report["diagnostics"][0];
+    assert_eq!(problem["code"], "INVALID_SOURCE");
+    assert_eq!(problem["span"]["start"], prefix.len(), "{problem}");
+    p.cli(&["check", "types.wat"], 2);
+}
+
+#[test]
+fn single_result_blocks_select_only_unsupported_operands() {
+    let p = Project::new("single-block-sites");
+    let prefix = concat!(
+        "(module\r\n  (macro $k (result i32) (i32.const 5))\r\n",
+        "  (func ($k) drop (; 🌊 v128 ;) ",
+    );
+    for (body, ty) in [
+        ("block (result v128) unreachable end", "v128"),
+        ("(loop $again (result funcref) (unreachable))", "funcref"),
+        (
+            "(if (result v128) (i32.const 1) (then unreachable) (else unreachable))",
+            "v128",
+        ),
+    ] {
+        let valid = format!("{prefix}{} drop))", body.replace(ty, "i32"));
+        p.put("block.watt", &valid);
+        p.cli(&["check", "block.watt"], 0);
+        p.put("block.watt", &format!("{prefix}{body} drop))"));
+        let at = prefix.len() + body.find(ty).unwrap();
+        let issue = &parse(&p.cli(&["query", "block.watt"], 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(issue["span"]["start"], at, "{issue}");
+        assert!(p
+            .cli(&["check", "block.watt"], 2)
+            .contains(&format!("near byte {at}:")));
+    }
+
+    // The condition is missing, but the result type itself is valid.
+    p.put(
+        "block.watt",
+        &format!("{prefix}if (result i32) unreachable else unreachable end drop))"),
+    );
+    let issue = &parse(&p.cli(&["query", "block.watt"], 0))["diagnostics"][0];
+    assert_eq!(issue["span"]["start"], prefix.len(), "{issue}");
+}
+
+#[test]
+fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
+    let p = Project::new("instruction-type-sites");
+    let source = include_str!("../examples/compat/multivalue.wat");
+    let query = ["query", "multi.wat"];
+    let build = ["build", "multi.wat", "--no-cache", "-o", "multi.wasm"];
+    p.put("multi.wat", source);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.cli(&build, 0);
+    let previous = p.read("multi.wasm");
+    assert_eq!(p.cli(&["run", "multi.wasm"], 0), "42\n");
+
+    // The valid call shares a signature with $pair. Change only the use,
+    // leaving the earlier declaration and all unrelated type uses intact.
+    for (marker, expected, rejected) in [
+        ("call_indirect (param ", "i32", "v128"),
+        ("call_indirect (param i32) (result i32 ", "i64", "externref"),
+        ("block $exit (result i32 ", "i64", "funcref"),
+        ("(block (param i32) (result i64 ", "f64", "v128"),
+    ] {
+        let start = source.find(marker).unwrap() + marker.len();
+        let prefix = &source[..start];
+        let tail = source[start..].strip_prefix(expected).unwrap();
+        let line = prefix.lines().count();
+        let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        p.put("multi.wat", &format!("{prefix}{rejected}{tail}"));
+        let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{marker}");
+        assert_eq!(
+            issue["span"],
+            json!({"start":start, "end":start+1, "line":line, "column":column}),
+            "{marker}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("near byte {start}:")), "{error}");
+        assert_eq!(p.read("multi.wasm"), previous);
+    }
+}
+
+#[test]
+fn macro_replacements_of_equal_byte_length_preserve_the_original_excerpt() {
+    let p = Project::new("macro-excerpt");
+    // The quoted call and its lowered instruction occupy the same number
+    // of bytes, but the Greek letter takes one display column.
+    let line = r#"  (func ($"λ12345678") local.get $missing drop))"#;
+    let bad = format!("(module (macro $\"λ12345678\")\r{line}");
+    let good = bad.replace("(func ", "(func (local $missing i32) ");
+    let build = ["build", "entry.watt", "-o", "entry.wasm"];
+    p.put("entry.watt", &good);
+    p.cli(&build, 0);
+    let saved = p.read("entry.wasm");
+    p.put("entry.watt", &bad);
+    let stderr = p.cli(&build, 2);
+    assert_eq!(p.read("entry.wasm"), saved);
+    let report = parse(&p.cli(&["query", "entry.watt"], 0));
+    let issue = &report["diagnostics"][0];
+    let at = bad.find("$missing").unwrap();
+    let column = line.split_once("$missing").unwrap().0.chars().count() + 1;
+    assert_eq!(
+        issue["span"],
+        json!({"start":at,"end":at + 1,"line":2,"column":column})
+    );
+    for text in [stderr.as_str(), issue["message"].as_str().unwrap()] {
+        assert!(text.contains(line), "{text}");
+        assert!(text.contains(&format!(":2:{column}")), "{text}");
+        assert!(!text.contains("$__watt_"), "{text}");
+    }
+}
+
+#[test]
+fn unknown_local_after_macro_reports_the_original_byte_in_the_message_and_range() {
+    let p = Project::new("macro-local-location");
+    // The final read belongs to the caller, after the longer generated call.
+    let (before, after) = MAC.rsplit_once("(local.get $tmp)").unwrap();
+    let prefix = format!("{before}(; α 🦋 ;) (local.get ").replace('\n', "\r\n");
+    let suffix = after.replace('\n', "\r\n");
+    let source = |name| format!("{prefix}{name}){suffix}");
+    let draft = source("$lost");
+    let start = prefix.len();
+    let row = prefix.lines().count() - 1;
+    let col = prefix.rsplit('\n').next().unwrap();
+    let utf16 = col.encode_utf16().count();
+    let query = ["query", "draft.watt"];
+    p.put("draft.watt", &draft);
+    let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert_eq!(
+        issue["span"],
+        json!({"start":start,"end":start + 1,"line":row + 1,"column":col.chars().count() + 1})
+    );
+    let fixed = source("$tmp");
+    p.put("draft.watt", &fixed);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    let uri = "untitled:draft.watt";
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":draft}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":fixed}]}}),
+        ],
+    );
+    let diagnostic = &replies[0]["params"]["diagnostics"][0];
+    assert_eq!(
+        diagnostic["range"],
+        json!({"start":{"line":row,"character":utf16},"end":{"line":row,"character":utf16 + 1}})
+    );
+    assert_eq!(replies[1]["params"]["diagnostics"], json!([]));
+    for error in [issue, diagnostic] {
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("$lost"), "{message}");
+        assert!(
+            message.contains(&format!("byte {start}"))
+                || message.contains(&format!("byte offset {start}")),
+            "{message}"
+        );
     }
 }

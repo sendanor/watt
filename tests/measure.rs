@@ -895,7 +895,11 @@ fn check_pprof(bytes: &[u8], report: &Value) {
         let line = fields(loc.data[&4][0]);
         let (name, file) = funcs[&line.numbers[&1][0]];
         assert_eq!(name, s["name"]);
-        assert_eq!(file, s["file"]);
+        if s["file"] == "" {
+            assert_eq!(file, "module.wasm");
+        } else {
+            assert_eq!(file, s["file"]);
+        }
         assert_eq!(line.numbers[&2][0], s["line"]);
         assert_eq!(line.numbers[&3][0], s["column"]);
         let sample = fields(records[i]);
@@ -1242,7 +1246,18 @@ fn typed_and_binary_profiles_share_watt_counters() {
         serde_json::from_slice::<Value>(&p.read("typed.json")).unwrap()
     );
     check_pprof(&p.read("typed.pb"), &typed);
-    let binary = json_run(&p, &["profile", "main.wasm", "--no-sampling"]);
+    let binary = json_run(
+        &p,
+        &[
+            "profile",
+            "main.wasm",
+            "--no-sampling",
+            "--pprof",
+            "binary.pb",
+        ],
+    );
+    let binary_profile = p.read("binary.pb");
+    check_pprof(&binary_profile, &binary);
     for key in [
         "wasm_sha256",
         "instrumented_sha256",
@@ -1258,7 +1273,18 @@ fn typed_and_binary_profiles_share_watt_counters() {
         .contains("instructions="));
     p.cli(&["profile", "main.wasm", "--report", "main.wasm"], 2);
     p.put("bad.wasm", "invalid");
-    p.cli(&["profile", "bad.wasm", "--report", "typed.json"], 2);
+    p.cli(
+        &[
+            "profile",
+            "bad.wasm",
+            "--report",
+            "typed.json",
+            "--pprof",
+            "binary.pb",
+        ],
+        2,
+    );
+    assert_eq!(p.read("binary.pb"), binary_profile);
     assert_eq!(
         typed,
         serde_json::from_slice::<Value>(&p.read("typed.json")).unwrap()
@@ -1438,4 +1464,71 @@ fn profile_paths_resolve_from_the_invocation_directory() {
         )
         .contains("source escapes workspace"));
     assert_eq!(p.read("counts.pb"), previous);
+}
+
+#[test]
+fn benchmark_exhaustion_names_the_store_grant_without_replacing_the_report() {
+    let p = project("bench-fuel");
+    p.cli(
+        &["bench", "square.watt", "--emit-wasm", "-o", "cases.wasm"],
+        0,
+    );
+    p.cli(&["build", "square.watt", "-o", "square.wasm"], 0);
+    // A small setup grant stops the initializer. With enough fuel the same
+    // target reaches a real trap, which must keep its own cause.
+    p.put(
+        "trap.wat",
+        r#"(module
+          (func $init i32.const 5 drop i32.const 3 drop)
+          (start $init)
+          (func (export "square") (param i32) (result i32) unreachable))"#,
+    );
+    p.cli(&["build", "trap.wat", "-o", "trap.wasm"], 0);
+    let args = |target: &'static str| {
+        [
+            "bench",
+            "cases.wasm",
+            "--target",
+            target,
+            "--report",
+            "prior.json",
+            "--json",
+        ]
+    };
+    p.cli(&args("square.wasm"), 0);
+    let prior = p.read("prior.json");
+    let reject = |target: &'static str, setup: &str, case: &str, cause: &str| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(args(target))
+            .env("WATT_BENCH_SETUP_FUEL", setup)
+            .env("WATT_BENCH_FUEL", case)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{err}");
+        assert!(result.stdout.is_empty(), "{err}");
+        assert!(err.contains(cause), "{err}");
+        if cause == "unreachable" {
+            assert!(
+                !err.contains("FUEL") && !err.contains("fuel limit"),
+                "{err}"
+            );
+        } else {
+            assert!(!err.contains("backtrace"), "{err}");
+        }
+        assert_eq!(p.read("prior.json"), prior);
+    };
+    reject(
+        "trap.wasm",
+        "1",
+        "1000000",
+        "fuel limit 1, set WATT_BENCH_SETUP_FUEL",
+    );
+    // Run out during the fixture, warmup and a timed batch respectively.
+    for fuel in ["1", "24", "480"] {
+        let cause = format!("fuel limit {fuel}, set WATT_BENCH_FUEL");
+        reject("square.wasm", "1000000", fuel, &cause);
+    }
+    reject("trap.wasm", "1000000", "1000000", "unreachable");
 }

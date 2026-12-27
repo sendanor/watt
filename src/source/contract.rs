@@ -43,7 +43,22 @@ pub struct Property {
     pub span: Span,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub type GeneratorSettings<'a> = (&'a str, u64, u32, &'a [(i32, i32)], Option<&'a Expression>);
+
+impl Property {
+    // Two files may declare the same generator at different source offsets.
+    pub fn settings(&self) -> GeneratorSettings<'_> {
+        (
+            &self.name,
+            self.seed,
+            self.cases,
+            &self.ranges,
+            self.oracle.as_ref(),
+        )
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Expression {
     pub text: String,
     inputs: usize,
@@ -322,7 +337,11 @@ pub(super) fn parse(
                                 | "table.read"
                                 | "table.write"
                                 | "indirect"
-                        ) || effect.text.starts_with("host."),
+                        ) || effect.text.strip_prefix("host.").is_some_and(|names| {
+                            // Two Wasm import names always have a separator,
+                            // even if either name is empty or contains dots.
+                            names.contains('.')
+                        }),
                         clause(item, &format!("unknown effect {}", effect.text))
                     );
                     ensure!(

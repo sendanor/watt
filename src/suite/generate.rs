@@ -70,7 +70,7 @@ fn generate_cases(
     ensure!(
         oracle.is_some() || rule.contract.ensures.is_some(),
         "missing independent oracle for {}",
-        property.name
+        crate::output::single_line(&property.name)
     );
     let count = cases
         .len()

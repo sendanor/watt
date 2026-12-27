@@ -128,11 +128,7 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
                 let target = view.get(crate::module_name(operands[0].as_ref())?)?;
                 return Ok(u32::from(!super::test(module, target)?));
             }
-            if operands.is_empty() {
-                println!("{}", super::run(module, "main")?);
-            } else {
-                scalar(module, operands)?;
-            }
+            scalar(module, operands)?;
         }
         ("pwd", []) => println!(
             "/home{}",
@@ -217,19 +213,16 @@ fn scalar(bytes: &[u8], args: &[String]) -> Result<()> {
     invoke_scalar(&module, args)
 }
 
-fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
-    let mut store = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
-    let instance = wasmtime::Instance::new(&mut store, module, &[])?;
-    let function = instance
-        .get_func(&mut store, &args[0])
-        .context("function not exported")?;
-    let signature = function.ty(&store);
+fn scalar_arguments(
+    signature: &wasmtime::FuncType,
+    words: &[String],
+) -> Result<Vec<wasmtime::Val>> {
     ensure!(
-        signature.params().len() == args.len() - 1,
+        signature.params().len() == words.len(),
         "wrong argument count"
     );
-    let mut values = Vec::new();
-    for (ty, word) in signature.params().zip(&args[1..]) {
+    let mut values = Vec::with_capacity(words.len());
+    for (ty, word) in signature.params().zip(words) {
         use wasmtime::{Val, ValType};
         values.push(match ty {
             ValType::I32 => Val::I32(word.parse()?),
@@ -239,8 +232,29 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
             _ => bail!("expected scalar argument"),
         });
     }
+    Ok(values)
+}
+
+fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
+    let (mut store, fuel) = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
+    let instance = wasmtime::Instance::new(&mut store, module, &[]).map_err(fuel.on_error())?;
+    // Omitting the export in WATTLE selects the same scalar call as
+    // --invoke main. An explicitly empty export name is still a name.
+    let (name, operands) = match args {
+        [] => ("main", args),
+        [name, rest @ ..] => (name.as_str(), rest),
+    };
+    // Shell input errors abort the command without a Wasm backtrace.
+    // Keep instantiation and execution traps on the normal trap path.
+    let function = instance
+        .get_func(&mut store, name)
+        .ok_or_else(|| Rejection("function not exported".into()))?;
+    let signature = function.ty(&store);
+    let values = scalar_arguments(&signature, operands).map_err(Rejection::input)?;
     let mut results = vec![wasmtime::Val::I32(0); signature.results().len()];
-    function.call(&mut store, &values, &mut results)?;
+    function
+        .call(&mut store, &values, &mut results)
+        .map_err(fuel.on_error())?;
     let mut output = Vec::new();
     for value in results {
         use wasmtime::Val;
@@ -383,7 +397,13 @@ fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
 // Ordinary compiler rejection and input errors use this marker. An actual
 // Wasm trap must retain its execution context across the shell boundary.
 #[derive(Debug)]
-pub(super) struct Rejection(String);
+pub(crate) struct Rejection(pub(crate) String);
+
+impl Rejection {
+    pub(super) fn input(error: anyhow::Error) -> Self {
+        Self(error.to_string())
+    }
+}
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1280,10 +1300,6 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 }
             }
             Ok(status.into())
-        }
-        (1, []) => {
-            println!("{}", super::run(disk.get(path)?, "main")?);
-            Ok(0)
         }
         (1, call) => {
             scalar(disk.get(path)?, call)?;

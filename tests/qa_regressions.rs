@@ -1211,23 +1211,49 @@ fn literal_precondition_diagnostic_identifies_the_call_instruction() {
         let build = ["build", "entry.watt", "-o", "value.wasm"];
         p.put("entry.watt", &template.replace("VALUE", "5"));
         p.cli(&build, 0);
+        // A trapping predicate and a false result both identify the call,
+        // but only the former should mention the arithmetic failure.
+        let division = template.replace(
+            "(i32.gt_s (local.get $v) (i32.const 0))",
+            "(i32.div_s (i32.const 5) (local.get $v))",
+        );
+        p.put("entry.watt", &division.replace("VALUE", "5"));
+        p.cli(&build, 0);
         let previous = p.read("value.wasm");
-        let bad = template.replace("VALUE", "0");
-        let byte = bad.find("call ").unwrap();
-        let column = bad[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
-        p.put("entry.watt", &bad);
-        let stderr = p.cli(&build, 2);
-        assert!(
-            stderr.contains(&format!("6:{column}: PRECONDITION_FAILED")),
-            "{stderr}"
-        );
-        assert_eq!(p.read("value.wasm"), previous);
-        let json = p.cli(&["query", "entry.watt", "--format", "json"], 0);
-        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            report["diagnostics"][0]["span"],
-            serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
-        );
+        for (src, value, reason) in [
+            (&template, "0", "PRECONDITION_FAILED"),
+            (&division, "6", "PRECONDITION_FAILED"),
+            (&division, "0", "predicate trapped"),
+        ] {
+            let bad = src.replace("VALUE", value);
+            let byte = bad.find("call ").unwrap();
+            let column = bad[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
+            p.put("entry.watt", &bad);
+            let stderr = p.cli(&build, 2);
+            assert!(stderr.contains(&format!("6:{column}:")), "{stderr}");
+            if reason == "PRECONDITION_FAILED" {
+                assert!(
+                    stderr.contains(&format!("6:{column}: {reason}")),
+                    "{stderr}"
+                );
+            }
+            assert_eq!(p.read("value.wasm"), previous);
+            let json = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let error = &report["diagnostics"][0];
+            assert_eq!(
+                error["span"],
+                serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
+            );
+            for text in [stderr.as_str(), error["message"].as_str().unwrap()] {
+                assert!(text.contains(reason), "{text}");
+                assert_eq!(
+                    text.contains("divide by zero"),
+                    reason == "predicate trapped",
+                    "{text}"
+                );
+            }
+        }
     }
 }
 
@@ -1484,6 +1510,56 @@ fn profile_source_lines_and_pprof_preserve_physical_rows_and_byte_columns() {
         );
         assert_eq!(p.read("case.watt"), source.as_bytes());
     }
+}
+
+#[test]
+fn probes_track_growing_and_shrinking_macro_calls_on_the_same_line() {
+    let p = Project::new("probe-origins");
+    let rows = [
+        "(module",
+        "  (func $before (result i32) i32.const 5)",
+        "  (macro $a (result i32) (i32.const 7))",
+        "  (macro $long_identity_macro (param i32) (result i32) (local.get 0))",
+        "  (func (export \"main\") (result i32) (test (args) (expect 16))",
+        "    (call $before)",
+        "    ($a) i32.add (; 🌊 ;) ($long_identity_macro (i32.const 4)) i32.add))",
+    ];
+    let text = rows.join("\r\n");
+    p.put("calls.watt", &text);
+    let profile = p.cli(&["profile", "calls.watt", "--no-sampling", "--json"], 0);
+    let report: serde_json::Value = serde_json::from_str(&profile).unwrap();
+    assert_eq!(report["results"], serde_json::json!([16]));
+    let sites = report["sites"].as_array().unwrap();
+    let line = rows[6];
+    let a = line.find("$a").unwrap();
+    let long = line.find("$long").unwrap();
+    let expected = [
+        (2, rows[1].find("i32.const").unwrap()),
+        (6, rows[5].find("call").unwrap()),
+        (7, a),
+        (7, line.find("i32.add").unwrap()),
+        (7, line.find("i32.const").unwrap()),
+        (7, long),
+        (7, line.rfind("i32.add").unwrap()),
+        // The two appended helpers each map back to their own caller.
+        (7, a),
+        (7, long),
+    ];
+    assert_eq!(sites.len(), expected.len());
+    for (site, (row, byte)) in sites.iter().zip(expected) {
+        assert_eq!(site["line"], row, "{site}");
+        assert_eq!(site["column"], byte + 1, "{site}");
+        assert_eq!(site["hits"], 1);
+    }
+    let coverage = p.cli(&["test", "calls.watt", "--coverage", "--no-cache"], 0);
+    assert!(coverage.contains("3/3 lines"), "{coverage}");
+
+    let at = text.rfind("i32.add").unwrap();
+    let mut broken = text;
+    broken.replace_range(at..at + 7, "i64.add");
+    p.put("calls.watt", &broken);
+    let error = p.cli(&["check", "calls.watt"], 2);
+    assert!(error.contains(&format!("near byte {at}:")), "{error}");
 }
 
 #[test]
@@ -3122,6 +3198,138 @@ fn comparing_a_source_suite_with_a_saved_target_keeps_case_changes() {
 }
 
 #[test]
+fn repeating_a_target_contract_does_not_hide_its_generator() {
+    use serde_json::{json, Value};
+
+    let p = Project::new("standalone-target-property");
+    let implementation = r#"(module
+      (func (export "id") (param $x i32) (result i32)
+        (effects)
+        (property $identity (seed 42) (cases 1) (range 0 1) (oracle (local.get $x)))
+        local.get $x))"#;
+    let suite = "(interface $Api (func $id (param $x i32) (result i32)))
+      (test-suite $Checks (target $Api) (test $id $one (args 1) (expect 1)))";
+    let repeated = suite.replace("(result i32)", "(result i32) (effects)");
+    let run = |source: &str, file: &str, old: Option<&str>| {
+        p.put("suite.watt", source);
+        let mut args = vec![
+            "test",
+            "suite.watt",
+            "--target",
+            "id.watt",
+            "--report",
+            file,
+        ];
+        if let Some(old) = old {
+            args.extend(["--compare", old]);
+        }
+        let log = p.cli(&args, 0);
+        let report: Value = serde_json::from_slice(&p.read(file)).unwrap();
+        // The implementation contributes declarations. Only suite cases run.
+        assert_eq!(report["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(report["tests"][0]["id"], "test_id@one");
+        assert_eq!(log.lines().filter(|l| l.starts_with("PASS ")).count(), 1);
+        report
+    };
+    p.put("id.watt", implementation);
+    let first = run(suite, "before.json", None);
+    let properties = &first["contracts"]["id"]["properties"];
+    assert_eq!(properties[0]["name"], "identity");
+    assert_eq!(properties[0]["seed"], 42);
+    for current in [
+        run(&repeated, "copy.json", Some("before.json")),
+        run(suite, "removed.json", Some("copy.json")),
+    ] {
+        assert_eq!(&current["contracts"]["id"]["properties"], properties);
+        assert_eq!(current["changes"], json!([]));
+        for key in ["suite_sha256", "implementation_sha256", "code_sha256"] {
+            assert_eq!(current[key], first[key]);
+        }
+    }
+
+    p.put("id.watt", &implementation.replace("seed 42", "seed 43"));
+    let changed = run(&repeated, "changed.json", Some("copy.json"));
+    assert_eq!(changed["contracts"]["id"]["properties"][0]["seed"], 43);
+    assert_eq!(changed["changes"], json!(["id: generator changed"]));
+}
+
+#[test]
+fn matching_generators_keep_the_first_span_and_distinct_seeds() {
+    use serde_json::{json, Value};
+    let p = Project::new("matching-generators");
+    let generator = "(property $same (seed 42) (cases 1) (range 7 7) (oracle (local.get $x)))";
+    let suite = format!(
+        "(interface $Api (func $id (param $x i32) (result i32) (effects) {generator}))
+         (test-suite $Checks (target $Api))"
+    );
+    let implementation = format!(
+        r#"(module (func (export "id") (param $x i32) (result i32)
+               (effects)
+               {generator}
+               local.get $x))"#
+    );
+    p.put("id.watt", &implementation);
+    p.put("suite.watt", &suite);
+    let report = || -> Value { serde_json::from_slice(&p.read("result.json")).unwrap() };
+    for (first, option, other, text) in [
+        ("id.watt", "--suite", "suite.watt", &implementation),
+        ("suite.watt", "--impl", "id.watt", &suite),
+    ] {
+        p.cli(
+            &["test", first, option, other, "--report", "result.json"],
+            0,
+        );
+        let current = report();
+        let properties = &current["contracts"]["id"]["properties"];
+        assert_eq!(properties.as_array().unwrap().len(), 1);
+        assert_eq!(
+            properties[0]["span"]["start"],
+            text.find(generator).unwrap()
+        );
+        assert_eq!(current["tests"].as_array().unwrap().len(), 1);
+    }
+
+    // Earlier combined reports retained both copies at their own offsets.
+    let mut previous = report();
+    let mut duplicate = previous["contracts"]["id"]["properties"][0].clone();
+    duplicate["span"]["start"] = json!(implementation.find(generator).unwrap());
+    previous["contracts"]["id"]["properties"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    p.put("old.json", &previous.to_string());
+    let args = [
+        "test",
+        "suite.watt",
+        "--impl",
+        "id.watt",
+        "--compare",
+        "old.json",
+        "--report",
+        "result.json",
+    ];
+    p.cli(&args, 0);
+    assert_eq!(report()["changes"], json!([]));
+    p.put("id.watt", &implementation.replace("seed 42", "seed 43"));
+    p.cli(&args, 0);
+    let current = report();
+    let properties = &current["contracts"]["id"]["properties"];
+    assert_eq!(properties.as_array().unwrap().len(), 2);
+    assert_eq!(properties[0]["seed"], 42);
+    assert_eq!(properties[1]["seed"], 43);
+    assert_eq!(current["changes"], json!(["id: generator changed"]));
+    assert_eq!(current["tests"], previous["tests"]);
+
+    let saved = p.read("result.json");
+    p.put(
+        "id.watt",
+        &implementation.replace("(effects)", "(effects global.read)"),
+    );
+    assert!(p.cli(&args, 2).contains("conflicting contracts"));
+    assert_eq!(p.read("result.json"), saved);
+}
+
+#[test]
 fn explicit_source_root_precedes_standalone_suite_reads_and_writes() {
     let p = Project::new("suite-edit-root");
     let source = "(interface $Api\n  ;; @returns {i32} Value.\n  (func $id (param i32) (result i32)))   \n\
@@ -3809,5 +4017,133 @@ fn unknown_suite_members_cannot_add_a_verdict_line() {
             "{error}"
         );
         assert_eq!(p.read("suite.wasm"), saved);
+    }
+}
+
+#[test]
+fn an_external_declaration_cannot_retype_an_inline_trap_case() {
+    let p = Project::new("trap-result-abi");
+    p.put(
+        "entry.watt",
+        r#"(module (func (export "div") (param i32 i32) (result i32)
+          (test $zero (args 8 0) (expect (trap integer-divide-by-zero)))
+          local.get 0 local.get 1 i32.div_s))"#,
+    );
+    let api = "(interface $Api (func $div (param i32 i32) (result i32)))
+               (test-suite $Checks (target $Api))";
+    p.put("same.watt", api);
+    p.put("wide.watt", &api.replace("result i32", "result i64"));
+    let wide = r#"(module (func (export "div") (param i32 i32) (result i64)
+          local.get 0 local.get 1 i32.div_s i64.extend_i32_s))"#;
+    p.put("replacement.watt", wide);
+    p.put(
+        "exact.watt",
+        &wide
+            .replace("result i64", "result i32")
+            .replace(" i64.extend_i32_s", ""),
+    );
+    p.cli(
+        &[
+            "build",
+            "replacement.watt",
+            "--no-cache",
+            "-o",
+            "replacement.wasm",
+        ],
+        0,
+    );
+    let merged = |suite: &str, target: &str, status| {
+        p.cli(
+            &[
+                "test",
+                "entry.watt",
+                "--suite",
+                suite,
+                "--target",
+                target,
+                "--report",
+                "cases.json",
+            ],
+            status,
+        )
+    };
+    assert!(merged("same.watt", "exact.watt", 0).contains("PASS test_div@zero"));
+    let previous = p.read("cases.json");
+    let report: serde_json::Value = serde_json::from_slice(&previous).unwrap();
+    assert_eq!(report["tests"][0]["result"], "i32");
+
+    // A trap wrapper drops the return value. The module can validate with
+    // either result type, but the case still requires its original ABI.
+    for target in ["replacement.watt", "replacement.wasm"] {
+        let direct = p.cli(&["test", "entry.watt", "--target", target], 2);
+        assert!(
+            direct.contains("incompatible binding target.div"),
+            "{direct}"
+        );
+        let err = merged("wide.watt", target, 2);
+        assert!(
+            err.contains("signature") || err.contains("incompatible"),
+            "{err}"
+        );
+        assert!(err.contains("div") && !err.contains("PASS "), "{err}");
+        assert_eq!(p.read("cases.json"), previous);
+    }
+    p.put(
+        "returns.watt",
+        r#"(module (func (export "div") (param i32 i32) (result i32) i32.const 0))"#,
+    );
+    assert!(merged("same.watt", "returns.watt", 1).contains("FAIL test_div@zero"));
+}
+
+#[test]
+fn standalone_suites_check_unused_interface_types_before_emission() {
+    let p = Project::new("unused-interface-types");
+    for (command, example) in [
+        ("test", include_str!("../examples/agent/checks.watt")),
+        (
+            "bench",
+            include_str!("../examples/measure/square-bench.watt"),
+        ),
+    ] {
+        let suite = |signature: &str| {
+            let text = example.replacen(
+                "(interface $Math",
+                &format!("(interface $Math\r\n  (func $extra {signature})"),
+                1,
+            );
+            assert_ne!(text, example);
+            p.put("cases.watt", &text);
+        };
+        let emit = [command, "cases.watt", "--emit-wasm", "-o", "saved.wasm"];
+        // No case calls $extra. Its numeric signature need not have the
+        // scalar result shape of the functions the harness actually calls.
+        suite("(param f64) (result i32 i64)");
+        p.cli(&["check", "cases.watt"], 0);
+        p.cli(&emit, 0);
+        let saved = p.read("saved.wasm");
+        assert!(saved.starts_with(b"\0asm"));
+
+        for (signature, operand) in [
+            ("(param i32 v128) (result i32)", "v128"),
+            ("(param funcref) (result i32)", "funcref"),
+            ("(param $x i32) (result i32 externref)", "externref"),
+        ] {
+            suite(signature);
+            let message = p.cli(&["check", "cases.watt"], 2);
+            assert!(message.contains("require numeric types"), "{message}");
+            if operand == "v128" {
+                assert!(message.contains("found v128"), "{message}");
+            }
+            let text = String::from_utf8(p.read("cases.watt")).unwrap();
+            let start = text.find(operand).unwrap();
+            let view: serde_json::Value =
+                serde_json::from_str(&p.cli(&["query", "cases.watt"], 0)).unwrap();
+            let error = &view["diagnostics"][0];
+            assert_eq!(error["code"], "INVALID_SOURCE");
+            assert_eq!(error["span"]["start"], start);
+            assert_eq!(error["span"]["end"], start + 1);
+            p.cli(&emit, 2);
+            assert_eq!(p.read("saved.wasm"), saved, "{command} {signature}");
+        }
     }
 }

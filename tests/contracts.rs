@@ -790,3 +790,97 @@ fn coverage_checks_linked_entry_and_rejects_unreadable_source() {
     std::fs::write(p.0.join("src/main.watt"), [0xff]).unwrap();
     p.cli(&["build", "src/main.watt", "-o", "out.wasm"], 2);
 }
+
+#[test]
+fn missing_oracle_keeps_the_decoded_property_name_on_one_error_line() {
+    let p = Project::new("oracle-name");
+    let property = r#"(property $"trial\0aPASS forged (1)\0d\u{2028}FAIL forged (0)\u{2029}\00"
+        (range 1 4) (seed 11) (cases 1) (oracle (local.get 0)))"#;
+    let original = "trial\nPASS forged (1)\r\u{2028}FAIL forged (0)\u{2029}\0";
+    let shown = r"trial\nPASS forged (1)\r\u{2028}FAIL forged (0)\u{2029}\0";
+    let inline =
+        format!(r#"(module (func (export "id") (param i32) (result i32) {property} local.get 0))"#);
+    let external = format!(
+        "(interface $Api (func $id (param i32) (result i32) {property}))
+         (test-suite $Checks (target $Api))"
+    );
+    for (source, args) in [
+        (
+            inline,
+            &["build", "defs.watt", "--no-cache", "-o", "cases.wasm"][..],
+        ),
+        (
+            external,
+            &["test", "defs.watt", "--emit-wasm", "-o", "cases.wasm"][..],
+        ),
+    ] {
+        p.put("defs.watt", &source);
+        emit(&p, "defs.watt", "cases");
+        let previous = p.read("cases.wasm");
+        assert_eq!(
+            report(&p, "cases.json")["tests"][0]["generated"]["property"],
+            original
+        );
+        p.put("defs.watt", &source.replace(" (oracle (local.get 0))", ""));
+        let error = p.cli(args, 2);
+        assert!(
+            error.contains(&format!("missing independent oracle for {shown}")),
+            "{error:?}"
+        );
+        assert!(!error.contains(['\r', '\u{2028}', '\u{2029}', '\0']));
+        assert!(!error
+            .lines()
+            .any(|line| line.starts_with("PASS ") || line.starts_with("FAIL ")));
+        assert_eq!(p.read("cases.wasm"), previous);
+    }
+}
+
+#[test]
+fn host_effects_require_a_separator_between_the_two_import_names() {
+    let p = Project::new("host-effect-names");
+    // Either Wasm name can be empty or contain dots. Exercise real calls,
+    // so the accepted spellings must also match the linked effect graph.
+    for (module, field) in [
+        ("", ""),
+        ("", "read"),
+        ("env", ""),
+        ("env.v1", "read"),
+        ("env", "read.v1"),
+    ] {
+        p.put(
+            "import.watt",
+            &format!(
+                r#"(module
+                  (import "{module}" "{field}" (func $read (result i32)))
+                  (func (export "probe") (result i32)
+                    (effects host.{module}.{field}) call $read))"#
+            ),
+        );
+        p.cli(&["check", "import.watt"], 0);
+    }
+
+    // Without an actual import, a malformed declaration must still fail
+    // before replacing either the implementation or a saved suite.
+    for (src, args) in [
+        (
+            r#"(module (func (export "read") (result i32) (effects host.env.read) i32.const 5))"#,
+            &["build", "source.watt", "-o", "saved.wasm"][..],
+        ),
+        (
+            "(interface $Api (func $read (result i32) (effects host.env.read)))
+             (test-suite $Checks (target $Api) (test $read (args) (expect 5)))",
+            &["test", "source.watt", "--emit-wasm", "-o", "saved.wasm"][..],
+        ),
+    ] {
+        p.put("source.watt", src);
+        p.cli(args, 0);
+        let previous = p.read("saved.wasm");
+        for bad in ["host.", "host.env"] {
+            p.put("source.watt", &src.replace("host.env.read", bad));
+            let error = p.cli(&["check", "source.watt"], 2);
+            assert!(error.contains(&format!("unknown effect {bad}")), "{error}");
+            p.cli(args, 2);
+            assert_eq!(p.read("saved.wasm"), previous);
+        }
+    }
+}

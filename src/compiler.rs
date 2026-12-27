@@ -1,6 +1,6 @@
 //! Static linking for C0. Libraries may define functions and use other source
 //! libraries. The entry module owns the state and the native import namespace.
-use crate::source::{self, Input, Span};
+use crate::source::{self, display_span, Input, Span};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -571,14 +571,26 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
     let expansion = checked_expansion(raw)?;
     let text = &expansion.text;
     let input = input.expanded(text);
-    let (paths, cases) = source::dependency_sites(input, raw, &expansion)?;
-    ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
     let mut linker = Linker {
         entry_expansion: Some((raw, &expansion)),
         ..Default::default()
     };
-    match linker.compile_entry(Path::new(file), input) {
+    // Macro expansion can invalidate the editor tree. Parse the rewritten
+    // buffer once for both the import check and C0, then release that tree
+    // before running the typed compiler.
+    let (cases, compiled) = input.with_tree(|input| {
+        let (paths, cases) = source::dependency_sites(input, raw, &expansion)?;
+        if let Some((_, start)) = paths.first() {
+            // The editor maps expanded positions back to the original draft.
+            bail!(source::expand::Located(
+                *start,
+                "source imports require a workspace".into()
+            ));
+        }
+        Ok((cases, linker.compile_entry(Path::new(file), input)))
+    })?;
+    match compiled {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
@@ -739,13 +751,6 @@ fn typed_import_path(file: &Path, root: &Path, path: &str) -> Result<PathBuf> {
     Ok(dep)
 }
 
-fn display_span(span: &Span, origin: Option<(&str, &source::expand::Expansion)>) -> Span {
-    origin.map_or_else(
-        || span.clone(),
-        |(raw, expansion)| Span::at(raw, expansion.original(span.start), 1),
-    )
-}
-
 fn read_input<'a>(
     path: &Path,
     buffers: Option<&BTreeMap<PathBuf, &'a str>>,
@@ -901,8 +906,7 @@ impl Linker<'_> {
     }
 
     fn compile_entry(&mut self, path: &Path, input: Input<'_>) -> Result<(Exports, Vec<u8>)> {
-        let source =
-            source::parse_with_location(input, |span| display_span(span, self.entry_expansion))?;
+        let source = source::parse_with_location(input, self.entry_expansion)?;
         let raw = self.entry_expansion.map_or(input.text(), |(raw, _)| raw);
         self.link(path, Some((raw, source)))
     }
@@ -930,9 +934,10 @@ impl Linker<'_> {
                     revision_field(hash, raw.as_bytes());
                 }
                 let expansion = checked_expansion(&raw)?;
-                let parsed = source::parse_with_location(expansion.text.as_str().into(), |span| {
-                    display_span(span, Some((&raw, &expansion)))
-                })?;
+                let parsed = source::parse_with_location(
+                    expansion.text.as_str().into(),
+                    Some((&raw, &expansion)),
+                )?;
                 // Keep the original only if a source map can change positions
                 // or profiling needs to record this module.
                 if self.locations.is_some() || !expansion.origins.is_empty() {
@@ -1248,20 +1253,15 @@ impl Linker<'_> {
             }
             rules.insert(name.to_owned(), rule);
         }
-        if let Some(offset) =
-            source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
-        {
+        source::effects::check_literal_calls(&source.wasm, &mut preconditions, |offset| {
             if let Some(at) = source::binary_location(&source.wat, &source.wasm, offset) {
                 let span = display(&Span::at(&source.wat, at, 1));
                 // Keep the expanded byte for the existing query and editor map.
-                return Err(source::expand::Located(
-                    at,
-                    format!("{span}: PRECONDITION_FAILED at call"),
-                )
-                .into());
+                source::expand::Located(at, span.to_string())
+            } else {
+                source::expand::Located(0, format!("call offset {offset}"))
             }
-            bail!("PRECONDITION_FAILED at call offset {offset}");
-        }
+        })?;
         if entry {
             self.tests = cases;
             for (&name, &index) in &exports {

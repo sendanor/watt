@@ -108,10 +108,17 @@ fn policy(module: &Module, suite: bool) -> Result<Policy, Box<dyn std::error::Er
     Ok(policy)
 }
 
+// The final i32 of execute selects the input after the module and suite:
+// 0 for a text call or ordinary suite, 1 for a coverage module, 2 for
+// the shell's NUL-separated scalar arguments (including the export).
+const COVERAGE: u32 = 1;
+const SHELL_ARGS: u32 = 2;
+
 // The -1 status asks the host for an instrumented build before any case runs.
 // Only the interpreter can return this status. Guest output is never a request.
 #[no_mangle]
-pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize {
+pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
+    let coverage = mode == COVERAGE;
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let (source, rest) = bytes.split_at(module);
         let (suite_bytes, command) = rest.split_at(tests);
@@ -138,14 +145,17 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
             .map(|module| TestSuite::new(module, suite_bytes))
             .transpose()?;
         let mut hits = BTreeMap::new();
-        let actual = run(
-            &engine,
-            &module,
-            suite.as_ref(),
-            &rules,
-            std::str::from_utf8(command).unwrap_or_default(),
-            &mut hits,
-        )?;
+        let words: Vec<_> = if suite.is_some() {
+            Vec::new()
+        } else {
+            let text = std::str::from_utf8(command)?;
+            if mode == SHELL_ARGS {
+                text.split('\0').collect()
+            } else {
+                text.split_whitespace().collect()
+            }
+        };
+        let actual = run(&engine, &module, suite.as_ref(), &rules, &words, &mut hits)?;
         if !coverage {
             return Ok(Some(actual));
         }
@@ -175,7 +185,7 @@ pub extern "C" fn execute(module: usize, tests: usize, coverage: bool) -> usize 
         if suite.is_none() || hits.is_empty() {
             return Err("Missing coverage probes or suite".into());
         }
-        let measured = run(&engine, &copy, suite.as_ref(), &rules, "", &mut hits)?;
+        let measured = run(&engine, &copy, suite.as_ref(), &rules, &[], &mut hits)?;
         if measured != actual {
             return Err("Instrumented results differ".into());
         }
@@ -563,6 +573,16 @@ impl<'a> TestSuite<'a> {
                 format!("Suite has {count} test cases, limit {limit} (WATT_TEST_CASES)").into(),
             );
         }
+        // Wasmi's instance linker exposes every target export. The suite
+        // ABI permits only functions, even when both modules agree on a
+        // memory, table or global. Check once before running any case.
+        for binding in module.imports() {
+            if binding.module() == "target" && binding.ty().func().is_none() {
+                let mut message = String::from("incompatible binding target.");
+                append_single_line(&mut message, binding.name());
+                return Err(message.into());
+            }
+        }
         let mut exports = Vec::with_capacity(count);
         // Wasmi validates the binary and indexes exports for name lookup.
         // Read their recorded order once for all test executions.
@@ -601,7 +621,7 @@ fn run(
     module: &Module,
     suite: Option<&TestSuite<'_>>,
     rules: &Policy,
-    command: &str,
+    command: &[&str],
     hits: &mut BTreeMap<u32, (String, bool)>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     // Reuse compiled code only. A case must never inherit globals, memory,
@@ -657,7 +677,7 @@ fn run(
         return Ok(lines.join("\n"));
     }
     let (mut store, instance, _) = fresh(engine, module, fuel)?;
-    let mut words = command.split_whitespace();
+    let mut words = command.iter().copied();
     let name = words.next().ok_or("Missing export")?;
     let function = instance
         .get_func(&store, name)

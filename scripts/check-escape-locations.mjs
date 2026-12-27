@@ -85,6 +85,19 @@ try {
   const before = readFileSync(disk)
   const commands = cases.map(c => "query " + c.file)
   for (const [file] of paths) commands.push("query " + file)
+  // The saved input can see its dependency. The same bytes in an unsaved
+  // buffer have no workspace, even with an explicit root.
+  const draft = readFileSync(join(dir, "good-path.watt"))
+  const inspect = ["query", "--stdin", "draft.watt", "--root", "."]
+  const start = draft.indexOf("(import-source")
+  for (const command of [inspect, ["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--", ...inspect]]) {
+    const report = JSON.parse(run(command, 0, draft))
+    assert.deepEqual(report.diagnostics, [{
+      code: "INVALID_SOURCE", message: "source imports require a workspace", file: "draft.watt",
+      span: { line: 3, column: 3, start, end: start + 1 },
+    }])
+    assert.ok(readFileSync(disk).equals(before))
+  }
   const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"], 0,
     [...commands, "exit", ""].join("\n"))
   const reports = output.toString().trimEnd().split("\n").map(line => JSON.parse(line))

@@ -74,7 +74,7 @@ pub(super) fn sample(
 struct Policy {
     store: Store<StoreLimits>,
     meter: Instance,
-    series_fuel: u64,
+    series_fuel: host::FuelBudget,
 }
 
 impl Policy {
@@ -84,7 +84,7 @@ impl Policy {
         Ok(Self {
             store,
             meter,
-            series_fuel: host::allowance("WATT_BENCH_RECHECK_FUEL", 250_000)?,
+            series_fuel: host::FuelBudget::read("WATT_BENCH_RECHECK_FUEL", 250_000)?,
         })
     }
 
@@ -92,7 +92,7 @@ impl Policy {
         // Sorting 31 descending samples for each statistic across 32 cases
         // can exhaust a single store allowance. Bound each series separately.
         // This store runs only the bundled driver and never contains a target.
-        self.store.set_fuel(self.series_fuel)?;
+        self.store.set_fuel(self.series_fuel.limit)?;
         let record = self
             .meter
             .get_typed_func::<f64, ()>(&mut self.store, "record")?;
@@ -223,7 +223,9 @@ impl Policy {
 fn saved(bytes: &[u8]) -> Result<(Report, Policy)> {
     let mut report = Report::validated(bytes)?;
     let mut policy = Policy::new(&report.workload)?;
-    policy.evaluate(&mut report)?;
+    policy
+        .evaluate(&mut report)
+        .map_err(policy.series_fuel.on_error())?;
     report.changes.clear();
     report.comparisons.clear();
     Ok((report, policy))
@@ -252,7 +254,9 @@ pub(crate) fn recheck_guest(bytes: &[u8], limit: &str) -> Result<Report> {
     let (mut report, mut policy) = saved(bytes)?;
     let (old, passed) = (report.max_ns, report.passed);
     report.max_ns = Some(limit.parse()?);
-    policy.evaluate(&mut report)?;
+    policy
+        .evaluate(&mut report)
+        .map_err(policy.series_fuel.on_error())?;
     report.compare_policy(old, passed);
     Ok(report)
 }
@@ -280,7 +284,9 @@ pub(crate) fn measure_guest(
     let mut report = workload.execute(target, build_ns, limit, true)?;
     if let Some(bytes) = baseline {
         let (old, mut policy) = saved(bytes)?;
-        policy.compare(&old, &mut report, previous, target)?;
+        policy
+            .compare(&old, &mut report, previous, target)
+            .map_err(policy.series_fuel.on_error())?;
     }
     Ok(report)
 }

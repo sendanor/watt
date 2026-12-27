@@ -45,7 +45,8 @@ pub(crate) fn run(wasm: &[u8], check_only: bool) -> Result<Value> {
     if check_only {
         return Ok(json!({"kind":"type","type":ty}));
     }
-    let mut store = pure_store(&engine, "WATT_RUN_FUEL")?;
+    // REPL responses classify the original trap as a structured budget result.
+    let (mut store, _) = pure_store(&engine, "WATT_RUN_FUEL")?;
     let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
     let f = instance
         .get_func(&mut store, "main")

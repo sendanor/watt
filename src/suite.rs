@@ -22,7 +22,7 @@ pub fn check_count(count: usize) -> Result<()> {
 
 pub const MAX_NAME: usize = 512;
 use crate::source::{
-    contract::{Expression, Rules},
+    contract::{Expression, GeneratorSettings, Rule, Rules},
     effects,
 };
 use crate::source::{Inline, Span};
@@ -267,6 +267,17 @@ impl Case {
 
     pub fn compatible(&self, other: &Self) -> bool {
         self.params == other.params && self.result == other.result
+    }
+
+    fn matches_signature(&self, ty: &FuncType) -> bool {
+        let matches = |types: &[wasmparser::ValType], expected: &[Scalar]| {
+            types.len() == expected.len()
+                && types
+                    .iter()
+                    .zip(expected)
+                    .all(|(ty, &value)| Scalar::from_type(ty).ok() == Some(value))
+        };
+        matches(ty.params(), &self.params) && matches(ty.results(), &[self.result])
     }
 
     pub fn normalize(cases: &mut [Self]) -> Result<()> {
@@ -599,22 +610,24 @@ impl Report {
             let after = after.get(name);
             let empty = crate::source::contract::Contract::default();
             if before.map_or(&empty, |r| &r.contract) != after.map_or(&empty, |r| &r.contract) {
-                let describe = |rule: Option<&crate::source::contract::Rule>| {
-                    serde_json::to_value(rule.map(|r| &r.contract))
-                };
+                let describe =
+                    |rule: Option<&Rule>| serde_json::to_value(rule.map(|r| &r.contract));
                 changes.push(format!(
                     "{name}: contract changed from {} to {} (implication unknown)",
                     describe(before)?,
                     describe(after)?
                 ));
             }
-            let properties = |r: Option<&crate::source::contract::Rule>| {
+            fn properties(r: Option<&Rule>) -> impl Iterator<Item = GeneratorSettings<'_>> {
+                // Older combined reports may list an identical generator once
+                // per source. Compare settings in first-declaration order.
+                let mut seen = std::collections::BTreeSet::new();
                 r.into_iter()
                     .flat_map(|r| &r.properties)
-                    .map(|p| serde_json::json!([p.name, p.seed, p.cases, p.ranges, p.oracle]))
-                    .collect::<Vec<_>>()
-            };
-            if properties(before) != properties(after) {
+                    .map(|p| p.settings())
+                    .filter(move |&key| seen.insert(key))
+            }
+            if !properties(before).eq(properties(after)) {
                 changes.push(format!("{name}: generator changed"));
             }
         }

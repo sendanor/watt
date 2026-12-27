@@ -988,14 +988,37 @@ test("WASI commands get only argv and stdin and report both streams and status",
   assert.ok((await post({ action: "shell", raw: "run --wasi bin/hello.wasm", revision: 0 }, "other-wasi")).error);
 });
 
+const scalarCalls = `(module
+  (func (export "main") (result i32) (test (args) (expect 12)) i32.const 12)
+  (func (export "twice 8") (result i32) i32.const 42)
+  (func (export "sum") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+  (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))`;
+
+test("scalar calls preserve quoted names and argument boundaries", async () => {
+  const owner = "scalar-arguments";
+  const files = { "math.watt": scalarCalls };
+  const artifacts = { "math.wasm": encode(compile(modules.compiler, files, "math.watt")) };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
+  const before = await snapshot(env.DB, owner);
+  const cmd = raw => post({ action: "shell", raw, revision: before.revision }, owner);
+  for (const input of ["math.watt", "math.wasm"]) {
+    assert.equal((await cmd('run --invoke "twice 8" ' + input)).output, "42");
+    assert.equal((await cmd("run " + input + " twice 8")).output, "16");
+    assert.equal((await cmd("run " + input + " sum 7 8")).output, "15");
+    for (const words of ['--invoke ""', 'twice "" 8', '"twice  8"', 'sum "7 8"', '--invoke "twice 9"']) {
+      const result = await cmd("run " + input + " " + words);
+      assert.equal(result.passed, false, words);
+      assert.match(result.output, /^Error:/, words);
+    }
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 for (const root of ["image", "tree", "/home"]) {
   test("binary execution and replay only read " + root, async () => {
     const owner = "disk-binary-" + root;
-    const source = `(module
-      (func (export "main") (result i32) (test (args) (expect 12)) i32.const 12)
-      (func (export "twice") (param i32) (result i32) local.get 0 i32.const 2 i32.mul))`;
     const bad = '(module (func (export "main") (result i32) i32.const 1))';
-    await commit(env.DB, owner, { revision: 0, directories: [], files: { "math.watt": source },
+    await commit(env.DB, owner, { revision: 0, directories: [], files: { "math.watt": scalarCalls },
       artifacts: { "bad.wasm": encode(compile(modules.compiler, { "bad.watt": bad }, "bad.watt")) } });
     let revision = 1;
     const cmd = raw => post({ action: "shell", raw, revision }, owner);
@@ -1014,6 +1037,8 @@ for (const root of ["image", "tree", "/home"]) {
     assert.equal((await cmd("run --disk " + root + " math.wasm")).output.trim(), "12");
     assert.equal((await cmd("run --invoke twice --disk " + root + " /home/math.wasm -3")).output.trim(), "-6");
     assert.equal((await cmd("run math.wasm twice 8 --disk " + root)).output.trim(), "16");
+    assert.equal((await cmd('run math.wasm --invoke "twice 8" --disk ' + root)).output, "42");
+    assert.equal((await cmd('run --disk ' + root + ' math.wasm sum "7 8"')).passed, false);
     const replay = "test --disk " + root + " suite.wasm ";
     assert.equal((await cmd(replay + "--target math.wasm")).passed, true);
     const failed = await cmd(replay + "--impl bad.wasm");
@@ -1690,10 +1715,13 @@ test("previously pinned tools retain only the original two compiler grants", () 
   const plan = (raw) => dispatch(modules, profile, ["watt.wasm"], raw + "\n");
   assert.equal(plan("test a.watt a.wasm b.wasm r.json").calls.length, 3);
   assert.equal(plan("test a.watt").calls.length, 3);
+  // Before inspect2 handled external text, this scratch launch still
+  // used build (4240). Current validation uses check (4310).
   const legacyDoc = shell.replace(
     "(if (i32.or (i32.and (local.get $doc) (i32.ne (i32.and (local.get $format) (i32.const 16)) (i32.const 0)))",
     "(if (i32.or (i32.const 0)",
-  );
+  ).replace("(call $compile_arguments (i32.const 4310) (local.get $file)",
+    "(call $compile_arguments (i32.const 4240) (local.get $file)");
   assert.notEqual(legacyDoc, shell);
   const doc = "doc --root src src/entry.watt --external docs/stub.watt --format tasks";
   profile.shell = asTool(legacyDoc);
@@ -3191,6 +3219,36 @@ test("Studio trap diagnostics keep the failed test name on one line", async () =
     assert.equal(result.revision, saved.revision);
     assert.match(result.output, /^Error: Unexpected trap in test_id@first\\nPASS forged: .*unreachable.*$/);
   }
+});
+
+test("saved suites can only import functions from the target", async () => {
+  const owner = "test-import-kinds";
+  const binary = text => encode(compile(modules.compiler, { "input.wat": text }, "input.wat"));
+  const artifacts = { "target.wasm": binary(`(module
+    (memory (export "buffer") 1)
+    (global (export "count") i32 (i32.const 1))
+    (table (export "jump") 1 funcref)
+    (func (export "read") (result i32) i32.const 1))`) };
+  const cases = [
+    ["read", "(func $read (result i32))", "call $read"],
+    ["buffer", "(memory 1)", "memory.size"],
+    ["count", "(global i32)", "global.get 0"],
+    ["jump", "(table 1 funcref)", "i32.const 1"],
+  ];
+  for (const [member, type, body] of cases) {
+    artifacts[member + ".wasm"] = binary(`(module
+      (import "target" "${member}" ${type})
+      (func (export "test_state") (result i32) ${body}))`);
+  }
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {}, artifacts });
+  const before = await snapshot(env.DB, owner);
+  for (const [member] of cases) {
+    const raw = `test --disk /home ${member}.wasm --target target.wasm`;
+    const result = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.equal(result.passed, member === "read", result.output || result.error);
+    assert.equal(result.output.trim(), member === "read" ? "PASS test_state" : "Error: incompatible binding target." + member);
+  }
+  assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
 test("Studio link diagnostics keep missing bindings on one line", () => {
