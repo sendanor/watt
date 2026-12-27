@@ -2414,6 +2414,16 @@ test("shared WATT CLI builds and tests programs, preserving disk artifacts acros
   assert.equal((await cmd("check suite.wasm out.wasm")).passed, false);
   assert.equal((await cmd("run out.wasm add 2 3")).output, "5");
   for (const raw of [
+    "build main.watt -o",
+    "build main.watt -o --json",
+    "build main.watt --typo.wasm",
+    "profile nested/app.wasm --report --typo.json",
+    "profile nested/app.wasm --pprof --typo.pb",
+  ]) {
+    // Reject in the shared CLI before the worker checks path extensions.
+    assert.match((await cmd(raw)).error, /usage/i, raw);
+  }
+  for (const raw of [
     "run missing.wasm",
     "build main.watt main.watt",
     "test main.watt a.wasm b.wasm main.watt",

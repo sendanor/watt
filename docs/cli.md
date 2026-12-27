@@ -177,6 +177,7 @@ The suggestion never executes. If formatting fails a check, run `watt fmt FILE` 
 - When native `build` or `check` finds an unclosed parenthesis in an imported source, the diagnostic identifies its file and the opening parenthesis. Lines and Unicode columns start at one. Byte ranges start at zero and exclude the end.
 - Use `watt lint --batch --strict --json -- first.watt second.watt` to check several files in one native CLI process. Files run in argument order, even after failures. Each produced report occupies one JSON line. File errors go to stderr, and the highest file exit status becomes the batch status.
 - Pass arguments to a guest after `--`. For example, `watt run --shell --disk my-disk shell.wasm -- --help` prints the guest shell's help.
+- Supply a filename after `-o`, `--report` or `--pprof`. To write a file whose name starts with a dash, give an explicit path such as `./--coverage`. This keeps a following flag from becoming an output file.
 
 ## Lint a WATTLE stdin batch
 
