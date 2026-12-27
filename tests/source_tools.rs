@@ -357,6 +357,82 @@ fn documentation_edits_cannot_remove_a_coverage_minimum() {
 }
 
 #[test]
+fn quoted_parameter_docs_bind_to_the_export_without_changing_its_name() {
+    let p = Project::new("external-quoted-param");
+    let source = r#"(module $shop
+      (func (export "price") (param $"unit price" i32) (result i32) local.get 0))"#;
+    let stub = r#"(module $shop
+      ;; @param {i32} $"unit price" Price in cents.
+      (func $price (param $"unit\20price" i32) (result i32)))"#;
+    p.put("price.wat", source);
+    let args = [
+        "doc",
+        "price.wat",
+        "--external",
+        "docs.wat",
+        "--json",
+        "--strict",
+    ];
+    p.put("docs.wat", stub);
+    let report = parse(&p.cli(&args, 0));
+    assert_eq!(report["diagnostics"], json!([]));
+    let symbol = &report["symbols"][0];
+    assert_eq!(symbol["name"], "price");
+    let field = &symbol["fields"][0];
+    assert_eq!(field["file"], "docs.wat");
+    assert_eq!(field["value"], "Price in cents.");
+    assert_eq!(
+        field["span"]["start"],
+        stub.find("Price in cents.").unwrap()
+    );
+    p.put("docs.wat", &stub.replace("unit price", "unit count"));
+    let warning = parse(&p.cli(&args, 1));
+    assert_eq!(warning["diagnostics"][0]["code"], "UNKNOWN_DOC_PARAM");
+    p.put("docs.wat", &stub.replace(r"unit\20price", r"unit\20count"));
+    assert!(p
+        .cli(&args, 2)
+        .contains("external signature mismatch for price"));
+    assert_eq!(p.read("price.wat"), source.as_bytes());
+}
+
+#[test]
+fn source_preview_keeps_separate_line_endings_and_refuses_invalid_utf8() {
+    let p = Project::new("preview-bytes");
+    let src = "(module\r  \t\n(func))";
+    p.put("lines.wat", src);
+    p.cli(&["fmt", "lines.wat", "--write"], 0);
+    assert_eq!(p.read("lines.wat"), b"(module\r \n  (func))");
+    p.cli(&["fmt", "lines.wat", "--check"], 0);
+    let bad = b"(module ;; \xff\n)";
+    std::fs::write(p.0.join("lines.wat"), bad).unwrap();
+    assert!(p
+        .cli(&["fmt", "lines.wat", "--write"], 2)
+        .contains("valid UTF-8"));
+    assert_eq!(p.read("lines.wat"), bad);
+}
+
+#[test]
+fn selectors_do_not_follow_literal_values_across_block_boundaries() {
+    let p = Project::new("selector-block");
+    let select = ["query", "test.wat", "--select", SELECT];
+    let source = |expr| format!(r#"(module (func $double (export "double") (result i32) {expr}))"#);
+    let direct = source("(block $sum (result i32) (i32.add (i32.const 2) (i32.const 1)))");
+    p.put("test.wat", &direct);
+    let match_at = parse(&p.cli(&select, 0));
+    assert_eq!(match_at["diagnostics"], json!([]));
+    assert_eq!(
+        match_at["node"]["span"]["start"],
+        direct.find(" 2)").unwrap() + 1
+    );
+    let indirect = source("(i32.add (block $value (result i32) (i32.const 2)) (i32.const 1))");
+    p.put("test.wat", &indirect);
+    p.cli(&["check", "test.wat"], 0);
+    assert!(p
+        .cli(&select, 2)
+        .contains("expected one operand match, found 0"));
+}
+
+#[test]
 fn docs_check_names_types_and_external_locations() {
     let p = Project::new("tags");
     let bad = DOC.replace("param cents", "param wrong");
@@ -869,12 +945,13 @@ fn parameter_hints_preserve_source_and_wasm() {
 fn parameter_hints_bind_identifiers_instead_of_export_names() {
     let p = Project::new("hint-identifier");
     // Both calls bind the quoted identifier. The anonymous export has
-    // the same display text as the first call but uses different units.
+    // the same display text as the first named call but uses different units.
+    // A numeric reference gets no hint from either spelling.
     let text = r#"(module
   (func (export "inc") (param $seconds i32) (result i32) (i32.const 77))
   (func $"inc" (param $metres i32) (result i32) (local.get $metres))
   (func $probe (export "probe") (result i32)
-    (; 🌍 ;) (i32.add (call $inc (i32.const 3)) (call $"in\63" (i32.const 5)))))"#
+    (drop (call 1 (i32.const 4))) (; 🌍 ;) (i32.add (call $inc (i32.const 3)) (call $"in\63" (i32.const 5)))))"#
         .replace('\n', "\r\n");
     p.put("calls.wat", &text);
     let report = parse(&p.cli(
@@ -1854,6 +1931,67 @@ fn incomplete_buffers_do_not_break_later_requests() {
     let response = parse(result.split_once("\r\n\r\n").unwrap().1);
     assert_eq!(response["params"]["diagnostics"], json!([]));
     assert!(!p.0.join("new.watt").exists());
+}
+
+#[test]
+fn malformed_argument_forms_cannot_be_edited_as_literal_fields() {
+    let p = Project::new("draft-arguments");
+    let valid = r#"(module (func $id (export "id") (param i32 i32) (result i32)
+        (test (args 7 11) (expect 11)) local.get 1))"#;
+    let invalid = valid.replace("args 7", "args (i32.const 7)");
+    for (text, malformed) in [(invalid.as_str(), true), (valid, false)] {
+        p.put("draft.watt", text);
+        let report = parse(&p.cli(&["query", "draft.watt"], 0));
+        assert_eq!(
+            !report["diagnostics"].as_array().unwrap().is_empty(),
+            malformed
+        );
+        let fields = report["symbols"][0]["fields"].as_array().unwrap();
+        assert_eq!(
+            fields.iter().any(|f| f["id"] == "id/test/0/arg/0"),
+            !malformed
+        );
+        let second = fields
+            .iter()
+            .find(|f| f["id"] == "id/test/0/arg/1")
+            .unwrap();
+        assert_eq!(second["value"], "11");
+        assert_eq!(second["span"]["start"], text.find("11").unwrap());
+    }
+}
+
+#[test]
+fn a_record_selector_drops_the_layout_on_a_broken_revision() {
+    let p = Project::new("layout-revisions");
+    let good = "(module (record $Point (field $x i32)))";
+    let bad = "(module (record $Point (field $x i32 offset=1)))";
+    let doc = json!({"uri":"untitled:point"});
+    let select = |id, name| {
+        json!({"method":"watt/query","id":id,
+        "params":{"textDocument":doc,"select":name}})
+    };
+    let layout = r#"(type "Point")"#;
+    let replies = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":doc["uri"],"version":1,"text":good}}}),
+            select(1, layout),
+            json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri":doc["uri"],"version":2},"contentChanges":[{"text":bad}]}}),
+            select(2, layout),
+            select(3, r#"(typename "Point")"#),
+            json!({"method":"textDocument/hover","id":4,"params":{
+            "textDocument":doc,"position":{"line":0,"character":bad.len()}}}),
+        ],
+    );
+    let reply = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(reply(1)["result"]["type"]["size"], 4);
+    let broken = &reply(2)["result"];
+    assert_eq!(broken.get("type"), Some(&Value::Null));
+    assert_eq!(broken["diagnostics"][0]["code"], "INVALID_SOURCE");
+    assert_eq!(reply(3)["error"]["code"], -32602);
+    assert_eq!(reply(4).get("result"), Some(&Value::Null));
 }
 
 #[test]
