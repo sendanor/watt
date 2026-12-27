@@ -2917,3 +2917,42 @@ fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
     assert_eq!(problem["span"]["start"], prefix.len(), "{problem}");
     p.cli(&["check", "types.wat"], 2);
 }
+
+#[test]
+fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
+    let p = Project::new("instruction-type-sites");
+    let source = include_str!("../examples/compat/multivalue.wat");
+    let query = ["query", "multi.wat"];
+    let build = ["build", "multi.wat", "--no-cache", "-o", "multi.wasm"];
+    p.put("multi.wat", source);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.cli(&build, 0);
+    let previous = p.read("multi.wasm");
+    assert_eq!(p.cli(&["run", "multi.wasm"], 0), "42\n");
+
+    // The valid call shares a signature with $pair. Change only the use,
+    // leaving the earlier declaration and all unrelated type uses intact.
+    for (marker, expected, rejected) in [
+        ("call_indirect (param ", "i32", "v128"),
+        ("call_indirect (param i32) (result i32 ", "i64", "externref"),
+        ("block $exit (result i32 ", "i64", "funcref"),
+        ("(block (param i32) (result i64 ", "f64", "v128"),
+    ] {
+        let start = source.find(marker).unwrap() + marker.len();
+        let prefix = &source[..start];
+        let tail = source[start..].strip_prefix(expected).unwrap();
+        let line = prefix.lines().count();
+        let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        p.put("multi.wat", &format!("{prefix}{rejected}{tail}"));
+        let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{marker}");
+        assert_eq!(
+            issue["span"],
+            json!({"start":start, "end":start+1, "line":line, "column":column}),
+            "{marker}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("near byte {start}:")), "{error}");
+        assert_eq!(p.read("multi.wasm"), previous);
+    }
+}
