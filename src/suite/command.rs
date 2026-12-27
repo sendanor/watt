@@ -149,14 +149,19 @@ impl Options {
                     rules.insert(name, rule);
                 }
             }
-            for mut c in extra.tests {
-                if let Some(prior) = tests.iter().find(|t| t.target == c.target) {
+            // The interface supplies the import type even for members with
+            // no external cases. A trap test drops the call result, so the
+            // Wasm validator alone cannot detect a changed result type.
+            for case in &tests {
+                if let Some(ty) = interface.get(&case.target) {
                     ensure!(
-                        prior.compatible(&c),
+                        case.matches_signature(ty),
                         "external signature mismatch for {}",
-                        crate::output::single_line(&c.target)
+                        crate::output::single_line(&case.target)
                     );
                 }
+            }
+            for mut c in extra.tests {
                 if let Some(prior) = tests.iter_mut().find(|t| t.id == c.id) {
                     ensure!(
                         prior.expect == c.expect

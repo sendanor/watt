@@ -269,6 +269,17 @@ impl Case {
         self.params == other.params && self.result == other.result
     }
 
+    fn matches_signature(&self, ty: &FuncType) -> bool {
+        let matches = |types: &[wasmparser::ValType], expected: &[Scalar]| {
+            types.len() == expected.len()
+                && types
+                    .iter()
+                    .zip(expected)
+                    .all(|(ty, &value)| Scalar::from_type(ty).ok() == Some(value))
+        };
+        matches(ty.params(), &self.params) && matches(ty.results(), &[self.result])
+    }
+
     pub fn normalize(cases: &mut [Self]) -> Result<()> {
         Self::normalize_with_location(cases, Span::clone)
     }
