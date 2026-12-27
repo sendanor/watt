@@ -431,6 +431,18 @@ impl<'a> Input<'a> {
         }
     }
 
+    // Keep an entry tree alive through frontend selection. Callers may
+    // inspect it again in the callback, but cannot retain it for another
+    // revision or hold it during execution of the guest compiler.
+    pub(crate) fn with_tree<T>(self, read: impl FnOnce(Input<'_>) -> Result<T>) -> Result<T> {
+        self.with_module(|root| {
+            read(Input {
+                text: self.text,
+                root: Some(root),
+            })
+        })
+    }
+
     fn with_module<T>(self, read: impl FnOnce(&Form<'_>) -> Result<T>) -> Result<T> {
         match self.root {
             Some(root) => read(root),
@@ -484,14 +496,16 @@ pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
 }
 
 pub(crate) fn dependency_sites(
-    raw: Input<'_>,
+    input: Input<'_>,
+    raw: &str,
     expanded: &expand::Expansion,
 ) -> Result<(Vec<(String, usize)>, bool)> {
-    raw.expanded(&expanded.text).with_module(|root| {
+    debug_assert_eq!(input.text(), expanded.text);
+    input.with_module(|root| {
         collect_dependencies(
             root,
             |path, start| (path, start),
-            |at| Span::at(raw.text, expanded.original(at), 1),
+            |at| Span::at(raw, expanded.original(at), 1),
         )
     })
 }
