@@ -1211,23 +1211,49 @@ fn literal_precondition_diagnostic_identifies_the_call_instruction() {
         let build = ["build", "entry.watt", "-o", "value.wasm"];
         p.put("entry.watt", &template.replace("VALUE", "5"));
         p.cli(&build, 0);
+        // A trapping predicate and a false result both identify the call,
+        // but only the former should mention the arithmetic failure.
+        let division = template.replace(
+            "(i32.gt_s (local.get $v) (i32.const 0))",
+            "(i32.div_s (i32.const 5) (local.get $v))",
+        );
+        p.put("entry.watt", &division.replace("VALUE", "5"));
+        p.cli(&build, 0);
         let previous = p.read("value.wasm");
-        let bad = template.replace("VALUE", "0");
-        let byte = bad.find("call ").unwrap();
-        let column = bad[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
-        p.put("entry.watt", &bad);
-        let stderr = p.cli(&build, 2);
-        assert!(
-            stderr.contains(&format!("6:{column}: PRECONDITION_FAILED")),
-            "{stderr}"
-        );
-        assert_eq!(p.read("value.wasm"), previous);
-        let json = p.cli(&["query", "entry.watt", "--format", "json"], 0);
-        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            report["diagnostics"][0]["span"],
-            serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
-        );
+        for (src, value, reason) in [
+            (&template, "0", "PRECONDITION_FAILED"),
+            (&division, "6", "PRECONDITION_FAILED"),
+            (&division, "0", "predicate trapped"),
+        ] {
+            let bad = src.replace("VALUE", value);
+            let byte = bad.find("call ").unwrap();
+            let column = bad[..byte].rsplit('\n').next().unwrap().chars().count() + 1;
+            p.put("entry.watt", &bad);
+            let stderr = p.cli(&build, 2);
+            assert!(stderr.contains(&format!("6:{column}:")), "{stderr}");
+            if reason == "PRECONDITION_FAILED" {
+                assert!(
+                    stderr.contains(&format!("6:{column}: {reason}")),
+                    "{stderr}"
+                );
+            }
+            assert_eq!(p.read("value.wasm"), previous);
+            let json = p.cli(&["query", "entry.watt", "--format", "json"], 0);
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let error = &report["diagnostics"][0];
+            assert_eq!(
+                error["span"],
+                serde_json::json!({"line": 6, "column": column, "start": byte, "end": byte + 1})
+            );
+            for text in [stderr.as_str(), error["message"].as_str().unwrap()] {
+                assert!(text.contains(reason), "{text}");
+                assert_eq!(
+                    text.contains("divide by zero"),
+                    reason == "predicate trapped",
+                    "{text}"
+                );
+            }
+        }
     }
 }
 
