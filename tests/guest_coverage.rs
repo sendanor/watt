@@ -978,6 +978,25 @@ fn compiler_source_lines() -> Result<()> {
     let private = "(module (func $rise (result i32) (test $one (args) (expect 1)) i32.const 1))";
     run(private, &build, 2, Host::Normal)?;
     run(&private.replace("$rise ", ""), &build, 2, Host::Normal)?;
+    // Both paths fit the compiler, but the pair can overflow an editor
+    // message. Exercise the linked form and the repeated entry path.
+    let prefix = "directory/".repeat(49);
+    fs::create_dir_all(dir.0.join(&prefix))?;
+    let name = format!("{prefix}input.watt");
+    let deep = ["build", name.as_str(), "-o", "output.wasm"];
+    let path = dir.0.join(&name);
+    fs::write(
+        dir.0.join(format!("{prefix}leaf.watt")),
+        r#"(module (func (export "f") call $missing))"#,
+    )?;
+    fs::write(&path, r#"(module (import-source "leaf.watt" "f" (func)))"#)?;
+    run("", &deep, 2, Host::Normal)?;
+    fs::write(
+        path,
+        r#"(module (func (export "f") (result i32)
+          (test $x (args) (expect 1)) (test $x (args) (expect 1)) i32.const 1))"#,
+    )?;
+    run("", &deep, 2, Host::Normal)?;
     fs::write(
         dir.0.join("lib/add.watt"),
         private.replace(
@@ -1044,6 +1063,12 @@ fn documentation_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     assert_eq!(fields[0]["id"], "void/doc/description/1");
     assert_eq!(fields[0]["value"], "Drop the value.");
     assert_eq!(view["symbols"][1]["fields"][1]["span"]["line"], 6);
+
+    fs::write(&file, "(module\n;; @since {release} 1.0\n(func $add))")?;
+    let view: serde_json::Value = serde_json::from_slice(&run(&["query", "example"], "", 0)?)?;
+    let since = &view["symbols"][0]["fields"][0];
+    assert_eq!(since["id"], "add/doc/since");
+    assert_eq!(since["value"], "1.0");
 
     // A word with a shared prefix is still prose, including when
     // an embedded zero coincides with the vocabulary terminator.
@@ -1179,10 +1204,20 @@ fn quoted_parameters(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     }
     assert_eq!(warnings[tags.len()]["code"], "DOC_PARAM_TYPE");
 
-    // An invalid spelling must never compare equal to a decoded
-    // parameter, even if its raw bytes spell the same text.
     let bind = ["doc-bind", "example", "external"];
     let stub = dir.0.join("external");
+    // Escaping a named type is allowed. Removing its sigil is not.
+    fs::write(&file, "(module $m (func $f (param $v $Age) (result $i32)))")?;
+    for (result, code) in [(r#"$"i\33\32""#, 0), ("i32", 2)] {
+        fs::write(
+            &stub,
+            format!(r#"(module $m (func $f (param $v $"A\67e") (result {result})))"#),
+        )?;
+        let output = run(&bind, "", code)?;
+        assert_eq!(output.is_empty(), code != 0);
+    }
+    // An invalid spelling must never compare equal to a decoded
+    // parameter, even if its raw bytes spell the same text.
     for (name, quoted) in [("$bad[", r#"$"bad[""#), ("$", r#"$"valid""#)] {
         fs::write(&file, format!("(module $m (func $f (param {quoted} i32)))"))?;
         fs::write(&stub, format!("(module $m (func $f (param {name} i32)))"))?;
@@ -1193,6 +1228,44 @@ fn quoted_parameters(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
 
 fn external_documentation(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     let file = dir.0.join("example");
+    let stub = dir.0.join("external");
+    let bind = ["doc-bind", "example", "external"];
+    // A selector must be a real identifier or export. Generated display
+    // keys can coincide with both, in either document.
+    fs::write(&file, r##"(module $m (func) (func $"#0"))"##)?;
+    fs::write(&stub, r#"(module $m (func $"\230"))"#)?;
+    assert_eq!(run(&bind, "", 0)?, br##"["\"#0\""]"##);
+    fs::write(&stub, "(module $m (func))")?;
+    assert!(run(&bind, "", 2)?.is_empty());
+    fs::write(&file, "(module $m (func $read) (func $read#1))")?;
+    fs::write(
+        &stub,
+        r#"(module $m (func $read) (func) (export "read" (func 1)))"#,
+    )?;
+    assert_eq!(run(&bind, "", 0)?, br#"["read","read"]"#);
+
+    // Quotes protect both delimiters inside the second result name.
+    let tags = r#"(module $m
+;; @param {$"A\u{67}e"} age Count.
+;; @returns {$"A\67e" $"unit }"} Pair.
+(func $f (param $age $Age) (result $Age $"unit }")))"#;
+    let lint = ["doc", "example", "--json", "--strict"];
+    for (types, status) in [
+        (r#"$"A\67e" $"unit }""#, 0),
+        ("$", 1),
+        ("$Age", 1),
+        (r#"$Age $"unit }" i32"#, 1),
+        (r#"$Age $"open"#, 1),
+    ] {
+        fs::write(&file, tags.replace(r#"$"A\67e" $"unit }""#, types))?;
+        let report: serde_json::Value = serde_json::from_slice(&run(&lint, "", status)?)?;
+        let warnings = report["diagnostics"].as_array().unwrap();
+        assert_eq!(warnings.len(), status as usize);
+        if status != 0 {
+            assert_eq!(warnings[0]["code"], "DOC_RETURN_TYPE");
+        }
+    }
+
     // An anonymous stub binds by export. Both tags name parameter zero.
     fs::write(
         &file,
@@ -1320,20 +1393,22 @@ fn duplicate_regions(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     assert_eq!(after["symbol"], "$after");
     assert_eq!(after["blocks"][0]["values"], serde_json::json!(["1"]));
 
-    // Each spelling fits separately. Decoding both for comparison
-    // must stop before crossing into the source-import table.
-    let name = "x".repeat(165);
-    fs::write(
-        &file,
-        format!(
-            r#"(module (func $"{}" nop) (func $caller call ${}) (func $ok nop))"#,
-            name, name,
-        ),
-    )?;
-    let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
-    let view: serde_json::Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(view["skipped"], 1);
-    assert_eq!(view["functions"][1]["symbol"], "$ok");
+    // At 165 bytes the names fit separately but not together. At 321
+    // even one spelling would run into the source-import table.
+    for len in [165, 321] {
+        let name = "x".repeat(len);
+        fs::write(
+            &file,
+            format!(
+                r#"(module (func $"{}" nop) (func $caller call ${}) (func $ok nop))"#,
+                name, name,
+            ),
+        )?;
+        let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+        let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(view["skipped"], 1);
+        assert_eq!(view["functions"][1]["symbol"], "$ok");
+    }
     Ok(())
 }
 
@@ -1514,6 +1589,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "bench x --root src --emit-wasm -o test.wasm",
             ] { run(&[], &format!("{line}\n"),0)?; }
             for command in [
+                "build x -o",
+                "build x -o --json",
+                "profile x --pprof --typo.pb",
+                "profile x --report --typo.json",
                 "profile x --pprof a.json",
                 "profile x --iterations 101",
                 "profile x --unknown y",
