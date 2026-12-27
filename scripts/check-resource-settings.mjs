@@ -238,9 +238,28 @@ function checkBinaryBenchmarkRoot() {
   assert.deepEqual(readFileSync(join(work, "binary.disk")), before)
 }
 
+function checkBenchmarkStartFuel() {
+  // The target traps in the fixture only if its initializer ran to completion.
+  writeFileSync(join(work, "trapping.wat"), `(module
+    (func $init i32.const 5 drop i32.const 3 drop)
+    (start $init)
+    (func (export "square") (param i32) (result i32) unreachable))`)
+  run(["build", "trapping.wat", "-o", "trapping.wasm"])
+  run(["disk", "put", "binary.disk", "trapping.wasm", "trapping.wasm"])
+  const before = readFileSync(join(work, "binary.disk"))
+  const args = ["run", "--shell", "--disk", "binary.disk", "watt.wasm", "--",
+    "bench", "cases.wasm", "--target", "trapping.wasm", "--json", "--report", "new.json"]
+  const setup = run(args, { WATT_BENCH_SETUP_FUEL: "1" }, /fuel limit 1, set WATT_BENCH_SETUP_FUEL/)
+  assert.equal(setup.length, 0)
+  const trap = run(args, {}, /^(?!.*(?:fuel limit|FUEL)).*unreachable/s)
+  assert.equal(trap.length, 0)
+  assert.deepEqual(readFileSync(join(work, "binary.disk")), before)
+}
+
 function checkBenchSettings() {
   copyFileSync(join(root, "examples/measure/square.watt"), join(work, "square.watt"))
   checkBinaryBenchmarkRoot()
+  checkBenchmarkStartFuel()
   run(["disk", "put", "qa.disk", "square.watt", "square.watt"])
   for (const prefix of [[], shell]) {
     const args = [...prefix, "bench", "square.watt", "--iterations", "7", "--samples", "3", "--json"]
@@ -252,13 +271,19 @@ function checkBenchSettings() {
     const changed = JSON.parse(run([...args, "--baseline", "baseline.json"],
       { ...settings, WATT_BENCH_FUEL: "2200000" }))
     assert.equal(changed.comparisons[0].reason, "ENVIRONMENT_CHANGED_OR_UNKNOWN")
-    run([...args, "--report", "baseline.json"], { WATT_BENCH_FUEL: "1" }, fuel)
+    const failed = run([...args, "--report", "baseline.json"], { WATT_BENCH_FUEL: "1" },
+      /fuel limit 1, set WATT_BENCH_FUEL/)
+    assert.equal(failed.length, 0)
     run(args, { WATT_BENCH_SETUP_FUEL: "0" }, /WATT_BENCH_SETUP_FUEL/)
     run(args, { WATT_BENCH_FUEL: "18446744073709551616" }, /WATT_BENCH_FUEL/)
     const recheck = [...prefix, "bench", "--recheck", "baseline.json", "--max-ns", "1000000000", "--json"]
     const saved = JSON.parse(run(recheck, { WATT_BENCH_FUEL: "1" }))
     assert.deepEqual(saved.runtime, baseline.runtime)
-    if (prefix.length) run(recheck, { WATT_BENCH_RECHECK_FUEL: "1" }, fuel)
+    if (prefix.length) {
+      const exhausted = run(recheck, { WATT_BENCH_RECHECK_FUEL: "1" },
+        /fuel limit 1, set WATT_BENCH_RECHECK_FUEL/)
+      assert.equal(exhausted.length, 0)
+    }
   }
   // The five initial files, square.watt and its report fill the grant.
   // Reject the write before printing either a text verdict or JSON.

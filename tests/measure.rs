@@ -1439,3 +1439,70 @@ fn profile_paths_resolve_from_the_invocation_directory() {
         .contains("source escapes workspace"));
     assert_eq!(p.read("counts.pb"), previous);
 }
+
+#[test]
+fn benchmark_exhaustion_names_the_store_grant_without_replacing_the_report() {
+    let p = project("bench-fuel");
+    p.cli(
+        &["bench", "square.watt", "--emit-wasm", "-o", "cases.wasm"],
+        0,
+    );
+    p.cli(&["build", "square.watt", "-o", "square.wasm"], 0);
+    // A small setup grant stops the initializer. With enough fuel the same
+    // target reaches a real trap, which must keep its own cause.
+    p.put(
+        "trap.wat",
+        r#"(module
+          (func $init i32.const 5 drop i32.const 3 drop)
+          (start $init)
+          (func (export "square") (param i32) (result i32) unreachable))"#,
+    );
+    p.cli(&["build", "trap.wat", "-o", "trap.wasm"], 0);
+    let args = |target: &'static str| {
+        [
+            "bench",
+            "cases.wasm",
+            "--target",
+            target,
+            "--report",
+            "prior.json",
+            "--json",
+        ]
+    };
+    p.cli(&args("square.wasm"), 0);
+    let prior = p.read("prior.json");
+    let reject = |target: &'static str, setup: &str, case: &str, cause: &str| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(args(target))
+            .env("WATT_BENCH_SETUP_FUEL", setup)
+            .env("WATT_BENCH_FUEL", case)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{err}");
+        assert!(result.stdout.is_empty(), "{err}");
+        assert!(err.contains(cause), "{err}");
+        if cause == "unreachable" {
+            assert!(
+                !err.contains("FUEL") && !err.contains("fuel limit"),
+                "{err}"
+            );
+        } else {
+            assert!(!err.contains("backtrace"), "{err}");
+        }
+        assert_eq!(p.read("prior.json"), prior);
+    };
+    reject(
+        "trap.wasm",
+        "1",
+        "1000000",
+        "fuel limit 1, set WATT_BENCH_SETUP_FUEL",
+    );
+    // Run out during the fixture, warmup and a timed batch respectively.
+    for fuel in ["1", "24", "480"] {
+        let cause = format!("fuel limit {fuel}, set WATT_BENCH_FUEL");
+        reject("square.wasm", "1000000", fuel, &cause);
+    }
+    reject("trap.wasm", "1000000", "1000000", "unreachable");
+}
