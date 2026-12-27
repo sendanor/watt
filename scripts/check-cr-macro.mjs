@@ -103,7 +103,14 @@ try {
     .replace("(func $add ", '(func $"add" ')
   writeFileSync(join(dir, "stages.watt"), stages)
   writeFileSync(join(dir, "wrong.watt"), stages.replace('$"positive"', '$"Positive"'))
-  files.push("stages.watt", "wrong.watt")
+  // A declared type at the start of a local group denotes unnamed slots.
+  // None of these unused types may capture a generated pipeline local.
+  const types = [
+    '(alias $"a\\63c" i32)', "(alias $index i32)", "(distinct $x i32)",
+    "(distinct $k0 i32)", "(alias $v1 i32)",
+  ]
+  writeFileSync(join(dir, "types.watt"), stages.replace("(module", "(module\n  " + types.join("\n  ")))
+  files.push("stages.watt", "wrong.watt", "types.watt")
   function checkPipeline(file, flags) {
     const args = ["expand", file, "--json", ...flags]
     commands.push(args.join(" "))
@@ -113,9 +120,13 @@ try {
     run(["build", "expanded.watt", "-o", "stages.wasm"])
     const module = new WebAssembly.Module(readFileSync(join(dir, "stages.wasm")))
     assert.equal(new WebAssembly.Instance(module).exports.main(), 10)
+    return report.text
   }
   for (const flags of [[], ["--unfused"]]) {
-    checkPipeline("stages.watt", flags)
+    const plain = checkPipeline("stages.watt", flags)
+    const names = flags.length ? ["acc", "k0", "v0", "k1", "v1", "k2", "v2"] : ["acc", "index", "x"]
+    assert.ok(plain.includes(names.map(name => "(local $" + name + " i32)").join(" ")))
+    checkPipeline("types.watt", flags)
     assert.match(run(["expand", "wrong.watt", "--json", ...flags], undefined, 2), /unknown pipeline stage/)
   }
 
