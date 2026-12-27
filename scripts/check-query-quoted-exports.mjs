@@ -173,7 +173,7 @@ function checkLocals(report) {
 // A literal $cost parameter (declared as $$cost) wins over removing a leading $.
 const documented = [
   "(module",
-  "  ;; Price in €.",
+  "  ;; @param\0@return Price in €.",
   "  ;; @param {i32} cost Fee.",
   '  (func $quoted (param $"co\\73t" i32))',
   '  ;; @param {i32} $"co\\73t" Fee.',
@@ -190,6 +190,11 @@ const documented = [
 const incorrect = documented.replace("{i32} cost", "{i64} cost").replace("$cost Fee.", "$count Fee.")
   .replace('{i32} $"net fee"', '{i64} $"net fee"').replace(' b" Quoted.', ' c" Quoted.')
 function checkParams(report, wrong) {
+  // These tags are adjacent in the guest vocabulary. An embedded zero in
+  // the source must not let one keyword match across its terminator.
+  const prose = report.symbols[0].fields[0]
+  assert.equal(prose.id, "quoted/doc/description/0")
+  assert.equal(prose.value, "@param\0@return Price in €.")
   assert.deepEqual(report.symbols.map(s => s.params.map(([name]) => name)),
     [['"co\\73t"'], ["cost"], ["cost", "$cost"], ['"cost"'], ['"net fee"'], ['"a\\22\\20b"']])
   const values = ["Fee.", "Fee.", "Literal.", "Fee.", "Amount in €.", "Quoted."]

@@ -325,10 +325,8 @@
         (i32.le_u (i32.sub (local.get $c) (i32.const 9)) (i32.const 1)))))
 
   ;; Match a token without decoding escapes or modifying source bytes.
-  (func $word (param $start i32) (param $key i32) (result i32) (local $size i32)
-    (local.set $size (i32.sub (global.get $cursor) (local.get $start)))
-    (if (i32.ne (local.get $size) (call $length (local.get $key))) (then (return (i32.const 0))))
-    (call $equal (local.get $start) (local.get $key) (local.get $size)))
+  (func $word (param $start i32) (param $key i32) (result i32)
+    (call $matches (local.get $start) (global.get $cursor) (local.get $key)))
 
   (global $reviewing (mut i32) (i32.const 0))
 
@@ -586,16 +584,9 @@
   ;; The first byte distinguishes a list, a name and a literal.
   (func $initial (param $p i32) (result i32) (i32.load8_u (i32.load (local.get $p))))
   ;; Match an indexed atom against a vocabulary string.
-  (func $is (param $p i32) (param $literal i32) (result i32) (local $n i32)
-    (local.set $n (i32.load offset=4 (local.get $p)))
-    ;; A header or instruction can be checked against many keywords.
-    ;; Skip the length scan as soon as the first byte rules one out.
-    (if (local.get $n)
-      (then
-        (if (i32.ne (call $initial (local.get $p)) (i32.load8_u (local.get $literal)))
-          (then (return (i32.const 0))))))
-    (if (i32.ne (local.get $n) (call $length (local.get $literal))) (then (return (i32.const 0))))
-    (call $equal (i32.load (local.get $p)) (local.get $literal) (local.get $n)))
+  (func $is (param $p i32) (param $literal i32) (result i32) (local $start i32)
+    (call $matches (local.tee $start (i32.load (local.get $p)))
+      (i32.add (local.get $start) (i32.load offset=4 (local.get $p))) (local.get $literal)))
   ;; Find a direct child with the specified head. Zero means absent.
   (func $child (param $form i32) (param $key i32) (result i32) (local $p i32)
     (local.set $p (call $next (local.get $form)))
@@ -1012,7 +1003,7 @@
     (if (i32.ne (i32.load8_u offset=1 (global.get $cursor)) (i32.const 123))
       (then (return (i32.const -1))))
     (global.set $cursor (i32.add (global.get $cursor) (i32.const 2)))
-    (loop $hexes
+    (loop $hexes (result i32)
       (if (i32.ge_u (global.get $cursor) (local.get $stop))
         (then (return (i32.const -1))))
       (local.set $c (call $peek))
@@ -1031,8 +1022,7 @@
       (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 4)) (local.get $c)))
       (if (i32.gt_u (local.get $cp) (i32.const 0x10ffff)) (then (return (i32.const -1))))
       (local.set $digit (i32.const 1))
-      (br $hexes))
-    unreachable)
+      (br $hexes)))
 
   ;; The review scanner diagnoses malformed Unicode escapes immediately.
   (func $unicode (param $p i32) (result i32) (local $cp i32)
@@ -1088,7 +1078,7 @@
     (if (i32.ge_u (local.get $start) (local.get $stop)) (then (return (i32.const -1))))
     (if (i32.ne (i32.load8_u (local.get $start)) (i32.const 34)) (then (return (i32.const -1))))
     (global.set $cursor (i32.add (local.get $start) (i32.const 1)))
-    (loop $more
+    (loop $more (result i32)
       (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then (return (i32.const -1))))
       (local.set $c (call $peek))
       (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
@@ -1111,8 +1101,7 @@
           (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const -1))))))
       (i32.store8 (i32.add (local.get $out) (local.get $size)) (local.get $c))
       (local.set $size (i32.add (local.get $size) (i32.const 1)))
-      (br $more))
-    unreachable)
+      (br $more)))
 
   ;; The syntax tree retains raw spellings. Validate decoded names before
   ;; using them as UTF-8 in the names arena, including as JSON keys.
@@ -1293,11 +1282,18 @@
   (func $title
     (call $send (i32.const 1) (i32.load (global.get $symbol)) (i32.load offset=4 (global.get $symbol))))
 
-  ;; A short tag must match the complete word, including its length.
-  (func $matches (param $p i32) (param $end i32) (param $literal i32) (result i32) (local $n i32)
-    (local.set $n (i32.sub (local.get $end) (local.get $p)))
-    (if (i32.ne (local.get $n) (call $length (local.get $literal))) (then (return (i32.const 0))))
-    (call $equal (local.get $p) (local.get $literal) (local.get $n)))
+  ;; Compare a byte range with one NUL-terminated vocabulary word.
+  ;; Scan each byte once. Even a matching prefix must end at both
+  ;; boundaries, including when a comment contains an embedded NUL.
+  (func $matches (param $p i32) (param $end i32) (param $literal i32) (result i32) (local $byte i32)
+    (loop $more (result i32)
+      (if (i32.eq (local.get $p) (local.get $end)) (then (return (i32.eqz (i32.load8_u (local.get $literal))))))
+      (if (i32.ne (i32.load8_u (local.get $p)) (local.tee $byte (i32.load8_u (local.get $literal))))
+        (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $byte)) (then (return (i32.const 0))))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (local.set $literal (i32.add (local.get $literal) (i32.const 1)))
+      (br $more)))
 
   ;; Compare an indexed type or parameter identifier to a documentation
   ;; word. Parameter names omit the syntactic dollar sign.
@@ -1357,7 +1353,7 @@
   ;; The caller restores the source cursor after this bounded lookahead.
   (func $parameter_quote_end (param $endp i32) (result i32)
     (local $c i32)
-    (loop $more
+    (loop $more (result i32)
       (if (i32.ge_u (global.get $cursor) (local.get $endp)) (then (return (i32.const 0))))
       (local.set $c (call $peek))
       (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
@@ -1370,8 +1366,7 @@
               (then (call $unicode_value (local.get $endp)))
               (else (call $escape_value (local.get $endp)))))
           (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const 0))))))
-      (br $more))
-    unreachable)
+      (br $more)))
 
   ;; A quoted parameter can contain spaces. Keep the existing word
   ;; boundary for ordinary names and incomplete or malformed tags.
@@ -5432,7 +5427,7 @@
   (func $helper_name_matches (param $quote i32) (param $stop i32)
     (param $name i32) (param $endp i32) (result i32) (local $c i32)
     (global.set $cursor (i32.add (local.get $quote) (i32.const 1)))
-    (loop $more
+    (loop $more (result i32)
       (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then (return (i32.const 0))))
       (local.set $c (call $peek))
       (global.set $cursor (i32.add (global.get $cursor) (i32.const 1)))
@@ -5447,8 +5442,7 @@
               (else (call $escape_value (local.get $stop)))))))
       (if (i32.ne (local.get $c) (i32.load8_u (local.get $name))) (then (return (i32.const 0))))
       (local.set $name (i32.add (local.get $name) (i32.const 1)))
-      (br $more))
-    unreachable)
+      (br $more)))
 
   ;; Also reserve quoted references that do not resolve in the source.
   ;; Otherwise a formerly missing function can become a private helper.
