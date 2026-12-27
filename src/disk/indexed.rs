@@ -324,3 +324,7 @@ pub(super) fn publish(disk: &Disk, generation: u64) -> Result<(Hash, u64)> {
     file.sync_all()?;
     Ok((image_version(&file, sum.into())?, next))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/indexed.rs"]
+mod tests;

@@ -976,6 +976,14 @@ fn disk_preview_keeps_the_saved_entry_but_follows_the_drafts_imports() {
             json!([["src/main.watt", entry]])
         );
     }
+    // A partial edit must not follow imports from either an incomplete
+    // syntax tree or the saved version of that document.
+    let incomplete = "(module (import-source \"old.watt\" \"value\" (func))";
+    p.put("draft", incomplete);
+    assert_eq!(
+        snapshot(&preview)["files"],
+        json!([["src/main.watt", entry]])
+    );
     p.cli(
         &[
             "disk",
@@ -987,6 +995,12 @@ fn disk_preview_keeps_the_saved_entry_but_follows_the_drafts_imports() {
         ],
         2,
     );
+    assert_eq!(p.read("dev"), before);
+
+    p.cli(&["disk", "put", "dev", "partial.watt", "draft"], 0);
+    let before = p.read("dev");
+    let project = snapshot(&["--project", "partial.watt"]);
+    assert_eq!(project["files"], json!([["partial.watt", incomplete]]));
     assert_eq!(p.read("dev"), before);
 }
 
