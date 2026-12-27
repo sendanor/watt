@@ -133,21 +133,8 @@ impl Options {
                     .into_iter()
                     .filter(|(name, _)| interface.contains_key(name)),
             );
-            for (name, mut rule) in extra.rules {
-                if let Some(before) = rules.get_mut(&name) {
-                    ensure!(
-                        before.contract == rule.contract,
-                        "conflicting contracts at {}:{} and {}:{}",
-                        before.origin.as_deref().unwrap_or(path).display(),
-                        before.span,
-                        file.display(),
-                        rule.span
-                    );
-                    before.properties.extend(rule.properties);
-                } else {
-                    rule.origin = Some(file.to_owned());
-                    rules.insert(name, rule);
-                }
+            for (name, rule) in extra.rules {
+                merge_rule(&mut rules, name, rule, path, file)?;
             }
             // The interface supplies the import type even for members with
             // no external cases. A trap test drops the call result, so the
@@ -213,18 +200,7 @@ impl Options {
                     interface.contains_key(name) || case_targets.contains(name.as_str())
                 });
                 for (name, rule) in build.rules.into_iter().chain(additional) {
-                    if let Some(declared) = rules.get(&name) {
-                        ensure!(
-                            declared.contract == rule.contract,
-                            "conflicting contracts at {}:{} and {}:{}",
-                            declared.origin.as_deref().unwrap_or(path).display(),
-                            declared.span,
-                            rule.origin.as_deref().unwrap_or(target).display(),
-                            rule.span
-                        );
-                    } else {
-                        rules.insert(name, rule);
-                    }
+                    merge_rule(&mut rules, name, rule, path, target)?;
                 }
                 code = Some(build.code_sha256);
                 source = Some((target, text, revision));
@@ -290,6 +266,38 @@ impl Options {
         }
         Ok(status)
     }
+}
+
+fn merge_rule(
+    rules: &mut Rules,
+    name: String,
+    mut rule: Rule,
+    entry: &Path,
+    file: &Path,
+) -> Result<()> {
+    if let Some(prior) = rules.get_mut(&name) {
+        ensure!(
+            prior.contract == rule.contract,
+            "conflicting contracts at {}:{} and {}:{}",
+            prior.origin.as_deref().unwrap_or(entry).display(),
+            prior.span,
+            rule.origin.as_deref().unwrap_or(file).display(),
+            rule.span
+        );
+        // Generation has already finished. Keep declarations from both sources
+        // for the report without adding the replacement's cases to the run.
+        if !prior.properties.is_empty() && !rule.properties.is_empty() {
+            let existing: std::collections::BTreeSet<_> =
+                prior.properties.iter().map(|p| p.settings()).collect();
+            rule.properties
+                .retain(|p| !existing.contains(&p.settings()));
+        }
+        prior.properties.extend(rule.properties);
+    } else {
+        rule.origin.get_or_insert_with(|| file.to_owned());
+        rules.insert(name, rule);
+    }
+    Ok(())
 }
 
 fn check_interface(bytes: &[u8], interface: &BTreeMap<String, FuncType>) -> Result<()> {

@@ -3254,6 +3254,82 @@ fn repeating_a_target_contract_does_not_hide_its_generator() {
 }
 
 #[test]
+fn matching_generators_keep_the_first_span_and_distinct_seeds() {
+    use serde_json::{json, Value};
+    let p = Project::new("matching-generators");
+    let generator = "(property $same (seed 42) (cases 1) (range 7 7) (oracle (local.get $x)))";
+    let suite = format!(
+        "(interface $Api (func $id (param $x i32) (result i32) (effects) {generator}))
+         (test-suite $Checks (target $Api))"
+    );
+    let implementation = format!(
+        r#"(module (func (export "id") (param $x i32) (result i32)
+               (effects)
+               {generator}
+               local.get $x))"#
+    );
+    p.put("id.watt", &implementation);
+    p.put("suite.watt", &suite);
+    let report = || -> Value { serde_json::from_slice(&p.read("result.json")).unwrap() };
+    for (first, option, other, text) in [
+        ("id.watt", "--suite", "suite.watt", &implementation),
+        ("suite.watt", "--impl", "id.watt", &suite),
+    ] {
+        p.cli(
+            &["test", first, option, other, "--report", "result.json"],
+            0,
+        );
+        let current = report();
+        let properties = &current["contracts"]["id"]["properties"];
+        assert_eq!(properties.as_array().unwrap().len(), 1);
+        assert_eq!(
+            properties[0]["span"]["start"],
+            text.find(generator).unwrap()
+        );
+        assert_eq!(current["tests"].as_array().unwrap().len(), 1);
+    }
+
+    // Earlier combined reports retained both copies at their own offsets.
+    let mut previous = report();
+    let mut duplicate = previous["contracts"]["id"]["properties"][0].clone();
+    duplicate["span"]["start"] = json!(implementation.find(generator).unwrap());
+    previous["contracts"]["id"]["properties"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    p.put("old.json", &previous.to_string());
+    let args = [
+        "test",
+        "suite.watt",
+        "--impl",
+        "id.watt",
+        "--compare",
+        "old.json",
+        "--report",
+        "result.json",
+    ];
+    p.cli(&args, 0);
+    assert_eq!(report()["changes"], json!([]));
+    p.put("id.watt", &implementation.replace("seed 42", "seed 43"));
+    p.cli(&args, 0);
+    let current = report();
+    let properties = &current["contracts"]["id"]["properties"];
+    assert_eq!(properties.as_array().unwrap().len(), 2);
+    assert_eq!(properties[0]["seed"], 42);
+    assert_eq!(properties[1]["seed"], 43);
+    assert_eq!(current["changes"], json!(["id: generator changed"]));
+    assert_eq!(current["tests"], previous["tests"]);
+
+    let saved = p.read("result.json");
+    p.put(
+        "id.watt",
+        &implementation.replace("(effects)", "(effects global.read)"),
+    );
+    assert!(p.cli(&args, 2).contains("conflicting contracts"));
+    assert_eq!(p.read("result.json"), saved);
+}
+
+#[test]
 fn explicit_source_root_precedes_standalone_suite_reads_and_writes() {
     let p = Project::new("suite-edit-root");
     let source = "(interface $Api\n  ;; @returns {i32} Value.\n  (func $id (param i32) (result i32)))   \n\

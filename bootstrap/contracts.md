@@ -52,6 +52,8 @@ Use `(expect (trap integer-divide-by-zero))` for a specific Wasm trap. Other sup
 
 Pass `--report before.json` when testing source and `--compare before.json` on the next run. The old report must have unique case identities and exports. Its cases do not count toward the current run's `WATT_TEST_CASES` limit.
 
+When a standalone suite runs against a source implementation, only the suite's cases run. The report includes generator declarations from both sources. Identical settings appear once at the first declaration. A change to the seed, range, case count or oracle remains visible even if the sampled inputs happen to match.
+
 Reports distinguish changes to implementation bodies, production bytes, expectations, signatures, contract expressions, generator settings and coverage minimum. A changed predicate may change production guards. The comparison does not infer logical implication. Changing only an expected value leaves production bytes identical. For a failed source case, `run.failures` includes the expected value, actual value and source location. The host replays the call in a fresh pure instance to capture the value without affecting coverage. Use suite source on both sides to compare case declarations. To compare contracts, use the same combination of source and Wasm inputs in both reports. Contract and property spans refer to their original declarations after macro expansion. Running an already emitted suite provides execution results without source declarations.
 
 An explicit label gives a stable ID such as `test_inverse@middle`. Unnamed IDs use the target name and normalized input bits. Give distinct labels to cases sharing inputs. Adding an earlier case may change the positional Wasm export name but leaves existing IDs intact.
