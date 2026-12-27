@@ -834,3 +834,53 @@ fn missing_oracle_keeps_the_decoded_property_name_on_one_error_line() {
         assert_eq!(p.read("cases.wasm"), previous);
     }
 }
+
+#[test]
+fn host_effects_require_a_separator_between_the_two_import_names() {
+    let p = Project::new("host-effect-names");
+    // Either Wasm name can be empty or contain dots. Exercise real calls,
+    // so the accepted spellings must also match the linked effect graph.
+    for (module, field) in [
+        ("", ""),
+        ("", "read"),
+        ("env", ""),
+        ("env.v1", "read"),
+        ("env", "read.v1"),
+    ] {
+        p.put(
+            "import.watt",
+            &format!(
+                r#"(module
+                  (import "{module}" "{field}" (func $read (result i32)))
+                  (func (export "probe") (result i32)
+                    (effects host.{module}.{field}) call $read))"#
+            ),
+        );
+        p.cli(&["check", "import.watt"], 0);
+    }
+
+    // Without an actual import, a malformed declaration must still fail
+    // before replacing either the implementation or a saved suite.
+    for (src, args) in [
+        (
+            r#"(module (func (export "read") (result i32) (effects host.env.read) i32.const 5))"#,
+            &["build", "source.watt", "-o", "saved.wasm"][..],
+        ),
+        (
+            "(interface $Api (func $read (result i32) (effects host.env.read)))
+             (test-suite $Checks (target $Api) (test $read (args) (expect 5)))",
+            &["test", "source.watt", "--emit-wasm", "-o", "saved.wasm"][..],
+        ),
+    ] {
+        p.put("source.watt", src);
+        p.cli(args, 0);
+        let previous = p.read("saved.wasm");
+        for bad in ["host.", "host.env"] {
+            p.put("source.watt", &src.replace("host.env.read", bad));
+            let error = p.cli(&["check", "source.watt"], 2);
+            assert!(error.contains(&format!("unknown effect {bad}")), "{error}");
+            p.cli(args, 2);
+            assert_eq!(p.read("saved.wasm"), previous);
+        }
+    }
+}
