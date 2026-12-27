@@ -3406,6 +3406,48 @@ fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
 }
 
 #[test]
+fn rejected_tags_and_type_forms_keep_their_own_source_location() {
+    let p = Project::new("unsupported-declarations");
+    let prefix = "(module ;; λ🌊\r\n  (type $T (func (param i32)))\r\n  ";
+    let query = ["query", "input.wat"];
+    let build = ["build", "--no-cache", "input.wat", "-o", "saved.wasm"];
+    p.put("input.wat", &format!("{prefix}(func (type $T)))"));
+    p.cli(&build, 0);
+    let saved = p.read("saved.wasm");
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+
+    // Tags and functions may use one synthesized signature but appear in
+    // opposite order in the binary. The first written use owns the error.
+    for (before, rejected) in [
+        ("(func) ", "(tag (type $T))"),
+        ("", "(tag (param i32))"),
+        ("(func) ", "(tag (param v128))"),
+        ("(tag (param i32)) ", "(tag (param v128))"),
+        ("", "(tag (param v128)) (func (param v128))"),
+        ("(func (param ", "v128)) (tag (param v128))"),
+        (r#"(import "m" "t" "#, "(tag (param v128)))"),
+        ("", r#"(tag (import "m" "t") (param v128))"#),
+        ("(func) ", "(type (struct (field i32)))"),
+        ("(func) ", "(type (array i32))"),
+        ("", "(type (sub (func)))"),
+    ] {
+        let at = prefix.len() + before.len();
+        let source = format!("{prefix}{before}{rejected})");
+        p.put("input.wat", &source);
+        let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{source}");
+        assert_eq!(
+            issue["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":3+before.len()}),
+            "{source}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        assert_eq!(p.read("saved.wasm"), saved);
+    }
+}
+
+#[test]
 fn single_result_blocks_select_only_unsupported_operands() {
     let p = Project::new("single-block-sites");
     let prefix = concat!(

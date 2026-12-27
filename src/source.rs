@@ -1019,60 +1019,96 @@ fn signature_location<'a>(
             .nth(index)
             .map(|f| f.start);
     }
-    let CompositeInnerType::Func(signature) = &group.types().next()?.composite_type.inner else {
-        return None;
-    };
-    let (operand, _) = unsupported_signature_operand(signature)?;
-    let locate_operand = |f: &Form<'_>| header_type_location(f, &["param", "result"], operand);
     // Explicit types precede synthesized types, including declarations
-    // written after their first use.
-    if let Some(decl) = root.declaration("type", &[], index) {
-        let function = decl.children.iter().find(|c| c.head() == "func")?;
-        return locate_operand(function);
+    // written after their first use. Unsupported type forms have no
+    // individual function operand to highlight.
+    let declared = root.declaration("type", &[], index);
+    let operand = match &group.types().next()?.composite_type.inner {
+        CompositeInnerType::Func(signature) => unsupported_signature_operand(signature),
+        _ => None,
+    };
+    let Some((operand, _)) = operand else {
+        return declared.map(|decl| decl.start);
+    };
+    let locate_operand = |f: &Form<'_>| header_type_location(f, &["param", "result"], operand);
+    if let Some(decl) = declared {
+        return decl
+            .children
+            .iter()
+            .find(|c| c.head() == "func")
+            .and_then(locate_operand)
+            .or(Some(decl.start));
     }
 
     // A synthesized type has no span. Follow its actual binary uses until
     // the operand is written: an earlier (type N) can omit the signature.
     let mut functions = root.children.iter().filter_map(Form::declared_function);
-    let mut locate = |ty: u32| {
-        let function = functions.next()?;
-        if ty as usize == index {
-            locate_operand(function)
-        } else {
-            None
+    let mut tag_index = 0;
+    let mut locate = |ty| match ty {
+        TypeRef::Func(ty) => {
+            let function = functions.next()?;
+            if ty as usize == index {
+                locate_operand(function)
+            } else {
+                None
+            }
         }
+        TypeRef::Tag(tag) => {
+            let ordinal = tag_index;
+            tag_index += 1;
+            if tag.func_type_idx as usize == index {
+                Some(root.declaration("tag", &["import"], ordinal)?.start)
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
+    let mut first = None;
     while let Some(section) = sections.next() {
         match section.ok()? {
             Payload::ImportSection(imports) => {
                 for import in imports {
-                    if let TypeRef::Func(ty) = import.ok()?.ty {
-                        if let Some(at) = locate(ty) {
-                            return Some(at);
-                        }
+                    if let Some(at) = locate(import.ok()?.ty) {
+                        return Some(at);
                     }
                 }
             }
             Payload::FunctionSection(types) => {
-                if let Some(at) = types.into_iter().map_while(Result::ok).find_map(locate) {
-                    return Some(at);
+                first = types
+                    .into_iter()
+                    .map_while(Result::ok)
+                    .find_map(|ty| locate(TypeRef::Func(ty)));
+            }
+            Payload::TagSection(tags) => {
+                // Tags and functions can share a synthesized signature.
+                // Their binary section order need not match source order.
+                for tag in tags {
+                    if let Some(at) = locate(TypeRef::Tag(tag.ok()?)) {
+                        first = Some(first.map_or(at, |previous| at.min(previous)));
+                        break;
+                    }
                 }
+            }
+            Payload::CodeSectionStart { .. } => {
                 // Multi-value blocks and indirect calls can introduce
                 // function types even if no function has that signature.
-                return code_location(
-                    wat,
-                    sections,
-                    CodeSite::Signature {
-                        root: &root,
-                        index,
-                        operand,
-                    },
-                );
+                return first.or_else(|| {
+                    code_location(
+                        wat,
+                        sections,
+                        CodeSite::Signature {
+                            root: &root,
+                            index,
+                            operand,
+                        },
+                    )
+                });
             }
             _ => {}
         }
     }
-    None
+    first
 }
 
 fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<usize> {
@@ -1227,6 +1263,10 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
                 return defined_resource_location(wat, "table", tables, offset, |t| {
                     TypeRef::Table(t.ty)
                 });
+            }
+            Payload::TagSection(tags) if tags.range().contains(&offset) => {
+                // C0 rejects exception tags at the start of the section.
+                return Some(module(wat).ok()?.declaration("tag", &[], 0)?.start);
             }
             Payload::StartSection { range, .. } if range.contains(&offset) => {
                 return Some(module(wat).ok()?.declaration("start", &[], 0)?.start);
