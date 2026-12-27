@@ -427,15 +427,15 @@ impl Report {
                 "workload={} seed={} runtime={} cpu={}",
                 self.workload_sha256,
                 self.workload.seed,
-                self.environment["runtime"],
-                self.environment["cpu"]
+                json_line(&self.environment["runtime"]),
+                json_line(&self.environment["cpu"])
             );
-            println!("build {}", self.build);
+            println!("build {}", json_line(&self.build));
             for t in &self.runtime {
                 println!("{} result={} iterations={} samples={} median={:.2} ns/op MAD={:.2} throughput={:.0} ops/s",
                     single_line(&t.name),t.result,self.workload.iterations,self.workload.samples,t.median_ns_per_op,t.mad_ns_per_op,t.ops_per_second);
             }
-            println!("unavailable: {}", self.unavailable.join(", "));
+            println!("unavailable: {}", single_line(&self.unavailable.join(", ")));
             for change in self.changes.iter().chain(&self.comparisons) {
                 println!("{}", json_line(change));
             }
