@@ -165,14 +165,14 @@ struct Module<'a> {
     functions: Namespace<'a>,
     imported: BTreeMap<usize, Option<Atom>>,
     memories: Namespace<'a>,
-    types: BTreeMap<&'a str, Option<Atom>>,
+    types: BTreeMap<Cow<'a, str>, Option<Atom>>,
 }
 
 impl<'a> Module<'a> {
     fn scalar(&self, name: &str) -> Option<Atom> {
         match name {
             "i32" | "i64" | "f32" | "f64" => Some(Atom::Token(name.into())),
-            _ => self.types.get(name)?.clone(),
+            _ => self.types.get(identifier_key(name)?.as_ref())?.clone(),
         }
     }
 
@@ -195,6 +195,9 @@ impl<'a> Module<'a> {
                     // Resolve aliases in declaration order. Distinct identities
                     // belong to one selected file and one declaration.
                     if let [_, name, base] = item.children.as_slice() {
+                        let Some(name) = identifier_key(name.text) else {
+                            continue;
+                        };
                         let ty = module.scalar(base.text).map(|base| {
                             if item.head() == "alias" {
                                 base
@@ -204,7 +207,7 @@ impl<'a> Module<'a> {
                         });
                         module
                             .types
-                            .entry(name.text)
+                            .entry(name)
                             .and_modify(|slot| *slot = None)
                             .or_insert(ty);
                     }
