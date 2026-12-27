@@ -2694,3 +2694,63 @@ fn ordinary_import_path_errors_point_to_the_original_source_declaration() {
     );
     assert_eq!(p.read("price.wasm"), original);
 }
+
+#[test]
+fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
+    let p = Project::new("resource-limit-sites");
+    // Interleaved import kinds have distinct resource indices. A quoted
+    // name and a comment contain the same numeral as the invalid maximum.
+    let prefix = "(module\r\n  (import \"env\" \"2\" (func $f))\r\n";
+    for (resource, element, reason) in [
+        ("memory", "", "multiple memories"),
+        ("table", " funcref", "multiple tables"),
+    ] {
+        let first = format!(r#"(import "env" "first" ({resource} 1{element}))"#);
+        let direct = format!(r#"(import "env" "second" ({resource} $b 3 2{element}))"#);
+        let inline = format!(r#"({resource} $b (import "env" "second") 3 2{element})"#);
+        let local = format!(r#"({resource} $b (export "2") 3 2{element})"#);
+        let opener = format!("({resource}");
+        for field in [&direct, &inline, &local] {
+            let valid = field.replace("3 2", "3 4");
+            let query = ["query", "limits.wat"];
+            let build = ["build", "limits.wat", "--no-cache", "-o", "limits.wasm"];
+            p.put("limits.wat", &format!("{prefix}  {valid})\r\n"));
+            assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+            p.cli(&build, 0);
+            let prior = p.read("limits.wasm");
+
+            for (setup, bad, needle, message) in [
+                (
+                    "",
+                    field,
+                    "2",
+                    "size minimum must not be greater than maximum",
+                ),
+                (first.as_str(), &valid, opener.as_str(), reason),
+            ] {
+                let head = format!("{prefix}  {setup}\r\n  (; 2 π 🚀 ;) ");
+                let at = head.len() + bad.rfind(needle).unwrap();
+                let source = format!("{head}{bad})\r\n");
+                let column = source[..at].rsplit_once('\n').unwrap().1.chars().count() + 1;
+                p.put("limits.wat", &source);
+                let report = parse(&p.cli(&query, 0));
+                let issue = &report["diagnostics"][0];
+                assert_eq!(issue["code"], "INVALID_SOURCE", "{source}");
+                assert!(
+                    issue["message"].as_str().unwrap().contains(message),
+                    "{source}"
+                );
+                assert_eq!(
+                    issue["span"],
+                    json!({"start":at, "end":at+1, "line":4, "column":column}),
+                    "{source}"
+                );
+                for args in [&["check", "limits.wat"][..], &build] {
+                    let err = p.cli(args, 2);
+                    assert!(err.contains(&format!("near byte {at}:")), "{err}");
+                }
+                assert_eq!(p.read("limits.wasm"), prior, "{source}");
+            }
+        }
+    }
+}
