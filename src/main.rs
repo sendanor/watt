@@ -44,6 +44,17 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
+// Do not consume a following option as the file to overwrite. A literal
+// dash-leading filename can be written as ./-name. Export names and guest
+// arguments are separate operands and can start with a dash.
+fn output_path(flag: &str, value: String) -> Result<PathBuf> {
+    ensure!(
+        !value.is_empty() && !value.starts_with('-'),
+        "missing value for {flag}"
+    );
+    Ok(value.into())
+}
+
 // Path::file_name ignores trailing separators and "." components. Keep
 // the distinction between a filename and a path requiring a directory.
 fn terminal_file_name(path: &Path) -> Option<&std::ffi::OsStr> {
@@ -273,7 +284,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 break;
             }
             "-o" if matches!(command.as_str(), "build" | "test" | "prove") => {
-                output = Some(PathBuf::from(value()?))
+                output = Some(output_path(&arg, value()?)?)
             }
             "--invoke" if command == "run" => invoke = Some(value()?),
             "--emit-wasm" if command == "test" => emit = true,
@@ -284,7 +295,9 @@ fn cli(args: Vec<String>) -> Result<u8> {
             "--target" | "--impl" if command == "test" && target.is_none() => {
                 target = Some(PathBuf::from(value()?))
             }
-            "--report" if command == "test" || can_verify => report = Some(PathBuf::from(value()?)),
+            "--report" if command == "test" || can_verify => {
+                report = Some(output_path(&arg, value()?)?)
+            }
             "--compare" if command == "test" || can_verify => {
                 compare = Some(PathBuf::from(value()?))
             }

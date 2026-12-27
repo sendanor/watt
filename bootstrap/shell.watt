@@ -149,9 +149,17 @@
     (local.set $status (call $launch (i32.or (local.get $mode) (global.get $scratch)) (local.get $argc) (local.get $argv)))
     (if (local.get $status) (then (call $exit (local.get $status)))))
 
+  ;; Paths and unsigned options require a nonempty operand. Never pass
+  ;; a following flag as the name of a file to overwrite.
+  ;; Callers can spell a literal leading dash as ./-name.
+  (func $require-operand (param $path i32)
+    (if (i32.or (i32.eqz (i32.load8_u (local.get $path)))
+        (i32.eq (i32.load8_u (local.get $path)) (i32.const 45))) (then (call $usage))))
+
   ;; Bytes 6000..6047 hold twelve child pointers. Keep the shell's argv live
   ;; until the last child returns. A merged test with a report uses all twelve slots.
   (func $build (param $src i32) (param $out i32)
+    (call $require-operand (local.get $out))
     (call $compile (i32.const 4240) (local.get $src) (local.get $out)))
 
   ;; Abort the command on a failed production or temporary target build.
@@ -397,6 +405,7 @@
         (if (call $same (local.get $arg) (i32.const 19240))
           (then
             (if (local.get $pprof) (then (call $usage)))
+            (call $require-operand (local.get $value))
             (if (i32.eqz (i32.or (call $ends-with (local.get $value) (i32.const 19248))
                   (call $ends-with (local.get $value) (i32.const 19252))))
               (then (call $usage)))
@@ -405,6 +414,7 @@
         (if (call $same (local.get $arg) (i32.const 4550))
           (then
             (if (local.get $report) (then (call $usage)))
+            (call $require-operand (local.get $value))
             (if (i32.eqz (call $ends-with (local.get $value) (i32.const 18850))) (then (call $usage)))
             (local.set $report (local.get $value))
             (br $more)))
@@ -468,7 +478,7 @@
             (br $next)))
         (if (i32.eqz (local.get $count)) (then (call $usage)))
         (local.set $value (i32.load (local.get $p)))
-        (if (i32.eq (i32.load8_u (local.get $value)) (i32.const 45)) (then (call $usage)))
+        (call $require-operand (local.get $value))
         (local.set $p (i32.add (local.get $p) (i32.const 4)))
         (local.set $count (i32.sub (local.get $count) (i32.const 1)))
         (if (call $same (local.get $arg) (i32.const 19437))
@@ -974,8 +984,7 @@
   ;; fmt parse text only, so the grant is used only if a build follows.
   (func $set-source-root (param $path i32)
     (if (global.get $source-root) (then (call $usage)))
-    (if (i32.or (i32.eqz (i32.load8_u (local.get $path)))
-        (i32.eq (i32.load8_u (local.get $path)) (i32.const 45))) (then (call $usage)))
+    (call $require-operand (local.get $path))
     (global.set $source-root (local.get $path)))
 
   ;; @returns {i32} Operand count after removing the source grant.
