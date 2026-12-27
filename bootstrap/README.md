@@ -4,6 +4,8 @@
 
 An unresolved function or global name reports its namespace, identifier, source path and zero-based UTF-8 byte offset. For example, `call $absent` produces `compiler: unknown function $absent near byte …`. The guest decodes quoted identifiers and displays each byte of a control character or Unicode line or paragraph separator as `?`. A failure in a source dependency also reports the entry import location. Numeric index errors remain separate.
 
+WATTLE and Studio accept up to 1,024 bytes of diagnostic text after removing the final newline. The compiler keeps messages that fit intact. For longer messages it can replace long identifiers and library path components with `...` while keeping the entry path and byte offsets. When a duplicate test would repeat a long entry path, the shorter message gives the previous byte first and ends at the rejected test.
+
 Two exports with the same decoded name conflict even when both refer to the same function. The guest points to the first byte inside the later name’s quotes, including when a separate export precedes an inline export in the source. For ordinary WAT the native validator points to the opening parenthesis of the conflicting `(export …)`.
 
 An inline test needs a function export. Both an inline export and a separate module export work. If the export is missing, the compiler points to the opening parenthesis of the test in its source file. The diagnostic includes the function identifier when present. An anonymous function has no identifier, even if its test has a name.

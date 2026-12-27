@@ -2391,7 +2391,13 @@
                   (then (call $signature_name (local.get $id) (local.get $canonical)))
                   (else (call $put (i32.const 55073))))
                 (call $put (select (i32.const 63220) (i32.const 55069) (global.get $hover_text)))))
-            (call $node_text (local.get $t))
+            (if (i32.and (local.get $canonical) (i32.eq (call $initial (local.get $t)) (i32.const 36)))
+              (then
+                ;; Keep the dollar as a tag in the private comparison buffer.
+                ;; A decoded $i32 is distinct from the scalar token i32.
+                (call $raw (i32.load (local.get $t)) (i32.const 1))
+                (call $signature_name (local.get $t) (local.get $canonical)))
+              (else (call $node_text (local.get $t))))
             (if (i32.eq (local.get $key) (i32.const 5100)) (then (call $put (select (i32.const 63226) (i32.const 55076) (global.get $hover_text)))))
             (local.set $t (call $after (local.get $t)))
             (br $items)))
@@ -2399,7 +2405,7 @@
         (br $more)))
     (if (i32.eq (local.get $key) (i32.const 5100)) (then (global.set $param_count (local.get $count)))))
 
-  ;; Only the private external signature comparison decodes parameter names.
+  ;; Only the private external signature comparison decodes identifiers.
   ;; Snapshot and hover reports keep the spelling in the original declaration.
   (func $signature_name (param $id i32) (param $canonical i32)
     (local $p i32) (local $n i32) (local $saved i32) (local $start i32)
@@ -5234,7 +5240,7 @@
     (local.set $f (i32.load offset=12 (local.get $slot)))
     (call $types (local.get $f) (i32.const 5100) (i32.const 1))
     (call $put (i32.const 55556))
-    (call $types (local.get $f) (i32.const 4910) (i32.const 0))
+    (call $types (local.get $f) (i32.const 4910) (i32.const 1))
     (global.set $template (i32.const 0)))
 
   ;; Drop the first syntax tree. Clear occupied symbol records and name

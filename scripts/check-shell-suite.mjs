@@ -323,6 +323,25 @@ try {
   assert.ok(error.includes(`invalid patch: src/duplicate.watt: duplicate macro near byte ${second}`), error)
   assert.doesNotMatch(error, /command trapped|wasm backtrace/i)
   assert.deepEqual(read("qa.disk"), after)
+  // Keep the positional build form, but never treat a missing value or
+  // the next option as a destination. Seed both names on the real disk.
+  for (const path of ["-o", "--json"]) run(["disk", "put", "qa.disk", path, "case.watt"])
+  const protectedDisk = read("qa.disk")
+  for (const args of [
+    ["build", "wide.watt", "-o"],
+    ["build", "wide.watt", "-o", "--json"],
+    ["profile", "wide.wasm", "--report", "--typo.json"],
+    ["profile", "wide.wasm", "--pprof", "--typo.pb"],
+  ]) {
+    assert.match(run([...shell, "--", ...args], 2), /usage/i)
+    assert.deepEqual(read("qa.disk"), protectedDisk)
+  }
+  run(shell, 0, "build wide.watt reference.wasm\nbuild wide.watt ./-o\nbuild wide.watt -o ./--json\n")
+  const reference = saved("reference.wasm")
+  assert.ok(WebAssembly.validate(reference))
+  for (const path of ["-o", "--json"]) {
+    assert.deepEqual(saved(path), reference)
+  }
   console.log("WATTLE checks suites without publishing them or accepting them as builds.")
 } finally {
   rmSync(work, { recursive: true, force: true })

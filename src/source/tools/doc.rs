@@ -246,12 +246,17 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                     .iter()
                     .zip(&target.params)
                     .all(|((a, ty), (b, actual))| {
-                        ty == actual
+                        same_identifier(ty, actual)
                             && (a == b
                                 || ((a.starts_with('"') || b.starts_with('"'))
                                     && same_identifier(&format!("${a}"), &format!("${b}"))))
                     })
-                && sym.results == target.results,
+                && sym.results.len() == target.results.len()
+                && sym
+                    .results
+                    .iter()
+                    .zip(&target.results)
+                    .all(|(ty, actual)| same_identifier(ty, actual)),
             "external signature mismatch for {name}"
         );
         for mut field in sym.fields.into_iter().filter(|f| f.kind == "doc") {
