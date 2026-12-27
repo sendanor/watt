@@ -43,6 +43,90 @@ fn discard_preserves_a_directory_at_the_entry_path() -> Result<()> {
 }
 
 #[test]
+fn only_deterministic_passes_can_be_reused_and_verified() -> Result<()> {
+    use std::fs;
+
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    fs::create_dir(&project)?;
+    let mut options = Options {
+        base: Some(store.0.clone()),
+        budget: 4096,
+        verify: false,
+        bypass: false,
+    };
+    let suite = wat::parse_str(
+        r#"(module
+        (import "target" "ready" (func $ready (result i32)))
+        (func (export "test_ready") (result i32) call $ready))"#,
+    )?;
+    let target = |body: &str| {
+        wat::parse_str(format!(
+            r#"(module (func (export "ready") (result i32) {body}))"#
+        ))
+    };
+    let float = target("f32.const 1 f32.const 1 f32.eq")?;
+    let yes = target("i32.const 1")?;
+    let no = target("i32.const 0")?;
+    let namespace = store.0.join(DIRECTORY);
+    assert_eq!(options.run(&store.0, &project, &suite, &float)?, 0);
+    assert!(!namespace.exists());
+
+    let pass = key(&suite, &yes);
+    assert_eq!(options.run(&store.0, &project, &suite, &yes)?, 0);
+    let cache = Cache::open(&store.0, &project, options.budget, DIRECTORY)?;
+    assert_eq!(cache.load(&pass)?.as_deref(), Some(PASSED));
+    assert_eq!(options.run(&store.0, &project, &suite, &no)?, 1);
+    assert_eq!(cache.load(&key(&suite, &no))?, None);
+
+    // Reusing the pass must reclaim an interrupted access probe.
+    let probe = namespace.join("access");
+    fs::write(&probe, b"")?;
+    assert_eq!(options.run(&store.0, &project, &suite, &yes)?, 0);
+    assert!(!probe.exists());
+    options.verify = true;
+    assert_eq!(options.run(&store.0, &project, &suite, &yes)?, 0);
+    assert_eq!(cache.load(&pass)?.as_deref(), Some(PASSED));
+    Ok(())
+}
+
+#[test]
+fn cache_open_and_publish_errors_preserve_fresh_verdicts() -> Result<()> {
+    use std::fs;
+
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    fs::create_dir(&project)?;
+    let file = store.0.join("file");
+    fs::write(&file, b"keep")?;
+    let mut options = Options {
+        base: Some(file.clone()),
+        budget: 4096,
+        verify: false,
+        bypass: false,
+    };
+    let target = wat::parse_str("(module)")?;
+    let fail = wat::parse_str(r#"(module (func (export "test_wrong") (result i32) i32.const 0))"#)?;
+    assert_eq!(options.run(&file, &project, &fail, &target)?, 1);
+    assert_eq!(fs::read(&file)?, b"keep");
+
+    // A directory in the unpublished slot blocks writes even when privileged.
+    options.base = Some(store.0.clone());
+    let cache = Cache::open(&store.0, &project, options.budget, DIRECTORY)?;
+    let pending = store.0.join(DIRECTORY).join("pending");
+    fs::create_dir(&pending)?;
+    let suite = wat::parse_str(r#"(module (func (export "test_ok") (result i32) i32.const 1))"#)?;
+    let pass = key(&suite, &target);
+    assert_eq!(options.run(&store.0, &project, &suite, &target)?, 0);
+    assert_eq!(cache.load(&pass)?, None);
+
+    fs::remove_dir(&pending)?;
+    assert_eq!(options.run(&store.0, &project, &suite, &target)?, 0);
+    assert_eq!(cache.load(&pass)?.as_deref(), Some(PASSED));
+    Ok(())
+}
+
+#[test]
 fn verification_discards_a_passing_record_if_the_fresh_test_fails() -> Result<()> {
     let store = Workspace::new()?;
     let project = store.0.join("project");
@@ -60,6 +144,71 @@ fn verification_discards_a_passing_record_if_the_fresh_test_fails() -> Result<()
     cache.store(&key, PASSED)?;
     assert_eq!(options.run(&store.0, &project, &suite, &target)?, 1);
     assert_eq!(cache.load(&key)?, None);
+    Ok(())
+}
+
+#[test]
+fn build_recovery_never_reuses_a_failed_or_replaced_record() -> Result<()> {
+    use crate::build_cache::Options as Build;
+    use std::fs;
+
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    fs::create_dir(&project)?;
+    let base = store.0.join("cache");
+    let namespace = base.join("watt-build-v1");
+    let record = namespace.join(format!("{}.entry", "00".repeat(32)));
+    let enabled = |verify| Build::Enabled {
+        base: base.clone(),
+        budget: 4096,
+        verify,
+    };
+    let build = |mode: Build, bytes: &[u8], replace: bool| {
+        mode.record(
+            &project,
+            [0; 32],
+            |bytes| !bytes.is_empty(),
+            || {
+                if replace {
+                    // The lock is released during compilation. Simulate a
+                    // concurrent writer replacing the record with a directory.
+                    fs::remove_file(&record)?;
+                    fs::create_dir(&record)?;
+                    fs::write(record.join("keep"), b"other")?;
+                }
+                Ok(bytes.to_vec())
+            },
+        )
+    };
+    let fresh = |mode| build(mode, b"fresh", false);
+    assert_eq!(fresh(enabled(false))?, b"fresh"); // absent base
+    fs::create_dir(&base)?;
+    assert!(build(enabled(false), b"", false)?.is_empty());
+    assert!(!record.exists());
+    assert_eq!(build(enabled(false), b"first", false)?, b"first");
+    assert_eq!(fresh(Build::Disabled { explicit: true })?, b"fresh");
+    assert_eq!(fresh(enabled(false))?, b"first");
+    assert_eq!(build(enabled(true), b"first", false)?, b"first");
+
+    for path in [namespace.join("access"), namespace.join("lock")] {
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        fs::create_dir(&path)?;
+        assert_eq!(fresh(enabled(false))?, b"fresh");
+        fs::remove_dir(&path)?;
+    }
+    let mismatch = "verification mismatch";
+    assert!(fresh(enabled(true))
+        .unwrap_err()
+        .to_string()
+        .contains(mismatch));
+    assert_eq!(build(enabled(false), b"unused", false)?, b"fresh");
+    let error = build(enabled(true), b"changed", true).unwrap_err();
+    assert!(error.to_string().contains(mismatch));
+    assert_eq!(fresh(enabled(false))?, b"fresh");
+    assert!(!namespace.join("pending").exists());
+    assert_eq!(fs::read(record.join("keep"))?, b"other");
     Ok(())
 }
 

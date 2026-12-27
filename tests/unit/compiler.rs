@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn non_numeric_signatures_report_the_inline_test_location() -> Result<()> {
-    use wasmparser::ValType::{I32, V128};
+    use wasmparser::ValType::{F32, F64, I32, I64, V128};
 
     // Validate the case constructor independently of the compiler's SIMD gate.
     let raw = r#"(module (func (export "id") (param i32) (result i32)
@@ -11,7 +11,9 @@ fn non_numeric_signatures_report_the_inline_test_location() -> Result<()> {
         let test = source::parse(raw)?.tests.remove(0);
         Case::new("id", 0, &FuncType::new([param], [result]), test)
     };
-    case(I32, I32)?;
+    for scalar in [I32, I64, F32, F64] {
+        case(scalar, scalar)?;
+    }
     for (param, result) in [(V128, I32), (I32, V128)] {
         let Err(error) = case(param, result) else {
             panic!("accepted a vector test signature");
@@ -153,6 +155,12 @@ fn local_vector_length_is_not_a_local_type() -> Result<()> {
     for section in Parser::new(0).parse_all(&bytes) {
         if let Payload::CodeSectionEntry(body) = section? {
             let at = body.range().start;
+            // A stale source can have more functions than the binary. The
+            // body size prefix must not map to the next function or section.
+            assert_eq!(
+                source::binary_location("(module (func) (func))", &bytes, at - 1),
+                None
+            );
             assert_eq!(source::binary_location(raw, &bytes, at), raw.find("func"));
             assert_eq!(
                 source::binary_location(raw, &bytes, at + 1),
@@ -186,6 +194,17 @@ fn an_unmapped_precondition_failure_retains_the_binary_call_offset() -> Result<(
     assert_eq!(
         source::binary_location(&source.wat, &source.wasm, offset),
         raw.find("call")
+    );
+    // The complete map identifies the call in the caller.
+    let intact = source::parse(raw)?;
+    let Err(mapped) = Linker::default().link(Path::new("probe.watt"), Some((raw, intact))) else {
+        panic!("accepted a literal that violates the precondition");
+    };
+    assert_eq!(mapped.to_string(), "4:57");
+    assert_eq!(source::expand::offset(&mapped), raw.find("call").unwrap());
+    assert_eq!(
+        mapped.root_cause().to_string(),
+        "PRECONDITION_FAILED at call"
     );
     // Simulate a prepared binary whose source map lacks the calling body.
     source.wat = "(module)".into();

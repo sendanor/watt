@@ -3419,6 +3419,17 @@ fn comparison_keeps_history_separate_from_the_current_test_grant() {
     assert!(run("1", &compare, 2).contains("duplicate case identity"));
     assert_eq!(p.read("current.json"), saved);
 
+    // Distinct historical case IDs must still identify distinct ABI exports.
+    let mut invalid: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    invalid["tests"][1]["export"] = invalid["tests"][0]["export"].clone();
+    p.put("old.json", &invalid.to_string());
+    assert!(run("1", &compare, 2).contains("duplicate suite export"));
+    assert_eq!(p.read("current.json"), saved);
+    invalid["tests"][1]["export"] = "x".repeat(513).into();
+    p.put("old.json", &invalid.to_string());
+    assert!(run("1", &compare, 2).contains("test name too long"));
+    assert_eq!(p.read("current.json"), saved);
+
     p.put("old.json", std::str::from_utf8(&original).unwrap());
     p.put("id.watt", both);
     assert!(run("1", &compare, 2).contains("test limit exceeded"));

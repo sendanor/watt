@@ -6,6 +6,19 @@ use std::fs;
 const SQUARE: &str = include_str!("../examples/square/square.watt");
 
 #[test]
+fn suite_keywords_in_comments_do_not_change_module_validation() {
+    let p = Project::new("suite-keyword");
+    for kind in ["test-suite", "benchmark-suite"] {
+        let valid = format!(";; {kind}\n(module (func (result i32) i32.const 5))");
+        p.put("entry.watt", &valid);
+        p.cli(&["check", "entry.watt"], 0);
+        p.put("entry.watt", &valid.replace("i32.const 5", "nop"));
+        let error = p.cli(&["check", "entry.watt"], 2);
+        assert!(error.contains("type mismatch"), "{error}");
+    }
+}
+
+#[test]
 fn hello_and_byte_buffers() {
     let p = Project::new("bytes");
     p.put("hello.wat", include_str!("../examples/hello.wat"));

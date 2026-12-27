@@ -3521,6 +3521,23 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
         assert!(error.contains(&format!("near byte {start}:")), "{error}");
         assert_eq!(p.read("multi.wasm"), previous);
     }
+
+    // The synthesized signature belongs to a tail call outside C0's
+    // instruction profile. Reject it even without an instruction mapping.
+    let tail = "(module (table 1 funcref) (func
+        v128.const i32x4 0 0 0 0 i32.const 0 return_call_indirect (param v128)))";
+    wasmparser::validate(&wat::parse_str(tail).unwrap()).unwrap();
+    p.put("multi.wat", tail);
+    let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert_eq!(issue["file"], "multi.wat");
+    assert!(issue["message"]
+        .as_str()
+        .unwrap()
+        .contains("SIMD support is not enabled"));
+    let error = p.cli(&build, 2);
+    assert!(error.contains("SIMD support is not enabled"), "{error}");
+    assert_eq!(p.read("multi.wasm"), previous);
 }
 
 #[test]
@@ -3747,6 +3764,7 @@ fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
         "(result i32) (local.get 1)",
         "(result i32) (i32.const $missing)",
         "(result i32) (memory.size)",
+        "(block $done (br $missing))",
     ]
     .iter()
     .enumerate()
@@ -3937,5 +3955,55 @@ fn external_signature_errors_keep_anonymous_export_names_on_one_line() {
                 .iter()
                 .any(|field| { field["file"] == "same.wat" && field["value"] == "Amount." }));
         }
+    }
+}
+
+#[test]
+fn documentation_compares_quoted_type_lists_and_preserves_tag_text() {
+    let p = Project::new("doc-type-lists");
+    let source = r#"(module
+  (distinct $Age i32)
+  (distinct $i32 i32)
+  ;; @param {$"A\u{67}e"} v Åge.
+  ;; @returns {$"A\u{67}e" $"i\33\32"} Pair.
+  ;; @since {release} 1.0
+  ;; @see {unfinished
+  (func $pair (param $v $Age) (param $w $i32) (result $Age $i32)
+    local.get $v local.get $w))"#;
+    let check = |text: &str, status| {
+        p.put("pair.watt", text);
+        parse(&p.cli(&["doc", "pair.watt", "--strict", "--json"], status))
+    };
+    let report = check(source, 0);
+    assert_eq!(report["diagnostics"], json!([]));
+    let fields = &report["symbols"][0]["fields"];
+    let pair = r#"$"A\u{67}e" $"i\33\32""#;
+    for (index, ty, value) in [
+        (0, r#"$"A\u{67}e""#, "Åge."),
+        (1, pair, "Pair."),
+        (2, "release", "1.0"),
+        (3, "", "{unfinished"),
+    ] {
+        let field = &fields[index];
+        assert_eq!(field["ty"], ty);
+        assert_eq!(field["value"], value);
+        let start = source.find(value).unwrap();
+        assert_eq!(field["span"]["start"], start);
+        assert_eq!(field["span"]["end"], start + value.len());
+    }
+
+    // A missing quote must not consume the text following the tag.
+    for wrong in ["$i32 $Age", "$Age i32", "$Age", r#"$"Age"#] {
+        let bad = check(&source.replace(pair, wrong), 1);
+        let diagnostics = bad["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{wrong}");
+        assert_eq!(diagnostics[0]["code"], "DOC_RETURN_TYPE");
+        assert_eq!(
+            diagnostics[0]["span"]["start"],
+            source.find("@returns").unwrap()
+        );
+        let field = &bad["symbols"][0]["fields"][1];
+        assert_eq!(field["ty"], wrong);
+        assert_eq!(field["value"], "Pair.");
     }
 }

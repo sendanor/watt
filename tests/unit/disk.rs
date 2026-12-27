@@ -134,6 +134,52 @@ fn indexed_range_edits_detach_the_staged_copy_and_predict_the_published_revision
 }
 
 #[test]
+fn checkpoints_publish_only_clean_current_disks_in_all_formats() -> Result<()> {
+    for format in ["portable", "indexed", "directory"] {
+        let path =
+            std::env::temp_dir().join(format!("watt-checkpoint-{}-{format}", std::process::id()));
+        let mut disk = Disk::new(&path)?;
+        disk.directory = format == "directory";
+        disk.indexed = (format == "indexed").then_some(0);
+        disk.insert("source.watt", b"(module)".to_vec())?;
+        disk.directory_change("empty", true)?;
+        let error = disk.checkpoint("session", b"uncommitted").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "save pending disk edits before starting a session"
+        );
+        assert!(!disk.exists("session"));
+        disk.publish()?;
+
+        let mut active = Disk::open(&path)?;
+        let mut stale = active.clone();
+        let initial_revision = active.revision()?;
+        let mut without_directory = active.clone();
+        without_directory.directory_change("empty", false)?;
+        assert_ne!(without_directory.revision()?, initial_revision);
+        assert!(active.checkpoint("../session", b"invalid").is_err());
+        assert_eq!(active.revision()?, initial_revision);
+
+        active.checkpoint("session", b"committed")?;
+        assert_ne!(active.revision()?, initial_revision);
+        let error = stale.checkpoint("session", b"stale").unwrap_err();
+        assert_eq!(error.to_string(), "disk changed during execution");
+        let reopened = Disk::open(&path)?;
+        assert_eq!(reopened.revision()?, active.revision()?);
+        assert_eq!(reopened.get("session")?, b"committed");
+        assert_eq!(reopened.get("source.watt")?, b"(module)");
+        assert!(reopened.is_dir("empty"));
+        drop((active, stale, reopened, without_directory));
+        if format == "directory" {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[should_panic(expected = "local files must be imported before publication")]
 fn indexed_revision_rejects_unimported_directory_entries() {
     // A directory version is not a digest of indexed storage blocks.

@@ -644,10 +644,16 @@ fn oversized_profile_metadata_propagates_the_encoder_trap() {
 #[test]
 fn profile_keeps_guest_labels_without_a_shared_root() -> Result<()> {
     let mut sources = ProfileSources::default();
-    // An unanchored guest path cannot be relativized against the host
-    // working directory. Keep both the guest label and the original site.
-    sources.set_root(Path::new(""))?;
+    let cwd = std::env::current_dir()?.canonicalize()?;
     let file = "lib/math.watt";
+    sources.set_root(cwd.parent().unwrap())?;
+    assert_eq!(
+        sources.location(file, 3, 5)?.0,
+        Path::new("..").join(file).display().to_string()
+    );
+
+    // An unanchored guest path must clear the previously resolved prefix.
+    sources.set_root(Path::new(""))?;
     assert_eq!(sources.location(file, 3, 5)?, (file.to_owned(), 3, 5));
     Ok(())
 }

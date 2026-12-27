@@ -130,20 +130,55 @@ fn another_timer_does_not_interrupt_a_fresh_store() -> Result<()> {
     Ok(())
 }
 
+// Only the child owns the sticky output error and the configured MCP port.
+// Keep the parent's settings and the other tests independent of test order.
+fn in_private_host(test: &str) -> Result<bool> {
+    if std::env::var("WATT_UNIT_HOST").as_deref() == Ok(test) {
+        return Ok(true);
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!("host::tests::{test}"))
+        .env("WATT_UNIT_HOST", test)
+        .env("WATT_MCP_PORT", "1234")
+        .env_remove("WATT_MCP_TOKEN")
+        .env_remove("WATT_EXPLAIN_BYTES")
+        .env_remove("WATT_EXPLAIN_REPLY_BYTES")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test}: {stdout}{stderr}"
+    );
+    Ok(false)
+}
+
 #[test]
 fn interrupted_output_can_be_retried_without_losing_the_command_status() -> Result<()> {
     use crate::output::{deliver, finish};
     use std::io::ErrorKind;
 
+    if !in_private_host("interrupted_output_can_be_retried_without_losing_the_command_status")? {
+        return Ok(());
+    }
     let error = deliver(Err(ErrorKind::Interrupted.into()), 7usize).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Interrupted);
     assert_eq!(deliver(Ok(7usize), 7)?, 7);
     assert_eq!(finish(Ok(1))?, 1);
+
+    let error = deliver(Err(ErrorKind::WriteZero.into()), 7usize).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+    let failure = finish(Ok(0)).unwrap_err();
+    assert_eq!(failure.to_string(), format!("write stdout: {error}"));
     Ok(())
 }
 
 #[test]
 fn oversized_explanation_does_not_spend_the_request_grant() -> Result<()> {
+    if !in_private_host("oversized_explanation_does_not_spend_the_request_grant")? {
+        return Ok(());
+    }
     let grant = ai::Grant::new(
         "echo".into(),
         &Workspace::Host(None),
@@ -162,5 +197,19 @@ fn oversized_explanation_does_not_spend_the_request_grant() -> Result<()> {
         format!("WATT_EXPLAIN_BYTES: need {need} bytes, allowed {limit} bytes")
     );
     assert_eq!(grant.explain("", "x", selection)?, "x");
+
+    // An exhausted grant must still check the port before refusing transport.
+    let mcp = ai::Grant::new(
+        "mcp".into(),
+        &Workspace::Host(None),
+        true,
+        Some("explain".into()),
+        0,
+    )?;
+    let selection = serde_json::json!({"path": "main.watt", "lines": [1]});
+    let wrong = mcp.explain("1235", "x", &selection).unwrap_err();
+    assert_eq!(wrong.to_string(), "MCP port must match WATT_MCP_PORT");
+    let empty = mcp.explain("1234", "x", &selection).unwrap_err();
+    assert_eq!(empty.to_string(), "AI request budget exhausted");
     Ok(())
 }
