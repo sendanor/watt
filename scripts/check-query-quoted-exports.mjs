@@ -435,6 +435,7 @@ const byteCases = {
   "params.wat": documented,
   "incorrect.wat": incorrect,
   "locals.wat": locals,
+  "many.wat": "(module " + "(func (local $a i32))".repeat(101) + ")",
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
   "types.wat": signatures,
   "slots.watt": scalarSlots,
@@ -505,8 +506,23 @@ try {
   }
   const batch = [...files, "locals.wat", "bad-use.wat", ...docs, "controls.wat"].map(file => lint(file).join(" "))
   batch.push("lint style.wat --style --source-only --json")
+  batch.push(lint("many.wat").join(" "))
   const reports = utf8.decode(run([...guest, "--lint-batch"], batch.join("\n") + "\n", 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 8)
+  assert.equal(reports.length, 9)
+  // Repeated signature scans on one line must preserve all visible columns
+  // up to the diagnostic limit, including the final reported local.
+  for (const text of [reports[8], utf8.decode(run(lint("many.wat"), undefined, 1))]) {
+    const report = JSON.parse(text)
+    assert.equal(report.omitted, 1)
+    assert.equal(report.diagnostics.length, 100)
+    let start = 0
+    for (const d of report.diagnostics) {
+      start = byteCases["many.wat"].indexOf("$a", start)
+      assert.equal(d.code, "UNUSED_LOCAL")
+      assert.deepEqual(d.span, { line: 1, column: start + 1, start, end: start + 2 })
+      start += 2
+    }
+  }
   const style = JSON.parse(reports[7]).diagnostics
   assert.deepEqual(style.map(d => [d.code, d.span.line]), [["NO_INLINE_TEST", 5]])
   docs.forEach((_, i) => checkParams(JSON.parse(reports[4 + i]), i === 1))

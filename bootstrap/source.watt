@@ -588,6 +588,12 @@
   ;; Match an indexed atom against a vocabulary string.
   (func $is (param $p i32) (param $literal i32) (result i32) (local $n i32)
     (local.set $n (i32.load offset=4 (local.get $p)))
+    ;; A header or instruction can be checked against many keywords.
+    ;; Skip the length scan as soon as the first byte rules one out.
+    (if (local.get $n)
+      (then
+        (if (i32.ne (call $initial (local.get $p)) (i32.load8_u (local.get $literal)))
+          (then (return (i32.const 0))))))
     (if (i32.ne (local.get $n) (call $length (local.get $literal))) (then (return (i32.const 0))))
     (call $equal (i32.load (local.get $p)) (local.get $literal) (local.get $n)))
   ;; Find a direct child with the specified head. Zero means absent.
