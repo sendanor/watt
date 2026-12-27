@@ -259,6 +259,11 @@ function checkBenchSettings() {
     {}, /^compiler: WASI I\/O error$/m)
   assert.equal(emit.length, 0)
   assert.deepEqual(image(), blocked)
+  // A scoped extraction returns its harness through the host measurement path.
+  const scoped = run([...shell, "bench", "square.watt", "--root", ".", "--emit-wasm", "-o", "blocked.wasm"],
+    {}, /^error: write "blocked\.wasm": invalid or conflicting disk path/m)
+  assert.equal(scoped.length, 0)
+  assert.deepEqual(image(), blocked)
   const accepted = run([...recheck, "--report", "current.json", "--json"])
   assert.deepEqual(accepted, Buffer.concat([run(["disk", "cat", "qa.disk", "current.json"]), Buffer.from("\n")]))
   const saved = image()
