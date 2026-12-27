@@ -3796,11 +3796,14 @@
   (data (i32.const 52350) "local.get\00local.set\00local.tee\00\00")
   (data (i32.const 52400) "return\00drop\00select\00unreachable\00nop\00then\00else\00result\00i32\00i64\00f32\00f64\00\00")
   (data (i32.const 52500) "add\00sub\00mul\00eq\00ne\00\00")
-  (data (i32.const 52540) "eqz\00clz\00ctz\00popcnt\00div_s\00div_u\00rem_s\00rem_u\00and\00or\00xor\00shl\00shr_s\00shr_u\00rotl\00rotr\00lt_s\00lt_u\00le_s\00le_u\00gt_s\00gt_u\00ge_s\00ge_u\00\00")
-  (data (i32.const 52700) "abs\00neg\00ceil\00floor\00trunc\00nearest\00sqrt\00div\00min\00max\00copysign\00lt\00le\00gt\00ge\00\00")
+  ;; Above the final scanner frame and below the hash buckets. Use full
+  ;; names for conversions that depend on the destination width.
+  (data (i32.const 13000) "eqz\00clz\00ctz\00popcnt\00div_s\00div_u\00rem_s\00rem_u\00and\00or\00xor\00shl\00shr_s\00shr_u\00rotl\00rotr\00lt_s\00lt_u\00le_s\00le_u\00gt_s\00gt_u\00ge_s\00ge_u\00extend8_s\00extend16_s\00trunc_f32_s\00trunc_f32_u\00trunc_f64_s\00trunc_f64_u\00trunc_sat_f32_s\00trunc_sat_f32_u\00trunc_sat_f64_s\00trunc_sat_f64_u\00\00")
+  (data (i32.const 13400) "abs\00neg\00ceil\00floor\00trunc\00nearest\00sqrt\00div\00min\00max\00copysign\00lt\00le\00gt\00ge\00convert_i32_s\00convert_i32_u\00convert_i64_s\00convert_i64_u\00\00")
+  (data (i32.const 13600) "i32.wrap_i64\00i64.extend_i32_s\00i64.extend_i32_u\00i64.extend32_s\00f32.demote_f64\00f64.promote_f32\00i32.reinterpret_f32\00i64.reinterpret_f64\00f32.reinterpret_i32\00f64.reinterpret_i64\00\00")
 
   ;; Admit only operations whose identity is independent of module state.
-  (func $copy_scalar (param $node i32) (result i32) (local $p i32) (local $endp i32)
+  (func $copy_scalar (param $node i32) (result i32) (local $p i32) (local $endp i32) (local $ops i32)
     (local.set $p (i32.load (local.get $node)))
     (local.set $endp (i32.add (local.get $p) (i32.load offset=4 (local.get $node))))
     (if (i32.and (i32.gt_u (i32.load offset=4 (local.get $node)) (i32.const 4))
@@ -3808,10 +3811,11 @@
       (then
         (if (i32.eqz (call $word_in (local.get $p) (i32.add (local.get $p) (i32.const 3)) (i32.const 52280)))
           (then (return (i32.const 0))))
-        (local.set $node (select (i32.const 52540) (i32.const 52700) (i32.eq (i32.load8_u (local.get $p)) (i32.const 105))))
+        (local.set $ops (select (i32.const 13000) (i32.const 13400) (i32.eq (i32.load8_u (local.get $p)) (i32.const 105))))
         (local.set $p (i32.add (local.get $p) (i32.const 4)))
         (if (call $word_in (local.get $p) (local.get $endp) (i32.const 52500)) (then (return (i32.const 1))))
-        (return (call $word_in (local.get $p) (local.get $endp) (local.get $node)))))
+        (if (call $word_in (local.get $p) (local.get $endp) (local.get $ops)) (then (return (i32.const 1))))
+        (return (call $token_in (local.get $node) (i32.const 13600)))))
     (call $token_in (local.get $node) (i32.const 52400)))
 
   ;; The duplicate pass runs after scanning, with no documentation pass.

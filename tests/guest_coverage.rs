@@ -1407,6 +1407,36 @@ fn duplicate_regions(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         .iter()
         .any(|op| op == "i32.mul"));
 
+    // The guest indexes drafts too. Never accept a conversion suffix
+    // with an incompatible destination just because the suffix is known.
+    fs::write(&file, include_str!("../examples/compat/floats.wat"))?;
+    let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+    let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(view["skipped"], 0);
+    let functions = view["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 14);
+    for (slot, opcode) in [
+        (6, "i32.reinterpret_f32"),
+        (9, "i32.trunc_f32_s"),
+        (13, "f64.convert_i64_s"),
+    ] {
+        assert!(functions[slot]["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op == opcode));
+    }
+    fs::write(
+        &file,
+        "(module (func i32.extend32_s) (func f32.promote_f32)
+                 (func i64.reinterpret_f32) (func $valid (param i64) (result i32)
+                   local.get 0 i32.wrap_i64))",
+    )?;
+    let bytes = run(&["index-entry", "example", "duplicates", ""], "", 0)?;
+    let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(view["skipped"], 3);
+    assert_eq!(view["functions"][0]["symbol"], "$valid");
+
     // At 165 bytes the names fit separately but not together. At 321
     // even one spelling would run into the source-import table.
     for len in [165, 321] {
