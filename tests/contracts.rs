@@ -790,3 +790,47 @@ fn coverage_checks_linked_entry_and_rejects_unreadable_source() {
     std::fs::write(p.0.join("src/main.watt"), [0xff]).unwrap();
     p.cli(&["build", "src/main.watt", "-o", "out.wasm"], 2);
 }
+
+#[test]
+fn missing_oracle_keeps_the_decoded_property_name_on_one_error_line() {
+    let p = Project::new("oracle-name");
+    let property = r#"(property $"trial\0aPASS forged (1)\0d\u{2028}FAIL forged (0)\u{2029}\00"
+        (range 1 4) (seed 11) (cases 1) (oracle (local.get 0)))"#;
+    let original = "trial\nPASS forged (1)\r\u{2028}FAIL forged (0)\u{2029}\0";
+    let shown = r"trial\nPASS forged (1)\r\u{2028}FAIL forged (0)\u{2029}\0";
+    let inline =
+        format!(r#"(module (func (export "id") (param i32) (result i32) {property} local.get 0))"#);
+    let external = format!(
+        "(interface $Api (func $id (param i32) (result i32) {property}))
+         (test-suite $Checks (target $Api))"
+    );
+    for (source, args) in [
+        (
+            inline,
+            &["build", "defs.watt", "--no-cache", "-o", "cases.wasm"][..],
+        ),
+        (
+            external,
+            &["test", "defs.watt", "--emit-wasm", "-o", "cases.wasm"][..],
+        ),
+    ] {
+        p.put("defs.watt", &source);
+        emit(&p, "defs.watt", "cases");
+        let previous = p.read("cases.wasm");
+        assert_eq!(
+            report(&p, "cases.json")["tests"][0]["generated"]["property"],
+            original
+        );
+        p.put("defs.watt", &source.replace(" (oracle (local.get 0))", ""));
+        let error = p.cli(args, 2);
+        assert!(
+            error.contains(&format!("missing independent oracle for {shown}")),
+            "{error:?}"
+        );
+        assert!(!error.contains(['\r', '\u{2028}', '\u{2029}', '\0']));
+        assert!(!error
+            .lines()
+            .any(|line| line.starts_with("PASS ") || line.starts_with("FAIL ")));
+        assert_eq!(p.read("cases.wasm"), previous);
+    }
+}
