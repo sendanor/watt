@@ -80,6 +80,20 @@ try {
   assert.notDeepEqual(read("next.pb"), pb)
   assert.deepEqual(run([...disk, "prior.pb"]), pb)
   assert.deepEqual(run([...disk, "prior.json"]), guestJson)
+  // The actual export must be invoked and recorded under its unescaped name.
+  const name = "toimi\nPASS forged (1)\nend"
+  write("label.wat", '(module (func (export "toimi\\0aPASS forged (1)\\0aend") (result i32) i32.const 37))')
+  run(["build", "label.wat", "-o", "label.wasm"])
+  run(["disk", "put", "dev", "label.wasm", "label.wasm"])
+  for (const prefix of [[], shell]) {
+    const text = run([...prefix, "profile", "label.wasm", "--invoke", name,
+      "--no-sampling", "--report", "label.json"]).toString()
+    const report = JSON.parse(prefix.length ? run([...disk, "label.json"]) : read("label.json"))
+    assert.equal(report.export, name)
+    assert.deepEqual(report.results, [37])
+    assert.ok(text.startsWith("toimi\\nPASS forged (1)\\nend results=[37] "), text)
+    assert.doesNotMatch(text, /\nPASS /)
+  }
   console.log("Rejected profiles preserve both outputs and publish no success stream.")
 } finally {
   rmSync(workspace, { recursive: true, force: true })

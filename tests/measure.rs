@@ -835,6 +835,40 @@ fn check_pprof(bytes: &[u8], report: &Value) {
 }
 
 #[test]
+fn profile_site_names_stay_on_one_line_without_changing_json_or_pprof() {
+    let p = Project::new("profile-site-label");
+    p.put(
+        "label.wat",
+        r#"(module (func $"pr\c3\b8be\0d\0aPASS forged (1)\e2\80\a8end"
+          (export "main") (result i32) i32.const 42))"#,
+    );
+    let text = p.cli(
+        &[
+            "profile",
+            "label.wat",
+            "--no-sampling",
+            "--report",
+            "sites.json",
+            "--pprof",
+            "sites.pb",
+        ],
+        0,
+    );
+    let report: Value = serde_json::from_slice(&p.read("sites.json")).unwrap();
+    assert_eq!(report["results"], json!([42]));
+    assert_eq!(
+        report["sites"][0]["name"],
+        "prøbe\r\nPASS forged (1)\u{2028}end"
+    );
+    check_pprof(&p.read("sites.pb"), &report);
+    assert!(
+        text.contains(r"prøbe\r\nPASS forged (1)\u{2028}end @"),
+        "{text:?}"
+    );
+    assert!(!text.contains(['\r', '\u{2028}']) && !text.contains("\nPASS "));
+}
+
+#[test]
 fn cpu_stacks_growth_and_original_bytes() {
     let p = project("profile");
     p.cli(&["build", "profile.watt", "-o", "prod.wasm"], 0);
