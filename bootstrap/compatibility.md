@@ -10,7 +10,9 @@ The [source index](agent.md#index-saved-sources) uses the same revision, symbols
 
 Both shells support [tested draft previews](ai.md#preview-a-tested-program) with `generate`, `optimize`, optional `--suite` and repeatable `--use FILE[@SHA256]`. They run the same WATT parser, indexer, prompt builder, reply extraction and compiler. The original optimization suite is compiled before the request. The host runs the suites on disposable instances. Both hosts use the [WATT retry protocol](ai.md#retry-a-rejected-draft) with a compact JSON checkpoint. The native authoring adapter has a different session schema with full attempt history, proof and timed comparisons.
 
-The WATT shells and the local [MCP explanation tool](mcp.md#explain-code-without-compiling-it) share the WATT excerpt selector. The input can contain syntax errors. LF separates lines. An inclusive range preserves the text between its first and last lines, including any internal LF bytes. A trailing LF starts a final empty line. Line numbers are positive decimals without leading zeroes. The shell and native CLI reject repeated explanation options.
+The WATT shells and the local [MCP explanation tool](mcp.md#explain-code-without-compiling-it) share the WATT excerpt selector. The input can contain syntax errors. LF, CRLF and bare CR each count as one line break. A trailing line break starts a final empty line. Line numbers are positive decimals without leading zeroes. The shell and native CLI reject repeated explanation options.
+
+An inclusive `--lines` range preserves [the original line endings between selected lines](../scripts/check-explain-lines.mjs). At the end of the last selected line, the excerpt omits a bare CR or LF. For compatibility, it keeps the CR of a CRLF pair. Omitting `--lines` selects the entire file.
 
 ## Reproduce the comparison
 
