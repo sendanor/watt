@@ -1350,6 +1350,39 @@ fn validation_names_cannot_insert_a_result_line() {
 }
 
 #[test]
+fn checking_an_editor_tree_uses_the_current_expansion_and_original_offsets() {
+    let p = Project::new("editor-expansion");
+    let good = concat!(
+        ";; 🐟\r\n(module\r\n  (macro $k (result i32) (i32.const 7))\r\n",
+        "  (func $helper (result i32) ($k)) (; λ ;) ",
+        "(func (export \"id\") (result i32) (test (args) (expect 7)) call $helper))"
+    );
+    let bad = good.replace("(expect 7)", "(expect x)");
+    p.put("entry.watt", good);
+    let saved = parse(&p.cli(&["query", "entry.watt"], 0));
+    assert_eq!(saved["diagnostics"], json!([]));
+    let at = bad.find("(test ").unwrap();
+    for uri in [
+        "untitled:entry".to_owned(),
+        format!("file://{}", p.0.join("entry.watt").display()),
+    ] {
+        let query =
+            |id| json!({"method":"watt/query","id":id,"params":{"textDocument":{"uri":uri}}});
+        let messages = vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":bad,"version":1}}}),
+            query(1),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}}),
+            query(2),
+        ];
+        let out = lsp(&p, messages);
+        assert_eq!(out[1]["result"]["diagnostics"][0]["span"]["start"], at);
+        assert_eq!(out[2]["params"]["diagnostics"], json!([]));
+        assert_eq!(out[3]["result"]["revision"], saved["revision"]);
+    }
+    assert_eq!(p.read("entry.watt"), good.as_bytes());
+}
+
+#[test]
 fn validation_locations_follow_original_bytes_after_macro_expansion() {
     let p = Project::new("validation-byte");
     let prefix = concat!(

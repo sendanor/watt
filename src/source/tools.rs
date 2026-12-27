@@ -1,6 +1,6 @@
 //! Shared, revisioned source model for the CLI, editor and offline tools.
 use super::{
-    expand, identifier_key, lex, same_identifier, single_form, Form, Positions, Span, Token,
+    expand, identifier_key, lex, same_identifier, single_form, Form, Input, Positions, Span, Token,
     TokenKind,
 };
 use crate::{compiler, disk::Disk, host};
@@ -215,6 +215,13 @@ impl<'a> Tree<'a> {
             positions: Positions::new(text),
             scalar_names: OnceCell::new(),
         })
+    }
+
+    fn input(&self) -> Input<'_> {
+        Input {
+            text: self.text,
+            root: (self.root.head() == "module").then_some(&self.root),
+        }
     }
 
     fn span(&self, start: usize, len: usize) -> Span {
@@ -643,13 +650,14 @@ impl QueryOptions {
     }
 }
 
-fn check_source(path: &Path, file: &str, root: &Path, src: &str, stdin: bool) -> Result<()> {
+fn check_source(path: &Path, file: &str, root: &Path, input: Input<'_>, stdin: bool) -> Result<()> {
+    let src = input.text();
     if super::spec::is_suite(src)? {
         super::spec::check(src, file)?;
     } else if stdin && !path.is_file() {
-        compiler::isolated(src)?;
+        compiler::isolated(input)?;
     } else {
-        compiler::snapshot(path, root, Some(src))?;
+        compiler::editor_snapshot(path, root, Some(input), None)?;
     }
     Ok(())
 }
@@ -728,7 +736,7 @@ impl ReportOptions {
 
         let tree = Tree::parse(&text)?;
         if self.style {
-            check_source(path, file, root, &text, false)?;
+            check_source(path, file, root, tree.input(), false)?;
             return host::inspect_source(file, &text, self.strict, true, json);
         }
 
@@ -738,7 +746,7 @@ impl ReportOptions {
         }
         // JSON snapshots retain parsed warnings across compiler errors,
         // as in WATTLE. Text suggestions assume a valid operand stack.
-        let checked = check_source(path, file, root, &text, false);
+        let checked = check_source(path, file, root, tree.input(), false);
         if self.lint && (checked.is_ok() || json) {
             view.lint(&tree);
         }
@@ -973,12 +981,12 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             None => read_saved_source(path)?,
         }
     };
-    let check = |src: &str| check_source(path, file, root, src, stdin);
+    let check = |input: Input<'_>| check_source(path, file, root, input, stdin);
     match command {
         "fmt" => {
             let next = if parameter_hints {
                 let tree = Tree::parse(&text)?;
-                check(&text)?;
+                check(tree.input())?;
                 let view = tree.analyze(file)?;
                 tree.annotated_format(&tree.parameter_hints(&view))?
             } else {
@@ -994,7 +1002,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             if write {
                 // Indentation can grow a valid input beyond the reader's limit.
                 ensure!(next.len() <= SOURCE_BYTES, "formatted source exceeds 4 MiB");
-                check(&next)?;
+                check(next.as_str().into())?;
                 edit::save(requested_path, &text, &next)?;
             } else {
                 print!("{next}");
@@ -1003,7 +1011,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
         "expand" => {
             Tree::parse(&text)?;
             let expansion = expand::lower(&text, fuse)?;
-            check(&expansion.text).map_err(|e| expansion.annotate(e))?;
+            check(expansion.text.as_str().into()).map_err(|e| expansion.annotate(e))?;
             if format == "json" {
                 println!("{}", serde_json::to_string(&expansion)?);
             } else {
@@ -1018,7 +1026,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
             }
             let tree = Tree::parse(&text)?;
             let mut view = tree.analyze(file)?;
-            let checked = check(&text);
+            let checked = check(tree.input());
             let selected = symbol
                 .as_deref()
                 .map(|name| view.symbol(name).cloned())
@@ -1083,7 +1091,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                     super::spec::check(&next, file)?;
                 } else {
                     let expanded = expand::lower(&next, true)?;
-                    let (_, tests) = super::dependency_sites(&next, &expanded)?;
+                    let (_, tests) = super::dependency_sites(next.as_str().into(), &expanded)?;
                     let mut scratch = disk.clone();
                     scratch.insert(file, expanded.text.into_bytes())?;
                     host::typed(scratch, file, host::TypedCommand::Build { tests })?;
@@ -1092,7 +1100,7 @@ pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
                     disk.publish()?;
                 }
             } else {
-                check(&next)?;
+                check(next.as_str().into())?;
                 if write {
                     edit::save(requested_path, &text, &next)?;
                 }

@@ -120,7 +120,8 @@ fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> 
 
 // Stdio sessions never follow arbitrary file URIs. An existing file under
 // the workspace uses the regular linker. Untitled buffers stay isolated.
-fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
+fn check(uri: &str, input: Input<'_>, documents: &Documents) -> Result<()> {
+    let text = input.text();
     if super::super::spec::is_suite(text)? {
         super::super::spec::check(text, uri)?;
         return Ok(());
@@ -128,7 +129,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
     if let Some(name) = uri.strip_prefix("file://") {
         if let Some(path) = workspace_file(&local_path(name)?)? {
             let buffers = dependency_buffers(documents)?;
-            compiler::editor_snapshot(&path, Path::new("."), Some(text), Some(&buffers)).map_err(
+            compiler::editor_snapshot(&path, Path::new("."), Some(input), Some(&buffers)).map_err(
                 |error| {
                     if let Some(detail) = error.downcast_ref::<compiler::EditorImport>() {
                         return anyhow::Error::new(expand::Located(
@@ -142,7 +143,7 @@ fn check(uri: &str, text: &str, documents: &Documents) -> Result<()> {
             return Ok(());
         }
     }
-    compiler::isolated(text)
+    compiler::isolated(input)
 }
 
 fn check_snapshot(
@@ -151,7 +152,7 @@ fn check_snapshot(
     mut view: Snapshot,
     documents: &Documents,
 ) -> Snapshot {
-    match check(uri, tree.text, documents) {
+    match check(uri, tree.input(), documents) {
         Ok(()) => view.lint(tree),
         Err(e) => {
             view.compile_error(tree.text, &e);
@@ -326,7 +327,8 @@ impl Editor {
                     if let Ok(view) = tree.analyze(uri) {
                         result =
                             hints::lsp_hints(text, &tree.parameter_hints(&view), &params["range"])?;
-                        if !result.is_empty() && check(uri, text, &self.documents).is_err() {
+                        if !result.is_empty() && check(uri, tree.input(), &self.documents).is_err()
+                        {
                             result.clear();
                         }
                     }
@@ -420,7 +422,7 @@ impl Editor {
                     "watt/patch" => {
                         let patch = serde_json::from_value(params["patch"].clone())?;
                         let (next, diff) = edit::apply(text, &view, patch)?;
-                        check(uri, &next, &self.documents)?;
+                        check(uri, next.as_str().into(), &self.documents)?;
                         json!({"text":next,"diff":diff})
                     }
                     _ => bail!("unsupported method"),

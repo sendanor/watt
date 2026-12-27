@@ -1,6 +1,6 @@
 //! Static linking for C0. Libraries may define functions and use other source
 //! libraries. The entry module owns the state and the native import namespace.
-use crate::source::{self, Span};
+use crate::source::{self, Input, Span};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -61,7 +61,7 @@ pub(crate) struct Workspace<'a> {
 
 impl Workspace<'_> {
     pub fn snapshot(self, entry: &Path, buffer: Option<&str>) -> Result<Build> {
-        Ok(compile_snapshot(entry, self, buffer, None, false)?.0)
+        Ok(compile_snapshot(entry, self, buffer.map(Input::from), None, false)?.0)
     }
 
     // Benchmark extraction with a separate suite never compiles the target.
@@ -175,7 +175,14 @@ pub(crate) fn instrument(
                 expansion.origins.is_empty(),
                 "typed coverage requires unexpanded source"
             );
-            let (copy, actual) = typed(&entry, workspace, (raw, &expansion), true, None, true)?;
+            let (copy, actual) = typed(
+                &entry,
+                workspace,
+                (raw.into(), &expansion),
+                true,
+                None,
+                true,
+            )?;
             check_coverage_revision(actual, revision)?;
             source::coverage::Instrumented::guest(target, &copy.wasm)
         }
@@ -214,7 +221,7 @@ fn instrument_native(
         entry_expansion: Some((raw, expansion)),
         ..Linker::default()
     };
-    let (_, wasm) = linker.compile(entry, true, Some(&expansion.text))?;
+    let (_, wasm) = linker.compile(entry, Some(expansion.text.as_str().into()))?;
     check_coverage_revision(
         linker.coverage_revision.map(|hash| hash.finalize().into()),
         revision,
@@ -248,7 +255,7 @@ pub fn mapped(
         locations: Some(Default::default()),
         ..Linker::default()
     };
-    let (_, bytes) = match linker.compile(&entry, true, Some(&expansion.text)) {
+    let (_, bytes) = match linker.compile(&entry, Some(expansion.text.as_str().into())) {
         Err(err) if err.is::<source::Typed>() => {
             // The guest emits its own map in a private custom section.
             let resolved = Workspace {
@@ -258,7 +265,7 @@ pub fn mapped(
             let (disk, name, _) = typed_disk(
                 &entry,
                 resolved,
-                (&raw, Cow::Owned(expansion)),
+                (raw.as_ref().into(), Cow::Owned(expansion)),
                 None,
                 Some(files),
             )?;
@@ -279,7 +286,7 @@ pub fn build(entry: &Path, root: &Path) -> Result<Build> {
 // Compile an immutable editor buffer with the same import root and
 // dependency checks as a regular build. Never write a speculative source.
 pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build> {
-    editor_snapshot(entry, root, buffer, None)
+    editor_snapshot(entry, root, buffer.map(Input::from), None)
 }
 
 // Consult editor text only after resolving an existing dependency under
@@ -287,7 +294,7 @@ pub fn snapshot(entry: &Path, root: &Path, buffer: Option<&str>) -> Result<Build
 pub(crate) fn editor_snapshot(
     entry: &Path,
     root: &Path,
-    buffer: Option<&str>,
+    buffer: Option<Input<'_>>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
 ) -> Result<Build> {
     let workspace = Workspace { root, outputs: &[] };
@@ -300,13 +307,13 @@ pub(crate) fn test_snapshot(
     text: &str,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    compile_snapshot(entry, workspace, Some(text), None, track_coverage)
+    compile_snapshot(entry, workspace, Some(text.into()), None, track_coverage)
 }
 
 fn compile_snapshot(
     entry: &Path,
     workspace: Workspace<'_>,
-    buffer: Option<&str>,
+    buffer: Option<Input<'_>>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
@@ -319,7 +326,10 @@ fn compile_snapshot(
                 root: &source.root,
                 ..workspace
             },
-            (&source.raw, &source.expansion),
+            (
+                buffer.unwrap_or_else(|| source.raw.as_str().into()),
+                &source.expansion,
+            ),
             false,
             buffers,
             track_coverage,
@@ -376,7 +386,7 @@ impl SourceSnapshot {
                 root: &self.root,
                 outputs,
             },
-            (&self.raw, Cow::Borrowed(&self.expansion)),
+            (self.raw.as_str().into(), Cow::Borrowed(&self.expansion)),
             None,
             None,
         )
@@ -428,7 +438,7 @@ pub(crate) fn source_test_artifacts(
 ) -> Result<crate::suite::artifact::CompiledTests> {
     use crate::suite::artifact::CompiledTests;
 
-    let (source, seed) = prepare_snapshot(entry, workspace, Some(text), None, false)?;
+    let (source, seed) = prepare_snapshot(entry, workspace, Some(text.into()), None, false)?;
     if let Some(build) = seed {
         cache.bypass("seed compiler");
         return CompiledTests::from_build(source.finish(build)?);
@@ -472,13 +482,13 @@ fn checked_expansion(raw: &str) -> Result<source::expand::Expansion> {
 fn prepare_snapshot(
     entry: &Path,
     workspace: Workspace<'_>,
-    buffer: Option<&str>,
+    buffer: Option<Input<'_>>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(SourceSnapshot, Option<Build>)> {
     let (entry, root) = scoped_entry(entry, workspace.root)?;
     let raw = match buffer {
-        Some(text) => text.to_owned(),
+        Some(input) => input.text().to_owned(),
         None => fs::read_to_string(&entry)?,
     };
     let expansion = checked_expansion(&raw)?;
@@ -491,8 +501,10 @@ fn prepare_snapshot(
         ..Default::default()
     };
     linker.stack.push(entry.clone());
-    let text = Some(expansion.text.as_str());
-    let seed = match linker.compile(&entry, true, text) {
+    let input = buffer
+        .unwrap_or_else(|| raw.as_str().into())
+        .expanded(&expansion.text);
+    let seed = match linker.compile(&entry, Some(input)) {
         Err(err) if err.is::<source::Typed>() => None,
         result => {
             let result = result.map_err(|e| expansion.annotate(e));
@@ -527,17 +539,18 @@ fn prepare_snapshot(
 }
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
-pub fn isolated(raw: &str) -> Result<()> {
+pub fn isolated(input: Input<'_>) -> Result<()> {
+    let raw = input.text();
     let expansion = checked_expansion(raw)?;
     let text = &expansion.text;
-    let (paths, cases) = source::dependency_sites(raw, &expansion)?;
+    let (paths, cases) = source::dependency_sites(input, &expansion)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
     let mut linker = Linker {
         entry_expansion: Some((raw, &expansion)),
         ..Default::default()
     };
-    match linker.compile(Path::new(file), true, Some(text)) {
+    match linker.compile(Path::new(file), Some(input.expanded(text))) {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
@@ -562,7 +575,7 @@ pub fn isolated(raw: &str) -> Result<()> {
 fn typed(
     entry: &Path,
     workspace: Workspace<'_>,
-    prepared: (&str, &source::expand::Expansion),
+    prepared: (Input<'_>, &source::expand::Expansion),
     coverage: bool,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
@@ -618,7 +631,7 @@ impl ImportSite {
 fn typed_disk<'a>(
     entry: &'a Path,
     workspace: Workspace<'_>,
-    prepared: (&str, Cow<'_, source::expand::Expansion>),
+    prepared: (Input<'_>, Cow<'_, source::expand::Expansion>),
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     mut profile: Option<&mut crate::measure::ProfileSources>,
 ) -> Result<(crate::disk::Disk, &'a str, bool)> {
@@ -639,22 +652,23 @@ fn typed_disk<'a>(
             Some(site) => site.locate(error),
             None => error,
         };
-        let (raw, expanded) = (|| {
+        let (raw, expanded, entry_input) = (|| {
             ensure!(
                 file.is_file() && file.canonicalize()? == file,
                 "expected a regular source inside the workspace: {name}"
             );
             if let Some((raw, expanded)) = prepared.take() {
                 debug_assert_eq!(file, entry);
-                return Ok((Cow::Borrowed(raw), expanded));
+                return Ok((Cow::Borrowed(raw.text()), expanded, Some(raw)));
             }
             let raw =
                 read_input(&file, buffers, workspace.outputs).with_context(|| name.to_owned())?;
             let expanded = source::expand::lower(&raw, true).with_context(|| name.to_owned())?;
-            Ok((raw, Cow::Owned(expanded)))
+            Ok((raw, Cow::Owned(expanded), None))
         })()
         .map_err(locate)?;
-        let (paths, cases) = source::dependency_sites(&raw, &expanded)
+        let input = entry_input.unwrap_or_else(|| raw.as_ref().into());
+        let (paths, cases) = source::dependency_sites(input, &expanded)
             .with_context(|| name.to_owned())
             .map_err(locate)?;
         tests |= file == entry && cases;
@@ -769,7 +783,7 @@ pub(crate) fn selected_library(
         stack: vec![file.to_owned()],
         ..Default::default()
     };
-    let (exports, _) = linker.compile(file, false, None)?;
+    let (exports, _) = linker.compile(file, None)?;
     linker.check_library_effects()?;
     Ok(exports
         .into_iter()
@@ -835,7 +849,7 @@ impl Linker<'_> {
         if !self.libraries.contains_key(&file) {
             ensure!(self.stack.len() < 64, "source import depth exceeds 64");
             self.stack.push(file.clone());
-            let result = self.compile(&file, false, None);
+            let result = self.compile(&file, None);
             let (exports, _) = if self.buffers.is_some() {
                 let name = file.strip_prefix(&self.root)?.display();
                 result.map_err(|error| {
@@ -862,22 +876,18 @@ impl Linker<'_> {
         Ok(target.index)
     }
 
-    fn compile(
-        &mut self,
-        path: &Path,
-        entry: bool,
-        buffer: Option<&str>,
-    ) -> Result<(Exports, Vec<u8>)> {
+    fn compile(&mut self, path: &Path, buffer: Option<Input<'_>>) -> Result<(Exports, Vec<u8>)> {
+        let entry = buffer.is_some();
         let mut parse = || -> Result<_> {
             if let Some(hash) = &mut self.coverage_revision {
                 revision_field(hash, path.as_os_str().as_encoded_bytes());
             }
-            if let Some(text) = buffer {
+            if let Some(input) = buffer {
                 if let Some(hash) = &mut self.coverage_revision {
-                    let raw = self.entry_expansion.map_or(text, |(raw, _)| raw);
+                    let raw = self.entry_expansion.map_or(input.text(), |(raw, _)| raw);
                     revision_field(hash, raw.as_bytes());
                 }
-                let source = source::parse_with_location(text, |span| {
+                let source = source::parse_with_location(input, |span| {
                     display_span(span, self.entry_expansion)
                 })?;
                 return Ok((source, None, None));
@@ -887,7 +897,7 @@ impl Linker<'_> {
                 revision_field(hash, raw.as_bytes());
             }
             let expansion = checked_expansion(&raw)?;
-            let parsed = source::parse_with_location(&expansion.text, |span| {
+            let parsed = source::parse_with_location(expansion.text.as_str().into(), |span| {
                 display_span(span, Some((&raw, &expansion)))
             })?;
             // Keep the original only if a source map can change positions

@@ -392,6 +392,41 @@ fn module(source: &str) -> Result<Form<'_>> {
     tree(source, &lex(source)?, "module")
 }
 
+// An editor already has a full syntax tree. Borrow it only for this check
+// and only while every byte, including leading trivia, is unchanged. The
+// standalone suite parser and syntax-only requests do not supply a module.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    text: &'a str,
+    root: Option<&'a Form<'a>>,
+}
+
+impl<'a> From<&'a str> for Input<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, root: None }
+    }
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn text(self) -> &'a str {
+        self.text
+    }
+
+    pub(crate) fn expanded(self, text: &'a str) -> Self {
+        Self {
+            text,
+            root: self.root.filter(|_| text == self.text),
+        }
+    }
+
+    fn with_module<T>(self, read: impl FnOnce(&Form<'_>) -> Result<T>) -> Result<T> {
+        match self.root {
+            Some(root) => read(root),
+            None => read(&module(self.text)?),
+        }
+    }
+}
+
 fn tree<'a>(source: &'a str, tokens: &[Token], head: &str) -> Result<Form<'a>> {
     single_form::<true>(source, tokens, head)
 }
@@ -429,28 +464,33 @@ impl fmt::Display for Typed {
 }
 
 pub fn dependencies(source: &str) -> Result<(Vec<String>, bool)> {
-    collect_dependencies(source, |path, _| path, |at| Span::at(source, at, 1))
-}
-
-pub(crate) fn dependency_sites(
-    raw: &str,
-    expanded: &expand::Expansion,
-) -> Result<(Vec<(String, usize)>, bool)> {
     collect_dependencies(
-        &expanded.text,
-        |path, start| (path, start),
-        |at| Span::at(raw, expanded.original(at), 1),
+        &module(source)?,
+        |path, _| path,
+        |at| Span::at(source, at, 1),
     )
 }
 
+pub(crate) fn dependency_sites(
+    raw: Input<'_>,
+    expanded: &expand::Expansion,
+) -> Result<(Vec<(String, usize)>, bool)> {
+    raw.expanded(&expanded.text).with_module(|root| {
+        collect_dependencies(
+            root,
+            |path, start| (path, start),
+            |at| Span::at(raw.text, expanded.original(at), 1),
+        )
+    })
+}
+
 fn collect_dependencies<T>(
-    source: &str,
+    module: &Form<'_>,
     import: impl Fn(String, usize) -> T,
     display: impl Fn(usize) -> Span,
 ) -> Result<(Vec<T>, bool)> {
     let mut paths = Vec::new();
     let mut tests = false;
-    let module = module(source)?;
     // This decides whether to request cases as well as production bytes
     // from the guest. Match the same decoded template IDs as the compiler.
     let specializations = module
@@ -613,11 +653,21 @@ fn normalize_memory_immediates(form: &Form<'_>, wat: &mut [u8]) -> bool {
 }
 
 pub fn parse(source: &str) -> Result<Source> {
-    parse_with_location(source, Span::clone)
+    parse_with_location(source.into(), Span::clone)
 }
 
-pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span) -> Result<Source> {
-    let module = module(source)?;
+pub(crate) fn parse_with_location(
+    input: Input<'_>,
+    display: impl Fn(&Span) -> Span,
+) -> Result<Source> {
+    input.with_module(|root| parse_module(input.text, root, display))
+}
+
+fn parse_module(
+    source: &str,
+    module: &Form<'_>,
+    display: impl Fn(&Span) -> Span,
+) -> Result<Source> {
     if module.children.iter().any(|field| {
         matches!(
             field.head(),
@@ -639,7 +689,7 @@ pub(crate) fn parse_with_location(source: &str, display: impl Fn(&Span) -> Span)
     }
     let mut wat = source.as_bytes().to_vec();
     let assertion_sites = if source.contains("assert") {
-        check_assertions(&module, &mut wat)?
+        check_assertions(module, &mut wat)?
     } else {
         Vec::new()
     };
