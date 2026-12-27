@@ -48,11 +48,7 @@ impl CompiledTests {
         };
         compiler::validate(suite).is_ok()
             && compiler::validate(target).is_ok()
-            && Parser::new(0).parse_all(target).all(|item| match item {
-                Ok(Payload::ImportSection(imports)) => imports.count() == 0,
-                Ok(_) => true,
-                Err(_) => false,
-            })
+            && import_free(target)
             && serde_json::from_slice::<Vec<Case>>(cases).is_ok()
     }
 
@@ -60,6 +56,26 @@ impl CompiledTests {
         let result = host::measure(&self.suite, &self.target, None, None, &self.cases)?;
         Ok(u8::from(!result.passed))
     }
+}
+
+fn import_free(target: &[u8]) -> bool {
+    Parser::new(0).parse_all(target).all(|item| match item {
+        Ok(Payload::ImportSection(imports)) => imports.count() == 0,
+        Ok(_) => true,
+        Err(_) => false,
+    })
+}
+
+#[test]
+fn cached_targets_must_have_a_complete_import_scan() -> Result<()> {
+    let mut clean = wat::parse_str("(module (func))")?;
+    assert!(import_free(&clean));
+    // Losing the final byte must invalidate even an otherwise empty scan.
+    clean.pop();
+    assert!(!import_free(&clean));
+    let linked = wat::parse_str(r#"(module (import "device" "read" (func)))"#)?;
+    assert!(!import_free(&linked));
+    Ok(())
 }
 
 fn sections(record: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {

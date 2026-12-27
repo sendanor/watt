@@ -45,12 +45,12 @@ fn engine_for(
         if let Some(engine) = saved {
             return Ok(engine.clone());
         }
-        let engine = Engine::new(
-            Config::new()
-                .consume_fuel(true)
-                .epoch_interruption(timed)
-                .cranelift_opt_level(opt),
-        )?;
+        let mut config = Config::new();
+        config
+            .consume_fuel(true)
+            .epoch_interruption(timed)
+            .cranelift_opt_level(opt);
+        let engine = Engine::new(&config)?;
         *saved = Some(engine.clone());
         Ok(engine)
     })

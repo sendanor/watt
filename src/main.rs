@@ -65,6 +65,15 @@ fn terminal_file_name(path: &Path) -> Option<&std::ffi::OsStr> {
     })
 }
 
+// Only absence allows creating a new output. Permission or I/O errors
+// while reading the link must still stop the entire output batch.
+fn output_link(target: std::io::Result<PathBuf>) -> std::io::Result<Option<PathBuf>> {
+    match target {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 // Resolve aliases before creating an output. A dangling symlink may
 // become an alias as soon as another output is written.
 fn destination(path: &Path) -> Result<PathBuf> {
@@ -74,16 +83,25 @@ fn destination(path: &Path) -> Result<PathBuf> {
             return Ok(current.canonicalize()?);
         }
         let parent = current.parent().context("missing output directory")?;
-        match fs::read_link(&current) {
-            Ok(target) => current = parent.join(target),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = terminal_file_name(&current)
-                    .with_context(|| format!("write {}: expected a file path", path.display()))?;
-                return Ok(parent.canonicalize()?.join(name));
-            }
-            Err(error) => return Err(error.into()),
-        }
+        let Some(target) = output_link(fs::read_link(&current))? else {
+            let name = terminal_file_name(&current)
+                .with_context(|| format!("write {}: expected a file path", path.display()))?;
+            return Ok(parent.canonicalize()?.join(name));
+        };
+        current = parent.join(target);
     }
+}
+
+#[test]
+fn an_unreadable_link_is_not_a_free_destination() -> Result<()> {
+    use std::io::ErrorKind;
+    let name = PathBuf::from("output.wasm");
+    assert_eq!(output_link(Ok(name.clone()))?, Some(name));
+    assert_eq!(output_link(Err(ErrorKind::NotFound.into()))?, None);
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::Interrupted] {
+        assert_eq!(output_link(Err(kind.into())).unwrap_err().kind(), kind);
+    }
+    Ok(())
 }
 
 // Reject unusable destinations before any output is written. Keep the

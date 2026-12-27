@@ -67,6 +67,27 @@ fn local_path(name: &str) -> Result<PathBuf> {
     Ok(String::from_utf8(bytes)?.into())
 }
 
+fn stays_inside(relative: &Path) -> bool {
+    let mut depth = 0usize;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth > 0 => depth -= 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn workspace_depth_counts_directories_only() {
+    assert!(stays_inside(Path::new("./src/../main.watt")));
+    assert!(!stays_inside(Path::new("./../main.watt")));
+    assert!(!stays_inside(Path::new("src/../../src/main.watt")));
+    assert!(!stays_inside(Path::new("/main.watt")));
+}
+
 // A file URI is only a lookup hint. Reject paths that leave the workspace
 // lexically before probing for a saved file, then check the resolved root.
 fn workspace_file(path: &Path) -> Result<Option<PathBuf>> {
@@ -74,14 +95,8 @@ fn workspace_file(path: &Path) -> Result<Option<PathBuf>> {
     let Ok(relative) = path.strip_prefix(&root) else {
         return Ok(None);
     };
-    let mut depth = 0usize;
-    for component in relative.components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir if depth > 0 => depth -= 1,
-            Component::CurDir => {}
-            _ => return Ok(None),
-        }
+    if !stays_inside(relative) {
+        return Ok(None);
     }
     Ok(path
         .canonicalize()

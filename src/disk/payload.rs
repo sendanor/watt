@@ -98,11 +98,11 @@ impl Payload {
         Ok(self.bytes()?.get(offset..).unwrap_or_default().read(buf)?)
     }
     pub(super) fn edit(&mut self) -> Result<&mut Vec<u8>> {
-        if !matches!(self, Self::Owned(_)) {
-            *self = Self::Owned(Arc::new(self.bytes()?.to_vec()));
-        }
         let Self::Owned(data) = self else {
-            unreachable!()
+            // Materialize a lazy entry before exposing a mutable buffer.
+            // The owned variant takes the direct path on the next call.
+            *self = Self::Owned(Arc::new(self.bytes()?.to_vec()));
+            return self.edit();
         };
         Ok(Arc::make_mut(data))
     }

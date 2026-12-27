@@ -3099,6 +3099,7 @@ fn profile_counts_on_the_virtual_disk() {
     };
     let mut r = stable(&data);
     let text = shell(&p, &["profile", "count.watt", "--no-sampling"], 0);
+    assert_eq!(text.lines().nth(1), Some("CPU samples=0 unattributed=0"));
     assert!(text.contains(
         "count.watt:1:58 wasm-function[0] @66 hits=1 exclusive=0 inclusive=0 growth_pages=Some(1)"
     ));

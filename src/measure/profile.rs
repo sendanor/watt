@@ -1,7 +1,6 @@
 use super::*;
 use crate::output::single_line;
 use probes::Site;
-use std::fmt::Write as _;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use wasmtime::{Config, Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
@@ -214,12 +213,12 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
-    let (bytes, map, sources) = if binary(path) {
-        (read(path)?, None, None)
+    let mut sources = ProfileSources::default();
+    let prebuilt = binary(path);
+    let (bytes, map) = if prebuilt {
+        (read(path)?, None)
     } else {
-        let mut files = ProfileSources::default();
-        let (bytes, map) = compiler::mapped(path, workspace, &mut files)?;
-        (bytes, map, Some(files))
+        compiler::mapped(path, workspace, &mut sources)?
     };
     // Only C0 has a native location table. Typed sources carry the WATT
     // map, while standalone binaries use instruction offsets.
@@ -230,7 +229,7 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
             n,
             if o.json { "json" } else { "text" },
             o.pprof.is_some(),
-            sources.as_ref(),
+            (!prebuilt).then_some(&sources),
             !o.no_sampling,
         )?;
         if let Some(file) = &o.pprof {
@@ -244,10 +243,8 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     };
     let prefix = crate::source::coverage::probe_prefix(&bytes)?;
     let (copy, mut sites) = map.instrument(&bytes, &prefix)?;
-    if let Some(sources) = sources {
-        for site in &mut sites {
-            site.file = source_label(&sources.root, &site.file);
-        }
+    for site in &mut sites {
+        site.file = source_label(&sources.root, &site.file);
     }
     let policy = Policy::read()?;
     let (results, plain, _) = policy.execute(&bytes, name, n, &mut [], false, &prefix)?;
@@ -505,13 +502,12 @@ pub(crate) fn profile_guest(
     let text = if format == "json" {
         None
     } else {
-        let mut text = String::new();
-        writeln!(
-            text,
-            "{} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}",
-            single_line(name)
-        )?;
-        writeln!(text, "CPU samples={} unattributed={missing}", stacks.len())?;
+        let mut text = format!(
+            "{} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}\n\
+             CPU samples={} unattributed={missing}\n",
+            single_line(name),
+            stacks.len()
+        );
         let row = site_writer(&meter, &mut store)?;
         for site in &sites {
             memory.write(&mut store, 0, site.file.as_bytes())?;
@@ -527,15 +523,13 @@ pub(crate) fn profile_guest(
                 site.growth_pages.unwrap_or(u64::MAX),
             );
             let len = row.call(&mut store, fields).map_err(fuel.on_error())? as usize;
-            writeln!(
-                text,
-                "{}",
-                single_line(std::str::from_utf8(
-                    &memory.data(&store)[2097152..2097152 + len]
-                )?)
-            )?;
+            let bytes = &memory.data(&store)[2097152..2097152 + len];
+            text.push_str(&single_line(std::str::from_utf8(bytes)?));
+            text.push('\n');
         }
-        writeln!(text, "unavailable: {labels}")?;
+        text.push_str("unavailable: ");
+        text.push_str(&labels);
+        text.push('\n');
         Some(text)
     };
     Ok(GuestProfile { json, pprof, text })
