@@ -146,6 +146,45 @@ fn build_cache_uses_the_confined_content_snapshot() {
 }
 
 #[test]
+fn typed_leaf_keeps_the_entry_bindings_and_tests_on_cache_hits() {
+    let p = Project::new("typed-leaf");
+    let store = Project::new("typed-leaf-cache");
+    fixture(&p);
+    // The dependency at the end of the chain selects the typed compiler.
+    // The entry's decoded import path and test case must survive that switch.
+    let entry = ENTRY
+        .replace("(distinct $Count i32)", "")
+        .replace("lib/", r"l\69b/");
+    let leaf = LEAF.replace("(module", "(module (distinct $Count i32)");
+    p.put("main.watt", &entry);
+    p.put("lib/base.watt", &leaf);
+    let cli = || build(&p, &store.0, "out.wasm");
+    expect(cli().output().unwrap(), 0, "build cache: miss");
+    let original = p.read("out.wasm");
+    expect(cli().output().unwrap(), 0, "build cache: hit");
+    assert_eq!(p.read("out.wasm"), original);
+    assert!(p
+        .cli(&["test", "main.watt", "--no-cache"], 0)
+        .contains("PASS test_probe@stable"));
+
+    p.put("lib/base.watt", &leaf.replace("const 1", "const 2"));
+    expect(cli().output().unwrap(), 0, "build cache: miss");
+    let changed = p.read("out.wasm");
+    assert_ne!(original, changed);
+    assert!(p
+        .cli(&["test", "main.watt", "--no-cache"], 1)
+        .contains("FAIL test_probe@stable"));
+    p.put("main.watt", &entry.replace("expect 1", "expect invalid"));
+    let error = expect(cli().output().unwrap(), 2, "byte");
+    assert!(!error.contains("build cache: hit"));
+    assert_eq!(p.read("out.wasm"), changed);
+    p.put("main.watt", &entry);
+    p.put("lib/base.watt", &leaf);
+    expect(cli().output().unwrap(), 0, "build cache: hit");
+    assert_eq!(p.read("out.wasm"), original);
+}
+
+#[test]
 fn build_cache_repairs_corruption_and_bounds_concurrent_writes() {
     let project = Project::new("build-cache-concurrent");
     let store = Project::new("build-cache-bounded");

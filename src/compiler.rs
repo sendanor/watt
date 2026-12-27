@@ -175,14 +175,14 @@ pub(crate) fn instrument(
                 expansion.origins.is_empty(),
                 "typed coverage requires unexpanded source"
             );
-            let (copy, actual) = typed(
+            let sources = typed_disk(
                 &entry,
                 workspace,
-                (raw.into(), &expansion),
-                true,
+                (raw, Cow::Borrowed(&expansion), None),
                 None,
-                true,
+                None,
             )?;
+            let (copy, actual) = typed(&entry, sources, true, true)?;
             check_coverage_revision(actual, revision)?;
             source::coverage::Instrumented::guest(target, &copy.wasm)
         }
@@ -262,14 +262,18 @@ pub fn mapped(
                 root: &linker.root,
                 ..workspace
             };
-            let (disk, name, _) = typed_disk(
+            let sources = typed_disk(
                 &entry,
                 resolved,
-                (raw.as_ref().into(), Cow::Owned(expansion)),
+                (raw.as_ref(), Cow::Owned(expansion), None),
                 None,
                 Some(files),
             )?;
-            let build = crate::host::typed(disk, name, crate::host::TypedCommand::Mapped)?;
+            let build = crate::host::typed(
+                sources.disk,
+                &sources.name,
+                crate::host::TypedCommand::Mapped,
+            )?;
             return Ok((build.wasm, None));
         }
         result => result?,
@@ -317,26 +321,26 @@ fn compile_snapshot(
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    let (source, seed) = prepare_snapshot(entry, workspace, buffer, buffers, track_coverage)?;
-    let (build, revision) = match seed {
-        Some(build) => (build, source.coverage_revision),
-        None => typed(
-            &source.entry,
-            Workspace {
-                root: &source.root,
-                ..workspace
-            },
-            (
-                buffer.unwrap_or_else(|| source.raw.as_str().into()),
-                &source.expansion,
-            ),
-            false,
-            buffers,
-            track_coverage,
-        )
-        .map_err(|error| source.typed_error(error))?,
+    let (source, prepared) = prepare_snapshot(entry, workspace, buffer, buffers, track_coverage)?;
+    let (build, revision) = match prepared {
+        Prepared::Native(build, revision) => (build, revision),
+        Prepared::Typed(sources) => typed(&source.entry, sources, false, track_coverage)
+            .map_err(|error| source.typed_error(error))?,
     };
     Ok((source.finish(build)?, revision))
+}
+
+// A typed build and its cache key consume the same confined disk. Keep
+// the syntax tree only until the entry's source edges have been read.
+struct TypedSources {
+    disk: crate::disk::Disk,
+    name: String,
+    tests: bool,
+}
+
+enum Prepared {
+    Native(Build, Option<CoverageRevision>),
+    Typed(TypedSources),
 }
 
 struct SourceSnapshot {
@@ -344,7 +348,6 @@ struct SourceSnapshot {
     root: PathBuf,
     raw: String,
     expansion: source::expand::Expansion,
-    coverage_revision: Option<CoverageRevision>,
 }
 
 impl SourceSnapshot {
@@ -375,28 +378,18 @@ impl SourceSnapshot {
     fn cached(
         &self,
         cache: crate::build_cache::Options,
-        outputs: &[PathBuf],
+        sources: TypedSources,
         action: &[u8],
         eligible: impl Fn(&[u8]) -> bool,
         encode: impl FnOnce(Build) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
-        let (disk, name, tests) = typed_disk(
-            &self.entry,
-            Workspace {
-                root: &self.root,
-                outputs,
-            },
-            (self.raw.as_str().into(), Cow::Borrowed(&self.expansion)),
-            None,
-            None,
-        )
-        .map_err(|error| self.typed_error(error))?;
+        let TypedSources { disk, name, tests } = sources;
         let compiler = crate::host::bundled_compiler();
-        let key = crate::build_cache::key(action, &self.raw, &disk, name, tests, compiler)?;
+        let key = crate::build_cache::key(action, &self.raw, &disk, &name, tests, compiler)?;
         cache.record(&self.root, key, eligible, || {
             let build = crate::host::typed_with_compiler(
                 disk,
-                name,
+                &name,
                 crate::host::TypedCommand::Build { tests },
                 compiler.to_vec(),
             )
@@ -416,18 +409,20 @@ pub(crate) fn build_artifact(
         cache.bypass("disabled");
         return Ok(workspace.snapshot(entry, None)?.wasm);
     }
-    let (source, seed) = prepare_snapshot(entry, workspace, None, None, false)?;
-    if let Some(build) = seed {
-        cache.bypass("seed compiler");
-        return Ok(source.finish(build)?.wasm);
+    let (source, prepared) = prepare_snapshot(entry, workspace, None, None, false)?;
+    match prepared {
+        Prepared::Native(build, _) => {
+            cache.bypass("seed compiler");
+            Ok(source.finish(build)?.wasm)
+        }
+        Prepared::Typed(sources) => source.cached(
+            cache,
+            sources,
+            b"production",
+            |bytes| validate(bytes).is_ok(),
+            |build| Ok(build.wasm),
+        ),
     }
-    source.cached(
-        cache,
-        workspace.outputs,
-        b"production",
-        |bytes| validate(bytes).is_ok(),
-        |build| Ok(build.wasm),
-    )
 }
 
 pub(crate) fn source_test_artifacts(
@@ -438,19 +433,23 @@ pub(crate) fn source_test_artifacts(
 ) -> Result<crate::suite::artifact::CompiledTests> {
     use crate::suite::artifact::CompiledTests;
 
-    let (source, seed) = prepare_snapshot(entry, workspace, Some(text.into()), None, false)?;
-    if let Some(build) = seed {
-        cache.bypass("seed compiler");
-        return CompiledTests::from_build(source.finish(build)?);
+    let (source, prepared) = prepare_snapshot(entry, workspace, Some(text.into()), None, false)?;
+    match prepared {
+        Prepared::Native(build, _) => {
+            cache.bypass("seed compiler");
+            CompiledTests::from_build(source.finish(build)?)
+        }
+        Prepared::Typed(sources) => {
+            let record = source.cached(
+                cache,
+                sources,
+                b"inline-test-artifacts-v1",
+                CompiledTests::eligible,
+                |build| CompiledTests::from_build(build)?.encode(),
+            )?;
+            CompiledTests::decode(&record)
+        }
     }
-    let record = source.cached(
-        cache,
-        workspace.outputs,
-        b"inline-test-artifacts-v1",
-        CompiledTests::eligible,
-        |build| CompiledTests::from_build(build)?.encode(),
-    )?;
-    CompiledTests::decode(&record)
 }
 
 pub(crate) fn scoped_entry(entry: &Path, root: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -485,57 +484,85 @@ fn prepare_snapshot(
     buffer: Option<Input<'_>>,
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
-) -> Result<(SourceSnapshot, Option<Build>)> {
+) -> Result<(SourceSnapshot, Prepared)> {
     let (entry, root) = scoped_entry(entry, workspace.root)?;
     let raw = match buffer {
         Some(input) => input.text().to_owned(),
         None => fs::read_to_string(&entry)?,
     };
     let expansion = checked_expansion(&raw)?;
+    let snapshot = SourceSnapshot {
+        entry,
+        root,
+        raw,
+        expansion,
+    };
     let mut linker = Linker {
-        root: root.clone(),
+        root: snapshot.root.clone(),
         outputs: workspace.outputs,
         buffers,
         coverage_revision: track_coverage.then(|| Sha256::new_with_prefix(b"seed")),
-        entry_expansion: Some((&raw, &expansion)),
+        entry_expansion: Some((&snapshot.raw, &snapshot.expansion)),
         ..Default::default()
     };
-    linker.stack.push(entry.clone());
+    linker.stack.push(snapshot.entry.clone());
     let input = buffer
-        .unwrap_or_else(|| raw.as_str().into())
-        .expanded(&expansion.text);
-    let seed = match linker.compile_entry(&entry, input) {
-        Err(err) if err.is::<source::Typed>() => None,
-        result => {
-            let result = result.map_err(|e| expansion.annotate(e));
-            // LSP responses already identify the document by URI.
-            let (_, wasm) = if buffers.is_some() {
-                result?
-            } else {
-                result.with_context(|| entry.display().to_string())?
-            };
-            validate(&wasm)?;
-            Some(Build {
+        .unwrap_or_else(|| snapshot.raw.as_str().into())
+        .expanded(&snapshot.expansion.text);
+    let prepared = input.with_tree(|input| {
+        let (_, wasm) = match linker.compile_entry(&snapshot.entry, input) {
+            Err(error) if error.is::<source::Typed>() => {
+                // Only the entry tree is reusable. Dependencies still need
+                // confinement checks, overlay selection and fresh reads.
+                let sources = typed_disk(
+                    &snapshot.entry,
+                    Workspace {
+                        root: &snapshot.root,
+                        ..workspace
+                    },
+                    (
+                        &snapshot.raw,
+                        Cow::Borrowed(&snapshot.expansion),
+                        Some(input),
+                    ),
+                    buffers,
+                    None,
+                )
+                .map_err(|error| snapshot.typed_error(error))?;
+                return Ok(Prepared::Typed(sources));
+            }
+            result => result?,
+        };
+        let revision = linker.coverage_revision.map(|hash| hash.finalize().into());
+        Ok(Prepared::Native(
+            Build {
                 code_sha256: format!("{:x}", linker.code_hash.finalize()),
                 rules: linker.rules,
                 test_contracts: linker.test_contracts,
                 benchmarks: linker.benchmarks,
                 wasm,
                 tests: linker.tests,
-            })
+            },
+            revision,
+        ))
+    });
+    let prepared = match prepared {
+        // Guest graph errors already include the relevant source edge.
+        Err(error) if error.is::<source::Typed>() => return Err(error),
+        result => {
+            let result = result.map_err(|e| snapshot.expansion.annotate(e));
+            // LSP responses already identify the document by URI.
+            if buffers.is_some() {
+                result?
+            } else {
+                result.with_context(|| snapshot.entry.display().to_string())?
+            }
         }
     };
-    let coverage_revision = linker.coverage_revision.map(|hash| hash.finalize().into());
-    Ok((
-        SourceSnapshot {
-            entry,
-            root,
-            raw,
-            expansion,
-            coverage_revision,
-        },
-        seed,
-    ))
+    if let Prepared::Native(build, _) = &prepared {
+        validate(&build.wasm)?;
+    }
+    Ok((snapshot, prepared))
 }
 
 // Unsaved buffers have no directory and cannot grant filesystem access.
@@ -543,14 +570,15 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
     let raw = input.text();
     let expansion = checked_expansion(raw)?;
     let text = &expansion.text;
-    let (paths, cases) = source::dependency_sites(input, &expansion)?;
+    let input = input.expanded(text);
+    let (paths, cases) = source::dependency_sites(input, raw, &expansion)?;
     ensure!(paths.is_empty(), "source imports require a workspace");
     let file = "buffer.watt";
     let mut linker = Linker {
         entry_expansion: Some((raw, &expansion)),
         ..Default::default()
     };
-    match linker.compile_entry(Path::new(file), input.expanded(text)) {
+    match linker.compile_entry(Path::new(file), input) {
         Err(err) if err.is::<source::Typed>() => {
             let mut disk = crate::disk::Disk::new(Path::new(""))?;
             disk.insert(file, text.as_bytes().to_owned())?;
@@ -574,19 +602,11 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
 // as it would on disk. Reject symlink aliases that would change that graph.
 fn typed(
     entry: &Path,
-    workspace: Workspace<'_>,
-    prepared: (Input<'_>, &source::expand::Expansion),
+    sources: TypedSources,
     coverage: bool,
-    buffers: Option<&BTreeMap<PathBuf, &str>>,
     track_coverage: bool,
 ) -> Result<(Build, Option<CoverageRevision>)> {
-    let (disk, name, tests) = typed_disk(
-        entry,
-        workspace,
-        (prepared.0, Cow::Borrowed(prepared.1)),
-        buffers,
-        None,
-    )?;
+    let TypedSources { disk, name, tests } = sources;
     let revision = if track_coverage {
         let mut hash = Sha256::new_with_prefix(b"guest");
         for path in disk.file_names() {
@@ -603,7 +623,7 @@ fn typed(
         crate::host::TypedCommand::Build { tests }
     };
     let build =
-        crate::host::typed(disk, name, command).with_context(|| entry.display().to_string())?;
+        crate::host::typed(disk, &name, command).with_context(|| entry.display().to_string())?;
     Ok((build, revision))
 }
 
@@ -628,13 +648,13 @@ impl ImportSite {
 // Collect exactly the same confined source graph for builds and profiling.
 // A build retains the entry map for diagnostics. A profile can transfer
 // the text to the disk and the map to the profiler without another copy.
-fn typed_disk<'a>(
-    entry: &'a Path,
+fn typed_disk(
+    entry: &Path,
     workspace: Workspace<'_>,
-    prepared: (Input<'_>, Cow<'_, source::expand::Expansion>),
+    prepared: (&str, Cow<'_, source::expand::Expansion>, Option<Input<'_>>),
     buffers: Option<&BTreeMap<PathBuf, &str>>,
     mut profile: Option<&mut crate::measure::ProfileSources>,
-) -> Result<(crate::disk::Disk, &'a str, bool)> {
+) -> Result<TypedSources> {
     let root = workspace.root;
     let mut disk = crate::disk::Disk::new(Path::new(""))?;
     let mut prepared = Some(prepared);
@@ -657,9 +677,9 @@ fn typed_disk<'a>(
                 file.is_file() && file.canonicalize()? == file,
                 "expected a regular source inside the workspace: {name}"
             );
-            if let Some((raw, expanded)) = prepared.take() {
+            if let Some((raw, expanded, input)) = prepared.take() {
                 debug_assert_eq!(file, entry);
-                return Ok((Cow::Borrowed(raw.text()), expanded, Some(raw)));
+                return Ok((Cow::Borrowed(raw), expanded, input));
             }
             let raw =
                 read_input(&file, buffers, workspace.outputs).with_context(|| name.to_owned())?;
@@ -667,8 +687,8 @@ fn typed_disk<'a>(
             Ok((raw, Cow::Owned(expanded), None))
         })()
         .map_err(locate)?;
-        let input = entry_input.unwrap_or_else(|| raw.as_ref().into());
-        let (paths, cases) = source::dependency_sites(input, &expanded)
+        let input = entry_input.unwrap_or_else(|| expanded.text.as_str().into());
+        let (paths, cases) = source::dependency_sites(input, &raw, &expanded)
             .with_context(|| name.to_owned())
             .map_err(locate)?;
         tests |= file == entry && cases;
@@ -697,7 +717,11 @@ fn typed_disk<'a>(
         .strip_prefix(root)?
         .to_str()
         .context("non-UTF-8 path")?;
-    Ok((disk, name, tests))
+    Ok(TypedSources {
+        disk,
+        name: name.into(),
+        tests,
+    })
 }
 
 fn typed_import_path(file: &Path, root: &Path, path: &str) -> Result<PathBuf> {
