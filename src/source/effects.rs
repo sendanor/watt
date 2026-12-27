@@ -152,12 +152,13 @@ pub(crate) fn check_linked(bytes: &[u8], limits: &Limits, linked: &LinkedLimits)
 
 // Consecutive constants supply known call operands. At any other stack
 // operation forget them and rely on the generated guard for dynamic calls.
-pub fn rejected_literal_call(
+pub fn check_literal_calls(
     bytes: &[u8],
     pre: &mut BTreeMap<u32, (usize, Evaluator)>,
-) -> Result<Option<usize>> {
+    location: impl Fn(usize) -> super::expand::Located,
+) -> Result<()> {
     if pre.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let mut literals = vec![];
     for item in Parser::new(0).parse_all(bytes) {
@@ -171,10 +172,15 @@ pub fn rejected_literal_call(
                     }
                     Operator::Call { function_index } => {
                         if let Some((count, check)) = pre.get_mut(&function_index) {
-                            if literals.len() >= *count
-                                && check.call(&literals[literals.len() - *count..])? == 0
-                            {
-                                return Ok(Some(offset));
+                            if literals.len() >= *count {
+                                // The predicate runs in a separate module. Its trap offset
+                                // cannot identify the instruction supplying these arguments.
+                                let args = &literals[literals.len() - *count..];
+                                let passed = check.call(args).with_context(|| location(offset))?;
+                                if passed == 0 {
+                                    return Err(anyhow::anyhow!("PRECONDITION_FAILED at call")
+                                        .context(location(offset)));
+                                }
                             }
                         }
                     }
@@ -184,5 +190,5 @@ pub fn rejected_literal_call(
             }
         }
     }
-    Ok(None)
+    Ok(())
 }

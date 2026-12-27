@@ -1254,20 +1254,15 @@ impl Linker<'_> {
             }
             rules.insert(name.to_owned(), rule);
         }
-        if let Some(offset) =
-            source::effects::rejected_literal_call(&source.wasm, &mut preconditions)?
-        {
+        source::effects::check_literal_calls(&source.wasm, &mut preconditions, |offset| {
             if let Some(at) = source::binary_location(&source.wat, &source.wasm, offset) {
                 let span = display(&Span::at(&source.wat, at, 1));
                 // Keep the expanded byte for the existing query and editor map.
-                return Err(source::expand::Located(
-                    at,
-                    format!("{span}: PRECONDITION_FAILED at call"),
-                )
-                .into());
+                source::expand::Located(at, span.to_string())
+            } else {
+                source::expand::Located(0, format!("call offset {offset}"))
             }
-            bail!("PRECONDITION_FAILED at call offset {offset}");
-        }
+        })?;
         if entry {
             self.tests = cases;
             for (&name, &index) in &exports {
