@@ -322,7 +322,11 @@ pub(super) fn parse(
                                 | "table.read"
                                 | "table.write"
                                 | "indirect"
-                        ) || effect.text.starts_with("host."),
+                        ) || effect.text.strip_prefix("host.").is_some_and(|names| {
+                            // Two Wasm import names always have a separator,
+                            // even if either name is empty or contains dots.
+                            names.contains('.')
+                        }),
                         clause(item, &format!("unknown effect {}", effect.text))
                     );
                     ensure!(
