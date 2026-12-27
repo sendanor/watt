@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/studio-runtime"
-# TODO WATT-007 Verify the staged guest, runtime, worker and adapters at the same revision with independent browser checks.
+# WATT-007 Compare runtime, Worker and browser results on the same staged tools.
 manifest=studio/runtime/Cargo.toml
 cargo fmt --manifest-path "$manifest" --check
 cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings

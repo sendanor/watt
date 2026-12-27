@@ -41,7 +41,7 @@ seed_disk() {
 shell() {
     PATH=/nonexistent "$watt" run --shell --disk "$disk" shell.wasm -- "$@"
 }
-# TODO WATT-002 Check launch counts, rollback and guest coverage after combining the approved changes.
+# WATT-002 Check launch limits and rollback independently of the two disk restart checks.
 exercise() {
     for tool in c2 compiler editor shell tools source library; do
         "$watt" disk cat "$disk" "$tool.wasm" > "$work/$tool.wasm"

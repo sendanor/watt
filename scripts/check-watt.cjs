@@ -6,7 +6,7 @@ const { mkdtempSync, rmSync, writeFileSync } = require("node:fs")
 
 process.chdir(resolve(__dirname, ".."))
 const watt = process.env.WATT || "target/debug/watt"
-// TODO WATT-048 Check the freeze checklist against the source markers, reviewed revisions and shipped examples.
+// WATT-048 Keep examples, bootstrap programs and their separate suites in the documentation checks.
 const files = execFileSync("git", ["ls-files", "-z", "--", "*.watt", "*.wat"], {
   encoding: "utf8"
 }).split("\0").filter(Boolean)
