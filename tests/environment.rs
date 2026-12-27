@@ -2,8 +2,17 @@ mod common;
 use common::Project;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
-fn workspace(name: &str, directory: bool) -> Project {
+const BOOTSTRAP: [(&str, &str); 5] = [
+    ("compiler", include_str!("../bootstrap/compiler.watt")),
+    ("shell", include_str!("../bootstrap/shell.watt")),
+    ("tools", include_str!("../bootstrap/tools.watt")),
+    ("source", include_str!("../bootstrap/source.watt")),
+    ("library", include_str!("../bootstrap/library.watt")),
+];
+
+fn empty_workspace(name: &str, directory: bool) -> Project {
     let p = Project::new(name);
     p.cli(
         if directory {
@@ -13,16 +22,84 @@ fn workspace(name: &str, directory: bool) -> Project {
         },
         0,
     );
-    for (name, source) in [
-        ("compiler", include_str!("../bootstrap/compiler.watt")),
-        ("shell", include_str!("../bootstrap/shell.watt")),
-        ("tools", include_str!("../bootstrap/tools.watt")),
-        ("source", include_str!("../bootstrap/source.watt")),
-        ("library", include_str!("../bootstrap/library.watt")),
-    ] {
-        command(&p, name, source);
+    p
+}
+
+fn build_bootstrap(p: &Project, name: &str, source: &str) -> String {
+    let source_name = format!("{name}.watt");
+    let module = format!("{name}.wasm");
+    p.put(&source_name, source);
+    p.cli(&["build", &source_name, "-o", &module, "--no-cache"], 0);
+    module
+}
+
+fn bootstrap_modules() -> &'static [Vec<u8>; BOOTSTRAP.len()] {
+    // The test executable embeds the exact sources and fixes the CLI binary for
+    // this invocation. Never reuse compiled bytes across test processes or use
+    // the product build/test caches to populate this fixture.
+    static MODULES: OnceLock<[Vec<u8>; BOOTSTRAP.len()]> = OnceLock::new();
+    MODULES.get_or_init(|| {
+        let p = Project::new("environment-bootstrap-fixture");
+        std::array::from_fn(|i| {
+            let (name, source) = BOOTSTRAP[i];
+            p.read(&build_bootstrap(&p, name, source))
+        })
+    })
+}
+
+fn workspace(name: &str, directory: bool) -> Project {
+    let p = empty_workspace(name, directory);
+    for ((name, source), bytes) in BOOTSTRAP.into_iter().zip(bootstrap_modules()) {
+        let module = format!("{name}.wasm");
+        // Fresh source, independent file bytes and a newly created disk on
+        // every call; the original disk-put path is still exercised.
+        p.put(&format!("{name}.watt"), source);
+        std::fs::write(p.0.join(&module), bytes).unwrap();
+        p.cli(&["disk", "put", "dev", &module, &module], 0);
     }
     p
+}
+
+#[test]
+fn shared_workspace_fixture_matches_cold_builds_and_isolates_writes() {
+    for directory in [true, false] {
+        let cold = empty_workspace("environment-bootstrap-cold", directory);
+        for (name, source) in BOOTSTRAP {
+            let module = build_bootstrap(&cold, name, source);
+            cold.cli(&["disk", "put", "dev", &module, &module], 0);
+        }
+        let warm = workspace("environment-bootstrap-warm", directory);
+        let compare = |p: &Project| {
+            for (name, _) in BOOTSTRAP {
+                let source = format!("{name}.watt");
+                let module = format!("{name}.wasm");
+                assert_eq!(cold.read(&source), p.read(&source), "{source}");
+                assert_eq!(cold.read(&module), p.read(&module), "{module}");
+                if directory {
+                    let path = format!("dev/files/{module}");
+                    assert_eq!(cold.read(&path), p.read(&path), "{path}");
+                }
+            }
+            if directory {
+                assert_eq!(cold.read("dev/.watt-disk"), p.read("dev/.watt-disk"));
+            } else {
+                assert_eq!(cold.read("dev"), p.read("dev"));
+            }
+            assert_eq!(
+                cold.cli(&["disk", "list", "dev", "--json"], 0),
+                p.cli(&["disk", "list", "dev", "--json"], 0)
+            );
+        };
+        compare(&warm);
+
+        // Mutations of a workspace's host and disk files must not change the
+        // immutable fixture or the next workspace.
+        warm.put("shell.wasm", "modified workspace only");
+        warm.cli(&["disk", "put", "dev", "shell.wasm", "shell.wasm"], 0);
+        assert_ne!(cold.read("shell.wasm"), warm.read("shell.wasm"));
+        let fresh = workspace("environment-bootstrap-fresh", directory);
+        compare(&fresh);
+    }
 }
 
 fn command(p: &Project, name: &str, source: &str) {
