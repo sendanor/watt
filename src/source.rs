@@ -874,11 +874,11 @@ fn section_item<T>(
         .map(|(ordinal, (_, item))| (ordinal, item))
 }
 
-fn signature_operand(function: &Form<'_>, operand: usize) -> Option<usize> {
-    // Parameter names occupy no type slot.
+fn header_type_location(function: &Form<'_>, groups: &[&str], operand: usize) -> Option<usize> {
+    // Parameter and local names occupy no type slot.
     function
         .function_header()
-        .filter(|f| matches!(f.head(), "param" | "result"))
+        .filter(|f| groups.contains(&f.head()))
         .flat_map(|f| {
             f.children
                 .iter()
@@ -886,6 +886,31 @@ fn signature_operand(function: &Form<'_>, operand: usize) -> Option<usize> {
         })
         .nth(operand)
         .map(|ty| ty.start)
+}
+
+fn local_type_location(
+    wat: &str,
+    function: usize,
+    body: &wasmparser::FunctionBody<'_>,
+    offset: usize,
+) -> Option<usize> {
+    // The encoder packs consecutive locals of one type into a single
+    // run, even across named and unnamed groups. The validator points
+    // at its count. Count the preceding locals, excluding parameters.
+    let mut runs = body.get_locals_reader().ok()?;
+    let mut ordinal = 0;
+    for _ in 0..runs.get_count() {
+        if runs.original_position() == offset {
+            let root = module(wat).ok()?;
+            let field = root
+                .children
+                .iter()
+                .find(|f| f.head() == "func" && f.children[0].start == function)?;
+            return header_type_location(field, &["local"], ordinal);
+        }
+        ordinal += runs.read().ok()?.0 as usize;
+    }
+    None
 }
 
 fn signature_location<'a>(
@@ -913,11 +938,12 @@ fn signature_location<'a>(
         .iter()
         .chain(signature.results())
         .position(|ty| matches!(ty, ValType::V128 | ValType::Ref(_)))?;
+    let locate_operand = |f: &Form<'_>| header_type_location(f, &["param", "result"], operand);
     // Explicit types precede synthesized types, including declarations
     // written after their first use.
     if let Some(decl) = root.declaration("type", &[], index) {
         let function = decl.children.iter().find(|c| c.head() == "func")?;
-        return signature_operand(function, operand);
+        return locate_operand(function);
     }
 
     // A synthesized type has no span. Follow its actual binary uses until
@@ -926,7 +952,7 @@ fn signature_location<'a>(
     let mut locate = |ty: u32| {
         let function = functions.next()?;
         if ty as usize == index {
-            signature_operand(function, operand)
+            locate_operand(function)
         } else {
             None
         }
@@ -1156,8 +1182,15 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
             {
                 let body = bodies.next()?;
                 if body.range().contains(&offset) {
-                    let ops = body.get_operators_reader().ok()?.into_iter_with_offsets();
+                    let ops = body.get_operators_reader().ok()?;
+                    if offset < ops.original_position() {
+                        return Some(
+                            local_type_location(wat, span.offset(), &body, offset)
+                                .unwrap_or(span.offset()),
+                        );
+                    }
                     let token = ops
+                        .into_iter_with_offsets()
                         .enumerate()
                         .find(|(_, op)| op.as_ref().is_ok_and(|(_, pos)| *pos == offset))
                         .and_then(|(i, _)| expression.instr_spans.as_ref()?.get(i));

@@ -2790,6 +2790,45 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
 }
 
 #[test]
+fn rejected_local_types_follow_the_first_member_of_a_binary_run() {
+    let p = Project::new("local-type-sites");
+    let query = ["query", "locals.wat"];
+    let build = ["build", "locals.wat", "--no-cache", "-o", "locals.wasm"];
+    for (before, bad, after) in [
+        ("(local ", "v128", " i64)"),
+        ("(local $first i32) (local i32 i32) (local $v ", "v128", ")"),
+        ("(local i64 f32 ", "externref", " externref)"),
+        ("(local $a f32) (local ", "funcref", ")"),
+    ] {
+        let prefix = format!(
+            "(module\r\n  (import \"env\" \"v128\" (func $prior)) (func (local i32))\r\n  \
+             (func $probe (param i64) (; 🌊 ;) {before}"
+        );
+        let at = prefix.len();
+        let column = prefix.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        let source = format!("{prefix}{bad}{after} nop))\r\n");
+        p.put(
+            "locals.wat",
+            &format!("{prefix}i32{} nop))\r\n", after.replace(bad, "i32")),
+        );
+        assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+        p.cli(&build, 0);
+        let prior = p.read("locals.wasm");
+        p.put("locals.wat", &source);
+        let report = parse(&p.cli(&query, 0));
+        let problem = &report["diagnostics"][0];
+        assert_eq!(problem["code"], "INVALID_SOURCE");
+        assert_eq!(
+            problem["span"],
+            json!({"start":at,"end":at+1,"line":3,"column":column}),
+            "{problem}"
+        );
+        assert!(p.cli(&build, 2).contains(&format!("near byte {at}:")));
+        assert_eq!(p.read("locals.wasm"), prior);
+    }
+}
+
+#[test]
 fn unsupported_signature_types_point_to_the_original_operand() {
     let p = Project::new("signature-type-sites");
     // Implicit signatures can be shared. Explicit types can appear after
