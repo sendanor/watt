@@ -3284,3 +3284,136 @@ fn unknown_local_after_macro_reports_the_original_byte_in_the_message_and_range(
         );
     }
 }
+
+fn exact_duplicate_pair(group: &Value, unit: &str, names: [&str; 2]) {
+    assert_eq!(group["kind"], "exact");
+    assert_eq!(group["unit"], unit);
+    let items = group["occurrences"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["symbol"], names[0]);
+    assert_eq!(items[1]["symbol"], names[1]);
+}
+
+#[test]
+fn duplicates_keep_specialization_slots_separate_from_ordinary_calls() {
+    let p = Project::new("duplicate-specialization-slots");
+    p.put(
+        "slots.watt",
+        r#"(module
+  (generic $fixed (param $T scalar) (func $fixed (result i32) i32.const 5))
+  (specialize $five $fixed i32)
+  (func $eleven (result i32) i32.const 11)
+  (func $first (result i32) call 0 i32.const 1 i32.add)
+  (func $named (result i32) call $five i32.const 1 i32.add)
+  (func $second (result i32) call 1 i32.const 1 i32.add)
+  (func $other (result i32) call $eleven i32.const 1 i32.add))"#,
+    );
+    p.cli(&["check", "slots.watt"], 0);
+    p.put("empty.watt", "(module)");
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "slots.watt", "empty.watt", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{report}");
+    exact_duplicate_pair(&groups[0], "function", ["$first", "$named"]);
+    exact_duplicate_pair(&groups[1], "function", ["$second", "$other"]);
+}
+
+#[test]
+fn duplicates_enter_a_folded_if_label_only_after_its_condition() {
+    let p = Project::new("duplicate-if-condition");
+    let branch = |name: &str, from_condition: &str, from_arm: &str| {
+        format!(
+            r#"
+  (func ${name} (export "{name}") (param $v i32) (result i32) (local $answer i32)
+    (block $done
+      (block $middle
+        (if $done
+          (block (result i32) (br_if {from_condition} (local.get $v)) (i32.const 1))
+          (then (br {from_arm}))))
+      (local.set $answer (i32.const 7)))
+    (local.get $answer))"#
+        )
+    };
+    // From the condition, depth 2 skips the write. In the arm the new
+    // label shadows the outer one and a branch to it still reaches the write.
+    let named = branch("named", "$done", "$done");
+    let indexed = branch("indexed", "2", "0");
+    let other = branch("other", "1", "0");
+    p.put("branch.wat", &format!("(module{named}{indexed}{other})"));
+    p.put("empty.wat", "(module)");
+    p.cli(&["build", "branch.wat", "-o", "branch.wasm"], 0);
+    for (name, input, value) in [
+        ("named", "1", "0\n"),
+        ("indexed", "1", "0\n"),
+        ("other", "1", "7\n"),
+        ("named", "0", "7\n"),
+        ("indexed", "0", "7\n"),
+    ] {
+        assert_eq!(
+            p.cli(&["run", "branch.wasm", "--invoke", name, input], 0),
+            value
+        );
+    }
+    let report = parse(&p.cli(
+        &["lint", "--duplicates", "branch.wat", "empty.wat", "--json"],
+        0,
+    ));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{report}");
+    for unit in ["function", "block"] {
+        let group = groups.iter().find(|g| g["unit"] == unit).unwrap();
+        exact_duplicate_pair(group, unit, ["$named", "$indexed"]);
+    }
+}
+
+#[test]
+fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
+    let p = Project::new("duplicate-partial-bindings");
+    // A broken extra import operand must prevent binding even with a
+    // selected library whose export and signature would otherwise match.
+    p.put(
+        "lib.wat",
+        r#"(module (func (export "value") (result i32) i32.const 9))"#,
+    );
+    let mut draft = String::from(
+        r#"(module
+  (import-source "lib.wat" "value" (func $read (result i32)) extra)
+  (func $step)
+  (func $"st\65p")
+  (alias $A i32)
+  (alias $A i64)
+  (alias $pending)
+  (func $ok nop)
+  (func $peer nop)"#,
+    );
+    for (n, body) in [
+        "call $step",
+        "(param $A) nop",
+        "(result i32) call $read",
+        "(result i32) (wrap i32 (i32.const 2))",
+        "(result i32) memory.size",
+    ]
+    .iter()
+    .enumerate()
+    {
+        draft.push_str(&format!("\n  (func $a{n} {body}) (func $b{n} {body})"));
+    }
+    draft.push(')');
+    p.put("draft.watt", &draft);
+    let args = ["lint", "--duplicates", "lib.wat", "draft.watt", "--json"];
+    let report = parse(&p.cli(&args, 0));
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{report}");
+    exact_duplicate_pair(&groups[0], "function", ["$ok", "$peer"]);
+
+    std::fs::write(p.0.join("lib.wat"), [0xff]).unwrap();
+    let error = p.cli(&args, 2);
+    assert!(
+        error.contains("read lib.wat") && error.contains("UTF-8"),
+        "{error}"
+    );
+    assert!(!error.contains("\"groups\""));
+    assert_eq!(p.read("draft.watt"), draft.as_bytes());
+}
