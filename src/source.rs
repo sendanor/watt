@@ -1025,14 +1025,24 @@ fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<us
         .iter()
         .filter(|f| f.head() == "global" && !f.children.iter().any(|c| c.head() == "import"))
         .nth(ordinal)?;
-    // Both a mutable type and a folded initializer occupy one form each.
+    Some(global_operand(field, in_initializer))
+}
+
+fn global_operand(field: &Form<'_>, in_initializer: bool) -> usize {
+    // Both import forms and definitions put the type after the name and
+    // inline declarations. A mutable type occupies one form, but the
+    // value type inside it owns any unsupported-type diagnostic.
     let token = field
         .children
         .iter()
         .skip(1)
-        .skip_while(|c| c.text.starts_with('$') || c.head() == "export")
-        .nth(usize::from(in_initializer));
-    Some(token.unwrap_or(field).start)
+        .skip_while(|c| c.text.starts_with('$') || matches!(c.head(), "import" | "export"))
+        .nth(usize::from(in_initializer))
+        .unwrap_or(field);
+    if !in_initializer && token.head() == "mut" {
+        return token.children.get(1).unwrap_or(token).start;
+    }
+    token.start
 }
 
 // Validation reports a resource type at its first binary byte, including
@@ -1088,7 +1098,10 @@ fn import_location(wat: &str, ordinal: usize, ty: wasmparser::TypeRef) -> Option
             }
         })
         .nth(ordinal)?;
-    Some(resource_location(field, ty))
+    Some(match ty {
+        wasmparser::TypeRef::Global(_) => global_operand(field, false),
+        _ => resource_location(field, ty),
+    })
 }
 
 fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
