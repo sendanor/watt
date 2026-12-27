@@ -499,8 +499,8 @@
       (local.set $c (call $peek))
       (if (i32.le_u (local.get $c) (i32.const 32))
         (then
-          (if (i32.eqz (i32.or (call $range (local.get $c) (i32.const 9) (i32.const 10))
-                (i32.or (i32.eq (local.get $c) (i32.const 13)) (i32.eq (local.get $c) (i32.const 32)))))
+          ;; Use 64 bits to distinguish space (32) from NUL (0).
+          (if (i64.eqz (i64.and (i64.const 0x100002600) (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $c)))))
             (then (call $reject (i32.const 0) (i32.const 38340))))
           (call $advance)
           (br $more)))
@@ -760,11 +760,11 @@
     (call $byte (i32.const 65)) (call $byte (i32.const 1))
     (call $byte (i32.const 36)) (call $uleb (i32.sub (i32.load (local.get $slot)) (i32.const 1))))
 
-  ;; Word boundaries also delimit quoted identifiers. The next skip rejects
-  ;; control bytes that look like whitespace at a boundary.
+  ;; Inline the range for ( and ) to keep large suites within fuel.
+  ;; The next skip rejects invalid whitespace.
   (func $delimiter (param $c i32) (result i32)
     (i32.or (i32.or (i32.le_u (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 59)))
-      (call $range (local.get $c) (i32.const 40) (i32.const 41))))
+      (i32.le_u (i32.sub (local.get $c) (i32.const 40)) (i32.const 1))))
 
   ;; Decode a string or identifier in place. The cursor already passed
   ;; the opening quote. Escape sequences never expand beyond the input.
