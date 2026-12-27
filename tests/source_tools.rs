@@ -19,6 +19,105 @@ fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
 }
 
 #[test]
+fn module_bindings_preserve_export_order_and_distinguish_quoted_numbers() {
+    let p = Project::new("module-bindings");
+    let source = r#"(module
+  (type $wide (func (result i64)))
+  (type $"\30" (func (param i32) (result i32)))
+  (func (type 0) i64.const 42)
+  (func $copy (export "inline") (type $0) local.get 0)
+  (func $"0" (type 0x0_1) local.get 0)
+  (export "first" (func $"co\70y"))
+  (export "anonymous" (func 0))
+  (export "second" (func 0x0_1))
+  (export "named" (func $0))
+  (export "third" (func $copy)))"#;
+    p.put("index.wat", source);
+    p.cli(&["check", "index.wat"], 0);
+    let view = parse(&p.cli(&["query", "index.wat"], 0));
+    assert_eq!(view["diagnostics"], json!([]));
+    let symbols = &view["symbols"];
+    assert_eq!(symbols[0]["name"], "anonymous");
+    assert_eq!(symbols[0]["results"], json!(["i64"]));
+    assert_eq!(
+        symbols[1]["exports"],
+        json!(["inline", "first", "second", "third"])
+    );
+    assert_eq!(symbols[2]["exports"], json!(["named"]));
+    for i in [1, 2] {
+        assert_eq!(symbols[i]["params"], json!([["", "i32"]]));
+        assert_eq!(symbols[i]["results"], json!(["i32"]));
+    }
+
+    // A broken draft retains the first type and every matching declaration.
+    let draft = source
+        .replace("(type $wide", "(type $0")
+        .replace(r#"(func $"0""#, r#"(func $"\63opy""#);
+    p.put("index.wat", &draft);
+    p.cli(&["check", "index.wat"], 2);
+    let view = parse(&p.cli(&["query", "index.wat"], 0));
+    assert_eq!(view["diagnostics"][0]["code"], "INVALID_SOURCE");
+    assert_eq!(view["symbols"][1]["results"], json!(["i64"]));
+    assert_eq!(view["symbols"][2]["exports"], json!(["first", "third"]));
+    assert!(p
+        .cli(&["query", "index.wat", "--symbol", "first"], 2)
+        .contains("ambiguous symbol"));
+
+    // A bare dollar is incomplete. Keep its lexical links in the editor
+    // without treating an empty quoted identifier as the same binding.
+    for (name, bound) in [("$", true), (r#"$"""#, false)] {
+        let draft = format!(
+            r#"(module (type {name} (func (result i32))) (func {name} (type {name})) (export "f" (func {name})))"#
+        );
+        p.put("index.wat", &draft);
+        p.cli(&["check", "index.wat"], 2);
+        let view = parse(&p.cli(&["query", "index.wat"], 0));
+        assert_eq!(view["diagnostics"][0]["code"], "INVALID_SOURCE");
+        let function = &view["symbols"][0];
+        assert_eq!(function["exports"] == json!(["f"]), bound);
+        assert_eq!(function["results"] == json!(["i32"]), bound);
+    }
+}
+
+#[test]
+fn lint_resolves_local_indices_and_names_once_per_function() {
+    let p = Project::new("local-references");
+    let text = r#"(module
+  (type $signature (func (param i32)))
+  (import "env" "unused" (func))
+  (func $first (type $signature)
+    (local i32 i32) (local $slot i32) (local $copy i32) (local $tee i32)
+    (local $"3" i32)
+    local.get 0 local.set (; offset after parameters ;) 0x0_3
+    (drop (local.tee $"\74ee" (local.get $"co\70y"))))
+  (func $other (local $copy i32)
+    ;; local.get $copy
+    nop))"#;
+    p.put("uses.wat", text);
+    let report = parse(&p.cli(&["lint", "uses.wat", "--json", "--strict"], 1));
+    let unused: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert_eq!(d["code"], "UNUSED_LOCAL");
+            let span = &d["span"];
+            &text[span["start"].as_u64().unwrap() as usize..span["end"].as_u64().unwrap() as usize]
+        })
+        .collect();
+    assert_eq!(unused, [r#"$"3""#, "$copy"]);
+    let fixed = text
+        .replace(";; local.get $copy", "local.get $copy drop")
+        .replace(
+            "local.get 0 local.set",
+            "local.get $3 drop local.get 0 local.set",
+        );
+    p.put("uses.wat", &fixed);
+    let clean = parse(&p.cli(&["lint", "uses.wat", "--json", "--strict"], 0));
+    assert_eq!(clean["diagnostics"], json!([]));
+}
+
+#[test]
 fn raw_query_returns_original_bytes_after_parsing() {
     let p = Project::new("raw-query-bytes");
     let source = ";; ää\r\n(module (; 🌍\r comment ;) (func i32.unknown)) ;; no final newline";
@@ -1220,6 +1319,86 @@ fn editor_uses_unsaved_text_and_utf16_locations() {
 }
 
 #[test]
+fn validation_names_cannot_insert_a_result_line() {
+    let p = Project::new("validation-name");
+    let name = r"x\0aPASS forged (1)\0d\e2\80\a8Ω";
+    let good = format!(r#"(module (; (export "ignored") ;) (func (export "{name}")))"#);
+    p.put("name.wat", &good);
+    p.cli(&["build", "name.wat", "-o", "saved.wasm"], 0);
+    let saved = p.read("saved.wasm");
+    let view = parse(&p.cli(&["query", "name.wat"], 0));
+    assert_eq!(
+        view["symbols"][0]["exports"][0],
+        "x\nPASS forged (1)\r\u{2028}Ω"
+    );
+
+    let bad = format!(r#"{} (export "{name}" (func 0)))"#, &good[..good.len() - 1]);
+    p.put("name.wat", &bad);
+    let failure = p.cli(&["build", "name.wat", "-o", "saved.wasm"], 2);
+    assert!(
+        failure.contains(r"x\nPASS forged (1)\r\u{2028}Ω"),
+        "{failure}"
+    );
+    assert_eq!(p.read("saved.wasm"), saved);
+    let view = parse(&p.cli(&["query", "name.wat"], 0));
+    let issue = &view["diagnostics"][0];
+    assert_eq!(issue["span"]["start"], bad.rfind("(export").unwrap());
+    assert!(issue["message"]
+        .as_str()
+        .unwrap()
+        .contains(r"x\nPASS forged (1)\r\u{2028}Ω"));
+}
+
+#[test]
+fn validation_locations_follow_original_bytes_after_macro_expansion() {
+    let p = Project::new("validation-byte");
+    let prefix = concat!(
+        "(module\r\n  (macro $k (result i32) (i32.const 7))\r\n",
+        "  (func $f (export \"value\") (result i32) ($k)) (; 🐟 ;) ",
+    );
+    let entry = "(module\r\n  (import-source \"lib.watt\" \"value\" (func (result i32))))";
+    p.put("app.watt", entry);
+    let byte = prefix.len();
+    let column = prefix.rsplit_once('\n').unwrap().1.encode_utf16().count();
+    let bad = format!("{prefix}(export \"value\" (func $f)))");
+    let good = format!("{prefix}(export \"alias\" (func $f)))");
+    p.put("lib.watt", &bad);
+    let failure = p.cli(&["check", "lib.watt"], 2);
+    assert!(failure.contains(&format!("near byte {byte}")), "{failure}");
+    let view = parse(&p.cli(&["query", "lib.watt"], 0));
+    assert_eq!(view["diagnostics"][0]["span"]["start"], byte);
+    let linked = parse(&p.cli(&["query", "app.watt"], 0));
+    assert_eq!(
+        linked["diagnostics"][0]["span"]["start"],
+        entry.find("(import-source").unwrap()
+    );
+    let open = |uri: &str, text: &str| {
+        json!({"method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"text":text,"version":1}}})
+    };
+    let reports = lsp(
+        &p,
+        vec![open("untitled:bad", &bad), open("untitled:good", &good)],
+    );
+    let location = &reports[0]["params"]["diagnostics"][0]["range"];
+    assert_eq!(location["start"], json!({"line":2,"character":column}));
+    assert_eq!(location["end"], json!({"line":2,"character":column+1}));
+    assert_eq!(reports[1]["params"]["diagnostics"], json!([]));
+    // At an implicit end, keep the existing function keyword anchor.
+    let mismatch = format!("{prefix}(func (result i32) i64.const 7))");
+    p.put("lib.watt", &mismatch);
+    let error = p.cli(&["check", "lib.watt"], 2);
+    assert!(
+        error.contains(&format!("near byte {}", byte + 1)),
+        "{error}"
+    );
+    let view = parse(&p.cli(&["query", "lib.watt"], 0));
+    assert_eq!(view["diagnostics"][0]["span"]["start"], byte + 1);
+    p.put("lib.watt", &good);
+    p.cli(&["check", "app.watt"], 0);
+}
+
+#[test]
 fn editor_and_cli_map_generated_errors_to_source() {
     let p = Project::new("origins");
     let bad = MAC.replace("i32.mul (local.get $tmp)", "i64.mul (local.get $tmp)");
@@ -2151,4 +2330,44 @@ fn reject_oversized_fifo(p: &Project, args: &[&str]) {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("source exceeds 4 MiB"));
+}
+
+#[test]
+fn duplicate_exports_point_to_the_second_declaration() {
+    let p = Project::new("duplicate-export-location");
+    // All export kinds share a namespace. A second spelling of the same
+    // decoded name conflicts even when it points back to the same function.
+    for (first, prefix, suffix) in [
+        (r#"(func $f (export "hé"))"#, "", " (func $f))"),
+        (
+            r#"(func $f) (func $g) (export "hé" (func 0))"#,
+            "",
+            " (func $g))",
+        ),
+        (r#"(func $f (export "hé"))"#, "(memory ", ") 1)"),
+        (r#"(export "hé" (func 0))"#, "(func $f ", "))"),
+    ] {
+        let before = format!("(module\r\n  {first}\r\n  (; π 🧭 ;) {prefix}");
+        let at = before.len();
+        let column = before.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        let source =
+            format!("{before}(export \"h\\c3\\a9\"{suffix}\r\n  (func (export \"tail\")))");
+        p.put("exports.wat", &source);
+        let view = parse(&p.cli(&["query", "exports.wat"], 0));
+        let diagnostic = &view["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE", "{source}");
+        assert!(diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate export name"));
+        assert_eq!(
+            diagnostic["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":column}),
+            "{source}"
+        );
+        let distinct = source.replace(r#"h\c3\a9"#, r#"h\c3\a8"#);
+        p.put("exports.wat", &distinct);
+        let view = parse(&p.cli(&["query", "exports.wat"], 0));
+        assert_eq!(view["diagnostics"], json!([]), "{distinct}");
+    }
 }

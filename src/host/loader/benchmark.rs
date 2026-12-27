@@ -1,10 +1,19 @@
 //! Resolve only the inputs named by the shell. Keep compiler writes in
 //! disposable snapshots, including when a user selects a private compiler.
-use super::{compile_private, resolve, Disk, Mount, Rejection};
+use super::{compile_under, resolve, save_output, Disk, Mount, Rejection};
 use anyhow::{bail, ensure, Context, Result};
 use std::time::Instant;
 
-fn artifact(disk: &Disk, compiler: &str, path: &str, bench: bool, suite: &str) -> Result<Vec<u8>> {
+fn artifact(
+    disk: &Disk,
+    compiler: &str,
+    prefix: &str,
+    path: &str,
+    bench: bool,
+    suite: &str,
+) -> Result<Vec<u8>> {
+    // A root scopes compiler inputs. A saved module needs neither a
+    // source snapshot nor a compiler on disk, even under a nonempty root.
     if path.ends_with(".wasm") && suite.is_empty() {
         return Ok(disk.get(path)?.to_vec());
     }
@@ -24,18 +33,7 @@ fn artifact(disk: &Disk, compiler: &str, path: &str, bench: bool, suite: &str) -
         args.extend(["--suite", suite]);
     }
     let args = args.into_iter().map(String::from).collect::<Vec<_>>();
-    Ok(compile_private(disk, &args)?.get(out)?.to_vec())
-}
-
-// Filtering the source snapshot confines even an alternative compiler to
-// the requested tree. Keep virtual names intact for relative imports.
-fn scoped(disk: &Disk, compiler: &str, prefix: &str) -> Result<Disk> {
-    disk.compiler_snapshot(compiler, prefix)
-}
-
-fn save(disk: &mut Disk, path: &str, bytes: Vec<u8>) -> Result<()> {
-    disk.insert(path, bytes)
-        .map_err(|error| Rejection(format!("write {path:?}: {error}")).into())
+    Ok(compile_under(disk, &args, prefix)?.get(out)?.to_vec())
 }
 
 pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
@@ -122,20 +120,8 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
             extra.is_empty() || (implementation.is_empty() && !extra.ends_with(".wasm")),
             "expected independent benchmark source"
         );
-        let filtered;
-        let disk = if prefix.is_empty() {
-            &mount.disk
-        } else {
-            filtered = scoped(&mount.disk, &compiler, &prefix)?;
-            &filtered
-        };
         let build = |path: &str, bench: bool, suite: &str| {
-            let inputs = if path.ends_with(".wasm") && suite.is_empty() {
-                &mount.disk
-            } else {
-                disk
-            };
-            artifact(inputs, &compiler, path, bench, suite)
+            artifact(&mount.disk, &compiler, &prefix, path, bench, suite)
         };
         let suite = build(&file, true, &extra)?;
         if emit {
@@ -147,7 +133,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
                     && (!file.ends_with(".wasm") || !extra.is_empty()),
                 "invalid benchmark output"
             );
-            save(&mut mount.disk, out, suite)?;
+            save_output(&mut mount.disk, out, suite)?;
             return Ok(0);
         }
         let base = (!baseline.is_empty()).then(|| read(baseline)).transpose()?;
@@ -174,7 +160,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
     };
     result.publish_guest(format == "json", |bytes| {
         if let Some(path) = output {
-            save(&mut mount.disk, &path, bytes.to_vec())?;
+            save_output(&mut mount.disk, &path, bytes.to_vec())?;
         }
         Ok(())
     })
@@ -228,14 +214,12 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
         local(root)?
     };
     ensure!(mount.disk.is_dir(&folder), "directory not found");
-    let filtered;
-    let disk = if folder.is_empty() || file.ends_with(".wasm") {
-        &mount.disk
+    let prefix = if folder.is_empty() || file.ends_with(".wasm") {
+        String::new()
     } else {
         let prefix = format!("{folder}/");
         ensure!(file.starts_with(&prefix), "source outside profile root");
-        filtered = scoped(&mount.disk, &compiler, &prefix)?;
-        &filtered
+        prefix
     };
     let mapped = !file.ends_with(".wasm") && args.len() >= 9;
     let bytes = if mapped {
@@ -245,9 +229,11 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
             "work.wasm"
         };
         let request = [compiler.as_str(), "mapped", &file, "-o", out].map(String::from);
-        compile_private(disk, &request)?.get(out)?.to_vec()
+        compile_under(&mount.disk, &request, &prefix)?
+            .get(out)?
+            .to_vec()
     } else {
-        artifact(disk, &compiler, &file, false, "")?
+        artifact(&mount.disk, &compiler, &prefix, &file, false, "")?
     };
     let mut result = crate::measure::profile_guest(
         &bytes,
@@ -261,10 +247,10 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
     // The shell publishes its disk only on success. Stage both artifacts
     // before showing the report, including when a quota rejects a write.
     if let Some(path) = profile {
-        save(&mut mount.disk, &path, std::mem::take(&mut result.pprof))?;
+        save_output(&mut mount.disk, &path, std::mem::take(&mut result.pprof))?;
     }
     if let Some(path) = output {
-        save(&mut mount.disk, &path, result.json.as_bytes().to_vec())?;
+        save_output(&mut mount.disk, &path, result.json.as_bytes().to_vec())?;
     }
     result.print();
     Ok(0)

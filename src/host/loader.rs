@@ -359,12 +359,20 @@ fn candidate(
     for path in binaries {
         let bytes = outputs.get(path)?;
         super::validate(bytes)?;
-        disk.insert(path, bytes.to_vec())?;
+        save_output(disk, path, bytes.to_vec())?;
     }
     if let Some(name) = report {
-        disk.insert(name, outputs.get(name)?.to_vec())?;
+        save_output(disk, name, outputs.get(name)?.to_vec())?;
     }
     Ok(0)
+}
+
+// The compiler's disposable view can accept an output that conflicts
+// with the full mount. Reject the entire command, including earlier
+// outputs, without attributing the disk error to a guest trap.
+fn save_output(disk: &mut Disk, path: &str, bytes: Vec<u8>) -> Result<()> {
+    disk.insert(path, bytes)
+        .map_err(|error| Rejection(format!("write {path:?}: {error}")).into())
 }
 
 // Only named outputs may leave this compiler's source-only snapshot.

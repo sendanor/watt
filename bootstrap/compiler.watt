@@ -3203,24 +3203,32 @@
     (call $finish (call $next (local.get $v)))
     local.get $v)
 
+  ;; Check names in one module's export table. Inline exports are emitted
+  ;; before separate declarations, so compare the original source addresses
+  ;; of the conflicting name tokens before reporting the later spelling.
+  (func $check-export-name (param $base i32) (param $count i32) (param $name i32)
+    (local $prior i32)
+    (local.set $prior (call $find (local.get $base) (local.get $count) (local.get $name)))
+    (if (i32.ne (local.get $prior) (i32.const -1))
+      (then
+        (local.set $prior (i32.load (call $slot (local.get $base) (local.get $prior))))
+        (call $bad (select (local.get $prior) (local.get $name)
+            (i32.gt_u (i32.load (local.get $prior)) (i32.load (local.get $name))))))))
+
   ;; Emit a uniquely named export for the given kind and index.
   (func $export (param $name i32) (param $kind i32) (param $index i32)
-    (call $require (i32.eq (call $bind-name (local.get $name)) (i32.const 1)) (local.get $name))
-    (i32.store offset=4 (call $slot (i32.const 3900000) (call $count (i32.const 7)))
+    (local $n i32) (local $p i32)
+    (local.set $n (call $count (i32.const 7)))
+    (call $limit (local.get $n) (i32.const 4095))
+    (call $check-export-name (i32.const 3900000) (local.get $n) (local.get $name))
+    (local.set $p (call $slot (i32.const 3900000) (local.get $n)))
+    (i32.store (local.get $p) (local.get $name))
+    (i32.store offset=4 (local.get $p)
       (select (i32.const -1) (local.get $index) (local.get $kind)))
     (call $item (i32.const 7))
     (call $string (local.get $name))
     (call $byte (local.get $kind))
     (call $uleb (local.get $index)))
-
-  ;; Reserve an export spelling before writing its descriptor.
-  (func $bind-name (param $name i32) (result i32) (local $n i32)
-    (local.set $n (call $count (i32.const 7)))
-    (call $limit (local.get $n) (i32.const 4095))
-    (if (i32.ne (call $find (i32.const 3900000) (local.get $n) (local.get $name)) (i32.const -1))
-      (then (return (i32.const 0))))
-    (i32.store (call $slot (i32.const 3900000) (local.get $n)) (local.get $name))
-    i32.const 1)
 
   (data (i32.const 5440) "table\00")
   (data (i32.const 5460) "funcref\00")
@@ -4596,7 +4604,7 @@
     (call $utf8 (i32.load (local.get $name)) (call $size (local.get $name)) (local.get $name))
     (local.set $base (i32.load offset=4 (global.get $owner)))
     (local.set $n (i32.load offset=8 (global.get $owner)))
-    (call $require (i32.eq (call $find (local.get $base) (local.get $n) (local.get $name)) (i32.const -1)) (local.get $name))
+    (call $check-export-name (local.get $base) (local.get $n) (local.get $name))
     ;; Library aliases share 4096 slots below the function name table.
     (call $limit (global.get $exports) (i32.const 7532760))
     (i32.store (global.get $exports) (local.get $name))

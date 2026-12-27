@@ -210,8 +210,29 @@ function checkInvalidSettings() {
   assert.deepEqual(readFileSync(join(work, "result.wasm")), before)
 }
 
+// A benchmark root limits compiler inputs. A ready harness and target
+// need only the shell, even when both binaries are outside that root.
+function checkBinaryBenchmarkRoot() {
+  run(["build", "square.watt", "-o", "square.wasm"])
+  run(["bench", "square.watt", "--emit-wasm", "-o", "cases.wasm"])
+  run(["disk", "create", "binary.disk", "watt.wasm", "square.wasm", "cases.wasm"])
+  run(["disk", "put", "binary.disk", "src/square.watt", "square.watt"])
+  const before = readFileSync(join(work, "binary.disk"))
+  const args = ["run", "--shell", "--disk", "binary.disk", "watt.wasm", "--",
+    "bench", "cases.wasm", "--target", "square.wasm", "--iterations", "7", "--samples", "1", "--json"]
+  const plain = JSON.parse(run(args))
+  const scoped = JSON.parse(run([...args, "--root", "src"]))
+  assert.equal(scoped.passed, true)
+  assert.deepEqual(scoped.runtime.map(row => row.result), [1764, 1849])
+  assert.equal(scoped.harness_sha256, plain.harness_sha256)
+  assert.equal(scoped.target_sha256, plain.target_sha256)
+  assert.equal(run([...args, "--root", "missing"], {}, /directory not found/i).length, 0)
+  assert.deepEqual(readFileSync(join(work, "binary.disk")), before)
+}
+
 function checkBenchSettings() {
   copyFileSync(join(root, "examples/measure/square.watt"), join(work, "square.watt"))
+  checkBinaryBenchmarkRoot()
   run(["disk", "put", "qa.disk", "square.watt", "square.watt"])
   for (const prefix of [[], shell]) {
     const args = [...prefix, "bench", "square.watt", "--iterations", "7", "--samples", "3", "--json"]
@@ -264,6 +285,23 @@ function checkBenchSettings() {
     {}, /^error: write "blocked\.wasm": invalid or conflicting disk path/m)
   assert.equal(scoped.length, 0)
   assert.deepEqual(image(), blocked)
+
+  // The private compiler only sees sources. A report can fail on the
+  // destination disk after the corresponding suite has already fit.
+  const extract = [...shell, "--compiler", "compiler.wasm", "test", "--emit-wasm", "square.watt",
+    "-o", "cases.wasm", "--report"]
+  const conflict = run([...extract, "blocked.json"], {},
+    /^error: write "blocked\.json": invalid or conflicting disk path/m)
+  assert.equal(conflict.length, 0)
+  assert.deepEqual(image(), blocked)
+  const full = run([...extract, "cases.json"], { WATT_DISK_FILES: "10" },
+    /^error: write "cases\.json": .*WATT_DISK_FILES/m)
+  assert.equal(full.length, 0)
+  assert.deepEqual(image(), blocked)
+  assert.equal(run([...extract, "cases.json"]).length, 0)
+  assert.equal(run(["disk", "cat", "qa.disk", "cases.wasm"]).readUInt32LE(0), 0x6d736100)
+  assert.equal(JSON.parse(run(["disk", "cat", "qa.disk", "cases.json"])).tests.length, 1)
+
   const accepted = run([...recheck, "--report", "current.json", "--json"])
   assert.deepEqual(accepted, Buffer.concat([run(["disk", "cat", "qa.disk", "current.json"]), Buffer.from("\n")]))
   const saved = image()
