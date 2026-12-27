@@ -236,8 +236,8 @@ fn scalar_arguments(
 }
 
 fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
-    let mut store = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
-    let instance = wasmtime::Instance::new(&mut store, module, &[])?;
+    let (mut store, fuel) = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
+    let instance = wasmtime::Instance::new(&mut store, module, &[]).map_err(fuel.on_error())?;
     // Omitting the export in WATTLE selects the same scalar call as
     // --invoke main. An explicitly empty export name is still a name.
     let (name, operands) = match args {
@@ -252,7 +252,9 @@ fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
     let signature = function.ty(&store);
     let values = scalar_arguments(&signature, operands).map_err(Rejection::input)?;
     let mut results = vec![wasmtime::Val::I32(0); signature.results().len()];
-    function.call(&mut store, &values, &mut results)?;
+    function
+        .call(&mut store, &values, &mut results)
+        .map_err(fuel.on_error())?;
     let mut output = Vec::new();
     for value in results {
         use wasmtime::Val;

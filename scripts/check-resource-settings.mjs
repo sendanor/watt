@@ -143,11 +143,30 @@ function checkPureBudgets() {
   const suite = ["test", "work.watt"]
   const moreRun = { WATT_RUN_FUEL: "2000000" }
   const moreTest = { WATT_TEST_FUEL: "2000000" }
-  run(scalar, moreTest, fuel)
+  run(scalar, moreTest, /fuel limit 1000000, set WATT_RUN_FUEL/)
   run(suite, moreRun, fuel)
   assert.equal(run(scalar, moreRun).toString().trim(), "7")
   assert.equal(run(suite, moreTest).toString().match(/^PASS /gm)?.length, 2)
   run(suite, { WATT_TEST_FUEL: "0" }, /WATT_TEST_FUEL/)
+
+  // The target may exhaust its own store before or after entering main.
+  run(["build", "work.watt", "-o", "work.wasm"])
+  writeFileSync(join(work, "start.wat"), `(module
+    (func $init i32.const 5 drop i32.const 3 drop) (start $init)
+    (func (export "main") (result i32) i32.const 7))`)
+  run(["build", "start.wat", "-o", "start.wasm"])
+  run(["disk", "create", "run.disk", "watt.wasm", "work.wasm", "start.wasm"])
+  const before = readFileSync(join(work, "run.disk"))
+  const runner = ["run", "--shell", "--disk", "run.disk", "watt.wasm", "--"]
+  for (const prefix of [[], runner]) {
+    for (const file of ["start.wasm", "work.wasm"]) {
+      const command = [...prefix, "run", file]
+      const rejected = run(command, { WATT_RUN_FUEL: "1" }, /fuel limit 1, set WATT_RUN_FUEL/)
+      assert.equal(rejected.length, 0)
+      assert.equal(run(command, moreRun).toString().trim(), "7")
+    }
+  }
+  assert.deepEqual(readFileSync(join(work, "run.disk")), before)
 }
 
 function checkTestFuelDiagnostic() {
@@ -358,18 +377,25 @@ function checkProfileSettings() {
     assert.ok(cpu.samples <= 1)
     assert.equal(cpu.sample_limit_reached, cpu.samples === 1)
     if (prefix.length) assert.equal(cpu.driver_fuel, 120000000)
-    run(command, { WATT_PROFILE_FUEL: "1" }, fuel)
+    run(command, { WATT_PROFILE_FUEL: "1" }, /fuel limit 1, set WATT_PROFILE_FUEL/)
     run(command, { WATT_PROFILE_PERIOD_US: "0" }, /WATT_PROFILE_PERIOD_US/)
     run(command, { WATT_PROFILE_TICKS: "-1" }, /WATT_PROFILE_TICKS/)
   }
   const binary = ["profile", "result.wasm", "--invoke", "probe", "--json"]
+  const baseline = readFileSync(join(work, "baseline.json"))
+  const before = readFileSync(join(work, "qa.disk"))
   for (const prefix of [[], shell]) {
     const { cpu, results } = JSON.parse(run([...prefix, ...binary], settings))
     assert.deepEqual(results, [7])
     assert.equal(cpu.driver_fuel, 120000000)
     assert.equal(cpu.tick_limit, 1)
+    const failed = run([...prefix, ...binary, "--report", "baseline.json"], { WATT_PROFILE_DRIVER_FUEL: "1" },
+      /fuel limit 1, set WATT_PROFILE_DRIVER_FUEL/)
+    assert.equal(failed.length, 0)
+    assert.deepEqual(readFileSync(join(work, "qa.disk")), before)
+    assert.deepEqual(readFileSync(join(work, "baseline.json")), baseline)
   }
-  run([...shell, ...args], { WATT_PROFILE_DRIVER_FUEL: "1" }, fuel)
+  run([...shell, ...args], { WATT_PROFILE_DRIVER_FUEL: "1" }, /fuel limit 1, set WATT_PROFILE_DRIVER_FUEL/)
   run([...shell, ...args], { WATT_PROFILE_TICKS: "4097" }, /WATT_PROFILE_TICKS/)
   writeFileSync(join(work, "plain.wat"), '(module (func (export "probe") (result i32) i32.const 7))')
   args[1] = "plain.wat"

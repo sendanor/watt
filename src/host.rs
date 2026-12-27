@@ -95,17 +95,17 @@ pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
 
 // Keep user exports and individual suite cases independent from compiler,
 // editor and profiling budgets even when they share the same engine.
-fn pure_store(engine: &Engine, key: &'static str) -> Result<Store<StoreLimits>> {
-    let (store, _) = pure_store_with_fuel(engine, key)?;
-    Ok(store)
+fn pure_store(engine: &Engine, key: &'static str) -> Result<(Store<StoreLimits>, FuelBudget)> {
+    store_with_fuel(engine, key, 1_000_000)
 }
 
-fn pure_store_with_fuel(
+pub(crate) fn store_with_fuel(
     engine: &Engine,
     key: &'static str,
+    default: u64,
 ) -> Result<(Store<StoreLimits>, FuelBudget)> {
     let mut store = store(engine)?;
-    let fuel = FuelBudget::read(key, 1_000_000)?;
+    let fuel = FuelBudget::read(key, default)?;
     store.set_fuel(fuel.limit)?;
     Ok((store, fuel))
 }
@@ -139,10 +139,13 @@ pub(crate) fn entry_point(
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let engine = engine()?;
     let module = load(&engine, bytes)?;
-    let mut store = pure_store(&engine, "WATT_RUN_FUEL")?;
-    let instance = Instance::new(&mut store, &module, &[])?;
+    let (mut store, fuel) = pure_store(&engine, "WATT_RUN_FUEL")?;
+    let instance = Instance::new(&mut store, &module, &[]).map_err(fuel.on_error())?;
     let function = entry_point(&instance, &mut store, name)?;
-    function.call(&mut store, ()).context("execution failed")
+    function
+        .call(&mut store, ())
+        .context("execution failed")
+        .map_err(fuel.on_error())
 }
 
 pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
@@ -249,7 +252,7 @@ pub fn measure(
             if let Some(case) = cases.iter().find(|case| case.export == name) {
                 // The portable suite returns a boolean. Reproduce the actual
                 // value in a fresh pure instance, outside coverage accounting.
-                let (mut store, fuel) = pure_store_with_fuel(&engine, TEST_FUEL_SETTING)?;
+                let (mut store, fuel) = pure_store(&engine, TEST_FUEL_SETTING)?;
                 let failure = Instance::new(&mut store, &target, &[])
                     .and_then(|instance| case.failure(&mut store, instance))
                     .map_err(|error| fuel.diagnose(error, Some(name)))?;
@@ -316,7 +319,7 @@ fn execute_cases(
             name.starts_with("test_"),
             "unexpected suite export {name:?}"
         );
-        let (mut store, fuel) = pure_store_with_fuel(engine, TEST_FUEL_SETTING)?;
+        let (mut store, fuel) = pure_store(engine, TEST_FUEL_SETTING)?;
         let fuel_error = |error| fuel.diagnose(error, Some(name));
         let instance = Instance::new(&mut store, target, &[])
             .context("target instantiation failed")

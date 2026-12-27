@@ -11,7 +11,7 @@ pub(super) type Stack = Vec<Option<usize>>;
 // Take one snapshot for all passes so the reported settings describe
 // both the production execution and its instrumented comparison.
 struct Policy {
-    fuel: u64,
+    fuel: host::FuelBudget,
     period_us: u64,
     ticks: u64,
 }
@@ -19,7 +19,7 @@ struct Policy {
 impl Policy {
     fn read() -> Result<Self> {
         Ok(Self {
-            fuel: host::allowance("WATT_PROFILE_FUEL", 500_000_000)?,
+            fuel: host::FuelBudget::read("WATT_PROFILE_FUEL", 500_000_000)?,
             period_us: host::allowance("WATT_PROFILE_PERIOD_US", 200)?,
             ticks: host::allowance("WATT_PROFILE_TICKS", 4096)?,
         })
@@ -43,9 +43,9 @@ impl Policy {
         .context("create profiling engine")?;
         let module = Module::from_binary(&engine, bytes)?;
         let mut store = host::store(&engine)?;
-        store.set_fuel(self.fuel)?;
+        store.set_fuel(self.fuel.limit)?;
         store.set_epoch_deadline(1);
-        let instance = Instance::new(&mut store, &module, &[])?;
+        let instance = Instance::new(&mut store, &module, &[]).map_err(self.fuel.on_error())?;
         let function = host::entry_point(&instance, &mut store, name)?;
         let stacks = Arc::new(Mutex::new(Vec::new()));
         if sample {
@@ -100,7 +100,8 @@ impl Policy {
             let elapsed = start.elapsed().as_nanos().max(1) as u64;
             drop(stop);
             Ok(elapsed)
-        })?;
+        })
+        .map_err(self.fuel.on_error())?;
         if !sample {
             for site in sites {
                 let mut count = |kind: &str| -> Result<u64> {
@@ -287,7 +288,7 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
             &pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable),
         )?;
     }
-    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel,
+    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel.limit,
         "sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
     let timing = durations(plain, counted, sampling);
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
@@ -340,6 +341,14 @@ impl GuestProfile {
     }
 }
 
+// Rewriting, attribution and counter serialization use the driver grant.
+// Each fresh instance has its own scratch space and full allowance.
+fn driver_store(
+    engine: &Engine,
+) -> Result<(wasmtime::Store<wasmtime::StoreLimits>, host::FuelBudget)> {
+    host::store_with_fuel(engine, "WATT_PROFILE_DRIVER_FUEL", 100_000_000)
+}
+
 // Run the trusted rewriter in its own store. Only original offsets are
 // available for a binary, so never synthesize source positions.
 pub(crate) fn profile_guest(
@@ -364,8 +373,7 @@ pub(crate) fn profile_guest(
     let mut bytes = bytes;
     if let Some(sources) = sources {
         ensure!(bytes.len() <= 2097152, "mapped module too large");
-        let mut store = host::store(&engine)?;
-        store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
+        let (mut store, fuel) = driver_store(&engine)?;
         let decoder = Instance::new(&mut store, &module, &[])?;
         let memory = decoder
             .get_memory(&mut store, "memory")
@@ -374,7 +382,8 @@ pub(crate) fn profile_guest(
         let decode = decoder.get_typed_func::<u32, u32>(&mut store, "locations")?;
         let size = decode
             .call(&mut store, bytes.len() as u32)
-            .context("decode WATT source map")?;
+            .context("decode WATT source map")
+            .map_err(fuel.on_error())?;
         bytes = &bytes[..size as usize];
         let data = memory.data(&store);
         let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
@@ -399,8 +408,7 @@ pub(crate) fn profile_guest(
         );
     }
     let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
-    let mut store = host::store(&engine)?;
-    store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
+    let (mut store, fuel) = driver_store(&engine)?;
     let meter = Instance::new(&mut store, &module, &[])?;
     let memory = meter
         .get_memory(&mut store, "memory")
@@ -408,7 +416,8 @@ pub(crate) fn profile_guest(
     memory.write(&mut store, 0, bytes)?;
     let size = meter
         .get_typed_func::<u32, u32>(&mut store, "instrument")?
-        .call(&mut store, bytes.len() as u32)? as usize;
+        .call(&mut store, bytes.len() as u32)
+        .map_err(fuel.on_error())? as usize;
     let data = memory.data(&store);
     let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     let prefix = format!("__watt{}_", "x".repeat(word(4001204) as usize - 6));
@@ -456,19 +465,23 @@ pub(crate) fn profile_guest(
     let attribute = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "attribute")?;
     memory.write(&mut store, 0, &frames)?;
     let dimensions = (frames.len() as u32, sites.len() as u32, stacks.len() as u32);
-    let missing = attribute.call(&mut store, dimensions)?;
+    let missing = attribute
+        .call(&mut store, dimensions)
+        .map_err(fuel.on_error())?;
     let data = memory.data(&store);
     for (i, site) in sites.iter_mut().enumerate() {
         let at = 2097152 + i * 12;
         site.exclusive = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()).into();
         site.inclusive = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()).into();
     }
-    let cpu = json!({"driver_fuel":host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?,"requested":sample,"enabled":sample,"samples":stacks.len(),"unattributed":missing,
-        "period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel,"sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
+    let cpu = json!({"driver_fuel":fuel.limit,"requested":sample,"enabled":sample,"samples":stacks.len(),"unattributed":missing,
+        "period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel.limit,"sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
     // The WATT writer reuses the attribution arena after the last read.
     let limitations = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "limitations")?;
     let mapped = sites.iter().all(|site| site.line != 0);
-    let len = limitations.call(&mut store, (stacks.len() as u32, u32::from(mapped), 1))? as usize;
+    let len = limitations
+        .call(&mut store, (stacks.len() as u32, u32::from(mapped), 1))
+        .map_err(fuel.on_error())? as usize;
     let labels = std::str::from_utf8(&memory.data(&store)[2097152..2097152 + len])?.to_owned();
     let unavailable: Vec<_> = labels.split(", ").collect();
     let pprof = if pprof {
@@ -514,7 +527,7 @@ pub(crate) fn profile_guest(
                 site.inclusive as u32,
                 site.growth_pages.unwrap_or(u64::MAX),
             );
-            let len = row.call(&mut store, fields)? as usize;
+            let len = row.call(&mut store, fields).map_err(fuel.on_error())? as usize;
             writeln!(
                 text,
                 "{}",
@@ -602,8 +615,7 @@ fn encode_counters(
         label(&format!("wasm-function[{id}]"));
         label(file);
     }
-    let mut store = host::store(engine)?;
-    store.set_fuel(host::allowance("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?)?;
+    let (mut store, fuel) = driver_store(engine)?;
     let meter = Instance::new(&mut store, &Module::from_binary(engine, code)?, &[])?;
     let memory = meter
         .get_memory(&mut store, "memory")
@@ -618,7 +630,8 @@ fn encode_counters(
     );
     let size = encode
         .call(&mut store, dimensions)
-        .context("encode WATT counter profile")?;
+        .context("encode WATT counter profile")
+        .map_err(fuel.on_error())?;
     Ok(memory.data(&store)[2097152..2097152 + size as usize].to_vec())
 }
 
