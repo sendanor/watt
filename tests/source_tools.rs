@@ -534,6 +534,44 @@ fn offline_guest_editor() {
 }
 
 #[test]
+fn repeated_macro_origins_use_original_bytes_and_scalar_columns() {
+    let p = Project::new("macro-sites");
+    let mut source = String::from("(module\r\n");
+    let definition = r#"(macro $"st\65p" (result i32) (i32.const 5))"#;
+    let prefix = format!("  (; {} 🌊 ;) ", "a".repeat(242));
+    let start = source.len() + prefix.len();
+    let span = json!({"start":start,"end":start+definition.len(),"line":2,"column":prefix.chars().count()+1});
+    source.push_str(&prefix);
+    source.push_str(definition);
+    source.push_str("\r  (func (export \"main\") (result i32)\n");
+    let mut sites = vec![];
+    for i in 0..96 {
+        let call = if i % 2 == 0 { "$step" } else { r#"$"st\65p""# };
+        let prefix = "    (; 🦀 é ;) (drop (";
+        let start = source.len() + prefix.len();
+        sites.push(json!({"start":start,"end":start+call.len(),"line":4+i,"column":prefix.chars().count()+1}));
+        source.push_str(&format!("{prefix}{call})){}", ["\r", "\r\n", "\n"][i % 3]));
+    }
+    source.push_str("    ($step)))");
+    p.put("steps.watt", &source);
+    let map = parse(&p.cli(&["expand", "steps.watt", "--json"], 0));
+    let origins = map["origins"].as_array().unwrap();
+    assert_eq!(origins.len(), sites.len() + 3);
+    assert_eq!(origins[0]["site"], span);
+    for (origin, site) in origins[1..].iter().zip(&sites) {
+        assert_eq!(origin["site"], *site);
+        assert_eq!(origin["definition"], span);
+    }
+    assert_eq!(origins.last().unwrap()["site"], sites[0]);
+    assert_eq!(p.cli(&["run", "steps.watt"], 0), "5\n");
+    p.put(
+        "steps.watt",
+        &source.replace("    ($step)))", "    ($step (i32.const 1))))"),
+    );
+    p.cli(&["expand", "steps.watt", "--json"], 2);
+}
+
+#[test]
 fn expansion_preserves_results_order_and_traps() {
     let p = Project::new("expansion");
     for (src, want) in [(MAC, "917\n"), (PIPE, "10\n")] {

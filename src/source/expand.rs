@@ -362,6 +362,9 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
     ensure!(src.len() <= 4 << 20, "expansion input too large");
     let tokens = lex(src)?;
     let root = tree(src, &tokens, "module")?;
+    // Calls can be visited out of source order. Share position checkpoints
+    // and resolve each definition once, even when many calls refer to it.
+    let positions = super::Positions::new(src);
     let quoted = tokens
         .iter()
         .filter(|t| t.kind == TokenKind::Id && t.src(src).starts_with("$\""))
@@ -383,11 +386,12 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         );
         let name = fresh(src, &quoted, helpers.len());
         let binding = macro_identifier(id.text).context("expected a macro name")?;
+        let range = positions.form_span(def);
         ensure!(
-            defs.insert(binding, (name.clone(), def)).is_none(),
+            defs.insert(binding, (name.clone(), range.clone()))
+                .is_none(),
             Located(id.start, format!("duplicate macro near byte {}", id.start))
         );
-        let range = def.span(src);
         let suffix = &src[id.start + id.text.len()..range.end];
         helpers.push((range.clone(), format!("(func {name}{suffix}"), Vec::new()));
         changes.push(Change {
@@ -425,7 +429,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 let call = &node.children[0];
                 nested_sites
                     .entry(target.start)
-                    .or_insert_with(|| call.span(src));
+                    .or_insert_with(|| positions.form_span(call));
                 let start = call.start.saturating_add_signed(shift);
                 calls.push((start..start + call.text.len(), name, call.start));
             }
@@ -462,7 +466,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         ensure!(changes.len() < 1024, "expansion limit exceeded");
         if node.head() == "pipeline" {
             let name = fresh(src, &quoted, helpers.len());
-            let site = node.span(src);
+            let site = positions.form_span(node);
             let helper = pipeline(&root, node, &name, fuse)
                 .with_context(|| Located(site.start, format!("{site} near byte {}", site.start)))?;
             generated += helper.len();
@@ -477,8 +481,8 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
             if let Some((name, def)) = macro_identifier(node.head()).and_then(|key| defs.get(&key))
             {
                 changes.push(Change {
-                    site: node.children[0].span(src),
-                    definition: def.span(src),
+                    site: positions.form_span(&node.children[0]),
+                    definition: def.clone(),
                     replacement: format!("call {name}"),
                 });
             }
