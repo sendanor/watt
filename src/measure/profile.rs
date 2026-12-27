@@ -486,8 +486,7 @@ pub(crate) fn profile_guest(
     let unavailable: Vec<_> = labels.split(", ").collect();
     let pprof = if pprof {
         encode_counters(
-            &engine,
-            &code,
+            &module,
             &sites,
             &digest,
             &unavailable,
@@ -570,10 +569,10 @@ fn reject_truncated_site_counter_abi() -> Result<()> {
 }
 
 // Marshal original byte offsets into the WATT encoder's little-endian ABI.
-// Use a fresh instance because rewriting and serialization share scratch space.
+// Reuse the compiled driver. The encoder needs its own store and instance
+// because it has a separate fuel grant and reuses the rewriter's scratch offsets.
 fn encode_counters(
-    engine: &Engine,
-    code: &[u8],
+    module: &Module,
     sites: &[Site],
     digest: &str,
     unavailable: &[&str],
@@ -615,8 +614,8 @@ fn encode_counters(
         label(&format!("wasm-function[{id}]"));
         label(file);
     }
-    let (mut store, fuel) = driver_store(engine)?;
-    let meter = Instance::new(&mut store, &Module::from_binary(engine, code)?, &[])?;
+    let (mut store, fuel) = driver_store(module.engine())?;
+    let meter = Instance::new(&mut store, module, &[])?;
     let memory = meter
         .get_memory(&mut store, "memory")
         .context("missing encoder memory")?;
@@ -639,8 +638,9 @@ fn encode_counters(
 fn oversized_profile_metadata_propagates_the_encoder_trap() {
     let code = wat::parse_str(include_str!("../../bootstrap/measure.watt")).unwrap();
     let engine = host::engine().unwrap();
+    let module = Module::from_binary(&engine, &code).unwrap();
     let oversized = "x".repeat(2 << 20);
-    let error = encode_counters(&engine, &code, &[], "test", &[&oversized], &[], 0).unwrap_err();
+    let error = encode_counters(&module, &[], "test", &[&oversized], &[], 0).unwrap_err();
     assert_eq!(
         error.downcast_ref::<wasmtime::Trap>(),
         Some(&wasmtime::Trap::UnreachableCodeReached)

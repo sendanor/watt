@@ -895,7 +895,11 @@ fn check_pprof(bytes: &[u8], report: &Value) {
         let line = fields(loc.data[&4][0]);
         let (name, file) = funcs[&line.numbers[&1][0]];
         assert_eq!(name, s["name"]);
-        assert_eq!(file, s["file"]);
+        if s["file"] == "" {
+            assert_eq!(file, "module.wasm");
+        } else {
+            assert_eq!(file, s["file"]);
+        }
         assert_eq!(line.numbers[&2][0], s["line"]);
         assert_eq!(line.numbers[&3][0], s["column"]);
         let sample = fields(records[i]);
@@ -1242,7 +1246,18 @@ fn typed_and_binary_profiles_share_watt_counters() {
         serde_json::from_slice::<Value>(&p.read("typed.json")).unwrap()
     );
     check_pprof(&p.read("typed.pb"), &typed);
-    let binary = json_run(&p, &["profile", "main.wasm", "--no-sampling"]);
+    let binary = json_run(
+        &p,
+        &[
+            "profile",
+            "main.wasm",
+            "--no-sampling",
+            "--pprof",
+            "binary.pb",
+        ],
+    );
+    let binary_profile = p.read("binary.pb");
+    check_pprof(&binary_profile, &binary);
     for key in [
         "wasm_sha256",
         "instrumented_sha256",
@@ -1258,7 +1273,18 @@ fn typed_and_binary_profiles_share_watt_counters() {
         .contains("instructions="));
     p.cli(&["profile", "main.wasm", "--report", "main.wasm"], 2);
     p.put("bad.wasm", "invalid");
-    p.cli(&["profile", "bad.wasm", "--report", "typed.json"], 2);
+    p.cli(
+        &[
+            "profile",
+            "bad.wasm",
+            "--report",
+            "typed.json",
+            "--pprof",
+            "binary.pb",
+        ],
+        2,
+    );
+    assert_eq!(p.read("binary.pb"), binary_profile);
     assert_eq!(
         typed,
         serde_json::from_slice::<Value>(&p.read("typed.json")).unwrap()
