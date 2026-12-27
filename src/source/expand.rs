@@ -61,7 +61,7 @@ impl Expansion {
     // Lowering emits disjoint replacements in source order. The gap after
     // each one is copied verbatim, so its two end offsets already account
     // for every earlier length change. Probes query this for each instruction.
-    fn lookup(&self, pos: usize) -> (usize, Option<&Origin>) {
+    pub(super) fn lookup(&self, pos: usize) -> (usize, Option<&Origin>) {
         let next = self.origins.partition_point(|o| o.generated.start <= pos);
         let Some(origin) = self.origins[..next].last() else {
             return (pos, None);
@@ -351,6 +351,11 @@ fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<
 }
 
 pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
+    lower_input(src.into(), fuse)
+}
+
+pub(crate) fn lower_input(input: super::Input<'_>, fuse: bool) -> Result<Expansion> {
+    let src = input.text();
     let mut result = Expansion {
         text: src.to_owned(),
         origins: vec![],
@@ -360,11 +365,18 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         return Ok(result);
     }
     ensure!(src.len() <= 4 << 20, "expansion input too large");
-    let tokens = lex(src)?;
-    let root = tree(src, &tokens, "module")?;
-    // Calls can be visited out of source order. Share position checkpoints
-    // and resolve each definition once, even when many calls refer to it.
-    let positions = super::Positions::new(src);
+    // Use the editor's complete parse, including the original tokens. Quoted
+    // references can reserve helper names even when they are not definitions.
+    let (fresh_tokens, fresh_root, fresh_positions);
+    let (tokens, root, positions) = match (input.root, input.editor) {
+        (Some(root), Some((tokens, positions))) => (tokens, root, positions),
+        _ => {
+            fresh_tokens = lex(src)?;
+            fresh_root = tree(src, &fresh_tokens, "module")?;
+            fresh_positions = super::Positions::new(src);
+            (fresh_tokens.as_slice(), &fresh_root, &fresh_positions)
+        }
+    };
     let quoted = tokens
         .iter()
         .filter(|t| t.kind == TokenKind::Id && t.src(src).starts_with("$\""))
@@ -474,7 +486,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
         if node.head() == "pipeline" {
             let name = fresh(src, &quoted, helpers.len());
             let site = positions.form_span(node);
-            let helper = pipeline(&root, node, &name, fuse)
+            let helper = pipeline(root, node, &name, fuse)
                 .with_context(|| Located(site.start, format!("{site} near byte {}", site.start)))?;
             generated += helper.len();
             ensure!(generated <= 4 << 20, "expanded source too large");
@@ -541,7 +553,7 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
                 }
             }
         }
-        check_helper_references(src, &root, &(declared..declared + helpers.len()))?;
+        check_helper_references(src, root, &(declared..declared + helpers.len()))?;
     }
     for (definition, helper, sites) in helpers {
         let start = result.text.len();

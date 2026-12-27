@@ -572,6 +572,47 @@ fn repeated_macro_origins_use_original_bytes_and_scalar_columns() {
 }
 
 #[test]
+fn editor_expansion_reserves_quoted_names_on_each_revision() {
+    let p = Project::new("editor-helper-revision");
+    let text = r#"(module
+      (macro $eight (result i32) (i32.const 8))
+      (; pipeline 🌍 ;) (func $"\5f_watt_0" (result i32) i32.const 34)
+      (func (export "main") (result i32) (i32.add ($eight) (call $"\5f_watt_0"))))"#
+        .replace('\n', "\r\n");
+    p.put("entry.watt", &text);
+    let expansion = parse(&p.cli(&["expand", "entry.watt", "--json"], 0));
+    assert!(expansion["text"]
+        .as_str()
+        .unwrap()
+        .contains("(call $__watt_0_)"));
+    p.put("lowered.wat", expansion["text"].as_str().unwrap());
+    for source in ["entry.watt", "lowered.wat"] {
+        assert_eq!(p.cli(&["run", source], 0), "42\n");
+    }
+
+    // Only the unresolved reference reserves the default helper on revision 2.
+    // It must not silently become a call to the generated function.
+    let broken = text.replacen(r#"$"\5f_watt_0""#, r#"$"\5f_watt_1""#, 1);
+    let uri = "untitled:entry.watt";
+    let change = |version, source: &str| json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":source}]}});
+    let out = lsp(
+        &p,
+        vec![
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":text,"version":1}}}),
+            change(2, &broken),
+            json!({"method":"watt/query","id":1,"params":{"textDocument":{"uri":uri}}}),
+            change(3, &text),
+        ],
+    );
+    assert_eq!(out[0]["params"]["diagnostics"], json!([]));
+    let issue = &out[2]["result"]["diagnostics"][0];
+    assert_eq!(issue["code"], "INVALID_SOURCE");
+    assert_eq!(issue["span"]["start"], broken.rfind('$').unwrap());
+    assert_eq!(out[3]["params"]["diagnostics"], json!([]));
+    assert_eq!(p.read("entry.watt"), text.as_bytes());
+}
+
+#[test]
 fn expansion_preserves_results_order_and_traps() {
     let p = Project::new("expansion");
     for (src, want) in [(MAC, "917\n"), (PIPE, "10\n")] {

@@ -11,7 +11,8 @@ fn source_character(src: &str, at: usize) -> Span {
 }
 
 impl Snapshot {
-    pub(super) fn compile_error(&mut self, src: &str, error: &anyhow::Error) {
+    pub(super) fn compile_error(&mut self, input: Input<'_>, error: &anyhow::Error) {
+        let src = input.text();
         let message = format!("{error:#}");
         let mut start = expand::offset(error);
         let mut related = None;
@@ -21,15 +22,12 @@ impl Snapshot {
             .filter(|_| !error.is::<expand::Located>());
         if let Some(policy) = policy {
             start = policy.0.start;
-        } else if let Ok(expansion) = expand::lower(src, true) {
-            if let Some(origin) = expansion
-                .origins
-                .iter()
-                .find(|o| o.generated.contains(&start))
-            {
+        } else if let Ok(expansion) = expand::lower_input(input, true) {
+            let (original, origin) = expansion.lookup(start);
+            if let Some(origin) = origin {
                 related = Some((self.file.clone(), origin.definition.clone()));
             }
-            start = expansion.original(start);
+            start = original;
         }
         self.diagnostics.push(Diagnostic {
             code: "INVALID_SOURCE".into(),
@@ -160,7 +158,7 @@ fn check_snapshot(
     match check(uri, tree.input(), documents) {
         Ok(()) => view.lint(tree),
         Err(e) => {
-            view.compile_error(tree.text, &e);
+            view.compile_error(tree.input(), &e);
             // The parser's snippet may show a generated helper. Report the
             // original byte position and retain the related definition.
             if let Some(parser) = e.downcast_ref::<wast::Error>() {

@@ -452,11 +452,18 @@ fn module(source: &str) -> Result<Form<'_>> {
 pub(crate) struct Input<'a> {
     text: &'a str,
     root: Option<&'a Form<'a>>,
+    // Only the editor keeps the lexer output and position index alive.
+    // A compiler-only tree releases the tokens before linking.
+    editor: Option<(&'a [Token], &'a Positions<'a>)>,
 }
 
 impl<'a> From<&'a str> for Input<'a> {
     fn from(text: &'a str) -> Self {
-        Self { text, root: None }
+        Self {
+            text,
+            root: None,
+            editor: None,
+        }
     }
 }
 
@@ -466,9 +473,10 @@ impl<'a> Input<'a> {
     }
 
     pub(crate) fn expanded(self, text: &'a str) -> Self {
-        Self {
-            text,
-            root: self.root.filter(|_| text == self.text),
+        if self.root.is_some() && text == self.text {
+            Self { text, ..self }
+        } else {
+            text.into()
         }
     }
 
@@ -478,8 +486,8 @@ impl<'a> Input<'a> {
     pub(crate) fn with_tree<T>(self, read: impl FnOnce(Input<'_>) -> Result<T>) -> Result<T> {
         self.with_module(|root| {
             read(Input {
-                text: self.text,
                 root: Some(root),
+                ..self
             })
         })
     }
