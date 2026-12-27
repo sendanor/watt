@@ -20,7 +20,7 @@ watt_testdir "$out/run.XXXXXXXX"
 work=$watt_tmp
 
 if ! WATT_COVERAGE_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/coverage.sh" \
-    LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \
+    WATT_TEST_SCRATCH="$work" LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \
     cargo test --locked "$@" -- --show-output > "$work/tests.log" 2>&1
 then
     cat "$work/tests.log" >&2

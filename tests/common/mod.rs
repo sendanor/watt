@@ -1,15 +1,9 @@
-use std::{fs, path::PathBuf, process::Command};
+mod project;
 
-pub struct Project(pub PathBuf);
+pub use project::Project;
+use std::{fs, process::Command};
 
 impl Project {
-    pub fn new(name: &str) -> Self {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{}-{name}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
     pub fn put(&self, name: &str, text: &str) {
         let path = self.0.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -33,11 +27,5 @@ impl Project {
         );
         assert_eq!(result.status.code(), Some(code), "{args:?}: {log}");
         log
-    }
-}
-
-impl Drop for Project {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
     }
 }

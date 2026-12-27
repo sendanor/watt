@@ -4,8 +4,16 @@
 # Only call with a template owned by this invocation. Keep the trap path
 # separate from the caller's work variable and stable across directory changes.
 watt_workdir() {
-    watt_tmp=$(mktemp -d "$1")
-    case "$watt_tmp" in /*) ;; *) watt_tmp=$PWD/$watt_tmp ;; esac
+    # A caller may test the function in an if, where set -e is ineffective.
+    # Never turn an empty result into the current directory or arm its trap.
+    case "$1" in *XXXXXXXX) ;; *) return 1 ;; esac
+    watt_created=$(mktemp -d "$1") || return 1
+    case "$watt_created" in "${1%XXXXXXXX}"????????) ;; *) return 1 ;; esac
+    [ -d "$watt_created" ] && [ ! -L "$watt_created" ] || return 1
+    case "$watt_created" in
+        /*) watt_tmp=$watt_created ;;
+        *)  watt_tmp=$PWD/$watt_created ;;
+    esac
     trap 'rm -rf "$watt_tmp"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
@@ -17,13 +25,15 @@ watt_workdir() {
 # Never infer ownership from a name, timestamp or PID alone. Platforms
 # without flock retain normal EXIT and signal cleanup.
 watt_testdir() {
-    watt_workdir "$1"
+    watt_workdir "$1" || return 1
+    # Keep compiler and Node scratch under the same per-run cleanup trap.
+    export TMPDIR="$watt_tmp"
     command -v flock >/dev/null 2>&1 || return 0
     exec 9>"$watt_tmp/.watt-test-lock"
     flock -n 9 || return 1
     # Publish ownership only after the lock is held. A concurrent test
     # can see the directory before publication but cannot collect it.
-    printf '%s\n' watt-test-v1 > "$watt_tmp/.watt-test-owner"
+    printf '%s\n' watt-test-v1 > "$watt_tmp/.watt-test-owner" || return 1
     for watt_old in "${watt_tmp%????????}"????????; do
         [ "$watt_old" != "$watt_tmp" ] || continue
         [ -d "$watt_old" ] && [ ! -L "$watt_old" ] || continue
@@ -38,7 +48,7 @@ watt_testdir() {
 }
 
 watt_scratch() {
-    watt_tmp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
-    watt_workdir "$watt_tmp_base/watt-$1.XXXXXXXX"
+    watt_tmp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P) || return 1
+    watt_workdir "$watt_tmp_base/watt-$1.XXXXXXXX" || return 1
     export TMPDIR="$watt_tmp"
 }

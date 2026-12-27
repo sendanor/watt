@@ -8,6 +8,20 @@ case "$WATT" in /*) ;; *) WATT=$PWD/$WATT ;; esac
 watt_scratch test-ticket
 scratch=$watt_tmp
 cd "$scratch"
+# A failed or empty mktemp must not install a trap against the caller's
+# directory. Keep this failure test harmless even if the guard regresses.
+for outcome in failure empty; do
+    (
+        rm() { echo "$*" >> "$scratch/unexpected-cleanup"; }
+        mktemp() { test "$outcome" = empty; }
+        if watt_workdir work.XXXXXXXX || watt_testdir target/run.XXXXXXXX || watt_scratch nested; then
+            exit 1
+        fi
+        if TMPDIR="$scratch/missing" watt_scratch absent 2>/dev/null; then exit 1; fi
+    )
+    test ! -e unexpected-cleanup
+done
+echo 'PASS failed temporary directory reservation'
 # Interrupt an actual workspace setup after its child writes Wasm.
 # The setup must clean its own seed without touching another caller's file.
 mkdir "temp files"
@@ -33,6 +47,8 @@ cat > stop-build <<'HOST'
 #!/bin/sh
 set -eu
 test "$3" = -o
+test "$TMPDIR" = "$(dirname "$4")"
+printf 'partial' > "$TMPDIR/child.tmp"
 printf 'partial' > "$4"
 kill -TERM "$PPID"
 HOST
@@ -42,10 +58,23 @@ WATT_SEED= WATT="$PWD/stop-build" fixture/scripts/environment.sh || status=$?
 test "$status" = 143
 test -z "$(ls -A fixture/target)"
 echo 'PASS interrupted environment cleanup'
+status=0
+(
+    watt_testdir fixture/target/run.XXXXXXXX || exit 1
+    test "$TMPDIR" = "$watt_tmp" || exit 1
+    echo "$watt_tmp" > fixture/failed
+    exit 7
+) || status=$?
+test "$status" = 7
+test ! -e "$(cat fixture/failed)"
+echo 'PASS failed run cleanup'
 if command -v flock >/dev/null 2>&1; then
     # Simulate a process that cannot execute an EXIT trap. A live test
     # with the same prefix and unmarked siblings must both survive.
-    mkdir fixture/target/run.abcdefgh
+    mkdir fixture/target/run.abcdefgh fixture/target/run.foreign1
+    : > fixture/target/run.foreign1/.watt-test-lock
+    echo other > fixture/target/run.foreign1/.watt-test-owner
+    ln -s run.foreign1 fixture/target/run.symlink1
     (
         watt_testdir fixture/target/run.XXXXXXXX
         printf 'partial' > "$watt_tmp/partial.wasm"
@@ -60,6 +89,8 @@ if command -v flock >/dev/null 2>&1; then
             watt_testdir fixture/target/run.XXXXXXXX
             test -d "$(cat fixture/live)"
             test -d fixture/target/run.abcdefgh
+            test -L fixture/target/run.symlink1
+            test "$(cat fixture/target/run.foreign1/.watt-test-owner)" = other
         )
     )
     test ! -e "$(cat fixture/live)"

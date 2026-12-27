@@ -1,9 +1,11 @@
 //! Instrument only an in-memory copy of each guest. One byte per source
 //! line lives on a separate page beyond all production memory arenas.
+#[path = "common/project.rs"]
+mod project;
 use anyhow::{ensure, Result};
+use project::Project as Scratch;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
 use wasmparser::Validator;
 use wasmtime::{Engine, Linker, Module, Store};
 use wasmtime_wasi::{preview1, DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
@@ -68,13 +70,6 @@ fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
     Ok((bytes, base, lines))
 }
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Host {
     Normal,
@@ -88,10 +83,7 @@ fn compiler_source_lines() -> Result<()> {
     let (bytes, base, lines) = instrument(SOURCE)?;
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true))?;
     let module = Module::from_binary(&engine, &bytes)?;
-    let dir = Scratch(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("coverage-{}", std::process::id())),
-    );
-    fs::create_dir_all(&dir.0)?;
+    let dir = Scratch::new("coverage");
     let input = dir.0.join("input.watt");
     let output = dir.0.join("output.wasm");
     let mut missing = lines.clone();
@@ -1509,10 +1501,7 @@ fn private_indices(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
 fn shell_and_tools_source_lines() -> Result<()> {
     use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true))?;
-    let dir = Scratch(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tools-{}", std::process::id())),
-    );
-    fs::create_dir_all(&dir.0)?;
+    let dir = Scratch::new("tools");
     fs::write(dir.0.join("src"), "data")?;
     for (name, source) in [
         ("shell.watt", include_str!("../bootstrap/shell.watt")),
