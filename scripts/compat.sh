@@ -241,6 +241,7 @@ WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-s
 cp bootstrap/editor.watt "$work/"
 # TODO WATT-001 Reconcile the editor CR fix with request routing and verify original UTF-16 positions on both hosts.
 guest c3 build editor.watt -o query-editor.wasm
+WATT="$watt" TMPDIR="$work" node scripts/check-cr-positions.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
 TMPDIR="$work" node scripts/check-hover-positions.mjs "$watt"
 WATT="$watt" TMPDIR="$work" node scripts/check-record-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"

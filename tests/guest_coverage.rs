@@ -3509,6 +3509,18 @@ fn editor_source_lines() -> Result<()> {
             }
         }
         assert!(item.call(&mut store, (8, long, 0, 0, 0, 0, 0)).is_err());
+        // A bare CR ends the first eight-byte chunk. The following CRLF
+        // advances once, and the final CR must not read past the body.
+        let mixed = "abcdefg\r12345678\r\n🎵X\r";
+        assert_eq!(mixed.len(), 24);
+        assert_eq!(reserve.call(&mut store, (long, 0, 24, 2))?, long as i32);
+        mem.write(&mut store, body_start, mixed.as_bytes())?;
+        for (byte, point) in [(24, 3 << 32), (18, 2 << 32), (22, (2 << 32) | 2)] {
+            assert_eq!(position.call(&mut store, (long, byte))?, point);
+        }
+        for (line, col, byte) in [(0, 99, 8), (1, 99, 17), (2, 1, 19), (2, 2, 23), (3, 0, 25)] {
+            assert_eq!(cursor.call(&mut store, (long, line, col))?, byte);
+        }
         close.call(&mut store, long)?;
         let header = driver.get_typed_func::<u32, i32>(&mut store, "header")?;
         assert_eq!(header.call(&mut store, 65537)?, -1);

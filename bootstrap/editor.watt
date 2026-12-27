@@ -181,13 +181,20 @@
   (global $point_byte (mut i32) (i32.const 0))
   (global $point_value (mut i64) (i64.const 0))
 
+  ;; CRLF advances at LF. Never peek into the URI after a final CR.
+  (func $newline (param $c i32) (param $base i32) (param $i i32) (param $size i32) (result i32)
+    (if (i32.ne (local.get $c) (i32.const 13))
+      (then (return (i32.eq (local.get $c) (i32.const 10)))))
+    (if (i32.eq (i32.add (local.get $i) (i32.const 1)) (local.get $size))
+      (then (return (i32.const 1))))
+    local.get $base local.get $i i32.add i32.load8_u offset=1 i32.const 10 i32.ne)
+
   ;; Return the zero-based line in the high word and UTF-16 column in
   ;; the low word. Clamp to EOF and round partial UTF-8 scalars down.
   (func $position (param $slot i32) (param $at i32) (result i64)
     (local $base i32) (local $size i32) (local $i i32) (local $point i64)
-    (local $c i32) (local $word i64) (local $lf i64)
-    (local.set $base (call $active (local.get $slot)))
-    (call $require (local.get $base))
+    (local $c i32) (local $word i64) (local $lf i64) (local $cr i64)
+    local.get $slot call $active local.tee $base call $require
     (local.set $size (i32.load offset=4 (local.get $slot)))
     (if (i32.ge_u (local.get $at) (local.get $size))
       (then (local.set $at (local.get $size)))
@@ -205,21 +212,22 @@
     (block $done
       (loop $scan
         (br_if $done (i32.eq (local.get $i) (local.get $at)))
-        ;; Skip eight plain ASCII bytes within the session fuel limit.
-        ;; XOR maps LF to zero. A borrow into a high bit flags a zero
-        ;; byte, and any original high bit also forces scalar handling.
+        ;; Skip eight ASCII bytes. XOR maps LF and CR to zero for the borrow test.
         (if (i32.ge_u (i32.sub (local.get $at) (local.get $i)) (i32.const 8))
           (then
-            (local.set $word (i64.load align=1 (i32.add (local.get $base) (local.get $i))))
-            (local.set $lf (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
+            local.get $base local.get $i i32.add i64.load align=1 local.set $word
+            local.get $word i64.const 0x0a0a0a0a0a0a0a0a i64.xor local.set $lf
+            local.get $word i64.const 0x0d0d0d0d0d0d0d0d i64.xor local.set $cr
             (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
-                  (i64.or (local.get $word) (i64.sub (local.get $lf) (i64.const 0x0101010101010101)))))
+                  (i64.or (local.get $word)
+                    (i64.or (i64.sub (local.get $lf) (i64.const 0x0101010101010101))
+                      (i64.sub (local.get $cr) (i64.const 0x0101010101010101))))))
               (then
-                (local.set $point (i64.add (local.get $point) (i64.const 8)))
-                (local.set $i (i32.add (local.get $i) (i32.const 8)))
+                local.get $point i64.const 8 i64.add local.set $point
+                local.get $i i32.const 8 i32.add local.set $i
                 (br $scan)))))
-        (local.set $c (i32.load8_u (i32.add (local.get $base) (local.get $i))))
-        (if (i32.eq (local.get $c) (i32.const 10))
+        local.get $base local.get $i i32.add i32.load8_u local.set $c
+        (if (call $newline (local.get $c) (local.get $base) (local.get $i) (local.get $size))
           (then (local.set $point (i64.add (i64.and (local.get $point) (i64.const 0xffffffff00000000)) (i64.const 4294967296))))
           (else
             (if (i32.ne (i32.and (local.get $c) (i32.const 192)) (i32.const 128))
@@ -227,9 +235,9 @@
                     (select (i64.const 2) (i64.const 1) (i32.ge_u (local.get $c) (i32.const 240)))))))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $scan)))
-    (global.set $point_slot (local.get $slot))
-    (global.set $point_byte (local.get $at))
-    (global.set $point_value (local.get $point))
+    local.get $slot global.set $point_slot
+    local.get $at global.set $point_byte
+    local.get $point global.set $point_value
     local.get $point)
 
   ;; Validate a session handle before reading or moving an open body.
@@ -883,25 +891,22 @@
     (if (i32.ne (local.get $planned) (i32.const 1)) (then (return (i32.const 0))))
     (select (i32.const 1) (i32.const -2) (i32.eq (local.get $compiled) (i32.const 1))))
 
-  ;; Convert a zero-based LSP UTF-16 position to the one-based query
-  ;; byte position directly in the current UTF-8 document. A cursor
-  ;; inside a surrogate pair belongs to the same scalar as its first unit.
+  ;; Map a UTF-16 position to a one-based byte. Round surrogate pairs down.
   (func $cursor (param $slot i32) (param $line i32) (param $column i32) (result i32)
     (local $i i32) (local $c i32) (local $units i32)
-    (local $start i32) (local $size i32)
-    (local.set $start (call $active (local.get $slot)))
-    (call $require (local.get $start))
+    (local $base i32) (local $size i32)
+    local.get $slot call $active local.tee $base call $require
     (local.set $size (i32.load offset=4 (local.get $slot)))
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $i) (local.get $size)))
-        (local.set $c (i32.load8_u (i32.add (local.get $start) (local.get $i))))
+        local.get $base local.get $i i32.add i32.load8_u local.set $c
         (if (local.get $line)
           (then
-            (if (i32.eq (local.get $c) (i32.const 10))
+            (if (call $newline (local.get $c) (local.get $base) (local.get $i) (local.get $size))
               (then (local.set $line (i32.sub (local.get $line) (i32.const 1))))))
           (else
-            (br_if $done (i32.eq (local.get $c) (i32.const 10)))
+            (br_if $done (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))))
             (if (i32.ne (i32.and (local.get $c) (i32.const 192)) (i32.const 128))
               (then
                 (local.set $units (i32.add (i32.const 1) (i32.ge_u (local.get $c) (i32.const 240))))
