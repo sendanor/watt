@@ -110,15 +110,10 @@ fn fresh(src: &str, quoted: &BTreeSet<Cow<'_, str>>, index: usize) -> String {
     name
 }
 
-// Keep exact lookup for legacy names that lack a decoded WAT identifier.
-// Those raw spellings and decoded identifiers occupy distinct namespaces here.
-fn macro_identifier(raw: &str) -> Option<std::result::Result<Cow<'_, str>, &str>> {
-    let name = raw.strip_prefix('$')?;
-    Some(if name.starts_with('"') {
-        identifier_key(raw).ok_or(raw)
-    } else {
-        Ok(Cow::Borrowed(name))
-    })
+// Most instruction heads are opcodes. Only decode potential macro calls.
+fn macro_identifier(raw: &str) -> Option<Cow<'_, str>> {
+    raw.strip_prefix('$')?;
+    identifier_key(raw)
 }
 
 fn check_helper_index(src: &str, id: &Form<'_>, helpers: &std::ops::Range<usize>) -> Result<()> {
@@ -385,7 +380,14 @@ pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
             "expected a private macro"
         );
         let name = fresh(src, &quoted, helpers.len());
-        let binding = macro_identifier(id.text).context("expected a macro name")?;
+        // The helper replaces this token, so WAT validation after expansion
+        // cannot diagnose a malformed declaration, even if it is unused.
+        let binding = identifier_key(id.text).with_context(|| {
+            Located(
+                id.start,
+                format!("invalid macro name near byte {}", id.start),
+            )
+        })?;
         let range = positions.form_span(def);
         ensure!(
             defs.insert(binding, (name.clone(), range.clone()))

@@ -208,9 +208,10 @@ try {
   // A bad definition must fail before lowering erases the original name,
   // even when an equally malformed call would match its exact bytes.
   const rejected = []
+  const beforeName = "(module\r\n  (; 🌊 ;) (macro "
   function rejectName(id, body = "(" + id + ")") {
     const file = "bad-id-" + rejected.length + ".watt"
-    writeFileSync(join(dir, file), "(module\n  (macro " + id + " (result i32) (i32.const 42))\n" +
+    writeFileSync(join(dir, file), beforeName + id + " (result i32) (i32.const 42))\n" +
       '  (func (export "probe") (result i32) ' + body + "))")
     files.push(file)
     const args = ["expand", file, "--json"]
@@ -226,9 +227,20 @@ try {
   run(["disk", "create", "qa.disk", ...modules, ...files])
   const disk = join(dir, "qa.disk")
   const before = readFileSync(disk)
+  // Query also checks that the original, unused name remains selectable
+  // as a diagnostic after the failed expansion.
+  const unused = rejected.at(-1)[1]
   const output = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm"],
-    [...commands, "exit", ""].join("\n"))
-  assert.deepEqual(output.trimEnd().split("\n").map(line => JSON.parse(line)), native)
+    [...commands, "query " + unused, "exit", ""].join("\n"))
+  const replies = output.trimEnd().split("\n").map(line => JSON.parse(line))
+  const nameAt = Buffer.byteLength(beforeName)
+  for (const report of [JSON.parse(run(["query", unused])), replies.pop()]) {
+    const invalid = report.diagnostics.find(d => d.code === "INVALID_SOURCE")
+    assert.deepEqual(invalid?.span, {
+      line: 2, column: [...beforeName.split("\n")[1]].length + 1, start: nameAt, end: nameAt + 1,
+    })
+  }
+  assert.deepEqual(replies, native)
   const rejection = run(["run", "--shell", "--disk", "qa.disk", "watt.wasm", "--",
     "expand", missing, "--json"], undefined, 2)
   assert.match(rejection, /unknown function/)
