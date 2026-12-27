@@ -431,15 +431,28 @@ function checkTaggedTypes(report) {
   ])
 }
 
-function accessSignature(input, results, implementation = false) {
+function accessSignature(input, results, implementation = false, tags = []) {
   return [
     "(module $Access",
     implementation ? "  (distinct $Age i32) (distinct $Other i32) (distinct $i32 i32)" : "  ;; Read an age and code.",
+    ...tags,
     "  (func $read (param $v " + input + ") (param $w $i32) (result " + results + ")" +
       (implementation ? " local.get $v local.get $w" : "") + "))",
   ].join("\r\n")
 }
+// Each tag matches its own declaration verbatim. Only merging the two
+// sources requires decoding identifiers and comparing the result list.
+const annotatedStub = accessSignature(escapedAge, escapedAge + " " + escapedCode, false, [
+  "  ;; @param {" + escapedAge + "} v Years.",
+  "  ;; @returns {" + escapedAge + " " + escapedCode + "} Pair.",
+])
 const declarations = {
+  "annotated.watt": accessSignature("$Age", "$Age $i32", true, [
+    "  ;; @param {$Age} v Years.",
+    "  ;; @returns {$Age $i32} Pair.",
+  ]),
+  "equal-types.watt": annotatedStub,
+  "changed-prose.watt": annotatedStub.replace("Pair.", "Both values."),
   "access.watt": accessSignature("$Age", "$Age $i32", true),
   "escaped-access.watt": accessSignature(escapedAge, escapedAge + " " + escapedCode, true),
   "access-doc.watt": accessSignature("$Age", "$Age $i32"),
@@ -479,6 +492,21 @@ function checkDeclaration(prefix) {
     run(doc(file), undefined, 2)
   }
   const bind = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
+  for (const [status, stub] of ["equal-types.watt", "changed-prose.watt"].entries()) {
+    const merged = JSON.parse(utf8.decode(run(bind("annotated.watt", stub), undefined, status)))
+    const tags = merged.symbols[0].fields.filter(f => f.ty)
+    assert.deepEqual(tags.map(f => [f.id, f.ty, f.value, f.file]), [
+      ["read/doc/param/v", "$Age", "Years.", undefined],
+      ["read/doc/returns", "$Age $i32", "Pair.", undefined],
+    ])
+    assert.deepEqual(merged.diagnostics.map(d => d.code), status ? ["DOC_CONFLICT"] : [])
+    if (status) {
+      const [d] = merged.diagnostics
+      assert.equal(d.file, stub)
+      assert.equal(read(stub).subarray(d.span.start, d.span.end).toString(), "Both values.")
+      assert.deepEqual(d.related, ["annotated.watt", tags[1].span])
+    }
+  }
   for (const [file, stub, first, second] of [
     ["access.watt", "escaped-arg.watt", "$Age", "$i32"],
     ["access.watt", "escaped-results.watt", "$Age", "$i32"],
