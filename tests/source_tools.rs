@@ -3563,3 +3563,124 @@ fn duplicates_skip_ambiguous_and_incomplete_bindings_but_report_valid_peers() {
     assert!(!error.contains("\"groups\""));
     assert_eq!(p.read("draft.watt"), draft.as_bytes());
 }
+
+#[test]
+fn editor_only_links_file_uris_that_stay_in_the_workspace() {
+    let p = Project::new("editor-relative-roots");
+    let source = r#"(module (import-source "leaf.watt" "value" (func $get (result i32)))
+        (func (export "main") (result i32) (call $get)))"#;
+    p.put("entry.watt", source);
+    p.put(
+        "leaf.watt",
+        r#"(module (func (export "value") (result i32) i32.const 5))"#,
+    );
+    p.put("sub/keep", "");
+    let root = p.0.canonicalize().unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    // Both paths ultimately refer to the entry file. Only the first one
+    // names a file without leaving the initial workspace along the way.
+    for (middle, accepts) in [
+        ("sub/..".to_string(), true),
+        (format!("%2e%2e/{name}"), false),
+    ] {
+        let uri = format!("file://{}/{middle}/entry.watt", root.display());
+        let reply = lsp(
+            &p,
+            vec![json!({"method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":uri,"text":source,"version":1}
+            }})],
+        );
+        let diagnostics = &reply[0]["params"]["diagnostics"];
+        if accepts {
+            assert_eq!(diagnostics, &json!([]));
+        } else {
+            assert_eq!(diagnostics[0]["code"], "INVALID_SOURCE");
+            let message = diagnostics[0]["message"].as_str().unwrap();
+            assert!(
+                message.contains("source imports require a workspace"),
+                "{message}"
+            );
+            assert!(!message.contains(name));
+        }
+    }
+    assert_eq!(p.read("entry.watt"), source.as_bytes());
+}
+
+#[test]
+fn query_distinguishes_a_missing_symbol_argument_from_an_unfinished_tag() {
+    let p = Project::new("unfinished-tag");
+    let good = r#"(module
+        ;; @param $"in stock" Number available.
+        (func $take (param $"in stock" i32) (result i32) local.get 0))"#;
+    p.put("shop.watt", good);
+    assert!(p
+        .cli(&["query", "shop.watt", "--symbol"], 2)
+        .contains("missing value for --symbol"));
+    let query = ["query", "shop.watt", "--symbol", "take"];
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    let bad = good.replacen(r#"$"in stock""#, r#"$"in stock"#, 1);
+    p.put("shop.watt", &bad);
+    let view = parse(&p.cli(&["query", "shop.watt"], 0));
+    let d = &view["diagnostics"][0];
+    assert_eq!(d["code"], "UNKNOWN_DOC_PARAM");
+    assert_eq!(d["span"]["start"], bad.find("$\"in").unwrap());
+    assert_eq!(d["span"]["end"], bad.find(" stock").unwrap());
+}
+
+#[test]
+fn generated_helpers_never_supply_missing_start_indices() {
+    let p = Project::new("helper-start");
+    let module = MAC.replacen("(module", "(module (func $setup) (start 0)", 1);
+    let build = ["build", "entry.watt", "--no-cache", "-o", "out.wasm"];
+    p.put("entry.watt", &module);
+    p.cli(&build, 0);
+    let saved = p.read("out.wasm");
+    for start in ["(start 3)", "(start)"] {
+        let broken = module.replace("(start 0)", start);
+        p.put("entry.watt", &broken);
+        let err = p.cli(&build, 2);
+        if start == "(start 3)" {
+            assert!(
+                err.contains("function index cannot select a generated helper"),
+                "{err}"
+            );
+        }
+        let view = parse(&p.cli(&["query", "entry.watt"], 0));
+        assert_eq!(view["diagnostics"][0]["code"], "INVALID_SOURCE");
+        assert_eq!(p.read("out.wasm"), saved);
+    }
+}
+
+#[test]
+fn duplicate_functions_keep_folded_conditions_separate_from_their_arms() {
+    let p = Project::new("duplicate-top-level-if");
+    let func = |name: &str, index: &str, n: i32| {
+        format!(
+            r#"
+    (func {name} (param $v i32) (result i32)
+      (if (result i32) (i32.eqz (local.get {index}))
+          (then (i32.const 0))
+          (else (i32.add (local.get {index}) (i32.const {n})))))"#
+        )
+    };
+    p.put(
+        "if.wat",
+        &format!(
+            "(module{}{}{})",
+            func("$first", "$v", 3),
+            func("$other", "0", 4),
+            func("$third", "0", 3)
+        ),
+    );
+    p.put("none.wat", "(module)");
+    p.cli(&["build", "if.wat", "-o", "if.wasm"], 0);
+    let report = parse(&p.cli(&["lint", "--duplicates", "if.wat", "none.wat", "--json"], 0));
+    let functions = report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["unit"] == "function")
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 1, "{report}");
+    exact_duplicate_pair(functions[0], "function", ["$first", "$third"]);
+}

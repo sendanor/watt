@@ -1569,3 +1569,101 @@ fn benchmark_exhaustion_names_the_store_grant_without_replacing_the_report() {
     }
     reject("trap.wasm", "1000000", "1000000", "unreachable");
 }
+
+#[test]
+fn benchmark_input_errors_preserve_the_last_usable_harness() {
+    let p = project("bench-source-reads");
+    let emit = |root: &str, suite: &str, code| {
+        p.cli(
+            &[
+                "bench",
+                "square.watt",
+                "--root",
+                root,
+                "--suite",
+                suite,
+                "--emit-wasm",
+                "-o",
+                "cases.wasm",
+            ],
+            code,
+        )
+    };
+    emit(".", "suite.watt", 0);
+    let harness = p.read("cases.wasm");
+    std::fs::write(p.0.join("broken.watt"), [0xff]).unwrap();
+    let error = p.cli(&["check", "broken.watt"], 2);
+    assert!(error.contains("source broken.watt"), "{error}");
+    for (root, suite, reason) in [
+        ("absent", "suite.watt", "benchmark root absent"),
+        (".", "missing.watt", "benchmark source missing.watt"),
+        (".", "broken.watt", "benchmark source broken.watt"),
+    ] {
+        let error = emit(root, suite, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(p.read("cases.wasm"), harness);
+    }
+    let report = json_run(
+        &p,
+        &[
+            "bench",
+            "cases.wasm",
+            "--target",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+        ],
+    );
+    assert_eq!(report["runtime"][0]["result"], 1764);
+    assert_eq!(report["runtime"][1]["result"], 1849);
+}
+
+#[test]
+fn recheck_validates_the_saved_cases_before_publishing_a_verdict() {
+    let p = project("bench-recheck-cases");
+    let history = json_run(
+        &p,
+        &[
+            "bench",
+            "square.watt",
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+        ],
+    );
+    let recheck = |report: &Value, code| {
+        p.put("history.json", &report.to_string());
+        p.cli(
+            &[
+                "bench",
+                "--recheck",
+                "history.json",
+                "--max-ns",
+                "18446744073709551615",
+                "--report",
+                "current.json",
+                "--json",
+            ],
+            code,
+        )
+    };
+    let valid: Value = serde_json::from_str(&recheck(&history, 0)).unwrap();
+    assert_eq!(valid["passed"], true);
+    assert_eq!(valid["workload_sha256"], history["workload_sha256"]);
+    let saved = p.read("current.json");
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), valid);
+
+    for (field, value, reason) in [
+        ("range", json!([8, 3]), "reversed benchmark range"),
+        ("name", json!("small"), "duplicate benchmark name"),
+    ] {
+        let mut bad = history.clone();
+        bad["workload"]["cases"][1][field] = value;
+        let error = recheck(&bad, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(p.read("current.json"), saved);
+    }
+}

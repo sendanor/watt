@@ -4545,3 +4545,136 @@ fn standalone_suites_check_unused_interface_types_before_emission() {
         }
     }
 }
+
+#[test]
+fn suite_extraction_rejects_malformed_unused_members_at_the_declaration() {
+    let p = Project::new("unused-member-declaration");
+    for (command, suite) in [
+        (
+            "test",
+            "(test-suite $Checks (target $Api) (test $id (args 7) (expect 7)))",
+        ),
+        (
+            "bench",
+            r#"(benchmark-suite $Checks (target $Api) (benchmark $id "id" (args 7) (expect 7)))"#,
+        ),
+    ] {
+        let emit = [command, "cases.watt", "--emit-wasm", "-o", "saved.wasm"];
+        let put = |member: &str| {
+            let text = format!(
+                "(interface $Api\r\n  (func $id (param i32) (result i32))\r\n  {member})\r\n{suite}"
+            );
+            p.put("cases.watt", &text);
+        };
+        put("(func $extra (param i32))");
+        p.cli(&emit, 0);
+        let saved = p.read("saved.wasm");
+        for (member, reason) in [
+            ("(func (param i32))", "expected named function"),
+            ("(func $extra (param i33))", "invalid interface signature"),
+        ] {
+            put(member);
+            let error = p.cli(&emit, 2);
+            assert!(error.contains(&format!("3:3: {reason}")), "{error}");
+            assert_eq!(p.read("saved.wasm"), saved);
+        }
+    }
+}
+
+#[test]
+fn a_trapping_postcondition_identifies_the_case_that_supplied_the_result() {
+    let p = Project::new("postcondition-case-trap");
+    let signature =
+        "(param i32) (result i32) (ensures (i32.div_s (i32.const 6) (local.get $result)))";
+    let emit = ["test", "cases.watt", "--emit-wasm", "-o", "saved.wasm"];
+    for (header, case, end) in [
+        (
+            format!(r#"(module (func (export "id") {signature}"#),
+            "(test",
+            "local.get 0))",
+        ),
+        (
+            format!("(interface $Api (func $id {signature})) (test-suite $Checks (target $Api)"),
+            "(test $id",
+            ")",
+        ),
+    ] {
+        let good = format!(
+            "{header}\r\n  {case} $first (args 1) (expect 1)) ;; π\r\n  {case} $last (args 2) (expect 2))\r\n{end}"
+        );
+        p.put("cases.watt", &good);
+        p.cli(&emit, 0);
+        let saved = p.read("saved.wasm");
+        let bad = good.replace("(expect 2)", "(expect 0)");
+        let start = bad.rfind(case).unwrap();
+        p.put("cases.watt", &bad);
+        let error = p.cli(&emit, 2);
+        let reason = "3:3: postcondition evaluation failed for test_id@last";
+        assert!(
+            error.contains(reason) && error.contains("predicate trapped"),
+            "{error}"
+        );
+        assert_eq!(p.read("saved.wasm"), saved);
+        let view: serde_json::Value =
+            serde_json::from_str(&p.cli(&["query", "cases.watt"], 0)).unwrap();
+        let issue = &view["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(
+            issue["span"],
+            serde_json::json!({"line":3,"column":3,"start":start,"end":start+1}),
+            "{issue}"
+        );
+        if case == "(test $id" {
+            for (from, to, reason) in [
+                ("(args 2)", "(args 2.5)", "3:3: invalid argument"),
+                (
+                    "(expect 2)",
+                    "(expect (trap other))",
+                    "3:3: unsupported expected trap other",
+                ),
+            ] {
+                p.put("cases.watt", &good.replace(from, to));
+                let error = p.cli(&emit, 2);
+                assert!(error.contains(reason), "{error}");
+                assert_eq!(p.read("saved.wasm"), saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn command_limits_only_replace_compatible_exported_globals() {
+    let p = Project::new("limit-globals");
+    for (ty, op, cases, explain) in [
+        ("(mut i32)", "i32", 17, 512),
+        ("i32", "i32", 4, 9),
+        ("(mut i64)", "i64", 4, 9),
+    ] {
+        p.put(
+            "cmd.wat",
+            &format!(
+                r#"(module
+          (memory (export "memory") 1)
+          (global $cases (export "watt_test_cases") {ty} ({op}.const 4))
+          (global $bytes (export "watt_explain_bytes") {ty} ({op}.const 9))
+          (func (export "_start")
+            global.get $cases {op}.const {cases} {op}.ne if unreachable end
+            global.get $bytes {op}.const {explain} {op}.ne if unreachable end))"#
+            ),
+        );
+        p.cli(&["build", "cmd.wat", "-o", "cmd.wasm"], 0);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_TEST_CASES", "17")
+            .env("WATT_EXPLAIN_BYTES", "512")
+            .args(["run", "--wasi", "cmd.wasm", "--", "explain"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{ty}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+    }
+}
