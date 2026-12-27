@@ -67,6 +67,8 @@ A local `doc --json` report keeps the revision, symbols and documentation of a p
 - Use `@example`, `@since`, `@deprecated`, `@internal` and `@see` for context. Examples are text. Inline tests are executable.
 - Start a comment line with `TODO`, `FIXME`, `@todo` or `@fixme` to include it in the task report.
 
+Named types in `@param` and `@returns` use WAT identifier rules. For example, `$"A\67e"` and `$Age` match in both inline and external documentation. A quoted name can contain a space or a closing brace. Result order matters, and `$i32` is distinct from the scalar `i32`. The JSON report preserves the spelling in the retained tag.
+
 A standalone `;; @coverage lines >= N%` sets test policy. Source tools omit it from documentation and reserve its former description number so existing edits still address the same prose. Change the minimum directly in the source.
 
 To add external documentation, save this signature stub as `target/prices-docs.watt`.

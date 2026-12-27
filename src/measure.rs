@@ -125,14 +125,14 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
         };
         match arg.as_str() {
             "--root" => o.root = next()?.into(),
-            "--report" => o.report = Some(next()?.into()),
+            "--report" => o.report = Some(crate::output_path(&arg, next()?)?),
             "--json" => o.json = true,
             "--iterations" => o.iterations = Some(next()?.parse()?),
             "--invoke" if profile => o.invoke = Some(next()?),
-            "--pprof" if profile => o.pprof = Some(next()?.into()),
+            "--pprof" if profile => o.pprof = Some(crate::output_path(&arg, next()?)?),
             "--no-sampling" if profile => o.no_sampling = true,
             "--emit-wasm" if !profile => o.emit = true,
-            "-o" if !profile => o.output = Some(next()?.into()),
+            "-o" if !profile => o.output = Some(crate::output_path(&arg, next()?)?),
             "--target" | "--impl" if !profile && o.target.is_none() => {
                 o.target = Some(next()?.into())
             }

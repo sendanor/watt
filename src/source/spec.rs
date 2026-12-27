@@ -1,5 +1,7 @@
 //! Shared parsing of standalone suites and source acceptance policies.
-use super::{contract, expand::Located, identifier_key, lex, Form, Positions, Span, TokenKind};
+use super::{
+    contract, expand::Located, identifier_key, lex, Form, Input, Positions, Span, Token, TokenKind,
+};
 use crate::{output::single_line, suite::Case};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -18,38 +20,48 @@ impl std::fmt::Display for CoverageError {
 }
 
 pub fn minimum(text: &str) -> Result<Option<u8>> {
+    minimum_input(text.into())
+}
+
+pub(crate) fn minimum_input(input: Input<'_>) -> Result<Option<u8>> {
+    let text = input.text();
+    if !text.contains("@coverage") {
+        return Ok(None);
+    }
+    read_minimum(text, &input.tokens()?)
+}
+
+fn read_minimum(text: &str, tokens: &[Token]) -> Result<Option<u8>> {
     let mut value = None;
-    if text.contains("@coverage") {
-        for t in lex(text)? {
-            if t.kind != TokenKind::LineComment {
-                continue;
-            }
-            let raw = t.src(text)[2..].trim();
-            let Some(rest) = raw.strip_prefix("@coverage") else {
-                continue;
-            };
-            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let span = Span::at(text, t.offset, raw.len());
-            let located = |message| CoverageError(span.clone(), message);
-            ensure!(
-                super::line_prefix(text, t.offset).1.trim().is_empty(),
-                located("coverage requires a standalone comment")
-            );
-            ensure!(value.is_none(), located("duplicate coverage minimum"));
-            let parts = rest.split_whitespace().collect::<Vec<_>>();
-            let ["lines", ">=", percent] = parts.as_slice() else {
-                bail!(located("expected @coverage lines >= N%"))
-            };
-            let n = percent
-                .strip_suffix('%')
-                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u8>().ok())
-                .filter(|n| *n <= 100)
-                .with_context(|| located("invalid coverage minimum"))?;
-            value = Some(n);
+    for t in tokens {
+        if t.kind != TokenKind::LineComment {
+            continue;
         }
+        let raw = t.src(text)[2..].trim();
+        let Some(rest) = raw.strip_prefix("@coverage") else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let span = Span::at(text, t.offset, raw.len());
+        let located = |message| CoverageError(span.clone(), message);
+        ensure!(
+            super::line_prefix(text, t.offset).1.trim().is_empty(),
+            located("coverage requires a standalone comment")
+        );
+        ensure!(value.is_none(), located("duplicate coverage minimum"));
+        let parts = rest.split_whitespace().collect::<Vec<_>>();
+        let ["lines", ">=", percent] = parts.as_slice() else {
+            bail!(located("expected @coverage lines >= N%"))
+        };
+        let n = percent
+            .strip_suffix('%')
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| *n <= 100)
+            .with_context(|| located("invalid coverage minimum"))?;
+        value = Some(n);
     }
     Ok(value)
 }
@@ -110,8 +122,12 @@ pub struct External {
     pub functions: BTreeMap<String, FuncType>,
 }
 
-pub(super) fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
-    let mut tokens = lex(text)?.into_iter().filter(|t| {
+fn declarations(text: &str) -> Result<[Form<'_>; 2]> {
+    parse_declarations(text, &lex(text)?)
+}
+
+pub(super) fn parse_declarations<'a>(text: &'a str, tokens: &[Token]) -> Result<[Form<'a>; 2]> {
+    let mut tokens = tokens.iter().copied().filter(|t| {
         !matches!(
             t.kind,
             TokenKind::Whitespace | TokenKind::LineComment | TokenKind::BlockComment
@@ -225,14 +241,25 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
     })
 }
 
+fn has_suite_keyword(text: &str) -> bool {
+    text.contains("test-suite") || text.contains("benchmark-suite")
+}
+
+fn starts_with_interface(text: &str, tokens: &[Token]) -> bool {
+    tokens
+        .iter()
+        .find(|t| t.kind == TokenKind::Keyword)
+        .is_some_and(|t| t.src(text) == "interface")
+}
+
 pub fn is_suite(text: &str) -> Result<bool> {
-    Ok(
-        (text.contains("test-suite") || text.contains("benchmark-suite"))
-            && lex(text)?
-                .iter()
-                .find(|t| t.kind == TokenKind::Keyword)
-                .is_some_and(|t| t.src(text) == "interface"),
-    )
+    Ok(has_suite_keyword(text) && starts_with_interface(text, &lex(text)?))
+}
+
+// For an editor buffer the first keyword is already known. Avoid scanning
+// a whole module just because a comment or a string mentions a suite.
+pub(super) fn is_suite_tokens(text: &str, tokens: &[Token]) -> bool {
+    starts_with_interface(text, tokens) && has_suite_keyword(text)
 }
 
 // Keep review independent of code execution. Parse forms so comments and
@@ -389,13 +416,21 @@ fn benchmark_cases(
     Ok(cases)
 }
 
-pub fn check(text: &str, file: &str) -> Result<()> {
-    minimum(text)?;
-    let forms = declarations(text)?;
+pub fn check_if_suite(input: Input<'_>, file: &str) -> Result<bool> {
+    let text = input.text();
+    if input.root.is_some() || !has_suite_keyword(text) {
+        return Ok(false);
+    }
+    let tokens = input.tokens()?;
+    if !starts_with_interface(text, &tokens) {
+        return Ok(false);
+    }
+    read_minimum(text, &tokens)?;
+    let forms = parse_declarations(text, &tokens)?;
     if forms[1].head() == "benchmark-suite" {
         benchmark_cases(text, forms)?;
     } else {
         external_cases(text, file, forms)?;
     }
-    Ok(())
+    Ok(true)
 }

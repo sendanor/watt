@@ -1113,6 +1113,33 @@ test("external JSON preserves conflicting alias locations and never writes", asy
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
+test("external signatures compare the full type name and retain the original spelling", async () => {
+  const owner = "external-named-type";
+  const type = '$"unit\\00A"';
+  const stub = name =>
+    "(module $m\n;; @since 1\n(func $id (param $v " + name + ") (result " + name + ")))";
+  const files = {
+    "cost.watt": "(module $m (distinct " + type + " i32) (distinct $\"unit\\00B\" i32)" +
+      " (func $id (param $v " + type + ") (result " + type + ") local.get $v))",
+    "same.watt": stub('$"unit\\00\\41"'),
+    "different.watt": stub('$"unit\\00B"'),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  const bind = file => post({
+    action: "shell", raw: "doc cost.watt --external " + file + " --json --strict", revision: 1,
+  }, owner);
+  const result = await bind("same.watt");
+  assert.equal(result.passed, true, result.error);
+  const symbol = JSON.parse(result.output).symbols.find(s => s.name === "id");
+  assert.deepEqual(symbol.params, [["v", type]]);
+  assert.deepEqual(symbol.results, [type]);
+  assert.ok(symbol.fields.some(f => f.file === "same.watt" && f.value === "1"));
+  const mismatch = await bind("different.watt");
+  assert.ok(mismatch.error, JSON.stringify(mismatch));
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("WATT resolves external declarations by symbol and export before rendering", () => {
   const fixture = JSON.parse(read("tests/external-docs.json", "utf8"));
   const bind = (entry, stub) => JSON.parse(executeWasi(modules.source,
@@ -1657,7 +1684,7 @@ test("index checks only selected saved sources and publishes complete reports", 
   assert.deepEqual(await local("workspace"), before);
 });
 
-test("a private toolset indexes the entire bootstrap across the per-call output limit", async () => {
+test("a private toolset indexes the entire bootstrap and installs the complete examples catalog", async () => {
   const folder = "watt/bootstrap";
   const local = (action, params) => post({ action, ...params }, "big-index");
   const names = ["compiler", "shell", "source", "tools", "library"].map(
@@ -1680,7 +1707,18 @@ test("a private toolset indexes the entire bootstrap across the per-call output 
   assert.deepEqual(report.entries.map((entry) => entry.file), names);
   for (const entry of report.entries)
     assert.equal(report.pins[entry.file], await digest(entry.source));
-  assert.equal((await local("workspace")).revision, 2);
+  const before = await local("workspace");
+  assert.equal(before.revision, 2);
+  // The reader, catalog, arguments and all granted paths share one input limit.
+  const examples = group(sources(JSON.parse(modules.catalog)), "watt/examples");
+  const installed = await local("shell", {
+    raw: "library install watt/examples/ --disk /home",
+    revision: 2,
+  });
+  assert.equal(installed.revision, 3, installed.error);
+  const after = await local("workspace");
+  assert.equal(after.revision, 3);
+  assert.deepEqual(after.files, { ...before.files, ...Object.fromEntries(examples) });
 });
 
 test("previously pinned tools retain only the original two compiler grants", () => {
@@ -2413,6 +2451,16 @@ test("shared WATT CLI builds and tests programs, preserving disk artifacts acros
   assert.equal((await cmd("build add.watt")).download.path, "out.wasm");
   assert.equal((await cmd("check suite.wasm out.wasm")).passed, false);
   assert.equal((await cmd("run out.wasm add 2 3")).output, "5");
+  for (const raw of [
+    "build main.watt -o",
+    "build main.watt -o --json",
+    "build main.watt --typo.wasm",
+    "profile nested/app.wasm --report --typo.json",
+    "profile nested/app.wasm --pprof --typo.pb",
+  ]) {
+    // Reject in the shared CLI before the worker checks path extensions.
+    assert.match((await cmd(raw)).error, /usage/i, raw);
+  }
   for (const raw of [
     "run missing.wasm",
     "build main.watt main.watt",

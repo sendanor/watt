@@ -301,11 +301,22 @@ test('the public WATTLE lint command groups files deterministically without writ
       (func $actual (export "actual") (result i32) call $first i32.const 1 i32.add)
       (func $decoy (export "decoy") (result i32) call $other i32.const 1 i32.add)
       (func $last (export "last") (result i32) call 1 i32.const 1 i32.add))`;
-    const files = {...copies, ...blocks, 'slots.watt': slots,
+    // Both files declare Length at the same byte. In each file Metres
+    // aliases its own Length, while Time has a separate identity.
+    const units = require('node:fs').readFileSync('tests/duplicate-types.txt', 'utf8')
+        .replace('(module', '(module ;; unités').replaceAll('\n', '\r\n');
+    const escaped = units
+        .replace('(alias $Metres $Length)', String.raw`(alias $"M\65tres" $"L\65ngth")`)
+        .replace('(param $v $Length) (result $Length)',
+            String.raw`(param $v $"L\65ngth") (result $"L\65ngth")`)
+        .replace('(wrap $Length (unwrap $Length', String.raw`(wrap $"L\65ngth" (unwrap $"L\65ngth"`);
+    assert.notEqual(escaped, units);
+    const files = {...copies, ...blocks, 'slots.watt': slots, 'units.watt': units, 'escaped.watt': escaped,
         'state.wat': require('node:fs').readFileSync('tests/duplicate-state.txt', 'utf8')};
     const p = project(t, {...files, 'unselected.watt':copies['first.watt'], 'bad.watt':'(module'});
     const {indexed, actual, decoy, last} = p.build('slots.watt');
     assert.deepEqual([indexed(), actual(), decoy(), last()], [6, 6, 12, 12]);
+    p.cli('check', 'escaped.watt');
     for (const name of ['shell', 'source'])
         p.cli('build', '--root', resolve('bootstrap'), resolve('bootstrap', name + '.watt'), '-o', name + '.wasm');
     const paths = Object.keys(files);
@@ -319,6 +330,21 @@ test('the public WATTLE lint command groups files deterministically without writ
         ['slots.watt:actual', 'slots.watt:indexed'],
         ['slots.watt:decoy', 'slots.watt:last'],
     ]);
+    for (const path of ['units.watt', 'escaped.watt']) {
+        const groups = expected.groups.filter(g => g.occurrences.some(o => o.path === path));
+        assert.deepEqual(groups.map(members), [[path + ':a', path + ':b']]);
+        const [group] = groups;
+        assert.equal(group.kind, 'exact');
+        assert.equal(group.unit, 'function');
+        const lines = files[path].split('\r\n');
+        const bytes = Buffer.from(files[path]);
+        for (const {symbol, start, end, startLine, endLine} of group.occurrences) {
+            const first = lines.findIndex(line => line.includes('(func ' + symbol + ' '));
+            assert.deepEqual([startLine, endLine], [first + 1, first + 2]);
+            const source = lines.slice(first, first + 2).join('\r\n').trim();
+            assert.equal(bytes.subarray(start, end).toString(), source);
+        }
+    }
     assert.deepEqual(JSON.parse(lint('--duplicates', ...paths, '--json')), expected);
     assert.deepEqual(JSON.parse(lint('--json', '--duplicates', ...paths.toReversed())), expected);
     for (const file of ['first.watt', './first.watt', 'bad.watt', 'missing.watt', 'second.watt@pin']) {

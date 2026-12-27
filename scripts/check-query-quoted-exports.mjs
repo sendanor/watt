@@ -388,7 +388,90 @@ function declaration(first, second, type = "i32") {
     "  (func $pay (param " + first + " i32) (param " + second + " " + type + ") (result i32)))",
   ].join("\r\n")
 }
+
+// Compare the type identifiers in order. All three use i32 for storage,
+// and the distinct type $i32 shares its spelling with the primitive.
+const escapedAge = '$"A\\67e"'
+const escapedCode = '$"i\\33\\32"'
+
+// The closing brace of a Unicode escape belongs to the quoted identifier.
+// Compare type identities in both directions but keep the author's spelling.
+const unicodeAge = '$"A\\u{67}e"'
+const taggedTypes = [
+  "(module",
+  "  (distinct $Age i32) (distinct $Other i32) (distinct $i32 i32)",
+  "  ;; @param {" + unicodeAge + "} v Åge.",
+  "  ;; @returns {" + unicodeAge + " " + escapedCode + "} Pair.",
+  "  (func $pair (param $v $Age) (param $w $i32) (result $Age $i32) local.get $v local.get $w)",
+  "  ;; @param {$Age} v Years.",
+  "  ;; @returns {$Age} Copy.",
+  "  (func $copy (param $v " + escapedAge + ") (result " + escapedAge + ") local.get $v)",
+  "  ;; @param {$Other} v Wrong name.",
+  "  ;; @returns {i32} Wrong result.",
+  "  (func $wrong (param $v $Age) (result $Age) local.get $v)",
+  "  ;; @param {i32} v Primitive.",
+  "  ;; @returns {$Age $i32} Wrong order.",
+  "  (func $reverse (param $v $i32) (param $w $Age) (result $i32 $Age) local.get $v local.get $w)",
+  '  (distinct $"Age }\\00a" i32)',
+  '  ;; @param {$"Age }\\00\\61"} v Years.',
+  '  ;; @return {$"Age }\\00b"} Suffix differs.',
+  '  (func $suffix (param $v $"Age }\\00a") (result $"Age }\\00a") local.get $v))',
+].join("\r\n")
+
+function checkTaggedTypes(report) {
+  const [pair, copy] = report.symbols
+  assert.deepEqual(pair.fields.map(f => [f.id, f.ty, f.value]), [
+    ["pair/doc/param/v", unicodeAge, "Åge."],
+    ["pair/doc/returns", unicodeAge + " " + escapedCode, "Pair."],
+  ])
+  for (const { span, value } of pair.fields) {
+    assert.equal(Buffer.from(taggedTypes).subarray(span.start, span.end).toString(), value)
+  }
+  assert.deepEqual(copy.params, [["v", escapedAge]])
+  assert.deepEqual(copy.results, [escapedAge])
+  assert.deepEqual(report.symbols.at(-1).fields.map(f => [f.ty, f.value]), [
+    ['$"Age }\\00\\61"', "Years."],
+    ['$"Age }\\00b"', "Suffix differs."],
+  ])
+  assert.deepEqual(report.diagnostics.map(d => [d.code, d.span.line]), [
+    ["DOC_PARAM_TYPE", 9], ["DOC_RETURN_TYPE", 10],
+    ["DOC_PARAM_TYPE", 12], ["DOC_RETURN_TYPE", 13],
+    ["DOC_RETURN_TYPE", 17],
+  ])
+}
+
+function accessSignature(input, results, implementation = false, tags = []) {
+  return [
+    "(module $Access",
+    implementation ? "  (distinct $Age i32) (distinct $Other i32) (distinct $i32 i32)" : "  ;; Read an age and code.",
+    ...tags,
+    "  (func $read (param $v " + input + ") (param $w $i32) (result " + results + ")" +
+      (implementation ? " local.get $v local.get $w" : "") + "))",
+  ].join("\r\n")
+}
+// Each tag matches its own declaration verbatim. Only merging the two
+// sources requires decoding identifiers and comparing the result list.
+const annotatedStub = accessSignature(escapedAge, escapedAge + " " + escapedCode, false, [
+  "  ;; @param {" + escapedAge + "} v Years.",
+  "  ;; @param {" + escapedCode + "} w Code.",
+  "  ;; @returns {" + escapedAge + " " + escapedCode + "} Pair.",
+])
 const declarations = {
+  "annotated.watt": accessSignature("$Age", "$Age $i32", true, [
+    "  ;; @param {$Age} v Years.",
+    "  ;; @returns {$Age $i32} Pair.",
+  ]),
+  "equal-types.watt": annotatedStub,
+  "changed-prose.watt": annotatedStub.replace("Pair.", "Both values."),
+  "access.watt": accessSignature("$Age", "$Age $i32", true),
+  "escaped-access.watt": accessSignature(escapedAge, escapedAge + " " + escapedCode, true),
+  "access-doc.watt": accessSignature("$Age", "$Age $i32"),
+  "escaped-arg.watt": accessSignature(escapedAge, "$Age $i32"),
+  "escaped-results.watt": accessSignature("$Age", escapedAge + " " + escapedCode),
+  "other-arg.watt": accessSignature("$Other", "$Age $i32"),
+  "other-result.watt": accessSignature("$Age", "$Other $i32"),
+  "primitive.watt": accessSignature("$Age", "$Age i32"),
+  "reversed.watt": accessSignature("$Age", "$i32 $Age"),
   "invoice.wat": '(module $invoice (func $pay (param $cost i32) (param $"fee" i32) (result i32) local.get 0))',
   "decl.wat": declaration('$"co\\73t"', "$fee"),
   "unnamed.wat": declaration("", '$"fee"'),
@@ -419,6 +502,36 @@ function checkDeclaration(prefix) {
     run(doc(file), undefined, 2)
   }
   const bind = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
+  for (const [status, stub] of ["equal-types.watt", "changed-prose.watt"].entries()) {
+    const merged = JSON.parse(utf8.decode(run(bind("annotated.watt", stub), undefined, status)))
+    const tags = merged.symbols[0].fields.filter(f => f.ty)
+    assert.deepEqual(tags.map(f => [f.id, f.ty, f.value, f.file]), [
+      ["read/doc/param/v", "$Age", "Years.", undefined],
+      ["read/doc/returns", "$Age $i32", "Pair.", undefined],
+      ["read/doc/param/w", escapedCode, "Code.", stub],
+    ])
+    assert.deepEqual(merged.diagnostics.map(d => d.code), status ? ["DOC_CONFLICT"] : [])
+    if (status) {
+      const [d] = merged.diagnostics
+      assert.equal(d.file, stub)
+      assert.equal(read(stub).subarray(d.span.start, d.span.end).toString(), "Both values.")
+      assert.deepEqual(d.related, ["annotated.watt", tags[1].span])
+    }
+  }
+  for (const [file, stub, first, second] of [
+    ["access.watt", "escaped-arg.watt", "$Age", "$i32"],
+    ["access.watt", "escaped-results.watt", "$Age", "$i32"],
+    ["escaped-access.watt", "access-doc.watt", escapedAge, escapedCode],
+  ]) {
+    const { symbols } = JSON.parse(utf8.decode(run(bind(file, stub))))
+    const reader = symbols.find(symbol => symbol.name === "read")
+    assert.deepEqual(reader.params, [["v", first], ["w", "$i32"]])
+    assert.deepEqual(reader.results, [first, second])
+    assert.ok(reader.fields.some(field => field.file === stub && field.value === "Read an age and code."))
+  }
+  for (const stub of ["other-arg.watt", "other-result.watt", "primitive.watt", "reversed.watt"]) {
+    run(bind("access.watt", stub), undefined, 2)
+  }
   const generic = JSON.parse(utf8.decode(run(bind("generic.watt", "generic-doc.watt"))))
   assert.deepEqual(generic.symbols.map(s => s.params), [
     [["", '$"T"'], ["", "i32"]], [["T", "i32"]],
@@ -439,6 +552,7 @@ const byteCases = {
   "conflict.wat": conflicting,
   "params.wat": documented,
   "incorrect.wat": incorrect,
+  "tagged.watt": taggedTypes,
   "locals.wat": locals,
   "many.wat": "(module " + "(func (local $a i32))".repeat(101) + ")",
   "bad-use.wat": '(module (func (result i32) (local $Aa i32) (local.get $"A\\q")))',
@@ -512,8 +626,11 @@ try {
   const batch = [...files, "locals.wat", "bad-use.wat", ...docs, "controls.wat"].map(file => lint(file).join(" "))
   batch.push("lint style.wat --style --source-only --json")
   batch.push(lint("many.wat").join(" "))
+  batch.push(lint("tagged.watt").join(" "))
   const reports = utf8.decode(run([...guest, "--lint-batch"], batch.join("\n") + "\n", 1)).trimEnd().split("\n")
-  assert.equal(reports.length, 9)
+  assert.equal(reports.length, 10)
+  checkTaggedTypes(JSON.parse(utf8.decode(run(lint("tagged.watt"), undefined, 1))))
+  checkTaggedTypes(JSON.parse(reports[9]))
   // Repeated signature scans on one line must preserve all visible columns
   // up to the diagnostic limit, including the final reported local.
   for (const text of [reports[8], utf8.decode(run(lint("many.wat"), undefined, 1))]) {

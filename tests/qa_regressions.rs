@@ -582,6 +582,89 @@ fn contract_inputs_use_wat_names_and_keep_result_reserved() {
     assert_eq!(p.read("diff.wasm"), original);
 }
 
+#[test]
+fn missing_output_paths_never_consume_the_next_flag() {
+    let p = Project::new("output-flag-operands");
+    let cli =
+        |line: &str, status| p.cli(&line.split_ascii_whitespace().collect::<Vec<_>>(), status);
+    p.put(
+        "square.watt",
+        include_str!("../examples/measure/square.watt"),
+    );
+    p.put(
+        "identity.watt",
+        include_str!("../examples/proof/inline.watt"),
+    );
+    p.put(
+        "probe.wat",
+        r#"(module (func (export "main") (result i32) i32.const 45)
+                   (func (export "--json") (result i32) i32.const 83))"#,
+    );
+    let files = [
+        "--json",
+        "--coverage",
+        "--no-cache",
+        "kept.wasm",
+        "kept.json",
+    ];
+    for name in files {
+        p.put(name, "prior");
+    }
+    cli("build square.watt -o impl.wasm", 0);
+    cli("test square.watt --emit-wasm -o checks.wasm", 0);
+    // Losing --coverage would turn this rejection into a passing test.
+    let saved = cli("test checks.wasm --target impl.wasm --coverage", 2);
+    assert!(saved.contains("coverage unavailable"), "{saved}");
+
+    for line in [
+        "build square.watt -o --no-cache",
+        "build square.watt -o --json",
+        "prove identity.watt -o --json --report kept.json",
+        "verify identity.watt --report --json",
+        "build identity.watt --require-verified -o kept.wasm --report --json",
+        "test square.watt --emit-wasm -o --coverage",
+        "test square.watt --report --coverage",
+        "test square.watt --emit-wasm -o kept.wasm --report --no-cache",
+        "test checks.wasm --target impl.wasm --report --coverage",
+        "bench square.watt --emit-wasm -o --json",
+        "bench square.watt --report --json",
+        "profile probe.wat --report --json",
+        "profile probe.wat --report kept.json --pprof --json",
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env_remove("WATT_TEST_CACHE_DIR")
+            .env_remove("WATT_BUILD_CACHE_DIR")
+            .args(line.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{line}: {out:?}");
+        assert!(
+            out.stdout.is_empty() && !out.stderr.is_empty(),
+            "{line}: {out:?}"
+        );
+        for name in files {
+            assert_eq!(p.read(name), b"prior", "{line}: {name}");
+        }
+    }
+
+    // An explicit relative path selects the file. --invoke takes the literal export name.
+    cli("build square.watt -o ./--no-cache", 0);
+    assert_eq!(p.read("--no-cache"), p.read("impl.wasm"));
+    cli("prove identity.watt -o ./--json", 0);
+    cli("verify identity.watt --certificate ./--json", 0);
+    cli("bench square.watt --emit-wasm -o expected.wasm", 0);
+    cli("bench square.watt --emit-wasm -o ./--json", 0);
+    assert_eq!(p.read("--json"), p.read("expected.wasm"));
+    let json = cli("profile probe.wat --no-sampling --invoke --json --json", 0);
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["export"], "--json");
+    assert_eq!(doc["results"], serde_json::json!([83]));
+    cli("test square.watt --report ./--coverage --coverage", 0);
+    let report: serde_json::Value = serde_json::from_slice(&p.read("--coverage")).unwrap();
+    assert_eq!(report["run"]["coverage"]["passed"], true);
+}
+
 #[cfg(unix)]
 #[test]
 fn suite_and_report_reject_aliases_before_the_destination_exists() {

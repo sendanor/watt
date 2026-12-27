@@ -50,6 +50,7 @@
   (data (i32.const 4760) "compiler: read needs at least 983040 source bytes (limit 983039) near byte \00")
   (data (i32.const 4860) "compiler: scan needs at least 131070 tokens (limit 131069) near byte \00")
   (data (i32.const 4740) " near byte \00")
+  (data (i32.const 4752) "...")
   (data (i32.const 4940) "compiler: unknown function \00")
   (data (i32.const 4970) "compiler: unknown global \00")
   (data (i32.const 38224) "compiler: invalid string escape near byte \00")
@@ -118,6 +119,33 @@
   (func $limit (param $n i32) (param $max i32)
     (if (i32.gt_u (local.get $n) (local.get $max)) (then (call $fail (i32.const 4544)))))
 
+  ;; WATTLE and Studio pass at most 1024 diagnostic bytes after trimming
+  ;; the final LF. Stage both forms only on fatal paths, in the padding
+  ;; page after 12 MiB. Leave the first 128 bytes for digest padding.
+  (global $detail-size (mut i32) (i32.const 0))
+  (global $brief-size (mut i32) (i32.const 0))
+
+  ;; The final LF is the only byte outside the editor's limit.
+  (func $detail-fits (param $bytes i32) (result i32)
+    (i32.le_u (local.get $bytes) (i32.const 1025)))
+
+  ;; Keep the exact text while it fits. The shorter form retains the
+  ;; full entry path (up to 512 bytes), offsets and fixed messages.
+  ;; Each identifier or directory prefix can contribute up to 64 bytes.
+  (func $detail-part (param $p i32) (param $n i32) (param $label i32)
+    (if (call $detail-fits (i32.add (global.get $detail-size) (local.get $n)))
+      (then (memory.copy (i32.add (i32.const 12583040) (global.get $detail-size)) (local.get $p) (local.get $n))))
+    (global.set $detail-size (i32.add (global.get $detail-size) (local.get $n)))
+    (if (i32.and (local.get $label) (i32.gt_u (local.get $n) (i32.const 64)))
+      (then (local.set $p (i32.const 4752)) (local.set $n (i32.const 3))))
+    (call $limit (i32.add (global.get $brief-size) (local.get $n)) (i32.const 2048))
+    (memory.copy (i32.add (i32.const 12585088) (global.get $brief-size)) (local.get $p) (local.get $n))
+    (global.set $brief-size (i32.add (global.get $brief-size) (local.get $n))))
+
+  ;; Copy fixed text and temporary digits before their scratch is reused.
+  (func $detail (param $p i32) (param $n i32)
+    (call $detail-part (local.get $p) (local.get $n) (i32.const 0)))
+
   ;; Names have passed UTF-8 validation. Mask every byte of C1 controls
   ;; and the Unicode line and paragraph separators, leaving the token
   ;; length and the byte positions of later characters unchanged.
@@ -144,22 +172,32 @@
         (else (call $mask-separator (local.get $p) (local.get $c))))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
       (br_if $more (i32.lt_u (local.get $p) (local.get $endp))))
-    (call $send (i32.const 2) (i32.load (local.get $t)) (call $size (local.get $t))))
+    (call $detail-part (i32.load (local.get $t)) (call $size (local.get $t)) (i32.const 1)))
 
   ;; Follow a missing identifier with the standard byte offset label.
   (func $missing-name (param $t i32)
     (call $diagnostic-name (local.get $t))
-    (call $send (i32.const 2) (i32.const 4740) (i32.const 11)))
+    (call $detail (i32.const 4740) (i32.const 11)))
 
   ;; Print a file and byte position. A conflict names both declarations.
   (func $location (param $file i32) (param $t i32) (param $message i32)
     (call $location-detail (local.get $file) (local.get $t) (local.get $message) (i32.const 0)))
 
-  ;; Print a source path once per diagnostic.
-  (func $diagnostic-file (param $file i32) (local $p i32)
+  ;; Editors match the entry path exactly. For libraries, keep a short
+  ;; basename with its slash even if the directory has to be elided.
+  (func $diagnostic-file (param $file i32) (local $p i32) (local $n i32) (local $prefix i32)
     (local.set $p (call $head (local.get $file)))
-    (call $send (i32.const 2) (local.get $p) (call $len (local.get $p)))
-    (call $send (i32.const 2) (i32.const 4700) (i32.const 2)))
+    (local.set $n (call $len (local.get $p)))
+    (if (i32.and (i32.ne (local.get $file) (i32.const 7400000)) (i32.gt_u (local.get $n) (i32.const 64)))
+      (then
+        (local.set $prefix (call $parent (local.get $p) (local.get $n)))
+        (local.set $prefix (select (i32.sub (local.get $prefix) (i32.const 1)) (local.get $n)
+            (i32.lt_u (i32.sub (local.get $n) (local.get $prefix)) (i32.const 64))))
+        (call $detail-part (local.get $p) (local.get $prefix) (i32.const 1))
+        (local.set $p (i32.add (local.get $p) (local.get $prefix)))
+        (local.set $n (i32.sub (local.get $n) (local.get $prefix)))))
+    (call $detail (local.get $p) (local.get $n))
+    (call $detail (i32.const 4700) (i32.const 2)))
 
   ;; Format unsigned numbers in the diagnostic scratch area at 149..159.
   (func $diagnostic-number (param $n i32) (local $p i32)
@@ -168,7 +206,7 @@
       (local.set $p (i32.sub (local.get $p) (i32.const 1)))
       (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
       (br_if $digit (local.tee $n (i32.div_u (local.get $n) (i32.const 10)))))
-    (call $send (i32.const 2) (local.get $p) (i32.sub (i32.const 159) (local.get $p))))
+    (call $detail (local.get $p) (i32.sub (i32.const 159) (local.get $p))))
 
   ;; End a diagnostic in zero-based byte coordinates of the active file.
   (func $diagnostic-position (param $file i32) (param $t i32) (local $n i32)
@@ -176,19 +214,19 @@
     (if (local.get $t) (then (local.set $n (i32.load (local.get $t)))))
     (call $diagnostic-number (i32.sub (local.get $n) (i32.load offset=12 (local.get $file))))
     (i32.store8 (i32.const 159) (i32.const 10))
-    (call $send (i32.const 2) (i32.const 159) (i32.const 1)))
+    (call $detail (i32.const 159) (i32.const 1)))
 
   ;; A diagnostic can name one declaration while pointing at another token.
   (func $location-detail (param $file i32) (param $t i32) (param $message i32) (param $name i32)
     (call $diagnostic-file (local.get $file))
-    (call $send (i32.const 2) (local.get $message) (call $len (local.get $message)))
+    (call $detail (local.get $message) (call $len (local.get $message)))
     (if (i32.eq (local.get $message) (i32.const 8130))
       (then
         (if (call $id (local.get $name))
           (then
-            (call $send (i32.const 2) (i32.const 4740) (i32.const 1))
+            (call $detail (i32.const 4740) (i32.const 1))
             (call $missing-name (local.get $name)))
-          (else (call $send (i32.const 2) (i32.const 4740) (i32.const 11))))))
+          (else (call $detail (i32.const 4740) (i32.const 11))))))
     (if (i32.or (i32.eq (local.get $message) (i32.const 4940)) (i32.eq (local.get $message) (i32.const 4970)))
       (then (call $missing-name (local.get $t))))
     (if (i32.eq (local.get $message) (i32.const 38300))
@@ -213,6 +251,9 @@
     (if (i32.and (i32.ne (global.get $entry-import) (i32.const 0))
         (i32.ne (global.get $source) (i32.const 7400000)))
       (then (call $location (i32.const 7400000) (global.get $entry-import) (i32.const 4480))))
+    (if (call $detail-fits (global.get $detail-size))
+      (then (call $send (i32.const 2) (i32.const 12583040) (global.get $detail-size)))
+      (else (call $send (i32.const 2) (i32.const 12585088) (global.get $brief-size))))
     (call $exit (i32.const 2))
     unreachable)
 
@@ -1292,7 +1333,7 @@
         (then
           (if (local.get $quiet) (then (return (i32.const 255))))
           ;; Preserve the location trailer understood by older source tools.
-          (call $send (i32.const 2) (i32.const 4720) (call $len (i32.const 4720)))
+          (call $detail (i32.const 4720) (call $len (i32.const 4720)))
           (call $bad (local.get $t))))
       (local.set $name (i32.add (local.get $p) (i32.const 1)))
       (if (i32.eqz (call $is (local.get $t) (local.get $name)))
@@ -1578,7 +1619,7 @@
   (func $check (param $ok i32) (param $error i32) (param $t i32)
     (if (i32.eqz (local.get $ok))
       (then
-        (call $send (i32.const 2) (local.get $error) (call $len (local.get $error)))
+        (call $detail (local.get $error) (call $len (local.get $error)))
         (call $bad (local.get $t)))))
   ;; Compare token spellings by length and bytes.
   (func $matches (param $a i32) (param $b i32) (result i32)
@@ -2716,10 +2757,10 @@
   ;; Preserve the nominal type and any read-only view before erasure.
   (func $diagnostic-type (param $ty i32)
     (if (i32.ge_u (local.get $ty) (i32.const 128))
-      (then (call $send (i32.const 2) (i32.const 6080) (i32.const 8)) (call $send (i32.const 2) (i32.const 4740) (i32.const 1))))
+      (then (call $detail (i32.const 6080) (i32.const 8)) (call $detail (i32.const 4740) (i32.const 1))))
     (local.set $ty (i32.and (local.get $ty) (i32.const 127)))
     (if (i32.ge_u (local.get $ty) (i32.const 124))
-      (then (call $send (i32.const 2) (i32.add (i32.const 7784) (i32.mul (i32.sub (local.get $ty) (i32.const 124)) (i32.const 3))) (i32.const 3)))
+      (then (call $detail (i32.add (i32.const 7784) (i32.mul (i32.sub (local.get $ty) (i32.const 124)) (i32.const 3))) (i32.const 3)))
       (else (call $diagnostic-name (i32.load (call $desc (local.get $ty)))))))
 
   ;; The just-popped slot identifies the producer even for a flat call or
@@ -2727,17 +2768,17 @@
   (func $argument-error (param $t i32) (param $n i32) (param $expected i32) (param $actual i32)
     (local $site i32)
     (local.set $site (i32.shr_u (i32.load offset=4194304 (i32.shl (global.get $sp) (i32.const 2))) (i32.const 8)))
-    (call $send (i32.const 2) (i32.const 6300) (i32.const 15))
+    (call $detail (i32.const 6300) (i32.const 15))
     (call $diagnostic-file (global.get $source))
-    (call $send (i32.const 2) (i32.const 7740) (i32.const 10))
+    (call $detail (i32.const 7740) (i32.const 10))
     (call $diagnostic-name (call $next (local.get $t)))
-    (call $send (i32.const 2) (i32.const 7752) (i32.const 10))
+    (call $detail (i32.const 7752) (i32.const 10))
     (call $diagnostic-number (local.get $n))
-    (call $send (i32.const 2) (i32.const 7764) (i32.const 10))
+    (call $detail (i32.const 7764) (i32.const 10))
     (call $diagnostic-type (local.get $expected))
-    (call $send (i32.const 2) (i32.const 7776) (i32.const 6))
+    (call $detail (i32.const 7776) (i32.const 6))
     (call $diagnostic-type (local.get $actual))
-    (call $send (i32.const 2) (i32.const 4740) (i32.const 11))
+    (call $detail (i32.const 4740) (i32.const 11))
     (call $diagnostic-position (global.get $source) (local.get $site))
     (call $reject-tail))
 
@@ -3908,6 +3949,7 @@
   (global $merging (mut i32) (i32.const 0))
   (global $inline-imports (mut i32) (i32.const 0))
   (data (i32.const 5840) "case_\00")
+  (data (i32.const 38592) "compiler: duplicate case near byte \00")
   (data (i32.const 5850) "duplicate case at byte \00")
   (data (i32.const 5880) "conflicting tests at byte \00")
   (data (i32.const 5910) "external signature mismatch: \00")
@@ -4065,6 +4107,24 @@
     (call $byte (i32.const 0))
     (call $reject (local.get $t) (local.get $p)))
 
+  ;; Report both declarations. A duplicate can repeat the entire entry
+  ;; path. If it cannot fit twice, give the previous byte first and end
+  ;; on the rejected case in the editor's single-location format.
+  (func $case-conflict (param $t i32) (param $slot i32) (param $same-file i32)
+    (local $previous i32)
+    (local.set $previous (i32.load offset=4 (local.get $slot)))
+    (call $location (global.get $source) (local.get $t)
+      (select (i32.const 5850) (i32.const 5880) (local.get $same-file)))
+    (call $location (i32.load (local.get $slot)) (local.get $previous) (i32.const 5960))
+    (if (i32.and (local.get $same-file) (i32.eqz (call $detail-fits (global.get $brief-size))))
+      (then
+        (global.set $detail-size (i32.const 0))
+        (global.set $brief-size (i32.const 0))
+        (call $detail (i32.const 5960) (call $len (i32.const 5960)))
+        (call $diagnostic-position (global.get $source) (local.get $previous))
+        (call $reject (local.get $t) (i32.const 38592))))
+    (call $reject-tail))
+
   ;; Section five holds the default 2048 open-addressed slots.
   ;; Each slot stores the last file and token, expected bits and full digest.
   ;; Only an identical case from a different source can be skipped.
@@ -4092,11 +4152,7 @@
           (if (i32.or (i32.or (local.get $i) (i64.ne (i64.load offset=8 (local.get $p)) (local.get $expected)))
               (i32.or (i32.ne (i32.load offset=112 (local.get $p)) (global.get $trap))
                 (i32.eqz (call $equal (i32.add (local.get $p) (i32.const 80)) (i32.const 5770080) (i32.const 32)))))
-            (then
-              (call $location (global.get $source) (local.get $t)
-                (select (i32.const 5850) (i32.const 5880) (local.get $i)))
-              (call $location (i32.load (local.get $p)) (i32.load offset=4 (local.get $p)) (i32.const 5960))
-              (call $reject-tail)))
+            (then (call $case-conflict (local.get $t) (local.get $p) (local.get $i))))
           (i32.store (local.get $p) (global.get $source))
           (i32.store offset=4 (local.get $p) (local.get $t))
           (return (i32.const 0))))

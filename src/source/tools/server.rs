@@ -124,9 +124,7 @@ fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> 
 // Stdio sessions never follow arbitrary file URIs. An existing file under
 // the workspace uses the regular linker. Untitled buffers stay isolated.
 fn check(uri: &str, input: Input<'_>, documents: &Documents) -> Result<()> {
-    let text = input.text();
-    if super::super::spec::is_suite(text)? {
-        super::super::spec::check(text, uri)?;
+    if super::super::spec::check_if_suite(input, uri)? {
         return Ok(());
     }
     if let Some(name) = uri.strip_prefix("file://") {

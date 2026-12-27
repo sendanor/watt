@@ -1995,6 +1995,59 @@ fn a_record_selector_drops_the_layout_on_a_broken_revision() {
 }
 
 #[test]
+fn editor_checks_suite_directives_only_on_the_current_text() {
+    let p = Project::new("suite-directive-tokens");
+    let marker = ";; @coverage lines >= 50%\r\n";
+    let module =
+        format!("{marker}(module (memory 1) (data (i32.const 0) \"test-suite @coverage\"))");
+    let suite = format!(
+        "(; 🌊 ;)\r\n{marker}{}",
+        include_str!("../examples/agent/checks.watt")
+    );
+    let bad = format!("{suite}{marker}");
+    p.put("input.watt", &bad);
+    // Raw requests check structure without enforcing coverage policy.
+    assert_eq!(
+        p.cli(&["query", "input.watt", "--format", "source"], 0),
+        bad
+    );
+    let view = parse(&p.cli(&["query", "input.watt"], 0));
+    let d = &view["diagnostics"][0];
+    assert_eq!(d["code"], "INVALID_SOURCE");
+    assert_eq!(d["span"]["start"], suite.len());
+    assert!(p
+        .cli(&["fmt", "input.watt", "--write"], 2)
+        .contains("duplicate coverage minimum"));
+    assert_eq!(p.read("input.watt"), bad.as_bytes());
+    let uri = "untitled:policy";
+    let change = |text: &str, version: u32| {
+        json!({"method":"textDocument/didChange","params":{
+        "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}] }})
+    };
+    let responses = lsp(
+        &p,
+        vec![
+            json!({"method":"initialize","id":0}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":module}}}),
+            change(&bad, 2),
+            change(&suite, 3),
+            change(&module, 4),
+            json!({"method":"shutdown","id":1}),
+            json!({"method":"exit"}),
+        ],
+    );
+    for i in [1, 3, 4] {
+        assert_eq!(responses[i]["params"]["diagnostics"], json!([]));
+    }
+    let repeated = &responses[2]["params"]["diagnostics"][0];
+    assert_eq!(repeated["code"], "INVALID_SOURCE");
+    assert_eq!(
+        repeated["range"]["start"],
+        json!({"line":suite.lines().count(),"character":0})
+    );
+}
+
+#[test]
 fn standalone_suite_is_a_valid_editor_document() {
     let p = Project::new("external-editor");
     let text = include_str!("../examples/contracts/percentage-tests.watt");
@@ -2389,6 +2442,50 @@ fn generic_functions_keep_source_fields_outside_numeric_indices() {
     );
     let numeric = parse(&p.cli(&["query", "numeric", "--symbol", "actual"], 0));
     assert_eq!(numeric["symbols"][0]["name"], "real");
+}
+
+#[test]
+fn external_docs_count_owners_once_and_resolve_only_requested_names() {
+    let p = Project::new("external-owner");
+    p.put(
+        "main.watt",
+        r#"(module $m
+            (func $"re\61d" (export "read") (export "alias") (result i32) i32.const 5)
+            (func $alias (export "other"))
+            (func (export "\22read\22")))"#,
+    );
+    let args = ["doc", "main.watt", "--external", "docs.watt", "--json"];
+    // The overlap on "alias" is harmless when neither stub requests it.
+    p.put(
+        "docs.watt",
+        r#"(module $m
+            ;; @since Literal quotes
+            (func $"\22read\22")
+            ;; @returns Value
+            (func $read (result i32)))"#,
+    );
+    let report = parse(&p.cli(&args, 0));
+    let documented = |index: usize| {
+        report["symbols"][index]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file"] == "docs.watt")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(documented(0), "Value");
+    assert_eq!(documented(2), "Literal quotes");
+    for (declarations, reason) in [
+        (r#"(func $"al\69as")"#, "ambiguous symbol"),
+        ("(func $unknown)", "unknown symbol"),
+        ("(func $read) (func $alias)", "external signature mismatch"),
+    ] {
+        p.put("docs.watt", &format!("(module $m {declarations})"));
+        let error = p.cli(&args, 2);
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 #[test]
@@ -3691,4 +3788,44 @@ fn duplicate_functions_keep_folded_conditions_separate_from_their_arms() {
         .collect::<Vec<_>>();
     assert_eq!(names, ["$first", "$other", "$third"]);
     exact_duplicate_pair(functions[1], "function", ["$first", "$third"]);
+}
+
+#[test]
+fn external_signature_errors_keep_anonymous_export_names_on_one_line() {
+    let p = Project::new("external-doc-name");
+    for (spelling, name, printed) in [
+        ("read", "read", "read"),
+        (
+            r"read\0agroup\0dnext\c2\85bytes\e2\80\a8speed\e2\80\a9each",
+            "read\ngroup\rnext\u{85}bytes\u{2028}speed\u{2029}each",
+            r"read\ngroup\rnext\u{85}bytes\u{2028}speed\u{2029}each",
+        ),
+    ] {
+        p.put(
+            "m.wat",
+            &format!(r#"(module $P (func (export "{spelling}") (result i32) i32.const 5))"#),
+        );
+        let stub = format!("(module $P\n  ;; Amount.\n  (func $\"{spelling}\" (result i32)))");
+        p.put("same.wat", &stub);
+        p.put("wrong.wat", &stub.replace("i32", "i64"));
+        for command in ["doc", "lint"] {
+            let run = |file: &str, status| {
+                p.cli(&[command, "m.wat", "--external", file, "--json"], status)
+            };
+            let error = run("wrong.wat", 2);
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!("error: external signature mismatch for {printed}")
+            );
+            let view = parse(&run("same.wat", 0));
+            let symbol = &view["symbols"][0];
+            assert_eq!(symbol["name"], name);
+            assert_eq!(symbol["exports"], json!([name]));
+            assert!(symbol["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| { field["file"] == "same.wat" && field["value"] == "Amount." }));
+        }
+    }
 }

@@ -472,6 +472,15 @@ impl<'a> Input<'a> {
         self.text
     }
 
+    // The editor retains the tokens of this exact revision, including
+    // comments. Fresh inputs (including changed expansions) lex themselves.
+    fn tokens(self) -> Result<std::borrow::Cow<'a, [Token]>> {
+        match self.editor {
+            Some((tokens, _)) => Ok(std::borrow::Cow::Borrowed(tokens)),
+            None => Ok(std::borrow::Cow::Owned(lex(self.text)?)),
+        }
+    }
+
     pub(crate) fn expanded(self, text: &'a str) -> Self {
         if self.root.is_some() && text == self.text {
             Self { text, ..self }
