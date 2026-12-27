@@ -128,11 +128,7 @@ fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
                 let target = view.get(crate::module_name(operands[0].as_ref())?)?;
                 return Ok(u32::from(!super::test(module, target)?));
             }
-            if operands.is_empty() {
-                println!("{}", super::run(module, "main")?);
-            } else {
-                scalar(module, operands)?;
-            }
+            scalar(module, operands)?;
         }
         ("pwd", []) => println!(
             "/home{}",
@@ -242,14 +238,20 @@ fn scalar_arguments(
 fn invoke_scalar(module: &wasmtime::Module, args: &[String]) -> Result<()> {
     let mut store = super::pure_store(module.engine(), "WATT_RUN_FUEL")?;
     let instance = wasmtime::Instance::new(&mut store, module, &[])?;
+    // Omitting the export in WATTLE selects the same scalar call as
+    // --invoke main. An explicitly empty export name is still a name.
+    let (name, operands) = match args {
+        [] => ("main", args),
+        [name, rest @ ..] => (name.as_str(), rest),
+    };
     // Shell input errors abort the command without a Wasm backtrace.
     // Keep instantiation and execution traps on the normal trap path.
     let function = instance
-        .get_func(&mut store, &args[0])
+        .get_func(&mut store, name)
         .ok_or_else(|| Rejection("function not exported".into()))?;
     let signature = function.ty(&store);
     let values =
-        scalar_arguments(&signature, &args[1..]).map_err(|error| Rejection(error.to_string()))?;
+        scalar_arguments(&signature, operands).map_err(|error| Rejection(error.to_string()))?;
     let mut results = vec![wasmtime::Val::I32(0); signature.results().len()];
     function.call(&mut store, &values, &mut results)?;
     let mut output = Vec::new();
@@ -1291,10 +1293,6 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 }
             }
             Ok(status.into())
-        }
-        (1, []) => {
-            println!("{}", super::run(disk.get(path)?, "main")?);
-            Ok(0)
         }
         (1, call) => {
             scalar(disk.get(path)?, call)?;

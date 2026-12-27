@@ -43,6 +43,8 @@ try {
     ' (func (export "read 7") (result i32) i32.const 42)' +
     ' (func (export "fail") (result i32) unreachable))')
   run(["build", "entry.watt", "-o", "out.wasm"])
+  write("wide.watt", '(module (func (export "main") (result i64) i64.const 4294967297))')
+  run(["build", "wide.watt", "-o", "wide.wasm"])
   write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
   write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
@@ -54,7 +56,7 @@ try {
       .replace('(test $read $sample', '(benchmark $read "sample"')],
   ]
   for (const [file, text] of invalidNames) write(file, text)
-  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "decl.watt", "use.watt", "wrong.watt",
+  run(["disk", "create", "qa.disk", ...tools, "out.wasm", "wide.watt", "wide.wasm", "decl.watt", "use.watt", "wrong.watt",
     "nul.watt", ...invalidNames.map(([file]) => file)])
   mkdirSync(join(work, "src"))
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
@@ -124,12 +126,18 @@ try {
     run(["disk", "put", "qa.disk", file, file])
   }
   const before = read("qa.disk")
+  const wide = ["wide.watt", "wide.wasm", "--disk /home wide.wasm"]
+    .map(file => "run " + file + "\nrun " + file + " --invoke main\n").join("")
+  assert.equal(invoke(shell, 0, wide).stdout.toString(), "4294967297\n".repeat(6))
+  assert.deepEqual(read("qa.disk"), before)
   // The trusted shell keeps one quoted export distinct from a name and
   // a number. Only the body of fail should produce a Wasm trap here.
   const calls = 'run --invoke "read 7" out.wasm\nrun --disk /home out.wasm read 7\n'
   assert.equal(invoke(shell, 0, calls).stdout.toString(), "42\n7\n")
   for (const [args, reason] of [
     [["src/entry.watt", "--invoke", "read 9"], /function not exported/],
+    [["out.wasm"], /function not exported/],
+    [["--disk", "/home", "out.wasm"], /function not exported/],
     [["out.wasm", "read"], /wrong argument count/],
     [["--disk", "/home", "out.wasm", "read", "7 8"], /invalid digit/],
   ]) {

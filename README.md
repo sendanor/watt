@@ -63,6 +63,8 @@ COMMANDS
 
 Both calls to `square` return 81. In Studio, try `watt run main.watt --invoke square 9` on the starter file. The virtual shell and Studio also accept `watt run --invoke square main.watt 9`.
 
+In WATTLE, omitting the export selects the same scalar call as `--invoke main`, including for saved binaries on `--disk`. The [native C0 runner](bootstrap/seed.md#c0-profile) expects a zero-argument function returning `i32`.
+
 For larger workspaces, adjust the [disk budgets](bootstrap/mvp2.md#disk-budgets) in your host shell before opening the disk.
 
 Run `scripts/wattle.sh issue-123 ../watt-123` to [create or reopen a worktree and start its WATTLE shell](docs/develop-toolchain.md#open-a-wattle-shell-in-a-git-worktree). For parallel work, give each agent a separate Git folder disk or [indexed image](bootstrap/mvp2.md#indexed-images). Use `watt disk migrate old.wdisk new.wdisk` to copy a portable image into an indexed one. The original stays intact.
