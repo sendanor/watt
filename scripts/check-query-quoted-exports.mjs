@@ -347,7 +347,19 @@ const describe = name => [
   "  (func " + name + " (result i32)))",
   "",
 ].join("\r\n")
+// The first function's display ID is #0. Only an explicit export of
+// that name should compete with the named second function.
+function ordinalTarget(name, exported = false) {
+  const first = exported ? '(export "#0") ' : ""
+  return '(module $m (func ' + first + '(result i32) i32.const 5) ' +
+    '(func ' + name + ' (export "actual") (result i32) i32.const 7))'
+}
 const functionDocs = {
+  "ordinal-doc.wat": describe('$"#0"'),
+  "ordinal-named.wat": ordinalTarget('$"\\230"'),
+  "ordinal-only.wat": ordinalTarget("$other"),
+  "ordinal-export.wat": ordinalTarget("$other", true),
+  "ordinal-both.wat": ordinalTarget('$"#0"', true),
   "amount.wat": implementation,
   "renamed.wat": implementation.replace("$copy", '$"co\\70y"'),
   "anonymous.wat": implementation.replace("$decoy ", ""),
@@ -370,6 +382,8 @@ function checkFunctionDocs(prefix) {
     ["amount.wat", "literal-doc.wat", '"copy"'],
     ["anonymous.wat", "quoted-doc.wat", "intended"],
     ["zero.wat", "zero-doc.wat", "intended"],
+    ["ordinal-named.wat", "ordinal-doc.wat", "actual"],
+    ["ordinal-export.wat", "ordinal-doc.wat", "#0"],
   ]) {
     const report = JSON.parse(utf8.decode(run(doc(file, stub))))
     const docs = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
@@ -377,6 +391,10 @@ function checkFunctionDocs(prefix) {
     assert.deepEqual(docs, [[[target], stub, "Return the amount."]], file + " " + stub)
   }
   for (const file of ["unrelated.wat", "ambiguous.wat"]) run(doc(file, "quoted-doc.wat"), undefined, 2)
+  for (const file of ["ordinal-only.wat", "ordinal-both.wat"]) run(doc(file, "ordinal-doc.wat"), undefined, 2)
+  const query = run([...prefix, "query", "ordinal-only.wat", "--symbol", "#0"])
+  const symbols = JSON.parse(utf8.decode(query)).symbols
+  assert.deepEqual(symbols.map(s => [s.name, s.exports]), [["#0", []]])
 }
 
 // Compare the parameter names by slot. Both scalar types are i32, so a
