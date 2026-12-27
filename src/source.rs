@@ -127,6 +127,15 @@ impl<'a> Form<'a> {
         })
     }
 
+    // Keep this set in sync with $semantics in the guest compiler. Every
+    // registered name affects how the first item of a local group is read.
+    fn semantic_declaration(&self) -> bool {
+        matches!(
+            self.head(),
+            "alias" | "distinct" | "interface" | "record" | "generic" | "specialize"
+        )
+    }
+
     fn span(&self, source: &str) -> Span {
         Span::at(source, self.start, self.text.len())
     }
@@ -707,21 +716,13 @@ fn parse_module(
     display: impl Fn(&Span) -> Span,
 ) -> Result<Source> {
     if module.children.iter().any(|field| {
-        matches!(
-            field.head(),
-            "alias"
-                | "distinct"
-                | "interface"
-                | "record"
-                | "generic"
-                | "specialize"
-                | "implements"
-                | "runtime-assertions"
-        ) || field.head() == "func"
-            && field
-                .children
-                .iter()
-                .any(|f| matches!(f.head(), "value" | "append"))
+        field.semantic_declaration()
+            || matches!(field.head(), "implements" | "runtime-assertions")
+            || field.head() == "func"
+                && field
+                    .children
+                    .iter()
+                    .any(|f| matches!(f.head(), "value" | "append"))
     }) {
         return Err(anyhow::anyhow!(Typed));
     }
