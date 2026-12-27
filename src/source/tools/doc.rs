@@ -326,7 +326,8 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
                     .iter()
                     .zip(&target.results)
                     .all(|(ty, actual)| same_identifier(ty, actual)),
-            "external signature mismatch for {name}"
+            "external signature mismatch for {}",
+            crate::output::single_line(name)
         );
         for mut field in sym.fields.into_iter().filter(|f| f.kind == "doc") {
             field.id = format!("{}{}", name, &field.id[sym.name.len()..]);
