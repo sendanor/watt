@@ -226,17 +226,29 @@ impl<'a> Form<'a> {
     }
 
     fn import_path(&self, display: impl Fn(usize) -> Span) -> Result<String> {
+        self.import_component(1, "path", display)
+    }
+
+    fn import_component(
+        &self,
+        index: usize,
+        part: &str,
+        display: impl Fn(usize) -> Span,
+    ) -> Result<String> {
         // The string parser sees just one token. Its offsets must not
         // be interpreted as positions in the containing document.
         let invalid = |reason: &str| {
             expand::Located(self.start, format!("{}: {reason}", display(self.start)))
         };
-        let path = self
+        let token = self
             .children
-            .get(1)
-            .ok_or_else(|| invalid("missing import path"))?;
-        Ok(path.string().map_err(|error| {
-            invalid(&format!("invalid import-source path: {}", error.message()))
+            .get(index)
+            .ok_or_else(|| invalid(&format!("missing import {part}")))?;
+        Ok(token.string().map_err(|error| {
+            invalid(&format!(
+                "invalid import-source {part}: {}",
+                error.message()
+            ))
         })?)
     }
 
@@ -752,6 +764,16 @@ fn parse_module(
                             format!("{}: import-source supports only functions", display(&span))
                         )
                     );
+                    // Escaped bytes can spell invalid UTF-8. Diagnose them
+                    // before rewriting this as a WAT import, whose parser
+                    // reports the byte after the string. Unescaped strings
+                    // already borrow valid UTF-8 from the document.
+                    for (index, part) in [(1, "path"), (2, "name")] {
+                        let text = field.children[index].text;
+                        if !text.starts_with('"') || text.contains('\\') {
+                            field.import_component(index, part, |_| display(&span))?;
+                        }
+                    }
                     imports.insert(function, span);
                     let pos = field.children[0].start;
                     wat[pos + 6..pos + 13].fill(b' ');
@@ -811,7 +833,7 @@ fn parse_module(
             .context("invalid or unsupported WAT")?;
     }
     let wasm = encode(&wat)
-        .map_err(|error| render_wast_error(error, source, normalized))
+        .map_err(|error| render_wast_error(error, source, normalized || !imports.is_empty()))
         .context("invalid or unsupported WAT")?;
     Ok(Source {
         benchmarks,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::positions::EditorPositions;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Component, PathBuf};
@@ -174,11 +175,6 @@ fn check_snapshot(
     view
 }
 
-fn coordinates(src: &str, at: usize) -> (u64, u64) {
-    let (line, prefix) = crate::source::line_prefix(src, at);
-    (line as u64, prefix.encode_utf16().count() as u64)
-}
-
 fn advance_position(src: &str, at: usize, ch: char, position: &mut (u64, u64)) {
     if crate::source::newline_at(src.as_bytes(), at) {
         *position = (position.0 + 1, 0);
@@ -200,12 +196,12 @@ fn source_byte(src: &str, cursor: (u64, u64)) -> usize {
     src.len()
 }
 
-fn position(src: &str, at: usize) -> Value {
-    let (line, character) = coordinates(src, at);
+fn position(index: &EditorPositions<'_>, at: usize) -> Value {
+    let (line, character) = index.coordinates(at);
     json!({"line":line,"character":character})
 }
-fn range(src: &str, span: &Span) -> Value {
-    json!({"start":position(src,span.start),"end":position(src,span.end)})
+fn range(index: &EditorPositions<'_>, span: &Span) -> Value {
+    json!({"start":position(index,span.start),"end":position(index,span.end)})
 }
 
 fn document_symbols(src: &str, symbols: &[Symbol]) -> Value {
@@ -238,17 +234,20 @@ fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
         tree.analyze(uri)
             .map(|view| check_snapshot(uri, &tree, view, documents))
     });
+    // Lint passes can report ranges out of order. Share one lazy UTF-16
+    // index across the response instead of rescanning every line prefix.
+    let index = EditorPositions::new(text);
     let diagnostics = match checked {
         Ok(view) => view
             .diagnostics
             .into_iter()
             .map(|d| {
                 let mut value = json!({
-                    "range":range(text,&d.span),"source":"watt","code":d.code,
+                    "range":range(&index,&d.span),"source":"watt","code":d.code,
                     "message":d.message,"severity":if d.code=="INVALID_SOURCE"{1}else{2}
                 });
                 if let Some((file,span))=d.related {
-                    value["relatedInformation"]=json!([{"location":{"uri":file,"range":range(text,&span)},"message":"Defined here"}]);
+                    value["relatedInformation"]=json!([{"location":{"uri":file,"range":range(&index,&span)},"message":"Defined here"}]);
                 }
                 value
             })
@@ -260,7 +259,7 @@ fn publish(uri: &str, text: &str, documents: &Documents) -> Value {
                 || Span::at(text, 0, 0),
                 |at| source_character(text, at.0),
             );
-            vec![json!({"code":"INVALID_SOURCE","severity":1,"message":e.to_string(),"range":range(text,&span)})]
+            vec![json!({"code":"INVALID_SOURCE","severity":1,"message":e.to_string(),"range":range(&index,&span)})]
         }
     };
     json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":diagnostics}})
@@ -352,7 +351,8 @@ impl Editor {
                 match method {
                     "textDocument/documentSymbol" => document_symbols(text, &view.symbols),
                     "textDocument/formatting" => {
-                        let whole = range(text, &Span::at(text, 0, text.len()));
+                        let whole =
+                            range(&EditorPositions::new(text), &Span::at(text, 0, text.len()));
                         json!([{"range":whole,"newText":tree.formatted()}])
                     }
                     "textDocument/hover" => {

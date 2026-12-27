@@ -10,15 +10,15 @@ struct Position {
 }
 
 impl Position {
-    fn advance(&mut self, bytes: &[u8], start: usize, end: usize) {
+    fn advance<const UTF16: bool>(&mut self, bytes: &[u8], start: usize, end: usize) {
         for (index, &byte) in bytes[start..end].iter().enumerate() {
             if newline_at(bytes, start + index) {
                 self.line += 1;
                 self.column = 1;
             } else if byte & 0b1100_0000 != 0b1000_0000 {
-                // A UTF-8 scalar contributes one column, even when its
-                // bytes straddle a checkpoint.
-                self.column += 1;
+                // Count a scalar at its leading byte even when it straddles
+                // a checkpoint. Only four-byte scalars need a surrogate pair.
+                self.column += 1 + usize::from(UTF16 && byte >= 0xf0);
             }
         }
     }
@@ -26,12 +26,15 @@ impl Position {
 
 // Keep the cost of each span bounded even for long lines and dense comments.
 // Checkpoints are byte-based so the index stays small for every source.
-pub(crate) struct Positions<'a> {
+pub(crate) struct PositionIndex<'a, const UTF16: bool> {
     text: &'a str,
     checkpoints: OnceCell<Vec<Position>>,
 }
 
-impl<'a> Positions<'a> {
+pub(crate) type Positions<'a> = PositionIndex<'a, false>;
+pub(super) type EditorPositions<'a> = PositionIndex<'a, true>;
+
+impl<'a, const UTF16: bool> PositionIndex<'a, UTF16> {
     // Plain WAT without annotations needs no source index. Build it only
     // when the compiler or a source tool actually requests a position.
     pub(crate) fn new(text: &'a str) -> Self {
@@ -47,17 +50,13 @@ impl<'a> Positions<'a> {
         let mut checkpoints = Vec::with_capacity(text.len() / BLOCK_BYTES + 1);
         checkpoints.push(position);
         for start in (0..text.len() / BLOCK_BYTES * BLOCK_BYTES).step_by(BLOCK_BYTES) {
-            position.advance(text.as_bytes(), start, start + BLOCK_BYTES);
+            position.advance::<UTF16>(text.as_bytes(), start, start + BLOCK_BYTES);
             checkpoints.push(position);
         }
         checkpoints
     }
 
-    pub(super) fn form_span(&self, form: &Form<'_>) -> Span {
-        self.span(form.start, form.text.len())
-    }
-
-    pub(crate) fn span(&self, start: usize, len: usize) -> Span {
+    fn at(&self, start: usize) -> Position {
         debug_assert!(self.text.is_char_boundary(start));
         let block = start / BLOCK_BYTES;
         let mut position = if block == 0 {
@@ -65,7 +64,25 @@ impl<'a> Positions<'a> {
         } else {
             self.checkpoints.get_or_init(|| self.index())[block]
         };
-        position.advance(self.text.as_bytes(), block * BLOCK_BYTES, start);
+        position.advance::<UTF16>(self.text.as_bytes(), block * BLOCK_BYTES, start);
+        position
+    }
+}
+
+impl EditorPositions<'_> {
+    pub(super) fn coordinates(&self, at: usize) -> (usize, usize) {
+        let position = self.at(at);
+        (position.line - 1, position.column - 1)
+    }
+}
+
+impl Positions<'_> {
+    pub(super) fn form_span(&self, form: &Form<'_>) -> Span {
+        self.span(form.start, form.text.len())
+    }
+
+    pub(crate) fn span(&self, start: usize, len: usize) -> Span {
+        let position = self.at(start);
         Span {
             line: position.line,
             column: position.column,
@@ -102,8 +119,14 @@ mod tests {
             &text[..BLOCK_BYTES - 2],
         ] {
             let positions = Positions::new(bytes);
+            let editor = EditorPositions::new(bytes);
             for start in bytes.char_indices().map(|(i, _)| i).chain([bytes.len()]) {
                 let expected = Span::at(bytes, start, 0);
+                let (line, prefix) = super::super::line_prefix(bytes, start);
+                assert_eq!(
+                    editor.coordinates(start),
+                    (line, prefix.encode_utf16().count())
+                );
                 let actual = positions.span(start, 0);
                 assert_eq!(
                     (actual.start, actual.end, actual.line, actual.column),

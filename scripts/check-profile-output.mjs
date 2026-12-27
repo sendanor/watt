@@ -64,6 +64,14 @@ try {
   run(["build", "input.wat", "-o", "input.wasm"])
   run(["disk", "put", "dev", "input.wasm", "input.wasm"])
   const before = read("dev")
+  for (const root of ["missing", "input.wasm", "missing/.."]) {
+    run([...shell, ...profile("prior.pb", "prior.json"), "--root", root], "directory not found")
+    assert.deepEqual(read("dev"), before)
+  }
+  // The directory must exist, but a saved module need not live inside it.
+  const scoped = run([...shell, "profile", "input.wasm", "--no-sampling", "--json", "--root", "out.pb"])
+  assert.deepEqual(JSON.parse(scoped).results, [43])
+  assert.deepEqual(read("dev"), before)
   for (const blocked of ["out.json", "out.pb"]) {
     const args = blocked === "out.json" ? profile("prior.pb", blocked) : profile(blocked, "prior.json")
     run(args, blocked)
