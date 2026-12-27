@@ -3681,6 +3681,14 @@ fn duplicate_functions_keep_folded_conditions_separate_from_their_arms() {
         .iter()
         .filter(|group| group["unit"] == "function")
         .collect::<Vec<_>>();
-    assert_eq!(functions.len(), 1, "{report}");
-    exact_duplicate_pair(functions[0], "function", ["$first", "$third"]);
+    assert_eq!(functions.len(), 2, "{report}");
+    assert_eq!(functions[0]["kind"], "parameterizable");
+    let names = functions[0]["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["symbol"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["$first", "$other", "$third"]);
+    exact_duplicate_pair(functions[1], "function", ["$first", "$third"]);
 }
