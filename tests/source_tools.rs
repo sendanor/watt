@@ -3113,6 +3113,36 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
 }
 
 #[test]
+fn macro_replacements_of_equal_byte_length_preserve_the_original_excerpt() {
+    let p = Project::new("macro-excerpt");
+    // The quoted call and its lowered instruction occupy the same number
+    // of bytes, but the Greek letter takes one display column.
+    let line = r#"  (func ($"λ12345678") local.get $missing drop))"#;
+    let bad = format!("(module (macro $\"λ12345678\")\r{line}");
+    let good = bad.replace("(func ", "(func (local $missing i32) ");
+    let build = ["build", "entry.watt", "-o", "entry.wasm"];
+    p.put("entry.watt", &good);
+    p.cli(&build, 0);
+    let saved = p.read("entry.wasm");
+    p.put("entry.watt", &bad);
+    let stderr = p.cli(&build, 2);
+    assert_eq!(p.read("entry.wasm"), saved);
+    let report = parse(&p.cli(&["query", "entry.watt"], 0));
+    let issue = &report["diagnostics"][0];
+    let at = bad.find("$missing").unwrap();
+    let column = line.split_once("$missing").unwrap().0.chars().count() + 1;
+    assert_eq!(
+        issue["span"],
+        json!({"start":at,"end":at + 1,"line":2,"column":column})
+    );
+    for text in [stderr.as_str(), issue["message"].as_str().unwrap()] {
+        assert!(text.contains(line), "{text}");
+        assert!(text.contains(&format!(":2:{column}")), "{text}");
+        assert!(!text.contains("$__watt_"), "{text}");
+    }
+}
+
+#[test]
 fn unknown_local_after_macro_reports_the_original_byte_in_the_message_and_range() {
     let p = Project::new("macro-local-location");
     // The final read belongs to the caller, after the longer generated call.

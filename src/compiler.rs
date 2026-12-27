@@ -1,6 +1,6 @@
 //! Static linking for C0. Libraries may define functions and use other source
 //! libraries. The entry module owns the state and the native import namespace.
-use crate::source::{self, Input, Span};
+use crate::source::{self, display_span, Input, Span};
 use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -745,13 +745,6 @@ fn typed_import_path(file: &Path, root: &Path, path: &str) -> Result<PathBuf> {
     Ok(dep)
 }
 
-fn display_span(span: &Span, origin: Option<(&str, &source::expand::Expansion)>) -> Span {
-    origin.map_or_else(
-        || span.clone(),
-        |(raw, expansion)| Span::at(raw, expansion.original(span.start), 1),
-    )
-}
-
 fn read_input<'a>(
     path: &Path,
     buffers: Option<&BTreeMap<PathBuf, &'a str>>,
@@ -907,8 +900,7 @@ impl Linker<'_> {
     }
 
     fn compile_entry(&mut self, path: &Path, input: Input<'_>) -> Result<(Exports, Vec<u8>)> {
-        let source =
-            source::parse_with_location(input, |span| display_span(span, self.entry_expansion))?;
+        let source = source::parse_with_location(input, self.entry_expansion)?;
         let raw = self.entry_expansion.map_or(input.text(), |(raw, _)| raw);
         self.link(path, Some((raw, source)))
     }
@@ -936,9 +928,10 @@ impl Linker<'_> {
                     revision_field(hash, raw.as_bytes());
                 }
                 let expansion = checked_expansion(&raw)?;
-                let parsed = source::parse_with_location(expansion.text.as_str().into(), |span| {
-                    display_span(span, Some((&raw, &expansion)))
-                })?;
+                let parsed = source::parse_with_location(
+                    expansion.text.as_str().into(),
+                    Some((&raw, &expansion)),
+                )?;
                 // Keep the original only if a source map can change positions
                 // or profiling needs to record this module.
                 if self.locations.is_some() || !expansion.origins.is_empty() {
