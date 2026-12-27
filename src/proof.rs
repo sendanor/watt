@@ -187,7 +187,7 @@ fn check(
 }
 
 impl Options {
-    // TODO(portability) WATT-032 Port prove and verify to WATT with bounded execution, portable evidence and final-binary checks.
+    // Proof execution still uses the native kernel. See BACKLOG.md WATT-032.
     pub fn run(
         self,
         command: &str,

@@ -107,7 +107,7 @@ impl Options {
     }
 }
 
-// TODO(portability) WATT-033 Match WATT benchmark and profile reports with explicit host grants for timers and sampling.
+// Profiling and measurement still have host dependencies. See BACKLOG.md WATT-033 and WATT-034.
 pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let profile = command == "profile";
     let mut o = Options {

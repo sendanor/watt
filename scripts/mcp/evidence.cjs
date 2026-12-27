@@ -11,7 +11,6 @@ function fields(value, names) {
         && Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name)));
 }
 
-// TODO WATT-027 Move dependency and evidence checks into WATT while retaining approval and secret handling on the host.
 function reviewFindings(reply, sources, secrets) {
     let result;
     try {

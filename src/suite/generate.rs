@@ -29,7 +29,6 @@ fn inputs(p: &Property, index: u64, state: &mut u64) -> Vec<i64> {
         .collect()
 }
 
-// TODO WATT-029 Generate contract cases in WATT in source order using the declared seeds, ranges and oracle.
 pub fn apply(
     name: &str,
     ty: &FuncType,

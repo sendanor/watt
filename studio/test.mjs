@@ -3096,7 +3096,7 @@ test("modified shell cannot substitute an operation and settings remain reachabl
   );
 });
 
-// TODO WATT-003 Check maximum pinned searches and a full examples install after combining editor and source changes.
+// TODO WATT-003 Verify pinned searches and a full example install with the merged editor and source tool.
 test("WATT catalog commands share public bytes and install atomically on just one owner's disk", async () => {
   const cmd = (raw, revision = 0, options = {}, owner = "library-a") =>
     post(

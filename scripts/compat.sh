@@ -48,7 +48,6 @@ validate() {
     wasm-validate --disable-reference-types --disable-simd "$1"
 }
 for file in "$work"/*.wasm; do validate "$file"; done
-# TODO WATT-008 Compare mixed local groups, flat operands inside folded instructions and quoted memory attributes with C0 and C3.
 # Some inputs assemble under a newer proposal but fail profile validation.
 while IFS= read -r source; do
     printf '%s\n' "$source" > "$work/invalid.wat"
@@ -240,7 +239,7 @@ WATT="$watt" TMPDIR="$work" node scripts/check-suite-query.mjs "$work/query-shel
 WATT="$watt" TMPDIR="$work" node scripts/check-shell-suite.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 cp bootstrap/editor.watt "$work/"
-# TODO WATT-001 Reconcile the editor CR fix with request routing and run the CR transcript on both hosts.
+# TODO WATT-001 Reconcile the editor CR fix with request routing and verify original UTF-16 positions on both hosts.
 guest c3 build editor.watt -o query-editor.wasm
 WATT="$watt" TMPDIR="$work" node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
 TMPDIR="$work" node scripts/check-hover-positions.mjs "$watt"

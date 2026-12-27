@@ -350,7 +350,6 @@ fn pipeline(root: &Form<'_>, node: &Form<'_>, name: &str, fuse: bool) -> Result<
     Ok(out)
 }
 
-// TODO WATT-044 Evaluate named scalar literals against existing WATT features and require unchanged constant instructions.
 pub fn lower(src: &str, fuse: bool) -> Result<Expansion> {
     lower_input(src.into(), fuse)
 }

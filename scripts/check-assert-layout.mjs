@@ -14,7 +14,6 @@ const entry = `(module
   (import-source "leaf.watt" "position" (func $position (result i32)))
   (func (export "probe") (result i32) (call $position)))
 `
-// TODO WATT-046 Check whether current layout assertions cover field widths and expected versus actual diagnostics.
 const guard = "(assert (i32.eq (offsetof $Coast $bores) (i32.const 472)))"
 const valid = `(module
   (record $Coast (size 512) (field $bores i64 offset=472))

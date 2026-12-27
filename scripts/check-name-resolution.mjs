@@ -165,7 +165,7 @@ function exerciseMixed() {
   }
 }
 
-// TODO WATT-013 Measure early and late case positions and remove any remaining repeated prefix scans.
+// Late case location costs remain unmeasured. See BACKLOG.md WATT-013.
 function exerciseLocations() {
   const tests = Array.from({ length: 47 }, (_, i) => `(test (args ${i}) (expect ${i}))`)
   const block = tests.join("\n")
@@ -372,7 +372,6 @@ function exerciseCaseGrant(limit) {
 }
 
 // $consume pops the last argument first, but positions use source order.
-// TODO WATT-012 Report both nominal type origins and the expected and actual names on incompatible source imports.
 function exerciseDistinctArguments() {
   const file = "axis.watt"
   const out = "axis.wasm"

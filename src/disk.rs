@@ -714,7 +714,7 @@ impl Disk {
     }
 }
 
-// TODO(portability) WATT-035 Expose remaining disk administration through scoped virtual mounts without host paths.
+// Disk administration still relies on the host. See BACKLOG.md WATT-035.
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
         [op, source, dest] if op == "migrate" => {

@@ -55,7 +55,6 @@ function prepare() {
   run(["disk", "create", "qa.disk", "watt.wasm", "compiler.wasm", "other.wasm", "entry.watt", "result.wasm"])
 }
 
-// TODO WATT-015 Check every command and compiler budget at the host boundary, including nested private compilers.
 function checkCommands() {
   const defaultCommand = /fuel limit 500000000, set WATT_COMMAND_FUEL/
   run(command, {}, defaultCommand)

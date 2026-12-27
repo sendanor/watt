@@ -109,7 +109,6 @@ fn source_record(workspace: Workspace<'_>, args: &[String]) -> Result<(u8, Vec<u
     Ok((status, bytes))
 }
 
-// TODO WATT-036 Match guest execution arguments, streams and refusals before changing data or consuming a grant.
 fn capability(mount: &mut Mount, args: &[String]) -> Result<u32> {
     let disk = &mut mount.disk;
     match (args[0].as_str(), &args[1..]) {
@@ -546,7 +545,6 @@ fn rooted_source(mount: &Mount, file: &str, root: &str) -> Result<(String, Strin
 
 // WATT owns the field grammar, revision checks and diff. Stage only
 // the requested file after a successful check on an isolated overlay.
-// TODO WATT-024 Match native field previews and reject stale, overlapping and out-of-scope writes atomically.
 fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
     use std::io::Write;
     // Keep compiler and field engine on the trusted parent. Resolve both
@@ -641,7 +639,6 @@ fn patch(mount: &mut Mount, args: &[String]) -> Result<u32> {
 
 // Only the selected file reaches the expander. Validate the returned text
 // in a disposable compiler snapshot before releasing either output format.
-// TODO WATT-022 Compare nested macro and pipeline maps and preserve trap sites through both expansion modes.
 fn expand(mount: &Mount, verb: &str, file: &str, root: &str, format: &str) -> Result<u32> {
     use std::io::Write;
     let path = resolve(&mount.disk, &mount.cwd, file)?;

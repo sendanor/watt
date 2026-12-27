@@ -268,7 +268,6 @@ impl Options {
     }
 }
 
-// TODO WATT-031 Compare guest test reports by stable identity without hiding implementation generator changes.
 fn merge_rule(
     rules: &mut Rules,
     name: String,

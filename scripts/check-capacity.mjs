@@ -16,7 +16,7 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
     process.kill(process.pid, signal)
   })
 }
-// TODO WATT-017 Test both sides of smaller and larger source and token arenas for safe layout and precise limits.
+// The configured arena checks remain open. See BACKLOG.md WATT-017.
 const byteLimit = 983039
 // Three slots at the end of the 2 MiB token arena are reserved. Each
 // parenthesis (including a closing sentinel) and each atom takes one slot.
@@ -35,7 +35,6 @@ function source(n) {
   return "(module (distinct $T i32) (func $fill " + "nop ".repeat(n) + "))\n"
 }
 
-// TODO WATT-014 Report the exhausted arena, measured demand, units, limit and original location for each remaining capacity failure.
 function checkDiagnostic(label, message, unit, required, limit) {
   // The last two tokens are closing parentheses. A larger overrun
   // reaches the next nop instead of the second close.

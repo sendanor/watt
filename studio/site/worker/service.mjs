@@ -78,7 +78,6 @@ const message = (e) =>
 
 const capped = () => json({ error: "Request limit reached. Try again later." }, 429);
 const compute = (name) => ["build", "check", "run", "test", "repl", "review", "query"].includes(name);
-// TODO WATT-037 Check owner and permission isolation for terminal and MCP requests over the same virtual mounts.
 async function mcp(body, env, owner, modules, writable) {
   const { id, method, params } = body;
   const respond = (result) => json({ jsonrpc: "2.0", id, result });

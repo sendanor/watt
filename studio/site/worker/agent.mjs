@@ -26,7 +26,7 @@ function excerpt(modules, input, question, lines) {
   }
 }
 
-// TODO(portability) WATT-039 Check field edits, proof evidence and comparable workloads before allowing an approved draft write.
+// Preview evidence and edit checks remain incomplete. See BACKLOG.md WATT-039.
 // Keep network permission on the host and refuse writes from model output.
 export async function author(db, owner, body, modules, send, model, reserve) {
   const disk = await snapshot(db, owner, []);

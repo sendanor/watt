@@ -238,7 +238,6 @@ impl<'a> Tree<'a> {
         Self::format_tokens(self.text, &self.tokens)
     }
 
-    // TODO WATT-019 Make both guest formatters match native previews, checks and atomic writes on all shared inputs.
     fn format_tokens(text: &str, tokens: &[Token]) -> String {
         // Only change trivia between tokens. Preserve comment bodies,
         // string escapes, flat instructions, line endings and blank lines.
@@ -335,7 +334,6 @@ impl<'a> Tree<'a> {
             .filter_map(|top| Some((top, top.declared_function()?)))
     }
 
-    // TODO WATT-021 Compare selectors, symbol filters and original field identities on saved and draft sources.
     fn analyze(&self, file: &str) -> Result<Snapshot> {
         let src = self.text;
         let mut view = Snapshot {
@@ -873,7 +871,7 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
     Ok(status)
 }
 
-// TODO(portability) WATT-011 Match semantic error locations in linked libraries across hosts and retain the original entry import.
+// Linked error and parameter hint parity remain incomplete. See BACKLOG.md WATT-011 and WATT-023.
 pub fn cli(command: &str, mut args: Vec<String>) -> Result<u8> {
     if command == "lint" && args.first().is_some_and(|arg| arg == "--batch") {
         let separator = args

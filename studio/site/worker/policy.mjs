@@ -7,7 +7,6 @@ function allowance(env, key, fallback, maximum) {
   return value;
 }
 
-// TODO WATT-016 Classify limits by owner and test the boundary of each configurable allowance.
 export function hostPolicy(modules, env) {
   const caseLimit = allowance(env, "WATT_TEST_CASES", 1024, 0xffffffff);
   const explainLimit = allowance(env, "WATT_EXPLAIN_BYTES", 8192, 0xffffffff);
