@@ -847,14 +847,22 @@ fn parse_module(
         }
     }
     let wat = String::from_utf8(wat)?;
+    let wat_error = |error: wast::Error, restore_text| {
+        let at = source.floor_char_boundary(error.span().offset().min(source.len()));
+        let original = display(&positions.span(at, 0)).start;
+        let error = render_wast_error(error, source, restore_text);
+        if at == original {
+            return anyhow::Error::new(error).context("invalid or unsupported WAT");
+        }
+        // wast displays its own span, but the editor still needs the expanded
+        // offset to recover the caller and the related macro definition.
+        let mapped = wast::Error::new(wast::token::Span::from_offset(original), error.message());
+        anyhow::Error::new(mapped).context(expand::Located(at, "invalid or unsupported WAT".into()))
+    };
     if !assertion_sites.is_empty() {
-        check_assertion_sites(&wat, &assertion_sites)
-            .map_err(|error| render_wast_error(error, source, true))
-            .context("invalid or unsupported WAT")?;
+        check_assertion_sites(&wat, &assertion_sites).map_err(|error| wat_error(error, true))?;
     }
-    let wasm = encode(&wat)
-        .map_err(|error| render_wast_error(error, source, normalized || !imports.is_empty()))
-        .context("invalid or unsupported WAT")?;
+    let wasm = encode(&wat).map_err(|error| wat_error(error, normalized || !imports.is_empty()))?;
     Ok(Source {
         benchmarks,
         rules,
