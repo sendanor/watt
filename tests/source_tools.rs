@@ -2251,3 +2251,43 @@ fn reject_oversized_fifo(p: &Project, args: &[&str]) {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("source exceeds 4 MiB"));
 }
+
+#[test]
+fn duplicate_exports_point_to_the_second_declaration() {
+    let p = Project::new("duplicate-export-location");
+    // All export kinds share a namespace. A second spelling of the same
+    // decoded name conflicts even when it points back to the same function.
+    for (first, prefix, suffix) in [
+        (r#"(func $f (export "hé"))"#, "", " (func $f))"),
+        (
+            r#"(func $f) (func $g) (export "hé" (func 0))"#,
+            "",
+            " (func $g))",
+        ),
+        (r#"(func $f (export "hé"))"#, "(memory ", ") 1)"),
+        (r#"(export "hé" (func 0))"#, "(func $f ", "))"),
+    ] {
+        let before = format!("(module\r\n  {first}\r\n  (; π 🧭 ;) {prefix}");
+        let at = before.len();
+        let column = before.rsplit_once('\n').unwrap().1.chars().count() + 1;
+        let source =
+            format!("{before}(export \"h\\c3\\a9\"{suffix}\r\n  (func (export \"tail\")))");
+        p.put("exports.wat", &source);
+        let view = parse(&p.cli(&["query", "exports.wat"], 0));
+        let diagnostic = &view["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "INVALID_SOURCE", "{source}");
+        assert!(diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate export name"));
+        assert_eq!(
+            diagnostic["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":column}),
+            "{source}"
+        );
+        let distinct = source.replace(r#"h\c3\a9"#, r#"h\c3\a8"#);
+        p.put("exports.wat", &distinct);
+        let view = parse(&p.cli(&["query", "exports.wat"], 0));
+        assert_eq!(view["diagnostics"], json!([]), "{distinct}");
+    }
+}
