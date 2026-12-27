@@ -20,6 +20,7 @@ pub(crate) mod expression;
 pub(crate) mod type_query;
 use cache::load;
 mod loader;
+pub(crate) use loader::Rejection;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -122,17 +123,17 @@ pub(crate) fn entry_point(
     instance
         .get_func(&mut *store, name)
         .with_context(|| {
-            format!(
+            Rejection(format!(
                 "failed to find function export `{}`",
                 crate::output::single_line(name)
-            )
+            ))
         })?
         .typed::<(), i32>(&*store)
         .with_context(|| {
-            format!(
+            Rejection(format!(
                 "failed to convert function `{}` to given type",
                 crate::output::single_line(name)
-            )
+            ))
         })
 }
 
@@ -307,7 +308,7 @@ fn execute_cases(
     if copy.is_some() {
         bindings?;
     } else {
-        bindings.map_err(loader::Rejection::input)?;
+        bindings.map_err(Rejection::input)?;
     }
     let mut results = vec![];
     ensure!(suite.exports().len() > 0, "suite has no tests");
@@ -955,11 +956,17 @@ fn execute_command(
     let status = match start.call(&mut store, ()).map_err(budget_error) {
         Ok(()) => 0,
         Err(error) if error.is::<FuelExhausted>() => return Err(error),
-        Err(error) if error.is::<loader::Rejection>() => bail!("{}", error.root_cause()),
-        Err(error) => match error.downcast_ref::<I32Exit>() {
-            Some(code) => u8::try_from(code.0).context("invalid command exit status")?,
-            None => return Err(error.context("command trapped")),
-        },
+        Err(error) => {
+            // A typed lookup may have a lower-level Wasmtime cause. The
+            // rejection carries the user-facing name and expected operation.
+            if let Some(reason) = error.downcast_ref::<Rejection>() {
+                bail!("{reason}");
+            }
+            match error.downcast_ref::<I32Exit>() {
+                Some(code) => u8::try_from(code.0).context("invalid command exit status")?,
+                None => return Err(error.context("command trapped")),
+            }
+        }
     };
     Ok((status, store.into_data().mount))
 }

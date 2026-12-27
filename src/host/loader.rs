@@ -397,7 +397,7 @@ fn compile_private(disk: &Disk, args: &[String]) -> Result<Disk> {
 // Ordinary compiler rejection and input errors use this marker. An actual
 // Wasm trap must retain its execution context across the shell boundary.
 #[derive(Debug)]
-pub(super) struct Rejection(String);
+pub(crate) struct Rejection(pub(crate) String);
 
 impl Rejection {
     pub(super) fn input(error: anyhow::Error) -> Self {

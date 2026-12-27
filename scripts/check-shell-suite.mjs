@@ -49,7 +49,10 @@ try {
     ' (func (export "test_read") (result i32) i32.const 1 call $read))')
   write("mismatch.wat", '(module (import "target" "read" (global i32))' +
     ' (func (export "test_read") (result i32) global.get 0))')
-  for (const name of ["bound", "mismatch"]) run(["build", name + ".wat", "-o", name + ".wasm"])
+  write("parameter.wat", '(module (func (export "test_param") (param i32) (result i32) local.get 0))')
+  write("global.wat", '(module (global (export "test_number") i32 (i32.const 1)))')
+  const prebuilt = ["bound", "mismatch", "parameter", "global"]
+  for (const name of prebuilt) run(["build", name + ".wat", "-o", name + ".wasm"])
   write("decl.watt", suite.replace("interface $Gauge", 'interface $"G\\61uge"'))
   write("use.watt", suite.replace("target $Gauge", 'target $"Gauge"'))
   write("wrong.watt", suite.replace("target $Gauge", 'target $"gauge"'))
@@ -64,7 +67,7 @@ try {
   run(["disk", "create", "qa.disk", ...tools, "out.wasm", "wide.watt", "wide.wasm", "decl.watt", "use.watt", "wrong.watt",
     "nul.watt", ...invalidNames.map(([file]) => file)])
   mkdirSync(join(work, "src"))
-  for (const name of ["bound.wasm", "mismatch.wasm"]) run(["disk", "put", "qa.disk", name, name])
+  for (const file of prebuilt.map(name => name + ".wasm")) run(["disk", "put", "qa.disk", file, file])
   for (const file of ["case.watt", "bad.watt", "entry.watt"]) {
     write("src/" + file, read(file))
     run(["disk", "put", "qa.disk", "src/" + file, file])
@@ -137,6 +140,8 @@ try {
   for (const [command, reason] of [
     ["test bound.wasm --target wide.wasm", /missing binding target\.read/],
     ["test --disk /home mismatch.wasm --target out.wasm", /incompatible binding target\.read/],
+    ["test global.wasm --target out.wasm", /failed to find function export `test_number`/],
+    ["test parameter.wasm --target out.wasm", /failed to convert function `test_param` to given type/],
   ]) {
     const error = run([...shell, "--", ...command.split(" ")], 2)
     assert.match(error, reason)

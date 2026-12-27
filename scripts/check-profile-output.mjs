@@ -17,13 +17,18 @@ const read = name => readFileSync(join(workspace, name))
 const write = (name, data) => writeFileSync(join(workspace, name), data)
 const disk = ["disk", "cat", "dev"]
 const shell = ["run", "--shell", "--disk", "dev", "watt.wasm", "--"]
-const profile = (pb, json) => ["profile", "input.wasm", "--no-sampling", "--json",
+const profile = (pb, json, file = "input.wasm") => ["profile", file, "--no-sampling", "--json",
   "--pprof", pb, "--report", json]
 
-function run(args, failure, settings) {
+function invoke(args, settings) {
   const env = { ...host, ...settings }
   const r = spawnSync(cli, args, { cwd: workspace, env, timeout: 60000 })
   if (r.error) throw r.error
+  return r
+}
+
+function run(args, failure, settings) {
+  const r = invoke(args, settings)
   assert.equal(r.status, failure ? 2 : 0, `${args.join(" ")}\n${r.stderr}`)
   if (failure) {
     assert.ok(r.stderr.toString().includes(failure), r.stderr.toString())
@@ -102,6 +107,35 @@ try {
     assert.ok(text.startsWith("toimi\\nPASS forged (1)\\nend results=[37] "), text)
     assert.doesNotMatch(text, /\nPASS /)
   }
+  // A non-callable export and a disallowed start function fail before
+  // execution. Neither may publish partial counters or a shell backtrace.
+  write("entries.wat", `(module
+    (global (export "value") i32 (i32.const 5))
+    (func (export "arg") (param i32) (result i32) local.get 0)
+    (func (export "fail") (result i32) unreachable))`)
+  write("startup.wat", '(module (func $init unreachable) (start $init) (func (export "main") (result i32) i32.const 5))')
+  for (const base of ["entries", "startup"]) {
+    run(["build", base + ".wat", "-o", base + ".wasm"])
+    run(["disk", "put", "dev", base + ".wasm", base + ".wasm"])
+  }
+  const snapshot = read("dev")
+  for (const [file, entry, reason] of [
+    ["entries.wasm", "absent", "failed to find function export `absent`"],
+    ["entries.wasm", "value", "failed to find function export `value`"],
+    ["entries.wasm", "arg", "failed to convert function `arg` to given type"],
+    ["startup.wasm", "main", "profile disallows start functions"],
+  ]) {
+    const args = [...profile("prior.pb", "prior.json", file), "--invoke", entry]
+    for (const prefix of [[], shell]) run([...prefix, ...args], reason)
+    assert.deepEqual(read("dev"), snapshot)
+    assert.deepEqual(read("prior.pb"), pb)
+    assert.deepEqual(read("prior.json"), json)
+  }
+  const trap = invoke([...shell, ...profile("prior.pb", "prior.json", "entries.wasm"), "--invoke", "fail"])
+  assert.equal(trap.status, 2)
+  assert.equal(trap.stdout.length, 0)
+  assert.match(trap.stderr.toString(), /command trapped[\s\S]*unreachable/)
+  assert.deepEqual(read("dev"), snapshot)
   console.log("Rejected profiles preserve both outputs and publish no success stream.")
 } finally {
   rmSync(workspace, { recursive: true, force: true })

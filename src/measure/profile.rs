@@ -404,7 +404,7 @@ pub(crate) fn profile_guest(
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
         ensure!(
             !matches!(payload?, wasmparser::Payload::StartSection { .. }),
-            "profile disallows start functions"
+            host::Rejection("profile disallows start functions".into())
         );
     }
     let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
