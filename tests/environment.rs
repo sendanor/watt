@@ -2908,6 +2908,29 @@ fn profiles_attribute_generated_instructions_to_their_source() {
 }
 
 #[test]
+fn indexed_revision_checks_include_earlier_writes_in_the_same_session() {
+    let p = Project::new("indexed-staged-pin");
+    p.cli(&["disk", "create", "--indexed", "dev"], 0);
+    command(&p, "shell", include_str!("../bootstrap/shell.watt"));
+    command(&p, "tools", include_str!("../bootstrap/tools.watt"));
+    put(&p, "src.watt", "(module)");
+    let revision = || {
+        let report = p.cli(&["disk", "snapshot", "dev", "--paths"], 0);
+        let snapshot: serde_json::Value = serde_json::from_str(&report).unwrap();
+        snapshot["revision"].as_str().unwrap().to_owned()
+    };
+    let prior = p.read("dev");
+    let saved = revision();
+    let publish = format!("disk put final.watt src.watt --revision {saved}\n");
+    let error = script(&p, &format!("cp src.watt draft.watt\n{publish}"), 2);
+    assert!(error.contains("stale or invalid disk revision"), "{error}");
+    assert_eq!(p.read("dev"), prior);
+    script(&p, &publish, 0);
+    assert_ne!(saved, revision());
+    assert_eq!(p.cli(&["disk", "cat", "dev", "final.watt"], 0), "(module)");
+}
+
+#[test]
 fn shared_disk_put_rechecks_the_revision_and_discards_previews() {
     for directory in [false, true] {
         let p = workspace("disk-put", directory);
@@ -4377,6 +4400,55 @@ fn checked_query_rejects_an_invalid_explicit_root_before_reporting() {
         assert!(error.contains("source outside requested root"), "{error}");
         assert!(!error.contains("outside_symbol"));
     }
+    assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn failed_external_and_layout_requests_leave_the_workspace_usable() {
+    use serde_json::json;
+
+    let p = workspace("editor-record-limit", false);
+    let text = "(module (record $Cell (field $value i32)))";
+    put(&p, "a.watt", text);
+    let before = p.read("dev");
+    let absent = ["doc", "a.watt", "--external", "absent/stub.watt", "--json"];
+    let error = shell(&p, &absent, 2);
+    assert!(error.contains("directory not found"), "{error}");
+
+    // Both names fit the shell. Only the first fits the separate compiler
+    // request, including the four NUL terminators in its 3584-byte argv.
+    let used = b"compiler.wasm\0record-layout\0input.watt\0\0".len();
+    let fits = "x".repeat(3584 - used);
+    let too_long = format!("{fits}x");
+    let query = |name| shell(&p, &["query", "a.watt", "--type", name], 2);
+    let unknown = query(&fits);
+    assert!(unknown.contains("unknown record"), "{unknown}");
+    let overflow = query(&too_long);
+    assert!(overflow.contains("record layout failed"), "{overflow}");
+
+    let document = json!({"uri":"untitled:a.watt","version":1,"text":text});
+    let select = |id, name: &str| {
+        json!({"jsonrpc":"2.0","id":id,"method":"watt/query",
+            "params":{"textDocument":{"uri":"untitled:a.watt"},"select":format!("(type \"{name}\")")}})
+    };
+    let requests = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":document}}),
+        select(1, &too_long),
+        select(2, "Cell"),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let input = requests
+        .iter()
+        .map(|request| {
+            let body = request.to_string();
+            format!("Content-Length: {}\r\n\r\n{body}", body.len())
+        })
+        .collect::<String>();
+    let wire = session(&p, &["lsp"], &input, 0);
+    assert_eq!(wire.matches("record layout failed").count(), 1, "{wire}");
+    assert!(wire.contains(r#""offset":0"#), "{wire}");
     assert_eq!(p.read("dev"), before);
 }
 

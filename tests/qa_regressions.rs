@@ -3,6 +3,20 @@ use common::Project;
 use std::fs;
 
 #[test]
+fn contract_parameter_names_must_not_decode_to_an_empty_string() {
+    let p = Project::new("empty-contract-name");
+    let source = r#"(module (func (export "f") (param $"x" i32) (effects)))"#;
+    p.put("input.watt", source);
+    let args = ["build", "input.watt", "-o", "out.wasm", "--no-cache"];
+    p.cli(&args, 0);
+    let prior = p.read("out.wasm");
+    p.put("input.watt", &source.replace(r#"$"x""#, r#"$"""#));
+    let error = p.cli(&args, 2);
+    assert!(error.contains("invalid contract parameter"), "{error}");
+    assert_eq!(p.read("out.wasm"), prior);
+}
+
+#[test]
 fn module_assertions_keep_their_source_sites_and_emit_no_instructions() {
     let p = Project::new("module-assert-sites");
     let build = ["build", "guard.watt", "--no-cache", "-o", "guard.wasm"];

@@ -6,6 +6,23 @@ use std::fs;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
+#[test]
+fn disk_put_rejects_an_unreadable_socket_without_replacing_the_file() {
+    let p = Project::new("disk-socket");
+    p.put("input", "keep");
+    p.cli(&["disk", "create", "work.disk", "input"], 0);
+    let original = p.read("work.disk");
+    // A socket has a size, but opening it as an ordinary file fails.
+    let cwd = std::env::current_dir().unwrap();
+    let dir = p.0.strip_prefix(cwd).unwrap_or(&p.0);
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+    let error = p.cli(&["disk", "put", "work.disk", "input", "s"], 2);
+    assert!(error.contains("open s"), "{error}");
+    assert_eq!(p.read("work.disk"), original);
+    assert_eq!(p.cli(&["disk", "cat", "work.disk", "input"], 0), "keep");
+}
+
 #[test]
 fn canonical_images_and_workspace_paths() {
     let p = Project::new("paths");
