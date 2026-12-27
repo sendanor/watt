@@ -201,6 +201,47 @@ fn standalone_benchmark_root_must_be_a_directory() {
 }
 
 #[test]
+fn benchmark_interfaces_cannot_silently_discard_contracts() {
+    let p = project("benchmark-signatures");
+    let check = ["check", "suite.watt"];
+    let emit = ["bench", "suite.watt", "--emit-wasm", "-o", "out.wasm"];
+    let with_suite = [
+        "bench",
+        "square.watt",
+        "--suite",
+        "suite.watt",
+        "--emit-wasm",
+        "-o",
+        "out.wasm",
+    ];
+    p.cli(&check, 0);
+    p.cli(&emit, 0);
+    let harness = p.read("out.wasm");
+    p.cli(&with_suite, 0);
+    assert_eq!(p.read("out.wasm"), harness);
+
+    // Even a well-formed promise cannot be enforced by this harness.
+    // In particular, a false precondition must not become an ordinary run.
+    for clause in [
+        "(effects)",
+        "(requires (i32.const 0))",
+        "(effects missing.permission)",
+        "(requires)",
+        "(ensures (i32.const 5) (i32.const 6))",
+        "(property $wrong)",
+    ] {
+        let suite = SUITE.replacen("(result i32)", &format!("(result i32) {clause}"), 1);
+        p.put("suite.watt", &suite);
+        p.cli(&check, 2);
+        p.put("out.wasm", "previous");
+        for args in [&emit[..], &with_suite[..]] {
+            p.cli(args, 2);
+            assert_eq!(p.read("out.wasm"), b"previous", "{clause}");
+        }
+    }
+}
+
+#[test]
 fn benchmark_root_confines_source_suites() {
     let p = Project::new("bench-source-root");
     p.put("src/square.watt", SQUARE);
