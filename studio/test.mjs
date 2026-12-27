@@ -1715,10 +1715,13 @@ test("previously pinned tools retain only the original two compiler grants", () 
   const plan = (raw) => dispatch(modules, profile, ["watt.wasm"], raw + "\n");
   assert.equal(plan("test a.watt a.wasm b.wasm r.json").calls.length, 3);
   assert.equal(plan("test a.watt").calls.length, 3);
+  // Before inspect2 handled external text, this scratch launch still
+  // used build (4240). Current validation uses check (4310).
   const legacyDoc = shell.replace(
     "(if (i32.or (i32.and (local.get $doc) (i32.ne (i32.and (local.get $format) (i32.const 16)) (i32.const 0)))",
     "(if (i32.or (i32.const 0)",
-  );
+  ).replace("(call $compile_arguments (i32.const 4310) (local.get $file)",
+    "(call $compile_arguments (i32.const 4240) (local.get $file)");
   assert.notEqual(legacyDoc, shell);
   const doc = "doc --root src src/entry.watt --external docs/stub.watt --format tasks";
   profile.shell = asTool(legacyDoc);
