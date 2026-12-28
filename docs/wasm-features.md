@@ -93,7 +93,8 @@ These selected cases isolate gaps. They do not measure general conformance.
 The native validator disables SIMD and reference types at this revision.
 The linker discards custom sections. The local program limiter accepts 128
 pages and denies 129 and 160. Its 8 MiB limit differs from the Studio tool
-limit and the native 16 MiB default. A one-page memory64 probe demonstrates
+limit and the native 16 MiB default at `960459f`. The current native
+host [makes the two size limits optional](resource-boundaries.md). A one-page memory64 probe demonstrates
 address width only. The atomic probe uses one thread.
 
 ## Stable SIMD implementation
