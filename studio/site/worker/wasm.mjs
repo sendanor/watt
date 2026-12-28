@@ -5,6 +5,13 @@ const utf8 = new TextEncoder();
 const fileBytes = input => input instanceof Uint8Array ? input : utf8.encode(input);
 const decode = (bytes) => new TextDecoder().decode(bytes);
 
+// A profile operand is one complete WAT literal. Neither the bundled
+// shell nor a pin may drop a leading U+FEFF or replace malformed UTF-8.
+const profileWord = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function launchWord(mode, words, bytes) {
+  return mode === 3 && words[0] === "profile2" ? profileWord.decode(bytes) : decode(bytes);
+}
+
 export function executeWasi(module, args, files, prompt, generate, host = {}) {
   const argv = args.map((s) => utf8.encode(s + "\0"));
   const handles = new Map([[0, { bytes: fileBytes(prompt), offset: 0 }]]);
@@ -103,7 +110,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
         const args = [];
         for (let i = 0; i < count; i++) {
           const start = get(table + i * 4);
-          args.push(decode(memory.subarray(start, memory.indexOf(0, start))));
+          args.push(launchWord(mode, args, memory.subarray(start, memory.indexOf(0, start))));
         }
         host.launch(mode, args);
         return 0;
@@ -278,7 +285,7 @@ function runCandidate(runtime, code, args, files, outputs, role, stdin, names, c
     const argv = [];
     for (let j = 0; j < count; j++) {
       const end = data.indexOf(0, i);
-      argv.push(decode(data.subarray(i, end)));
+      argv.push(launchWord(mode, argv, data.subarray(i, end)));
       i = end + 1;
     }
     calls.push([mode, argv]);
