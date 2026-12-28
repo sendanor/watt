@@ -1,4 +1,5 @@
 // WATT=... node scripts/check-simd.mjs c1.wasm c3.wasm
+// Use --profile-only in place of C1 for the short C0/C3 profile check.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -213,12 +214,14 @@ const invalid = [
 ].map(code => `(module (memory 1) (func ${code}))`)
 
 const cli = resolve(process.env.WATT || "target/debug/watt")
-assert.equal(process.argv.length, 4, "Supply the C1 and C3 compilers")
-const compilers = new Map([
-  ["C0", null],
-  ["C1", new WebAssembly.Module(readFileSync(process.argv[2]))],
-  ["C3", new WebAssembly.Module(readFileSync(process.argv[3]))],
-])
+assert.equal(process.argv.length, 4, "Supply C1 and C3 or --profile-only and C3")
+const profileOnly = process.argv[2] === "--profile-only"
+const compilers = new Map([["C0", null]])
+if (!profileOnly) compilers.set("C1", new WebAssembly.Module(readFileSync(process.argv[2])))
+compilers.set("C3", new WebAssembly.Module(readFileSync(process.argv[3])))
+const env = { ...defaultHostEnv }
+delete env.WATT_BUILD_CACHE_DIR
+delete env.WATT_TEST_CACHE_DIR
 const dir = mkdtempSync(join(tmpdir(), "watt-simd-"))
 const output = join(dir, "out.wasm")
 
@@ -251,7 +254,7 @@ function build(stage, file, status = 0) {
     }
     diagnostic = readFileSync(log, "utf8")
   } else {
-    const run = spawnSync(cli, args, { cwd: dir, env: defaultHostEnv, timeout: 60000 })
+    const run = spawnSync(cli, args, { cwd: dir, env, timeout: 60000 })
     if (run.error) throw run.error
     actual = run.status
     diagnostic = run.stderr.toString()
@@ -262,7 +265,39 @@ function build(stage, file, status = 0) {
   return readFileSync(output)
 }
 
-try {
+// A disabled validator must reject the same vector bytes the default one
+// accepts. The scalar module catches a misspelled or unsupported flag.
+function checkProfile() {
+  const lane = n => `(module (func (export "main") (result i32)
+    (i32x4.extract_lane ${n} (v128.const i32x4 1 2 3 42))))`
+  const scalar = '(module (func (export "main") (result i32) i32.const 42))'
+  function run(tool, args, status = 0) {
+    const result = spawnSync(tool, args, { cwd: dir, env, timeout: 30000 })
+    if (result.error) throw result.error
+    assert.equal(result.status, status, [tool, ...args].join(" ") + "\n" + result.stderr)
+    if (status) assert.ok(result.stderr.length)
+    return result.stdout.toString()
+  }
+  for (const [file, text] of [["scalar.wat", scalar], ["lane.wat", lane(3)]]) {
+    const ref = reference(file, text)
+    for (const stage of ["WABT", ...compilers.keys()]) {
+      const bytes = stage === "WABT" ? ref : build(stage, file)
+      const binary = stage === "WABT" ? "ref.wasm" : "out.wasm"
+      run("wasm-validate", [binary])
+      run("wasm-validate", ["--disable-simd", binary], text === scalar ? 0 : 1)
+      assert.equal(instance(bytes).main(), 42, stage + " " + file)
+      assert.equal(run(cli, ["run", binary]), "42\n", stage + " " + file)
+      if (text !== scalar && stage !== "WABT") {
+        writeFileSync(join(dir, "bad.wat"), lane(4))
+        assert.deepEqual(build(stage, "bad.wat", 2), bytes, stage)
+      }
+    }
+  }
+  reference("bad.wat", lane(4), 1)
+  console.log("PASS SIMD validation with and without vectors, lane bounds and scalar execution")
+}
+
+function checkMatrix() {
   for (const [file, text] of [["flat.wat", matrix(false)], ["folded.wat", matrix(true)]]) {
     const expected = observe(reference(file, text))
     for (const stage of compilers.keys()) {
@@ -298,6 +333,11 @@ try {
     assert.deepEqual(build(stage, "linked.watt", 2), good)
   }
   console.log(`PASS ${probes.length} stable SIMD operations, flat and folded, vector types, imports, source links and ${invalid.length} rejections`)
+}
+
+try {
+  checkProfile()
+  if (!profileOnly) checkMatrix()
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
