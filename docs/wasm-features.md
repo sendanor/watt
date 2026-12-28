@@ -1,6 +1,8 @@
 # WebAssembly feature acceptance
 
 Read the [shared profile](../bootstrap/compatibility.md) for what works today.
+The [standard WAT matrix](wat-conformance.md) separates text compilation,
+binary validation, runtime results and tooling gaps for each feature.
 The [plan](../PLAN.md) orders accepted work. WATT-057 covers the low-level
 [WebAssembly text instructions](https://webassembly.github.io/spec/core/text/instructions.html)
 for fixed-width SIMD only. Keep the existing scalar ABI for command invocations
