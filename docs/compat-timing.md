@@ -16,7 +16,7 @@ WATT_COMPAT_REUSE=1 scripts/compat.sh
 The switches are independent. Unset `WATT_COMPAT_REUSE` to measure the original
 fresh setup. Do not repeat an expensive acceptance gate solely to time it.
 The timing file is created exclusively, never overwritten or appended across
-runs. Each row records the original argument vector, working directory, phase,
+runs. Each timing row records the original argument vector, working directory, phase,
 exit status or signal, monotonic wall time, child user/system CPU and peak RSS.
 The Node rows include the scripts' child work, not separate nested timings; RSS
 is a peak for the waited child/descendants, not a simultaneous process-tree sum.
@@ -31,7 +31,15 @@ builds it compares and seals C2/C3 and the C1 digest. The main WABT validation
 still runs. Only then may it build one **C0** shell and share exact verified
 bytes with the two boundary suites. Each receives fresh copies in its own
 scratch directory and creates its own disk. The shared input is independently
-checked again after both suites. An ambient grant override, an enabled build
+checked again after both suites. When timing is also enabled, that successful
+`--verify` appends one `compat-bootstrap-verified` digest record to the same
+private sidecar **outside** the disposable scratch. It records exact C0,
+compiler/shell sources, C1/C2/C3 and C0-shell hashes and equality/settings checks,
+not environment values or raw compiler output. Standalone/default runs and
+failed fixture verification produce no such record. A missing, unsafe or
+incomplete evidence append cannot establish accepted reuse; check that the
+record is present before evaluating timing. It is an input-identity proof,
+not a verdict for the entire compatibility gate. An ambient grant override, an enabled build
 or test cache, an unavailable owned lock or unfamiliar source imports selects
 the original setup. An artifact or identity mismatch cannot be accepted as a
 reuse hit. The `check-resource-settings.mjs` setup and every resource/negative

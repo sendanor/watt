@@ -2,12 +2,13 @@
 // real compiler, guest invocation, or persisted compatibility data is used.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
-import { copyBootstrap, pinBootstrap, publishBootstrap, sealBootstrap } from "../scripts/compat-bootstrap.mjs"
+import { copyBootstrap, pinBootstrap, publishBootstrap, sealBootstrap, verifyAndRetainBootstrap } from "../scripts/compat-bootstrap.mjs"
 
 const emptyWasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0])
 const fixedWasm = Buffer.concat([emptyWasm, Buffer.from([0, 3, 1, 120, 0])])
@@ -95,6 +96,54 @@ function inside(root, work, watt, scenario) {
   assert(copyBootstrap(root, watt, second))
   assert.deepEqual(readFileSync(join(second, "compiler.wasm")), fixedWasm)
   assert.deepEqual(readFileSync(join(second, "watt.wasm")), emptyWasm)
+  if (scenario.startsWith("evidence-")) {
+    const path = join(root, "timing.jsonl")
+    const original = '{"phase":"probe","status":0}\n'
+    writeFileSync(path, original, { mode: 0o600, flag: "wx" })
+    process.env.WATT_COMPAT_TIMING_FILE = path
+    if (scenario === "evidence-tampered") {
+      writeFileSync(join(shared, "watt.wasm"), fixedWasm)
+      assert.throws(() => verifyAndRetainBootstrap(root, watt, shared), /fixture changed/)
+      assert.equal(readFileSync(path, "utf8"), original)
+      return
+    }
+    if (scenario === "evidence-unsafe") {
+      chmodSync(path, 0o644)
+      assert.equal(verifyAndRetainBootstrap(root, watt, shared), false)
+      chmodSync(path, 0o600)
+      const link = join(root, "link.jsonl")
+      symlinkSync(path, link)
+      assert.equal(verifyAndRetainBootstrap(root, watt, shared, link), false)
+      const missing = join(root, "missing.jsonl")
+      assert.equal(verifyAndRetainBootstrap(root, watt, shared, missing), false)
+      assert(!existsSync(missing))
+      assert.equal(readFileSync(path, "utf8"), original)
+      const inScratch = join(work, "in-scratch.jsonl")
+      writeFileSync(inScratch, "", { mode: 0o600 })
+      assert.equal(verifyAndRetainBootstrap(root, watt, shared, inScratch), false)
+      assert.equal(readFileSync(inScratch, "utf8"), "")
+      return
+    }
+    if (scenario === "evidence-disabled") {
+      delete process.env.WATT_COMPAT_TIMING_FILE
+      assert.equal(verifyAndRetainBootstrap(root, watt, shared), false)
+      assert.equal(readFileSync(path, "utf8"), original)
+      return
+    }
+    assert.equal(scenario, "evidence-persist")
+    assert(verifyAndRetainBootstrap(root, watt, shared))
+    const digest = bytes => createHash("sha256").update(bytes).digest("hex")
+    const expected = { kind: "compat-bootstrap-verified", version: 1,
+      c0: digest(readFileSync(watt)), compilerSource: digest(readFileSync(join(root, "bootstrap/compiler.watt"))),
+      shellSource: digest(readFileSync(join(root, "bootstrap/shell.watt"))),
+      c1: digest(emptyWasm), c2: digest(fixedWasm), c3: digest(fixedWasm),
+      c0Shell: digest(emptyWasm), fixedPointEqual: true, settingsMatched: true }
+    // The real compat EXIT trap removes the scratch containing the manifest.
+    rmSync(work, { recursive: true, force: true })
+    const rows = readFileSync(path, "utf8").trimEnd().split("\n").map(line => JSON.parse(line))
+    assert.deepEqual(rows, [JSON.parse(original), expected])
+    return
+  }
   delete process.env.WATT_COMPAT_BOOTSTRAP
   assert.equal(copyBootstrap(root, watt, second), false)
 }
@@ -102,7 +151,7 @@ function inside(root, work, watt, scenario) {
 if (process.argv[2] === "--inside") {
   inside(...process.argv.slice(3))
 } else {
-  for (const scenario of ["reuse", "host", "source", "mismatch", "tampered", "late-fixedpoint", "late-grant", "override", "cache", "stale", "imports"]) {
+  for (const scenario of ["reuse", "host", "source", "mismatch", "tampered", "late-fixedpoint", "late-grant", "override", "cache", "stale", "imports", "evidence-persist", "evidence-tampered", "evidence-unsafe", "evidence-disabled"]) {
     test(`compatibility bootstrap ${scenario}`, t => {
       const root = mkdtempSync(join(tmpdir(), "watt-compat-fixture-"))
       t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -111,6 +160,7 @@ if (process.argv[2] === "--inside") {
       prepare(root, work, watt)
       const env = { ...process.env, TMPDIR: work, WATT_COMPAT_REUSE: "1" }
       delete env.WATT_COMPAT_BOOTSTRAP
+      delete env.WATT_COMPAT_TIMING_FILE
       delete env.WATT_BUILD_CACHE_DIR
       delete env.WATT_TEST_CACHE_DIR
       delete env.WATT_COMPILER_FUEL

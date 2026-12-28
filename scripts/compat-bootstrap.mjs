@@ -3,8 +3,9 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
+  realpathSync, writeFileSync, writeSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { defaultHostEnv } from "./default-host-env.mjs"
 
@@ -139,6 +140,42 @@ function verifyBootstrap(root, watt, shared) {
   return { ...evidence, work }
 }
 
+// Only the final --verify command may retain this proof of fixture identity.
+// A failed verification throws before the telemetry file is touched. A missing
+// or unwritable optional sidecar is incomplete evidence, not a gate verdict.
+export function verifyAndRetainBootstrap(root, watt, shared, path = process.env.WATT_COMPAT_TIMING_FILE) {
+  const { manifest, work } = verifyBootstrap(root, watt, shared)
+  if (!path || !isAbsolute(path)) return false
+  let fd
+  try {
+    // Do not create a new destination or retain evidence in disposable scratch.
+    // The timing initializer has already exclusively created a private file.
+    const location = relative(work, realpathSync(path))
+    if (!location || (location !== ".." && !location.startsWith(".." + sep))) return false
+    if (!lstatSync(path).isFile()) return false
+    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = fstatSync(fd)
+    if (!info.isFile() || (info.mode & 0o077) !== 0 || info.uid !== process.getuid()) return false
+    // No raw settings, environment values, locations or build output. The
+    // actual verification checked all of them where applicable before append.
+    const row = { kind: "compat-bootstrap-verified", version: manifest.version,
+      c0: manifest.input.host, compilerSource: manifest.input.compilerSource,
+      shellSource: manifest.input.shellSource, c1: manifest.c1, c2: manifest.c2,
+      c3: manifest.c3, c0Shell: manifest.c0Shell,
+      fixedPointEqual: manifest.c2 === manifest.c3, settingsMatched: true }
+    const line = Buffer.from(JSON.stringify(row) + "\n")
+    // One append operation: a short write leaves incomplete telemetry, not a
+    // fabricated successful observation. No test stdout or stderr is changed.
+    return writeSync(fd, line) === line.length
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* Optional evidence cannot change the gate result. */ }
+    }
+  }
+}
+
 export function copyBootstrap(root, watt, work) {
   const shared = process.env.WATT_COMPAT_BOOTSTRAP
   if (!shared) return false
@@ -160,7 +197,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else if (process.argv[2] === "--seal") {
     sealBootstrap(root, watt, process.argv[3])
   } else if (process.argv[2] === "--verify") {
-    verifyBootstrap(root, watt, process.argv[3])
+    verifyAndRetainBootstrap(root, watt, process.argv[3])
   } else {
     const shared = publishBootstrap(root, watt, process.argv[2])
     if (shared) console.log(shared)
