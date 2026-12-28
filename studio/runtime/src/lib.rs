@@ -285,15 +285,73 @@ fn instantiate(
 
 // Keep preparation and counter extraction outside the timed interval.
 // The private session is single-use, including on traps and invalid loads.
+mod profile_values;
+
+enum ProfileCalls {
+    Scalar {
+        call: wasmi::TypedFunc<(), i32>,
+        paused: Option<wasmi::TypedResumableCallHostTrap<i32>>,
+        results: Vec<i32>,
+    },
+    Numeric(profile_values::Series),
+}
+
 struct Profile {
-    paused: Option<wasmi::TypedResumableCallHostTrap<i32>>,
     store: Store<wasmi::StoreLimits>,
     instance: wasmi::Instance,
     module: Module,
-    call: wasmi::TypedFunc<(), i32>,
+    calls: ProfileCalls,
     prefix: usize,
-    iterations: u32,
-    results: Vec<i32>,
+    iterations: usize,
+}
+
+impl Profile {
+    fn finished(&self) -> usize {
+        match &self.calls {
+            ProfileCalls::Scalar { results, .. } => results.len(),
+            ProfileCalls::Numeric(series) => series.finished(),
+        }
+    }
+
+    // Only the private tick import can yield a resumable host error. Never
+    // refill fuel across iterations or a pause, or resume a guest trap.
+    fn run(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
+        use wasmi::TypedResumableCall;
+        let trace = self.prefix == 2;
+        if trace {
+            EVENTS.with_borrow_mut(Vec::clear);
+        }
+        let (call, paused, results) = match &mut self.calls {
+            ProfileCalls::Scalar {
+                call,
+                paused,
+                results,
+            } => (call, paused, results),
+            ProfileCalls::Numeric(series) => return series.run(&mut self.store, trace),
+        };
+        // Preserve the typed invocation and integer report for () -> i32.
+        if !trace {
+            for _ in 0..self.iterations {
+                results.push(call.call(&mut self.store, ())?);
+            }
+            return Ok(true);
+        }
+        while results.len() < self.iterations {
+            let step = match paused.take() {
+                Some(pause) => pause.resume(&mut self.store, &[]),
+                None => call.call_resumable(&mut self.store, ()),
+            }?;
+            match step {
+                TypedResumableCall::Finished(value) => results.push(value),
+                TypedResumableCall::HostTrap(pause) => {
+                    *paused = Some(pause);
+                    return Ok(false);
+                }
+                TypedResumableCall::OutOfFuel(_) => return Err("Trace fuel exhausted".into()),
+            }
+        }
+        Ok(true)
+    }
 }
 
 thread_local! {
@@ -326,16 +384,33 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
         let engine = interpreter();
         let module = Module::new(&engine, binary)?;
         let (store, instance, _) = instantiate(&engine, &module, 2_000_000, prefix == 2)?;
-        let call = instance.get_typed_func::<(), i32>(&store, std::str::from_utf8(name)?)?;
+        let name = std::str::from_utf8(name)?;
+        let function = instance
+            .get_func(&store, name)
+            .ok_or("Missing profile export")?;
+        let ty = function.ty(&store);
+        let iterations = iterations as usize;
+        let calls = if ty.params().is_empty() && ty.results() == [wasmi::core::ValType::I32] {
+            ProfileCalls::Scalar {
+                call: function.typed(&store)?,
+                paused: None,
+                results: Vec::with_capacity(iterations),
+            }
+        } else {
+            ProfileCalls::Numeric(profile_values::Series::new(
+                function,
+                &store,
+                Vec::new(),
+                iterations,
+            )?)
+        };
         Ok(Profile {
-            paused: None,
             store,
             instance,
             module,
-            call,
+            calls,
             prefix,
             iterations,
-            results: Vec::with_capacity(iterations as usize),
         })
     });
     match result {
@@ -359,68 +434,43 @@ pub extern "C" fn trace_events() -> *const i32 {
     EVENTS.with_borrow(|events| events.as_ptr())
 }
 
-// The only possible resumable host error is a full event batch. Never
-// replenish fuel on a pause or resume a guest trap.
-fn trace_run(mut session: Profile) -> usize {
-    use wasmi::TypedResumableCall;
-    EVENTS.with_borrow_mut(Vec::clear);
-    while session.results.len() < session.iterations as usize {
-        let result = match session.paused.take() {
-            Some(pause) => pause.resume(&mut session.store, &[]),
-            None => session.call.call_resumable(&mut session.store, ()),
-        };
-        match result {
-            Ok(TypedResumableCall::Finished(value)) => session.results.push(value),
-            Ok(TypedResumableCall::HostTrap(pause)) => {
-                session.paused = Some(pause);
-                PROFILE.set(Some(session));
-                return usize::MAX;
-            }
-            Ok(TypedResumableCall::OutOfFuel(_)) => return profile_error("Trace fuel exhausted"),
-            Err(error) => return profile_error(error),
-        }
-    }
-    PROFILE.set(Some(session));
-    0
-}
-
 #[no_mangle]
 pub extern "C" fn profile_run() -> usize {
     let Some(mut session) = PROFILE.take() else {
         return profile_error("Missing profile");
     };
-    if session.prefix == 2 && session.results.len() < session.iterations as usize {
-        return trace_run(session);
-    }
-    if !session.results.is_empty() {
+    if session.finished() == session.iterations {
         return profile_error("Profile already executed");
     }
-    for _ in 0..session.iterations {
-        match session.call.call(&mut session.store, ()) {
-            Ok(value) => session.results.push(value),
-            Err(error) => return profile_error(error),
+    match session.run() {
+        Ok(done) => {
+            PROFILE.set(Some(session));
+            if done {
+                0
+            } else {
+                usize::MAX
+            }
         }
+        Err(error) => profile_error(error),
     }
-    PROFILE.set(Some(session));
-    0
 }
 
 #[no_mangle]
 pub extern "C" fn profile_finish() -> usize {
     use serde_json::json;
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let session = PROFILE.take().ok_or("Missing profile")?;
+        if session.finished() != session.iterations {
+            return Err("Profile was not executed".into());
+        }
         let Profile {
             store,
             module,
             instance,
-            results,
-            iterations,
+            calls,
             prefix,
             ..
-        } = PROFILE.take().ok_or("Missing profile")?;
-        if results.len() != iterations as usize {
-            return Err("Profile was not executed".into());
-        }
+        } = session;
         let mut counters = std::collections::BTreeMap::new();
         if prefix >= 6 {
             let namespace = format!("__watt{}_", "x".repeat(prefix - 6));
@@ -434,7 +484,12 @@ pub extern "C" fn profile_finish() -> usize {
                 }
             }
         }
-        Ok(json!({"results":results,"counters":counters}))
+        let mut report = match calls {
+            ProfileCalls::Scalar { results, .. } => json!({"results":results}),
+            ProfileCalls::Numeric(series) => series.report(),
+        };
+        report["counters"] = json!(counters);
+        Ok(report)
     })();
     OUTPUT.with_borrow_mut(|out| {
         *out = result

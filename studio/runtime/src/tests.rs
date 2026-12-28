@@ -1074,3 +1074,83 @@ fn stable_simd_runs_but_relaxed_instructions_fail_before_execution() {
         );
     }
 }
+
+#[test]
+fn profiles_numeric_tuples_with_empty_inputs_and_resumable_outputs() {
+    fn start(body: &str, count: u32, prefix: usize) -> usize {
+        let module = wat::parse_str(format!("(module {body})")).unwrap();
+        INPUT.with_borrow_mut(|input| {
+            input.clone_from(&module);
+            input.extend_from_slice(b"read");
+        });
+        profile(module.len(), count, prefix)
+    }
+    fn finish() -> serde_json::Value {
+        assert_ne!(profile_finish(), 0);
+        OUTPUT.with_borrow(|out| serde_json::from_str(out).unwrap())
+    }
+    let body = r#"(func (export "read") (result i32 i64 f32 f64 v128)
+        i32.const -1 i64.const 0x8000000000000001 f32.const -0.0 f64.const -nan:0x8000000000001
+        v128.const i32x4 1 2 -1 0x03020100)"#;
+    assert_eq!(start(body, 2, 0), 0);
+    assert_eq!(profile_run(), 0);
+    let result = finish();
+    let row = serde_json::json!([
+        "0xffffffff",
+        "0x8000000000000001",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "format":"watt.profile.v2", "signature":{"params":[],"results":["i32","i64","f32","f64","v128"]},
+            "args": [], "results":[row, row], "counters":{}
+        })
+    );
+    assert_eq!(start(r#"(func (export "read"))"#, 2, 0), 0);
+    assert_eq!(profile_run(), 0);
+    assert_eq!(finish()["results"], serde_json::json!([[], []]));
+
+    let traced = r#"(import "watt" "tick" (func $t (param i32)))
+        (global $n (mut i64) (i64.const 0))
+        (func (export "read") (result i64 i32)
+            global.get $n i64.const 1 i64.add global.set $n
+            i32.const 5 call $t global.get $n i32.const 42)"#;
+    assert_eq!(start(traced, 100, 2), 0);
+    assert_eq!(profile_run(), usize::MAX);
+    assert_eq!(trace_length(), 64);
+    assert_eq!(profile_run(), 0);
+    assert_eq!(trace_length(), 36);
+    let series = finish();
+    let rows = series["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            *row,
+            serde_json::json!([format!("0x{:016x}", i + 1), "0x0000002a"])
+        );
+    }
+    assert_eq!(start(traced, 64, 2), 0);
+    assert_eq!(profile_run(), usize::MAX);
+    assert_eq!(finish()["error"], "Profile was not executed");
+    assert_ne!(profile_run(), 0);
+
+    for body in [
+        r#"(func (export "read") (param i32) unreachable)"#,
+        r#"(func (export "read") (result funcref) ref.null func)"#,
+        r#"(func (export "other"))"#,
+    ] {
+        assert_ne!(start(body, 1, 0), 0);
+        assert_ne!(profile_run(), 0);
+    }
+    for body in [
+        r#"(func (export "read") (result i64) unreachable)"#,
+        r#"(func (export "read") (result i64) (loop br 0) unreachable)"#,
+    ] {
+        assert_eq!(start(body, 1, 2), 0);
+        assert!(![0, usize::MAX].contains(&profile_run()));
+        assert_ne!(profile_run(), 0);
+    }
+}
