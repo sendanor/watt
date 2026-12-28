@@ -1755,3 +1755,39 @@ fn vector_immediates_do_not_create_profile_sites() {
     compare_counters(&p, &original, &report);
     assert_eq!(p.read("vector.wasm"), original);
 }
+
+#[test]
+fn profile_argument_flags_do_not_consume_options_or_change_bench() {
+    let p = project("profile-arguments");
+    p.put("old.json", "old report");
+    p.put("old.pb", "old profile");
+    let profile = |extra: &[&str]| {
+        let mut args = vec![
+            "profile",
+            "profile.watt",
+            "--report",
+            "old.json",
+            "--pprof",
+            "old.pb",
+        ];
+        args.extend_from_slice(extra);
+        p.cli(&args, 2)
+    };
+    for extra in [
+        &["--arg"][..],
+        &["--arg", ""],
+        &["--arg", "--json"],
+        &["--arg", "--arg", "42"],
+        &["--arg", "-o"],
+    ] {
+        assert!(profile(extra).contains("missing value for --arg"));
+    }
+    assert!(profile(&["--arg", "-1"]).contains("--arg"));
+    assert!(profile(&["--arg", "-1", "--arg", "-1", "--json", "--json"])
+        .contains("duplicate argument --json"));
+    assert!(p
+        .cli(&["bench", "square.watt", "--arg", "42"], 2)
+        .contains("unexpected argument --arg"));
+    assert_eq!(p.read("old.json"), b"old report");
+    assert_eq!(p.read("old.pb"), b"old profile");
+}

@@ -93,6 +93,7 @@ struct Options {
     seed: Option<u64>,
     limit: Option<u64>,
     invoke: Option<String>,
+    arguments: Vec<String>,
 }
 
 impl Options {
@@ -108,8 +109,7 @@ impl Options {
     }
 }
 
-pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
-    let profile = command == "profile";
+fn options(profile: bool, args: Vec<String>) -> Result<(Options, Option<PathBuf>)> {
     let mut o = Options {
         root: ".".into(),
         ..Default::default()
@@ -118,6 +118,16 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let mut args = args.into_iter();
     let mut flags = BTreeSet::new();
     while let Some(arg) = args.next() {
+        // A profile argument owns exactly one argv entry. Keep signs, spaces
+        // inside vector constants and repeated values until the export is known.
+        if profile && arg == "--arg" {
+            let value = args
+                .next()
+                .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-o")
+                .context("missing value for --arg")?;
+            o.arguments.push(value);
+            continue;
+        }
         ensure!(flags.insert(arg.clone()), "duplicate argument {arg}");
         let mut next = || {
             args.next()
@@ -147,6 +157,40 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
             _ => bail!("unexpected argument {arg}"),
         }
     }
+    Ok((o, input))
+}
+
+#[test]
+fn profile_operands_keep_order_spelling_and_multiplicity() -> Result<()> {
+    let args = [
+        "--arg",
+        "42",
+        "call.wasm",
+        "--arg",
+        "-1",
+        "--invoke",
+        "sample",
+        "--arg",
+        "i32x4 0 1 -2 3",
+        "--arg",
+        "-1",
+    ];
+    let (o, input) = options(true, args.map(String::from).into())?;
+    assert_eq!(input.as_deref(), Some(Path::new("call.wasm")));
+    assert_eq!(o.invoke.as_deref(), Some("sample"));
+    assert_eq!(o.arguments, ["42", "-1", "i32x4 0 1 -2 3", "-1"]);
+    Ok(())
+}
+
+pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
+    let profile = command == "profile";
+    let (o, input) = options(profile, args)?;
+    // The existing report can only describe () -> i32. Never run a
+    // different workload while its arguments would be absent from the report.
+    ensure!(
+        o.arguments.is_empty(),
+        "profile --arg requires typed reports"
+    );
     let mut outputs = Vec::new();
     for file in [&o.output, &o.pprof, &o.report].into_iter().flatten() {
         let dest = destination(file)?;
