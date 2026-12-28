@@ -1432,10 +1432,10 @@
           (br $more))))
     local.get $p)
 
+  (data (i32.const 54016) "externref\00extern\00item\00")
   ;; IDs 2..123 and their read-only views (130..251) are nominal.
   ;; Keep plain references in the remaining high bytes, distinct from
   ;; v128 (128) and from the encoded heap types (112 and 111).
-  (data (i32.const 54016) "externref\00extern\00item\00")
   (func $reference-type (param $t i32) (result i32)
     (if (call $is (local.get $t) (i32.const 5460)) (then (return (i32.const 252))))
     (if (call $is (local.get $t) (i32.const 54016)) (then (return (i32.const 253))))
