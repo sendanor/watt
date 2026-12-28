@@ -1431,7 +1431,10 @@
   ;; Semantic ID 123 belongs to the last nominal type. Keep vector ID 128
   ;; distinct from scalar types and from read-only IDs starting at 130.
   (func $wasm-type (param $t i32) (result i32)
-    (if (call $is (local.get $t) (i32.const 48000)) (then (return (i32.const 128))))
+    ;; Avoid scanning the vector spelling for every three-byte scalar.
+    ;; Large scalar modules with late tests must fit the same fuel budget.
+    (if (i32.eq (call $size (local.get $t)) (i32.const 4))
+      (then (if (call $is (local.get $t) (i32.const 48000)) (then (return (i32.const 128))))))
     (call $type (local.get $t)))
 
   ;; Decode a single operand or result in a vector descriptor.

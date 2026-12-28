@@ -35,6 +35,9 @@ impl Policy {
     ) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
         let engine = Engine::new(
             Config::new()
+                // Precompiled inputs run once before the counter pass.
+                .wasm_simd(true)
+                .wasm_relaxed_simd(false)
                 .consume_fuel(true)
                 .epoch_interruption(sample)
                 .generate_address_map(true),

@@ -1639,4 +1639,46 @@ fn fixed_width_vectors_round_trip_through_scalar_entries() {
     fs::write(p.0.join("relaxed.wasm"), relaxed).unwrap();
     let error = p.cli(&["run", "relaxed.wasm"], 2);
     assert!(error.contains("relaxed SIMD"), "{error}");
+    p.put("saved.json", "preserve");
+    let error = p.cli(&["profile", "relaxed.wasm", "--report", "saved.json"], 2);
+    assert!(error.contains("relaxed SIMD"), "{error}");
+    assert_eq!(p.read("saved.json"), b"preserve");
+}
+
+#[test]
+fn precompiled_vector_immediates_are_validated_before_execution() {
+    let p = Project::new("vector-validation");
+    let source = r#"(module (func (export "main") (result i32)
+        (i32x4.extract_lane 1 (v128.const i32x4 0 42 0 0))))"#;
+    let good = wat::parse_str(source).unwrap();
+    let path = p.0.join("entry.wasm");
+    fs::write(&path, &good).unwrap();
+    let run = ["run", "entry.wasm"];
+    assert_eq!(p.cli(&run, 0), "42\n");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .args(run)
+        .env("WATT_RUN_FUEL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fuel limit 1, set WATT_RUN_FUEL"));
+
+    // Keep section and body lengths intact. Replace only the final
+    // extract_lane with a reserved subopcode, short constant or bad lane.
+    let at = good.len() - 4;
+    assert_eq!(&good[at..], [0xfd, 0x1b, 1, 0x0b]);
+    for (tail, reason) in [
+        ([0x9a, 1], "unknown 0xfd subopcode"),
+        ([0x0c, 1], "unexpected end-of-file"),
+        ([0x1b, 4], "invalid lane index"),
+    ] {
+        let mut bad = good.clone();
+        bad[at + 1..at + 3].copy_from_slice(&tail);
+        fs::write(&path, &bad).unwrap();
+        let error = p.cli(&run, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(p.read("entry.wasm"), bad);
+    }
 }

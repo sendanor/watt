@@ -47,6 +47,8 @@ fn engine_for(
         }
         let mut config = Config::new();
         config
+            .wasm_simd(true)
+            .wasm_relaxed_simd(false)
             .consume_fuel(true)
             .epoch_interruption(timed)
             .cranelift_opt_level(opt);
