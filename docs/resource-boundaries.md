@@ -28,6 +28,17 @@ additional resources.
 
 ## Initial inventory
 
+Follow each allocation through the [guest capacity audit](guest-capacity-audit.md)
+and the [Studio request path](studio-capacity-audit.md). Treat the inventory
+as one body of evidence. A caller and a callee may apply different limits
+to the same request. The smaller effective limit depends on framing, copies
+and encoding as well as payload size.
+
+The original native ceilings came from `441c8eb`. Revision `b666acc` added
+host configuration. In Studio, `5404172` established the program store
+limits and 2,000,000 fuel. Later revisions isolated cases under a shared
+allowance (`ab500bf`) and extracted shared instantiation (`b6bb1b3`).
+
 Use `git blame 960459f -- PATH` and `git show COMMIT -- PATH` to distinguish
 the introduction of a check from later moves. All revisions in this table
 are by the Git author `nor-agent`. They document the mechanism and its
@@ -66,6 +77,16 @@ read, calls and LF. Include the CPU time of the comparison. Before considering
 a simpler implementation, compare both routes with public and pinned tools,
 malformed and incomplete output, denied paths and a late installation
 conflict. Keep the existing proof until a replacement has independent QA.
+
+## Scope of the review
+
+Use the same measurements for the [compiler diagnostics proposal](../BACKLOG.md#watt-014--compiler-limits),
+[host comparisons](../BACKLOG.md#watt-015--budget-parity),
+[reference tables](../BACKLOG.md#watt-016--resource-inventory) and
+[adjustable arenas](../BACKLOG.md#watt-017--adjustable-arenas).
+WATT-070 owns the inventory and the measured review. Keep decisions about
+a new diagnostic format, identical grants across hosts, a public reference
+format or new arena configuration separate. This audit introduces none of them.
 
 ## Measurement record required for each proposed change
 
