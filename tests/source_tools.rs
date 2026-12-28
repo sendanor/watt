@@ -3533,6 +3533,63 @@ fn single_result_blocks_select_only_unsupported_operands() {
 }
 
 #[test]
+fn invalid_simd_lanes_select_the_written_index() {
+    let p = Project::new("simd-lane-sites");
+    let build = ["build", "input.wat", "--no-cache", "-o", "saved.wasm"];
+    let query = ["query", "input.wat"];
+    for (fields, before, valid, invalid, after) in [
+        (
+            "",
+            "(i32x4.extract_lane ",
+            "3",
+            "4",
+            " (v128.const i32x4 11 17 39 42))",
+        ),
+        (
+            "",
+            "v128.const i32x4 0 0 0 0 i32.const 42 i32x4.replace_lane (; 🌊 4 ;) ",
+            "1",
+            "0x4",
+            " i32x4.extract_lane 1",
+        ),
+        (
+            "(memory 1) ",
+            "i32.const 0 v128.const i32x4 1 2 3 4 v128.store16_lane 0 offset=1_28 align=1 ",
+            "7",
+            "8",
+            " i32.const 42",
+        ),
+        (
+            "",
+            "(i8x16.extract_lane_u 0 (i8x16.shuffle 0 1 2 (; 32 ;) ",
+            "31",
+            "32",
+            " 4 5 6 7 8 9 10 11 12 13 14 15 (v128.const i32x4 42 0 0 0) (v128.const i32x4 0 0 0 0)))",
+        ),
+    ] {
+        let prefix = format!(";; Δ\r\n(module {fields}(func (export \"main\") (result i32)\r\n  {before}");
+        let at = prefix.len();
+        let column = before.chars().count() + 3;
+        p.put("input.wat", &format!("{prefix}{valid}{after}))\r\n"));
+        p.cli(&build, 0);
+        let saved = p.read("saved.wasm");
+        p.put("input.wat", &format!("{prefix}{invalid}{after}))\r\n"));
+        let error = p.cli(&build, 2);
+        assert!(error.contains("invalid lane index"), "{error}");
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(
+            issue["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":column}),
+            "{issue}"
+        );
+        assert_eq!(p.read("saved.wasm"), saved);
+        assert_eq!(p.cli(&["run", "saved.wasm"], 0), "42\n");
+    }
+}
+
+#[test]
 fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
     let p = Project::new("mixed-vector-signature");
     let build = ["build", "mixed.wat", "--no-cache", "-o", "mixed.wasm"];
