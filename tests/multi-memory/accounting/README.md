@@ -33,6 +33,23 @@ module's declared maximum. It checks status `-1`, byte length and the full
 contents of each allocation before and after denial, then exercises the other
 binding. Zero growth leaves the bytes unchanged too.
 
+## Explicit aggregate grant in Wasmtime
+
+Run `cargo test --locked --test memory_accounting` for the
+[isolated Rust cases](../../memory_accounting.rs). The
+[test limiter](aggregate.rs) wraps the existing Wasmtime limits. Install it
+before allocating any unshared memory in a fresh store. Each allocation and
+grow is charged in bytes. Binding another import or export to a memory
+already in that store costs nothing. Drop the entire store on setup failure.
+
+The tests give the same module different budgets in separate program and
+driver stores. They check a one-byte shortfall at setup and growth, an exact
+fit, alias identity, unchanged declared and host limits, and recovery after
+denial. The rollback and integer-boundary tests call the limiter directly
+to avoid inducing real allocation failures. Production hosts still use
+their existing grants. The tests exclude shared memory, late attachment to
+a running store and mixed ownership within one store.
+
 ## Counter and trace evidence
 
 The existing staged driver had SHA-256
