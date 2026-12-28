@@ -88,6 +88,32 @@ Use `add`, `sub` and `mul` on `i32` or `i64` operands of one width. The expressi
 
 With a base of `-1` the byte goes to address zero. A base of `65535` produces an out-of-bounds offset and instantiation fails. Use an explicit `(offset ...)` for a flat instruction sequence or a single folded instruction as above. The [compatibility check](../scripts/check-extended-const.mjs) compares C0, C1 and C3 with WABT using `--enable-extended-const`, checks that ordinary literals work without that flag and verifies [rejections](../tests/extended-const-invalid.txt) without replacing the previous output.
 
+## C0 exception handling
+
+The native compiler accepts standard `tag`, `throw`, `try_table`, `exnref` and
+`throw_ref` in ordinary WAT. The [example](../tests/exceptions.wat.txt)
+uses all four handler kinds. A tag has parameters and no results. Its
+identity is distinct even from a second tag with an identical signature.
+Only the entry can define or import tags. Ordinary tag imports stay in the
+binary. Source libraries still export functions only. The legacy exception
+proposal remains disabled.
+
+Use `build` to produce a module and `check` to validate text or binary input.
+The pinned Wasmtime host rejects a valid exception module before execution,
+even when the selected function uses only scalar instructions. A failed
+launch cannot satisfy a trap expectation. C1, C3 and the typed compiler
+do not compile these forms. WATT Studio's pinned Wasmi interpreter cannot
+execute them either.
+
+With WABT 1.0.41 and Node.js 24, the [independent check](../scripts/check-exceptions.mjs)
+validates C0 output and runs it separately in V8. It checks tag identity,
+payloads, forwarding, uncaught exceptions, traps and invalid handlers.
+Node is a test dependency only. Run from the repository root with a matching CLI.
+
+```sh
+WATT="$PWD/target/debug/watt" node --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --native-compile
+```
+
 ## Combined tests
 
 `test main.watt --suite checks.watt` runs the entry's inline cases followed by the independent suite. The entry may have no inline cases. An external suite may just declare required bindings if the entry already has tests. Use `check checks.watt` to validate such a declaration on its own. Emitting or running a suite requires at least one case. When emitting a combined suite, the compiler checks the core signature of every declared member against the implementation's exports before writing outputs. This includes members without cases. Extraction does not instantiate the implementation or run any cases. Unnamed cases match by target name and argument bits, including equivalent integer patterns such as `-1` and `0xffff_ffff` for i32. Identical expectations across files produce one test. Conflicting expectations or repeated unnamed cases in one file stop compilation. The diagnostic lists both files and byte offsets.

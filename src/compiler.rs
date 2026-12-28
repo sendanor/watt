@@ -34,14 +34,31 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-// Keep the feature set aligned with the self-hosted compiler and Studio.
+// The runtime profile is deliberately narrower than the C0 build profile.
+// Keep ordinary modules on the single validation path. If validation fails,
+// retry with only standard exceptions added. This recognizes exception types
+// and instructions even without tags, and keeps malformed module diagnostics.
+fn runtime_profile() -> WasmFeatures {
+    WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST
+}
+
 pub fn validate(bytes: &[u8]) -> Result<()> {
-    // WASM2 includes fixed-width SIMD and nullable function and external
-    // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
-    // Extended constants add integer add/sub/mul. Reading a defined global
-    // would require GC, which remains outside this profile.
-    let profile = WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST;
-    Validator::new_with_features(profile)
+    if Validator::new_with_features(runtime_profile())
+        .validate_all(bytes)
+        .is_err()
+    {
+        validate_for_build(bytes)?;
+        bail!(crate::host::Rejection(
+            "WebAssembly exception handling is not supported by the Wasmtime runtime".into()
+        ));
+    }
+    Ok(())
+}
+
+// Typed function references, Wasm GC, legacy exceptions and relaxed SIMD
+// remain disabled. Successful compilation does not authorize execution.
+pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
+    Validator::new_with_features(runtime_profile() | WasmFeatures::EXCEPTIONS)
         .validate_all(bytes)
         .map_err(ValidationError)
         .context("invalid WebAssembly or unsupported C0 feature")?;
@@ -566,7 +583,7 @@ fn prepare_snapshot(
         }
     };
     if let Prepared::Native(build, _) = &prepared {
-        validate(&build.wasm)?;
+        validate_for_build(&build.wasm)?;
     }
     Ok((snapshot, prepared))
 }
@@ -607,7 +624,7 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
             )?;
             linker.tests = build.tests;
         }
-        result => validate(&result?.1)?,
+        result => validate_for_build(&result?.1)?,
     }
     Case::normalize_with_location(&mut linker.tests, |span| {
         Span::at(raw, expansion.original(span.start), 1)
@@ -965,7 +982,7 @@ impl Linker<'_> {
         } else {
             local_expansion
         };
-        if let Err(e) = validate(&source.wasm) {
+        if let Err(e) = validate_for_build(&source.wasm) {
             let at = e
                 .downcast_ref::<ValidationError>()
                 .and_then(|error| {
@@ -1339,6 +1356,7 @@ impl Linker<'_> {
         let mut elements = enc::ElementSection::new();
         let mut tables = enc::TableSection::new();
         let mut memories = enc::MemorySection::new();
+        let mut tags = enc::TagSection::new();
         let mut globals = enc::GlobalSection::new();
         let mut start = None;
         let mut count = None;
@@ -1394,6 +1412,9 @@ impl Linker<'_> {
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
                 // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
+                // Only the entry owns tags. Their indices keep imported tags
+                // first, but signatures move after the linked library types.
+                Payload::TagSection(r) => map.parse_tag_section(&mut tags, r)?,
                 // TODO WATT-062 Validate extended initializer operands and remap imported globals.
                 Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
                 Payload::DataCountSection { count: n, .. } => {
@@ -1432,6 +1453,9 @@ impl Linker<'_> {
         }
         if !memories.is_empty() {
             module.section(&memories);
+        }
+        if !tags.is_empty() {
+            module.section(&tags);
         }
         if !globals.is_empty() {
             module.section(&globals);

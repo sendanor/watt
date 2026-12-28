@@ -405,6 +405,9 @@ pub(crate) fn profile_guest(
         bytes.len() <= 1048576 && (1..=100).contains(&n),
         "invalid profile size or iterations"
     );
+    // Prebuilt profiles bypass the normal module cache. Apply the same
+    // execution profile before any target can be instantiated.
+    compiler::validate(bytes)?;
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
         ensure!(
             !matches!(payload?, wasmparser::Payload::StartSection { .. }),

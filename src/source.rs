@@ -989,10 +989,19 @@ fn local_type_location(
     None
 }
 
-// The active production profile permits the two nullable reference
-// types. A suite still needs scalar values for every argument and result.
+// Source locations follow the build profile, including exception references.
+// A suite still needs scalar values for every argument and result.
 fn unsupported_reference(ty: wasmparser::RefType) -> bool {
-    ty != wasmparser::RefType::FUNCREF && ty != wasmparser::RefType::EXTERNREF
+    use wasmparser::RefType;
+    !matches!(
+        ty,
+        RefType::FUNCREF
+            | RefType::EXTERNREF
+            | RefType::EXNREF
+            | RefType::EXN
+            | RefType::NULLEXNREF
+            | RefType::NOEXN
+    )
 }
 
 // Parameter slots precede results in the binary and the source declaration.
@@ -1239,20 +1248,20 @@ fn import_location(wat: &str, ordinal: usize, ty: wasmparser::TypeRef) -> Option
 fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
     wat: &str,
     kind: &str,
+    limit: usize,
     section: wasmparser::SectionLimited<'a, T>,
     offset: usize,
     ty: impl FnOnce(T) -> wasmparser::TypeRef,
 ) -> Option<usize> {
     let root = module(wat).ok()?;
     // Excess definitions fail at the section count, before any item.
-    // Include imports. The pinned wasmparser's private MAX_WASM_TABLES
-    // is 100 with reference types, independent of the runtime store grant.
+    // Include imports. The count limits match the pinned validator,
+    // independently of the runtime store grant.
     if offset < section.original_position() {
-        let limit = if kind == "memory" { 1 } else { 100 };
         return Some(root.declaration(kind, &["import"], limit)?.start);
     }
     let (ordinal, item) = section_item(section.into_iter_with_offsets(), offset)?;
-    // Inline table imports have the same head as definitions in WAT,
+    // Inline imports have the same head as definitions in WAT,
     // but their slots belong to the binary import section.
     let field = root
         .children
@@ -1303,16 +1312,29 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
                 return import_location(wat, ordinal, import.ty);
             }
             Payload::MemorySection(memories) if memories.range().contains(&offset) => {
-                return defined_resource_location(wat, "memory", memories, offset, TypeRef::Memory);
+                return defined_resource_location(
+                    wat,
+                    "memory",
+                    1,
+                    memories,
+                    offset,
+                    TypeRef::Memory,
+                );
             }
             Payload::TableSection(tables) if tables.range().contains(&offset) => {
-                return defined_resource_location(wat, "table", tables, offset, |t| {
+                return defined_resource_location(wat, "table", 100, tables, offset, |t| {
                     TypeRef::Table(t.ty)
                 });
             }
             Payload::TagSection(tags) if tags.range().contains(&offset) => {
-                // C0 rejects exception tags at the start of the section.
-                return Some(module(wat).ok()?.declaration("tag", &[], 0)?.start);
+                return defined_resource_location(
+                    wat,
+                    "tag",
+                    1_000_000,
+                    tags,
+                    offset,
+                    TypeRef::Tag,
+                );
             }
             Payload::StartSection { range, .. } if range.contains(&offset) => {
                 return Some(module(wat).ok()?.declaration("start", &[], 0)?.start);
@@ -1421,6 +1443,7 @@ fn code_location<'a>(
                 Operator::Block { blockty }
                 | Operator::Loop { blockty }
                 | Operator::If { blockty } => blockty,
+                Operator::TryTable { try_table } => try_table.ty,
                 Operator::CallIndirect { type_index, .. }
                 | Operator::ReturnCallIndirect { type_index, .. } => {
                     BlockType::FuncType(type_index)
