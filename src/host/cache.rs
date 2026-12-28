@@ -23,6 +23,7 @@ pub(super) fn engine(timed: bool) -> Result<Engine> {
     engine_for(slot, timed, OptLevel::Speed)
 }
 
+// TODO WATT-056 Measure repeated bundled compilation and verify fresh guest state on every launch.
 pub(super) fn bundled_engine() -> Result<Engine> {
     // The CLI usually runs a bundled tool once. Avoid optimizing its native
     // code for longer execution, while keeping fuel and deadlines enabled.
