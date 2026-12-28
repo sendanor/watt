@@ -156,6 +156,91 @@ try {
     assert.deepEqual(report(source, ["--simd-hints"]).hints, [], label)
   }
 
+  const loadLane = (n, offset, { base = "$ptr", dest = `$out${n}` } = {}) => {
+    const immediate = offset === null ? "" : ` offset=${offset}`
+    return `(local.set ${dest} (i32.load${immediate} (local.get ${base})))`
+  }
+  const loadLanes = [4, 8, 12, 16].map((offset, n) => loadLane(n, offset))
+  const memory = '(memory $m (export "memory") 1 1)'
+  const loadFixture = (lead = memory, body = loadLanes) =>
+    fixture({ lead, body, params: "(param $ptr i32) (param $other i32)" })
+      .replace("(func $quad ", '(func $load (export "read") ')
+  const loadSource = loadFixture()
+  const loadMessage = "Four contiguous i32 loads. Consider a 16-byte v128.load with the same base and first offset."
+  const loadCode = "SIMD_I32_LOAD_QUAD"
+  const firstLoad = Buffer.from(loadSource).indexOf(loadLanes[0])
+  const lastLoadEnd = Buffer.from(loadSource).indexOf(loadLanes[3]) + loadLanes[3].length
+  const loadPrefix = Buffer.from(loadSource).subarray(0, firstLoad).toString().split("\n")
+  const loadSpan = {
+    line: loadPrefix.length, column: loadPrefix.at(-1).length + 1, start: firstLoad, end: lastLoadEnd,
+  }
+  const expectedLoad = {
+    code: loadCode, op: "i32.load", lanes: 4, message: loadMessage, span: loadSpan, file: "fixture.watt",
+  }
+  const loadDefault = report(loadSource, ["--strict"])
+  const { hints: loadHints, ...withoutLoadHints } = report(loadSource, ["--simd-hints", "--strict"])
+  assert.deepEqual(withoutLoadHints, loadDefault)
+  assert.deepEqual(loadHints, [expectedLoad])
+  assert.deepEqual(lint(loadSource, "--simd-hints", "--strict"), {
+    status: 0, err: "", out: `fixture.watt:${loadSpan.line}:${loadSpan.column} ${loadCode} ${loadMessage}\n`,
+  })
+  const zeroOffset = loadFixture(memory, [null, 4, 8, 12].map((offset, n) => loadLane(n, offset)))
+  assert.deepEqual(report(zeroOffset, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [loadCode])
+  const both = one.slice(0, -1) + "\n  " + loadSource.slice("(module ".length)
+  assert.deepEqual(report(both, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [code, loadCode])
+
+  for (const [label, source] of [
+    ["no memory", loadFixture("")],
+    ["imported memory", loadFixture('(import "host" "memory" (memory 1))')],
+    ["inline imported memory", loadFixture('(memory (import "host" "memory") 1)')],
+    ["shared memory", loadFixture("(memory 1 1 shared)")],
+    ["memory64", loadFixture("(memory i64 1)")],
+    ["multiple memories", loadFixture(memory + " (memory 1)")],
+    ["overlap", loadFixture(memory, [...loadLanes.slice(0, 3), loadLane(3, 14)])],
+    ["gap", loadFixture(memory, [...loadLanes.slice(0, 3), loadLane(3, 20)])],
+    ["descending offsets", loadFixture(memory, [...loadLanes].reverse())],
+    ["explicit alignment", loadFixture(memory, loadLanes.map(lane => lane.replace(" (local.get", " align=1 (local.get")))],
+    ["explicit memory index", loadFixture(memory, loadLanes.map(lane => lane.replace("i32.load ", "i32.load 0 ")))],
+    ["different base", loadFixture(memory, [...loadLanes.slice(0, 3), loadLane(3, 16, { base: "$other" })])],
+    ["dependent base", loadFixture(memory, [...loadLanes.slice(0, 3), loadLane(3, 16, { base: "$out0" })])],
+    ["duplicate local", loadFixture(memory, [...loadLanes.slice(0, 3), loadLane(3, 16, { dest: "$out0" })])],
+    ["loop boundary", loadFixture(memory, [`(loop ${loadLanes.join(" ")})`])],
+    ["intervening store", loadFixture(memory, [loadLanes[0], "(i32.store (local.get $ptr) (i32.const 5))", ...loadLanes.slice(1)])],
+    ["incomplete group", loadFixture(memory, loadLanes.slice(0, 3))],
+    ["outside any memory32", loadFixture(memory, [4294967283, 4294967287, 4294967291, 4294967295]
+      .map((offset, n) => loadLane(n, offset)))],
+  ]) {
+    assert.deepEqual(report(source, ["--simd-hints"]).hints, [], label)
+  }
+
+  // This separately written vector specimen reads the same bytes. Compare
+  // results and the trap boundary against the scalar module at real addresses.
+  const vectorLanes = [
+    "(local.set $words (v128.load offset=4 align=1 (local.get $ptr)))",
+    ...[0, 1, 2, 3].map(n => `(local.set $out${n} (i32x4.extract_lane ${n} (local.get $words)))`),
+  ]
+  const vectorSource = loadFixture(memory, vectorLanes).replace("(local $out0", "(local $words v128) (local $out0")
+  const loadPair = [loadSource, vectorSource].map(source => {
+    writeFileSync(wat, source)
+    execFileSync(process.env.WAT2WASM || "wat2wasm", [wat, "-o", wasm], { stdio: "inherit" })
+    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(wasm)))
+    const bytes = new Uint8Array(exports.memory.buffer)
+    for (let i = 0; i < bytes.length; i++) bytes[i] = i * 19
+    return { exports, bytes }
+  })
+  const view = new DataView(loadPair[0].bytes.buffer)
+  for (const address of [0, 1, 0xffff - 19]) {
+    const expected = [4, 8, 12, 16].map(offset => view.getInt32(address + offset, true))
+    for (const { exports } of loadPair) assert.deepEqual(exports.read(address, 0), expected)
+  }
+  for (const { exports, bytes } of loadPair) {
+    const before = bytes.slice()
+    for (const address of [0xffff - 18, -4, -1]) {
+      assert.throws(() => exports.read(address, 0), WebAssembly.RuntimeError)
+    }
+    assert.deepEqual(bytes, before)
+  }
+
   console.log("SIMD hints preserve lint reports and status, locate independent lanes, and suppress unsupported or rejected groups.")
 } finally {
   rmSync(work, { recursive: true, force: true })
