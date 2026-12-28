@@ -495,6 +495,58 @@ fn checked_calls_guard_inputs_and_returns() {
 }
 
 #[test]
+fn tail_calls_preserve_effect_edges_and_literal_preconditions() {
+    let p = Project::new("tail-contracts");
+    let direct = r#"(module
+        (import "device" "flush" (func $flush))
+        (func $through return_call $flush)
+        (func (export "main") (effects host.device.flush) return_call $through))"#;
+    p.put("direct.watt", direct);
+    p.cli(&["check", "direct.watt"], 0);
+    p.put("direct.watt", &direct.replace(" host.device.flush", ""));
+    let error = p.cli(&["check", "direct.watt"], 2);
+    assert!(
+        error.contains("UNDECLARED_EFFECT main: host.device.flush"),
+        "{error}"
+    );
+
+    // The table does not mention $touch, but an indirect edge must still
+    // account for every potentially reachable body in the module.
+    let indirect = r#"(module
+        (memory 1) (table 1 funcref)
+        (func $touch i32.const 0 i32.load drop)
+        (func (export "main") (effects indirect table.read memory.read)
+            i32.const 0 return_call_indirect))"#;
+    p.put("indirect.watt", indirect);
+    p.cli(&["check", "indirect.watt"], 0);
+    for effect in ["indirect", "table.read", "memory.read"] {
+        p.put(
+            "indirect.watt",
+            &indirect.replace(&format!(" {effect}"), ""),
+        );
+        let error = p.cli(&["check", "indirect.watt"], 2);
+        assert!(
+            error.contains(&format!("UNDECLARED_EFFECT main: {effect}")),
+            "{error}"
+        );
+    }
+
+    let guarded = r#"(module
+        (func $checked (export "checked") (param $n i32) (result i32)
+          (requires (i32.gt_s (local.get $n) (i32.const 0))) local.get $n)
+        (func (export "main") (result i32) (return_call $checked (i32.const 42))))"#;
+    p.put("guard.watt", guarded);
+    assert_eq!(p.cli(&["run", "guard.watt"], 0), "42\n");
+    p.put("guard.watt", &guarded.replace("const 42", "const 0"));
+    let error = p.cli(&["check", "guard.watt"], 2);
+    assert!(error.contains("PRECONDITION_FAILED at call"), "{error}");
+    let dynamic = guarded.replace("(i32.const 42)", "(i32.sub (i32.const 1) (i32.const 1))");
+    p.put("guard.watt", &dynamic);
+    let error = p.cli(&["run", "guard.watt"], 2);
+    assert!(error.contains("unreachable"), "{error}");
+}
+
+#[test]
 fn effect_bounds_cover_transitive_indirect_and_native_calls() {
     let p = Project::new("effects");
     let effects = r#"(module

@@ -3005,6 +3005,41 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
     // imports and initializers must not take its place.
     for (setup, field, target, from, to) in [
         (
+            "(global $a i32 (i32.const 5))",
+            "(global $b (export \"sum\") (mut i32) i32.const 40 i32.const 2 i32.and)",
+            "i32.and",
+            "i32.and",
+            "i32.add",
+        ),
+        (
+            "(global $a i32 (i32.const 5))",
+            "(global $b i32 (i32.add (i32.const 40) (i32.xor (i32.const 1) (i32.const 3))))",
+            "i32.xor",
+            "i32.xor",
+            "i32.add",
+        ),
+        (
+            r#"(memory $m (data "x")) (data "previous")"#,
+            r#"(data (memory $m) (offset i32.const 3 (; i32.sub ;) i32.const 2 i32.div_s) "*")"#,
+            "i32.div_s",
+            "i32.div_s",
+            "i32.sub",
+        ),
+        (
+            "(table 1 funcref) (func $f)",
+            "(elem (offset i32.const 2 i32.const 2 i32.xor) func $f)",
+            "i32.xor",
+            "i32.xor",
+            "i32.sub",
+        ),
+        (
+            "(table 1 funcref) (func $f)",
+            "(elem (i32.and (i32.const 2) (i32.const 2)) func $f)",
+            "i32.and",
+            "i32.and",
+            "i32.sub",
+        ),
+        (
             "(func $boot (param i32))",
             "(start $boot)",
             "(start",
@@ -3560,24 +3595,27 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
         assert_eq!(p.read("multi.wasm"), previous);
     }
 
-    // The synthesized signature belongs to a tail call outside C0's
-    // instruction profile. Reject it even without an instruction mapping.
+    // Tail transfers also synthesize inline signatures. Retain the written
+    // operand location when the signature requires a disabled feature.
     let tail = "(module (table 1 funcref) (func
         v128.const i32x4 0 0 0 0 i32.const 0 return_call_indirect (param v128)))";
     wasmparser::validate(&wat::parse_str(tail).unwrap()).unwrap();
     p.put("multi.wat", tail);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.cli(&build, 0);
+    let previous = p.read("multi.wasm");
+    let invalid = tail
+        .replace("v128.const i32x4 0 0 0 0", "ref.null any")
+        .replace("param v128", "param anyref");
+    wasmparser::validate(&wat::parse_str(&invalid).unwrap()).unwrap();
+    let start = invalid.find("anyref").unwrap();
+    p.put("multi.wat", &invalid);
     let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
     assert_eq!(issue["code"], "INVALID_SOURCE");
     assert_eq!(issue["file"], "multi.wat");
-    assert!(issue["message"]
-        .as_str()
-        .unwrap()
-        .contains("tail calls support is not enabled"));
+    assert_eq!(issue["span"]["start"], start, "{issue}");
     let error = p.cli(&build, 2);
-    assert!(
-        error.contains("tail calls support is not enabled"),
-        "{error}"
-    );
+    assert!(error.contains(&format!("near byte {start}:")), "{error}");
     assert_eq!(p.read("multi.wasm"), previous);
 }
 

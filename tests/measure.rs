@@ -1715,6 +1715,44 @@ fn recheck_validates_the_saved_cases_before_publishing_a_verdict() {
 }
 
 #[test]
+fn tail_transfers_count_one_site_across_source_and_binary_profiles() {
+    let p = Project::new("tail-profiles");
+    p.put("tails.watt", include_str!("tail-calls.watt.txt"));
+    p.cli(&["build", "tails.watt", "-o", "tails.wasm"], 0);
+    let bytes = p.read("tails.wasm");
+    for input in ["tails.watt", "tails.wasm"] {
+        let report = json_run(&p, &["profile", input, "--no-sampling"]);
+        assert_eq!(report["results"], json!([42]));
+        assert_eq!(report["instructions"], 427);
+        let sites = report["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 23);
+        let tails: Vec<_> = sites
+            .iter()
+            .map(|site| {
+                let opcode = bytes[site["offset"].as_u64().unwrap() as usize];
+                (opcode, site["hits"].as_u64().unwrap())
+            })
+            .filter(|&(opcode, _)| matches!(opcode, 0x12 | 0x13))
+            .collect();
+        assert_eq!(tails, [(0x12, 32), (0x13, 32), (0x13, 0)]);
+    }
+    p.put("saved.json", "prior");
+    p.cli(
+        &[
+            "profile",
+            "tails.wasm",
+            "--invoke",
+            "bad",
+            "--report",
+            "saved.json",
+        ],
+        2,
+    );
+    assert_eq!(p.read("saved.json"), b"prior");
+    assert_eq!(p.read("tails.wasm"), bytes);
+}
+
+#[test]
 fn vector_immediates_do_not_create_profile_sites() {
     let p = project("vector-counters");
     p.put(
