@@ -209,7 +209,7 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
-The native CLI and local WATTLE profile closed modules with [numeric parameters and results](../docs/measurement-values.md). They select `main` by default. Use `--invoke NAME` and supply one `--arg VALUE` for each parameter. The original `() -> i32` signature keeps its scalar report. Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The default Wasmtime memory limit is 16 MiB.
+The native CLI and local WATTLE profile closed modules with [numeric parameters and results](../docs/measurement-values.md). They select `main` by default. Use `--invoke NAME` and supply one `--arg VALUE` for each parameter. The original `() -> i32` signature keeps its scalar report. Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The native host imposes no additional Wasmtime memory-size cap unless `WATT_MEMORY_BYTES` is configured.
 
 ## Portable instruction counters
 

@@ -576,6 +576,8 @@ fn command_and_compiler_budgets_are_host_owned() {
         let out = Command::new(env!("CARGO_BIN_EXE_watt"))
             .current_dir(&p.0)
             .args(args)
+            .env_remove("WATT_MEMORY_BYTES")
+            .env_remove("WATT_TABLE_ELEMENTS")
             .envs(settings.iter().copied())
             .output()
             .unwrap();
@@ -592,6 +594,8 @@ fn command_and_compiler_budgets_are_host_owned() {
     for (key, value) in [
         ("WATT_MEMORY_BYTES", "4294967297"),
         ("WATT_TABLE_ELEMENTS", "4294967296"),
+        ("WATT_MEMORY_BYTES", "0"),
+        ("WATT_TABLE_ELEMENTS", "0"),
         ("WATT_RUN_FUEL", "0"),
     ] {
         assert!(invoke(&scalar, &[(key, value)], 2).contains(key));
@@ -621,7 +625,9 @@ fn command_and_compiler_budgets_are_host_owned() {
       (func (export "main") (result i32) memory.size))"#,
     );
     let wide = ["run", "wide.wat"];
-    invoke(&wide, &[], 2);
+    invoke(&wide, &[], 0);
+    assert!(invoke(&wide, &[("WATT_MEMORY_BYTES", "16777216")], 2).contains("memory"));
+    assert!(invoke(&wide, &[("WATT_TABLE_ELEMENTS", "10000")], 2).contains("table"));
     invoke(
         &wide,
         &[
@@ -630,6 +636,27 @@ fn command_and_compiler_budgets_are_host_owned() {
         ],
         0,
     );
+    p.put(
+        "grow.wat",
+        r#"(module (memory 256)
+      (func (export "main") (result i32) (memory.grow (i32.const 1))))"#,
+    );
+    let grow = |cap: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .args(["run", "grow.wat"])
+            .env_remove("WATT_MEMORY_BYTES")
+            .env_remove("WATT_TABLE_ELEMENTS");
+        if let Some(cap) = cap {
+            cmd.env("WATT_MEMORY_BYTES", cap);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        out.stdout
+    };
+    assert_eq!(grow(None), b"256\n");
+    assert_eq!(grow(Some("16777216")), b"-1\n");
+    assert_eq!(grow(Some("16842752")), b"256\n");
     let run = ["run", "case.watt", "--invoke", "probe"];
     let tests = ["test", "case.watt"];
     let low_run = [("WATT_RUN_FUEL", "1")];

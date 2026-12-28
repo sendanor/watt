@@ -274,7 +274,7 @@ For host files use `"$watt" tool "$work/edit.wasm" examples/source/main.wat` to 
 | `replace(handle, ptr, len)` | Propose an edit using the snapshot's old value. |
 | `release(handle)` | Invalidate the handle. All remaining handles expire on return. |
 
-A failed lookup, a short buffer, an invalid handle or a trap aborts the transaction. The tool gets one million fuel units, 16 MiB of linear memory, 256 lookups and 256 proposals. Input strings are limited to 64 KiB. Only the host can grant `--write`. A disk edit must pass the [guest compiler's limits](README.md#limits-and-host-boundary).
+A failed lookup, a short buffer, an invalid handle or a trap aborts the transaction. The tool gets one million fuel units, 256 lookups and 256 proposals; the native host can optionally cap linear memory with `WATT_MEMORY_BYTES`. Input strings are limited to 64 KiB. Only the host can grant `--write`. A disk edit must pass the [guest compiler's limits](README.md#limits-and-host-boundary).
 
 ### Portable field sessions
 

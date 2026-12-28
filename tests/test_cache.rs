@@ -241,6 +241,39 @@ fn caches_only_passing_results_for_exact_suite_target_and_grants() {
 }
 
 #[test]
+fn test_cache_distinguishes_unset_and_explicit_resource_grants() {
+    let project = Project::new("test-cache-resource-grants");
+    let store = Project::new("test-cache-resource-grants-storage");
+    wasm(&project, "suite.wasm", SUITE);
+    wasm(
+        &project,
+        "target.wasm",
+        &TARGET.replacen("(module", "(module (memory 257) (table 10001 funcref)", 1),
+    );
+    let invoke = || {
+        let mut cmd = test(&project, &store);
+        cmd.env_remove("WATT_MEMORY_BYTES")
+            .env_remove("WATT_TABLE_ELEMENTS");
+        cmd
+    };
+    let pass = expect(invoke().output().unwrap(), 0, "test cache: miss");
+    assert_eq!(pass, b"PASS test_zulu (1)\nPASS test_alpha (1)\n");
+    for (key, value, reason) in [
+        ("WATT_MEMORY_BYTES", "16777216", "memory"),
+        ("WATT_TABLE_ELEMENTS", "10000", "table"),
+    ] {
+        let denied = invoke().env(key, value).output().unwrap();
+        assert!(!String::from_utf8_lossy(&denied.stderr).contains("test cache: hit"));
+        expect(denied, 2, reason);
+    }
+    assert_eq!(
+        expect(invoke().output().unwrap(), 0, "test cache: hit"),
+        pass
+    );
+    assert_eq!(entries(&store).len(), 1);
+}
+
+#[test]
 fn runs_coverage_reports_open_modules_floats_and_growth_fresh() {
     let project = Project::new("cached-tests-exclusions");
     let store = Project::new("cached-tests-exclusions-storage");

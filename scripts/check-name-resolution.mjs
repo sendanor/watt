@@ -544,7 +544,9 @@ function exerciseSparseCases() {
     ["sparse CLI", build, () => readFileSync(join(work, "sparse.wasm"))],
   ]
   for (const [name, args, output] of paths) {
-    run(...args)
+    // Keep the original constrained-memory regression independent of host defaults.
+    const memory = { WATT_MEMORY_BYTES: "16777216" }
+    invoke(args, memory)
     const expected = output()
     if (args !== build) {
       const imports = { target: { id: x => x } }
@@ -556,7 +558,7 @@ function exerciseSparseCases() {
       const label = `case grant ${grant} / ${name}`
       try {
         const invalid = grant > 4294967295
-        const result = invoke(args, { WATT_TEST_CASES: String(grant) }, invalid ? 2 : 0)
+        const result = invoke(args, { ...memory, WATT_TEST_CASES: String(grant) }, invalid ? 2 : 0)
         if (invalid) {
           assert.match(result, /WATT_TEST_CASES/)
           assert.doesNotMatch(result, /command trapped|wasm backtrace/i)

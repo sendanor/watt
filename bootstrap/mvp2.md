@@ -156,7 +156,7 @@ The same grant applies to `doc` and `lint` validation. With [`--external FILE`](
 
 For `explain`, the host sets the mutable i32 export `watt_explain_bytes` before `_start`. The selector counts the encoded prompt without its line range header. The host checks it again before sending. Neither the grant nor the selected text changes the permissions of child commands.
 
-The selector reads the question and saved file through a 64 KiB window. It retains only the question and selected lines. A range stops at the LF after its last line, so later bytes do not count against the prompt. It joins split UTF-8 sequences before validation. Retained text and the encoded record share one growing memory. A large grant alone allocates nothing. Increase `WATT_MEMORY_BYTES` for encoded output that cannot fit in the initial 16 MiB memory. The host allows room for the line range in the private record. The shell and unrelated commands keep their own output budgets.
+The selector reads the question and saved file through a 64 KiB window. It retains only the question and selected lines. A range stops at the LF after its last line, so later bytes do not count against the prompt. It joins split UTF-8 sequences before validation. Retained text and the encoded record share one growing memory. A large grant alone allocates nothing. The selector can grow beyond its initial 16 MiB memory on the native host, subject to available resources. Increase `WATT_MEMORY_BYTES` only if an explicitly configured cap prevents that growth. Studio has separate tool memory limits. The host allows room for the line range in the private record. The shell and unrelated commands keep their own output budgets.
 
 The source tool exports the mutable i32 global `watt_lint_diagnostics`. Set it before `_start` to supply the [lint display budget](source-tools.md#limit-lint-output). Older custom binaries retain their own behavior. The shell can combine `--style`, `--strict` and `--json`.
 
@@ -405,7 +405,7 @@ For an automatic measurement, modes 2 and 6 accept `SUITE TARGET COMPILER cover 
 
 With `--coverage`, the shell launches `cover SRC -o COPY` before the suite runner. It reserves a scratch name distinct from the suite, production and compiler paths. Only the original program, suite and optional compilation report can persist. The measurement appears in terminal output.
 
-Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites default to a limit of 1,024 test exports. Each name can use up to 512 bytes. Pure targets receive no disk or loader. Memory defaults to 16 MiB per memory and tables to 10,000 elements.
+Each synchronous launch gets a fresh store. A shell can make 32 launches with up to 64 arguments and 3,584 string bytes including terminators per launch. The line reader accepts at most 75 words to allow 64 index paths plus options. Commands have 500 million fuel units and a 30-second Wasm deadline each. An AI-enabled shell has 30 seconds plus 95 seconds per host-authorized request. A single authorized child has up to 125 seconds. Blocking I/O and native compilation can delay interruption. Pure invocations and each test have one million fuel units. Suites default to a limit of 1,024 test exports. Each name can use up to 512 bytes. Pure targets receive no disk or loader. No additional host memory-size or table-size cap is imposed unless the operator configures one. Wasm, Wasmtime and available host resources still bound both.
 
 ### Configure host command budgets
 
@@ -418,8 +418,8 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_SHELL_LAUNCHES` | 32 | WATTLE child launches per shell, as a positive unsigned 32-bit count |
 | `WATT_COMPILER_FUEL` | Inherits command fuel | Typed CLI compilation and compiler invocations inside WATTLE |
 | `WATT_COMPILER_TIMEOUT_MS` | Inherits the command timeout | The same compiler invocations |
-| `WATT_MEMORY_BYTES` | 16777216 | Per Wasmtime memory, including growth. Wasm32 permits at most 4294967296 bytes |
-| `WATT_TABLE_ELEMENTS` | 10000 | Per Wasmtime table, including growth. Maximum 4294967295 |
+| `WATT_MEMORY_BYTES` | Unset (no additional cap) | Per Wasmtime memory, including growth. Wasm32 permits at most 4294967296 bytes; the host address space may be smaller |
+| `WATT_TABLE_ELEMENTS` | Unset (no additional cap) | Per Wasmtime table, including growth. Maximum 4294967295 elements |
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |
 | `WATT_EXPLAIN_REPLY_BYTES` | 32768 | Built-in explanation reply bytes before display, 1 to 9,007,199,254,740,991 (largest safe integer shared with Studio). Transport limits still apply. |
