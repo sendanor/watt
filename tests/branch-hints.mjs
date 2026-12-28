@@ -15,7 +15,9 @@ const cli = resolve(process.env.WATT || "target/debug/watt")
 const env = { ...defaultHostEnv, WATT_BUILD_CACHE_DIR: "", WATT_TEST_CACHE_DIR: "" }
 const args = process.argv.slice(2)
 const referenceOnly = args.length === 1 && args[0] === "--reference"
-assert.ok(referenceOnly || args.length === 2, "Supply --reference or the C1 and C3 compiler paths")
+const customOnly = args[0] === "--custom"
+assert.ok(referenceOnly || (customOnly ? args.length === 2 || args.length === 3 : args.length === 2),
+  "Supply --reference, --custom C1 [C3] or C1 C3")
 const work = mkdtempSync(join(tmpdir(), "watt-branch-hints-"))
 const cleanup = () => rmSync(work, { recursive: true, force: true })
 after(cleanup)
@@ -91,7 +93,7 @@ function assemble(source, flags = ["--enable-code-metadata"]) {
   return read("reference.wasm")
 }
 
-test("custom section payloads and ordering controls", () => {
+if (!customOnly) test("custom section payloads and ordering controls", () => {
   const bytes = customReference(text => assemble(text, []))
   const vendor = [...sections(bytes)].find(s => s.name === "metadata.code.vendor")
   const withVendor = source => {
@@ -107,7 +109,7 @@ test("custom section payloads and ordering controls", () => {
   }
 })
 
-test("custom hint payloads match unlinked instruction annotations", () => {
+if (!customOnly) test("custom hint payloads match unlinked instruction annotations", () => {
   const records = bytes => WebAssembly.Module.customSections(new WebAssembly.Module(bytes), "metadata.code.branch_hint")
   for (const source of [padded, entry]) {
     const expected = records(assemble(source))
@@ -122,7 +124,7 @@ function mainModule(source) {
   (func (export "nonzero") (result i32) (call $classify (i32.const 1))))`
 }
 
-test("WABT control across a one-byte to two-byte function index", () => {
+if (!customOnly) test("WABT control across a one-byte to two-byte function index", () => {
   // WABT has no source linker. Assemble the same definitions in link order.
   const definitions = padded.slice(padded.indexOf("(module") + "(module".length, padded.lastIndexOf(")"))
   const combined = entry.replace(provider, definitions.replace('(export "classify")', ""))
@@ -131,7 +133,7 @@ test("WABT control across a one-byte to two-byte function index", () => {
   assert.deepEqual(checkGraph(graph.map(text => assemble(text)), true), control)
 })
 
-test("the metadata reader rejects invalid records even when the code is valid", () => {
+if (!customOnly) test("the metadata reader rejects invalid records even when the code is valid", () => {
   // Only test the reader here. Execution of prebuilt modules has a
   // separate policy for malformed or unknown custom sections.
   const binary = assemble(fixture)
@@ -164,7 +166,10 @@ test("the metadata reader rejects invalid records even when the code is valid", 
 function compile(guest, file, text, expect = 0, command = "build") {
   put(file, text)
   put("out.wasm", "previous")
-  const args = [command, file, "-o", "out.wasm"]
+  const args = command === "test"
+    ? [command, "--emit-wasm", file, "-o", "out.wasm", "--module", "production.wasm"]
+    : [command, file, "-o", "out.wasm"]
+  if (command === "test") put("production.wasm", "previous")
   let status, error
   if (guest) {
     const stderr = openSync(join(work, "error"), "w")
@@ -187,12 +192,93 @@ function compile(guest, file, text, expect = 0, command = "build") {
   if (expect) {
     assert.ok(error.trim())
     assert.equal(result.toString(), "previous")
+    if (command === "test") assert.equal(read("production.wasm").toString(), "previous")
     return error
   }
   return result
 }
 
-if (!referenceOnly) {
+// Isolate the explicit-section guest checkpoint without dropping any of
+// the successful hint and rewrite requirements in the full matrix below.
+function guestCustomCases(stage, guest, build, reject) {
+  const opaque = bytes => [...sections(bytes)].filter(s => !s.id)
+    .map(s => [s.name, s.payload.toString("hex")])
+  const run = (command, source, status = 0) => compile(guest, "custom.watt", source, status, command)
+  const source = String.raw`(module
+    (@custom "watt.map.v1" "\ff") (@custom "watt.bind.v1" "\fe")
+    (@custom "watt.tests.v1" "{}")
+    (func (export "main") (result i32) (test (args) (expect 42)) i32.const 42))`
+  const user = [["watt.map.v1", "ff"], ["watt.bind.v1", "fe"], ["watt.tests.v1", "7b7d"]]
+
+  test(stage + " user sections stay on the production side of test extraction", () => {
+    const binary = run("build", source)
+    assert.equal(instance(binary).main(), 42)
+    assert.deepEqual(opaque(binary), user)
+    assert.deepEqual(opaque(run("check", source)), user)
+    assert.deepEqual(opaque(run("cover", source)), user)
+    const suite = run("test", source)
+    assert.deepEqual(read("production.wasm"), binary)
+    assert.deepEqual(opaque(suite), [])
+    const tests = instance(suite, { target: instance(binary) })
+    assert.deepEqual(Object.keys(tests), ["test_main"])
+    assert.equal(tests.test_main(), 1)
+    assert.match(run("target", source, 2), /ambiguous watt\.tests\.v1/)
+    const ordinary = source.replace("watt.tests.v1", "watt.tests.v1\\00")
+    assert.equal(instance(run("target", ordinary)).main(), 42)
+    assert.match(run("test", source.replace("(module", '(module (@custom "bad" (after memory))'), 2), /byte/)
+  })
+
+  test(stage + " generated trailers follow opaque sections with identical names", () => {
+    const binary = run("build", source)
+    for (const [command, name] of [["mapped", "watt.map.v1"], ["bound", "watt.bind.v1"]]) {
+      const wrapped = run(command, source)
+      const records = opaque(wrapped)
+      assert.deepEqual(records.slice(0, -1), user)
+      assert.equal(records.at(-1)[0], name)
+      assert.deepEqual(wrapped.subarray(0, binary.length), binary)
+      const trailer = wrapped.readUInt32LE(wrapped.length - 4)
+      assert.equal(trailer, command === "mapped" ? binary.length : 13)
+    }
+  })
+
+  test(stage + " runtime boundaries survive linking without importing type-only payloads", () => {
+    build("lib.wat", '(module (@custom "library" (after export)) (func (export "main") (result i32) i32.const 42))')
+    const entry = `(module (import-source "lib.wat" "main" (func $a (result i32)))
+      (@custom "caller" (after import)) (func (result i32) call $a))`
+    assert.deepEqual([...sections(build("linked.watt", entry))].map(s => s.id || s.name),
+      [1, "caller", 3, "library", 10])
+    assert.deepEqual(opaque(build("types.watt", `(module
+      (import-source "lib.wat" "main" (type $T (func (result i32))))
+      (func (type $T) i32.const 42))`)), [])
+    reject(entry.replace("(after import)", "(after export)"))
+    reject('(module ( @custom "x"))')
+  })
+
+  test(stage + " opaque sections use the module output budget", () => {
+    const name = "λ".repeat(513)
+    const payload = "x".repeat(262145)
+    const binary = build("large.wat", `(module (@custom "${name}" "${payload}"))`)
+    const [item] = [...sections(binary)]
+    assert.equal(item.name, name)
+    assert.deepEqual(item.payload, Buffer.from(payload))
+  })
+
+  test(stage + " guest rejects known offset data pending remapping", () => {
+    const raw = '(module (@custom "metadata.code.branch_hint" (before code) "\\00") (func))'
+    for (const input of [raw, fixture]) assert.match(reject(input), /unsupported branch hint near byte/)
+  })
+}
+
+if (customOnly) {
+  for (const [i, path] of args.slice(1).entries()) {
+    const stage = i ? "C3" : "C1"
+    const guest = new WebAssembly.Module(readFileSync(path))
+    const build = (file, text) => compile(guest, file, text)
+    const reject = text => compile(guest, "bad.wat", text, 2)
+    customCases(stage, build, reject)
+    guestCustomCases(stage, guest, build, reject)
+  }
+} else if (!referenceOnly) {
   test("native CLI runs both branches of a prebuilt WABT module", () => {
     const binary = assemble(mainModule(fixture))
     const { rows, stripped } = inspect(binary)

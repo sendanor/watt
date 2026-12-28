@@ -56,6 +56,29 @@ export function customCases(stage, build, reject) {
     check(build("custom.wat", custom), build("plain.wat", plain))
   })
 
+  test(stage + " custom names are UTF-8 byte ranges and payloads are opaque", () => {
+    const bytes = build("names.wat", String.raw`(module
+      (@custom "💰\00λ" "\ff" "\00\fe")
+      (@custom "" (before first))
+      (@custom "\f0\9f\92\b0\00\ce\bb" (after last) "")
+      (@custom "watt.tests.v1" "\ff")
+      (@custom "watt.tests.v1" "{}")
+      (@custom "metadata.code.branch_hint\00" "\80"))`)
+    assert.deepEqual([...sections(bytes)].map(describe), [
+      ["", ""], ["💰\0λ", "ff00fe"], ["💰\0λ", ""], ["watt.tests.v1", "ff"],
+      ["watt.tests.v1", "7b7d"], ["metadata.code.branch_hint\0", "80"],
+    ])
+  })
+
+  test(stage + " custom sections follow binary order around the data count", () => {
+    const bytes = build("count.wat", `(module (memory 1) (data "x") (func data.drop 0)
+      (@custom "a" (before code)) (@custom "b" (after datacount))
+      (@custom "c" (before datacount)) (@custom "d" (after code))
+      (@custom "e" (before data)) (@custom "f" (after data)))`)
+    assert.deepEqual([...sections(bytes)].map(s => s.id || s.name),
+      [1, 3, 5, "c", 12, "b", "a", 10, "d", "e", 11, "f"])
+  })
+
   test(stage + " custom sections from a source library survive exactly once", () => {
     const library = plain
       .replace("(func $private_function", '(@custom "lib" (before code) "\\fe")\n  (func $private_function')
@@ -79,6 +102,9 @@ export function customCases(stage, build, reject) {
       '(@custom)', '(@custom "\\ff" "bad name")', '(@custom "x" (before last))',
       '(@custom "x" (after first))', '(@custom "x" (before code) 42)',
       '(@custom "x" (before unknown))', '(@custom "x" (after memory))',
+      '(@custom "x" (before "code"))', '(@custom "x" (after code extra))',
+      '(@custom "\\ed\\a0\\80")', '(@custom "x" (after datacount))',
+      '(@custom "x" (before code) (after code))', '(@custom "x" (else code))',
     ]) reject("(module " + declaration + " (func))")
     reject('(module (func (@custom "x" "nested")))')
   })
