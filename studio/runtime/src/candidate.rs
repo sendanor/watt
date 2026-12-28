@@ -1,6 +1,6 @@
 //! Narrow WASI adapter for an untrusted, user-built tool. No imports
 //! from the Worker. Only the trusted Worker frames the input and outputs.
-use super::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, INPUT, OUTPUT};
+use super::{interpreter, Linker, Module, Store, StoreLimitsBuilder, INPUT, OUTPUT};
 use wasmi::{Caller, Error, StoreLimits};
 
 const WASI: &str = "wasi_snapshot_preview1";
@@ -397,9 +397,7 @@ pub(super) fn execute(
             .ok_or_else(|| Error::new("Missing bytes"))?
             .to_vec())
     };
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
+    let engine = interpreter();
     let code = take(&mut frame)?;
     if role == 8 {
         require(argc == 2 && count == 0 && names == 0 && code.len() <= 128 * 1024)?;

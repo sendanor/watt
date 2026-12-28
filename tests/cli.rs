@@ -157,7 +157,7 @@ fn invalid_features_and_cases_do_not_produce_output() {
         ("(func (test (args)))", "expected (test"),
         ("(func (result i32))", "invalid WebAssembly"),
         (
-            "(func (result v128) v128.const i32x4 0 0 0 0)",
+            "(func (param v128 v128) (result v128) local.get 0 local.get 1 i8x16.relaxed_swizzle)",
             "unsupported C0 feature",
         ),
         (
@@ -1596,4 +1596,47 @@ fn standalone_suites_require_valid_interface_and_suite_identifiers() {
             }
         }
     }
+}
+
+#[test]
+fn fixed_width_vectors_round_trip_through_scalar_entries() {
+    let p = Project::new("stable-vectors");
+    let source = r#"(module
+        (type $id (func (param v128) (result v128)))
+        (memory 1)
+        (global $n v128 (v128.const i32x4 0 1 2 40))
+        (func $id (type $id) local.get 0)
+        (func (export "main") (result i32)
+            (test (args) (expect 42))
+            (local $v v128)
+            (local.set $v (block (result v128)
+                (call $id (i32x4.add (global.get $n) (i32x4.splat (i32.const 2))))))
+            i32.const 0 local.get $v v128.store offset=1 align=1
+            (i32x4.extract_lane 3 (v128.load offset=1 align=1 (i32.const 0)))))"#;
+    p.put("vectors.wat", source);
+    let build = ["build", "vectors.wat", "-o", "vectors.wasm"];
+    p.cli(&build, 0);
+    let saved = p.read("vectors.wasm");
+    assert_eq!(p.cli(&["run", "vectors.wasm"], 0), "42\n");
+    assert_eq!(p.cli(&["test", "vectors.wat"], 0), "PASS test_main (1)\n");
+    let plain = source.replace("(test (args) (expect 42))", "");
+    p.put("vectors.wat", &plain);
+    p.cli(&build, 0);
+    assert_eq!(p.read("vectors.wasm"), saved);
+
+    for (from, to) in [
+        ("extract_lane 3", "extract_lane 4"),
+        ("i32x4.splat", "i64x2.splat"),
+        ("align=1", "align=32"),
+        ("i32x4 0 1 2 40", "i32x4 0 1 2"),
+        ("i32x4.add", "i8x16.relaxed_swizzle"),
+    ] {
+        p.put("vectors.wat", &plain.replace(from, to));
+        p.cli(&build, 2);
+        assert_eq!(p.read("vectors.wasm"), saved, "{to}");
+    }
+    let relaxed = wat::parse_str(plain.replace("i32x4.add", "i8x16.relaxed_swizzle")).unwrap();
+    fs::write(p.0.join("relaxed.wasm"), relaxed).unwrap();
+    let error = p.cli(&["run", "relaxed.wasm"], 2);
+    assert!(error.contains("relaxed SIMD"), "{error}");
 }

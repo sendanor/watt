@@ -28,7 +28,7 @@ scripts/environment.sh
 
 - The CLI tests check successful compilation, invalid syntax, type mismatches, bad imports and preservation of existing output on compilation errors.
 - The bootstrap check rebuilds the compiler through C3, compares C2 and C3 byte for byte and repeats the last rebuild in Node's WASI host. It checks passing and failing implementations across generations.
-- The compatibility check rebuilds C3 with an empty guest tool search path. C0, C3 and WABT compile the same nine [WAT files](../examples/compat) and one [generated module](../scripts/scalars.cjs). WABT validates the binaries with SIMD and reference types disabled. Node runs 151 scalar checks and compares results, memory, initialization, table calls and traps.
+- The compatibility check rebuilds C3 with an empty guest tool search path. C0, C3 and WABT compile the same nine [WAT files](../examples/compat) and one [generated module](../scripts/scalars.cjs). WABT validates the binaries with reference types disabled. Node runs 151 scalar checks and compares results, memory, initialization, table calls and traps.
 - Node runs C3 independently and compares its output byte for byte with C3 running under Wasmtime. C0, C3 and WABT must reject the same [35 invalid modules](../tests/compat-invalid.txt) during compilation or validation.
 - For WATT inputs, Node checks import bindings, re-exports, report contents and SHA-256 digests. It runs each compiler's suites against both compilers' outputs.
 - The environment check repeats the guest rebuild and shell tests on an image and a Git-backed directory. It compares numeric REPL records byte for byte with the native CLI and exercises report generation on both disks and after both restarts.
@@ -41,7 +41,7 @@ lowers to an ordinary Wasm conditional trap by default. With the setting off,
 eligible dynamic checks emit no instructions and remain subject to type
 validation.
 
-The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with SIMD and the reference-types extension disabled. Use explicit function signatures. The following forms work in both compilers.
+The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with the reference-types extension disabled. C0 accepts stable SIMD. [Guest parity](../PLAN.md) is in progress. Use explicit function signatures. The following forms work in both compilers.
 
 | Area | Supported input |
 | --- | --- |

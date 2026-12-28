@@ -297,6 +297,24 @@
 
   ;; Classify operands before copying the original instruction verbatim.
   (func $operands (param $op i32)
+    ;; The validator has checked the subopcode and lane range. The private
+    ;; copy keeps every byte of the instruction, including padded LEBs.
+    (if (i32.eq (local.get $op) (i32.const 253))
+      (then
+        (local.set $op (call $leb))
+        (if (i32.ge_u (local.get $op) (i32.const 256)) (then unreachable))
+        ;; Memory operations have two LEBs. Lane loads and stores also
+        ;; carry a single byte after the offset.
+        (if (i32.or (i32.lt_u (local.get $op) (i32.const 12))
+            (i32.lt_u (i32.sub (local.get $op) (i32.const 84)) (i32.const 10)))
+          (then (call $skip (i32.const 2))))
+        (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 21)) (i32.const 14))
+            (i32.lt_u (i32.sub (local.get $op) (i32.const 84)) (i32.const 8)))
+          (then (drop (call $octet))))
+        ;; Both v128.const and i8x16.shuffle have 16 literal bytes.
+        (if (i32.lt_u (i32.sub (local.get $op) (i32.const 12)) (i32.const 2))
+          (then (drop (call $take (i32.const 16)))))
+        (return)))
     (if (i32.eq (local.get $op) (i32.const 252))
       (then
         (local.set $op (call $leb))

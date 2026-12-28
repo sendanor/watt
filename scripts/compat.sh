@@ -45,7 +45,7 @@ for name in aliases bindings linked-pair report type-only branches identity reco
     cmp "$work/c3-$name.json" "$work/paired.json"
 done
 validate() {
-    wasm-validate --disable-reference-types --disable-simd "$1"
+    wasm-validate --disable-reference-types "$1"
 }
 for file in "$work"/*.wasm; do validate "$file"; done
 # Some inputs assemble under a newer proposal but fail profile validation.

@@ -147,7 +147,8 @@ fn key(suite: &[u8], target: &[u8]) -> Key {
 
 // The runner instantiates a fresh target and suite per case. Local memory
 // writes are deterministic, but growth can observe host resource pressure.
-// Exclude floats so NaN payload choices cannot change an assertion result.
+// Keep the reuse policy narrower than the compiler profile. Exclude both
+// floats and vectors so NaN payload choices cannot change an assertion result.
 fn deterministic_suite<'a>(suite: &'a [u8], target: &[u8]) -> Option<Vec<&'a str>> {
     fn inspect<'a>(bytes: &'a [u8], suite: bool, names: &mut Vec<&'a str>) -> Option<()> {
         let features = WasmFeatures::WASM2

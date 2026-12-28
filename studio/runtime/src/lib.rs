@@ -9,6 +9,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmi::core::TrapCode;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, Val};
 
+// The wasmi simd feature enables both instruction sets by default.
+// Keep module validation identical for execution, tools and measurements.
+fn interpreter() -> Engine {
+    let mut config = Config::default();
+    config
+        .consume_fuel(true)
+        .wasm_simd(true)
+        .wasm_relaxed_simd(false);
+    Engine::new(&config)
+}
+
 #[no_mangle]
 pub extern "C" fn set_test_cases(limit: usize) {
     assert!((1..=u32::MAX as usize).contains(&limit));
@@ -122,9 +133,7 @@ pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let (source, rest) = bytes.split_at(module);
         let (suite_bytes, command) = rest.split_at(tests);
-        let mut config = Config::default();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config);
+        let engine = interpreter();
         let module = Module::new(&engine, source)?;
         let suite = if suite_bytes.is_empty() {
             None
@@ -314,9 +323,7 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
             return Err("Invalid profile request".into());
         }
         let (binary, name) = bytes.split_at(size);
-        let mut config = Config::default();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config);
+        let engine = interpreter();
         let module = Module::new(&engine, binary)?;
         let (store, instance, _) = instantiate(&engine, &module, 2_000_000, prefix == 2)?;
         let call = instance.get_typed_func::<(), i32>(&store, std::str::from_utf8(name)?)?;
@@ -508,9 +515,7 @@ fn isolated_profiles() {
 pub extern "C" fn evaluate(check: bool) -> usize {
     use serde_json::json;
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
-        let mut config = Config::default();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config);
+        let engine = interpreter();
         let module = Module::new(&engine, bytes.as_slice())?;
         let (mut store, instance, _) = fresh(&engine, &module, 1_000_000)?;
         let main = instance.get_func(&store, "main").ok_or("Missing main")?;

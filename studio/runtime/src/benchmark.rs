@@ -20,9 +20,7 @@ thread_local! {
 
 fn load(bytes: &[u8], size: usize) -> Result<(Workload, String), Box<dyn std::error::Error>> {
     let (binary, harness) = bytes.split_at(size);
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
+    let engine = interpreter();
     let module = Module::new(&engine, binary)?;
     let suite = Module::new(&engine, harness)?;
     let metadata = suite

@@ -3020,9 +3020,9 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
         ),
         (
             "(global $first i32 (i32.const 5))",
-            "(global $next v128 (v128.const i32x4 0 0 0 0))",
-            "v128",
-            "v128 (v128.const i32x4 0 0 0 0)",
+            "(global $next externref (ref.null extern))",
+            "externref",
+            "externref (ref.null extern)",
             "i32 (i32.const 0)",
         ),
         (
@@ -3034,16 +3034,16 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
         ),
         (
             r#"(global $count (import "state" "count") i32)"#,
-            r#"(import "state" "next" (global $next (mut v128)))"#,
-            "v128",
-            "v128",
+            r#"(import "state" "next" (global $next (mut externref)))"#,
+            "externref",
+            "externref",
             "i64",
         ),
         (
             r#"(import "state" "count" (global i32))"#,
-            r#"(global $value (import "state" "value") v128)"#,
-            "v128",
-            "v128",
+            r#"(global $value (import "state" "value") externref)"#,
+            "externref",
+            "externref",
             "f64",
         ),
         (
@@ -3055,9 +3055,9 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
         ),
         (
             r#"(import "state" "count" (global i32))"#,
-            r#"(global $next (export "next") (mut v128) (v128.const i32x4 0 0 0 0))"#,
-            "v128",
-            "v128) (v128.const i32x4 0 0 0 0)",
+            r#"(global $next (export "next") (mut externref) (ref.null extern))"#,
+            "externref",
+            "externref) (ref.null extern)",
             "i32) (i32.const 0)",
         ),
         (
@@ -3282,8 +3282,12 @@ fn rejected_local_types_follow_the_first_member_of_a_binary_run() {
     let query = ["query", "locals.wat"];
     let build = ["build", "locals.wat", "--no-cache", "-o", "locals.wasm"];
     for (before, bad, after) in [
-        ("(local ", "v128", " i64)"),
-        ("(local $first i32) (local i32 i32) (local $v ", "v128", ")"),
+        ("(local ", "externref", " i64)"),
+        (
+            "(local $first i32) (local i32 i32) (local $v ",
+            "externref",
+            ")",
+        ),
         ("(local i64 f32 ", "externref", " externref)"),
         ("(local $a f32) (local ", "funcref", ")"),
     ] {
@@ -3334,14 +3338,14 @@ fn unsupported_signature_types_point_to_the_original_operand() {
         (
             "",
             "(type $t (func (param f32 ",
-            "v128",
+            "externref",
             "))) (func $a (param i32))",
         ),
         (repeated, "(type $t (func (result ", "externref", ")))"),
-        (repeated, "(func $c (param $v ", "v128", "))"),
+        (repeated, "(func $c (param $v ", "externref", "))"),
         (repeated, "(func $c (result ", "externref", ") unreachable)"),
         // The first user of this synthesized type has no written parameter.
-        ("(func (type 0))", "(func (param ", "v128", "))"),
+        ("(func (type 0))", "(func (param ", "externref", "))"),
         // Only function imports count in the source function index.
         (
             r#"(import "m" "n" (global i32)) (func $a (import "env" "f"))"#,
@@ -3352,7 +3356,7 @@ fn unsupported_signature_types_point_to_the_original_operand() {
         (
             import,
             r#"(import "m" "g" (func (param i32 "#,
-            "v128",
+            "externref",
             ")))",
         ),
         (
@@ -3421,12 +3425,13 @@ fn rejected_tags_and_type_forms_keep_their_own_source_location() {
     for (before, rejected) in [
         ("(func) ", "(tag (type $T))"),
         ("", "(tag (param i32))"),
+        ("(func) ", "(tag (param externref))"),
         ("(func) ", "(tag (param v128))"),
-        ("(tag (param i32)) ", "(tag (param v128))"),
-        ("", "(tag (param v128)) (func (param v128))"),
-        ("(func (param ", "v128)) (tag (param v128))"),
-        (r#"(import "m" "t" "#, "(tag (param v128)))"),
-        ("", r#"(tag (import "m" "t") (param v128))"#),
+        ("(tag (param i32)) ", "(tag (param externref))"),
+        ("", "(tag (param externref)) (func (param externref))"),
+        ("(func (param ", "externref)) (tag (param externref))"),
+        (r#"(import "m" "t" "#, "(tag (param externref)))"),
+        ("", r#"(tag (import "m" "t") (param externref))"#),
         ("(func) ", "(type (struct (field i32)))"),
         ("(func) ", "(type (array i32))"),
         ("", "(type (sub (func)))"),
@@ -3455,11 +3460,11 @@ fn single_result_blocks_select_only_unsupported_operands() {
         "  (func ($k) drop (; 🌊 v128 ;) ",
     );
     for (body, ty) in [
-        ("block (result v128) unreachable end", "v128"),
+        ("block (result externref) unreachable end", "externref"),
         ("(loop $again (result funcref) (unreachable))", "funcref"),
         (
-            "(if (result v128) (i32.const 1) (then unreachable) (else unreachable))",
-            "v128",
+            "(if (result externref) (i32.const 1) (then unreachable) (else unreachable))",
+            "externref",
         ),
     ] {
         let valid = format!("{prefix}{} drop))", body.replace(ty, "i32"));
@@ -3499,10 +3504,10 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     // The valid call shares a signature with $pair. Change only the use,
     // leaving the earlier declaration and all unrelated type uses intact.
     for (marker, expected, rejected) in [
-        ("call_indirect (param ", "i32", "v128"),
+        ("call_indirect (param ", "i32", "externref"),
         ("call_indirect (param i32) (result i32 ", "i64", "externref"),
         ("block $exit (result i32 ", "i64", "funcref"),
-        ("(block (param i32) (result i64 ", "f64", "v128"),
+        ("(block (param i32) (result i64 ", "f64", "externref"),
     ] {
         let start = source.find(marker).unwrap() + marker.len();
         let prefix = &source[..start];
@@ -3534,9 +3539,12 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     assert!(issue["message"]
         .as_str()
         .unwrap()
-        .contains("SIMD support is not enabled"));
+        .contains("tail calls support is not enabled"));
     let error = p.cli(&build, 2);
-    assert!(error.contains("SIMD support is not enabled"), "{error}");
+    assert!(
+        error.contains("tail calls support is not enabled"),
+        "{error}"
+    );
     assert_eq!(p.read("multi.wasm"), previous);
 }
 

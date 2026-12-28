@@ -989,7 +989,7 @@ fn local_type_location(
     None
 }
 
-// The C0 profile excludes SIMD and reference types. Parameter slots
+// The C0 profile still excludes reference types. Parameter slots
 // precede result slots in both the binary and the source declaration.
 fn unsupported_signature_operand(
     signature: &wasmparser::FuncType,
@@ -1000,7 +1000,7 @@ fn unsupported_signature_operand(
         .iter()
         .chain(signature.results())
         .enumerate()
-        .find(|(_, ty)| matches!(ty, ValType::V128 | ValType::Ref(_)))
+        .find(|(_, ty)| matches!(ty, ValType::Ref(_)))
 }
 
 fn signature_location<'a>(
@@ -1383,7 +1383,7 @@ fn code_location<'a>(
                     // A single result is encoded directly on the opcode.
                     // A stack mismatch at a supported type still belongs to
                     // the instruction, not its signature.
-                    if matches!(ty, BlockType::Type(ValType::V128 | ValType::Ref(_))) {
+                    if matches!(ty, BlockType::Type(ValType::Ref(_))) {
                         return instruction_type_location(&module(wat).ok()?, opcode, 0)
                             .or(Some(opcode));
                     }

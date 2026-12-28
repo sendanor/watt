@@ -52,6 +52,23 @@ impl Body {
             | I64Load32U { .. }
             | F32Load { .. }
             | F64Load { .. }
+            | V128Load { .. }
+            | V128Load8x8S { .. }
+            | V128Load8x8U { .. }
+            | V128Load16x4S { .. }
+            | V128Load16x4U { .. }
+            | V128Load32x2S { .. }
+            | V128Load32x2U { .. }
+            | V128Load8Splat { .. }
+            | V128Load16Splat { .. }
+            | V128Load32Splat { .. }
+            | V128Load64Splat { .. }
+            | V128Load32Zero { .. }
+            | V128Load64Zero { .. }
+            | V128Load8Lane { .. }
+            | V128Load16Lane { .. }
+            | V128Load32Lane { .. }
+            | V128Load64Lane { .. }
             | MemorySize { .. } => &["memory.read"],
             I32Store { .. }
             | I32Store8 { .. }
@@ -62,6 +79,11 @@ impl Body {
             | I64Store32 { .. }
             | F32Store { .. }
             | F64Store { .. }
+            | V128Store { .. }
+            | V128Store8Lane { .. }
+            | V128Store16Lane { .. }
+            | V128Store32Lane { .. }
+            | V128Store64Lane { .. }
             | MemoryFill { .. }
             | MemoryInit { .. }
             | DataDrop { .. }

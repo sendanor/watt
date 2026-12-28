@@ -4,7 +4,7 @@ use super::*;
 fn non_numeric_signatures_report_the_inline_test_location() -> Result<()> {
     use wasmparser::ValType::{F32, F64, I32, I64, V128};
 
-    // Validate the case constructor independently of the compiler's SIMD gate.
+    // Validate the case constructor independently of vector support in module signatures.
     let raw = r#"(module (func (export "id") (param i32) (result i32)
   (test (args 7) (expect 7)) local.get 0))"#;
     let case = |param, result| {

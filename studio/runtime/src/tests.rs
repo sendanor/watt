@@ -927,3 +927,27 @@ fn language_server_replays_an_isolated_transcript() {
     assert!(text.contains("REDUNDANT_ADD_ZERO"));
     assert!(text.contains("UNUSED_LOCAL"));
 }
+
+#[test]
+fn stable_simd_runs_but_relaxed_instructions_fail_before_execution() {
+    let source = r#"(module
+        (func (export "main") (result i32)
+            (i32x4.extract_lane 2 (v128.const i32x4 0 1 42 3))))"#;
+    let suite = r#"(module (import "target" "main" (func $main (result i32)))
+        (func (export "test_lane") (result i32)
+            call $main i32x4.splat i32x4.extract_lane 0 i32.const 42 i32.eq))"#;
+    assert_eq!(invoke(source, "", "main"), "42");
+    assert!(invoke(source, suite, "").contains("PASS test_lane"));
+    let unused =
+        "(func (param v128 v128) (result v128) local.get 0 local.get 1 i8x16.relaxed_swizzle)";
+    let invalid = |wat: &str| format!("{} {unused})", wat.strip_suffix(')').unwrap());
+    for error in [
+        invoke(&invalid(source), "", "main"),
+        invoke(source, &invalid(suite), ""),
+    ] {
+        assert!(
+            error.starts_with("Error:") && error.contains("relaxed SIMD"),
+            "{error}"
+        );
+    }
+}

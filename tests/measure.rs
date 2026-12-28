@@ -1713,3 +1713,45 @@ fn recheck_validates_the_saved_cases_before_publishing_a_verdict() {
         assert_eq!(p.read("current.json"), saved);
     }
 }
+
+#[test]
+fn vector_immediates_do_not_create_profile_sites() {
+    let p = project("vector-counters");
+    p.put(
+        "vector.wat",
+        r#"(module
+        (memory 1)
+        (global $seed v128 (v128.const i32x4 42 11 253 64))
+        (func (export "main") (result i32)
+            i32.const 0 global.get $seed v128.store offset=256
+            i32.const 0 v128.load32_zero offset=256
+            v128.const i32x4 11 253 64 42
+            i8x16.shuffle 0 1 2 3 16 17 18 19 20 21 22 23 24 25 26 27
+            i32.const 0 i32x4.replace_lane 1
+            i32.const 0 i32x4.splat i32x4.add
+            i32x4.extract_lane 0
+            i32.const 0 i32.const 0 v128.load offset=256
+            v128.store8_lane offset=512 0
+            i32.const 0 v128.const i64x2 0 0
+            v128.load8_lane offset=512 15 i8x16.extract_lane_u 15
+            i32.eq i32.const 41 i32.add))"#,
+    );
+    p.cli(&["build", "vector.wat", "-o", "vector.wasm"], 0);
+    let original = p.read("vector.wasm");
+    let report = json_run(
+        &p,
+        &[
+            "profile",
+            "vector.wasm",
+            "--no-sampling",
+            "--pprof",
+            "vector.pb",
+        ],
+    );
+    assert_eq!(report["results"], json!([42]));
+    check_pprof(&p.read("vector.pb"), &report);
+    p.put("measure.watt", include_str!("../bootstrap/measure.watt"));
+    p.cli(&["build", "measure.watt", "-o", "meter.wasm"], 0);
+    compare_counters(&p, &original, &report);
+    assert_eq!(p.read("vector.wasm"), original);
+}

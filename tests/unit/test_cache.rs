@@ -69,6 +69,9 @@ fn only_deterministic_passes_can_be_reused_and_verified() -> Result<()> {
     let yes = target("i32.const 1")?;
     let no = target("i32.const 0")?;
     let namespace = store.0.join(DIRECTORY);
+    let vector = target("v128.const i32x4 1 2 3 4 i32x4.extract_lane 0")?;
+    assert_eq!(options.run(&store.0, &project, &suite, &vector)?, 0);
+    assert!(!namespace.exists());
     assert_eq!(options.run(&store.0, &project, &suite, &float)?, 0);
     assert!(!namespace.exists());
 

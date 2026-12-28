@@ -884,3 +884,69 @@ fn host_effects_require_a_separator_between_the_two_import_names() {
         }
     }
 }
+
+#[test]
+fn vector_memory_effects_include_partial_and_lane_accesses() {
+    let p = Project::new("vector-effects");
+    for (effect, ops) in [
+        (
+            "memory.read",
+            &[
+                "load",
+                "load8x8_s",
+                "load8x8_u",
+                "load16x4_s",
+                "load16x4_u",
+                "load32x2_s",
+                "load32x2_u",
+                "load8_splat",
+                "load16_splat",
+                "load32_splat",
+                "load64_splat",
+                "load32_zero",
+                "load64_zero",
+                "load8_lane 15",
+                "load16_lane 7",
+                "load32_lane 3",
+                "load64_lane 1",
+            ][..],
+        ),
+        (
+            "memory.write",
+            &[
+                "store",
+                "store8_lane 15",
+                "store16_lane 7",
+                "store32_lane 3",
+                "store64_lane 1",
+            ][..],
+        ),
+    ] {
+        for op in ops {
+            let read = op.starts_with("load");
+            let vector = if !read || op.contains("_lane") {
+                "local.get 0"
+            } else {
+                ""
+            };
+            let drop = if read { "drop" } else { "" };
+            let source = format!(
+                r#"(module (memory 1)
+                (func $access (param v128) i32.const 0 {vector} v128.{op} {drop})
+                (func (export "main") (result i32) (effects {effect})
+                    v128.const i32x4 1 2 3 4 call $access i32.const 42))"#
+            );
+            let build = ["build", "effects.wat", "-o", "effects.wasm"];
+            p.put("effects.wat", &source);
+            p.cli(&build, 0);
+            let previous = p.read("effects.wasm");
+            p.put("effects.wat", &source.replace(effect, ""));
+            let error = p.cli(&build, 2);
+            assert!(
+                error.contains("UNDECLARED_EFFECT") && error.contains(effect),
+                "{op}: {error}"
+            );
+            assert_eq!(p.read("effects.wasm"), previous);
+        }
+    }
+}
