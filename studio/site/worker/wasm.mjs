@@ -244,8 +244,15 @@ function runCandidate(runtime, code, args, files, outputs, role, stdin, names, c
   }
   const length = vm.candidate(args.length, outputs.length, names.length, role);
   if (length < 0) throw Error("compiler: " + decode(new Uint8Array(vm.memory.buffer, vm.output(), -length)));
-  if (catalog && length === 0) return null; // Runtime verified the complete catalog and LF.
   const result = new DataView(vm.memory.buffer, vm.artifact(), length);
+  // Only the trusted interpreter can produce the length of a verified export.
+  // Empty guest output, including empty stdout, still has two frame prefixes.
+  if (catalog && catalog.length + 9 > 1048576 && role === 4 && !outputs.length &&
+      args.length === 2 && args[0] === "library.wasm" && args[1] === "export") {
+    if (length !== 4 || result.getUint32(0, true) !== catalog.length + 1)
+      throw Error("Incomplete library export");
+    return null;
+  }
   const writes = new Map();
   p = 0;
   function next() {

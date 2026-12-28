@@ -1004,9 +1004,13 @@ fn local_type_location(
     None
 }
 
-// Suite bindings still use scalar arguments even when production code
-// accepts vectors. Both profiles exclude references. Parameter slots
-// precede result slots in both the binary and the source declaration.
+// The active production profile permits the two nullable reference
+// types. A suite still needs scalar values for every argument and result.
+fn unsupported_reference(ty: wasmparser::RefType) -> bool {
+    ty != wasmparser::RefType::FUNCREF && ty != wasmparser::RefType::EXTERNREF
+}
+
+// Parameter slots precede results in the binary and the source declaration.
 fn unsupported_signature_operand(
     signature: &wasmparser::FuncType,
     scalar_only: bool,
@@ -1017,7 +1021,11 @@ fn unsupported_signature_operand(
         .iter()
         .chain(signature.results())
         .enumerate()
-        .find(|(_, ty)| matches!(ty, ValType::Ref(_)) || scalar_only && matches!(ty, ValType::V128))
+        .find(|(_, ty)| match ty {
+            ValType::Ref(reference) => scalar_only || unsupported_reference(*reference),
+            ValType::V128 => scalar_only,
+            _ => false,
+        })
 }
 
 fn signature_location<'a>(
@@ -1130,14 +1138,40 @@ fn signature_location<'a>(
     first
 }
 
-fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<usize> {
+// A validator offset addresses an encoded instruction, not a byte in the WAT.
+// Resolve the ordinal within just this initializer, including its implicit end.
+fn initializer_instruction(expr: &wasmparser::ConstExpr<'_>, offset: usize) -> Option<usize> {
+    expr.get_operators_reader()
+        .into_iter_with_offsets()
+        .position(|op| matches!(op, Ok((_, at)) if at == offset))
+}
+
+// Parse only the original expression on the error path. WAST visits folded
+// operands before their parent, in the same order as the binary. The implicit
+// end has no spelling, so keep the expression start for a final type error.
+fn initializer_site(wat: &str, start: usize, end: usize, index: usize) -> Option<usize> {
+    let mut buffer = wast::parser::ParseBuffer::new(wat.get(start..end)?).ok()?;
+    buffer.track_instr_spans(true);
+    let expr = wast::parser::parse::<wast::core::Expression>(&buffer).ok()?;
+    Some(
+        expr.instr_spans?
+            .get(index)
+            .map_or(start, |span| start + span.offset()),
+    )
+}
+
+fn global_location(wat: &str, ordinal: usize, instruction: Option<usize>) -> Option<usize> {
     let root = module(wat).ok()?;
     let field = root
         .children
         .iter()
         .filter(|f| f.head() == "global" && !f.children.iter().any(|c| c.head() == "import"))
         .nth(ordinal)?;
-    Some(global_operand(field, in_initializer))
+    let start = global_operand(field, instruction.is_some());
+    match instruction {
+        Some(i) => initializer_site(wat, start, field.start + field.text.len() - 1, i),
+        None => Some(start),
+    }
 }
 
 fn global_operand(field: &Form<'_>, in_initializer: bool) -> usize {
@@ -1180,7 +1214,7 @@ fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
             }
         }
         TypeRef::Table(table) if !table.table64 => {
-            if table.element_type != wasmparser::RefType::FUNCREF {
+            if unsupported_reference(table.element_type) {
                 1 + usize::from(table.maximum.is_some())
             } else if table.maximum.is_some_and(|max| max < table.initial) {
                 1
@@ -1225,16 +1259,22 @@ fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
     ty: impl FnOnce(T) -> wasmparser::TypeRef,
 ) -> Option<usize> {
     let root = module(wat).ok()?;
-    // C0 permits one memory and one table. An excess definition fails at
-    // the section count, before any item. Imports consume a slot as well.
+    // Excess definitions fail at the section count, before any item.
+    // Include imports. The pinned wasmparser's private MAX_WASM_TABLES
+    // is 100 with reference types, independent of the runtime store grant.
     if offset < section.original_position() {
-        return Some(root.declaration(kind, &["import"], 1)?.start);
+        let limit = if kind == "memory" { 1 } else { 100 };
+        return Some(root.declaration(kind, &["import"], limit)?.start);
     }
     let (ordinal, item) = section_item(section.into_iter_with_offsets(), offset)?;
-    Some(resource_location(
-        root.declaration(kind, &[], ordinal)?,
-        ty(item),
-    ))
+    // Inline table imports have the same head as definitions in WAT,
+    // but their slots belong to the binary import section.
+    let field = root
+        .children
+        .iter()
+        .filter(|f| f.head() == kind && !f.children.iter().any(|child| child.head() == "import"))
+        .nth(ordinal)?;
+    Some(resource_location(field, ty(item)))
 }
 
 fn segment_location(
@@ -1242,21 +1282,22 @@ fn segment_location(
     kind: &str,
     owner: &str,
     ordinal: usize,
-    in_offset: bool,
+    instruction: Option<usize>,
 ) -> Option<usize> {
     let root = module(wat).ok()?;
     // Both passive segments and inline memory/table contents have binary
     // segment indices, even though neither has a written offset.
     let field = root.declaration(kind, &[owner], ordinal)?;
-    if in_offset {
+    if let Some(i) = instruction {
         let expr = field
             .children
             .iter()
             .find(|c| c.text.starts_with('(') && c.head() != owner)?;
+        let end = expr.start + expr.text.len();
         if expr.head() == "offset" {
-            return Some(expr.children.get(1).unwrap_or(expr).start);
+            return initializer_site(wat, expr.children.get(1)?.start, end - 1, i);
         }
-        return Some(expr.start);
+        return initializer_site(wat, expr.start, end, i);
     }
     Some(field.start)
 }
@@ -1293,24 +1334,28 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
             }
             Payload::GlobalSection(globals) if globals.range().contains(&offset) => {
                 let (ordinal, global) = section_item(globals.into_iter_with_offsets(), offset)?;
-                let in_initializer = global
-                    .init_expr
-                    .get_binary_reader()
-                    .range()
-                    .contains(&offset);
-                return global_location(wat, ordinal, in_initializer);
+                let instruction = initializer_instruction(&global.init_expr, offset);
+                return global_location(wat, ordinal, instruction);
             }
             Payload::DataSection(data) if data.range().contains(&offset) => {
                 let (ordinal, segment) = section_item(data.into_iter_with_offsets(), offset)?;
-                let in_offset = matches!(segment.kind, wasmparser::DataKind::Active { offset_expr, .. }
-                    if offset_expr.get_binary_reader().range().contains(&offset));
-                return segment_location(wat, "data", "memory", ordinal, in_offset);
+                let instruction = match segment.kind {
+                    wasmparser::DataKind::Active { offset_expr, .. } => {
+                        initializer_instruction(&offset_expr, offset)
+                    }
+                    _ => None,
+                };
+                return segment_location(wat, "data", "memory", ordinal, instruction);
             }
             Payload::ElementSection(elements) if elements.range().contains(&offset) => {
                 let (ordinal, segment) = section_item(elements.into_iter_with_offsets(), offset)?;
-                let in_offset = matches!(segment.kind, wasmparser::ElementKind::Active { offset_expr, .. }
-                    if offset_expr.get_binary_reader().range().contains(&offset));
-                return segment_location(wat, "elem", "table", ordinal, in_offset);
+                let instruction = match segment.kind {
+                    wasmparser::ElementKind::Active { offset_expr, .. } => {
+                        initializer_instruction(&offset_expr, offset)
+                    }
+                    _ => None,
+                };
+                return segment_location(wat, "elem", "table", ordinal, instruction);
             }
             Payload::ExportSection(exports) if exports.range().contains(&offset) => {
                 // The encoder expands inline exports in module field order.
@@ -1391,7 +1436,10 @@ fn code_location<'a>(
                 Operator::Block { blockty }
                 | Operator::Loop { blockty }
                 | Operator::If { blockty } => blockty,
-                Operator::CallIndirect { type_index, .. } => BlockType::FuncType(type_index),
+                Operator::CallIndirect { type_index, .. }
+                | Operator::ReturnCallIndirect { type_index, .. } => {
+                    BlockType::FuncType(type_index)
+                }
                 _ => BlockType::Empty,
             };
             match site {
@@ -1400,7 +1448,8 @@ fn code_location<'a>(
                     // A single result is encoded directly on the opcode.
                     // A stack mismatch at a supported type still belongs to
                     // the instruction, not its signature.
-                    if matches!(ty, BlockType::Type(ValType::Ref(_))) {
+                    if matches!(ty, BlockType::Type(ValType::Ref(reference)) if unsupported_reference(reference))
+                    {
                         return instruction_type_location(&module(wat).ok()?, opcode, 0)
                             .or(Some(opcode));
                     }

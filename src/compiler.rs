@@ -5,7 +5,7 @@ use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,10 +36,13 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-// TODO WATT-057 Validate stable vector instructions consistently in C0, the guest and Studio.
+// Keep the feature set aligned with the self-hosted compiler and Studio.
 pub fn validate(bytes: &[u8]) -> Result<()> {
-    // WASM2 includes fixed-width SIMD. Relaxed operators require a separate profile.
-    let profile = WasmFeatures::WASM2 - WasmFeatures::REFERENCE_TYPES;
+    // WASM2 includes fixed-width SIMD and nullable function and external
+    // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
+    // Extended constants add integer add/sub/mul. Reading a defined global
+    // would require GC, which remains outside this profile.
+    let profile = WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST;
     Validator::new_with_features(profile)
         .validate_all(bytes)
         .map_err(ValidationError)
@@ -149,6 +152,7 @@ struct Linker<'a> {
     test_contracts: source::contract::Rules,
     linked_contracts: BTreeMap<u32, source::contract::Rule>,
     linked_effects: source::effects::LinkedLimits,
+    library_references: BTreeSet<u32>,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
@@ -1390,11 +1394,22 @@ impl Linker<'_> {
                         Some(probes) if entry => {
                             probes.body(map, &mut self.code, body, &mut sites)?
                         }
-                        _ if !sites.is_empty() => {
+                        _ if !entry || !sites.is_empty() => {
                             let mut function = map.new_function_with_parsed_locals(&body)?;
                             let mut reader = body.get_operators_reader()?;
                             while !reader.eof() {
-                                sites.instruction(map, &mut reader, &mut function)?;
+                                let position = reader.original_position();
+                                let instruction = map.parse_instruction(&mut reader)?;
+                                // A library export can be the sole declaration authorizing
+                                // ref.func. Record the emitted post-contract reference
+                                // before dropping the export at the entry boundary.
+                                if !entry {
+                                    if let enc::Instruction::RefFunc(index) = instruction {
+                                        self.library_references.insert(index);
+                                    }
+                                }
+                                sites.record(position, &instruction, &function)?;
+                                function.instruction(&instruction);
                             }
                             self.code.function(&function);
                         }
@@ -1460,6 +1475,12 @@ impl Linker<'_> {
         }
         if let Some(start) = start {
             module.section(&start);
+        }
+        // Append a declarative segment after all entry segments so that
+        // table.init and elem.drop retain their original operand indices.
+        if !self.library_references.is_empty() {
+            let functions: Vec<_> = self.library_references.iter().copied().collect();
+            elements.declared(enc::Elements::Functions(&functions));
         }
         if !elements.is_empty() {
             module.section(&elements);

@@ -456,11 +456,42 @@ fn large_catalog_exports_must_match_the_public_bytes_and_newline() {
         "π".repeat(1 << 19)
     );
     let run = |guest: &str| tool(guest, 4, &args, &[], &catalog, &[]);
-    assert!(run(source).unwrap().is_empty());
+    let receipt = ((catalog.len() + 1) as u32).to_le_bytes();
+    assert_eq!(run(source).unwrap(), receipt);
     let newline = "(call $print (i32.const 1) (i32.const 4240))";
+    let body = "(call $send (i32.const 1) (i32.const 65536) (i32.sub (global.get $end) (i32.const 65536)))";
+    // Split inside a multi-byte character, then append the LF in the last write.
+    let split = catalog.find('π').unwrap() + 1;
+    let chunked = source
+        .replace(
+            body,
+            &format!(
+                "
+        (i32.store8 (global.get $end) (i32.const 10))
+        (call $send (i32.const 1) (i32.const 65536) (i32.const {split}))
+        (call $send (i32.const 1) (i32.const {}) (i32.const {}))",
+                65536 + split,
+                catalog.len() + 1 - split
+            ),
+        )
+        .replace(newline, "");
+    assert_eq!(run(&chunked).unwrap(), receipt);
     for changed in [
         source.replace(newline, ""),
         source.replace(newline, &newline.repeat(2)),
+        source.replace(newline, "(call $print (i32.const 1) (i32.const 4256))"),
+        source.replace(
+            newline,
+            &format!("{newline} (call $print (i32.const 2) (i32.const 4240))"),
+        ),
+        source.replace(
+            body,
+            "(call $send (i32.const 1) (i32.const 65536) (i32.const 4))",
+        ),
+        source.replace(
+            "(call $read_catalog)",
+            "(call $send (i32.const 1) (i32.const 65536) (i32.const 1))",
+        ),
         source.replace(
             "(call $read_catalog)",
             "(call $read_catalog) (i32.store8 (i32.const 65536) (i32.const 0))",
@@ -468,6 +499,36 @@ fn large_catalog_exports_must_match_the_public_bytes_and_newline() {
     ] {
         assert!(run(&changed).unwrap_err().contains("Tool I/O limit"));
     }
+    for stop in ["unreachable", "(call $exit (i32.const 7))"] {
+        assert!(run(&source.replace(newline, &format!("{newline} {stop}"))).is_err());
+    }
+    // The full input is charged once. Even zero-length reads at EOF cost
+    // 1 KiB per call, so 4096 of them after 4 MiB must exceed the budget.
+    let full = "x".repeat(4 << 20);
+    let idle = source.replace(
+        newline,
+        &format!(
+            "{newline}
+        (global.set $end (i32.const 4096))
+        (loop $again
+          (drop (call $read (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 72)))
+          (global.set $end (i32.sub (global.get $end) (i32.const 1)))
+          (br_if $again (global.get $end)))"
+        ),
+    );
+    assert!(tool(&idle, 4, &args, &[], &full, &[])
+        .unwrap_err()
+        .contains("budget exhausted"));
+    let shifted = source.replace("(call $arguments)", "");
+    let shifted = shifted.replace(
+        "(if (i32.eq (global.get $op) (i32.const 4192))",
+        "(if (i32.const 1)",
+    );
+    for other in [&["tool", "export"], &["library.wasm", "orgs"]] {
+        assert!(tool(&shifted, 4, other, &[], &catalog, &[]).is_err());
+    }
+    assert!(tool(source, 4, &args, &["f"], &catalog, &[]).is_err());
+    assert!(tool(source, 5, &args, &[], &catalog, &[]).is_err());
 }
 
 #[test]

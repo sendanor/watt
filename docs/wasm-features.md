@@ -28,6 +28,38 @@ address widths. Threads require a host and worker design before any shared
 execution. No feature grants a new import, tool permission or implicit runtime.
 Changes to syntax, policy and ABI require a decision before implementation.
 
+## Profile decisions of 28 December 2026
+
+These decisions define acceptance criteria. The baseline and the fixed-width
+SIMD revision below do not implement the other profiles.
+
+- **WATT-059 and WATT-069.** Preserve standard branch hints and valid user
+  `@custom` sections by default. Keep opaque section payloads byte for byte
+  in their legal order. A rewrite must validate and relocate known hint
+  offsets. A malformed known hint must produce a precise diagnostic without
+  publishing partial results. Ordinary execution may ignore custom data.
+  Never execute or interpret unknown payloads. Byte preservation alone
+  cannot establish that an unknown offset still has its original meaning.
+  Removing user metadata requires an explicit setting.
+- **WATT-060.** On Wasmtime 25.0.3 the crate feature `gc` may supply the
+  representation for `externref`. Keep the GC proposal and typed function
+  references disabled in both the module validator and the execution
+  engines until their own gates pass. Exercise null and non-null host
+  values without adding imports to the default host.
+- **WATT-063 and WATT-070.** Where an operator specifies a public program
+  memory budget, include every distinct linear memory once even if it is
+  imported under multiple names. Track initial allocation and successful
+  growth with checked arithmetic. A failed operation must not consume
+  additional budget. Keep the host's test driver on a separate grant.
+  A further per-memory ceiling requires an explicit operator setting and
+  evidence of need. Keep module maxima and address checks. A local host
+  adds no default restriction below the true supported maximum.
+- **WATT-066.** Establish standard assembly, validation and rejection first.
+  A valid module may require an unavailable execution capability. Report
+  that distinction before invocation. Propose compatible engine versions
+  and test both hosts independently before enabling execution. Do not
+  fall back to another engine or turn an uncaught exception into a trap.
+
 ## Reproduce the starting point
 
 At `960459f30c523e0fc8b1767647c26ab9ec044175177df1ff018a45ae82bfe96b`,
@@ -61,13 +93,32 @@ These selected cases isolate gaps. They do not measure general conformance.
 The native validator disables SIMD and reference types at this revision.
 The linker discards custom sections. The local program limiter accepts 128
 pages and denies 129 and 160. Its 8 MiB limit differs from the Studio tool
-limit and the native 16 MiB default. A one-page memory64 probe demonstrates
+limit and the native 16 MiB default at `960459f`. The current native
+host [makes the two size limits optional](resource-boundaries.md). A one-page memory64 probe demonstrates
 address width only. The atomic probe uses one thread.
+
+## Measurement arguments and reports
+
+These are the accepted WATT-033 and WATT-034 requirements. The existing
+measurement commands and v1 reports keep their current behavior. Check the
+[implementation plan](../PLAN.md) before relying on the following extensions.
+
+- Match benchmark `(args ...)` and `(expect ...)` lists to the parameter
+  and result types of the selected export, in order. Use the same value
+  rules for repeated profile arguments such as `--arg 42 --arg -1`.
+- Infer scalar types from the signature. A vector takes one WAT constant
+  such as `--arg '(v128.const i32x4 1 2 3 4)'`. Reject invalid types, arity
+  and lane values before timing begins.
+- For new signatures, use a separate v2 report with ordered parameter and
+  result types. Record each argument and each result of each iteration as
+  a fixed-width hexadecimal bit string. Preserve i64 and v128 bits, signed
+  zero and NaN payloads. Compare the original and instrumented outputs
+  before publishing a report. Retain the scalar v1 fixtures unchanged.
 
 ## Stable SIMD implementation
 
-The candidate uses standard `v128` and the fixed-width `0xfd` instruction set.
-C0 validates with the WebAssembly 2.0 feature set minus reference types.
+Revision `afc29ac` supports standard `v128` and the fixed-width `0xfd` instruction set.
+At the SIMD milestone C0 validated with the WebAssembly 2.0 feature set minus reference types.
 The self-hosted compiler uses the same vector type in flat and folded WAT.
 WATT Studio explicitly disables relaxed instructions when enabling SIMD in
 the interpreter. The test cache excludes modules that use vectors. Profile
@@ -80,6 +131,27 @@ The same 36 probes gave 14 successful builds each for C0, C1 and C3,
 Studio interpreter. Only `simd` and `simd_csv` changed from rejected to accepted.
 The profile limits and the other 34 outcomes were unchanged. This is a
 local result. It does not describe the deployed service.
+
+## Direct and indirect tail calls
+
+The shared profile adds `return_call` and `return_call_indirect`. C0 enables
+the tail-call feature in its binary validator. The guest checks argument
+and result types before it emits either instruction. A caller can use an
+existing table, with the same permissions and runtime checks as an ordinary
+indirect call. The test cache retains its narrower feature set.
+
+After a fresh bootstrap, run the focused check with Node 24 and WABT
+with `--enable-tail-call` support.
+
+```sh
+WATT="$PWD/target/debug/watt" node scripts/check-tail-calls.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+The check executes both 20,000-step loops, verifies the caller's test labels
+and checks that rejected input leaves the last good binary intact. The CLI
+tests cover traps, fuel and effects. The Studio test samples the ordinary
+caller across both loops. See [trace events](../bootstrap/measure.md) for
+the difference between a transfer and a suspended call.
 
 ## SIMD acceptance procedure
 
@@ -122,3 +194,43 @@ Record exact commits, lockfiles, commands, profiles, tool versions, fixture
 and artifact digests, rejected cases and retained outputs. Independent QA
 checks those records and the exact candidate before integration. Keep the
 [full checks](../bootstrap/seed.md#verify-and-rebuild) and release approvals.
+
+## Reference types and tables
+
+WATT-060 covers nullable function and external references in ordinary WAT.
+WATT-061 depends on that baseline and adds typed calls separately. The
+`gc` feature of Wasmtime 25.0.3 supplies storage for `externref`. Both
+the [host](../src/host/cache.rs) and the [profiler](../src/measure/profile.rs)
+enable ordinary reference types and disable typed function references,
+Wasm GC and relaxed SIMD. Keep the [disabled proposals](../tests/references/disabled.txt)
+out of source builds and precompiled runs, including the profiler. Keep
+the `call_ref` controls negative until WATT-061.
+
+Run the [reference check](../scripts/check-references.mjs) from the project
+root with WABT and Node 24. Use `--reference-only` for the independent
+reference. Add C0 with `--native` and an absolute path to the matching CLI.
+For the WATT-060 candidate, supply the matching C1 and C3 binaries to
+run the same fixtures through both guests, C0 and WABT. The independent
+reference check alone does not establish compiler acceptance.
+
+```sh
+node scripts/check-references.mjs --reference-only
+WATT="${WATT:?}" node scripts/check-references.mjs --native
+WATT="${WATT:?}" node scripts/check-references.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+Compare module imports and exports, table contents, indirect calls and
+traps in V8. The [tail transfer](../tests/references/transfer.wat) selects
+table 1 by index and by name. Its active element offset uses an extended
+constant expression. The callee returns one SIMD lane as a scalar.
+Check an opaque object by identity across two tables. Require
+the pure host to reject imports. Every [invalid input](../tests/references/invalid.txt)
+must leave the previous output intact. With reference types disabled, the
+legacy [bulk table example](../examples/compat/segments.wat) must still
+validate. The [CLI tests](../tests/references.rs) exercise linked references
+to guarded functions, table effects and native store limits. The
+[measurement tests](../tests/guest_coverage.rs) check both profiling copies
+and exercise a padded two-byte table index in the trace copy. The same
+file checks guest source maps and linked declarations. An import used only
+to check a type must add no runtime element segment. Two aliases of a
+single library function still need separate local declarations for `ref.func`.
