@@ -377,7 +377,7 @@
     (loop $more
       (local.set $words (i32.sub (local.get $words) (i32.const 1)))
       (local.set $size (i32.add (local.get $size)
-        (call $len (i32.load offset=19500 (i32.mul (local.get $words) (i32.const 4))))))
+          (call $len (i32.load offset=19500 (i32.mul (local.get $words) (i32.const 4))))))
       (br_if $more (local.get $words)))
     local.get $size)
 
@@ -419,8 +419,8 @@
           (then
             ;; Accept signed numbers. Reject an empty value, --flag or -o.
             (if (i32.or (i32.eqz (i32.load8_u (local.get $value)))
-                  (i32.or (i32.eq (i32.load16_u (local.get $value)) (i32.const 0x2d2d))
-                    (call $same (local.get $value) (i32.const 4250))))
+                (i32.or (i32.eq (i32.load16_u (local.get $value)) (i32.const 0x2d2d))
+                  (call $same (local.get $value) (i32.const 4250))))
               (then (call $usage)))
             (i32.store offset=19500 (i32.mul (local.get $words) (i32.const 4)) (local.get $value))
             (local.set $words (i32.add (local.get $words) (i32.const 1)))
