@@ -13,6 +13,10 @@ const closed = fixture("extended-const-closed.wat.txt")
 const imported = fixture("extended-const.wat.txt")
 const invalid = fixture("extended-const-invalid.txt").trimEnd().split("\n")
 const scalar = '(module (global (export "value") i32 (i32.const 42)) (global (export "zero") f64 f64.const -0))'
+// Scalar globals before extended constants. The guest reserves five bytes
+// for each section size, so equivalent C0 and guest modules differ on disk.
+const scalarNative = "0061736d010000000612027f00412a0b7c004400000000000000800b0710020576616c75650300047a65726f0301"
+const scalarGuest = "0061736d01000000069280808000027f00412a0b7c004400000000000000800b079080808000020576616c75650300047a65726f0301"
 const guests = process.argv.slice(2).map(file => new WebAssembly.Module(readFileSync(file)))
 assert.equal(guests.length, 2, "Supply the C1 and C3 compilers")
 const work = mkdtempSync(join(tmpdir(), "watt-extended-const-"))
@@ -37,6 +41,8 @@ function run(command, args, expected = 0) {
 
 function compile(guest, source, status = 0) {
   writeFileSync(input, source)
+  // Success must provide fresh bytes. Rejections must preserve the previous module.
+  if (!status) rmSync(output, { force: true })
   if (guest) {
     const log = join(work, "diagnostic")
     const stderr = openSync(log, "w")
@@ -98,10 +104,12 @@ function check(source) {
 try {
   for (const source of [scalar, closed, imported]) {
     writeFileSync(input, source)
+    rmSync(output, { force: true })
     run("wat2wasm", [...enable, "module.wat", "-o", "module.wasm"])
     check(source)
     for (const compiler of [null, ...guests]) {
-      compile(compiler, source)
+      const bytes = compile(compiler, source)
+      if (source === scalar) assert.equal(bytes.toString("hex"), compiler ? scalarGuest : scalarNative)
       check(source)
     }
   }
