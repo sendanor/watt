@@ -39,7 +39,7 @@ The private interpreter's transfer counter does not cover this path.
 
 - **Inputs.** [Program invocation](../studio/site/worker/wasm.mjs#L191)
   (`5404172`) counts the binary, optional suite and either encoded call or
-  coverage copy together. [Private commands](../studio/site/worker/wasm.mjs#L225)
+  coverage copy together. [Private commands submitted by the Worker](../studio/site/worker/wasm.mjs#L225)
   (`177d4f8`) instead pay four bytes per field plus its payload, including
   code, stdin, arguments, grants and file pairs. Both stop above 1 MiB
   before execution. [Private code](../studio/runtime/src/candidate.rs#L471)

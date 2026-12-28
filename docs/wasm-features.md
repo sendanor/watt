@@ -28,6 +28,38 @@ address widths. Threads require a host and worker design before any shared
 execution. No feature grants a new import, tool permission or implicit runtime.
 Changes to syntax, policy and ABI require a decision before implementation.
 
+## Profile decisions of 28 December 2026
+
+These decisions define acceptance criteria. The baseline and the fixed-width
+SIMD candidate below do not implement the other profiles.
+
+- **WATT-059 and WATT-069.** Preserve standard branch hints and valid user
+  `@custom` sections by default. Keep opaque section payloads byte for byte
+  in their legal order. A rewrite must validate and relocate known hint
+  offsets. A malformed known hint must produce a precise diagnostic without
+  publishing partial results. Ordinary execution may ignore custom data.
+  Never execute or interpret unknown payloads. Byte preservation alone
+  cannot establish that an unknown offset still has its original meaning.
+  Removing user metadata requires an explicit setting.
+- **WATT-060.** On Wasmtime 25.0.3 the crate feature `gc` may supply the
+  representation for `externref`. Keep the GC proposal and typed function
+  references disabled in both the module validator and the execution
+  engines until their own gates pass. Exercise null and non-null host
+  values without adding imports to the default host.
+- **WATT-063 and WATT-070.** Where an operator specifies a public program
+  memory budget, include every distinct linear memory once even if it is
+  imported under multiple names. Track initial allocation and successful
+  growth with checked arithmetic. A failed operation must not consume
+  additional budget. Keep the host's test driver on a separate grant.
+  A further per-memory ceiling requires an explicit operator setting and
+  evidence of need. Keep module maxima and address checks. A local host
+  adds no default restriction below the true supported maximum.
+- **WATT-066.** Establish standard assembly, validation and rejection first.
+  A valid module may require an unavailable execution capability. Report
+  that distinction before invocation. Propose compatible engine versions
+  and test both hosts independently before enabling execution. Do not
+  fall back to another engine or turn an uncaught exception into a trap.
+
 ## Reproduce the starting point
 
 At `960459f30c523e0fc8b1767647c26ab9ec044175177df1ff018a45ae82bfe96b`,
