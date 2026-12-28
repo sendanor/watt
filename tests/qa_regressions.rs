@@ -209,11 +209,13 @@ fn implicit_indirect_call_types_skip_earlier_index_only_uses() {
     p.cli(&["check", "calls.wat"], 0);
     p.put("calls.wat", &source.replace("param i32", "param v128"));
     p.cli(&["check", "calls.wat"], 0);
-    let bad = source.replace("param i32", "param externref");
+    p.put("calls.wat", &source.replace("param i32", "param externref"));
+    p.cli(&["check", "calls.wat"], 0);
+    let bad = source.replace("param i32", "param anyref");
     p.put("calls.wat", &bad);
     let error = p.cli(&["check", "calls.wat"], 2);
     assert!(
-        error.contains(&format!("near byte {}:", bad.find("externref").unwrap())),
+        error.contains(&format!("near byte {}:", bad.find("anyref").unwrap())),
         "{error}"
     );
 }

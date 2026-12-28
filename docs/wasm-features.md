@@ -67,7 +67,7 @@ address width only. The atomic probe uses one thread.
 ## Stable SIMD implementation
 
 The candidate uses standard `v128` and the fixed-width `0xfd` instruction set.
-C0 validates with the WebAssembly 2.0 feature set minus reference types.
+The initial SIMD candidate used WebAssembly 2.0 without reference types.
 The self-hosted compiler uses the same vector type in flat and folded WAT.
 WATT Studio explicitly disables relaxed instructions when enabling SIMD in
 the interpreter. The test cache excludes modules that use vectors. Profile
@@ -122,3 +122,31 @@ Record exact commits, lockfiles, commands, profiles, tool versions, fixture
 and artifact digests, rejected cases and retained outputs. Independent QA
 checks those records and the exact candidate before integration. Keep the
 [full checks](../bootstrap/seed.md#verify-and-rebuild) and release approvals.
+
+## Reference types and tables
+
+WATT-060 covers nullable function and external references in ordinary WAT.
+WATT-061 depends on that baseline and adds typed calls separately. Keep the
+[profile rejection](../tests/references.rs) for `call_ref` until that change.
+
+Run the [reference check](../scripts/check-references.mjs) from the project
+root with WABT and Node 24. Use `--reference-only` for the independent
+reference. Add C0 with `--native` and an absolute path to the matching CLI.
+When guest support is available, pass both compiler binaries instead of
+a flag to require the same cases in C1 and C3.
+
+```sh
+node scripts/check-references.mjs --reference-only
+WATT="${WATT:?}" node scripts/check-references.mjs --native
+WATT="${WATT:?}" node scripts/check-references.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+Compare module imports and exports, table contents, indirect calls and
+traps in V8. Check an opaque object by identity across two tables. Require
+the pure host to reject imports. Every [invalid input](../tests/references/invalid.txt)
+must leave the previous output intact. With reference types disabled, the
+legacy [bulk table example](../examples/compat/segments.wat) must still
+validate. The [CLI tests](../tests/references.rs) exercise linked references
+to guarded functions, table effects and native store limits. The
+[measurement tests](../tests/guest_coverage.rs) check both profiling copies
+and exercise a padded two-byte table index in the trace copy.

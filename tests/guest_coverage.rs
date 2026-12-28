@@ -4036,7 +4036,26 @@ fn measurement_driver_source_lines() -> Result<()> {
           i32.const 0 call_indirect (type $answer)))"#,
         "(func nop)".repeat(127)
     );
-    for text in [
+    // Replace each table index and its following nop with a padded
+    // two-byte index for table 1. This keeps both length fields intact
+    // without exceeding the validator's limit of 100 tables.
+    let mut tables = wat::parse_str(
+        r#"(module (table 0 funcref) (table 0 42 funcref)
+        (func $size (result i32) table.size 1 nop)
+        (func (export "main") (result i32)
+          ref.null func i32.const 42 table.grow 1 nop drop
+          i32.const 0 ref.null func i32.const 42 table.fill 1 nop
+          call $size))"#,
+    )?;
+    for op in [15, 16, 17] {
+        let at = tables
+            .windows(4)
+            .position(|w| w == [0xfc, op, 1, 1])
+            .unwrap();
+        tables[at + 2..at + 4].copy_from_slice(&[0x81, 0]);
+    }
+    Validator::new().validate_all(&tables)?;
+    for fixture in [
         include_str!("../examples/compat/segments.wat"),
         boundary.as_str(),
         r#"(module (memory 1)
@@ -4048,8 +4067,12 @@ fn measurement_driver_source_lines() -> Result<()> {
             v128.const i64x2 0 0
             i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 31
             call $lane))"#,
-    ] {
-        let bytes = wat::parse_str(text)?;
+    ]
+    .into_iter()
+    .map(wat::parse_str)
+    .chain([Ok(tables)])
+    {
+        let bytes = fixture?;
         arena.write(&mut store, 0, &bytes)?;
         let n = trace.call(&mut store, bytes.len() as u32)? as usize;
         assert_eq!(&arena.data(&store)[..bytes.len()], bytes);
@@ -4065,6 +4088,8 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(observer.data().last(), Some(&32768));
     }
     for text in [
+        include_str!("references/dispatch.wat"),
+        include_str!("references/extern.wat"),
         include_str!("../examples/measure/profile.watt"),
         r#"(module (func nop))"#,
         r#"(module (global (mut i32) (i32.const 0)) (memory 1)

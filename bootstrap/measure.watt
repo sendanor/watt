@@ -319,7 +319,9 @@
       (then
         (local.set $op (call $leb))
         (if (i32.lt_u (local.get $op) (i32.const 8)) (then (return)))
-        (if (i32.gt_u (local.get $op) (i32.const 14)) (then unreachable))
+        (if (i32.gt_u (local.get $op) (i32.const 17)) (then unreachable))
+        ;; table.grow, table.size and table.fill each carry one table index.
+        (if (i32.ge_u (local.get $op) (i32.const 15)) (then (drop (call $leb)) (return)))
         (call $skip (i32.sub (i32.const 2) (i32.and (local.get $op) (i32.const 1))))
         (return)))
     (if (i32.or (i32.eq (local.get $op) (i32.const 208)) (i32.eq (local.get $op) (i32.const 210)))

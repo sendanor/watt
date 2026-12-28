@@ -3020,44 +3020,44 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
         ),
         (
             "(global $first i32 (i32.const 5))",
-            "(global $next externref (ref.null extern))",
-            "externref",
-            "externref (ref.null extern)",
+            "(global $next anyref (ref.null any))",
+            "anyref",
+            "anyref (ref.null any)",
             "i32 (i32.const 0)",
         ),
         (
             r#"(import "env" "read" (func $read))"#,
-            r#"(import "state" "size" (global $size externref))"#,
-            "externref",
-            "externref",
+            r#"(import "state" "size" (global $size anyref))"#,
+            "anyref",
+            "anyref",
             "i32",
         ),
         (
             r#"(global $count (import "state" "count") i32)"#,
-            r#"(import "state" "next" (global $next (mut externref)))"#,
-            "externref",
-            "externref",
+            r#"(import "state" "next" (global $next (mut anyref)))"#,
+            "anyref",
+            "anyref",
             "i64",
         ),
         (
             r#"(import "state" "count" (global i32))"#,
-            r#"(global $value (import "state" "value") externref)"#,
-            "externref",
-            "externref",
+            r#"(global $value (import "state" "value") anyref)"#,
+            "anyref",
+            "anyref",
             "f64",
         ),
         (
             r#"(import "env" "read" (func $read))"#,
-            r#"(global $value (import "state" "value") (mut externref))"#,
-            "externref",
-            "externref",
+            r#"(global $value (import "state" "value") (mut anyref))"#,
+            "anyref",
+            "anyref",
             "f32",
         ),
         (
             r#"(import "state" "count" (global i32))"#,
-            r#"(global $next (export "next") (mut externref) (ref.null extern))"#,
-            "externref",
-            "externref) (ref.null extern)",
+            r#"(global $next (export "next") (mut anyref) (ref.null any))"#,
+            "anyref",
+            "anyref) (ref.null any)",
             "i32) (i32.const 0)",
         ),
         (
@@ -3189,11 +3189,11 @@ fn memory_and_table_operand_errors_use_the_original_spelling() {
         ("(memory 65_537)", "65_537", "(memory 1)"),
         ("(memory 1 0x1_0001)", "0x1_0001", "(memory 1 0x1_0000)"),
         ("(memory i32 0x30 0x2)", "0x2", "(memory i32 2 3)"),
-        ("(table 1 externref)", "externref", "(table 1 funcref)"),
+        ("(table 1 anyref)", "anyref", "(table 1 externref)"),
         (
+            "(table $t i32 1 5 anyref)",
+            "anyref",
             "(table $t i32 1 5 externref)",
-            "externref",
-            "(table $t i32 1 5 funcref)",
         ),
         ("(memory 1 2 shared)", "(memory", "(memory 1 2)"),
         ("(memory i64 1)", "(memory", "(memory i32 1)"),
@@ -3222,10 +3222,7 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
     // Interleaved import kinds have distinct resource indices. A quoted
     // name and a comment contain the same numeral as the invalid maximum.
     let prefix = "(module\r\n  (import \"env\" \"2\" (func $f))\r\n";
-    for (resource, element, reason) in [
-        ("memory", "", "multiple memories"),
-        ("table", " funcref", "multiple tables"),
-    ] {
+    for (resource, element) in [("memory", ""), ("table", " externref")] {
         let first = format!(r#"(import "env" "first" ({resource} 1{element}))"#);
         let direct = format!(r#"(import "env" "second" ({resource} $b 3 2{element}))"#);
         let inline = format!(r#"({resource} $b (import "env" "second") 3 2{element})"#);
@@ -3240,15 +3237,26 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
             p.cli(&build, 0);
             let prior = p.read("limits.wasm");
 
-            for (setup, bad, needle, message) in [
-                (
-                    "",
-                    field,
-                    "2",
-                    "size minimum must not be greater than maximum",
-                ),
-                (first.as_str(), &valid, opener.as_str(), reason),
-            ] {
+            let reversed = "size minimum must not be greater than maximum";
+            let mut cases = vec![("", field, "2", reversed)];
+            if resource == "memory" {
+                cases.push((first.as_str(), &valid, opener.as_str(), "multiple memories"));
+            } else {
+                // Both import forms may precede a second table. Only
+                // definitions consume slots in the binary table section.
+                for setup in [
+                    first.as_str(),
+                    r#"(table (import "env" "first") 1 funcref)"#,
+                ] {
+                    p.put(
+                        "limits.wat",
+                        &format!("{prefix}  {setup}\r\n  {valid})\r\n"),
+                    );
+                    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+                    cases.push((setup, field, "2", reversed));
+                }
+            }
+            for (setup, bad, needle, message) in cases {
                 let head = format!("{prefix}  {setup}\r\n  (; 2 π 🚀 ;) ");
                 let at = head.len() + bad.rfind(needle).unwrap();
                 let source = format!("{head}{bad})\r\n");
@@ -3282,14 +3290,14 @@ fn rejected_local_types_follow_the_first_member_of_a_binary_run() {
     let query = ["query", "locals.wat"];
     let build = ["build", "locals.wat", "--no-cache", "-o", "locals.wasm"];
     for (before, bad, after) in [
-        ("(local ", "externref", " i64)"),
+        ("(local ", "anyref", " i64)"),
         (
             "(local $first i32) (local i32 i32) (local $v ",
-            "externref",
+            "anyref",
             ")",
         ),
-        ("(local i64 f32 ", "externref", " externref)"),
-        ("(local $a f32) (local ", "funcref", ")"),
+        ("(local i64 f32 ", "anyref", " anyref)"),
+        ("(local $a f32) (local ", "eqref", ")"),
     ] {
         let prefix = format!(
             "(module\r\n  (import \"env\" \"v128\" (func $prior)) (func (local i32))\r\n  \
@@ -3337,32 +3345,32 @@ fn unsupported_signature_types_point_to_the_original_operand() {
     for (before, left, bad, right) in [
         (
             "",
-            "(type $t (func (param f32 ",
-            "externref",
+            "(type $t (func (param f32 externref ",
+            "anyref",
             "))) (func $a (param i32))",
         ),
-        (repeated, "(type $t (func (result ", "externref", ")))"),
-        (repeated, "(func $c (param $v ", "externref", "))"),
-        (repeated, "(func $c (result ", "externref", ") unreachable)"),
+        (repeated, "(type $t (func (result ", "anyref", ")))"),
+        (repeated, "(func $c (param $v ", "anyref", "))"),
+        (repeated, "(func $c (result ", "anyref", ") unreachable)"),
         // The first user of this synthesized type has no written parameter.
-        ("(func (type 0))", "(func (param ", "externref", "))"),
+        ("(func (type 0))", "(func (param ", "anyref", "))"),
         // Only function imports count in the source function index.
         (
             r#"(import "m" "n" (global i32)) (func $a (import "env" "f"))"#,
             "(func $last (param i32 ",
-            "funcref",
+            "eqref",
             "))",
         ),
         (
             import,
             r#"(import "m" "g" (func (param i32 "#,
-            "externref",
+            "anyref",
             ")))",
         ),
         (
             import,
             r#"(func $c (import "m" "g") (result "#,
-            "externref",
+            "anyref",
             "))",
         ),
     ] {
@@ -3425,13 +3433,13 @@ fn rejected_tags_and_type_forms_keep_their_own_source_location() {
     for (before, rejected) in [
         ("(func) ", "(tag (type $T))"),
         ("", "(tag (param i32))"),
-        ("(func) ", "(tag (param externref))"),
+        ("(func) ", "(tag (param anyref))"),
         ("(func) ", "(tag (param v128))"),
-        ("(tag (param i32)) ", "(tag (param externref))"),
-        ("", "(tag (param externref)) (func (param externref))"),
-        ("(func (param ", "externref)) (tag (param externref))"),
-        (r#"(import "m" "t" "#, "(tag (param externref)))"),
-        ("", r#"(tag (import "m" "t") (param externref))"#),
+        ("(tag (param i32)) ", "(tag (param anyref))"),
+        ("", "(tag (param anyref)) (func (param anyref))"),
+        ("(func (param ", "anyref)) (tag (param anyref))"),
+        (r#"(import "m" "t" "#, "(tag (param anyref)))"),
+        ("", r#"(tag (import "m" "t") (param anyref))"#),
         ("(func) ", "(type (struct (field i32)))"),
         ("(func) ", "(type (array i32))"),
         ("", "(type (sub (func)))"),
@@ -3460,11 +3468,11 @@ fn single_result_blocks_select_only_unsupported_operands() {
         "  (func ($k) drop (; 🌊 v128 ;) ",
     );
     for (body, ty) in [
-        ("block (result externref) unreachable end", "externref"),
-        ("(loop $again (result funcref) (unreachable))", "funcref"),
+        ("block (result anyref) unreachable end", "anyref"),
+        ("(loop $again (result eqref) (unreachable))", "eqref"),
         (
-            "(if (result externref) (i32.const 1) (then unreachable) (else unreachable))",
-            "externref",
+            "(if (result anyref) (i32.const 1) (then unreachable) (else unreachable))",
+            "anyref",
         ),
     ] {
         let valid = format!("{prefix}{} drop))", body.replace(ty, "i32"));
@@ -3504,10 +3512,10 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     // The valid call shares a signature with $pair. Change only the use,
     // leaving the earlier declaration and all unrelated type uses intact.
     for (marker, expected, rejected) in [
-        ("call_indirect (param ", "i32", "externref"),
-        ("call_indirect (param i32) (result i32 ", "i64", "externref"),
-        ("block $exit (result i32 ", "i64", "funcref"),
-        ("(block (param i32) (result i64 ", "f64", "externref"),
+        ("call_indirect (param ", "i32", "anyref"),
+        ("call_indirect (param i32) (result i32 ", "i64", "anyref"),
+        ("block $exit (result i32 ", "i64", "eqref"),
+        ("(block (param i32) (result i64 ", "f64", "anyref"),
     ] {
         let start = source.find(marker).unwrap() + marker.len();
         let prefix = &source[..start];

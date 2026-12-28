@@ -41,7 +41,7 @@ lowers to an ordinary Wasm conditional trap by default. With the setting off,
 eligible dynamic checks emit no instructions and remain subject to type
 validation.
 
-The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with the reference-types extension disabled. Use explicit function signatures. The following forms work in both compilers.
+The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0. Use explicit function signatures. The following forms work in both compilers.
 
 | Area | Supported input |
 | --- | --- |
@@ -61,7 +61,13 @@ Use a scalar wrapper to pass test inputs and observe vector results. Standalone 
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, relaxed SIMD, threads, GC, memory64, components and annotations fall outside this profile.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64, components and annotations fall outside this profile.
+
+### C0 reference types
+
+The native compiler additionally accepts `ref.null`, `ref.func`, `ref.is_null`, typed `select` and reference values in ordinary WAT signatures, globals, locals and blocks. It preserves table indices and element types across active, passive and declarative segments. `table.get` and `table.size` require `table.read` in a declared effect bound. `table.set`, `table.grow` and `table.fill` require `table.write`. Indirect calls still account for every possible callee. A declared effect grants no host access.
+
+Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables) to check C0 separately from the guest. The current native runtime runs ordinary function references but cannot store external references. The reference check uses V8 to verify object identity through tables, globals and function calls. Keep command inputs and test interfaces scalar.
 
 ## Combined tests
 
