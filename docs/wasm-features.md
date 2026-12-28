@@ -137,8 +137,9 @@ the `call_ref` controls negative until WATT-061.
 Run the [reference check](../scripts/check-references.mjs) from the project
 root with WABT and Node 24. Use `--reference-only` for the independent
 reference. Add C0 with `--native` and an absolute path to the matching CLI.
-When guest support is available, pass both compiler binaries instead of
-a flag to require the same cases in C1 and C3.
+For the WATT-060 candidate, supply the matching C1 and C3 binaries to
+run the same fixtures through both guests, C0 and WABT. The independent
+reference check alone does not establish compiler acceptance.
 
 ```sh
 node scripts/check-references.mjs --reference-only
@@ -154,4 +155,7 @@ legacy [bulk table example](../examples/compat/segments.wat) must still
 validate. The [CLI tests](../tests/references.rs) exercise linked references
 to guarded functions, table effects and native store limits. The
 [measurement tests](../tests/guest_coverage.rs) check both profiling copies
-and exercise a padded two-byte table index in the trace copy.
+and exercise a padded two-byte table index in the trace copy. The same
+file checks guest source maps and linked declarations. An import used only
+to check a type must add no runtime element segment. Two aliases of a
+single library function still need separate local declarations for `ref.func`.

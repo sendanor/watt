@@ -47,6 +47,9 @@ function run(cmd, args, expected) {
 
 function build(stage, file, rejected = false) {
   const args = [file, "-o", "result.wasm"]
+  // Each successful compiler must create its own result. Leave the last
+  // good output in place when checking failed builds for accidental writes.
+  if (!rejected) rmSync(join(dir, "result.wasm"), { force: true })
   if (stage === "WABT") {
     run("wat2wasm", args, rejected ? 1 : 0)
   } else if (stage === "C0") {

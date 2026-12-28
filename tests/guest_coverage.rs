@@ -774,6 +774,42 @@ fn compiler_source_lines() -> Result<()> {
     for wat in include_str!("compat-invalid.txt").lines() {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
     }
+    // A linked provider's export can be the sole declaration authorizing
+    // ref.func. It disappears on linking, but must never become entry elem 0.
+    fs::write(
+        dir.0.join("provider.watt"),
+        r#"(module (func $f (export "f"))
+          (func (export "get") (result funcref) ref.func $f))"#,
+    )?;
+    for wat in [
+        include_str!("references/dispatch.wat"),
+        include_str!("references/extern.wat"),
+        include_str!("references/imports.wat"),
+        include_str!("references/inline.wat"),
+        "(module (table externref (elem (ref.null extern))) (elem declare funcref (item ref.null func)))",
+        "(module (table 1 funcref) (elem (i32.const 0) 0) (func))",
+        r#"(module (import-source "provider.watt" "get" (type $T (func (result funcref)))))"#,
+        r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
+          (table 1 externref) (elem $empty externref (ref.null extern))
+          (func i32.const 0 i32.const 0 i32.const 1 table.init $empty call $get drop))"#,
+    ] {
+        run(wat, &["mapped", "input.watt", "-o", "output.wasm"], 0, Host::Normal)?;
+    }
+    for wat in include_str!("references/invalid.txt")
+        .lines()
+        .chain(include_str!("references/disabled.txt").lines())
+        .chain([
+            "(module (func (param funcref)) (func ref.null extern call 0))",
+            "(module (func (param externref)) (func ref.null func call 0))",
+            r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
+              (func ref.func $get drop))"#,
+            r#"(module (import-source "provider.watt" "get" (func $a (result funcref)))
+              (import-source "provider.watt" "get" (func $b (result funcref)))
+              (export "a" (func $a)) (func ref.func $b drop))"#,
+        ])
+    {
+        run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
+    }
     for src in [
         include_str!("../examples/compat/type-only.watt"),
         include_str!("../examples/compat/aliases.watt"),
