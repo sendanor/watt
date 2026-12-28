@@ -1123,7 +1123,7 @@
   (data (i32.const 5320) "then\00")
   (data (i32.const 5340) "else\00")
   (data (i32.const 5360) "offset=\00")
-  (data (i32.const 5380) "call\00")
+  (data (i32.const 5380) "call\00return_call\00")
 
   ;; Each instruction entry is one opcode followed by its NUL-terminated spelling.
   (data (i32.const 8192)
@@ -1323,6 +1323,7 @@
     "\d9record.get\00" "\darecord.set\00" "\dbreadonly\00"
     "\dcwith-object\00" "\ddobject.at\00" "\deobject.addr\00"
     "\dfvalue.get\00" "\e0value.len\00" "\e1assert\00"
+    "\12return_call\00" "\13return_call_indirect\00"
     "\ff")
 
   ;; Stable 0xfd instruction descriptors occupy 48064..54000 after the
@@ -2156,9 +2157,10 @@
         (then
           ;; The last binding names the template itself. Only its declaration
           ;; and direct calls use that binding. In flat and folded code the
-          ;; call keyword is the token immediately before the callee.
+          ;; call or return_call token immediately precedes the callee.
+          (local.set $p (i32.sub (local.get $token) (i32.const 16)))
           (local.set $self (i32.or (i32.eq (local.get $token) (call $first (local.get $copy)))
-              (call $is (i32.sub (local.get $token) (i32.const 16)) (i32.const 5380))))
+              (i32.or (call $is (local.get $p) (i32.const 5380)) (call $is (local.get $p) (i32.const 5385)))))
           (local.set $j (call $find (i32.const 13709000) (i32.add (local.get $n) (local.get $self)) (local.get $token)))
           (block $keep
             (br_if $keep (i32.gt_u (local.get $j) (local.get $n)))
@@ -3135,16 +3137,31 @@
       (br_if $emit-labels (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     local.get $p)
 
+  ;; A transfer without fall-through leaves the current frame polymorphic.
+  (func $end-path
+    (global.set $dead (i32.const 1))
+    (global.set $sp (global.get $floor)))
+
   ;; Apply the instruction's operand and result types to the stack.
   (func $effect (param $op i32) (param $i i32) (param $t i32)
-    (local $sig i32) (local $b i32) (local $a i32)
-    (if (call $range (local.get $op) (i32.const 16) (i32.const 17))
+    (local $sig i32) (local $b i32) (local $a i32) (local $direct i32)
+    (if (call $range (local.get $op) (i32.const 16) (i32.const 19))
       (then
-        (if (i32.eq (local.get $op) (i32.const 17))
-          (then (call $pop (i32.const 127) (local.get $t)) (local.set $sig (local.get $i)))
-          (else (local.set $sig (call $signature (local.get $i)))))
-        (call $consume (i32.eq (local.get $op) (i32.const 16)) (local.get $sig) (local.get $t))
-        (call $produce (local.get $t) (call $results (local.get $sig))) (return)))
+        ;; Both indirect opcodes have the low bit set and consume a table index.
+        (local.set $direct (i32.eqz (i32.and (local.get $op) (i32.const 1))))
+        (if (local.get $direct)
+          (then (local.set $sig (call $signature (local.get $i))))
+          (else (call $pop (i32.const 127) (local.get $t)) (local.set $sig (local.get $i))))
+        (call $consume (local.get $direct) (local.get $sig) (local.get $t))
+        (if (i32.ge_u (local.get $op) (i32.const 18))
+          (then
+            ;; Match the function's entire semantic result vector, even in
+            ;; dead code. Earlier operands cannot supply missing results.
+            (call $check (call $same-types (call $results (local.get $sig)) (global.get $result))
+              (i32.const 6300) (local.get $t))
+            (call $end-path))
+          (else (call $produce (local.get $t) (call $results (local.get $sig)))))
+        (return)))
     (if (call $range (local.get $op) (i32.const 12) (i32.const 13))
       (then
         (if (i32.eq (local.get $op) (i32.const 13)) (then (call $pop (i32.const 127) (local.get $t))))
@@ -3155,7 +3172,7 @@
     (if (i32.eq (local.get $op) (i32.const 15)) (then (call $consume (i32.const 0) (global.get $result) (local.get $t))))
     (if (i32.or (i32.eqz (local.get $op)) (i32.or (i32.eq (local.get $op) (i32.const 12))
           (i32.eq (local.get $op) (i32.const 15))))
-      (then (global.set $dead (i32.const 1)) (global.set $sp (global.get $floor)) (return)))
+      (then (call $end-path) (return)))
     (if (i32.eq (local.get $op) (i32.const 1)) (then (return)))
     (if (i32.eq (local.get $op) (i32.const 26)) (then (drop (call $pop-any (local.get $t))) (return)))
     (if (i32.eq (local.get $op) (i32.const 27))
@@ -3385,6 +3402,7 @@
   ;; Dispatch a single operation and advance past its immediates.
   (func $instruction (param $t i32) (param $folded i32) (result i32)
     (local $op i32) (local $p i32) (local $arg i32) (local $i i32) (local $imm i32) (local $align i32) (local $value i32)
+    (local $indirect i32)
     (local.set $op (call $opcode (local.get $t) (i32.const 0)))
     (if (i32.ge_u (local.get $op) (i32.const 212))
       (then
@@ -3396,9 +3414,10 @@
             (call $function-assert (i32.sub (local.get $t) (i32.const 16)))
             (return (i32.const 0))))
         (return (call $typed-op (local.get $t) (local.get $op) (local.get $folded)))))
+    (local.set $indirect (i32.or (i32.eq (local.get $op) (i32.const 17)) (i32.eq (local.get $op) (i32.const 19))))
     ;; A source library cannot address the entry's imported state by index.
     (if (global.get $owner)
-      (then (call $require (i32.eqz (i32.or (i32.eq (local.get $op) (i32.const 17))
+      (then (call $require (i32.eqz (i32.or (local.get $indirect)
               (i32.or (call $range (local.get $op) (i32.const 35) (i32.const 64))
                 (i32.ge_u (local.get $op) (i32.const 205))))) (local.get $t))))
     (local.set $p (call $next (local.get $t)))
@@ -3410,10 +3429,10 @@
     (if (call $range (local.get $op) (i32.const 12) (i32.const 13))
       (then (local.set $imm (i32.const 1))
         (local.set $i (call $resolve (i32.const 3244032) (global.get $depth) (local.get $p)))))
-    (if (i32.eq (local.get $op) (i32.const 16))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 16)) (i32.eq (local.get $op) (i32.const 18)))
       (then (local.set $imm (i32.const 1))
         (local.set $i (call $callee (local.get $p)))))
-    (if (i32.eq (local.get $op) (i32.const 17))
+    (if (local.get $indirect)
       (then
         (call $require (global.get $tables) (local.get $t))
         (if (call $index-token (local.get $p)) (then (local.set $p (call $state-index (local.get $p) (i32.const 1)))))
@@ -3484,10 +3503,10 @@
             (i32.or (i32.eq (local.get $op) (i32.const 205)) (i32.eq (local.get $op) (i32.const 209))))
           (then (call $byte (i32.const 0))))
         (return (local.get $p))))
-    (if (i32.eq (local.get $op) (i32.const 17))
+    (if (local.get $indirect)
       (then (call $types (local.get $i)) (call $unframe) (call $select (i32.const 10))))
     (call $byte (local.get $op))
-    (if (i32.eq (local.get $op) (i32.const 17))
+    (if (local.get $indirect)
       (then (call $uleb (i32.sub (call $count (i32.const 1)) (i32.const 1))) (call $byte (i32.const 0))))
     (if (call $range (local.get $op) (i32.const 63) (i32.const 64))
       (then (call $require (global.get $memories) (local.get $t)) (call $byte (i32.const 0))))

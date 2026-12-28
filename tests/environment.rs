@@ -6713,6 +6713,31 @@ fn benchmark_output_cannot_replace_a_directory() {
 }
 
 #[test]
+fn tail_transfers_keep_their_caller_labels_and_saved_disk() {
+    let p = workspace("tail-transfers", true);
+    let source = include_str!("tail-calls.watt.txt");
+    put(&p, "tail.watt", source);
+    put(
+        &p,
+        "wrong.watt",
+        &source.replace(
+            "return_call_indirect $routes (type $step)",
+            "return_call_indirect (param i32) (result i64)",
+        ),
+    );
+    let result = script(&p, "test tail.watt app.wasm tests.wasm\nrun app.wasm\n", 0);
+    assert_eq!(
+        result,
+        "PASS test_direct@deep (1)\nPASS test_indirect@deep (1)\nPASS test_main@ordinary (1)\n42\n"
+    );
+    let snapshot = || [p.read("dev/files/app.wasm"), p.read("dev/.watt-disk")];
+    let saved = snapshot();
+    let error = shell(&p, &["build", "wrong.watt", "app.wasm"], 2);
+    assert!(error.contains("TYPE_MISMATCH"), "{error}");
+    assert_eq!(snapshot(), saved);
+}
+
+#[test]
 fn vectors_keep_scalar_suite_bindings_and_disk_results() {
     let source = include_str!("simd.watt.txt");
     let checks = include_str!("simd-suite.watt.txt");

@@ -42,6 +42,8 @@ Run `target/debug/watt --help` to find a command. Try `target/debug/watt help te
 
 The local toolchain accepts [fixed-width SIMD](bootstrap/compatibility.md) in standard WAT syntax. The [vector example](tests/simd.watt.txt) keeps its test interface scalar. Run it with `target/debug/watt test tests/simd.watt.txt --suite tests/simd-suite.watt.txt`. A separately deployed Studio or pinned compiler can have a different feature profile.
 
+Use `return_call` for direct tail recursion and `return_call_indirect` for dispatch through a function table. The [tail-call example](tests/tail-calls.watt.txt) runs both forms for 20,000 steps. Try `target/debug/watt test tests/tail-calls.watt.txt`.
+
 ## Use the CLI written in WATT
 
 [**WATTLE**](bootstrap/mvp2.md) stands for **WATT Light Environment**. It’s the WebAssembly development environment where you can edit, build and test WATT programs, including the compiler itself. Run it locally or open [WATT Studio](https://studio.wattlang.site/) for a browser terminal and editor.

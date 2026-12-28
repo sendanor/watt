@@ -37,7 +37,7 @@ impl std::error::Error for ValidationError {}
 // TODO WATT-057 Validate stable vector instructions consistently in C0, the guest and Studio.
 pub fn validate(bytes: &[u8]) -> Result<()> {
     // WASM2 includes fixed-width SIMD. Relaxed operators require a separate profile.
-    let profile = WasmFeatures::WASM2 - WasmFeatures::REFERENCE_TYPES;
+    let profile = (WasmFeatures::WASM2 - WasmFeatures::REFERENCE_TYPES) | WasmFeatures::TAIL_CALL;
     Validator::new_with_features(profile)
         .validate_all(bytes)
         .map_err(ValidationError)

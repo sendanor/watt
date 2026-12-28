@@ -716,6 +716,7 @@ fn compiler_source_lines() -> Result<()> {
         include_str!("../examples/compat/dispatch.wat"),
         include_str!("../examples/compat/control.wat"),
         include_str!("../examples/compat/multivalue.wat"),
+        include_str!("tail-calls.watt.txt"),
         include_str!("../examples/compat/native.wat"),
         include_str!("../examples/compat/segments.wat"),
         include_str!("../examples/compat/text.wat"),
@@ -4014,6 +4015,28 @@ fn measurement_driver_source_lines() -> Result<()> {
         ]
     );
     assert_eq!(&arena.data(&store)[..recursive.len()], recursive);
+    // The tick import shifts $via and the table's $answer by one. Neither
+    // tail transfer leaves a caller frame or a matching return event.
+    let tail = wat::parse_str(
+        r#"(module
+        (table 1 funcref) (elem (i32.const 0) func $answer)
+        (func $answer (result i32) i32.const 42)
+        (func $via (result i32) i32.const 0 return_call_indirect (result i32))
+        (func $forward (result i32) return_call $via)
+        (func (export "main") (result i32) call $forward))"#,
+    )?;
+    arena.write(&mut store, 0, &tail)?;
+    let n = trace.call(&mut store, tail.len() as u32)? as usize;
+    let module = Module::new(&engine, &arena.data(&store)[2097152..2097152 + n])?;
+    observer.data_mut().clear();
+    let copy = linker.instantiate(&mut observer, &module)?;
+    assert_eq!(
+        copy.get_typed_func::<(), i32>(&mut observer, "main")?
+            .call(&mut observer, ())?,
+        42
+    );
+    assert_eq!(observer.data(), &[16384 + 4, 3, 1, 2, 0, 32768]);
+    assert_eq!(&arena.data(&store)[..tail.len()], tail);
     let start = wat::parse_str("(module (func $f nop) (start $f))")?;
     arena.write(&mut store, 0, &start)?;
     assert!(trace.call(&mut store, start.len() as u32).is_err());

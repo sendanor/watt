@@ -297,6 +297,74 @@ fn imported_function_in_a_table_retains_its_type_and_binding() {
     assert_eq!(p.cli(&["run", "table.watt"], 0), "8\n");
 }
 
+#[test]
+fn tail_calls_keep_the_suite_and_report_failed_dispatch_or_fuel() {
+    let p = Project::new("tail-calls");
+    let source = include_str!("tail-calls.watt.txt");
+    p.put("tail.watt", source);
+    p.cli(&["check", "tail.watt"], 0);
+    p.cli(&["lint", "tail.watt", "--strict"], 0);
+    let build = ["build", "tail.watt", "-o", "tail.wasm"];
+    p.cli(&build, 0);
+    let saved = p.read("tail.wasm");
+    assert_eq!(p.cli(&["run", "tail.wasm"], 0), "42\n");
+    assert_eq!(
+        p.cli(&["test", "tail.watt"], 0),
+        "PASS test_direct@deep (1)\nPASS test_indirect@deep (1)\nPASS test_main@ordinary (1)\n"
+    );
+    for (index, reason) in [
+        (1, "indirect call type mismatch"),
+        (2, "uninitialized element"),
+        (3, "out of bounds table access"),
+    ] {
+        let text = source.replace("(i32.const 2)", &format!("(i32.const {index})"));
+        p.put("tail.watt", &text);
+        let error = p.cli(&["run", "tail.watt", "--invoke", "bad"], 2);
+        assert!(error.contains(reason), "{error}");
+    }
+
+    // Infinite transfers exhaust the existing fuel grant without growing
+    // the stack or turning a budget error into a successful test.
+    for body in [
+        "return_call $again",
+        "i32.const 0 return_call_indirect (result i32)",
+    ] {
+        p.put(
+            "spin.wat",
+            &format!(
+                r#"(module (table 1 funcref) (elem (i32.const 0) func $again)
+                  (func $again (export "main") (result i32) {body}))"#
+            ),
+        );
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["run", "spin.wat"])
+            .env("WATT_RUN_FUEL", "50000")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("fuel limit 50000, set WATT_RUN_FUEL"),
+            "{error}"
+        );
+    }
+    for transfer in [
+        "return_call $f",
+        "i32.const 0 return_call_indirect (result i64)",
+    ] {
+        let text = format!("(module (table 1 funcref) (func $f (result i64) unreachable) (func (result i32) {transfer}))");
+        p.put("tail.watt", &text);
+        let error = p.cli(&build, 2);
+        assert!(error.contains("near byte"), "{error}");
+        assert_eq!(p.read("tail.wasm"), saved);
+        fs::write(p.0.join("bad.wasm"), wat::parse_str(text).unwrap()).unwrap();
+        let error = p.cli(&["run", "bad.wasm"], 2);
+        assert!(error.contains("invalid WebAssembly"), "{error}");
+    }
+}
+
 const COMPILER: &str = include_str!("../bootstrap/compiler.watt");
 
 impl Project {

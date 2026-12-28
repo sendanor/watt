@@ -55,7 +55,7 @@ For records, use `(implements $Point $A)` to check a concrete layout. Fields mat
 
 Use one named record or function with the template's name. Reserve the parameter identifiers for type substitution. A `scalar` argument must be a numeric type, alias or distinct scalar. A field interface constrains a record argument. An invalid argument fails with `UNSATISFIED_CONSTRAINT`.
 
-Specializing a function renames its declaration and its recursive calls. Field names keep their own bindings. For example, when specializing `$x` as `$y`, a `call $x` becomes `call $y` and `offsetof $T $x` still selects field `$x`. Only the type operand is substituted in `offsetof $T $T`. The second `$T` names a field. Branch labels and test labels also keep their original names.
+Specializing a function renames its declaration and direct recursive calls, including `return_call`. A tail call must preserve all semantic result types before erasure. Field names keep their own bindings. For example, when specializing `$x` as `$y`, a `call $x` becomes `call $y` and `offsetof $T $x` still selects field `$x`. Only the type operand is substituted in `offsetof $T $T`. The second `$T` names a field. Branch labels and test labels also keep their original names.
 
 Each explicit request checks the concrete body. The compiler keys the result by template and canonical type arguments. Repeating a request through a scalar alias reuses the same layout or function. Distinct types have separate keys. Templates cannot generate further specialization requests.
 
