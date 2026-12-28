@@ -5963,3 +5963,45 @@ test("stable SIMD keeps scalar suite bindings and source positions in Studio", a
     assert.deepEqual(await post({ action: "workspace" }, owner), before);
   }
 });
+
+test("Studio resolves table 1 for tail transfers and restricts external references", async () => {
+  const owner = "reference-tables";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const entries = ["transfer", "extern", "dispatch", "imports"].map(
+    name => [name + ".wat", read("tests/references/" + name + ".wat", "utf8")]);
+  entries.push(["invalid.wat", entries[0][1].replace("return_call_indirect 1", "return_call_indirect 0")]);
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const built = await cmd("build transfer.wat saved.wasm", 1);
+  assert.equal(built.revision, 2, built.error);
+  const before = await snapshot(env.DB, owner);
+  for (const file of ["transfer.wat", "extern.wat", "dispatch.wat", "saved.wasm"]) {
+    const run = await cmd("run " + file);
+    assert.equal(run.output, "42", run.error);
+    const report = await cmd("profile " + file + " --no-sampling --json");
+    assert.ok(report.output, report.error);
+    const profile = JSON.parse(report.output);
+    assert.deepEqual(profile.results, [42]);
+    assert.equal(profile.growth_bytes, 0);
+  }
+  for (const [file, name, size] of [["extern.wat", "grow", 2], ["dispatch.wat", "size", 3]]) {
+    const result = await cmd(`profile ${file} --invoke ${name} --no-sampling --json`);
+    assert.ok(result.output, result.error);
+    const report = JSON.parse(result.output);
+    assert.deepEqual(report.results, [size]);
+    assert.equal(report.growth_bytes, 0);
+    assert.ok(report.sites.every(site => site.growth_pages == null));
+  }
+  for (const [file, reason] of [
+    ["saved.wasm --invoke empty", /uninitialized element/],
+    ["extern.wat --invoke pick 0 1", /scalar arguments/],
+    ["imports.wat", /state/],
+  ]) {
+    const denied = await cmd("run " + file);
+    assert.equal(denied.passed, false, file);
+    assert.match(denied.output, reason);
+  }
+  const rejected = await cmd("build invalid.wat saved.wasm");
+  assert.ok(rejected.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  assert.equal((await cmd("run saved.wasm")).output, "42");
+});
