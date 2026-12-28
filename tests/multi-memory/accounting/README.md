@@ -19,7 +19,7 @@ separate.
 
 ```sh
 node scripts/check-memory-accounting.mjs --reference
-node scripts/check-memory-accounting.mjs --baseline "$MEASURE_WASM"
+node scripts/check-memory-accounting.mjs --baseline "$OLD_MEASURE_WASM"
 ```
 
 [The alias fixture](aliases.wat.txt) binds two memory imports to either one
@@ -53,17 +53,28 @@ Baseline stdout hashed to
 `wasm-objdump -d` supplies the independent instruction boundaries. For example,
 `28 40 01 83 01` encodes `i32.load 1 offset=131 align=1`. The flag in
 `40` adds the index `01` before the two-byte offset. The lane operation has
-one further byte. The guest's `$operands` skips only two LEBs per memory
-argument and `$update` always samples memory zero. The [native source
-instrumenter](../../../src/measure/probes.rs) recognizes only `MemoryGrow(0)`.
-The native path is a source observation. The executable evidence here covers
-the guest rewriter outside the CLI and Studio hosts.
+one further byte. The pinned driver's `$operands` skipped only two LEBs per
+memory argument and `$update` sampled memory zero. The corrected driver
+consumes the optional index and samples the selected memory on both sides
+of each grow. The [native source instrumenter](../../../src/measure/probes.rs)
+uses the corresponding index from the decoded instruction.
 
-For a corrected driver, run `node scripts/check-memory-accounting.mjs
---candidate "$MEASURE_WASM"`. This requires matching original sites, valid
-counted and trace copies, the same values and tick sequences, and exact hit
-and growth counts on both memories. It fails on the pinned driver at the
-first access-site comparison.
+Run both direct rewriter checks with a corrected driver. They use WABT and
+V8 independently of the CLI and Studio hosts. The native source path still
+requires a separate check when validation admits multi-memory modules.
+
+```sh
+node scripts/check-memory-accounting.mjs --candidate "$NEW_MEASURE_WASM"
+node scripts/check-multi-memory.mjs --meter "$OLD_MEASURE_WASM" "$NEW_MEASURE_WASM"
+```
+
+The first requires matching original sites, valid counted and trace copies,
+the same values and tick sequences, and exact hit and growth counts on both
+memories. It fails on the pinned driver at the first access-site comparison.
+The second requires byte-identical single-memory copies across drivers. It
+replays the scalar, vector, lane and bulk operations on both rewritten copies,
+including bounds traps, denied growth and full memory image checks. All
+eight invalid modules must still fail reference validation before rewriting.
 
 ## Limiter feasibility at the pinned versions
 

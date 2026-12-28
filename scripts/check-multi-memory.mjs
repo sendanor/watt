@@ -7,10 +7,10 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { defaultHostEnv } from "./default-host-env.mjs"
 
-const [mode = "--reference", c1, c3, ...extra] = process.argv.slice(2)
+const [mode = "--reference", first, second, ...extra] = process.argv.slice(2)
 const compare = mode === "--baseline" || mode === "--candidate"
-assert.ok(!extra.length && (compare ? c1 && c3 : mode === "--reference" && !c1),
-  "Expected --reference, --baseline C1 C3 or --candidate C1 C3")
+assert.ok(!extra.length && (compare || mode === "--meter" ? first && second : mode === "--reference" && !first),
+  "Expected --reference, --baseline C1 C3, --candidate C1 C3 or --meter OLD.wasm NEW.wasm")
 const cli = resolve(process.env.WATT || "target/debug/watt")
 const env = { ...defaultHostEnv, RAYON_NUM_THREADS: "1" }
 delete env.WATT_BUILD_CACHE_DIR
@@ -86,7 +86,7 @@ function checkVectors(e) {
   assert.ok(a.equals(new Uint8Array(e.left.buffer)) && b.equals(new Uint8Array(e.right.buffer)))
 }
 
-function observe(name, bytes) {
+function observe(name, bytes, imports) {
   const module = new WebAssembly.Module(bytes)
   if (name === "imported") {
     assert.deepEqual(WebAssembly.Module.imports(module), [{ module: "host", name: "bytes", kind: "memory" }])
@@ -104,11 +104,36 @@ function observe(name, bytes) {
     assert.equal(e.main(), 42)
     return
   }
-  const e = new WebAssembly.Instance(module).exports
+  const e = new WebAssembly.Instance(module, imports).exports
   if (name === "pair") return checkPair(e)
   if (name === "vectors") return checkVectors(e)
   assert.equal(e.main(), 42)
   assert.deepEqual([...new Uint8Array(e.bytes.buffer, 5, 5)], [40, 0, 0, 0, 42])
+}
+
+// Exercise the exact same values, traps and full memory images after rewriting.
+// The driver accepts closed, validated binaries only.
+function meters() {
+  const load = path => new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports
+  const before = load(first)
+  const after = load(second)
+  for (const name of ["scalar", "zero", "pair", "vectors"]) {
+    const bytes = read(name + ".wasm")
+    for (const method of ["instrument", "trace"]) {
+      const rewrite = meter => {
+        const data = new Uint8Array(meter.memory.buffer)
+        data.set(bytes)
+        const length = meter[method](bytes.length)
+        return data.slice(2097152, 2097152 + length)
+      }
+      const copy = rewrite(after)
+      if (!multi.includes(name)) assert.deepEqual(copy, rewrite(before))
+      const ticks = []
+      observe(name, copy, { watt: { tick: id => ticks.push(id) } })
+      assert.equal(ticks.length > 0, method === "trace")
+      console.log(method, name, digest(copy))
+    }
+  }
 }
 
 const cases = [...valid, ...Object.keys(invalid)]
@@ -195,8 +220,8 @@ async function compilers() {
   const baseline = mode === "--baseline"
   const stages = new Map([
     ["C0", (args, status) => run(cli, args, status)],
-    ["C1", await guestBuilder(c1)],
-    ["C3", await guestBuilder(c3)],
+    ["C1", await guestBuilder(first)],
+    ["C3", await guestBuilder(second)],
   ])
   for (const name of cases) {
     const bad = name in invalid || (baseline && multi.includes(name))
@@ -244,6 +269,7 @@ try {
   for (const name of cases) reference(name)
   assert.deepEqual(read("zero.wasm"), read("scalar.wasm"))
   if (compare) await compilers()
+  if (mode === "--meter") meters()
   console.log("PASS", mode, valid.length, "valid and", Object.keys(invalid).length, "invalid reference modules")
 } finally {
   rmSync(dir, { recursive: true, force: true })

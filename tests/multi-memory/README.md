@@ -7,6 +7,8 @@ them unchanged into a private directory with `.wat` names.
 
 The [memory accounting checks](accounting/README.md) exercise aliased
 imports and the instrumentation of scalar, SIMD and growth instructions.
+The optional `--meter OLD.wasm NEW.wasm` check compares two trusted versions
+of the measurement driver without invoking any WATT compiler.
 
 ## Run the checks
 
@@ -94,9 +96,9 @@ operand or instruction itself.
   memory binding adjacent to the table binding, tracks one initial page
   count and discards the resolved memory index in `$state-index`. Scalar,
   vector, bulk and segment encoders must retain each selected index.
-- The [profile driver](../../bootstrap/measure.watt) skips two LEBs per
-  memory argument and samples memory zero around every grow. A nonzero
-  index adds a LEB before the offset. Growth must sample the selected memory.
+- The [profile driver](../../bootstrap/measure.watt) reads indexed memory
+  arguments and samples the selected memory. Repeat the direct rewriter
+  checks through both hosts when their profiles allow multiple memories.
 - [Effects](../../src/source/effects.rs) currently group reads and writes by
   kind. The [native](../../src/host.rs) and [Studio](../../studio/runtime/src/lib.rs)
   stores cap memory counts and apply byte limits per memory. Resolve ownership
