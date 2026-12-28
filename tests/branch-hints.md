@@ -1,6 +1,16 @@
 # WATT-059 and WATT-069 metadata checks
 
-This opt-in suite specifies pending behavior. It needs Node.js 24 and WABT
+The [native CLI tests](branch_hints.rs) cover source linking, fold order,
+padded lengths and rejection before output. Two private-copy tests inspect
+the rewritten hint payloads after inserting coverage and profile counters.
+
+```sh
+cargo test --locked --test branch_hints
+cargo test --locked --bin watt branch_hints_follow
+```
+
+The opt-in suite also specifies pending guest and opaque-section behavior.
+It needs Node.js 24 and WABT
 1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
 fixtures alone. The second runs them and checks C0, C1 and C3 from a matching
 checkout.
@@ -39,16 +49,21 @@ It disables WABT's code metadata option for this step because that option
 drops `metadata.code.vendor`. Swapping, dropping and duplicating sections
 must fail the checker.
 
-## Integration points at `390fb86c7f1395d2ab7776cddd5a609cf9648075f2db8e66d6344da77621bc2c`
+## Integration points
 
-* [Source parsing](../src/source.rs#L208) rejects annotations. Check the
+The baseline was `390fb86c7f1395d2ab7776cddd5a609cf9648075f2db8e66d6344da77621bc2c`.
+The [source adapter](../src/source/hints.rs) and [binary remapper](../src/compiler/hints.rs)
+cover native hints. Remaining work includes the shared syntax and opaque
+section behavior below.
+
+* [Source parsing](../src/source.rs#L235) rejects other annotations. Check the
   [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
   before discarding trivia. Require adjacent `(@` and balance unknown
   annotations before inspecting imports and tests. Preserve original spans
   in both parsing modes. Collect explicit module-level `@custom` records in
-  [source order](../src/source.rs#L757) with placement, UTF-8 name and raw
+  [source order](../src/source.rs#L761) with placement, UTF-8 name and raw
   byte chunks. Keep their origin separate from generated debug information.
-* [Native linking](../src/compiler.rs#L1361) discards custom sections today.
+* [Native linking](../src/compiler.rs#L1377) recognizes the hint section.
   Collect each runtime dependency once. Validate raw hints against each
   unlinked body. Use the actual emitted function index, `native_count +
   code.len()` before adding the body. Contract wrappers can redirect calls
@@ -62,7 +77,7 @@ must fail the checker.
   vector starts at `mark + 5`. Capture the output position after folded
   operands and probes, before [if](../bootstrap/compiler.watt#L3301) or
   [br_if](../bootstrap/compiler.watt#L3489).
-* [Native emission](../src/compiler.rs#L1401) and
+* [Native emission](../src/compiler.rs#L1470) and
   [guest assembly](../bootstrap/compiler.watt#L1708) must order records
   around actual section anchors. A named anchor must be present and
   nonempty. Data count precedes code. Emit validated, ordered branch
@@ -70,12 +85,10 @@ must fail the checker.
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
   apply. Keep production records out of the [suite assembly](../bootstrap/compiler.watt#L5676).
-* [Native profiling](../src/measure/probes.rs#L98) and
-  [guest measurement](../bootstrap/measure.watt#L707) copy custom sections
-  across rewritten code. Remap hints in each private copy after counter or
-  trace insertion, accounting for the new trace import. Keep original
-  instruction positions for reporting. Add separate private-copy tests at
-  these boundaries when integrating.
+* [Native profiling](../src/measure/probes.rs) remaps hints after counters
+  and retains original report positions. [Guest measurement](../bootstrap/measure.watt#L707)
+  still needs remapping for each private copy after counter or trace
+  insertion, accounting for the new trace import.
 * [Native tests](../src/host.rs#L173) and [Studio](../studio/runtime/src/lib.rs#L103)
   currently read `watt.tests.v1` by name. How to distinguish user bytes from
   internal records is an open integration decision. These fixtures leave

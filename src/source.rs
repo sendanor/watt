@@ -9,6 +9,7 @@ pub mod contract;
 pub mod coverage;
 pub mod effects;
 pub mod expand;
+mod hints;
 mod positions;
 pub(crate) use positions::Positions;
 pub mod spec;
@@ -45,6 +46,7 @@ pub struct TypeImport {
 }
 
 pub struct Source {
+    pub hint_site: Option<usize>,
     pub benchmarks: Vec<(u32, Span, crate::measure::Case)>,
     pub rules: BTreeMap<u32, contract::Rule>,
     pub type_imports: Vec<TypeImport>,
@@ -207,7 +209,7 @@ impl fmt::Display for Unclosed {
 impl<'a> Form<'a> {
     fn parse<const FULL: bool>(
         source: &'a str,
-        tokens: &mut impl Iterator<Item = Token>,
+        tokens: &mut (impl Iterator<Item = Token> + Clone),
         first: Token,
         depth: usize,
     ) -> Result<Self> {
@@ -230,7 +232,9 @@ impl<'a> Form<'a> {
                 }
             },
             TokenKind::RParen => bail!("unexpected closing parenthesis at byte {start}"),
-            TokenKind::Annotation => bail!("unsupported annotation at byte {start}"),
+            TokenKind::Annotation => {
+                hints::annotation(first, source, depth, tokens.clone().next())?
+            }
             _ => first.src(source),
         };
         Ok(Self {
@@ -863,6 +867,8 @@ fn parse_module(
             _ => {}
         }
     }
+    let hints =
+        hints::Annotations::collect(module, &mut wat, origin.map(|(_, expansion)| expansion))?;
     let mut normalized = false;
     for field in &module.children {
         if field.head() == "func"
@@ -889,8 +895,15 @@ fn parse_module(
     if !assertion_sites.is_empty() {
         check_assertion_sites(&wat, &assertion_sites).map_err(|error| wat_error(error, true))?;
     }
-    let wasm = encode(&wat).map_err(|error| wat_error(error, normalized || !imports.is_empty()))?;
+    let hint_site = hints.site();
+    let wasm = encode(&wat, hints).map_err(|error| {
+        wat_error(
+            error,
+            normalized || !imports.is_empty() || hint_site.is_some(),
+        )
+    })?;
     Ok(Source {
+        hint_site,
         benchmarks,
         rules,
         wat,
@@ -902,9 +915,11 @@ fn parse_module(
 }
 
 // TODO WATT-069 Parse standard annotations and enforce the approved custom section retention rules.
-fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
-    let buf = wast::parser::ParseBuffer::new(text)?;
+fn encode(text: &str, hints: hints::Annotations) -> std::result::Result<Vec<u8>, wast::Error> {
+    let mut buf = wast::parser::ParseBuffer::new(text)?;
+    buf.track_instr_spans(hints.has_targets());
     let mut module = wast::parser::parse::<wast::Wat>(&buf)?;
+    hints.attach(&mut module)?;
     module.encode()
 }
 

@@ -1,5 +1,6 @@
 //! Map original instruction offsets before inserting counters in a private copy.
 use super::*;
+use crate::compiler::hints;
 use wasm_encoder::{
     self as enc,
     reencode::{Reencode, RoundtripReencoder},
@@ -101,6 +102,9 @@ impl Locations {
         let mut code = enc::CodeSection::new();
         let mut sites = vec![];
         let mut r = RoundtripReencoder;
+        let mut input_hints = hints::Section::default();
+        let mut output_hints = hints::Section::default();
+        let mut code_started = false;
         for payload in wasmparser::Parser::new(0).parse_all(bytes) {
             match payload? {
                 Payload::ImportSection(reader) => {
@@ -108,8 +112,14 @@ impl Locations {
                 }
                 Payload::GlobalSection(reader) => r.parse_global_section(&mut globals, reader)?,
                 Payload::ExportSection(reader) => r.parse_export_section(&mut exports, reader)?,
+                Payload::CodeSectionStart { .. } => code_started = true,
+                Payload::CustomSection(section) if section.name() == hints::NAME => {
+                    input_hints.read(section.data(), code_started, &mut output_hints)?;
+                }
                 Payload::CodeSectionEntry(body) => {
                     let function = code.len();
+                    let mut branches =
+                        input_hints.body(function, function, body.range().start, &mut output_hints);
                     let mut f = r.new_function_with_parsed_locals(&body)?;
                     let mut ops = body.get_operators_reader()?;
                     if let Some(origin) = self.functions.get(&function) {
@@ -142,6 +152,9 @@ impl Locations {
                                 .instruction(&I64Const(1))
                                 .instruction(&I64Add)
                                 .instruction(&GlobalSet(n));
+                            // Reports use the original offset. Hints point past
+                            // the hit counter to the instruction in this copy.
+                            branches.record(offset, &op, &f)?;
                             let grow = matches!(op, MemoryGrow(0));
                             if grow {
                                 // Account for actual growth, including failed requests.
@@ -179,20 +192,40 @@ impl Locations {
                     } else {
                         // Synthesized guard wrappers have no source instruction.
                         while !ops.eof() {
-                            f.instruction(&r.parse_instruction(&mut ops)?);
+                            let offset = ops.original_position();
+                            let op = r.parse_instruction(&mut ops)?;
+                            branches.record(offset, &op, &f)?;
+                            f.instruction(&op);
                         }
                     }
+                    branches.finish()?;
                     code.function(&f);
                 }
                 _ => {}
             }
         }
+        input_hints.finish(code_started)?;
         let mut module = enc::Module::new();
+        let mut wrote_globals = false;
         for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-            if let Some((id, range)) = payload?.as_section() {
+            let payload = payload?;
+            if matches!(&payload, Payload::CustomSection(section) if section.name() == hints::NAME)
+            {
+                output_hints.emit(&mut module);
+            } else if let Some((id, range)) = payload.as_section() {
                 match id {
-                    6 => continue,
-                    7 => module.section(&globals).section(&exports),
+                    // Keep intervening custom sections on the same side
+                    // of an existing global section.
+                    6 => {
+                        wrote_globals = true;
+                        module.section(&globals)
+                    }
+                    7 => {
+                        if !wrote_globals {
+                            module.section(&globals);
+                        }
+                        module.section(&exports)
+                    }
                     10 => module.section(&code),
                     _ => module.section(&enc::RawSection {
                         id,
@@ -205,4 +238,43 @@ impl Locations {
         compiler::validate(&output)?;
         Ok((output, sites))
     }
+}
+
+#[test]
+fn branch_hints_follow_profile_counters_and_opaque_payloads_stay_intact() -> Result<()> {
+    let source = r#"(module (global i32 (i32.const 0)) (@custom "vendor" (after global) "\80\ff")
+        (func (export "f") i32.const 1 (@metadata.code.branch_hint "\01") if end)
+        (@custom "vendor" (after code) "\00"))"#;
+    let bytes = wat::parse_str(source)?;
+    let expansion = crate::source::expand::lower(source, true)?;
+    let mut locations = Locations::default();
+    locations.record(0, Path::new("input.wat"), source, source, &expansion)?;
+    let (copy, sites) = locations.instrument(&bytes, "__test_")?;
+    let mut sections = Vec::new();
+    let mut ids = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&copy) {
+        let payload = payload?;
+        if let Some((id, _)) = payload.as_section() {
+            ids.push(id);
+        }
+        match payload {
+            Payload::CustomSection(section) => sections.push((section.name(), section.data())),
+            Payload::CodeSectionEntry(body) => {
+                // A seven-byte hit counter before both the constant and the if.
+                assert_eq!(body.as_bytes()[17], 0x04);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(ids, [1, 3, 6, 0, 7, 0, 10, 0]);
+    assert_eq!(
+        sections,
+        vec![
+            ("vendor", &[0x80, 0xff][..]),
+            (hints::NAME, &[1, 0, 1, 3 + 7 + 7, 1, 1][..]),
+            ("vendor", &[0][..]),
+        ]
+    );
+    assert_eq!(bytes[sites[1].offset], 0x04);
+    Ok(())
 }
