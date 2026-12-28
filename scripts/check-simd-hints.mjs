@@ -1,23 +1,12 @@
-// Run the internal source hint detector through the production guest parser.
+// Exercise opt-in hints through the actual WASI source tool entry point.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, openSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { WASI } from "node:wasi"
 
 const sourceTool = readFileSync(new URL("../bootstrap/source.watt", import.meta.url), "utf8")
-const marker = '  (memory (export "memory") 256)\n'
-assert.equal(sourceTool.split(marker).length, 2)
-const harness = `  (func (export "fixture_input") (result i32) global.get $input)
-  (func (export "fixture_hint") (param $size i32) (result i32) (local $site i32)
-    (global.set $end (i32.add (global.get $input) (local.get $size)))
-    (call $utf8 (global.get $input) (global.get $end))
-    (call $scan)
-    (call $find_aliases)
-    (local.set $site (call $simd_i32_quad (call $child (global.get $output) (i32.const 4200))))
-    (if (i32.eqz (local.get $site)) (then (return (i32.const -1))))
-    (i32.sub (i32.load (local.get $site)) (global.get $input)))
-`
 const work = mkdtempSync(join(tmpdir(), "watt-simd-hints-"))
 for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
   process.once(signal, () => {
@@ -29,17 +18,38 @@ for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
 try {
   const wat = join(work, "source.wat")
   const wasm = join(work, "source.wasm")
-  writeFileSync(wat, sourceTool.replace(marker, marker + harness))
+  writeFileSync(wat, sourceTool)
   execFileSync(process.env.WAT2WASM || "wat2wasm", [wat, "-o", wasm], { stdio: "inherit" })
   const tool = new WebAssembly.Module(readFileSync(wasm))
-  const unexpected = name => () => assert.fail(`unexpected guest I/O: ${name}`)
-  const wasi = Object.fromEntries(WebAssembly.Module.imports(tool)
-    .map(({ name }) => [name, unexpected(name)]))
-  const hint = source => {
-    const { exports } = new WebAssembly.Instance(tool, { wasi_snapshot_preview1: wasi })
-    const bytes = Buffer.from(source)
-    new Uint8Array(exports.memory.buffer).set(bytes, exports.fixture_input())
-    return exports.fixture_hint(bytes.length)
+  const run = (source, args, limit = 100) => {
+    const file = join(work, "fixture.watt")
+    writeFileSync(file, source)
+    const out = join(work, "stdout")
+    const err = join(work, "stderr")
+    const stdout = openSync(out, "w")
+    const stderr = openSync(err, "w")
+    let status
+    try {
+      const wasi = new WASI({
+        version: "preview1", args: ["source", ...args], preopens: { "/home": work },
+        stdout, stderr, returnOnExit: true,
+      })
+      const instance = new WebAssembly.Instance(tool, wasi.getImportObject())
+      instance.exports.watt_lint_diagnostics.value = limit
+      status = wasi.start(instance)
+    } finally {
+      closeSync(stderr)
+      closeSync(stdout)
+    }
+    assert.equal(readFileSync(file, "utf8"), source)
+    return { status, out: readFileSync(out, "utf8"), err: readFileSync(err, "utf8") }
+  }
+  const lint = (source, ...options) => run(source, ["lint", "fixture.watt", ...options])
+  const report = (source, options, status = 0) => {
+    const result = lint(source, "--json", ...options)
+    assert.equal(result.status, status, result.err)
+    assert.equal(result.err, "")
+    return JSON.parse(result.out)
   }
 
   const lane = (n, op = "i32.add", left = `$input${n}`, target = `$out${n}`) =>
@@ -50,9 +60,76 @@ try {
   const fixture = ({ params = sources, locals = results, body = lanes, lead = "" } = {}) =>
     `(module ${lead}\n  ;; ≥ Four lanes\n  (func $quad ${params} (result i32 i32 i32 i32)\n    ${locals}\n    ${body.join("\n    ")}\n    local.get $out0 local.get $out1 local.get $out2 local.get $out3))`
 
-  for (const source of [fixture(), fixture().replaceAll("\n", "\r\n")]) {
-    assert.equal(hint(source), Buffer.from(source).indexOf("(local.set $out0"))
+  const code = "SIMD_I32_QUAD"
+  const message = "Four independent i32.add operations use distinct destinations. Consider i32x4.add if packing costs permit."
+  const spans = source => {
+    const bytes = Buffer.from(source)
+    const startToken = "(local.set $out0"
+    const lastLane = lane(3)
+    const positions = []
+    let end = 0
+    for (let start = bytes.indexOf(startToken); start !== -1; start = bytes.indexOf(startToken, end)) {
+      end = bytes.indexOf(lastLane, start) + lastLane.length
+      const preceding = bytes.subarray(0, start).toString().split(/\n/)
+      const column = Array.from(preceding.at(-1)).length + 1
+      positions.push({ line: preceding.length, column, start, end })
+    }
+    return positions
   }
+
+  const one = fixture()
+  const two = one.slice(0, -1) + "\n" + one.slice(one.indexOf("  (func")).replace("$quad", "$second")
+  for (const source of [one, two.replaceAll("\n", "\r\n")]) {
+    const ordinary = report(source, ["--strict"])
+    assert(!Object.hasOwn(ordinary, "hints"))
+    const { hints, ...rest } = report(source, ["--simd-hints", "--strict"])
+    assert.deepEqual(rest, ordinary)
+    assert.deepEqual(hints, spans(source).map(span => ({
+      code, op: "i32.add", lanes: 4, message, span, file: "fixture.watt",
+    })))
+    assert.equal(lint(source, "--strict").out, "")
+    assert.deepEqual(lint(source, "--simd-hints", "--strict"), {
+      status: 0, err: "",
+      out: spans(source).map(({ line, column }) => `fixture.watt:${line}:${column} ${code} ${message}\n`).join(""),
+    })
+  }
+
+  const warning = one.replace("local.get $out3))", "local.get $out3 i32.const 0 i32.add))")
+  const ordinaryWarning = report(warning, ["--strict"], 1)
+  const { hints: warningHints, ...rest } = report(warning, ["--simd-hints", "--strict"], 1)
+  assert.deepEqual(rest, ordinaryWarning)
+  assert.equal(warningHints.length, 1)
+  assert(ordinaryWarning.diagnostics.some(d => d.code === "REDUNDANT_ADD_ZERO"))
+  const textWarning = lint(warning, "--simd-hints", "--strict")
+  assert.equal(textWarning.status, 1)
+  const warningOffset = textWarning.out.indexOf("REDUNDANT_ADD_ZERO")
+  assert(warningOffset >= 0 && warningOffset < textWarning.out.indexOf(code))
+  const repeatedWarning = warning.replace("i32.const 0 i32.add))", "i32.const 0 i32.add i32.const 0 i32.add))")
+  const limited = run(repeatedWarning, ["lint", "fixture.watt", "--simd-hints", "--strict", "--json"], 1)
+  assert.equal(limited.status, 1, limited.err)
+  const limitedReport = JSON.parse(limited.out)
+  assert.equal(limitedReport.omitted, 1)
+  assert.equal(limitedReport.diagnostics.length, 1)
+  assert.deepEqual(limitedReport.hints, warningHints)
+
+  const rejected = run(one, ["checked-query", "fixture.watt", "type mismatch", "lint", "--json", "--simd-hints"])
+  assert.equal(rejected.status, 1, rejected.err)
+  const rejectedReport = JSON.parse(rejected.out)
+  assert.deepEqual(rejectedReport.hints, [])
+  assert(rejectedReport.diagnostics.some(d => d.code === "INVALID_SOURCE"))
+
+  for (const options of [
+    ["--style"], ["--external", "missing.wat"], ["--simd-hints"], ["--source-only"], ["--format", "markdown"],
+  ]) {
+    const result = lint(one, "--simd-hints", ...options)
+    assert.equal(result.status, 2, options.join(" "))
+    assert.equal(result.out, "")
+    assert.match(result.err, /Invalid source tool arguments/)
+  }
+  const malformed = lint(one.slice(0, -1), "--simd-hints", "--json")
+  assert.equal(malformed.status, 2)
+  assert.equal(malformed.out, "")
+  assert.match(malformed.err, /unclosed parenthesis/)
 
   for (const [label, source] of [
     ["no function", "(module)"],
@@ -73,10 +150,10 @@ try {
     ["control boundary", fixture({ body: [`(block ${lanes.join(" ")})`] })],
     ["flat prefix", fixture({ body: ["nop", ...lanes] })],
   ]) {
-    assert.equal(hint(source), -1, label)
+    assert.deepEqual(report(source, ["--simd-hints"]).hints, [], label)
   }
 
-  console.log("SIMD i32 source hint detects a four-lane group and rejects dependent or unsupported shapes.")
+  console.log("SIMD hints preserve lint reports and status, locate independent lanes, and suppress unsupported or rejected groups.")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
