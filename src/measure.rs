@@ -1,15 +1,15 @@
-//! Offline measurements are host operations. Never link a timer or profiler
-//! into the module being shipped.
+//! Keep timing and profiling outside the production module.
+mod abi;
 mod bench;
-pub(crate) use bench::guest::{measure_guest, recheck_guest};
+mod native;
 mod pprof;
 mod probes;
 mod profile;
-pub use probes::Locations;
-pub(crate) use profile::{profile_guest, ProfileSources};
-
 use crate::{binary, compiler, destination, host, read, source::spec, write};
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use bench::guest::{measure_guest, recheck_guest};
+pub use probes::Locations;
+pub(crate) use profile::{profile_guest, ProfileSources};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -171,26 +171,23 @@ fn profile_operands_keep_order_spelling_and_multiplicity() -> Result<()> {
         "--invoke",
         "sample",
         "--arg",
-        "i32x4 0 1 -2 3",
+        "(v128.const i32x4 0 1 -2 3)",
         "--arg",
         "-1",
     ];
     let (o, input) = options(true, args.map(String::from).into())?;
     assert_eq!(input.as_deref(), Some(Path::new("call.wasm")));
     assert_eq!(o.invoke.as_deref(), Some("sample"));
-    assert_eq!(o.arguments, ["42", "-1", "i32x4 0 1 -2 3", "-1"]);
+    assert_eq!(
+        o.arguments,
+        ["42", "-1", "(v128.const i32x4 0 1 -2 3)", "-1"]
+    );
     Ok(())
 }
 
 pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let profile = command == "profile";
     let (o, input) = options(profile, args)?;
-    // The existing report can only describe () -> i32. Never run a
-    // different workload while its arguments would be absent from the report.
-    ensure!(
-        o.arguments.is_empty(),
-        "profile --arg requires typed reports"
-    );
     let mut outputs = Vec::new();
     for file in [&o.output, &o.pprof, &o.report].into_iter().flatten() {
         let dest = destination(file)?;

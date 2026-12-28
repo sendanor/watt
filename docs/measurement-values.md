@@ -1,0 +1,39 @@
+# Numeric arguments and results in native profiles
+
+The native `watt profile` command reads the parameter and result types of the selected Wasm export. Use `--invoke NAME` to select an export other than `main`. Supply one `--arg VALUE` per parameter, in declaration order. The same arguments apply to each iteration and each measurement pass. The [profiling budgets](../bootstrap/measure.md#profile-typed-source-and-binaries) still apply.
+
+Try the [profile fixture](../tests/measurement-args.wat.txt) from a checkout with the native CLI built.
+
+```sh
+watt=target/debug/watt
+src=tests/measurement-args.wat.txt
+"$watt" profile "$src" --invoke sum --arg 42 --arg -1 --iterations 2 --json
+"$watt" profile "$src" --invoke echo --no-sampling --json \
+  --arg 0x2a --arg 18446744073709551615 --arg -0.0 --arg -nan:0x8000000000001 \
+  --arg '(v128.const i32x4 1 2 -1 0x03020100)'
+```
+
+The first command adds two signed `i32` numbers as `i64` and returns 41 twice. The second returns its five arguments unchanged.
+
+- For `i32`, `i64`, `f32` and `f64`, supply the immediate of a WAT numeric constant. Integer spellings include signed and unsigned values in the width of the parameter. Float spellings include hexadecimal numbers, signed zeros, infinities and NaN payloads.
+- For `v128`, quote one complete `(v128.const ...)` expression as a single shell argument. The lane shape determines the number and width of its literals. Lane zero occupies the low bits.
+- Wrong arity, invalid literals, out-of-range integers and reference parameters or results fail before invoking the target. An argument error leaves existing JSON and pprof files intact.
+
+## Reading the report
+
+A `() -> i32` export retains the existing numeric `results` array and text format. Other numeric signatures use `watt.profile.v2`. The timing, sample, counter, digest and source-location fields have the same meanings. These are the call-specific fields from the first command.
+
+```json
+{
+  "format": "watt.profile.v2",
+  "signature": { "params": ["i32", "i32"], "results": ["i64"] },
+  "args": ["0x0000002a", "0xffffffff"],
+  "results": [["0x0000000000000029"], ["0x0000000000000029"]]
+}
+```
+
+Each argument and result is the exact bit pattern written as lowercase hexadecimal, most significant digit first. The `0x` prefix precedes 8 digits for 32-bit numbers, 16 for 64-bit numbers or 32 for vectors. For example, `f32` negative zero is `0x80000000`. This preserves large integers and NaN payloads when reading JSON in JavaScript. Each iteration contributes one result array in declaration order. An export without results contributes `[]` per call. The text summary includes the same signature, argument array and result arrays.
+
+The host binds the arguments once and allocates output slots before each timed interval. The production, instrumented and optional sampled runs start on independent instances. A result difference, including a change to any float bit, fails the profile. The production binary stays untouched. The [pprof export](../bootstrap/measure.md#export-a-counter-profile) contains counters and stacks. Save the JSON report alongside it for the signature, arguments and results.
+
+This interface applies to native profiling of text, typed WATT and prebuilt Wasm. WATTLE and WATT Studio still use their zero-argument `i32` profile request. The benchmark format and input generator are unchanged.
