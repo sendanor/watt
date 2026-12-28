@@ -1,0 +1,52 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  (tag $value (export "value") (param i32))
+  (tag $other (export "other") (param i32))
+
+  ;; Raise an exception in a separate frame.
+  (func $raise (param $n i32)
+    (throw $value (local.get $n)))
+
+  (func (export "caught") (result i32)
+    (block $receive (result i32)
+      (try_table (catch $value $receive)
+        (call $raise (i32.const 42)))
+      unreachable))
+
+  ;; Matching requires tag identity even when both signatures are identical.
+  (func (export "uncaught") (result i32)
+    (block $receive (result i32)
+      (try_table (catch $other $receive)
+        (call $raise (i32.const 43)))
+      unreachable))
+
+  ;; The handler receives both the payload and the exception reference.
+  (func (export "forward") (result i32)
+    (block $receive (result i32)
+      (try_table (catch $value $receive)
+        (block $captured (result i32 exnref)
+          (try_table (catch_ref $value $captured)
+            i32.const 44
+            throw $value)
+          unreachable)
+        throw_ref)
+      unreachable))
+
+  (func (export "forward_all") (result i32)
+    (block $captured (result exnref)
+      (try_table (catch_all_ref $captured)
+        (call $raise (i32.const 45)))
+      unreachable)
+    throw_ref)
+
+  ;; Traps bypass every exception handler.
+  (func (export "trap") (result i32)
+    (block $unexpected
+      (try_table (catch_all $unexpected)
+        unreachable))
+    i32.const 0)
+
+  (func (export "null") (result i32)
+    (throw_ref (ref.null exn))))
