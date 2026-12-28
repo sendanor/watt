@@ -1,0 +1,6 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory 1)
+  (memory 1)
+  (data (memory 2) (i32.const 0) "x"))
