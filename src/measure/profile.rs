@@ -355,18 +355,16 @@ fn driver_store(
 // available for a binary, so never synthesize source positions.
 pub(crate) fn profile_guest(
     bytes: &[u8],
-    name: &str,
+    (name, literals): (&str, Option<&[String]>),
     n: u32,
     format: &str,
     pprof: bool,
     sources: Option<&ProfileSources>,
     sample: bool,
 ) -> Result<GuestProfile> {
-    // The WATTLE request has no argument list. Keep its scalar entry
-    // contract until the shell and both hosts share a typed request.
     profile_wasm(
         bytes,
-        &mut Invocation::new(name, n, None),
+        &mut Invocation::new(name, n, literals),
         format,
         pprof,
         sources,

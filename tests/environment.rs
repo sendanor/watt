@@ -6747,3 +6747,106 @@ fn vectors_keep_scalar_suite_bindings_and_disk_results() {
         assert_eq!(snapshot(), saved);
     }
 }
+
+#[test]
+fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
+    use serde_json::{json, Value};
+
+    let p = workspace("profile-arguments", false);
+    put(&p, "values.wat", include_str!("measurement-args.wat.txt"));
+    let output = script(
+        &p,
+        "build values.wat values.wasm\n\
+         profile values.wat --arg 42 --invoke sum --arg -1 --iterations 2 --json --report result.json --pprof result.pb\n\
+         profile values.wasm --invoke echo --no-sampling --json --arg 0x2a --arg 18446744073709551615 --arg -0.0 --arg -nan:0x8000000000001 --arg '(v128.const i32x4 1 2 -1 0x03020100)'\n\
+         profile values.wasm --invoke pair --no-sampling --json\n\
+         profile values.wasm --no-sampling --json\n",
+        0,
+    );
+    let reports: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [sum, echo, pair, legacy] = reports.as_slice() else {
+        panic!("{output}")
+    };
+    let saved: Value =
+        serde_json::from_str(&p.cli(&["disk", "cat", "dev", "result.json"], 0)).unwrap();
+    assert_eq!(sum, &saved);
+    assert_eq!(sum["format"], "watt.profile.v2");
+    assert_eq!(
+        sum["signature"],
+        json!({"params":["i32","i32"],"results":["i64"]})
+    );
+    assert_eq!(sum["args"], json!(["0x0000002a", "0xffffffff"]));
+    assert_eq!(
+        sum["results"],
+        json!([["0x0000000000000029"], ["0x0000000000000029"]])
+    );
+    assert_eq!(sum["sites"][0]["file"], "values.wat");
+    assert_eq!(sum["cpu"]["enabled"], true);
+    assert!(p.cli(&["disk", "list", "dev"], 0).contains("result.pb"));
+
+    let values = json!([
+        "0x0000002a",
+        "0xffffffffffffffff",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    assert_eq!(echo["args"], values);
+    assert_eq!(echo["results"], json!([values]));
+    assert_eq!(echo["cpu"]["enabled"], false);
+    assert_eq!(echo["wasm_sha256"], sum["wasm_sha256"]);
+    assert_eq!(pair["args"], json!([]));
+    assert_eq!(
+        pair["results"],
+        json!([["0xffffffff", "0x8000000000000001"]])
+    );
+    assert!(legacy.get("format").is_none());
+    assert_eq!(legacy["results"], json!([-1]));
+
+    // A shell must never send the new operation without the operands.
+    // These ten fields would otherwise make a valid call to main.
+    command(
+        &p,
+        "empty-args",
+        r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\40\00\00\00\48\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00")
+        (data (i32.const 20) "\48\00\00\00\48\00\00\00\48\00\00\00\48\00\00\00\48")
+        (data (i32.const 64) "profile2\00")
+        (data (i32.const 80) "values.wasm\00")
+        (data (i32.const 96) "main\001\00")
+        (func (export "_start") i32.const 3 i32.const 10 i32.const 0 call $launch drop))"#,
+    );
+    let before = p.read("dev");
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "empty-args.wasm"], 2);
+    assert!(error.contains("invalid profile2 request"), "{error}");
+    for (name, value, reason) in [
+        ("sum", "42", "expected 2 --arg values, got 1"),
+        ("main", "-1", "expected 0 --arg values, got 1"),
+        ("discard", "4294967296", "invalid --arg"),
+    ] {
+        let error = shell(
+            &p,
+            &[
+                "profile",
+                "values.wasm",
+                "--invoke",
+                name,
+                "--arg",
+                value,
+                "--report",
+                "result.json",
+                "--pprof",
+                "result.pb",
+            ],
+            2,
+        );
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("command trapped"), "{error}");
+        assert_eq!(p.read("dev"), before);
+    }
+}

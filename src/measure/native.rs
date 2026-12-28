@@ -166,8 +166,8 @@ impl Inputs {
 pub(super) struct Invocation<'a> {
     pub name: &'a str,
     pub iterations: u32,
-    // The WATTLE host request has no argument field. Some(empty) requests
-    // native signature inference even for an export taking no parameters.
+    // Only the old six-, eight- and nine-word disk requests use None.
+    // Some(empty) infers the full result type for a zero-argument export.
     literals: Option<&'a [String]>,
     input: Option<Inputs>,
 }

@@ -209,7 +209,7 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
-Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The default Wasmtime memory limit is 16 MiB.
+The native CLI and local WATTLE profile closed modules with [numeric parameters and results](../docs/measurement-values.md). They select `main` by default. Use `--invoke NAME` and supply one `--arg VALUE` for each parameter. The original `() -> i32` signature keeps its scalar report. Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The default Wasmtime memory limit is 16 MiB.
 
 ## Portable instruction counters
 
@@ -222,7 +222,7 @@ The WATT measurement module can instrument a private copy of a closed Wasm binar
     (memory.grow (i32.const 1))))
 ```
 
-Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls return 1 and -1. Only the first grows memory, so the report counts four instructions and 65,536 bytes of growth. Use `--invoke NAME` for another zero-argument i32 export. A saved Wasm binary works too. Each run starts fresh and repeats 1 to 100 times. Both the original and the counted copy must finish within their respective execution limits and agree on every result.
+Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls return 1 and -1. Only the first grows memory, so the report counts four instructions and 65,536 bytes of growth. Use `--invoke NAME` to choose another export. A saved Wasm binary works too. Each run starts fresh and repeats 1 to 100 times. Both the original and the counted copy must finish within their respective execution limits and agree on every result.
 
 Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. For source input, `--root` must resolve to a directory. The native CLI uses that same directory to label the source locations in JSON and pprof, even if a directory link changes during compilation. An already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
 

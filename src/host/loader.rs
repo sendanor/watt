@@ -1105,7 +1105,7 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                 Ok(2)
             });
         }
-        if args[0] == "profile" {
+        if matches!(args[0].as_str(), "profile" | "profile2") {
             return benchmark::profile(mount, &args);
         }
         if args[0] == "bench" {

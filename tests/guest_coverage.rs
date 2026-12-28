@@ -1584,6 +1584,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
         check_data_ranges(name, &bytes)?;
         let mut missing = lines.clone();
         let module = Module::from_binary(&engine, &bytes)?;
+        let (profiles, requests) = std::sync::mpsc::channel();
         let mut run = |args: &[&str], input: &str, status: i32| -> Result<Vec<u8>> {
             let out = MemoryOutputPipe::new(65536);
             let mut builder = WasiCtxBuilder::new();
@@ -1598,13 +1599,39 @@ fn shell_and_tools_source_lines() -> Result<()> {
             let mut linker = Linker::new(&engine);
             preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
             let lint_batch = args.first() == Some(&"--lint-batch");
+            // Capture borrowed argv while the command line is still live.
+            let record = input.starts_with("profile ").then(|| profiles.clone());
             linker.func_wrap(
                 "watt_host_v1",
                 "launch",
-                move |mode: i32, _: i32, _: i32| match mode {
-                    4 if lint_batch => 2,
-                    20 if lint_batch => 1,
-                    _ => i32::from(mode == 1),
+                move |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>,
+                      mode: i32,
+                      argc: u32,
+                      argv: u32| {
+                    if let Some(record) = &record {
+                        assert_eq!(mode, 3);
+                        let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
+                        let bytes = memory.data(&caller);
+                        let words = bytes[argv as usize..(argv + 4 * argc) as usize]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|word| {
+                                let at = u32::from_le_bytes(*word) as usize;
+                                std::ffi::CStr::from_bytes_until_nul(&bytes[at..])
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .to_owned()
+                            })
+                            .collect::<Vec<_>>();
+                        record.send(words).unwrap();
+                    }
+                    match mode {
+                        4 if lint_batch => 2,
+                        20 if lint_batch => 1,
+                        _ => i32::from(mode == 1),
+                    }
                 },
             )?;
             let snapshot = args.first() == Some(&"snapshot");
@@ -1671,6 +1698,32 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "",
                 0,
             )?;
+            // The first request keeps its original ten words. A new
+            // operation ensures older hosts cannot drop trailing values.
+            run(
+                &[],
+                "profile x\nprofile x --arg 42 --invoke sum --arg -1 --json\n",
+                0,
+            )?;
+            assert_eq!(
+                requests.try_recv()?,
+                ["profile", "", "x", "main", "1", "", "", "", "", ""]
+            );
+            assert_eq!(
+                requests.try_recv()?,
+                ["profile2", "", "x", "sum", "1", "json", "", "", "", "", "42", "-1"]
+            );
+            run(
+                &[],
+                &format!("profile x{} --json\n", " --arg -1".repeat(36)),
+                0,
+            )?;
+            assert_eq!(requests.try_recv()?.len(), 46);
+            // The fixed header and the operand terminator take 25 bytes.
+            run(&[], &format!("profile x --arg {}\n", "0".repeat(3559)), 0)?;
+            assert_eq!(requests.try_recv()?[10].len(), 3559);
+            run(&[], &format!("profile x --arg {}\n", "0".repeat(3560)), 2)?;
+            assert!(requests.try_recv().is_err());
             for line in [
                 "profile x --pprof a.pb --root src --report counts.json --invoke f --iterations 2 --no-sampling --json",
                 "bench x --json --iterations 7 --samples 3 --seed 18446744073709551615 --max-ns 0 --report a.json",
@@ -1688,6 +1741,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "profile x --pprof a.json",
                 "profile x --iterations 101",
                 "profile x --unknown y",
+                "profile x --arg",
+                "profile x --arg --json",
+                "profile x --arg -o",
+                "profile x --arg ''",
+                "profile2 x --arg 42",
                 "bench x --baseline old --baseline old",
                 "bench x --baseline-target x",
                 "bench x --baseline b --emit-wasm -o x.wasm",
