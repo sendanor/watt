@@ -18,7 +18,7 @@
 (module (import "state" "v" (global $v i64)) (global i32 (global.get $v)))
 (module (global $v i32 (i32.const 0)) (global i32 (global.get $v)))
 (module (import "state" "m" (memory 1)) (memory 1))
-(module (import "state" "t" (table 1 funcref)) (table 2 funcref))
+(module (import "state" "t" (table 1 funcref)) (table 2 externref) (func i32.const 0 i32.const 0 i32.const 1 table.copy 1 0))
 (module (import "state" "v" (global i32)) (func i32.const 1 global.set 0))
 (module (memory 1) (import "state" "fn" (func)))
 (module (table 1 funcref) (func i32.const 0 call_indirect 1 (result i32) drop))

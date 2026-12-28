@@ -2135,6 +2135,49 @@ test("Studio samples recursive WATT calls only at timed interpreter pauses", asy
   assert.deepEqual(collectCounters(modules, passive, "main", 1, true).results, [42]);
 });
 
+test("extended constant offsets execute and reject an unsupported operation before writing", async () => {
+  const owner = "constant-offsets";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const source = read("tests/extended-const-closed.wat.txt", "utf8");
+  const invalid = source.replace("i32.sub", "i32.xor");
+  const at = Buffer.byteLength(invalid.slice(0, invalid.indexOf("i32.xor")));
+  const entries = [["valid.wat", source], ["invalid.wat", invalid]];
+  await post({ action: "install", entries, revision: 0 }, owner);
+  const build = await cmd("build valid.wat offsets.wasm", 1);
+  assert.equal(build.revision, 2, build.error);
+  assert.equal((await cmd("run offsets.wasm")).output, "42");
+  const before = await snapshot(env.DB, owner);
+  const rejected = await cmd("build invalid.wat offsets.wasm");
+  assert.ok(rejected.error.includes("near byte " + at), rejected.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  assert.equal((await cmd("run offsets.wasm")).output, "42");
+});
+
+test("Studio samples tail transfers without retaining recursive callers", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => ++clock);
+  const owner = "tail-transfers";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const source = read("tests/tail-calls.watt.txt", "utf8");
+  await post({ action: "install", entries: [["tail.watt", source]], revision: 0 }, owner);
+  const suite = await cmd("test tail.watt app.wasm tests.wasm", 1);
+  assert.equal(suite.passed, true, suite.error);
+  assert.equal(suite.output, "PASS test_direct@deep\nPASS test_indirect@deep\nPASS test_main@ordinary");
+  const profile = await cmd("profile tail.watt --json");
+  assert.ok(profile.output, profile.error);
+  const report = JSON.parse(profile.output);
+  assert.deepEqual(report.results, [42]);
+  assert.equal(report.instructions, 427);
+  const frames = report.cpu.stacks.map(stack => stack.map(i => report.sites[i].function));
+  assert.deepEqual([...new Set(frames.map(stack => stack[0]))], [0, 1]);
+  assert.ok(frames.every(stack => stack.length === 2 && stack[1] === 2));
+  const before = await post({ action: "workspace" }, owner);
+  const trap = await cmd("run app.wasm --invoke bad");
+  assert.equal(trap.passed, false);
+  assert.match(trap.output, /^Error: uninitialized element\b/);
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
+});
+
 test("the shared profile command counts source and binary instructions and saves only successful reports", async t => {
   let tick = 0;
   t.mock.method(performance, "now", () => tick ? ++tick : 1);
@@ -5919,4 +5962,46 @@ test("stable SIMD keeps scalar suite bindings and source positions in Studio", a
     assert.match((await cmd("build " + file + ".watt app.wasm")).error, /near byte/);
     assert.deepEqual(await post({ action: "workspace" }, owner), before);
   }
+});
+
+test("Studio resolves table 1 for tail transfers and restricts external references", async () => {
+  const owner = "reference-tables";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const entries = ["transfer", "extern", "dispatch", "imports"].map(
+    name => [name + ".wat", read("tests/references/" + name + ".wat", "utf8")]);
+  entries.push(["invalid.wat", entries[0][1].replace("return_call_indirect 1", "return_call_indirect 0")]);
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const built = await cmd("build transfer.wat saved.wasm", 1);
+  assert.equal(built.revision, 2, built.error);
+  const before = await snapshot(env.DB, owner);
+  for (const file of ["transfer.wat", "extern.wat", "dispatch.wat", "saved.wasm"]) {
+    const run = await cmd("run " + file);
+    assert.equal(run.output, "42", run.error);
+    const report = await cmd("profile " + file + " --no-sampling --json");
+    assert.ok(report.output, report.error);
+    const profile = JSON.parse(report.output);
+    assert.deepEqual(profile.results, [42]);
+    assert.equal(profile.growth_bytes, 0);
+  }
+  for (const [file, name, size] of [["extern.wat", "grow", 2], ["dispatch.wat", "size", 3]]) {
+    const result = await cmd(`profile ${file} --invoke ${name} --no-sampling --json`);
+    assert.ok(result.output, result.error);
+    const report = JSON.parse(result.output);
+    assert.deepEqual(report.results, [size]);
+    assert.equal(report.growth_bytes, 0);
+    assert.ok(report.sites.every(site => site.growth_pages == null));
+  }
+  for (const [file, reason] of [
+    ["saved.wasm --invoke empty", /uninitialized element/],
+    ["extern.wat --invoke pick 0 1", /scalar arguments/],
+    ["imports.wat", /state/],
+  ]) {
+    const denied = await cmd("run " + file);
+    assert.equal(denied.passed, false, file);
+    assert.match(denied.output, reason);
+  }
+  const rejected = await cmd("build invalid.wat saved.wasm");
+  assert.ok(rejected.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  assert.equal((await cmd("run saved.wasm")).output, "42");
 });

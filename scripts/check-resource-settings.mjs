@@ -113,7 +113,7 @@ function checkCompilers() {
 
 function checkStoreLimits() {
   // The host checks a non-exported memory at startup and on each grow.
-  // C0 supports table minima but not the reference-types table.grow opcode.
+  // tests/references.rs also checks table.grow at the element limit.
   writeFileSync(join(work, "limits.wat"), `(module (table 3 funcref) (memory 2)
     (func (export "main") (result i32) (memory.grow (i32.const 1))))`)
   const args = ["run", "limits.wat"]

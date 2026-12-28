@@ -1,0 +1,20 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (import "state" "base" (global $base i32))
+  (global $factor (import "state" "factor") i64)
+  (import "state" "slot" (global i32))
+
+  ;; These expressions run at instantiation with the caller's globals.
+  (global (export "low") (mut i32)
+    (i32.sub (i32.mul (i32.add (global.get $base) (i32.const 4)) (i32.const 3)) (i32.const 1)))
+  (global (export "wide") i64
+    global.get 1 i64.const 2 i64.mul i64.const 47 i64.add i64.const 3 i64.sub)
+  (global (export "mixed") i32 i32.const -1 (i32.add (i32.const 43)))
+  (global (export "copy") i64 (global.get $factor))
+
+  (memory (export "memory") 1)
+  (data (offset global.get $base i32.const 3 i32.add) "*")
+  (table (export "table") 2 funcref)
+  (elem (i32.sub (global.get 2) (i32.const 1)) func $answer)
+  (func $answer (result i32) i32.const 42))

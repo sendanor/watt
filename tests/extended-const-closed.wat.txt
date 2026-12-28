@@ -1,0 +1,15 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; Wrap both widths before using the results as an address and a value.
+  (global $address i32 i32.const 0xffffffff i32.const 2 i32.add)
+  (global $value i64
+    (i64.add (i64.mul (i64.const 0x7fffffffffffffff) (i64.const 2)) (i64.const 43)))
+  (memory 1)
+  (data (i32.add (i32.const 0xffffffff) (i32.const 2)) "\01")
+  (table 1 funcref)
+  (elem (offset i32.const 1 i32.const 1 i32.sub) func $read)
+  (func $read (result i32) global.get $value i32.wrap_i64)
+  (func (export "main") (result i32)
+    i32.const 0 call_indirect (result i32)
+    global.get $address i32.load8_u i32.add))

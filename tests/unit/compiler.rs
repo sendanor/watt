@@ -146,6 +146,38 @@ fn reencoder_combines_coverage_and_appended_wrappers() -> Result<()> {
 }
 
 #[test]
+fn passive_segments_keep_their_own_sites_beside_extended_offsets() -> Result<()> {
+    let raw = r#"(module
+        (memory 1) (table 1 funcref) (func $f)
+        (data (i32.sub (i32.const 5) (i32.const 3)) "a")
+        (data $bytes "b")
+        (elem (offset i32.const 1 i32.const 1 i32.sub) func $f)
+        (elem $refs func $f))"#;
+    let bytes = wat::parse_str(raw)?;
+    let mut seen = Vec::new();
+    for section in Parser::new(0).parse_all(&bytes) {
+        let (position, name) = match section? {
+            Payload::DataSection(items) => (
+                items.into_iter_with_offsets().nth(1).unwrap()?.0,
+                "(data $bytes",
+            ),
+            Payload::ElementSection(items) => (
+                items.into_iter_with_offsets().nth(1).unwrap()?.0,
+                "(elem $refs",
+            ),
+            _ => continue,
+        };
+        assert_eq!(
+            source::binary_location(raw, &bytes, position),
+            raw.find(name)
+        );
+        seen.push(name);
+    }
+    assert_eq!(seen, ["(elem $refs", "(data $bytes"]);
+    Ok(())
+}
+
+#[test]
 fn local_vector_length_is_not_a_local_type() -> Result<()> {
     // The local declaration count has no source token. The first run
     // starts one byte later and does have a written type.

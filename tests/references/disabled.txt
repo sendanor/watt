@@ -1,0 +1,6 @@
+(module (type $t (func (result i32))) (func $f (export "f") (type $t) i32.const 42) (func (export "main") (result i32) ref.func $f call_ref $t))
+(module (type $t (func (result i32))) (func $f (export "f") (type $t) i32.const 42) (func (export "main") (result i32) ref.func $f return_call_ref $t))
+(module (type $t (func)) (func (export "main") (result i32) (local $f (ref null $t)) local.get $f ref.is_null))
+(module (func (export "main") (result i32) i32.const 42 ref.i31 i31.get_s))
+(module (type $s (struct (field i32))) (func (export "main") (result i32) i32.const 42 struct.new $s struct.get $s 0))
+(module (func (export "main") (result i32) v128.const i32x4 42 0 0 0 v128.const i32x4 0x03020100 0 0 0 i8x16.relaxed_swizzle i32x4.extract_lane 0))
