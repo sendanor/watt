@@ -989,9 +989,13 @@ fn local_type_location(
     None
 }
 
-// Suite bindings still use scalar arguments even when production code
-// accepts vectors. Both profiles exclude references. Parameter slots
-// precede result slots in both the binary and the source declaration.
+// The active production profile permits the two nullable reference
+// types. A suite still needs scalar values for every argument and result.
+fn unsupported_reference(ty: wasmparser::RefType) -> bool {
+    ty != wasmparser::RefType::FUNCREF && ty != wasmparser::RefType::EXTERNREF
+}
+
+// Parameter slots precede results in the binary and the source declaration.
 fn unsupported_signature_operand(
     signature: &wasmparser::FuncType,
     scalar_only: bool,
@@ -1002,7 +1006,11 @@ fn unsupported_signature_operand(
         .iter()
         .chain(signature.results())
         .enumerate()
-        .find(|(_, ty)| matches!(ty, ValType::Ref(_)) || scalar_only && matches!(ty, ValType::V128))
+        .find(|(_, ty)| match ty {
+            ValType::Ref(reference) => scalar_only || unsupported_reference(*reference),
+            ValType::V128 => scalar_only,
+            _ => false,
+        })
 }
 
 fn signature_location<'a>(
@@ -1191,7 +1199,7 @@ fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
             }
         }
         TypeRef::Table(table) if !table.table64 => {
-            if table.element_type != wasmparser::RefType::FUNCREF {
+            if unsupported_reference(table.element_type) {
                 1 + usize::from(table.maximum.is_some())
             } else if table.maximum.is_some_and(|max| max < table.initial) {
                 1
@@ -1236,16 +1244,22 @@ fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
     ty: impl FnOnce(T) -> wasmparser::TypeRef,
 ) -> Option<usize> {
     let root = module(wat).ok()?;
-    // C0 permits one memory and one table. An excess definition fails at
-    // the section count, before any item. Imports consume a slot as well.
+    // Excess definitions fail at the section count, before any item.
+    // Include imports. The pinned wasmparser's private MAX_WASM_TABLES
+    // is 100 with reference types, independent of the runtime store grant.
     if offset < section.original_position() {
-        return Some(root.declaration(kind, &["import"], 1)?.start);
+        let limit = if kind == "memory" { 1 } else { 100 };
+        return Some(root.declaration(kind, &["import"], limit)?.start);
     }
     let (ordinal, item) = section_item(section.into_iter_with_offsets(), offset)?;
-    Some(resource_location(
-        root.declaration(kind, &[], ordinal)?,
-        ty(item),
-    ))
+    // Inline table imports have the same head as definitions in WAT,
+    // but their slots belong to the binary import section.
+    let field = root
+        .children
+        .iter()
+        .filter(|f| f.head() == kind && !f.children.iter().any(|child| child.head() == "import"))
+        .nth(ordinal)?;
+    Some(resource_location(field, ty(item)))
 }
 
 fn segment_location(
@@ -1419,7 +1433,8 @@ fn code_location<'a>(
                     // A single result is encoded directly on the opcode.
                     // A stack mismatch at a supported type still belongs to
                     // the instruction, not its signature.
-                    if matches!(ty, BlockType::Type(ValType::Ref(_))) {
+                    if matches!(ty, BlockType::Type(ValType::Ref(reference)) if unsupported_reference(reference))
+                    {
                         return instruction_type_location(&module(wat).ok()?, opcode, 0)
                             .or(Some(opcode));
                     }

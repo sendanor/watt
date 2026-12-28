@@ -89,7 +89,12 @@ impl Body {
             | DataDrop { .. }
             | MemoryGrow { .. } => &["memory.write"],
             MemoryCopy { .. } => &["memory.read", "memory.write"],
-            TableInit { .. } | ElemDrop { .. } => &["table.write"],
+            TableGet { .. } | TableSize { .. } => &["table.read"],
+            TableSet { .. }
+            | TableGrow { .. }
+            | TableFill { .. }
+            | TableInit { .. }
+            | ElemDrop { .. } => &["table.write"],
             TableCopy { .. } => &["table.read", "table.write"],
             _ => return,
         };

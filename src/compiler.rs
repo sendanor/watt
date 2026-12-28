@@ -5,7 +5,7 @@ use crate::suite::Case;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,12 +36,11 @@ impl std::error::Error for ValidationError {}
 
 // Keep the feature set aligned with the self-hosted compiler and Studio.
 pub fn validate(bytes: &[u8]) -> Result<()> {
-    // WASM2 includes fixed-width SIMD. Relaxed operators require a separate profile.
+    // WASM2 includes fixed-width SIMD and nullable function and external
+    // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
     // Extended constants add integer add/sub/mul. Reading a defined global
     // would require GC, which remains outside this profile.
-    let profile = (WasmFeatures::WASM2 - WasmFeatures::REFERENCE_TYPES)
-        | WasmFeatures::TAIL_CALL
-        | WasmFeatures::EXTENDED_CONST;
+    let profile = WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST;
     Validator::new_with_features(profile)
         .validate_all(bytes)
         .map_err(ValidationError)
@@ -151,6 +150,7 @@ struct Linker<'a> {
     test_contracts: source::contract::Rules,
     linked_contracts: BTreeMap<u32, source::contract::Rule>,
     linked_effects: source::effects::LinkedLimits,
+    library_references: BTreeSet<u32>,
     types: enc::TypeSection,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
@@ -1362,6 +1362,22 @@ impl Linker<'_> {
                 Payload::FunctionSection(r) => {
                     map.parse_function_section(&mut self.functions, r)?
                 }
+                // A library export can be the sole declaration authorizing
+                // ref.func in a library body. That export disappears at the
+                // entry boundary. Remember only the actual references, using
+                // the same post-contract indices as the emitted instructions.
+                Payload::CodeSectionEntry(body) if !entry => {
+                    let mut function = map.new_function_with_parsed_locals(&body)?;
+                    let mut ops = body.get_operators_reader()?;
+                    while !ops.eof() {
+                        let instruction = map.parse_instruction(&mut ops)?;
+                        if let enc::Instruction::RefFunc(index) = instruction {
+                            self.library_references.insert(index);
+                        }
+                        function.instruction(&instruction);
+                    }
+                    self.code.function(&function);
+                }
                 // TODO WATT-059 Remap branch hint offsets when linking or instrumenting function bodies.
                 Payload::CodeSectionEntry(body) => match &mut self.probes {
                     Some(probes) if entry => probes.body(map, &mut self.code, body)?,
@@ -1425,6 +1441,12 @@ impl Linker<'_> {
         }
         if let Some(start) = start {
             module.section(&start);
+        }
+        // Append a declarative segment after all entry segments so that
+        // table.init and elem.drop retain their original operand indices.
+        if !self.library_references.is_empty() {
+            let functions: Vec<_> = self.library_references.iter().copied().collect();
+            elements.declared(enc::Elements::Functions(&functions));
         }
         if !elements.is_empty() {
             module.section(&elements);
