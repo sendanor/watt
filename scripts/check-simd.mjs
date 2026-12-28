@@ -155,6 +155,25 @@ const typed = types.replace("(module", "(module (alias $Count i32)")
   .replace("(param $n i32)", "(param $n $Count)")
   .replace("v128.store32_lane 2", "v128.store32_lane 0 2")
 
+// Vector values can cross a source link or a native Wasm import. Only
+// the external entry point needs a scalar result for the CLI and JS.
+const addOne = `(func (export "inc") (param v128) (result v128)
+  (i32x4.add (local.get 0) (i32x4.splat (i32.const 1))))`
+const provider = `(module
+  (global (export "seed") v128 (v128.const i32x4 0 41 2 3))
+  ${addOne})`
+const consumer = `(module
+  (import "vectors" "seed" (global $seed v128))
+  (import "vectors" "inc" (func $inc (param v128) (result v128)))
+  (global $copy v128 (global.get $seed))
+  (func (export "main") (result i32)
+    (i32x4.extract_lane 1 (call $inc (global.get $copy)))))`
+const linked = `(module
+  (import-source "inc.watt" "inc" (func $inc (param v128) (result v128)))
+  (func (export "main") (result i32)
+    (i32x4.extract_lane 1 (call $inc (v128.const i32x4 0 41 2 3)))))`
+const instance = (bytes, imports) => new WebAssembly.Instance(new WebAssembly.Module(bytes), imports).exports
+
 function checkTypes(bytes) {
   const { probe, edge, bits, memory } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
   assert.equal(probe(42), 42)
@@ -174,11 +193,14 @@ const invalid = [
   "i32.const 1 v128.not drop",
   `(drop (i32x4.add (${a}) (i32.const 0)))`,
   `${a} i8x16.extract_lane_u 16 drop`,
+  `${a} i8x16.extract_lane_s -1 drop`,
   `${a} i64.const 0 i64x2.replace_lane 2 drop`,
   `${a} ${b} i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 32 drop`,
   "i32.const 0 v128.load align=32 drop",
   "i32.const 0 v128.load32_zero align=8 drop",
   "i32.const 0 v128.load align=3 drop",
+  "i32.const 0 v128.load offset=4294967296 drop",
+  "i32.const 0 v128.load offset=1 offset=2 drop",
   `(drop (v128.load8_lane align=2 0 (i32.const 0) (${a})))`,
   `i32.const 0 ${a} v128.store16_lane 8`,
   "v128.const i8x16 -129 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 drop",
@@ -200,11 +222,12 @@ const compilers = new Map([
 const dir = mkdtempSync(join(tmpdir(), "watt-simd-"))
 const output = join(dir, "out.wasm")
 
-function reference(file, text) {
+function reference(file, text, status = 0) {
   writeFileSync(join(dir, file), text)
   const run = spawnSync("wat2wasm", [file, "-o", "ref.wasm"], { cwd: dir, timeout: 30000 })
   if (run.error) throw run.error
-  assert.equal(run.status, 0, run.stderr.toString())
+  assert.equal(run.status, status, file + " " + text.slice(0, 128) + "\n" + run.stderr)
+  if (status) return assert.ok(run.stderr.length)
   return readFileSync(join(dir, "ref.wasm"))
 }
 
@@ -245,6 +268,7 @@ try {
     }
   }
   checkTypes(reference("types.wat", types))
+  for (const text of invalid) reference("bad.wat", text, 1)
   writeFileSync(join(dir, "typed.watt"), typed)
   for (const stage of compilers.keys()) {
     checkTypes(build(stage, "types.wat"))
@@ -255,7 +279,22 @@ try {
       assert.deepEqual(build(stage, "bad.wat", 2), good, text)
     }
   }
-  console.log("PASS 236 stable SIMD operations with flat and folded operands, vector types and invalid inputs")
+  const vectors = instance(reference("provider.wat", provider))
+  assert.equal(instance(reference("consumer.wat", consumer), { vectors }).main(), 42)
+  writeFileSync(join(dir, "linked.watt"), linked)
+  const inc = `(module ${addOne})`
+  for (const stage of compilers.keys()) {
+    const vectors = instance(build(stage, "provider.wat"))
+    assert.equal(instance(build(stage, "consumer.wat"), { vectors }).main(), 42)
+    writeFileSync(join(dir, "inc.watt"), inc)
+    const good = build(stage, "linked.watt")
+    assert.equal(instance(good).main(), 42)
+    // Both modules remain well typed in isolation. Only the link fails.
+    writeFileSync(join(dir, "inc.watt"), inc.replace("(param v128)", "(param i32)")
+      .replace("(local.get 0)", "(i32x4.splat (local.get 0))"))
+    assert.deepEqual(build(stage, "linked.watt", 2), good)
+  }
+  console.log(`PASS ${probes.length} stable SIMD operations, flat and folded, vector types, imports, source links and ${invalid.length} rejections`)
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
