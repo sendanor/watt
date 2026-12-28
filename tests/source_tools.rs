@@ -3560,24 +3560,27 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
         assert_eq!(p.read("multi.wasm"), previous);
     }
 
-    // The synthesized signature belongs to a tail call outside C0's
-    // instruction profile. Reject it even without an instruction mapping.
+    // Tail transfers also synthesize inline signatures. Retain the written
+    // operand location when the signature requires a disabled feature.
     let tail = "(module (table 1 funcref) (func
         v128.const i32x4 0 0 0 0 i32.const 0 return_call_indirect (param v128)))";
     wasmparser::validate(&wat::parse_str(tail).unwrap()).unwrap();
     p.put("multi.wat", tail);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.cli(&build, 0);
+    let previous = p.read("multi.wasm");
+    let invalid = tail
+        .replace("v128.const i32x4 0 0 0 0", "ref.null any")
+        .replace("param v128", "param anyref");
+    wasmparser::validate(&wat::parse_str(&invalid).unwrap()).unwrap();
+    let start = invalid.find("anyref").unwrap();
+    p.put("multi.wat", &invalid);
     let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
     assert_eq!(issue["code"], "INVALID_SOURCE");
     assert_eq!(issue["file"], "multi.wat");
-    assert!(issue["message"]
-        .as_str()
-        .unwrap()
-        .contains("tail calls support is not enabled"));
+    assert_eq!(issue["span"]["start"], start, "{issue}");
     let error = p.cli(&build, 2);
-    assert!(
-        error.contains("tail calls support is not enabled"),
-        "{error}"
-    );
+    assert!(error.contains(&format!("near byte {start}:")), "{error}");
     assert_eq!(p.read("multi.wasm"), previous);
 }
 

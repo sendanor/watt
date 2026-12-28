@@ -1376,7 +1376,10 @@ fn code_location<'a>(
                 Operator::Block { blockty }
                 | Operator::Loop { blockty }
                 | Operator::If { blockty } => blockty,
-                Operator::CallIndirect { type_index, .. } => BlockType::FuncType(type_index),
+                Operator::CallIndirect { type_index, .. }
+                | Operator::ReturnCallIndirect { type_index, .. } => {
+                    BlockType::FuncType(type_index)
+                }
                 _ => BlockType::Empty,
             };
             match site {
