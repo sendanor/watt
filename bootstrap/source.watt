@@ -939,6 +939,96 @@
           (br $more)))
       (br_if $block (i32.ge_u (local.get $stack) (global.get $blocks)))))
 
+  ;; Match a uniquely declared bare binding with the requested role and
+  ;; exact scalar type. Quoted declarations can alias bare spellings, so
+  ;; leave those functions to normal validation.
+  (func $simd_i32_binding (param $f i32) (param $body i32) (param $id i32) (param $role i32) (result i32)
+    (local $decl i32) (local $name i32) (local $binding i32)
+    (if (i32.eqz (call $id_token (local.get $id))) (then (return (i32.const 0))))
+    (local.set $decl (i32.add (local.get $f) (i32.const 32)))
+    (block $done
+      (loop $more
+        (br_if $done (i32.ge_u (local.get $decl) (local.get $body)))
+        (block $skip
+          (br_if $skip (i32.eqz
+              (i32.or (call $form (local.get $decl) (i32.const 5100)) (call $form (local.get $decl) (i32.const 5090)))))
+          (local.set $name (i32.add (local.get $decl) (i32.const 32)))
+          (br_if $skip (i32.ge_u (local.get $name) (call $after (local.get $decl))))
+          (br_if $skip (i32.eqz (call $id_token (local.get $name))))
+          (if (i32.eq (i32.load8_u offset=1 (i32.load (local.get $name))) (i32.const 34))
+            (then (return (i32.const 0))))
+          (br_if $skip (i32.eqz (call $same_name (local.get $name) (local.get $id))))
+          (if (i32.or (local.get $binding) (i32.eqz (call $form (local.get $decl) (local.get $role))))
+            (then (return (i32.const 0))))
+          (if (i32.ne (call $after (local.get $decl)) (i32.add (local.get $name) (i32.const 32)))
+            (then (return (i32.const 0))))
+          (if (i32.or (i32.ne (call $arity (local.get $decl)) (i32.const 1))
+              (i32.eqz (call $is (call $next (local.get $name)) (i32.const 52280))))
+            (then (return (i32.const 0))))
+          (local.set $binding (local.get $name)))
+        (local.set $decl (call $after (local.get $decl)))
+        (br $more)))
+    local.get $binding)
+
+  ;; A lane reads one parameter. Exact folded arity rules out any hidden
+  ;; stack dependency, nested effect, or numeric binding alias.
+  (func $simd_i32_read (param $read i32) (param $f i32) (param $body i32) (result i32)
+    (if (i32.eqz (call $form (local.get $read) (i32.const 5140))) (then (return (i32.const 0))))
+    (if (i32.ne (call $after (local.get $read)) (i32.add (local.get $read) (i32.const 48)))
+      (then (return (i32.const 0))))
+    (call $simd_i32_binding (local.get $f) (local.get $body) (i32.add (local.get $read) (i32.const 32)) (i32.const 5100)))
+
+  ;; Accept exactly (local.set NAME (i32.add (local.get NAME) (local.get NAME))).
+  ;; Return the destination declaration so callers can compare identities.
+  (func $simd_i32_lane (param $lane i32) (param $f i32) (param $body i32) (result i32)
+    (local $target i32) (local $add i32) (local $left i32) (local $right i32)
+    (if (i32.ge_u (local.get $lane) (call $after (local.get $f))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $form (local.get $lane) (i32.const 5150))) (then (return (i32.const 0))))
+    (local.set $target (i32.add (local.get $lane) (i32.const 32)))
+    (local.set $add (call $next (local.get $target)))
+    (if (i32.ge_u (local.get $add) (call $after (local.get $lane))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $form (local.get $add) (i32.const 4270))) (then (return (i32.const 0))))
+    (if (i32.ne (call $after (local.get $add)) (call $after (local.get $lane))) (then (return (i32.const 0))))
+    (local.set $left (i32.add (local.get $add) (i32.const 32)))
+    (if (i32.ge_u (local.get $left) (call $after (local.get $add))) (then (return (i32.const 0))))
+    (local.set $right (call $after (local.get $left)))
+    (if (i32.ge_u (local.get $right) (call $after (local.get $add))) (then (return (i32.const 0))))
+    (if (i32.ne (call $after (local.get $right)) (call $after (local.get $add))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and
+          (i32.ne (call $simd_i32_read (local.get $left) (local.get $f) (local.get $body)) (i32.const 0))
+          (i32.ne (call $simd_i32_read (local.get $right) (local.get $f) (local.get $body)) (i32.const 0))))
+      (then (return (i32.const 0))))
+    (call $simd_i32_binding (local.get $f) (local.get $body) (local.get $target) (i32.const 5090)))
+
+  ;; One conservative i32x4 hint per function. A group must start at
+  ;; function entry and write four distinct locals using only parameters.
+  ;; Thus reordering the additions crosses no memory, control or effects.
+  ;; The caller passes a module-level function after discovering aliases.
+  (func $simd_i32_quad (param $f i32) (result i32)
+    (local $body i32) (local $p i32) (local $first i32) (local $second i32) (local $third i32) (local $fourth i32)
+    (if (i32.eqz (local.get $f)) (then (return (i32.const 0))))
+    (if (i32.or (call $child (local.get $f) (i32.const 5110)) (call $child (local.get $f) (i32.const 4290)))
+      (then (return (i32.const 0))))
+    (local.set $p (local.tee $body (call $header_end (local.get $f))))
+    (if (i32.eqz (local.tee $first (call $simd_i32_lane (local.get $p) (local.get $f) (local.get $body))))
+      (then (return (i32.const 0))))
+    (local.set $p (call $after (local.get $p)))
+    (local.set $second (call $simd_i32_lane (local.get $p) (local.get $f) (local.get $body)))
+    (if (i32.or (i32.eqz (local.get $second)) (i32.eq (local.get $second) (local.get $first)))
+      (then (return (i32.const 0))))
+    (local.set $p (call $after (local.get $p)))
+    (local.set $third (call $simd_i32_lane (local.get $p) (local.get $f) (local.get $body)))
+    (if (i32.or (i32.eqz (local.get $third))
+        (i32.or (i32.eq (local.get $third) (local.get $first)) (i32.eq (local.get $third) (local.get $second))))
+      (then (return (i32.const 0))))
+    (local.set $p (call $after (local.get $p)))
+    (local.set $fourth (call $simd_i32_lane (local.get $p) (local.get $f) (local.get $body)))
+    (if (i32.or (i32.eqz (local.get $fourth))
+        (i32.or (i32.eq (local.get $fourth) (local.get $first))
+          (i32.or (i32.eq (local.get $fourth) (local.get $second)) (i32.eq (local.get $fourth) (local.get $third)))))
+      (then (return (i32.const 0))))
+    local.get $body)
+
   ;; Emit unused names in declaration order. Clear only touched buckets
   ;; so a later function can reuse names without inheriting references.
   (func $lint_function (param $f i32) (local $limit i32) (local $slot i32) (local $name i32)
