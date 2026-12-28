@@ -205,7 +205,7 @@ function guestCustomCases(stage, guest, build, reject) {
     .map(s => [s.name, s.payload.toString("hex")])
   const run = (command, source, status = 0) => compile(guest, "custom.watt", source, status, command)
   const source = String.raw`(module
-    (@custom "watt.map.v1" "\ff") (@custom "watt.bind.v1" "\fe")
+    (@custom "watt.map.v1" (before code) "\ff") (@custom "watt.bind.v1" "\fe")
     (@custom "watt.tests.v1" "{}")
     (func (export "main") (result i32) (test (args) (expect 42)) i32.const 42))`
   const user = [["watt.map.v1", "ff"], ["watt.bind.v1", "fe"], ["watt.tests.v1", "7b7d"]]
@@ -222,10 +222,17 @@ function guestCustomCases(stage, guest, build, reject) {
     const tests = instance(suite, { target: instance(binary) })
     assert.deepEqual(Object.keys(tests), ["test_main"])
     assert.equal(tests.test_main(), 1)
+    const policy = run("test", ";; @coverage lines >= 90%\n" + source)
+    assert.deepEqual(read("production.wasm"), binary)
+    const generated = [...sections(policy)].filter(s => !s.id)
+    assert.deepEqual(generated.map(s => s.name), ["watt.tests.v1"])
+    assert.deepEqual(JSON.parse(generated[0].payload.toString()), { effects: {}, traps: {}, samples: {}, minimum: 90 })
     assert.match(run("target", source, 2), /ambiguous watt\.tests\.v1/)
     const ordinary = source.replace("watt.tests.v1", "watt.tests.v1\\00")
     assert.equal(instance(run("target", ordinary)).main(), 42)
-    assert.match(run("test", source.replace("(module", '(module (@custom "bad" (after memory))'), 2), /byte/)
+    const invalid = source.replace("(module", '(module (@custom "λ" (after memory))')
+    const offset = Buffer.from(invalid).indexOf("memory")
+    assert.ok(run("test", invalid, 2).endsWith("missing custom section anchor near byte " + offset + "\n"))
   })
 
   test(stage + " generated trailers follow opaque sections with identical names", () => {
@@ -237,16 +244,31 @@ function guestCustomCases(stage, guest, build, reject) {
       assert.equal(records.at(-1)[0], name)
       assert.deepEqual(wrapped.subarray(0, binary.length), binary)
       const trailer = wrapped.readUInt32LE(wrapped.length - 4)
-      assert.equal(trailer, command === "mapped" ? binary.length : 13)
+      const { payload } = [...sections(wrapped)].at(-1)
+      if (command === "mapped") {
+        assert.equal(trailer, binary.length)
+        const code = payload.readUInt32LE(0)
+        assert.equal(payload.readUInt32LE(4), 1)
+        const site = 12 + payload.readUInt32LE(8)
+        assert.equal(payload.length, site + 16 + 4)
+        const opcode = code + payload.readUInt32LE(site)
+        assert.deepEqual([...binary.subarray(opcode, opcode + 2)], [0x41, 42])
+      } else {
+        // The size covers the encoded name and its own four bytes.
+        assert.equal(payload.length, 4)
+        assert.equal(trailer, 17)
+      }
     }
   })
 
   test(stage + " runtime boundaries survive linking without importing type-only payloads", () => {
-    build("lib.wat", '(module (@custom "library" (after export)) (func (export "main") (result i32) i32.const 42))')
+    build("lib.wat", '(module (@custom "library" (after export)) (@custom "tail" "L") (func (export "main") (result i32) i32.const 42))')
     const entry = `(module (import-source "lib.wat" "main" (func $a (result i32)))
-      (@custom "caller" (after import)) (func (result i32) call $a))`
-    assert.deepEqual([...sections(build("linked.watt", entry))].map(s => s.id || s.name),
-      [1, "caller", 3, "library", 10])
+      (@custom "caller" (after import)) (func (result i32) call $a) (@custom "tail" "A"))`
+    const binary = build("linked.watt", entry)
+    assert.deepEqual([...sections(binary)].map(s => s.id || s.name),
+      [1, "caller", 3, "library", 10, "tail", "tail"])
+    assert.deepEqual(opaque(binary).slice(-2), [["tail", "4c"], ["tail", "41"]])
     assert.deepEqual(opaque(build("types.watt", `(module
       (import-source "lib.wat" "main" (type $T (func (result i32))))
       (func (type $T) i32.const 42))`)), [])

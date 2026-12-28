@@ -10,7 +10,16 @@ cargo test --locked --test branch_hints --test custom_sections
 cargo test --locked --bin watt branch_hints_follow
 ```
 
-The opt-in suite also specifies pending guest and unknown-annotation behavior.
+For explicit guest custom sections, use Node.js 24 and the compiler under
+test. The C3 path is optional. This check covers both extraction outputs,
+the final map and binding trailers, source library anchors, name collisions
+and rejection of known offsets pending guest remapping.
+
+```sh
+node tests/branch-hints.mjs --custom target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+The full suite also specifies pending guest hint and unknown-annotation behavior.
 It needs Node.js 24 and WABT
 1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
 fixtures alone. The second runs them and checks C0, C1 and C3 from a matching
@@ -55,8 +64,9 @@ must fail the checker.
 The baseline was `390fb86c7f1395d2ab7776cddd5a609cf9648075f2db8e66d6344da77621bc2c`.
 The [source adapter](../src/source/hints.rs) and [binary remapper](../src/compiler/hints.rs)
 cover native hints. The [custom section adapter](../src/source/custom.rs)
-retains declarations in the native ordinary WAT path. Guest syntax, guest
-rewrites and unknown annotations need separate support.
+retains declarations in the native ordinary WAT path. The guest collects
+explicit sections at their original placement, then emits them into the
+module buffer. Guest branch hints and unknown annotations still need support.
 
 * [Source parsing](../src/source.rs#L235) rejects other annotations. Check the
   [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
@@ -72,21 +82,20 @@ rewrites and unknown annotations need separate support.
   to a different index. In ordinary and [coverage](../src/source/coverage.rs#L107)
   paths, pair `reader.original_position() - body.range().start` before decoding
   with `function.byte_len()` after probes and before emitting the opcode.
-* [Guest scanning](../bootstrap/compiler.watt#L802) and
-  [linking](../bootstrap/compiler.watt#L5166) need the same declaration
-  origins. Track unlinked operand widths for raw hints before resolving
-  aliases. In [each body](../bootstrap/compiler.watt#L3987), the locals
-  vector starts at `mark + 5`. Capture the output position after folded
-  operands and probes, before [if](../bootstrap/compiler.watt#L3301) or
-  [br_if](../bootstrap/compiler.watt#L3489).
+* [Guest scanning](../bootstrap/compiler.watt#L801) and
+  [linking](../bootstrap/compiler.watt#L5468) preserve the original tokens.
+  Track unlinked operand widths for raw hints before resolving aliases.
+  In [each body](../bootstrap/compiler.watt#L4202), the locals vector starts
+  at `mark + 5`. Capture the output position after folded operands and
+  probes, before emitting the [instruction](../bootstrap/compiler.watt#L3554).
 * [Native emission](../src/compiler.rs#L1470) and
-  [guest assembly](../bootstrap/compiler.watt#L1708) must order records
+  [guest assembly](../bootstrap/compiler.watt#L1722) must order records
   around actual section anchors. A named anchor must be present and
   nonempty. Data count precedes code. Emit validated, ordered branch
   records before code. Reject invalid known hints at the source declaration
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
-  apply. Keep production records out of the [suite assembly](../bootstrap/compiler.watt#L5676).
+  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5093).
 * [Native profiling](../src/measure/probes.rs) remaps hints after counters
   and retains original report positions. [Guest measurement](../bootstrap/measure.watt#L707)
   still needs remapping for each private copy after counter or trace
