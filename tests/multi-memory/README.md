@@ -13,9 +13,9 @@ of the measurement driver without invoking any WATT compiler.
 ## Run the checks
 
 From the repository root, put WABT 1.0.41 on `PATH` and use Node 24.24.0.
-The reference check uses `wat2wasm`, `wasm-validate` and V8. The two
-compiler modes also use `wasm2wat`, the native CLI and trusted C1 and C3
-guest binaries.
+The reference check uses `wat2wasm`, `wasm-validate` and V8. Compiler
+checks also use `wasm2wat` and trusted C1 and C3 guest binaries.
+Only `--baseline` and `--candidate` invoke the native CLI.
 
 ```sh
 node scripts/check-multi-memory.mjs --reference
@@ -29,15 +29,24 @@ binary for independent rejection by `wasm-validate` and V8. With WABT's
 default profile, only the two valid single-memory binaries pass. Each
 `WABT` row ends with the source and binary SHA-256 digests.
 
-Use the following command only when testing an implementation. It must fail
-on the baseline. It requires successful builds for all five valid texts,
-matching disassembled instructions including alignment and memory indices,
-and correct execution of the emitted binaries in V8. It checks the CLI
-on WABT binaries, including a real bounds trap and rejection of an unbound
-import. Bad sources must fail at the offending instruction or declaration
-and preserve the previous output byte for byte.
+Use `--guest` to test a guest change independently of the C0 feature
+profile. Both implementation checks require successful builds for all five
+valid texts, matching disassembled instructions including alignment and
+memory indices, and correct execution of the emitted binaries in V8. Bad
+sources must fail at the offending instruction or declaration and preserve
+the previous output byte for byte. Both modes also check the guest's
+separate table and memory names, inline data in two memories, duplicate
+and unknown names, the 100-declaration boundary including imports and
+the initial page count used to bound a typed borrow in memory zero.
+The large declaration case only compiles and validates zero-page memories.
+
+`--candidate` additionally checks C0 and the CLI on WABT binaries, including
+a real bounds trap and rejection of an unbound import. Both implementation
+checks must fail on the baseline.
 
 ```sh
+node --no-warnings scripts/check-multi-memory.mjs \
+  --guest target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 WATT="$PWD/target/debug/watt" node --no-warnings scripts/check-multi-memory.mjs \
   --candidate target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 ```
@@ -92,10 +101,12 @@ operand or instruction itself.
 
 - [C0 validation](../../src/compiler.rs) selects the feature profile.
   [Source mapping](../../src/source.rs) currently expects only one memory.
-- The [guest compiler](../../bootstrap/compiler.watt) reserves a single
-  memory binding adjacent to the table binding, tracks one initial page
-  count and discards the resolved memory index in `$state-index`. Scalar,
-  vector, bulk and segment encoders must retain each selected index.
+- The [guest compiler](../../bootstrap/compiler.watt) candidate uses 100
+  memory32 bindings after the table slots. This is a declaration limit,
+  independent of the host's allocation budget. Scalar and vector accesses
+  share the indexed memory argument encoder. Typed borrows and generated
+  field accesses still use memory zero. Keep the existing single-memory
+  host checks until the full profile is ready.
 - The [profile driver](../../bootstrap/measure.watt) reads indexed memory
   arguments and samples the selected memory. Repeat the direct rewriter
   checks through both hosts when their profiles allow multiple memories.

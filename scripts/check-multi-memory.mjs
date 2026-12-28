@@ -1,4 +1,4 @@
-// WATT-063. See tests/multi-memory/README.md for the two opt-in compiler checks.
+// WATT-063. See tests/multi-memory/README.md for the opt-in compiler checks.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -8,9 +8,9 @@ import { join, resolve } from "node:path"
 import { defaultHostEnv } from "./default-host-env.mjs"
 
 const [mode = "--reference", first, second, ...extra] = process.argv.slice(2)
-const compare = mode === "--baseline" || mode === "--candidate"
+const compare = ["--baseline", "--candidate", "--guest"].includes(mode)
 assert.ok(!extra.length && (compare || mode === "--meter" ? first && second : mode === "--reference" && !first),
-  "Expected --reference, --baseline C1 C3, --candidate C1 C3 or --meter OLD.wasm NEW.wasm")
+  "Expected --reference, --baseline C1 C3, --guest C1 C3, --candidate C1 C3 or --meter OLD.wasm NEW.wasm")
 const cli = resolve(process.env.WATT || "target/debug/watt")
 const env = { ...defaultHostEnv, RAYON_NUM_THREADS: "1" }
 delete env.WATT_BUILD_CACHE_DIR
@@ -216,28 +216,81 @@ function checkSite(name, stage, diagnostic) {
   return offset
 }
 
+function checkHost(name, binary, bad) {
+  const check = run(cli, ["check", binary], bad ? 2 : 0)
+  if (bad) assert.match(check.stderr, /invalid WebAssembly/)
+  if (valid.includes(name)) {
+    const unbound = name === "imported"
+    const result = run(cli, ["run", binary], bad || unbound ? 2 : 0)
+    if (bad) assert.match(result.stderr, /multiple memories/)
+    else if (unbound) assert.match(result.stderr, /\bimports?\b/i)
+    else assert.equal(result.stdout, "42\n")
+    if (!bad && name === "pair") {
+      assert.match(run(cli, ["run", binary, "--invoke", "badSource"], 2).stderr, /out of bounds/)
+    }
+  }
+}
+
+// Stress adjacent symbol slots without instantiating the 100-memory module.
+function guestBindings(stage, build) {
+  const previous = read("scalar.wasm")
+  const compile = (text, rejectedAt) => {
+    writeFileSync(join(dir, "bindings.watt"), text)
+    writeFileSync(join(dir, "out.wasm"), previous)
+    const { status, stderr } = build(["build", "bindings.watt", "-o", "out.wasm"])
+    assert.equal(status, rejectedAt ? 2 : 0, stage + "\n" + stderr)
+    const bytes = read("out.wasm")
+    if (rejectedAt) {
+      assert.deepEqual(bytes, previous)
+      assert.equal(Number(/near byte (\d+)/.exec(stderr)?.[1]), text.lastIndexOf(rejectedAt), stderr)
+      return stderr
+    } else {
+      assert.notDeepEqual(bytes, previous)
+      run("wasm-validate", ["--enable-multi-memory", "out.wasm"])
+      return bytes
+    }
+  }
+  const named = compile(String.raw`(module
+    (memory $first (data "\11"))
+    (table $last 1 funcref)
+    (memory $last (data "\19"))
+    (export "tab" (table $last)) (export "bytes" (memory $last))
+    (func (export "main") (result i32)
+      (i32.add (i32.load8_u $first (i32.const 0)) (i32.load8_u $last (i32.const 0)))))`)
+  const exports = new WebAssembly.Instance(new WebAssembly.Module(named)).exports
+  assert.equal(exports.main(), 42)
+  assert.equal(exports.tab.length, 1)
+  assert.equal(new Uint8Array(exports.bytes.buffer)[0], 25)
+  const full = '(module (import "host" "bytes" (memory 0))' + "(memory 0)".repeat(98) + "(memory $last 0)"
+  compile(full + "(func (result i32) memory.size $last))")
+  assert.match(instructions("out.wasm").join("\n"), /memory\.size 99\b/)
+  compile(full + "(memory 0))", "(memory")
+  compile("(module (memory $same 0) (memory $same 0))", "$same")
+  compile("(module (memory 0) (table $other 0 funcref) (func (result i32) memory.size $other))", "$other")
+  // The implicit memory of a typed borrow must have its own initial pages.
+  const borrow = `(module (memory 1) (memory 0)
+    (record $R (field $x i32))
+    (func (export "read") (param $offset i32) (result i32)
+      (with-object $r $R 0 4 (result i32)
+        (record.get $R $x (object.addr $r (local.get $offset))))))`
+  const { read: field } = new WebAssembly.Instance(new WebAssembly.Module(compile(borrow))).exports
+  assert.equal(field(0), 0)
+  assert.throws(() => field(1), WebAssembly.RuntimeError)
+  const reversed = borrow.replace("(memory 1) (memory 0)", "(memory 0) (memory 1)")
+  assert.match(compile(reversed, "4 (result"), /OBJECT_BOUNDS/)
+  console.log(stage, "table and memory names, inline data, 100/101 declarations, memory zero borrows")
+}
+
 async function compilers() {
   const baseline = mode === "--baseline"
-  const stages = new Map([
-    ["C0", (args, status) => run(cli, args, status)],
-    ["C1", await guestBuilder(first)],
-    ["C3", await guestBuilder(second)],
-  ])
+  const stages = new Map()
+  if (mode !== "--guest") stages.set("C0", (args, status) => run(cli, args, status))
+  stages.set("C1", await guestBuilder(first))
+  stages.set("C3", await guestBuilder(second))
   for (const name of cases) {
     const bad = name in invalid || (baseline && multi.includes(name))
     const binary = name + ".wasm"
-    const check = run(cli, ["check", binary], bad ? 2 : 0)
-    if (bad) assert.match(check.stderr, /invalid WebAssembly/)
-    if (valid.includes(name)) {
-      const unbound = name === "imported"
-      const result = run(cli, ["run", binary], bad || unbound ? 2 : 0)
-      if (bad) assert.match(result.stderr, /multiple memories/)
-      else if (unbound) assert.match(result.stderr, /\bimports?\b/i)
-      else assert.equal(result.stdout, "42\n")
-      if (!bad && name === "pair") {
-        assert.match(run(cli, ["run", binary, "--invoke", "badSource"], 2).stderr, /out of bounds/)
-      }
-    }
+    if (stages.has("C0")) checkHost(name, binary, bad)
     // Seed a different module so a successful no-op cannot pass by accident.
     const previous = read(name === "zero" || name === "scalar" ? "vectors.wasm" : "scalar.wasm")
     for (const [stage, build] of stages) {
@@ -261,6 +314,9 @@ async function compilers() {
         console.log(stage, name, "built", digest(bytes))
       }
     }
+  }
+  if (!baseline) {
+    for (const [stage, build] of stages) if (stage !== "C0") guestBindings(stage, build)
   }
 }
 
