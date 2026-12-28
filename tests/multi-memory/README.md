@@ -5,6 +5,9 @@ suffix keeps unsupported and intentionally invalid inputs out of the default
 program checks. The [runner](../../scripts/check-multi-memory.mjs) copies
 them unchanged into a private directory with `.wat` names.
 
+The [memory accounting checks](accounting/README.md) exercise aliased
+imports and the instrumentation of scalar, SIMD and growth instructions.
+
 ## Run the checks
 
 From the repository root, put WABT 1.0.41 on `PATH` and use Node 24.24.0.

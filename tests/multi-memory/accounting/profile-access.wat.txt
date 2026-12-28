@@ -1,0 +1,23 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory 1 1)
+  (memory 1 1)
+  (data (i32.const 131) "\11")
+  (data (memory 1) (i32.const 131) "\2a")
+
+  ;; The two bytes of offset 131 and the lane belong to their instructions.
+  ;; The runner selects memory zero in the control copy of each access.
+  (func (export "scalar") (result i32)
+    i32.const 0
+    i32.load 1 offset=131 align=1)
+  (func (export "vector") (result i32)
+    i32.const 0
+    v128.load 1 offset=131 align=1
+    i8x16.extract_lane_u 0)
+  (func (export "lane") (result i32)
+    i32.const 0
+    i32.const 0
+    i8x16.splat
+    v128.load8_lane 1 offset=131 align=1 7
+    i8x16.extract_lane_u 7))

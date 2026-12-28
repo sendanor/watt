@@ -1,0 +1,11 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; Both have room for one more page. Only the selected memory changes.
+  (memory (export "left") 1 2)
+  (memory (export "right") 1 2)
+
+  ;; Invoke the same site twice to distinguish actual from requested growth.
+  (func (export "main") (result i32)
+    i32.const 1
+    memory.grow 1))
