@@ -1,0 +1,32 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  (type $step (func (param i32) (result i32)))
+  (table $routes 3 funcref)
+  (elem (i32.const 0) func $indirect $main)
+
+  ;; Count down without keeping a frame for each step.
+  (func $direct (export "direct") (param $n i32) (result i32)
+    (test $deep (args 20000) (expect 21))
+    (if (local.get $n)
+      (then (return_call $direct (i32.sub (local.get $n) (i32.const 1)))))
+    (i32.const 21))
+
+  ;; Take the same steps through table slot zero.
+  (func $indirect (export "indirect") (type $step)
+    (test $deep (args 20000) (expect 21))
+    local.get 0 if
+      local.get 0 i32.const 1 i32.sub
+      i32.const 0 return_call_indirect $routes (type $step)
+    end
+    i32.const 21)
+
+  ;; Keep an ordinary caller live across each tail transfer.
+  (func $main (export "main") (result i32)
+    (test $ordinary (args) (expect 42))
+    (i32.add (call $direct (i32.const 32)) (call $indirect (i32.const 32))))
+
+  ;; Slot one has an incompatible type, slot two is uninitialized.
+  (func (export "bad") (result i32)
+    (return_call_indirect (param i32) (result i32) (i32.const 0) (i32.const 2))))

@@ -67,7 +67,7 @@ address width only. The atomic probe uses one thread.
 ## Stable SIMD implementation
 
 The candidate uses standard `v128` and the fixed-width `0xfd` instruction set.
-C0 validates with the WebAssembly 2.0 feature set minus reference types.
+At the SIMD milestone C0 validated with the WebAssembly 2.0 feature set minus reference types.
 The self-hosted compiler uses the same vector type in flat and folded WAT.
 WATT Studio explicitly disables relaxed instructions when enabling SIMD in
 the interpreter. The test cache excludes modules that use vectors. Profile
@@ -80,6 +80,27 @@ The same 36 probes gave 14 successful builds each for C0, C1 and C3,
 Studio interpreter. Only `simd` and `simd_csv` changed from rejected to accepted.
 The profile limits and the other 34 outcomes were unchanged. This is a
 local result. It does not describe the deployed service.
+
+## Direct and indirect tail calls
+
+The shared profile adds `return_call` and `return_call_indirect`. C0 enables
+the tail-call feature in its binary validator. The guest checks argument
+and result types before it emits either instruction. A caller can use an
+existing table, with the same permissions and runtime checks as an ordinary
+indirect call. The test cache retains its narrower feature set.
+
+After a fresh bootstrap, run the focused check with Node 24 and WABT
+with `--enable-tail-call` support.
+
+```sh
+WATT="$PWD/target/debug/watt" node scripts/check-tail-calls.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+The check executes both 20,000-step loops, verifies the caller's test labels
+and checks that rejected input leaves the last good binary intact. The CLI
+tests cover traps, fuel and effects. The Studio test samples the ordinary
+caller across both loops. See [trace events](../bootstrap/measure.md) for
+the difference between a transfer and a suspended call.
 
 ## SIMD acceptance procedure
 

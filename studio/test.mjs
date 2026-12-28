@@ -2135,6 +2135,29 @@ test("Studio samples recursive WATT calls only at timed interpreter pauses", asy
   assert.deepEqual(collectCounters(modules, passive, "main", 1, true).results, [42]);
 });
 
+test("Studio samples tail transfers without retaining recursive callers", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => ++clock);
+  const owner = "tail-transfers";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const source = read("tests/tail-calls.watt.txt", "utf8");
+  await post({ action: "install", entries: [["tail.watt", source]], revision: 0 }, owner);
+  const suite = await cmd("test tail.watt app.wasm tests.wasm", 1);
+  assert.equal(suite.passed, true, suite.error);
+  assert.equal(suite.output, "PASS test_direct@deep\nPASS test_indirect@deep\nPASS test_main@ordinary");
+  const profile = await cmd("profile tail.watt --json");
+  assert.ok(profile.output, profile.error);
+  const report = JSON.parse(profile.output);
+  assert.deepEqual(report.results, [42]);
+  assert.equal(report.instructions, 427);
+  const frames = report.cpu.stacks.map(stack => stack.map(i => report.sites[i].function));
+  assert.deepEqual([...new Set(frames.map(stack => stack[0]))], [0, 1]);
+  assert.ok(frames.every(stack => stack.length === 2 && stack[1] === 2));
+  const before = await post({ action: "workspace" }, owner);
+  assert.ok((await cmd("run app.wasm --invoke bad")).error);
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
+});
+
 test("the shared profile command counts source and binary instructions and saves only successful reports", async t => {
   let tick = 0;
   t.mock.method(performance, "now", () => tick ? ++tick : 1);
