@@ -3005,6 +3005,41 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
     // imports and initializers must not take its place.
     for (setup, field, target, from, to) in [
         (
+            "(global $a i32 (i32.const 5))",
+            "(global $b (export \"sum\") (mut i32) i32.const 40 i32.const 2 i32.and)",
+            "i32.and",
+            "i32.and",
+            "i32.add",
+        ),
+        (
+            "(global $a i32 (i32.const 5))",
+            "(global $b i32 (i32.add (i32.const 40) (i32.xor (i32.const 1) (i32.const 3))))",
+            "i32.xor",
+            "i32.xor",
+            "i32.add",
+        ),
+        (
+            r#"(memory $m (data "x")) (data "previous")"#,
+            r#"(data (memory $m) (offset i32.const 3 (; i32.sub ;) i32.const 2 i32.div_s) "*")"#,
+            "i32.div_s",
+            "i32.div_s",
+            "i32.sub",
+        ),
+        (
+            "(table 1 funcref) (func $f)",
+            "(elem (offset i32.const 2 i32.const 2 i32.xor) func $f)",
+            "i32.xor",
+            "i32.xor",
+            "i32.sub",
+        ),
+        (
+            "(table 1 funcref) (func $f)",
+            "(elem (i32.and (i32.const 2) (i32.const 2)) func $f)",
+            "i32.and",
+            "i32.and",
+            "i32.sub",
+        ),
+        (
             "(func $boot (param i32))",
             "(start $boot)",
             "(start",

@@ -1115,14 +1115,40 @@ fn signature_location<'a>(
     first
 }
 
-fn global_location(wat: &str, ordinal: usize, in_initializer: bool) -> Option<usize> {
+// A validator offset addresses an encoded instruction, not a byte in the WAT.
+// Resolve the ordinal within just this initializer, including its implicit end.
+fn initializer_instruction(expr: &wasmparser::ConstExpr<'_>, offset: usize) -> Option<usize> {
+    expr.get_operators_reader()
+        .into_iter_with_offsets()
+        .position(|op| matches!(op, Ok((_, at)) if at == offset))
+}
+
+// Parse only the original expression on the error path. WAST visits folded
+// operands before their parent, in the same order as the binary. The implicit
+// end has no spelling, so keep the expression start for a final type error.
+fn initializer_site(wat: &str, start: usize, end: usize, index: usize) -> Option<usize> {
+    let mut buffer = wast::parser::ParseBuffer::new(wat.get(start..end)?).ok()?;
+    buffer.track_instr_spans(true);
+    let expr = wast::parser::parse::<wast::core::Expression>(&buffer).ok()?;
+    Some(
+        expr.instr_spans?
+            .get(index)
+            .map_or(start, |span| start + span.offset()),
+    )
+}
+
+fn global_location(wat: &str, ordinal: usize, instruction: Option<usize>) -> Option<usize> {
     let root = module(wat).ok()?;
     let field = root
         .children
         .iter()
         .filter(|f| f.head() == "global" && !f.children.iter().any(|c| c.head() == "import"))
         .nth(ordinal)?;
-    Some(global_operand(field, in_initializer))
+    let start = global_operand(field, instruction.is_some());
+    match instruction {
+        Some(i) => initializer_site(wat, start, field.start + field.text.len() - 1, i),
+        None => Some(start),
+    }
 }
 
 fn global_operand(field: &Form<'_>, in_initializer: bool) -> usize {
@@ -1227,21 +1253,22 @@ fn segment_location(
     kind: &str,
     owner: &str,
     ordinal: usize,
-    in_offset: bool,
+    instruction: Option<usize>,
 ) -> Option<usize> {
     let root = module(wat).ok()?;
     // Both passive segments and inline memory/table contents have binary
     // segment indices, even though neither has a written offset.
     let field = root.declaration(kind, &[owner], ordinal)?;
-    if in_offset {
+    if let Some(i) = instruction {
         let expr = field
             .children
             .iter()
             .find(|c| c.text.starts_with('(') && c.head() != owner)?;
+        let end = expr.start + expr.text.len();
         if expr.head() == "offset" {
-            return Some(expr.children.get(1).unwrap_or(expr).start);
+            return initializer_site(wat, expr.children.get(1)?.start, end - 1, i);
         }
-        return Some(expr.start);
+        return initializer_site(wat, expr.start, end, i);
     }
     Some(field.start)
 }
@@ -1278,24 +1305,28 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
             }
             Payload::GlobalSection(globals) if globals.range().contains(&offset) => {
                 let (ordinal, global) = section_item(globals.into_iter_with_offsets(), offset)?;
-                let in_initializer = global
-                    .init_expr
-                    .get_binary_reader()
-                    .range()
-                    .contains(&offset);
-                return global_location(wat, ordinal, in_initializer);
+                let instruction = initializer_instruction(&global.init_expr, offset);
+                return global_location(wat, ordinal, instruction);
             }
             Payload::DataSection(data) if data.range().contains(&offset) => {
                 let (ordinal, segment) = section_item(data.into_iter_with_offsets(), offset)?;
-                let in_offset = matches!(segment.kind, wasmparser::DataKind::Active { offset_expr, .. }
-                    if offset_expr.get_binary_reader().range().contains(&offset));
-                return segment_location(wat, "data", "memory", ordinal, in_offset);
+                let instruction = match segment.kind {
+                    wasmparser::DataKind::Active { offset_expr, .. } => {
+                        initializer_instruction(&offset_expr, offset)
+                    }
+                    _ => None,
+                };
+                return segment_location(wat, "data", "memory", ordinal, instruction);
             }
             Payload::ElementSection(elements) if elements.range().contains(&offset) => {
                 let (ordinal, segment) = section_item(elements.into_iter_with_offsets(), offset)?;
-                let in_offset = matches!(segment.kind, wasmparser::ElementKind::Active { offset_expr, .. }
-                    if offset_expr.get_binary_reader().range().contains(&offset));
-                return segment_location(wat, "elem", "table", ordinal, in_offset);
+                let instruction = match segment.kind {
+                    wasmparser::ElementKind::Active { offset_expr, .. } => {
+                        initializer_instruction(&offset_expr, offset)
+                    }
+                    _ => None,
+                };
+                return segment_location(wat, "elem", "table", ordinal, instruction);
             }
             Payload::ExportSection(exports) if exports.range().contains(&offset) => {
                 // The encoder expands inline exports in module field order.

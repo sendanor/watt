@@ -2135,6 +2135,24 @@ test("Studio samples recursive WATT calls only at timed interpreter pauses", asy
   assert.deepEqual(collectCounters(modules, passive, "main", 1, true).results, [42]);
 });
 
+test("extended constant offsets execute and reject an unsupported operation before writing", async () => {
+  const owner = "constant-offsets";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const source = read("tests/extended-const-closed.wat.txt", "utf8");
+  const invalid = source.replace("i32.sub", "i32.xor");
+  const at = Buffer.byteLength(invalid.slice(0, invalid.indexOf("i32.xor")));
+  const entries = [["valid.wat", source], ["invalid.wat", invalid]];
+  await post({ action: "install", entries, revision: 0 }, owner);
+  const build = await cmd("build valid.wat offsets.wasm", 1);
+  assert.equal(build.revision, 2, build.error);
+  assert.equal((await cmd("run offsets.wasm")).output, "42");
+  const before = await snapshot(env.DB, owner);
+  const rejected = await cmd("build invalid.wat offsets.wasm");
+  assert.ok(rejected.error.includes("near byte " + at), rejected.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  assert.equal((await cmd("run offsets.wasm")).output, "42");
+});
+
 test("Studio samples tail transfers without retaining recursive callers", async t => {
   let clock = 0;
   t.mock.method(performance, "now", () => ++clock);
@@ -2154,7 +2172,9 @@ test("Studio samples tail transfers without retaining recursive callers", async 
   assert.deepEqual([...new Set(frames.map(stack => stack[0]))], [0, 1]);
   assert.ok(frames.every(stack => stack.length === 2 && stack[1] === 2));
   const before = await post({ action: "workspace" }, owner);
-  assert.ok((await cmd("run app.wasm --invoke bad")).error);
+  const trap = await cmd("run app.wasm --invoke bad");
+  assert.equal(trap.passed, false);
+  assert.match(trap.output, /^Error: uninitialized element\b/);
   assert.deepEqual(await post({ action: "workspace" }, owner), before);
 });
 
