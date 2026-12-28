@@ -1,5 +1,23 @@
 # WATT changelog
 
+## 29 December 2026 · Local verification
+
+- [x] **WATT-057 · Fixed-width SIMD in standard WAT** (Integrated) · `afc29ac` · [Source](src/compiler.rs#L37) · **DoD** Accept all stable vector opcodes, flat and folded, including v128 signatures, globals, locals, blocks, constants, lanes, shuffles and memory arguments. Reject invalid types, lane bounds, alignment, unknown subopcodes and relaxed operations. Check typed source, lint, emit, linking, execution, test suites, effects and profiling against the [SIMD acceptance procedure](docs/wasm-features.md). Replay all 36 probes and all 59,092 CSV cases with the candidate. Keep scalar artifacts reproducible. Allow the trusted Studio library catalog up to the existing 4 MiB reader limit. Verify pinned and bundled search, export, installation and rollback with other limits unchanged. Charge trusted input once only for a complete in-place comparison of the catalog plus one LF. Require a successful isolated interpreter result and reject mismatches, false completion and writes outside the exact installation grant.
+
+Independent QA verified the local tree `8929b449` before integration. The
+[opcode check](scripts/check-simd.mjs) covered all 236 fixed-width operations
+in both forms. The original matrix changed only for the two stable SIMD
+inputs. The CSV comparison covered all 59,092 cases, including 46,869 expected
+rejections, and matched 19 instruction streams. C2, C3 and the independent
+WASI rebuild had the same bytes. The local browser kept a previous binary
+after a failed build and isolated the second workspace.
+
+`scripts/coverage.sh` ran all 500 tests. The 57 Rust source files reached
+16,074 of 16,074 lines and 1,511 of 1,511 functions. The seven bootstrap
+programs reached all 11,485 executable lines. See the [verification procedure](docs/wasm-features.md#simd-acceptance-procedure)
+for the commands, profiles and fixture hashes. This record covers local
+integration only. Deployment requires separate approval.
+
 ## 27 December 2026 · Local verification
 
 The feature freeze brought the reviewed toolchain into local `develop` at `8e96b47`. Subsequent test changes through `74a2f25` reduced repeated setup and added an option to check two programs at a time. The full coverage run took longer. WATT-053 and WATT-054 record the separate measurements.

@@ -3498,6 +3498,48 @@ fn single_result_blocks_select_only_unsupported_operands() {
 }
 
 #[test]
+fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
+    let p = Project::new("mixed-vector-signature");
+    let build = ["build", "mixed.wat", "--no-cache", "-o", "mixed.wasm"];
+    let query = ["query", "mixed.wat"];
+    let supported = r#"(module (func (export "main") (result i32)
+        (block (result v128 i32) v128.const i32x4 0 42 0 0 i32.const 0)
+        drop i32x4.extract_lane 1))"#;
+    p.put("mixed.wat", supported);
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.cli(&build, 0);
+    let previous = p.read("mixed.wasm");
+
+    // Both results share an implicit function type. Even when the instruction
+    // has no source mapping, the second result must still fail validation.
+    for (mixed, reason) in [
+        (
+            "(module (func try_table (result v128 anyref) unreachable end drop drop))",
+            "heap types not supported without the gc feature",
+        ),
+        (
+            "(module (func try_table (result v128 (ref func)) unreachable end drop drop))",
+            "function references required for non-nullable types",
+        ),
+    ] {
+        wasmparser::validate(&wat::parse_str(mixed).unwrap()).unwrap();
+        p.put("mixed.wat", mixed);
+        let report = parse(&p.cli(&query, 0));
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(issue["file"], "mixed.wat");
+        assert!(
+            issue["message"].as_str().unwrap().contains(reason),
+            "{issue}"
+        );
+        let error = p.cli(&build, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(p.read("mixed.wasm"), previous);
+        assert_eq!(p.cli(&["run", "mixed.wasm"], 0), "42\n");
+    }
+}
+
+#[test]
 fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     let p = Project::new("instruction-type-sites");
     let source = include_str!("../examples/compat/multivalue.wat");

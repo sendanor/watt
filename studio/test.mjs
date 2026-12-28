@@ -3206,8 +3206,34 @@ test("only the bundled catalog has a separate 4 MiB input allowance", async () =
   const large = pack("x".repeat(1 << 20));
   assert.equal(run(large).output, large + "\n");
   const full = pack("x".repeat(limit - Buffer.byteLength(pack(""))));
-  // A full read and echo plus host calls still exceed the 8 MiB I/O budget.
-  assert.throws(() => run(full), /I\/O budget/);
+  assert.equal(Buffer.byteLength(full), limit);
+  assert.equal(run(full).output, full + "\n");
+  assert.equal(libraryCommand({ ...modules, catalog: full }, null, ["library.wasm", "export"]).output, full + "\n");
+  const project = (padding) => JSON.stringify([{ id: "a", owner: "π", projects: [
+    { id: "p", files: [["f", "päivä"], ["large", padding]] },
+  ] }]);
+  const catalog = project("x".repeat(limit - Buffer.byteLength(project(""))));
+  assert.equal(Buffer.byteLength(catalog), limit);
+  for (const snapshot of [null, pinned]) {
+    const installed = libraryCommand({ ...modules, catalog }, snapshot, ["library.wasm", "install", "a/p/f"]);
+    assert.deepEqual([...installed.writes], [["a/p/f", new TextEncoder().encode("päivä")]]);
+  }
+  for (const delta of [0, 1]) {
+    const edge = pack("x".repeat((1 << 20) - 9 - Buffer.byteLength(pack("")) + delta));
+    assert.equal(run(edge).output, edge + "\n");
+  }
+  // An old empty response or a truncated byte count cannot authorize a replay.
+  for (const length of [0, 4]) {
+    const fake = `(module
+      (memory (export "memory") 66)
+      (func (export "prepare_catalog") (param i32) (result i32) i32.const 65536)
+      (func (export "prepare") (param i32) (result i32) i32.const 16)
+      (func (export "candidate") (param i32 i32 i32 i32) (result i32) i32.const ${length})
+      (func (export "artifact") (result i32) i32.const 0))`;
+    const runtime = new WebAssembly.Module(compile(modules.compiler, { "fake.watt": fake }, "fake.watt"));
+    assert.throws(() => libraryCommand({ ...modules, runtime, catalog: full }, pinned,
+      ["library.wasm", "export"]), /Incomplete library export/);
+  }
   assert.throws(() => run(full + "\n"), /4 MiB/);
   assert.throws(() => runtimeExports(modules.runtime).prepare_catalog(limit + 1), WebAssembly.RuntimeError);
   assert.throws(() => runtimeExports(modules.runtime).prepare((1 << 20) + 1), WebAssembly.RuntimeError);

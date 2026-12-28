@@ -138,12 +138,16 @@ fn transfer(
         return Ok(0);
     }
     let n = if let (true, 1, Some(offset)) = (write, fd, state.export_offset) {
-        state.charge(length)?;
+        // Only compare bytes already charged to stdin. A successful write advances
+        // a single cursor, so even a private reader can compare each byte at most
+        // once. The host call and the one additional LF remain chargeable.
+        require(length <= state.stdin.len() + 1 - offset)?;
         let end = offset + length;
-        require(end <= state.stdin.len() + 1)?;
         let remaining = state.stdin.get(offset..).unwrap_or_default();
         let n = remaining.len().min(length);
+        require(end.min(state.stdin.len()) <= state.cursor)?;
         require(buf[..n] == remaining[..n] && (n == length || &buf[n..] == b"\n"))?;
+        state.charge(length - n)?;
         state.export_offset = Some(end);
         length
     } else if write {
@@ -592,9 +596,14 @@ pub(super) fn execute(
     let mut result = Vec::new();
     let state = store.into_data();
     if let Some(len) = state.export_offset {
-        require(len == state.stdin.len() + 1 && state.log.is_empty())?;
-        // A zero-length frame signals that the Worker can reuse the bundled export.
-        return Ok(result);
+        require(
+            state.cursor == state.stdin.len()
+                && len == state.stdin.len() + 1
+                && state.log.is_empty(),
+        )?;
+        // Only this successful interpreter path can return a four-byte count.
+        // Ordinary guest output always has at least two length prefixes.
+        return Ok((len as u32).to_le_bytes().to_vec());
     }
     if let Some(stderr) = state.stderr {
         // Structured results carry two length-prefixed streams and one exit

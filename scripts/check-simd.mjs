@@ -224,6 +224,7 @@ const output = join(dir, "out.wasm")
 
 function reference(file, text, status = 0) {
   writeFileSync(join(dir, file), text)
+  if (!status) rmSync(join(dir, "ref.wasm"), { force: true })
   const run = spawnSync("wat2wasm", [file, "-o", "ref.wasm"], { cwd: dir, timeout: 30000 })
   if (run.error) throw run.error
   assert.equal(run.status, status, file + " " + text.slice(0, 128) + "\n" + run.stderr)
@@ -233,6 +234,8 @@ function reference(file, text, status = 0) {
 
 function build(stage, file, status = 0) {
   const args = ["build", file, "-o", "out.wasm"]
+  // Check each stage independently. Rejection cases keep the previous bytes.
+  if (!status) rmSync(output, { force: true })
   const compiler = compilers.get(stage)
   let actual, diagnostic
   if (compiler) {
