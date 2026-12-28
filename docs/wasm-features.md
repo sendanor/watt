@@ -31,7 +31,7 @@ Changes to syntax, policy and ABI require a decision before implementation.
 ## Profile decisions of 28 December 2026
 
 These decisions define acceptance criteria. The baseline and the fixed-width
-SIMD candidate below do not implement the other profiles.
+SIMD revision below do not implement the other profiles.
 
 - **WATT-059 and WATT-069.** Preserve standard branch hints and valid user
   `@custom` sections by default. Keep opaque section payloads byte for byte
@@ -96,9 +96,27 @@ pages and denies 129 and 160. Its 8 MiB limit differs from the Studio tool
 limit and the native 16 MiB default. A one-page memory64 probe demonstrates
 address width only. The atomic probe uses one thread.
 
+## Measurement arguments and reports
+
+These are the accepted WATT-033 and WATT-034 requirements. The existing
+measurement commands and v1 reports keep their current behavior. Check the
+[implementation plan](../PLAN.md) before relying on the following extensions.
+
+- Match benchmark `(args ...)` and `(expect ...)` lists to the parameter
+  and result types of the selected export, in order. Use the same value
+  rules for repeated profile arguments such as `--arg 42 --arg -1`.
+- Infer scalar types from the signature. A vector takes one WAT constant
+  such as `--arg '(v128.const i32x4 1 2 3 4)'`. Reject invalid types, arity
+  and lane values before timing begins.
+- For new signatures, use a separate v2 report with ordered parameter and
+  result types. Record each argument and each result of each iteration as
+  a fixed-width hexadecimal bit string. Preserve i64 and v128 bits, signed
+  zero and NaN payloads. Compare the original and instrumented outputs
+  before publishing a report. Retain the scalar v1 fixtures unchanged.
+
 ## Stable SIMD implementation
 
-The candidate uses standard `v128` and the fixed-width `0xfd` instruction set.
+Revision `afc29ac` supports standard `v128` and the fixed-width `0xfd` instruction set.
 C0 validates with the WebAssembly 2.0 feature set minus reference types.
 The self-hosted compiler uses the same vector type in flat and folded WAT.
 WATT Studio explicitly disables relaxed instructions when enabling SIMD in
