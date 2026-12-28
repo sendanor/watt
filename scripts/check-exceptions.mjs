@@ -1,7 +1,7 @@
 // WABT 1.0.41, Node 24. Run from the repository root with legacy EH disabled.
 // node --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs
 // With WATT set, append --disabled c1.wasm c3.wasm runtime.wasm for the pinned baseline.
-// Use --native-compile instead to exercise a compile-only C0 candidate.
+// Use --native-compile for C0 or --guest-compile c1.wasm c3.wasm for the guest compilers.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -43,6 +43,12 @@ const invalid = [
 ]
 
 const dir = mkdtempSync(join(tmpdir(), "watt-exceptions-"))
+for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+  process.once(signal, () => {
+    rmSync(dir, { recursive: true, force: true })
+    process.kill(process.pid, signal)
+  })
+}
 const env = { ...defaultHostEnv }
 delete env.WATT_BUILD_CACHE_DIR
 delete env.WATT_TEST_CACHE_DIR
@@ -115,6 +121,14 @@ function checkLocation(cli, name, token, reason, error) {
   })
 }
 
+function checkUnsupported(cli, file) {
+  run(cli, ["check", file])
+  const { stdout, stderr } = run(cli, ["run", file, "--invoke", "caught"], 2)
+  assert.equal(stdout, "")
+  assert.match(stderr, /^error: (?=.*exception)(?=.*(?:runtime|wasmtime))(?=.*(?:unsupported|not supported))/i)
+  assert.doesNotMatch(stderr, /trap|backtrace|invalid WebAssembly|not enabled/i)
+}
+
 // Target contract for C0 after reference types. Build and validate standard
 // binaries independently of execution. A rejected launch must name the missing
 // runtime capability before resolving imports, running start or invoking code.
@@ -127,11 +141,7 @@ function checkNativeCompile(cli) {
     run("wasm-validate", ["--enable-exceptions", "saved.wasm"])
     modules[name] = new WebAssembly.Module(readFileSync(output))
     for (const file of [source, name + ".wasm", "saved.wasm"]) {
-      run(cli, ["check", file])
-      const { stdout, stderr } = run(cli, ["run", file, "--invoke", "caught"], 2)
-      assert.equal(stdout, "")
-      assert.match(stderr, /^error: (?=.*exception)(?=.*(?:runtime|wasmtime))(?=.*(?:unsupported|not supported))/i)
-      assert.doesNotMatch(stderr, /trap|backtrace|invalid WebAssembly|not enabled/i)
+      checkUnsupported(cli, file)
     }
   }
   checkResults(modules)
@@ -146,6 +156,110 @@ function checkNativeCompile(cli) {
     }
   })
   console.log("PASS C0 compile-only: four standard modules, seven validation errors and unsupported launches")
+}
+
+function guest(WASI, compiler, args, expected) {
+  const log = join(dir, "stderr")
+  const stderr = openSync(log, "w")
+  try {
+    const wasi = new WASI({
+      version: "preview1", args: ["compiler", ...args], preopens: { "/home": dir },
+      returnOnExit: true, stderr,
+    })
+    const status = wasi.start(new WebAssembly.Instance(compiler, wasi.getImportObject()))
+    const diagnostic = readFileSync(log, "utf8")
+    assert.equal(status, expected, diagnostic)
+    return diagnostic
+  } finally {
+    closeSync(stderr)
+  }
+}
+
+// Validate the encodings without asking WATT to execute an EH module.
+// Both generations use the same fixtures, including numeric and named labels.
+async function checkGuests(cli, files) {
+  const { WASI } = await import("node:wasi")
+  const indices = readFileSync(new URL("../tests/exceptions-indices.wat.txt", import.meta.url), "utf8")
+  writeFileSync(join(dir, "indices.wat"), indices)
+  const output = join(dir, "saved.wasm")
+  const expected = new Map()
+  const sites = ["(tag (result", "throw", "0", "2", "(catch ", "throw_ref", "(catch_all_ref "]
+  assert.equal(sites.length, invalid.length)
+  for (const file of files) {
+    const bytes = readFileSync(file)
+    const compiler = new WebAssembly.Module(bytes)
+    const build = name => ["build", name + ".wat", "-o", "saved.wasm"]
+    const modules = {}
+    for (const name of [...Object.keys(valid), "indices", "scalar"]) {
+      rmSync(output, { force: true })
+      assert.equal(guest(WASI, compiler, build(name), 0), "")
+      run("wasm-validate", [...(name === "scalar" ? [] : ["--enable-exceptions"]), "saved.wasm"])
+      if (name !== "scalar") checkUnsupported(cli, "saved.wasm")
+      const encoded = readFileSync(output)
+      modules[name] = new WebAssembly.Module(encoded)
+      if (expected.has(name)) assert.deepEqual(encoded, expected.get(name), name)
+      else expected.set(name, encoded)
+    }
+    checkResults(modules)
+    const source = new WebAssembly.Instance(modules.local).exports
+    const api = new WebAssembly.Instance(modules.indices, { source }).exports
+    assert.equal(api.value, source.value)
+    assert.equal(api.caught(), 44)
+    assert.equal(api.imported(), 46)
+    assert.equal(api.empty(), 47)
+    assert.equal(api.absent(), 1)
+    assert.equal(new WebAssembly.Instance(modules.scalar).exports.caught(), 42)
+
+    // Through the CLI, execute only the compiler. One good artifact must
+    // survive the following failed builds under both independent hosts.
+    writeFileSync(join(dir, "compiler.wasm"), bytes)
+    const direct = ["run", "--wasi", "--root", ".", "compiler.wasm", "--"]
+    run(cli, [...direct, ...build("local")])
+    const previous = expected.get("local")
+    assert.deepEqual(readFileSync(output), previous)
+    assert.match(run(cli, [...direct, ...build("invalid1")], 2).stderr, /TYPE_MISMATCH/)
+    assert.deepEqual(readFileSync(output), previous)
+
+    function reject(name, token, reason = /invalid or unsupported source/) {
+      const text = readFileSync(join(dir, name + ".wat"), "utf8")
+      const at = text.indexOf(token)
+      assert.notEqual(at, -1, token)
+      const error = guest(WASI, compiler, build(name), 2)
+      assert.match(error, reason)
+      assert.match(error, new RegExp("near byte " + Buffer.byteLength(text.slice(0, at)) + "\\b"))
+      assert.deepEqual(readFileSync(output), previous)
+    }
+    sites.forEach((token, i) => reject("invalid" + i, token))
+    for (const [body, token, reason] of [
+      ["(func try nop end)", "try", /unknown operator/],
+      ["(func catch 0)", "catch", /unknown operator/],
+      ["(func catch_all)", "catch_all", /unknown operator/],
+      ["(func rethrow 0)", "rethrow", /unknown operator/],
+      ["(func delegate 0)", "delegate", /unknown operator/],
+      ["(tag $e) (func (throw $e nop))", "nop"],
+      ["(func (try_table $self (catch_all $self)))", "$self)))"],
+      ["(tag) (func (try_table (catch_ref 0 0)))", "(catch_ref", /TYPE_MISMATCH/],
+      ["(tag (param i64)) (func (result i32) (try_table (catch 0 0)) unreachable)", "(catch ", /TYPE_MISMATCH/],
+      ["(tag) (func (try_table (catch_all 0 1)))", "1"],
+      ["(tag $t) (func (type 0))", "0"],
+      ["(func $f) (func (throw $f))", "$f))"],
+      ["(tag) (import \"x\" \"y\" (tag))", "(import"],
+      ["(tag $e) (tag $e (param i64))", "$e (param"],
+    ]) {
+      writeFileSync(join(dir, "bad.wat"), "(module ;; λ🌊\r\n  " + body + ")")
+      reject("bad", token, reason)
+    }
+
+    // Only the entry owns the native tag. A linked library cannot address
+    // it by index, even though its import has already been encoded.
+    const leaf = '(module (func (export "f") throw 0))'
+    writeFileSync(join(dir, "leaf.watt"), leaf)
+    writeFileSync(join(dir, "entry.wat"), '(module (import "x" "e" (tag)) (import-source "leaf.watt" "f" (func)))')
+    const error = guest(WASI, compiler, build("entry"), 2)
+    assert.ok(error.includes("leaf.watt: compiler: invalid or unsupported source near byte " + leaf.indexOf("0")), error)
+    assert.deepEqual(readFileSync(output), previous)
+  }
+  console.log("PASS C1/C3 compile-only: matching bytes, WABT validation, V8 behavior, rejections and preserved output")
 }
 
 // These are negative capability checks. A successful reference is required
@@ -171,28 +285,11 @@ async function checkDisabled(cli, c1, c3, runtime) {
     assert.match(fault, /^Error: (exceptions proposal not enabled|exception refs not supported|exceptions support is not enabled)/)
   }
 
-  function guest(compiler, args, expected) {
-    const log = join(dir, "stderr")
-    const stderr = openSync(log, "w")
-    try {
-      const wasi = new WASI({
-        version: "preview1", args: ["compiler", ...args], preopens: { "/home": dir },
-        returnOnExit: true, stderr,
-      })
-      const status = wasi.start(new WebAssembly.Instance(compiler, wasi.getImportObject()))
-      const diagnostic = readFileSync(log, "utf8")
-      assert.equal(status, expected, diagnostic)
-      return diagnostic
-    } finally {
-      closeSync(stderr)
-    }
-  }
-
   for (const file of [null, c1, c3]) {
     const compiler = file && new WebAssembly.Module(readFileSync(file))
     function build(name, status) {
       const args = ["build", name + ".wat", "-o", "saved.wasm"]
-      if (compiler) return guest(compiler, args, status)
+      if (compiler) return guest(WASI, compiler, args, status)
       const result = run(cli, args, status)
       assert.equal(result.stdout, "")
       return result.stderr
@@ -228,14 +325,16 @@ try {
   const args = process.argv.slice(2)
   const baseline = args.length === 4 && args[0] === "--disabled"
   const candidate = args.length === 1 && args[0] === "--native-compile"
-  assert.ok(!args.length || ((baseline || candidate) && process.env.WATT),
-    "expected no arguments, or WATT and either --native-compile or --disabled c1.wasm c3.wasm runtime.wasm")
+  const guests = args.length === 3 && args[0] === "--guest-compile"
+  assert.ok(!args.length || ((baseline || candidate || guests) && process.env.WATT),
+    "expected no arguments, or WATT and --native-compile, --guest-compile C1 C3 or --disabled C1 C3 runtime")
   checkReferences()
-  if (baseline || candidate) {
+  if (baseline || candidate || guests) {
     const cli = resolve(process.env.WATT)
     assert.equal(run(cli, ["run", "scalar.wasm", "--invoke", "caught"]).stdout.trim(), "42")
     assert.match(run(cli, ["run", "scalar.wasm", "--invoke", "trap"], 2).stderr, /wasm backtrace:[\s\S]+unreachable/)
     if (baseline) await checkDisabled(cli, ...args.slice(1))
+    else if (guests) await checkGuests(cli, args.slice(1))
     else checkNativeCompile(cli)
   }
 } finally {

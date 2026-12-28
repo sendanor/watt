@@ -780,6 +780,32 @@ fn compiler_source_lines() -> Result<()> {
     {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
     }
+    // wasmparser validates the output. The pinned host runs only the compiler.
+    for wat in [
+        include_str!("exceptions.wat.txt"),
+        include_str!("exceptions-indices.wat.txt"),
+        "(module (table exnref (elem (ref.null exn))))",
+        r#"(module (import "x" "t" (tag $t)) (func try_table (catch $t 0) throw 0 end))"#,
+    ] {
+        run(
+            wat,
+            &["mapped", "input.watt", "-o", "output.wasm"],
+            0,
+            Host::Normal,
+        )?;
+    }
+    for wat in [
+        "(module (func $take (param exnref)) (func ref.null func call $take))",
+        "(module (func $take (param i32)) (func ref.null exn call $take))",
+        "(module (tag (result i32)))",
+        "(module (tag (param i64)) (func i32.const 0 throw 0))",
+        "(module (func (throw_ref (ref.null extern))))",
+        "(module (func (try_table (catch_all 1))))",
+        "(module (func (try_table (catch_all_ref 0))))",
+        "(module (func try nop end))",
+    ] {
+        run(wat, &build, 2, Host::Normal)?;
+    }
     // A linked provider's export can be the sole declaration authorizing
     // ref.func. It disappears on linking, but must never become entry elem 0.
     fs::write(

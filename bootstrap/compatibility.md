@@ -88,30 +88,43 @@ Use `add`, `sub` and `mul` on `i32` or `i64` operands of one width. The expressi
 
 With a base of `-1` the byte goes to address zero. A base of `65535` produces an out-of-bounds offset and instantiation fails. Use an explicit `(offset ...)` for a flat instruction sequence or a single folded instruction as above. The [compatibility check](../scripts/check-extended-const.mjs) compares C0, C1 and C3 with WABT using `--enable-extended-const`, checks that ordinary literals work without that flag and verifies [rejections](../tests/extended-const-invalid.txt) without replacing the previous output.
 
-## C0 exception handling
+## Exception handling
 
-The native compiler accepts standard `tag`, `throw`, `try_table`, `exnref` and
-`throw_ref` in ordinary WAT. The [example](../tests/exceptions.wat.txt)
-uses all four handler kinds. A tag has parameters and no results. Its
-identity is distinct even from a second tag with an identical signature.
-Only the entry can define or import tags. Ordinary tag imports stay in the
-binary. Source libraries still export functions only. The legacy exception
-proposal remains disabled.
+C0 and the guest compilers C1 and C3 can encode standard `tag`, `throw`,
+`try_table`, `exnref` and `throw_ref` in ordinary WAT. The
+[handler example](../tests/exceptions.wat.txt) uses all four clause kinds.
+Each clause targets an enclosing label, before the new `try_table` label
+comes into scope. A matching `catch` delivers the tag parameters.
+`catch_ref` adds an exception reference after them. `catch_all` delivers
+nothing and `catch_all_ref` delivers just the reference. Throwing a null
+reference traps. The legacy `try`, `catch`, `delegate` and `rethrow`
+instructions remain disabled.
 
-Use `build` to produce a module and `check` to validate text or binary input.
-The pinned Wasmtime host rejects a valid exception module before execution,
-even when the selected function uses only scalar instructions. A failed
-launch cannot satisfy a trap expectation. C1, C3 and the typed compiler
-do not compile these forms. WATT Studio's pinned Wasmi interpreter cannot
-execute them either.
+A tag has parameters and no results. Its identity is distinct even from
+a second tag with an identical signature. Only the entry can define or
+import tags. Ordinary tag imports stay in the binary. The
+[index example](../tests/exceptions-indices.wat.txt) re-exports an imported
+tag and uses a separate local tag with two parameters. C1 and C3 share
+4,096 signature slots between explicit function type declarations and tag
+payloads. Function declarations have their own 4,096 slots. Tags do not
+take a visible type index or function index.
+
+Use native `build` and `check` for ordinary WAT or invoke a guest compiler's
+`build` via WASI. The pinned Wasmtime host rejects a valid exception module
+before execution, even when the selected function uses only scalar
+instructions. A failed launch cannot satisfy a trap expectation. Paths that
+require an executable module still reject these outputs, including native
+typed compilation. WATT Studio's pinned Wasmi interpreter cannot run them.
 
 With WABT 1.0.41 and Node.js 24, the [independent check](../scripts/check-exceptions.mjs)
-validates C0 output and runs it separately in V8. It checks tag identity,
-payloads, forwarding, uncaught exceptions, traps and invalid handlers.
-Node is a test dependency only. Run from the repository root with a matching CLI.
+validates compiler output and runs it separately in V8. It checks tag
+identity, payloads, forwarding, uncaught exceptions, traps and invalid
+handlers. Node is a test dependency only. Run from the repository root
+with a matching CLI and bootstrap compilers.
 
 ```sh
 WATT="$PWD/target/debug/watt" node --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --native-compile
+WATT="$PWD/target/debug/watt" node --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --guest-compile target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 ```
 
 ## Combined tests
