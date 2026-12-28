@@ -84,6 +84,9 @@ try {
     assert(!Object.hasOwn(ordinary, "hints"))
     const { hints, ...rest } = report(source, ["--simd-hints", "--strict"])
     assert.deepEqual(rest, ordinary)
+    const record = run(source, ["simd-hints", "fixture.watt"])
+    assert.equal(record.status, 0, record.err)
+    assert.deepEqual(JSON.parse(record.out), hints)
     assert.deepEqual(hints, spans(source).map(span => ({
       code, op: "i32.add", lanes: 4, message, span, file: "fixture.watt",
     })))

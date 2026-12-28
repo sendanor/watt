@@ -375,7 +375,12 @@ pub(super) fn merge(view: &mut Snapshot, path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
+pub(super) fn render(
+    view: &Snapshot,
+    format: &str,
+    lint: bool,
+    hints: Option<&[SimdHint]>,
+) -> Result<()> {
     // Bound warning display only. Always keep a compiler error visible
     // and compute strict status from the complete analysis in the caller.
     let limit = if lint {
@@ -397,10 +402,15 @@ pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
         .collect();
     let omitted = view.diagnostics.len() - visible.len();
     if format == "json" {
-        if omitted != 0 {
+        if omitted != 0 || hints.is_some() {
             let mut report = serde_json::to_value(view)?;
-            report["diagnostics"] = serde_json::to_value(visible)?;
-            report["omitted"] = omitted.into();
+            if omitted != 0 {
+                report["diagnostics"] = serde_json::to_value(visible)?;
+                report["omitted"] = omitted.into();
+            }
+            if let Some(hints) = hints {
+                report["hints"] = serde_json::to_value(hints)?;
+            }
             println!("{report}");
         } else {
             println!("{}", serde_json::to_string(view)?);
@@ -445,6 +455,9 @@ pub(super) fn render(view: &Snapshot, format: &str, lint: bool) -> Result<()> {
     }
     if omitted != 0 {
         eprintln!("Omitted {omitted} of {shown} diagnostics (WATT_LINT_DIAGNOSTICS={limit})");
+    }
+    for hint in hints.unwrap_or_default() {
+        println!("{}:{} {} {}", hint.file, hint.span, hint.code, hint.message);
     }
     Ok(())
 }

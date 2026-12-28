@@ -94,6 +94,22 @@ fn resolve(disk: &Disk, cwd: &str, path: &str) -> Result<String> {
     Ok(base)
 }
 
+// The native linter validates and renders the real file. The shared
+// detector receives only the checked bytes, with no workspace access.
+pub(crate) fn simd_hint_record(text: &str) -> Result<Vec<u8>> {
+    let mut disk = Disk::new(std::path::Path::new(""))?;
+    disk.insert("input.watt", text.as_bytes().to_vec())?;
+    let (status, record) = source_record(
+        Workspace::Scoped(disk, super::bundled_source(), None),
+        &["simd-hints".into(), "input.watt".into()],
+    )?;
+    ensure!(
+        status == 0,
+        "source tool failed to analyze SIMD opportunities"
+    );
+    Ok(record)
+}
+
 // A record is uncommitted output from a disposable source tool.
 // Callers choose the tool and inputs. No AI grant follows the call.
 fn record(input: Disk, args: &[String]) -> Result<(u8, Vec<u8>)> {

@@ -684,6 +684,19 @@ fn scoped_source_path(path: &Path, root: &Path, stdin: bool) -> Result<std::path
     Ok(source)
 }
 
+// A suggestion is independent of the warning budget and strict verdict.
+// Do not expose the private snapshot path in a diagnostic.
+#[derive(Deserialize, Serialize)]
+struct SimdHint {
+    code: String,
+    op: String,
+    lanes: usize,
+    message: String,
+    span: Span,
+    #[serde(skip_deserializing)]
+    file: String,
+}
+
 struct ReportOptions {
     root: Option<String>,
     format: String,
@@ -691,6 +704,7 @@ struct ReportOptions {
     lint: bool,
     strict: bool,
     style: bool,
+    simd_hints: bool,
     source_only: bool,
 }
 
@@ -749,10 +763,21 @@ impl ReportOptions {
         if self.lint && (checked.is_ok() || json) {
             view.lint(&tree);
         }
+        let mut hints: Vec<SimdHint> = Vec::new();
         if let Err(error) = checked {
             view.compile_error(tree.input(), &error);
+        } else if self.simd_hints {
+            hints = serde_json::from_slice(&host::simd_hint_record(&text)?)?;
+            for hint in &mut hints {
+                hint.file = file.to_owned();
+            }
         }
-        doc::render(&view, &self.format, self.lint)?;
+        doc::render(
+            &view,
+            &self.format,
+            self.lint,
+            self.simd_hints.then_some(&hints),
+        )?;
         Ok(u8::from(
             view.diagnostics
                 .iter()
@@ -809,12 +834,21 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
     );
     let root = option(&mut args, "--root")?;
     let style = lint && flag(&mut args, "--style");
+    let simd_hints = lint && flag(&mut args, "--simd-hints");
     let strict = flag(&mut args, "--strict");
     let external = option(&mut args, "--external")?;
     let format = if let Some(format) = requested_doc_format {
         format
     } else {
         let format = option(&mut args, "--format")?;
+        ensure!(
+            !simd_hints
+                || (!style
+                    && !source_only
+                    && external.is_none()
+                    && format.as_deref().is_none_or(|value| value == "json")),
+            "SIMD hints require checked local lint in text or JSON format"
+        );
         if flag(&mut args, "--json") {
             "json".into()
         } else {
@@ -854,6 +888,7 @@ fn reports(command: &str, mut args: Vec<String>, batch: Option<&[String]>) -> Re
         lint,
         strict,
         style,
+        simd_hints,
         source_only,
     };
     if batch.is_none() {

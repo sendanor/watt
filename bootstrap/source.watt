@@ -1037,6 +1037,7 @@
   (data (i32.const 65160) "\22,\22op\22:\22i32.add\22,\22lanes\22:4,\22message\22:\22\00")
   (data (i32.const 65210) "Four independent i32.add operations use distinct destinations. Consider i32x4.add if packing costs permit.\00")
   (data (i32.const 65320) " SIMD_I32_QUAD \00")
+  (data (i32.const 65340) "simd-hints\00")
 
   ;; Render the half-open range from the first to the last assignment.
   (func $simd_hint_json (param $site i32)
@@ -6963,6 +6964,19 @@
         (call $patch_plan (i32.load (i32.const 264)) (i32.load (i32.const 268)))
         (return)))
     (global.set $path (i32.load (i32.const 264)))
+    ;; C0 owns the checked snapshot and its diagnostics. Give it only the
+    ;; suggestions, computed from the same immutable input as its compiler.
+    (if (call $fixed_command (i32.const 65340) (i32.const 3) (local.get $count))
+      (then
+        (call $load)
+        (call $scan)
+        (call $find_aliases)
+        (global.set $json (i32.const 1))
+        (call $put (i32.const 55071))
+        (call $simd_hint_list)
+        (call $put (i32.const 55076))
+        (call $flush)
+        (return)))
     (if (i32.or (call $command (i32.const 62040))
         (i32.or (call $command (i32.const 62130))
           (call $command (i32.const 62170))))

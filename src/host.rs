@@ -20,7 +20,7 @@ pub(crate) mod expression;
 pub(crate) mod type_query;
 use cache::load;
 mod loader;
-pub(crate) use loader::Rejection;
+pub(crate) use loader::{simd_hint_record, Rejection};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {

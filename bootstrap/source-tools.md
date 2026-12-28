@@ -114,6 +114,29 @@ The guest reuses its syntax index between files. Declaration names, signatures, 
 
 The linter checks the program before reporting unused named locals and redundant flat `i32.const 0 i32.add` pairs. For a parseable file, `lint FILE --json` keeps the source snapshot and compiler diagnostic on failure in the native CLI, WATTLE and Studio. The compiler generations can report different locations. Warnings cause exit 1 with `--strict`. Compilation errors cause exit 1 even without it. Invalid arguments, unreadable files and malformed source trees cause exit 2.
 
+### Review SIMD opportunities
+
+Run `watt lint FILE --simd-hints` on a checked source. Add `--json` to
+include an ordered `hints` array alongside the usual snapshot. The file,
+line, column and half-open byte range refer to the original input. Without
+the option, the JSON has no `hints` field. Suggestions leave the source,
+warning budget and `--strict` exit status unchanged. A compiler rejection
+gives an empty array. Use this option separately from style, external
+documentation and source-only checks.
+
+`SIMD_I32_QUAD` identifies four adjacent folded `local.set` expressions at
+function entry. Each adds two named i32 parameters and writes a different
+i32 local. Packing the inputs into vectors permits one wrapping
+`i32x4.add`. Measure the complete path including packing and extraction
+before changing the program. The detector skips dependencies between
+lanes, numeric or quoted operands, calls, memory accesses and reductions.
+It neither rewrites the source nor predicts a speedup.
+
+The native linter checks its source snapshot first and passes the same
+bytes to the bundled source tool. Its private `simd-hints` record contains
+only the suggestions. WATTLE and Studio use the same detector when rendering
+the lint report.
+
 ### Lint several files from the native CLI
 
 ```sh

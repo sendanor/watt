@@ -14,6 +14,74 @@ const SELECT: &str = r#"(select (export "main") (descendant (op i32.add)) (opera
 fn parse(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }
+
+#[test]
+fn opt_in_simd_hints_preserve_lint_verdicts_and_original_spans() {
+    let p = Project::new("simd-lint");
+    let file = "./src/quad.wat";
+    let source = r#"(module
+  (func $quad (param $k i32) (param $a i32) (param $b i32) (param $c i32) (param $d i32)
+    (result i32 i32 i32 i32) (local $w i32) (local $x i32) (local $y i32) (local $z i32)
+    (; θ ;) (local.set $w (i32.add (local.get $a) (local.get $k)))
+    (local.set $x (i32.add (local.get $b) (local.get $k)))
+    (local.set $y (i32.add (local.get $c) (local.get $k)))
+    (local.set $z (i32.add (local.get $d) (local.get $k)))
+    local.get $w local.get $x local.get $y local.get $z))"#
+        .replace('\n', "\r\n");
+    p.put(file, &source);
+    let plain = parse(&p.cli(&["lint", file, "--strict", "--json"], 0));
+    assert!(plain.get("hints").is_none());
+    let options = ["lint", file, "--simd-hints", "--json", "--strict"];
+    let mut report = parse(&p.cli(&options, 0));
+    let hints = report.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(report, plain);
+    let start = source.find("(local.set $w").unwrap();
+    let end = source.find("\r\n    local.get $w").unwrap();
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    let hint = &hints[0];
+    assert_eq!(hint["file"], file);
+    assert_eq!(hint["code"], "SIMD_I32_QUAD");
+    assert_eq!(hint["op"], "i32.add");
+    assert_eq!(hint["lanes"], 4);
+    assert_eq!(
+        hint["span"],
+        json!({"start":start,"end":end,"line":4,"column":13})
+    );
+    let message = hint["message"].as_str().unwrap();
+    assert!(message.contains("i32x4.add") && message.contains("packing"));
+    assert_eq!(
+        p.cli(&["lint", file, "--simd-hints"], 0),
+        format!("{file}:4:13 SIMD_I32_QUAD {message}\n")
+    );
+    assert_eq!(p.read(file), source.as_bytes());
+
+    p.put(file, &source.replace("local.get $d", "local.get $w"));
+    assert_eq!(parse(&p.cli(&options, 0))["hints"], json!([]));
+    p.put(
+        file,
+        &source.replace("local.get $z))", "local.get $z i32.const 0 i32.add))"),
+    );
+    let warning = parse(&p.cli(&options, 1));
+    assert_eq!(warning["hints"], hints);
+    assert_eq!(warning["diagnostics"][0]["code"], "REDUNDANT_ADD_ZERO");
+    p.put(
+        file,
+        &source.replace("local.get $z))", "local.get $z drop))"),
+    );
+    let invalid = parse(&p.cli(&options, 1));
+    assert_eq!(invalid["hints"], json!([]));
+    assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
+    for extra in [
+        &["--simd-hints"][..],
+        &["--style"],
+        &["--source-only"],
+        &["--external", "refs.wat"],
+        &["--format", "tasks"],
+    ] {
+        p.cli(&[&options[..], extra].concat(), 2);
+    }
+}
+
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
     json!({"revision":revision,"edits":[{"id":id,"old":old,"value":value}]})
 }
