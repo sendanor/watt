@@ -40,7 +40,9 @@ For suites larger than 1,024 tests, set the host budget, for example `WATT_TEST_
 
 Run `target/debug/watt --help` to find a command. Try `target/debug/watt help test` or `target/debug/watt disk put --help` for examples. The [CLI guide](docs/cli.md) walks through a safe first edit and shows how to use the output in scripts.
 
-The local toolchain accepts [fixed-width SIMD](bootstrap/compatibility.md) in standard WAT syntax. The [vector example](tests/simd.watt.txt) keeps its test interface scalar. Run it with `target/debug/watt test tests/simd.watt.txt --suite tests/simd-suite.watt.txt`. A separately deployed Studio or pinned compiler can have a different feature profile.
+The local toolchain accepts [fixed-width SIMD](bootstrap/compatibility.md) in standard WAT syntax. The [vector example](tests/simd.watt.txt) keeps its test interface scalar. Run it with `target/debug/watt test tests/simd.watt.txt --suite tests/simd-suite.watt.txt`.
+
+Use [extended constant expressions](bootstrap/compatibility.md#extended-constant-expressions) in integer globals and segment offsets. Run `target/debug/watt run tests/extended-const-closed.wat.txt` to check wrapping arithmetic and initialization. It prints `42`. A separately deployed Studio or pinned compiler can have a different feature profile.
 
 ## Use the CLI written in WATT
 
