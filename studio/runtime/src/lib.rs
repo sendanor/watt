@@ -253,6 +253,7 @@ fn instantiate(
     trace: bool,
 ) -> Result<Session, Box<dyn std::error::Error>> {
     let limits = StoreLimitsBuilder::new()
+        // TODO WATT-070 Verify the program limit separately from tool memory and gate any override on a host grant.
         .memory_size(8 << 20)
         .table_elements(4096)
         .instances(2)

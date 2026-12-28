@@ -154,18 +154,6 @@ Guest builds lack native proof checks. Choose an independently verified guest ke
 
 **If approved**, cross-check inline and independent [proof fixtures](tests/proof.rs), both scopes, certificates, JSON, comparisons and a real counterexample. Exhaustion and unsupported claims stay unknown. Changed code, scope or evidence must fail verification. `build --require-verified` must preserve the prior binary on failure.
 
-### WATT-033 · Benchmark parity
-
-Baseline and clock semantics can differ. Choose shared orchestration or retain explicit host restrictions. **Dependency** — Comparable workloads and timing grants. [Source](src/measure.rs) · partial at `075430b`.
-
-**If approved**, compare [measurement cases](tests/measure.rs) and [host settings](scripts/check-resource-settings.mjs) for inline, external and saved workloads. Match checksums, baseline selection, strict rechecks, status, rollback and error limits. Report missing clocks and incomparable samples explicitly.
-
-### WATT-034 · Profiling parity
-
-Native orchestration limits portability. Choose a guest driver or retain host orchestration. **Dependency** — A checked profile ABI and available sampling hooks. [Source](src/host/loader/benchmark.rs) · partial at `075430b`.
-
-**If approved**, replace the `profile_guest` dependency. Replay [profiles](scripts/check-profile-output.mjs) with sampling on and off and with a failed memory growth. Check counts, stacks, original offsets, bounds and independent pprof decoding. Preserve production bytes and both prior reports on failure.
-
 ### WATT-035 · Disk administration
 
 Mount differences complicate migration. Choose shared virtual operations or keep management in host tools. **Dependency** — Defined mount permissions and restart behavior. [Source](src/disk.rs) · partial at `075430b`.

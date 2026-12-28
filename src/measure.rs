@@ -28,6 +28,7 @@ pub struct Case {
 }
 
 impl Case {
+    // TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
     pub fn bind(&mut self, name: &str, ty: &wasmparser::FuncType) -> Result<()> {
         use wasmparser::ValType::I32;
         ensure!(
@@ -107,7 +108,6 @@ impl Options {
     }
 }
 
-// Profiling and measurement still have host dependencies. See BACKLOG.md WATT-033 and WATT-034.
 pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let profile = command == "profile";
     let mut o = Options {

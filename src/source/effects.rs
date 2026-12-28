@@ -26,10 +26,12 @@ impl Body {
     fn observe(&mut self, op: Operator<'_>) {
         use Operator::*;
         let effects: &[&str] = match op {
+            // TODO WATT-058 Track direct and indirect tail calls through effects and stack checks.
             Call { function_index } => {
                 self.calls.push(function_index);
                 return;
             }
+            // TODO WATT-061 Resolve typed reference calls and account for all reachable effects.
             CallIndirect { .. } => {
                 self.indirect = true;
                 &["indirect", "table.read"]

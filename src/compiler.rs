@@ -34,6 +34,7 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+// TODO WATT-057 Validate stable vector instructions consistently in C0, the guest and Studio.
 pub fn validate(bytes: &[u8]) -> Result<()> {
     let profile = WasmFeatures::WASM2 - WasmFeatures::SIMD - WasmFeatures::REFERENCE_TYPES;
     Validator::new_with_features(profile)
@@ -1020,6 +1021,7 @@ impl Linker<'_> {
             match item? {
                 Payload::TypeSection(reader) => {
                     types = reader
+                        // TODO WATT-067 Handle recursive types only in the optional GC profile and preserve scalar type mapping.
                         .into_iter_err_on_gc_types()
                         .collect::<Result<_, _>>()?;
                 }
@@ -1355,6 +1357,7 @@ impl Linker<'_> {
                 Payload::FunctionSection(r) => {
                     map.parse_function_section(&mut self.functions, r)?
                 }
+                // TODO WATT-059 Remap branch hint offsets when linking or instrumenting function bodies.
                 Payload::CodeSectionEntry(body) => match &mut self.probes {
                     Some(probes) if entry => probes.body(map, &mut self.code, body)?,
                     _ => map.parse_function_body(&mut self.code, body)?,
@@ -1366,8 +1369,11 @@ impl Linker<'_> {
                     })
                 }
                 Payload::ElementSection(r) => map.parse_element_section(&mut elements, r)?,
+                // TODO WATT-060 Preserve table indices and reference element types through linking and validation.
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
+                // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
+                // TODO WATT-062 Validate extended initializer operands and remap imported globals.
                 Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
                 Payload::DataCountSection { count: n, .. } => {
                     count = Some(enc::DataCountSection { count: n })

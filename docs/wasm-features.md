@@ -1,0 +1,107 @@
+# WebAssembly feature acceptance
+
+Read the [shared profile](../bootstrap/compatibility.md) for what works today.
+The [plan](../PLAN.md) orders accepted work. WATT-057 covers the low-level
+[WebAssembly text instructions](https://webassembly.github.io/spec/core/text/instructions.html)
+for fixed-width SIMD only. Keep the existing scalar ABI for command invocations
+and the ability to build scalar modules for hosts without vectors. A program
+can exercise vectors internally and expose a scalar test entry. Syntax sugar
+and application optimizations require separate design and approval.
+
+## Profiles and order
+
+Use the [finished proposals](https://github.com/WebAssembly/proposals/blob/main/finished-proposals.md)
+to pin the text and binary rules for each capability. Specify enabled features
+per compiler, command, interpreter and instrumentation path. Exercise a disabled
+profile explicitly. Never infer permission from a runtime accepting bytes.
+Keep the default deterministic. Separate relaxed SIMD, optional GC and
+experimental or nonstandard extensions from it. Check the
+[proposal stage](https://github.com/WebAssembly/proposals) when reviewing
+threads. A shared buffer alone cannot establish synchronization or isolation.
+
+After vectors, generalize measurement signatures before comparing workloads
+with multiple inputs. Establish host budgets before adding memory features.
+Tail calls can use existing tables. Branch hints need instruction offsets
+and a narrowly defined annotation path before general metadata retention.
+Reference types precede typed calls and GC. Memory indices precede mixed
+address widths. Threads require a host and worker design before any shared
+execution. No feature grants a new import, tool permission or implicit runtime.
+Changes to syntax, policy and ABI require a decision before implementation.
+
+## Reproduce the starting point
+
+At `960459f30c523e0fc8b1767647c26ab9ec044175177df1ff018a45ae82bfe96b`,
+use the two original test archives below. Check the SHA-256 of each archive
+and run `sha256sum --quiet -c SHA256SUMS` inside each extracted directory.
+Keep the inputs immutable. Use a fresh copy for each candidate.
+
+| Archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `watt-wasm-feature-checks-960459f.zip` | 318323 | `b6ce30af0f9f8510914658dd85bcdf23407302d5c06669e625d4af6ac487d113` |
+| `watt-simd-csv-experiment.zip` | 1296572 | `b61d7ce054a62158b819591db6540747f839e98c2d13487dc3605087487daeb2` |
+
+For the 36 probes, set `WATT` to an absolute path to the matching CLI and
+`STUDIO_RUNTIME` to the freshly verified local interpreter. Use Node 24.24.0
+and unset both WATT cache directories. The original guest is included.
+
+```sh
+WATT="${WATT:?}" node probe.mjs verify
+node studio-probe.mjs "${STUDIO_RUNTIME:?}" reference
+```
+
+| Path | Observed successes | What was exercised |
+| --- | ---: | --- |
+| V8 | 36 | Each reference binary returned 42. The two metadata sections were inspected. |
+| C0, C1, C3 | 12 each | Text build followed by invocation in V8. The guest rebuild also checked C2 against C3. |
+| Native CLI | 14 | Invocation of prebuilt binaries, including the two metadata cases. |
+| Local Studio interpreter | 26 | Direct execution without the shell, UI or a deployment. |
+| Archived Studio experiment | 29 | Enabling `wasmi/simd` alone also accepted the relaxed probe. |
+
+These selected cases isolate gaps. They do not measure general conformance.
+The native validator disables SIMD and reference types at this revision.
+The linker discards custom sections. The local program limiter accepts 128
+pages and denies 129 and 160. Its 8 MiB limit differs from the Studio tool
+limit and the native 16 MiB default. A one-page memory64 probe demonstrates
+address width only. The atomic probe uses one thread.
+
+## SIMD acceptance procedure
+
+1. Compare flat and folded WAT with WABT and an independent Wasm validator.
+   Check every stable opcode and immediate form, signatures, lane widths,
+   bit patterns, shuffle selectors, signed and unsigned boundaries, NaNs,
+   offsets, alignment, end-of-memory traps and out-of-range values. Compare
+   spec-permitted floating results without relying on a particular NaN payload.
+2. Run plain and typed builds through C0 and the C1 and C3 guests. Compare
+   emitted instruction streams and results. Require independent WASI rebuilds
+   and byte-identical C2 and C3. Rebuild both guest inputs in a working copy
+   before collecting `WATT="${WATT:?}" node probe.mjs run candidate.json`.
+   Inspect all 36 rows and diagnostics. Verify stable vectors work and
+   relaxed operations remain disabled, including in prebuilt Studio binaries.
+3. Exercise check, lint, source queries, inline and separate tests, the
+   virtual shell on both disk formats, and Studio. Check vector memory effects,
+   addresses, source maps and the private profiling copy. Include denied
+   effects, invalid lanes and types, truncated encodings, fuel exhaustion,
+   rollback and unchanged scalar outputs. Test the pinned library and
+   bundled library at the existing snapshot and installation boundaries.
+4. In the CSV archive run the original checks below. For each new compiler
+   substitute freshly assembled outputs in a separate copy of the test
+   harness. Retain every comparison and original expected value. Compare
+   WABT disassemblies of all 19 round-trip functions with `compare.py`,
+   resolving type indices to signatures. Keep both the handwritten scanner
+   and the full round trip. No CSV-specific instructions or imports are needed.
+
+```sh
+node --no-warnings experiment.mjs verify
+node --no-warnings check-c1.mjs
+```
+
+The 59,085 byte cases and seven large inputs include 46,869 expected
+rejections. Compare the full unsigned i64 result of `strict_fast` on every
+input. The archived five-instruction guest patch covers only the experiment.
+The original timing difference is within run variation. Correctness and
+performance require separate evidence.
+
+Record exact commits, lockfiles, commands, profiles, tool versions, fixture
+and artifact digests, rejected cases and retained outputs. Independent QA
+checks those records and the exact candidate before integration. Keep the
+[full checks](../bootstrap/seed.md#verify-and-rebuild) and release approvals.

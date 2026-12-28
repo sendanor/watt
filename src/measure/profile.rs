@@ -45,6 +45,7 @@ impl Policy {
         store.set_fuel(self.fuel.limit)?;
         store.set_epoch_deadline(1);
         let instance = Instance::new(&mut store, &module, &[]).map_err(self.fuel.on_error())?;
+        // TODO WATT-034 Bind checked profile arguments and compare original and instrumented results.
         let function = host::entry_point(&instance, &mut store, name)?;
         let stacks = Arc::new(Mutex::new(Vec::new()));
         if sample {

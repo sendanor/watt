@@ -82,6 +82,7 @@ pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
                 .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?,
         )
         .instances(instances)
+        // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
         .memories(2)
         .tables(2)
         .build())

@@ -901,6 +901,7 @@ fn parse_module(
     })
 }
 
+// TODO WATT-069 Parse standard annotations and enforce the approved custom section retention rules.
 fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
     let buf = wast::parser::ParseBuffer::new(text)?;
     let mut module = wast::parser::parse::<wast::Wat>(&buf)?;
@@ -1053,6 +1054,7 @@ fn signature_location<'a>(
                 None
             }
         }
+        // TODO WATT-066 Carry tag signatures and source positions through imports, throws and handlers.
         TypeRef::Tag(tag) => {
             let ordinal = tag_index;
             tag_index += 1;
@@ -1149,6 +1151,7 @@ fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
             || matches!(c.text, "i32" | "shared")
     });
     let index = match ty {
+        // TODO WATT-065 Check 64-bit addresses and page limits without narrowing them to memory32.
         TypeRef::Memory(memory) if !memory.memory64 => {
             // A memory32 holds up to 2^16 standard 64 KiB pages.
             const MAX_PAGES: u64 = 1 << 16;
