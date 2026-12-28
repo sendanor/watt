@@ -209,7 +209,7 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
-Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The default Wasmtime memory limit is 16 MiB.
+Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The native host imposes no additional Wasmtime memory-size cap unless `WATT_MEMORY_BYTES` is configured.
 
 ## Portable instruction counters
 
