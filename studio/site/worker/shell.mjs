@@ -51,6 +51,7 @@ export async function shell(env, owner, body, modules) {
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
+  let compilerTarget;
   const result = { revision, output: "", passed: true };
   let changed = false,
     compute = false;
@@ -306,6 +307,14 @@ export async function shell(env, owner, body, modules) {
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
     const { writes } = compileWith(modules, toolset, args, sources, outputs, override);
+    // A name on disk is never proof of origin. Only recognize an ephemeral
+    // target from the bundled compiler or a byte-identical private copy.
+    if (temporary && args[1] === "target") {
+      const code = override ?? (toolset && decode(toolset.compiler));
+      const trusted = !code || (code.length === modules.compilerBytes?.length &&
+        code.every((value, index) => value === modules.compilerBytes[index]));
+      if (trusted) compilerTarget = writes.get(out);
+    }
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
       pending.set(path, bytes);
@@ -786,6 +795,7 @@ export async function shell(env, owner, body, modules) {
             modules.runtime, binary(resolve(args[1])), binary(path), "",
             args.length === 3 ? binary(resolve(args[2])) : undefined,
             args.length === 7 ? measure : undefined,
+            compilerTarget,
           );
         } else {
           result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1));

@@ -3376,6 +3376,44 @@ test("Studio trap diagnostics keep the failed test name on one line", async () =
   }
 });
 
+test("saved target metadata stays opaque and cannot request coverage", async () => {
+  const owner = "test-policy-origin";
+  const binary = text => compile(modules.compiler, { "main.wat": text }, "main.wat");
+  const program = binary('(module (func (export "main") (result i32) i32.const 42))');
+  const suite = binary('(module (func (export "test_main") (result i32) i32.const 1))');
+  const tagged = (bytes, data) => {
+    const body = new TextEncoder().encode("watt.tests.v1" + data);
+    assert(body.length + 1 < 128);
+    return Uint8Array.from([...bytes, 0, body.length + 1, 13, ...body]);
+  };
+  const lookalike = tagged(program, '{"effects":{},"traps":{},"samples":{},"minimum":100}');
+  const artifacts = { "cases.wasm": encode(suite) };
+  const targets = {
+    valid: lookalike,
+    opaque: tagged(program, "\0not json"),
+    repeated: tagged(lookalike, "other"),
+  };
+  for (const [name, bytes] of Object.entries(targets)) {
+    artifacts[name + ".wasm"] = encode(bytes);
+    assert.equal(invoke(modules.runtime, bytes), "42");
+    // A copy must lose the temporary object's identity on replay.
+    const noCover = () => assert.fail("unexpected coverage request");
+    const result = invoke(modules.runtime, bytes, suite, "", undefined, noCover, bytes.slice());
+    assert.match(result, /^Error: Ambiguous watt\.tests\.v1 in target/);
+  }
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {}, artifacts });
+  const before = await snapshot(env.DB, owner);
+  for (const name of Object.keys(targets)) {
+    for (const mount of ["", "--disk /home "]) {
+      const raw = "test " + mount + "cases.wasm --target " + name + ".wasm";
+      const result = await post({ action: "shell", raw, revision: 1 }, owner);
+      assert.equal(result.passed, false, raw);
+      assert.match(result.output, /^Error: Ambiguous watt\.tests\.v1 in target/);
+      assert.deepEqual(await snapshot(env.DB, owner), before);
+    }
+  }
+});
+
 test("saved suites can only import functions from the target", async () => {
   const owner = "test-import-kinds";
   const binary = text => encode(compile(modules.compiler, { "input.wat": text }, "input.wat"));

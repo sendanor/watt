@@ -589,7 +589,14 @@ fn enforce_both_thresholds_before_running_any_case() {
     .unwrap();
     let check = |target: &[u8], suite: &[u8], measured| {
         INPUT.with_borrow_mut(|mem| *mem = [target, suite, &copy].concat());
-        if execute(target.len(), suite.len(), u32::from(measured)) == usize::MAX {
+        // This fixture represents the private target output, including
+        // the compiler's minimum. Saved copies are checked separately.
+        if execute(
+            target.len(),
+            suite.len(),
+            COMPILER_TARGET | u32::from(measured),
+        ) == usize::MAX
+        {
             return "request".to_owned();
         }
         OUTPUT.with_borrow(Clone::clone)
@@ -616,6 +623,58 @@ fn enforce_both_thresholds_before_running_any_case() {
     }
     let double = policy(policy(tests, "50"), "0");
     assert!(check(&source, &double, false).contains("Duplicate"));
+}
+
+#[test]
+fn policy_sections_require_a_known_role_before_decoding() {
+    fn with_section(source: &str, data: &[u8]) -> Vec<u8> {
+        let mut bytes = wat::parse_str(source).unwrap();
+        assert!(data.len() + 14 < 128);
+        bytes.extend([0, (data.len() + 14) as u8, 13]);
+        bytes.extend(b"watt.tests.v1");
+        bytes.extend(data);
+        bytes
+    }
+    let program = r#"(module (func (export "main") (result i32) i32.const 42))"#;
+    let tests = r#"(module (func (export "test_f") (result i32) i32.const 1))"#;
+    let suite = wat::parse_str(tests).unwrap();
+    let valid = br#"{"effects":{},"traps":{},"samples":{},"minimum":66}"#;
+    for data in [valid.as_slice(), b"\0\xff", b"[]"] {
+        let bytes = with_section(program, data);
+        INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], b"main"].concat());
+        execute(bytes.len(), 0, 0);
+        assert_eq!(OUTPUT.with_borrow(Clone::clone), "42");
+        for mode in [0, COVERAGE] {
+            INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], &suite].concat());
+            assert_ne!(execute(bytes.len(), suite.len(), mode), usize::MAX);
+            assert!(OUTPUT
+                .with_borrow(|out| out.starts_with("Error: Ambiguous watt.tests.v1 in target")));
+        }
+    }
+    let engine = interpreter();
+    for source in [
+        "(module)",
+        program,
+        r#"(module (func (export "test_f") (param i32) (result i32) local.get 0))"#,
+        r#"(module (func (export "test_f") (result i64) i64.const 1))"#,
+        r#"(module (memory (export "test_mem") 1))"#,
+        r#"(module (import "other" "f" (func)) (func (export "test_f") (result i32) i32.const 1))"#,
+    ] {
+        let module = Module::new(&engine, &with_section(source, b"\xff")).unwrap();
+        let err = policy(&module, PolicyRole::Suite)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("expected a test suite interface"), "{err}");
+    }
+    for data in [
+        &b"[{},{},{},0]"[..],
+        br#"{"effects":{},"traps":{},"samples":{},"minimum":null}"#,
+        br#"{"effects":{},"traps":{"test_f":"unreachable"},"samples":{},"minimum":0}"#,
+    ] {
+        let module = Module::new(&engine, &with_section(tests, data)).unwrap();
+        assert!(policy(&module, PolicyRole::CompilerTarget).is_err());
+    }
 }
 
 #[test]

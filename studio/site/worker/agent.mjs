@@ -168,7 +168,7 @@ function checkDraft(modules, inputs, path, source, original, external) {
   let probes;
   const measure = () => (probes ??= cover(modules, null, draft, path));
   for (const test of checks) {
-    const log = invoke(modules.runtime, binary, test, "", undefined, measure);
+    const log = invoke(modules.runtime, binary, test, "", undefined, measure, independent ? binary : undefined);
     requireInput(/^PASS /.test(log) && !/^FAIL /m.test(log), "Draft rejected by tests. " + log.slice(0, 400));
     results.push(log);
   }

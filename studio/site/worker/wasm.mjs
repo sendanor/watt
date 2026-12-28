@@ -188,7 +188,7 @@ export function evaluate(modules, operation, source) {
   }
 }
 
-export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure) {
+export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure, compilerTarget) {
   const vm = runtimeExports(runtime);
   // The trusted shell already parsed the arguments. WASI words cannot
   // contain NUL. Keep an explicit empty export distinct from no export.
@@ -202,10 +202,14 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main",
   bytes.set(suite, binary.length);
   bytes.set(input, binary.length + suite.length);
   // Match execute in studio/runtime. Text calls retain their original format.
-  const length = vm.execute(binary.length, suite.length, probes !== undefined ? 1 : argv ? 2 : 0);
+  const mode = probes !== undefined ? 1 : argv ? 2 : 0;
+  // Only an exact, private target object can carry a compiler minimum.
+  // Saved bytes have lost their origin even if every byte is identical.
+  const origin = suite.length && binary === compilerTarget ? 4 : 0;
+  const length = vm.execute(binary.length, suite.length, mode | origin);
   if (length === -1) {
     if (!measure) return "Error: required coverage unavailable: provide source";
-    return invoke(runtime, binary, suite, call, measure());
+    return invoke(runtime, binary, suite, call, measure(), undefined, compilerTarget);
   }
   return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
 }
