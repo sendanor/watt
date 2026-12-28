@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use C0, the latest fixed point and WABT on the very same WAT files.
+# TODO WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
 set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
