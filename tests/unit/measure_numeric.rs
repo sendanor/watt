@@ -40,6 +40,13 @@ fn packed_values_reject_wrong_shapes_and_host_references() -> Result<()> {
     assert_eq!(values, [Value::I32(1)]);
     assert!(abi::validate_values(&[I32], &[]).is_err());
     assert!(abi::parse_values(&[I32], &[]).is_err());
+    assert_eq!(abi::tuple_end(usize::MAX - 16, &V128)?, usize::MAX);
+    assert_eq!(
+        abi::tuple_end(usize::MAX - 15, &V128)
+            .unwrap_err()
+            .to_string(),
+        "measurement tuple size overflow"
+    );
     assert!(abi::packed_size(&[V128], usize::MAX, usize::MAX).is_err());
     assert!(abi::packed_size(&[V128], 2, 31).is_err());
     assert_eq!(abi::packed_size(&[V128], 2, 32)?, 32);

@@ -137,15 +137,19 @@ impl Signature {
     }
 }
 
+// Keep the checked offset arithmetic independent of slice length. Its
+// upper boundary can be exercised without allocating an enormous signature.
+pub(super) fn tuple_end(offset: usize, ty: &NumericType) -> Result<usize> {
+    offset
+        .checked_add(ty.width())
+        .ok_or_else(|| anyhow::anyhow!("measurement tuple size overflow"))
+}
+
 // Derive the packed tuple length from the signature, including zero and
 // multiple values. Never cap arity independently of the actual work grant.
 // A driver passes its own memory allowance before reserving an input series.
 pub(crate) fn packed_size(types: &[NumericType], tuples: usize, budget: usize) -> Result<usize> {
-    let width = types.iter().try_fold(0usize, |width, ty| {
-        width
-            .checked_add(ty.width())
-            .ok_or_else(|| anyhow::anyhow!("measurement tuple size overflow"))
-    })?;
+    let width = types.iter().try_fold(0usize, tuple_end)?;
     let size = width
         .checked_mul(tuples)
         .ok_or_else(|| anyhow::anyhow!("measurement series size overflow"))?;
