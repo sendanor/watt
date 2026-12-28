@@ -93,7 +93,8 @@ These selected cases isolate gaps. They do not measure general conformance.
 The native validator disables SIMD and reference types at this revision.
 The linker discards custom sections. The local program limiter accepts 128
 pages and denies 129 and 160. Its 8 MiB limit differs from the Studio tool
-limit and the native 16 MiB default. A one-page memory64 probe demonstrates
+limit and the native 16 MiB default at `960459f`. The current native
+host [makes the two size limits optional](resource-boundaries.md). A one-page memory64 probe demonstrates
 address width only. The atomic probe uses one thread.
 
 ## Measurement arguments and reports
@@ -117,7 +118,7 @@ measurement commands and v1 reports keep their current behavior. Check the
 ## Stable SIMD implementation
 
 Revision `afc29ac` supports standard `v128` and the fixed-width `0xfd` instruction set.
-At that revision C0 used the WebAssembly 2.0 feature set minus reference types.
+At the SIMD milestone C0 validated with the WebAssembly 2.0 feature set minus reference types.
 The self-hosted compiler uses the same vector type in flat and folded WAT.
 WATT Studio explicitly disables relaxed instructions when enabling SIMD in
 the interpreter. The test cache excludes modules that use vectors. Profile
@@ -130,6 +131,27 @@ The same 36 probes gave 14 successful builds each for C0, C1 and C3,
 Studio interpreter. Only `simd` and `simd_csv` changed from rejected to accepted.
 The profile limits and the other 34 outcomes were unchanged. This is a
 local result. It does not describe the deployed service.
+
+## Direct and indirect tail calls
+
+The shared profile adds `return_call` and `return_call_indirect`. C0 enables
+the tail-call feature in its binary validator. The guest checks argument
+and result types before it emits either instruction. A caller can use an
+existing table, with the same permissions and runtime checks as an ordinary
+indirect call. The test cache retains its narrower feature set.
+
+After a fresh bootstrap, run the focused check with Node 24 and WABT
+with `--enable-tail-call` support.
+
+```sh
+WATT="$PWD/target/debug/watt" node scripts/check-tail-calls.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+The check executes both 20,000-step loops, verifies the caller's test labels
+and checks that rejected input leaves the last good binary intact. The CLI
+tests cover traps, fuel and effects. The Studio test samples the ordinary
+caller across both loops. See [trace events](../bootstrap/measure.md) for
+the difference between a transfer and a suspended call.
 
 ## SIMD acceptance procedure
 
@@ -198,7 +220,10 @@ WATT="${WATT:?}" node scripts/check-references.mjs target/bootstrap/c1.wasm targ
 ```
 
 Compare module imports and exports, table contents, indirect calls and
-traps in V8. Check an opaque object by identity across two tables. Require
+traps in V8. The [tail transfer](../tests/references/transfer.wat) selects
+table 1 by index and by name. Its active element offset uses an extended
+constant expression. The callee returns one SIMD lane as a scalar.
+Check an opaque object by identity across two tables. Require
 the pure host to reject imports. Every [invalid input](../tests/references/invalid.txt)
 must leave the previous output intact. With reference types disabled, the
 legacy [bulk table example](../examples/compat/segments.wat) must still

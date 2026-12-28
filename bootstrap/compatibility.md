@@ -41,7 +41,7 @@ lowers to an ordinary Wasm conditional trap by default. With the setting off,
 eligible dynamic checks emit no instructions and remain subject to type
 validation.
 
-The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0. Use explicit function signatures. The following forms work in both compilers.
+The [C0 validator](seed.md#c0-profile) enables direct and indirect tail calls and [extended constant expressions](#extended-constant-expressions) alongside WebAssembly 2.0. Use explicit function signatures. The following forms work in both compilers.
 
 | Area | Supported input |
 | --- | --- |
@@ -49,15 +49,18 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0. Use explicit fun
 | [Functions](../examples/compat/multivalue.wat) | Numeric types `i32`, `i64`, `f32` and `f64`. Named or numeric type uses and inline signatures. Grouped or repeated parameters, results and locals. Declare each named parameter or local separately. Forward calls and multiple results. |
 | [Bindings](../examples/compat/native.wat) | Standalone or inline native imports of functions, globals, memory and tables. Put imports before definitions. Inline and separate exports, aliases and re-exports. One optional start function with no arguments or results. Local imports bind functions or check signatures. |
 | [Control](../examples/compat/control.wat) | Flat and folded `block`, `loop` and `if` with parameters, results and type uses. Named and numeric labels, `br`, `br_if`, `br_table`, `return`, `unreachable`, `nop`, `drop` and untyped `select`. For references, annotate the result, as in `select (result funcref)`. Loop branches take inputs. Block and function branches take results. Unreachable code follows Wasm stack polymorphism rules. |
+| [Tail calls](../tests/tail-calls.watt.txt) | Use `return_call` with a function identifier or index and `return_call_indirect` with the same table and signature operands as `call_indirect`. Both accept flat and folded WAT. The callee must supply the caller's full result sequence in order, even in unreachable code. The transfer discards the current frame. |
 | [Numbers](../examples/compat/floats.wat) | Scalar arithmetic, comparisons, conversions, reinterpretation, sign extension and saturating truncation. Decimal and hexadecimal literals, separators, exponents, infinities and NaNs with optional payload. The guest rounds to nearest with ties to even. Limit floating literals to 768 mantissa digits and exponent magnitudes to 4096. |
 | [Fixed-width SIMD](../tests/simd.watt.txt) | Standard `v128` parameters, results, locals, globals and block types. Use the same flat or folded instructions as WAT. All six constant shapes, lane indices, shuffles, memory operations and vector arithmetic use standard immediates. |
-| State | Mutable and immutable globals accept a constant or an immutable imported global of the same type. One optional memory32 and up to 100 `funcref` or `externref` tables, each with a minimum and optional maximum. Execution has separate [host limits](seed.md#c0-profile). Active segments accept an `i32` constant or immutable imported `i32` global as the offset. |
+| [State](../tests/extended-const.wat.txt) | Mutable and immutable numeric, vector or reference globals. Initialize with a constant or an immutable imported global of the same type. Integer initializers also accept extended constant expressions. One optional memory32 and up to 100 `funcref` or `externref` tables, each with a minimum and optional maximum. Execution has separate [host limits](seed.md#c0-profile). Active data and element segments accept an `i32` constant expression as the offset. |
 | [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. |
 | [Table](../examples/compat/segments.wat) | Active, passive and declarative segments with function indices or reference expressions. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls use a `funcref` table with a type use or inline signature. See the [reference candidate](#reference-types-and-tables). |
 | [Tests](../examples/compat/report.watt) | Place tests after the function's inline exports, type use, parameters and results, before the first instruction. Local declarations may precede or follow a test. Use numeric arguments with one numeric result or an [expected trap](../examples/contracts/numbers.watt). The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
 | [Standalone tests](../examples/agent/checks.watt) | Declare an `interface` with named functions followed by one named `test-suite` targeting it. Use `(test $add (args 2 3) (expect 5))`. Every declared function must match a target export, including functions without cases. Both test and benchmark interfaces require numeric parameters and results even for unused members. |
 
 Use a scalar wrapper to pass test inputs and observe vector results. Standalone test and benchmark interfaces accept scalar types only, even for an unused member. A vector-valued program export can be called by another Wasm module. The command line cannot supply a vector argument. Scalar programs remain usable on hosts without SIMD. A module that uses vectors requires host support.
+
+The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and C3 on recursion, multiple results and malformed calls. An out-of-bounds, uninitialized or incompatible table entry traps at runtime. The usual fuel limits apply. Typed function references and `return_call_ref` remain outside this profile.
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
@@ -70,6 +73,20 @@ The WATT-060 candidate adds nullable `funcref` and `externref` to ordinary WAT s
 The [dispatch example](../tests/references/dispatch.wat) selects a table by name or number. Omitting the index selects table zero. `table.copy` takes the destination before the source and requires matching element types. In C0, `table.get` and `table.size` require `table.read` in a declared effect bound. `table.set`, `table.grow` and `table.fill` require `table.write`. Indirect calls still account for every possible callee. A declared effect grants no host access.
 
 Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables) to compare the candidate compilers with WABT. The [native engine test](../tests/unit/cache.rs) and independent V8 check pass an opaque object through two tables and a global. Only the test embeddings supply objects. Keep command inputs and test interfaces scalar.
+
+### Extended constant expressions
+
+Use `add`, `sub` and `mul` on `i32` or `i64` operands of one width. The expression must leave exactly one result of the declared type. Arithmetic wraps at that width. The host evaluates the emitted instructions at instantiation. Only immutable imported globals can supply values through `global.get`.
+
+```wat
+(module
+  (import "state" "base" (global $base i32))
+  (global (export "next") i32 global.get $base i32.const 1 i32.add)
+  (memory 1)
+  (data (i32.add (global.get $base) (i32.const 1)) "*"))
+```
+
+With a base of `-1` the byte goes to address zero. A base of `65535` produces an out-of-bounds offset and instantiation fails. Use an explicit `(offset ...)` for a flat instruction sequence or a single folded instruction as above. The [compatibility check](../scripts/check-extended-const.mjs) compares C0, C1 and C3 with WABT using `--enable-extended-const`, checks that ordinary literals work without that flag and verifies [rejections](../tests/extended-const-invalid.txt) without replacing the previous output.
 
 ## Combined tests
 

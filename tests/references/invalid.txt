@@ -8,6 +8,7 @@
 (module (func i32.const 1 i32.const 2 i32.const 0 select (result i64) drop))
 (module (func i32.const 1 i32.const 2 i32.const 0 select (result i32 i32) drop))
 (module (table 1 externref) (func i32.const 0 call_indirect 0))
+(module (table 1 funcref) (table 1 externref) (func i32.const 0 return_call_indirect 1))
 (module (table 1 funcref) (func i32.const 0 table.get 1 drop))
 (module (table 1 externref) (func i32.const 0 ref.null func table.set 0))
 (module (table 1 funcref) (func (drop (table.grow 0 (ref.null extern) (i32.const 1)))))

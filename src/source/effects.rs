@@ -27,12 +27,12 @@ impl Body {
         use Operator::*;
         let effects: &[&str] = match op {
             // TODO WATT-058 Track direct and indirect tail calls through effects and stack checks.
-            Call { function_index } => {
+            Call { function_index } | ReturnCall { function_index } => {
                 self.calls.push(function_index);
                 return;
             }
             // TODO WATT-061 Resolve typed reference calls and account for all reachable effects.
-            CallIndirect { .. } => {
+            CallIndirect { .. } | ReturnCallIndirect { .. } => {
                 self.indirect = true;
                 &["indirect", "table.read"]
             }
@@ -199,7 +199,7 @@ pub fn check_literal_calls(
                         literals.push(i64::from(value));
                         continue;
                     }
-                    Operator::Call { function_index } => {
+                    Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
                         if let Some((count, check)) = pre.get_mut(&function_index) {
                             if literals.len() >= *count {
                                 // The predicate runs in a separate module. Its trap offset

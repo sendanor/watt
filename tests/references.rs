@@ -11,6 +11,7 @@ fn reference_tables_work_from_text_and_binary_and_keep_scalar_boundaries() {
     let build = ["build", "entry.wat", "-o", "entry.wasm"];
     for source in [
         include_str!("references/inline.wat"),
+        include_str!("references/transfer.wat"),
         include_str!("references/extern.wat"),
         include_str!("../examples/compat/segments.wat"),
         DISPATCH,

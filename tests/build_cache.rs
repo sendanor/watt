@@ -146,6 +146,30 @@ fn build_cache_uses_the_confined_content_snapshot() {
 }
 
 #[test]
+fn build_cache_distinguishes_unset_and_explicit_memory_grants() {
+    let p = Project::new("build-cache-memory-grant");
+    let store = Project::new("build-cache-memory-grant-storage");
+    fixture(&p);
+    let cli = || {
+        let mut cmd = build(&p, &store.0, "out.wasm");
+        cmd.env_remove("WATT_MEMORY_BYTES")
+            .env_remove("WATT_TABLE_ELEMENTS");
+        cmd
+    };
+    expect(cli().output().unwrap(), 0, "build cache: miss");
+    let original = p.read("out.wasm");
+    let denied = expect(
+        cli().env("WATT_MEMORY_BYTES", "1").output().unwrap(),
+        2,
+        "memory",
+    );
+    assert!(!denied.contains("build cache: hit"));
+    assert_eq!(p.read("out.wasm"), original);
+    expect(cli().output().unwrap(), 0, "build cache: hit");
+    assert_eq!(p.read("out.wasm"), original);
+}
+
+#[test]
 fn typed_leaf_keeps_the_entry_bindings_and_tests_on_cache_hits() {
     let p = Project::new("typed-leaf");
     let store = Project::new("typed-leaf-cache");

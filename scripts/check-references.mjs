@@ -23,6 +23,7 @@ if (args.length === 2) {
     "Supply C1 and C3 or one explicit check mode")
 }
 const stages = ["WABT", ...(native ? ["C0"] : []), ...guests.keys()]
+const features = ["--enable-tail-call", "--enable-extended-const"]
 const env = { ...defaultHostEnv }
 delete env.WATT_BUILD_CACHE_DIR
 delete env.WATT_TEST_CACHE_DIR
@@ -51,7 +52,7 @@ function build(stage, file, rejected = false) {
   // good output in place when checking failed builds for accidental writes.
   if (!rejected) rmSync(join(dir, "result.wasm"), { force: true })
   if (stage === "WABT") {
-    run("wat2wasm", args, rejected ? 1 : 0)
+    run("wat2wasm", [...features, ...args], rejected ? 1 : 0)
   } else if (stage === "C0") {
     run(cli, ["build", ...args], rejected ? 2 : 0)
   } else {
@@ -112,6 +113,8 @@ function exercise(name, module) {
     assert.equal(state.values.get(0), state.object)
     assert.equal(state.dispatch.get(0)(null), 1)
     assert.equal(state.dispatch.get(0)(state.object), 0)
+  } else if (name === "transfer") {
+    assert.throws(api.empty, WebAssembly.RuntimeError)
   } else if (name === "segments") {
     assert.equal(api.dispatch.get(2)(), 42)
     assert.throws(api.main, WebAssembly.RuntimeError)
@@ -119,7 +122,7 @@ function exercise(name, module) {
 }
 
 try {
-  for (const name of ["dispatch", "extern", "imports", "inline", "segments"]) {
+  for (const name of ["dispatch", "extern", "imports", "inline", "transfer", "segments"]) {
     const file = name + ".wat"
     const base = name === "segments" ? resolve(files, "../../examples/compat") : files
     write(file, readFileSync(join(base, file)))
@@ -133,8 +136,8 @@ try {
       }
       if (stage === "WABT") expected = signature
       assert.deepEqual(signature, expected, stage + " " + file)
-      run("wasm-validate", ["result.wasm"], 0)
-      run("wasm-validate", ["--disable-reference-types", "result.wasm"], name === "segments" ? 0 : 1)
+      run("wasm-validate", [...features, "result.wasm"], 0)
+      run("wasm-validate", [...features, "--disable-reference-types", "result.wasm"], name === "segments" ? 0 : 1)
       exercise(name, module)
       if (native) {
         const out = run(cli, ["run", "result.wasm"], name === "imports" ? 2 : 0)
@@ -149,7 +152,7 @@ try {
       assert.deepEqual(build(stage, "invalid.wat", true), saved, stage + " " + source)
     }
   }
-  console.log("PASS", stages.join("/"), "references, four modules, scalar control and", invalid.length, "rejections")
+  console.log("PASS", stages.join("/"), "references, five modules, scalar control and", invalid.length, "rejections")
 } finally {
   remove()
 }

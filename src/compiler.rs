@@ -37,8 +37,10 @@ impl std::error::Error for ValidationError {}
 // Keep the feature set aligned with the self-hosted compiler and Studio.
 pub fn validate(bytes: &[u8]) -> Result<()> {
     // WASM2 includes fixed-width SIMD and nullable function and external
-    // references. Typed calls and the GC proposal remain separate features.
-    let profile = WasmFeatures::WASM2;
+    // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
+    // Extended constants add integer add/sub/mul. Reading a defined global
+    // would require GC, which remains outside this profile.
+    let profile = WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST;
     Validator::new_with_features(profile)
         .validate_all(bytes)
         .map_err(ValidationError)
