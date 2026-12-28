@@ -1308,27 +1308,30 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         (2, [target, request @ ..]) => {
             let suite = disk.get(path)?;
             let target = disk.get(crate::module_name(target.as_ref())?)?;
-            let minimum = super::metadata(target)?.minimum;
             let snapshot;
-            let copy = match request {
-                [] => None,
-                [copy] if temporary => Some(disk.get(crate::module_name(copy.as_ref())?)?),
+            // Only source requests carry an instrumented copy or its
+            // compilation request. A bare pair has no such provenance.
+            let (minimum, copy) = match request {
+                [] => return Ok(u32::from(!super::test(suite, target)?)),
+                [copy] if temporary => (
+                    super::policy::compiled_minimum(target)?,
+                    disk.get(crate::module_name(copy.as_ref())?)?,
+                ),
                 [compiler, verb, _, option, out]
                     if verb == "cover" && option == "-o" && compiler != out =>
                 {
+                    let minimum = super::policy::compiled_minimum(target)?;
                     if minimum.is_none() && super::metadata(suite)?.minimum.is_none() {
                         return Ok(u32::from(!super::test(suite, target)?));
                     }
                     crate::module_name(compiler.as_ref())?;
                     snapshot = compile_private(disk, request)?;
-                    Some(snapshot.get(crate::module_name(out.as_ref())?)?)
+                    (minimum, snapshot.get(crate::module_name(out.as_ref())?)?)
                 }
                 _ => bail!("invalid loader request"),
             };
-            let probes = copy
-                .map(|bytes| crate::source::coverage::Instrumented::guest(target, bytes))
-                .transpose()?;
-            let run = super::measure(suite, target, probes.as_ref(), minimum, &[])?;
+            let probes = crate::source::coverage::Instrumented::guest(target, copy)?;
+            let run = super::measure(suite, target, Some(&probes), minimum, &[])?;
             Ok(u32::from(!run.passed))
         }
         _ => bail!("invalid loader request"),

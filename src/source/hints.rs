@@ -1,36 +1,21 @@
 //! Keep source targets through the WAT parser's folded-instruction expansion.
 use super::{
-    blank,
+    blank, custom,
     expand::{Expansion, Located},
-    Form, Token, TokenKind,
+    Form, Token,
 };
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 use wast::core::{BranchHint, FuncKind, ModuleField, ModuleKind};
 
 const HINT: &str = "@metadata.code.branch_hint";
 
-// Only the known section is supported here. Other @custom payloads still
-// need the separate opaque-section placement and provenance rules.
-pub(super) fn annotation(
-    token: Token,
-    source: &str,
-    depth: usize,
-    next: Option<Token>,
-) -> Result<&'static str> {
+pub(super) fn annotation(token: Token, source: &str, depth: usize) -> Result<&'static str> {
     let at = token.offset;
     if source[..at].ends_with('(') {
         match token.annotation(source)?.as_ref() {
             "metadata.code.branch_hint" => return Ok(HINT),
-            "custom"
-                if depth == 2
-                    && next.is_some_and(|t| {
-                        t.kind == TokenKind::String
-                            && t.string(source).as_ref() == &HINT.as_bytes()[1..]
-                    }) =>
-            {
-                return Ok("@custom")
-            }
+            "custom" if depth == 2 => return Ok("@custom"),
             _ => {}
         }
     }
@@ -39,6 +24,7 @@ pub(super) fn annotation(
 
 #[derive(Default)]
 pub(super) struct Annotations {
+    pub(super) customs: Vec<custom::Declaration>,
     first: Option<usize>,
     raw: bool,
     // Source byte of the target opcode -> (annotation byte, payload).
@@ -80,17 +66,17 @@ impl Annotations {
             };
             match form.head() {
                 "@custom" => {
-                    ensure!(self.first.is_none(), invalid("duplicate section"));
-                    ensure!(
-                        form.children.get(2).is_some_and(|place| {
-                            place.head() == "before"
-                                && place.children.len() == 2
-                                && place.children[1].text == "code"
-                        }),
-                        invalid("expected (before code)")
-                    );
-                    self.first = Some(at);
-                    self.raw = true;
+                    let section = custom::Declaration::parse(form, origin).with_context(|| {
+                        let byte = origin.map_or(at, |e| e.original(at));
+                        Located(at, format!("invalid custom section at byte {byte}"))
+                    })?;
+                    if section.name == crate::compiler::hints::NAME {
+                        ensure!(self.first.is_none(), invalid("duplicate section"));
+                        self.first = Some(at);
+                        self.raw = true;
+                    }
+                    self.customs.push(section);
+                    blank(&mut wat[at..at + form.text.len()]);
                 }
                 HINT => {
                     ensure!(!self.raw, invalid("duplicate section"));

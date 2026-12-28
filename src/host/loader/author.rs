@@ -187,7 +187,7 @@ fn check(
         tests.push(compile(&disk, "test", path)?);
     }
     let target = compile(&disk, if independent { "target" } else { "build" }, path)?;
-    let policy = metadata(&target)?.minimum;
+    let policy = crate::host::policy::compiled_minimum(&target)?;
     let mut probes = None;
     for test in tests {
         if probes.is_none() && policy.or(metadata(&test)?.minimum).is_some() {

@@ -158,6 +158,7 @@ struct Linker<'a> {
     functions: enc::FunctionSection,
     code: enc::CodeSection,
     hints: hints::Section,
+    customs: Vec<source::custom::Declaration>,
     native_count: u32,
     tests: Vec<Case>,
 }
@@ -1298,6 +1299,7 @@ impl Linker<'_> {
                 )
             })
             .collect();
+        self.customs.extend(source.customs);
         let encoded = self.encode(&source.wasm, &source.imports, &mut map, entry);
         let bytes = if let Some(at) = source.hint_site {
             encoded.with_context(|| {
@@ -1488,14 +1490,16 @@ impl Linker<'_> {
         if let Some(count) = count {
             module.section(&count);
         }
-        self.hints.emit(&mut module);
+        if !source::custom::declares_hints(&self.customs) {
+            self.hints.emit(&mut module);
+        }
         if !self.code.is_empty() {
             module.section(&self.code);
         }
         if !data.is_empty() {
             module.section(&data);
         }
-        Ok(module.finish())
+        source::custom::insert(module.finish(), &mut self.customs, Some(&self.hints))
     }
 }
 

@@ -681,7 +681,7 @@ fn unsupported_tokens_and_test_operands_are_diagnosed() {
     for (source,reason) in [
         (r#"(module (func (export "f") (param f32) (result i32) (test (args nan:0x800000) (expect 0)) i32.const 0))"#, "invalid argument"),
         (")","unexpected closing parenthesis"),
-        ("(module (@custom \"x\"))","unsupported annotation"),
+        ("(module (@unsupported \"x\"))","unsupported annotation"),
         ("(module (func (export \"f\") (param i32) (result f32) (test (args 1) (expect bad)) f32.const 0))","invalid expectation"),
         ("(module (func (export \"f\") (param i32) (result i32) (test (args 0x100000000) (expect 0)) i32.const 0))","invalid argument"),
     ] {

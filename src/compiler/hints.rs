@@ -79,10 +79,7 @@ impl Section {
         Ok(())
     }
 
-    pub(crate) fn emit(&self, module: &mut Module) {
-        if !self.present {
-            return;
-        }
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         let mut data = vec![];
         self.rows.len().encode(&mut data);
         for (index, row) in &self.rows {
@@ -93,9 +90,16 @@ impl Section {
                 data.extend([1, *value]);
             }
         }
+        data
+    }
+
+    pub(crate) fn emit(&self, module: &mut Module) {
+        if !self.present {
+            return;
+        }
         module.section(&CustomSection {
             name: NAME.into(),
-            data: data.into(),
+            data: self.bytes().into(),
         });
     }
 }

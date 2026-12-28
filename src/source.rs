@@ -7,6 +7,7 @@ use wast::lexer::{Lexer, Token, TokenKind};
 
 pub mod contract;
 pub mod coverage;
+pub(crate) mod custom;
 pub mod effects;
 pub mod expand;
 mod hints;
@@ -46,6 +47,7 @@ pub struct TypeImport {
 }
 
 pub struct Source {
+    pub(crate) customs: Vec<custom::Declaration>,
     pub hint_site: Option<usize>,
     pub benchmarks: Vec<(u32, Span, crate::measure::Case)>,
     pub rules: BTreeMap<u32, contract::Rule>,
@@ -209,7 +211,7 @@ impl fmt::Display for Unclosed {
 impl<'a> Form<'a> {
     fn parse<const FULL: bool>(
         source: &'a str,
-        tokens: &mut (impl Iterator<Item = Token> + Clone),
+        tokens: &mut impl Iterator<Item = Token>,
         first: Token,
         depth: usize,
     ) -> Result<Self> {
@@ -232,9 +234,7 @@ impl<'a> Form<'a> {
                 }
             },
             TokenKind::RParen => bail!("unexpected closing parenthesis at byte {start}"),
-            TokenKind::Annotation => {
-                hints::annotation(first, source, depth, tokens.clone().next())?
-            }
+            TokenKind::Annotation => hints::annotation(first, source, depth)?,
             _ => first.src(source),
         };
         Ok(Self {
@@ -867,8 +867,9 @@ fn parse_module(
             _ => {}
         }
     }
-    let hints =
+    let mut hints =
         hints::Annotations::collect(module, &mut wat, origin.map(|(_, expansion)| expansion))?;
+    let mut customs = std::mem::take(&mut hints.customs);
     let mut normalized = false;
     for field in &module.children {
         if field.head() == "func"
@@ -895,14 +896,28 @@ fn parse_module(
     if !assertion_sites.is_empty() {
         check_assertion_sites(&wat, &assertion_sites).map_err(|error| wat_error(error, true))?;
     }
-    let hint_site = hints.site();
+    let mut hint_site = hints.site();
     let wasm = encode(&wat, hints).map_err(|error| {
         wat_error(
             error,
-            normalized || !imports.is_empty() || hint_site.is_some(),
+            normalized || !imports.is_empty() || hint_site.is_some() || !customs.is_empty(),
         )
     })?;
+    let wasm = if let Some(binary) = module.children.iter().find(|f| f.text == "binary") {
+        ensure!(
+            customs.is_empty(),
+            "a binary module cannot declare text custom sections"
+        );
+        customs = custom::binary(&wasm, binary.start)?;
+        if custom::declares_hints(&customs) {
+            hint_site = Some(binary.start);
+        }
+        wasm
+    } else {
+        custom::insert(wasm, &mut customs, None)?
+    };
     Ok(Source {
+        customs,
         hint_site,
         benchmarks,
         rules,

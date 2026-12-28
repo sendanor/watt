@@ -1,15 +1,16 @@
 # WATT-059 and WATT-069 metadata checks
 
 The [native CLI tests](branch_hints.rs) cover source linking, fold order,
-padded lengths and rejection before output. Two private-copy tests inspect
+padded lengths and rejection before output. The [custom section tests](custom_sections.rs)
+check payloads, ordering and policy-name collisions. Two private-copy tests inspect
 the rewritten hint payloads after inserting coverage and profile counters.
 
 ```sh
-cargo test --locked --test branch_hints
+cargo test --locked --test branch_hints --test custom_sections
 cargo test --locked --bin watt branch_hints_follow
 ```
 
-The opt-in suite also specifies pending guest and opaque-section behavior.
+The opt-in suite also specifies pending guest and unknown-annotation behavior.
 It needs Node.js 24 and WABT
 1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
 fixtures alone. The second runs them and checks C0, C1 and C3 from a matching
@@ -53,8 +54,9 @@ must fail the checker.
 
 The baseline was `390fb86c7f1395d2ab7776cddd5a609cf9648075f2db8e66d6344da77621bc2c`.
 The [source adapter](../src/source/hints.rs) and [binary remapper](../src/compiler/hints.rs)
-cover native hints. Remaining work includes the shared syntax and opaque
-section behavior below.
+cover native hints. The [custom section adapter](../src/source/custom.rs)
+retains declarations in the native ordinary WAT path. Guest syntax, guest
+rewrites and unknown annotations need separate support.
 
 * [Source parsing](../src/source.rs#L235) rejects other annotations. Check the
   [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
@@ -89,7 +91,9 @@ section behavior below.
   and retains original report positions. [Guest measurement](../bootstrap/measure.watt#L707)
   still needs remapping for each private copy after counter or trace
   insertion, accounting for the new trace import.
-* [Native tests](../src/host.rs#L173) and [Studio](../studio/runtime/src/lib.rs#L103)
-  currently read `watt.tests.v1` by name. How to distinguish user bytes from
-  internal records is an open integration decision. These fixtures leave
-  internal readers and their naming policy unchanged.
+* [Native tests](../src/host/policy.rs) distinguish source policy, disposable
+  targets, saved targets and saved suites. A saved target carrying
+  `watt.tests.v1` is ambiguous. A saved suite needs the suite ABI and a
+  unique valid record that refers to its own imports and tests. The
+  [Studio host](../studio/runtime/src/lib.rs) needs its own review when
+  implementing the guest profile.

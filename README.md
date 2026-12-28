@@ -46,6 +46,8 @@ Use [extended constant expressions](bootstrap/compatibility.md#extended-constant
 
 Use `return_call` for direct tail recursion and `return_call_indirect` for dispatch through a function table. The [tail-call example](tests/tail-calls.watt.txt) runs both forms for 20,000 steps. Try `target/debug/watt test tests/tail-calls.watt.txt`.
 
+The [native C0 compiler](bootstrap/seed.md#c0-profile) preserves explicit custom sections in ordinary WAT and remaps [branch hints](tests/branch-hints.md) when linking. These annotations are pending in the guest compiler.
+
 ## Use the CLI written in WATT
 
 [**WATTLE**](bootstrap/mvp2.md) stands for **WATT Light Environment**. It’s the WebAssembly development environment where you can edit, build and test WATT programs, including the compiler itself. Run it locally or open [WATT Studio](https://studio.wattlang.site/) for a browser terminal and editor.

@@ -64,7 +64,7 @@ The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64, components and annotations fall outside this profile.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64, components and annotations fall outside this shared profile. The [native C0 profile](seed.md#c0-profile) separately supports branch hints and explicit custom sections in ordinary WAT.
 
 ### Reference types and tables
 
@@ -106,7 +106,9 @@ Use `test entry.watt --coverage` in the shell. Add `--suite checks.watt` to incl
 
 A standalone line comment such as `;; @coverage lines >= 90%` requests measurement automatically. Write one per file, with an integer from 0 to 100. Even 0 requires a measurement. The strictest minimum across the entry, external suite and implementation wins. The compiler also validates directives in source dependencies. A dependency's minimum applies when you test it as an entry. Both runners compare `covered * 100 >= minimum * total` without rounding. See the [clamp example](contracts.md#enforce-line-coverage-offline).
 
-The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, a suite with only a line requirement uses `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Saved suites must declare each trap, effect binding and generated sample once. Trap entries must name existing test functions and supported traps. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds contain neither test metadata nor probes.
+The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, a suite with only a line requirement uses `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Saved suites must declare each trap, effect binding and generated sample once. Trap entries must name existing test functions and supported traps. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds add neither test metadata nor probes.
+
+In C0, an explicit `@custom "watt.tests.v1"` in an implementation remains user data. Normal execution ignores it. Source tests use the source coverage directive. For a saved target, the native test command cannot tell a user section from a disposable coverage policy and requires the source instead. To consume a saved suite's policy, the command checks that the supplied suite exports only `test_` functions of type `() -> i32`, imports only functions from `target` and contains one well-formed policy referring to those bindings. A collision stops the affected test operation before any report is written.
 
 The WATT compiler's `cover` command adds a mutable i32 flag for each executable entry line. Folded instructions keep their original lines. For example, a `record.get` counts only after its address operand completes. A return inside that operand skips the load. Generic specializations share the lines of their template. Imported libraries need their own test runs. A line with several operations counts once. Comments, tests and bare block, loop, else and end markers do not add probes.
 

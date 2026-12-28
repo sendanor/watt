@@ -50,6 +50,49 @@ fn branch_hints_follow_widened_calls_and_folded_conditions() {
         1,
     );
     assert_eq!(build(&raw), bytes);
+    // Both imports link the same library. Keep its explicit records once,
+    // around a single remapped branch section at its requested boundary.
+    let mixed = raw
+        .replace("(before code)", "(before first)")
+        .replacen(
+            "(module",
+            r#"(module (@custom "edge" (before first) "a")"#,
+            1,
+        )
+        .replacen(
+            "(func (export",
+            r#"(@custom "edge" (before first) "b")
+              (import-source "lib.wat" "classify" (func $second (param i32) (result i32)))
+              (func (export"#,
+            1,
+        )
+        .replace(r#""\01\01\01\05"#, r#""\01\02\01\05"#);
+    p.put(
+        "lib.wat",
+        &library.replacen(
+            "(module",
+            r#"(module (@custom "lib" (after export) "\fe")"#,
+            1,
+        ),
+    );
+    let linked = build(&mixed);
+    let custom = Parser::new(0)
+        .parse_all(&linked)
+        .filter_map(|item| match item.unwrap() {
+            Payload::CustomSection(c) => Some((c.name(), c.data())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        custom,
+        vec![
+            ("edge", &b"a"[..]),
+            ("metadata.code.branch_hint", hints.unwrap()),
+            ("edge", &b"b"[..]),
+            ("lib", &b"\xfe"[..])
+        ]
+    );
+    assert_eq!(p.cli(&["run", "main.wasm"], 0), "42\n");
     p.put(
         "lib.wat",
         &library
