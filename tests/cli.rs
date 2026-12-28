@@ -1160,6 +1160,16 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
             Some("42\n"),
         ),
         (
+            "extended constants",
+            include_str!("extended-const-closed.wat.txt"),
+            Some("42\n"),
+        ),
+        (
+            "imported constants",
+            include_str!("extended-const.wat.txt"),
+            None,
+        ),
+        (
             "text",
             include_str!("../examples/compat/text.wat"),
             Some("164\n"),
@@ -1178,7 +1188,10 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
         }
     }
     p.put("keep.wasm", "original");
-    for invalid in include_str!("compat-invalid.txt").lines() {
+    for invalid in include_str!("compat-invalid.txt")
+        .lines()
+        .chain(include_str!("extended-const-invalid.txt").lines())
+    {
         p.put("input.wat", invalid);
         p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
         assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");

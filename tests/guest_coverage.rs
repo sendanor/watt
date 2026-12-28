@@ -719,6 +719,8 @@ fn compiler_source_lines() -> Result<()> {
         include_str!("tail-calls.watt.txt"),
         include_str!("../examples/compat/native.wat"),
         include_str!("../examples/compat/segments.wat"),
+        include_str!("extended-const.wat.txt"),
+        include_str!("extended-const-closed.wat.txt"),
         include_str!("../examples/compat/text.wat"),
         r#"(module (memory $m 1) (data $d "*") (func i32.const 0 i32.const 0 i32.const 1 memory.init $m $d memory.size $m drop))"#,
         r#"(module (memory 1) (data (i32.const 0) "\u{1_f355}"))"#,
@@ -772,7 +774,10 @@ fn compiler_source_lines() -> Result<()> {
     ] {
         run(text, &build, 2, Host::Normal)?;
     }
-    for wat in include_str!("compat-invalid.txt").lines() {
+    for wat in include_str!("compat-invalid.txt")
+        .lines()
+        .chain(include_str!("extended-const-invalid.txt").lines())
+    {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
     }
     for src in [
