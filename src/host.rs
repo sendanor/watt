@@ -67,25 +67,26 @@ pub(crate) fn limits() -> Result<StoreLimits> {
 // Wasmtime checks declared minima at instantiation and each subsequent
 // grow against the same limiter, including memories without an export.
 pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
-    let bytes = allowance("WATT_MEMORY_BYTES", 16 * 1024 * 1024)?;
-    ensure!(
-        bytes <= 1u64 << 32,
-        "WATT_MEMORY_BYTES exceeds the Wasm32 address space"
-    );
-    let elements = allowance("WATT_TABLE_ELEMENTS", 10_000)?;
-    Ok(StoreLimitsBuilder::new()
-        .memory_size(
+    // Unset grants impose no additional cap. Wasmtime's validated module,
+    // implementation and host address space still bound the actual resources.
+    let mut limits = StoreLimitsBuilder::new();
+    if let Some(bytes) = optional_allowance("WATT_MEMORY_BYTES")? {
+        ensure!(
+            bytes <= 1u64 << 32,
+            "WATT_MEMORY_BYTES exceeds the Wasm32 address space"
+        );
+        limits = limits.memory_size(
             usize::try_from(bytes).context("WATT_MEMORY_BYTES exceeds the host address space")?,
-        )
-        .table_elements(
+        );
+    }
+    if let Some(elements) = optional_allowance("WATT_TABLE_ELEMENTS")? {
+        limits = limits.table_elements(
             u32::try_from(elements)
                 .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?,
-        )
-        .instances(instances)
-        // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
-        .memories(2)
-        .tables(2)
-        .build())
+        );
+    }
+    // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
+    Ok(limits.instances(instances).memories(2).tables(2).build())
 }
 
 pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
@@ -617,13 +618,18 @@ pub(crate) fn typed_with_compiler(
 // Host policy only. Never copy these environment variables into WASI or
 // accept overrides from a mounted project, a guest command or an MCP call.
 pub(crate) fn allowance(key: &str, default: u64) -> Result<u64> {
+    Ok(optional_allowance(key)?.unwrap_or(default))
+}
+
+fn optional_allowance(key: &str) -> Result<Option<u64>> {
     let Some(raw) = std::env::var_os(key) else {
-        return Ok(default);
+        return Ok(None);
     };
     raw.to_str()
         .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|n| *n != 0)
+        .map(Some)
         .with_context(|| format!("{key} must be a positive decimal integer"))
 }
 
