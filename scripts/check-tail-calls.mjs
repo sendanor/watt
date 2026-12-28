@@ -11,6 +11,22 @@ const cli = resolve(process.env.WATT || "target/debug/watt")
 const source = readFileSync(new URL("../tests/tail-calls.watt.txt", import.meta.url), "utf8")
 const names = ["test_direct@deep", "test_indirect@deep", "test_main@ordinary"]
 const plain = source.replace(/^ +\(test .*\n/gm, "")
+// Exercise the shared profile in one module. The element offset selects
+// the nonzero slot, and both forms of tail transfer must carry the vector.
+const combined = `(module
+  (type $op (func (param v128) (result i32)))
+  (table $dispatch 2 funcref)
+  (elem (i32.sub (i32.const 2) (i32.const 1)) func $read)
+  (func $read (type $op) (i32x4.extract_lane 1 (local.get 0)))
+  (func $relay (param v128) (result i32)
+    (return_call_indirect $dispatch (type $op) (local.get 0) (i32.const 1)))
+  (func (export "main") (result i32)
+    (return_call $relay (v128.const i32x4 -1 42 17 2))))`
+const badCombined = [
+  combined.replace("(i32.const 2)", "(i64.const 2)"),
+  combined.replace("(param v128)", "(param f32)"),
+  combined.replace("extract_lane 1", "extract_lane 4"),
+]
 const pairs = `(module
   (table 1 funcref) (elem (i32.const 0) func $pair)
   (func $pair (result i32 i64) i32.const 7 i64.const 42)
@@ -103,6 +119,16 @@ try {
     put("case.wat", text)
     run("wat2wasm", reference, 1)
   }
+  const extended = ["--enable-extended-const", ...reference]
+  put("case.wat", combined)
+  rmSync(join(dir, "ref.wasm"), { force: true })
+  run("wat2wasm", extended, 0)
+  assert.equal(load("ref.wasm").main(), 42)
+  for (const text of badCombined) {
+    assert.notEqual(text, combined)
+    put("case.wat", text)
+    run("wat2wasm", extended, 1)
+  }
 
   put("leaf.watt", leaf)
   for (const compiler of compilers) {
@@ -122,6 +148,13 @@ try {
     }
     invoke(compiler, pairs)
     checkPairs(load("out.wasm"))
+    invoke(compiler, combined)
+    const mixed = read("out.wasm")
+    assert.equal(load("out.wasm").main(), 42)
+    for (const text of badCombined) {
+      invoke(compiler, text, build, 2)
+      assert.deepEqual(read("out.wasm"), mixed, text)
+    }
     invoke(compiler, linked)
     assert.equal(load("out.wasm").main(), 42)
     invoke(compiler, typed)
@@ -129,7 +162,8 @@ try {
     const specialized = load("suite.wasm", { target: load("out.wasm") })
     assert.equal(specialized["test_forward@walk"](), 1)
   }
-  console.log("PASS direct and indirect tail calls, linking, specialization, labels and " + invalid.length + " rejections")
+  console.log("PASS direct and indirect tail calls, linking, specialization, labels, SIMD, extended constants and " +
+    (invalid.length + badCombined.length) + " rejections")
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
