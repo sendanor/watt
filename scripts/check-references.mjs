@@ -134,10 +134,8 @@ try {
       run("wasm-validate", ["--disable-reference-types", "result.wasm"], name === "segments" ? 0 : 1)
       exercise(name, module)
       if (native) {
-        // The current Wasmtime build lacks external-reference storage.
-        const unsupported = name === "extern" || name === "imports"
-        const out = run(cli, ["run", "result.wasm"], unsupported ? 2 : 0)
-        assert.equal(out.toString(), unsupported ? "" : "42\n")
+        const out = run(cli, ["run", "result.wasm"], name === "imports" ? 2 : 0)
+        assert.equal(out.toString(), name === "imports" ? "" : "42\n")
       }
     }
   }

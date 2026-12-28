@@ -47,6 +47,9 @@ fn engine_for(
         }
         let mut config = Config::new();
         config
+            .wasm_reference_types(true)
+            .wasm_function_references(false)
+            .wasm_gc(false)
             .wasm_simd(true)
             .wasm_relaxed_simd(false)
             .consume_fuel(true)

@@ -126,8 +126,13 @@ checks those records and the exact candidate before integration. Keep the
 ## Reference types and tables
 
 WATT-060 covers nullable function and external references in ordinary WAT.
-WATT-061 depends on that baseline and adds typed calls separately. Keep the
-[profile rejection](../tests/references.rs) for `call_ref` until that change.
+WATT-061 depends on that baseline and adds typed calls separately. The
+`gc` feature of Wasmtime 25.0.3 supplies storage for `externref`. Both
+the [host](../src/host/cache.rs) and the [profiler](../src/measure/profile.rs)
+enable ordinary reference types and disable typed function references,
+Wasm GC and relaxed SIMD. Keep the [disabled proposals](../tests/references/disabled.txt)
+out of source builds and precompiled runs, including the profiler. Keep
+the `call_ref` controls negative until WATT-061.
 
 Run the [reference check](../scripts/check-references.mjs) from the project
 root with WABT and Node 24. Use `--reference-only` for the independent

@@ -67,7 +67,7 @@ The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting
 
 The native compiler additionally accepts `ref.null`, `ref.func`, `ref.is_null`, typed `select` and reference values in ordinary WAT signatures, globals, locals and blocks. It preserves table indices and element types across active, passive and declarative segments. `table.get` and `table.size` require `table.read` in a declared effect bound. `table.set`, `table.grow` and `table.fill` require `table.write`. Indirect calls still account for every possible callee. A declared effect grants no host access.
 
-Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables) to check C0 separately from the guest. The current native runtime runs ordinary function references but cannot store external references. The reference check uses V8 to verify object identity through tables, globals and function calls. Keep command inputs and test interfaces scalar.
+Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables) to check C0 separately from the guest. The native runtime supports ordinary nullable function and external references. The [native engine test](../tests/unit/cache.rs) and the independent V8 check verify object identity through tables, globals and function calls. Only the test embeddings supply objects. Keep command inputs and test interfaces scalar.
 
 ## Combined tests
 

@@ -11,6 +11,7 @@ fn reference_tables_work_from_text_and_binary_and_keep_scalar_boundaries() {
     let build = ["build", "entry.wat", "-o", "entry.wasm"];
     for source in [
         include_str!("references/inline.wat"),
+        include_str!("references/extern.wat"),
         include_str!("../examples/compat/segments.wat"),
         DISPATCH,
     ] {
@@ -32,28 +33,18 @@ fn reference_tables_work_from_text_and_binary_and_keep_scalar_boundaries() {
         assert!(log.contains("execution failed"), "{name} {log}");
     }
 
-    // C0 can emit both kinds of reference, independently of the embedding.
-    // Wasmtime without GC storage cannot instantiate externref values.
+    // Neither reference type grants the pure host any imports.
     for source in [
-        include_str!("references/extern.wat"),
         include_str!("references/imports.wat"),
+        r#"(module (import "state" "dispatch" (table 1 funcref))
+      (func (export "main") (result i32) table.size 0))"#,
     ] {
         p.put("entry.wat", source);
         p.cli(&["check", "entry.wat"], 0);
         p.cli(&build, 0);
         let error = p.cli(&["run", "entry.wasm"], 2);
-        assert!(error.contains("gc types are disallowed"), "{error}");
+        assert!(error.contains("import"), "{error}");
     }
-
-    // The pure host still cannot supply a table import.
-    p.put(
-        "entry.wat",
-        r#"(module (import "state" "dispatch" (table 1 funcref))
-      (func (export "main") (result i32) table.size 0))"#,
-    );
-    p.cli(&build, 0);
-    let error = p.cli(&["run", "entry.wasm"], 2);
-    assert!(error.contains("import"), "{error}");
 
     for ty in ["funcref", "externref"] {
         p.put(
@@ -116,20 +107,43 @@ fn invalid_references_preserve_outputs_and_point_to_the_operation() {
 }
 
 #[test]
-fn nullable_references_do_not_enable_typed_calls() {
-    // The full decoder accepts this later proposal. Both C0 input paths
-    // must continue to apply the narrower profile until WATT-061.
+fn reference_storage_keeps_other_proposals_disabled() {
     let p = Project::new("reference-profile");
-    let source = r#"(module (type $t (func (result i32)))
-      (func $f (export "f") (type $t) i32.const 42)
-      (func (export "main") (result i32) ref.func $f call_ref $t))"#;
-    let bytes = wat::parse_str(source).unwrap();
-    wasmparser::validate(&bytes).unwrap();
-    p.put("typed.wat", source);
-    std::fs::write(p.0.join("typed.wasm"), bytes).unwrap();
-    p.cli(&["check", "typed.wat"], 2);
-    let err = p.cli(&["run", "typed.wasm"], 2);
-    assert!(err.contains("unsupported C0 feature"), "{err}");
+    p.put("input.wat", include_str!("references/extern.wat"));
+    let build = ["build", "input.wat", "-o", "saved.wasm"];
+    p.cli(&build, 0);
+    let prior = p.read("saved.wasm");
+    let profile = |path, status| {
+        p.cli(
+            &[
+                "profile",
+                path,
+                "--no-sampling",
+                "--json",
+                "--report",
+                "saved.json",
+            ],
+            status,
+        )
+    };
+    let report: serde_json::Value = serde_json::from_str(&profile("saved.wasm", 0)).unwrap();
+    assert_eq!(report["results"], serde_json::json!([42]));
+    let saved = p.read("saved.json");
+
+    // Each control is valid with the full decoder. Test both input paths
+    // and the independent engine used to profile precompiled binaries.
+    for source in include_str!("references/disabled.txt").lines() {
+        let bytes = wat::parse_str(source).unwrap();
+        wasmparser::validate(&bytes).unwrap();
+        p.put("input.wat", source);
+        std::fs::write(p.0.join("denied.wasm"), bytes).unwrap();
+        p.cli(&build, 2);
+        assert_eq!(p.read("saved.wasm"), prior);
+        let err = p.cli(&["run", "denied.wasm"], 2);
+        assert!(err.contains("unsupported C0 feature"), "{err}");
+        profile("denied.wasm", 2);
+        assert_eq!(p.read("saved.json"), saved);
+    }
 }
 
 #[test]
