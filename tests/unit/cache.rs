@@ -34,3 +34,35 @@ fn bounded_eviction_and_recency() -> Result<()> {
     assert_eq!(cache.recent.len(), 1);
     Ok(())
 }
+
+#[test]
+fn engines_support_external_values_without_typed_calls_gc_or_relaxed_simd() -> Result<()> {
+    use wasmtime::{ExternRef, Instance, Rooted};
+    type External = Option<Rooted<ExternRef>>;
+
+    let pure = engine(false)?;
+    let bytes = wat::parse_str(include_str!("../references/extern.wat"))?;
+    let denied = include_str!("../references/disabled.txt")
+        .lines()
+        .map(wat::parse_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Check each Wasmtime configuration directly, before the C0 validator
+    // can mask a missing runtime feature restriction.
+    for lane in [&pure, &engine(true)?, &bundled_engine()?, &test_engine()?] {
+        Module::validate(lane, &bytes)?;
+        for binary in &denied {
+            assert!(Module::validate(lane, binary).is_err());
+        }
+    }
+
+    // Only the test embedding supplies an object. Both tables, the global
+    // and the return value must preserve its identity within one store.
+    let mut store = crate::host::store(&pure)?;
+    let instance = Instance::new(&mut store, &load(&pure, &bytes)?, &[])?;
+    let pick = instance.get_typed_func::<(External, i32), External>(&mut store, "pick")?;
+    let value = ExternRef::new(&mut store, "opaque")?;
+    assert!(pick.call(&mut store, (Some(value), 0))?.is_none());
+    let observed = pick.call(&mut store, (Some(value), 1))?.unwrap();
+    assert!(Rooted::ref_eq(&store, &value, &observed)?);
+    Ok(())
+}

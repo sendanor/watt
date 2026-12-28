@@ -1,0 +1,104 @@
+# Optional, private evidence for one complete instrumented coverage run.
+# Source this helper from coverage.sh. Never use retained evidence as a
+# substitute for running tests on different source, objects or settings.
+coverage_evidence_begin() {
+    coverage_evidence=
+    requested=${WATT_COVERAGE_EVIDENCE_DIR:-}
+    [ -n "$requested" ] || return 0
+    case "$requested" in
+        /*) ;;
+        *) echo "WATT_COVERAGE_EVIDENCE_DIR must be absolute" >&2; return 1 ;;
+    esac
+    # Require an exact tracked source identity; ordinary coverage on a dirty
+    # tree is unaffected. Check before spending time running the test gate.
+    coverage_commit=$(git rev-parse HEAD) || return 1
+    coverage_tree=$(git rev-parse 'HEAD^{tree}') || return 1
+    status=$(git status --porcelain --untracked-files=all) || return 1
+    [ -z "$status" ] || {
+        echo 'Retaining coverage evidence requires a clean tracked checkout.' >&2
+        return 1
+    }
+    # Do not let assume-unchanged or sparse index entries conceal changes
+    # or missing worktree files from the clean status check.
+    index_flags=$(git ls-files -v) || return 1
+    if printf '%s\n' "$index_flags" | grep -qv '^H '; then
+        echo 'Retaining coverage evidence requires ordinary tracked files.' >&2
+        return 1
+    fi
+    command -v sha256sum >/dev/null || {
+        echo 'Retaining coverage evidence requires sha256sum.' >&2
+        return 1
+    }
+    # Reserve an exact, previously nonexistent directory; never overwrite
+    # a named receipt or follow an existing destination symlink.
+    mkdir -m 700 "$requested" || return 1
+    coverage_evidence=$requested
+    (
+        umask 077
+        git ls-files -z > "$coverage_evidence/source-files.nul" &&
+        xargs -0 sha256sum < "$coverage_evidence/source-files.nul" \
+            > "$coverage_evidence/source.sha256" || exit 1
+        {
+            printf 'commit=%s\ntree=%s\n' "$coverage_commit" "$coverage_tree"
+            printf 'lock_sha256='
+            lock_digest=$(sha256sum Cargo.lock) || exit 1
+            printf '%s\n' "${lock_digest%% *}"
+            printf 'cargo_arguments_sha256='
+            # The argument digest fixes the invocation without retaining
+            # possibly private Cargo configuration values or paths.
+            argument_digest=$(printf '%s\0' "$@" | sha256sum) || exit 1
+            printf '%s\n' "${argument_digest%% *}"
+            rustc -vV &&
+            cargo -V &&
+            llvm-cov --version &&
+            llvm-profdata --version
+        } > "$coverage_evidence/identity.txt"
+    ) || return 1
+    # Reject a nonignored destination inside the checkout now, not after
+    # a long gate; it would break the source identity check.
+    status=$(git status --porcelain --untracked-files=all) || return 1
+    [ -z "$status" ] || {
+        echo 'Coverage evidence destination must not dirty the checkout.' >&2
+        return 1
+    }
+}
+
+# Preserve the actual objects before cargo restores the ordinary CLI.
+# The files are retained only when explicitly selected; no raw profiles or
+# temporary project directories escape the normal scratch cleanup.
+coverage_evidence_objects() {
+    [ -n "$coverage_evidence" ] || return 0
+    (
+        umask 077
+        cp "$1" "$coverage_evidence/watt.instrumented" &&
+        cp "$2" "$coverage_evidence/unit.instrumented" &&
+        cp "$3" "$coverage_evidence/summary.profdata" &&
+        cp "$4" "$coverage_evidence/rust.lcov" &&
+        cp "$5" "$coverage_evidence/rust.txt" &&
+        cp "$6" "$coverage_evidence/tests.log"
+    )
+}
+
+coverage_evidence_finish() {
+    [ -n "$coverage_evidence" ] || return 0
+    # Never label a receipt complete if the source changed while measuring.
+    commit=$(git rev-parse HEAD) || return 1
+    tree=$(git rev-parse 'HEAD^{tree}') || return 1
+    status=$(git status --porcelain --untracked-files=all) || return 1
+    if [ "$commit" != "$coverage_commit" ] ||
+       [ "$tree" != "$coverage_tree" ] ||
+       [ -n "$status" ] ||
+       ! sha256sum --quiet -c "$coverage_evidence/source.sha256"; then
+        echo 'Coverage evidence source changed during the run.' >&2
+        return 1
+    fi
+    (
+        umask 077
+        cd "$coverage_evidence" &&
+        printf 'coverage_gate_exit=%s\n' "$1" > outcome.txt &&
+        sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
+            summary.profdata rust.lcov rust.txt tests.log outcome.txt > SHA256SUMS &&
+        sha256sum --quiet -c SHA256SUMS &&
+        printf '%s\n' watt-coverage-evidence-v1 > COMPLETE
+    )
+}

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use C0, the latest fixed point and WABT on the very same WAT files.
+# TODO WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
 set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
@@ -22,6 +22,9 @@ guest c1 build compiler.watt -o c2.wasm
 guest c2 build compiler.watt -o c3.wasm
 cmp "$work/c2.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-simd.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-tail-calls.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-extended-const.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-references.mjs "$work/c1.wasm" "$work/c3.wasm"
 node scripts/check-library-bindings.mjs "$work/c3.wasm"
 WATT="$watt" node scripts/check-field-memargs.mjs "$work/c3.wasm"
 node tests/field-offset-qa.mjs "$work/c3.wasm"

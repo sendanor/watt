@@ -28,6 +28,17 @@ additional resources.
 
 ## Initial inventory
 
+Follow each allocation through the [guest capacity audit](guest-capacity-audit.md)
+and the [Studio request path](studio-capacity-audit.md). Treat the inventory
+as one body of evidence. A caller and a callee may apply different limits
+to the same request. The smaller effective limit depends on framing, copies
+and encoding as well as payload size.
+
+The original native ceilings came from `441c8eb`. Revision `b666acc` added
+host configuration. In Studio, `5404172` established the program store
+limits and 2,000,000 fuel. Later revisions isolated cases under a shared
+allowance (`ab500bf`) and extracted shared instantiation (`b6bb1b3`).
+
 Use `git blame 960459f -- PATH` and `git show COMMIT -- PATH` to distinguish
 the introduction of a check from later moves. All revisions in this table
 are by the Git author `nor-agent`. They document the mechanism and its
@@ -35,7 +46,7 @@ history. A finite loop test alone gives no basis for a particular number.
 
 | Boundary and source | Baseline and configuration | What to verify |
 | --- | --- | --- |
-| [Native program store](../src/host.rs), `b666acc` | `WATT_MEMORY_BYTES` defaults to 16 MiB and `WATT_TABLE_ELEMENTS` to 10,000. | Check initial memory and table sizes, successful and denied growth, explicit small grants and absent settings. Separate host representability from a configured limit. Include cache keys and replay. |
+| [Native program store](../src/host.rs), `b666acc` | At `960459f` the defaults were 16 MiB and 10,000 elements. The [local host](../bootstrap/mvp2.md) now applies an additional size cap only when the operator sets `WATT_MEMORY_BYTES` or `WATT_TABLE_ELEMENTS`. Wasm and actual host constraints still apply. | Check initial memory and table sizes, successful and denied growth, explicit small grants and absent settings. Separate host representability from a configured limit. Include cache keys and replay. |
 | [Studio program store](../studio/runtime/src/lib.rs), `b6bb1b3` | The runtime sets 8 MiB per memory, 4,096 elements per table and two instances, tables and memories. | Compare 127, 128, 129 and 160 pages. Distinguish instantiation denial from a successful instance receiving a failed grow. Include a target and its suite. |
 | [Private interpreter](../studio/runtime/src/candidate.rs), `177d4f8` | The tool store has 16 MiB, 4,096 table elements and one instance, table and memory. Ordinary input and output frames are each 1 MiB. The 8 MiB I/O allowance includes a 1,024-byte charge per memory access through the adapter plus the transfer charges. | Exercise a real compiler, shell, large source tree and empty I/O loops. Check pointer validation, path ownership, total call charges, partial writes and rollback independently. |
 | [Editor](../studio/runtime/src/editor.rs), `ef7ec3a` | The editor store uses 16 MiB and 4,096 table elements. It sets fuel at the interpreter boundary. | Separate the editor store from its shared nested query allowance. Test repeated failing child calls, cancellation and another owner starting a clean session. |
@@ -66,6 +77,16 @@ read, calls and LF. Include the CPU time of the comparison. Before considering
 a simpler implementation, compare both routes with public and pinned tools,
 malformed and incomplete output, denied paths and a late installation
 conflict. Keep the existing proof until a replacement has independent QA.
+
+## Scope of the review
+
+Use the same measurements for the [compiler diagnostics proposal](../BACKLOG.md#watt-014--compiler-limits),
+[host comparisons](../BACKLOG.md#watt-015--budget-parity),
+[reference tables](../BACKLOG.md#watt-016--resource-inventory) and
+[adjustable arenas](../BACKLOG.md#watt-017--adjustable-arenas).
+WATT-070 owns the inventory and the measured review. Keep decisions about
+a new diagnostic format, identical grants across hosts, a public reference
+format or new arena configuration separate. This audit introduces none of them.
 
 ## Measurement record required for each proposed change
 

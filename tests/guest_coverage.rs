@@ -716,8 +716,11 @@ fn compiler_source_lines() -> Result<()> {
         include_str!("../examples/compat/dispatch.wat"),
         include_str!("../examples/compat/control.wat"),
         include_str!("../examples/compat/multivalue.wat"),
+        include_str!("tail-calls.watt.txt"),
         include_str!("../examples/compat/native.wat"),
         include_str!("../examples/compat/segments.wat"),
+        include_str!("extended-const.wat.txt"),
+        include_str!("extended-const-closed.wat.txt"),
         include_str!("../examples/compat/text.wat"),
         r#"(module (memory $m 1) (data $d "*") (func i32.const 0 i32.const 0 i32.const 1 memory.init $m $d memory.size $m drop))"#,
         r#"(module (memory 1) (data (i32.const 0) "\u{1_f355}"))"#,
@@ -771,7 +774,47 @@ fn compiler_source_lines() -> Result<()> {
     ] {
         run(text, &build, 2, Host::Normal)?;
     }
-    for wat in include_str!("compat-invalid.txt").lines() {
+    for wat in include_str!("compat-invalid.txt")
+        .lines()
+        .chain(include_str!("extended-const-invalid.txt").lines())
+    {
+        run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
+    }
+    // A linked provider's export can be the sole declaration authorizing
+    // ref.func. It disappears on linking, but must never become entry elem 0.
+    fs::write(
+        dir.0.join("provider.watt"),
+        r#"(module (func $f (export "f"))
+          (func (export "get") (result funcref) ref.func $f))"#,
+    )?;
+    for wat in [
+        include_str!("references/dispatch.wat"),
+        include_str!("references/extern.wat"),
+        include_str!("references/imports.wat"),
+        include_str!("references/inline.wat"),
+        include_str!("references/transfer.wat"),
+        "(module (table externref (elem (ref.null extern))) (elem declare funcref (item ref.null func)))",
+        "(module (table 1 funcref) (elem (i32.const 0) 0) (func))",
+        r#"(module (import-source "provider.watt" "get" (type $T (func (result funcref)))))"#,
+        r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
+          (table 1 externref) (elem $empty externref (ref.null extern))
+          (func i32.const 0 i32.const 0 i32.const 1 table.init $empty call $get drop))"#,
+    ] {
+        run(wat, &["mapped", "input.watt", "-o", "output.wasm"], 0, Host::Normal)?;
+    }
+    for wat in include_str!("references/invalid.txt")
+        .lines()
+        .chain(include_str!("references/disabled.txt").lines())
+        .chain([
+            "(module (func (param funcref)) (func ref.null extern call 0))",
+            "(module (func (param externref)) (func ref.null func call 0))",
+            r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
+              (func ref.func $get drop))"#,
+            r#"(module (import-source "provider.watt" "get" (func $a (result funcref)))
+              (import-source "provider.watt" "get" (func $b (result funcref)))
+              (export "a" (func $a)) (func ref.func $b drop))"#,
+        ])
+    {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
     }
     for src in [
@@ -4014,6 +4057,28 @@ fn measurement_driver_source_lines() -> Result<()> {
         ]
     );
     assert_eq!(&arena.data(&store)[..recursive.len()], recursive);
+    // The tick import shifts $via and the table's $answer by one. Neither
+    // tail transfer leaves a caller frame or a matching return event.
+    let tail = wat::parse_str(
+        r#"(module
+        (table 1 funcref) (elem (i32.const 0) func $answer)
+        (func $answer (result i32) i32.const 42)
+        (func $via (result i32) i32.const 0 return_call_indirect (result i32))
+        (func $forward (result i32) return_call $via)
+        (func (export "main") (result i32) call $forward))"#,
+    )?;
+    arena.write(&mut store, 0, &tail)?;
+    let n = trace.call(&mut store, tail.len() as u32)? as usize;
+    let module = Module::new(&engine, &arena.data(&store)[2097152..2097152 + n])?;
+    observer.data_mut().clear();
+    let copy = linker.instantiate(&mut observer, &module)?;
+    assert_eq!(
+        copy.get_typed_func::<(), i32>(&mut observer, "main")?
+            .call(&mut observer, ())?,
+        42
+    );
+    assert_eq!(observer.data(), &[16384 + 4, 3, 1, 2, 0, 32768]);
+    assert_eq!(&arena.data(&store)[..tail.len()], tail);
     let start = wat::parse_str("(module (func $f nop) (start $f))")?;
     arena.write(&mut store, 0, &start)?;
     assert!(trace.call(&mut store, start.len() as u32).is_err());
@@ -4036,7 +4101,26 @@ fn measurement_driver_source_lines() -> Result<()> {
           i32.const 0 call_indirect (type $answer)))"#,
         "(func nop)".repeat(127)
     );
-    for text in [
+    // Replace each table index and its following nop with a padded
+    // two-byte index for table 1. This keeps both length fields intact
+    // without exceeding the validator's limit of 100 tables.
+    let mut tables = wat::parse_str(
+        r#"(module (table 0 funcref) (table 0 42 funcref)
+        (func $size (result i32) table.size 1 nop)
+        (func (export "main") (result i32)
+          ref.null func i32.const 42 table.grow 1 nop drop
+          i32.const 0 ref.null func i32.const 42 table.fill 1 nop
+          call $size))"#,
+    )?;
+    for op in [15, 16, 17] {
+        let at = tables
+            .windows(4)
+            .position(|w| w == [0xfc, op, 1, 1])
+            .unwrap();
+        tables[at + 2..at + 4].copy_from_slice(&[0x81, 0]);
+    }
+    Validator::new().validate_all(&tables)?;
+    for fixture in [
         include_str!("../examples/compat/segments.wat"),
         boundary.as_str(),
         r#"(module (memory 1)
@@ -4048,8 +4132,12 @@ fn measurement_driver_source_lines() -> Result<()> {
             v128.const i64x2 0 0
             i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 31
             call $lane))"#,
-    ] {
-        let bytes = wat::parse_str(text)?;
+    ]
+    .into_iter()
+    .map(wat::parse_str)
+    .chain([Ok(tables)])
+    {
+        let bytes = fixture?;
         arena.write(&mut store, 0, &bytes)?;
         let n = trace.call(&mut store, bytes.len() as u32)? as usize;
         assert_eq!(&arena.data(&store)[..bytes.len()], bytes);
@@ -4065,6 +4153,8 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(observer.data().last(), Some(&32768));
     }
     for text in [
+        include_str!("references/dispatch.wat"),
+        include_str!("references/extern.wat"),
         include_str!("../examples/measure/profile.watt"),
         r#"(module (func nop))"#,
         r#"(module (global (mut i32) (i32.const 0)) (memory 1)
