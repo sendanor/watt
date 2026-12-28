@@ -62,6 +62,8 @@ function run(tool, args, expected) {
 
 function invoke(compiler, text, args = build, status = 0) {
   put("entry.watt", text)
+  // Require a new artifact on success and preserve the sentinel on rejection.
+  if (!status) rmSync(join(dir, args.at(-1)), { force: true })
   if (!compiler) return run(cli, args, status)
   const stderr = openSync(join(dir, "errors"), "w")
   try {
@@ -93,6 +95,7 @@ try {
   const reference = ["--enable-tail-call", "--disable-reference-types", "case.wat", "-o", "ref.wasm"]
   for (const [text, check] of [[plain, exercise], [pairs, checkPairs]]) {
     put("case.wat", text)
+    rmSync(join(dir, "ref.wasm"), { force: true })
     run("wat2wasm", reference, 0)
     check(load("ref.wasm"))
   }
