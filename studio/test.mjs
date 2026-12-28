@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } f
 import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
-import { ask, compile, executeWasi, invoke } from "./site/worker/wasm.mjs";
+import { ask, candidate, compile, executeWasi, invoke } from "./site/worker/wasm.mjs";
 import { build, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
@@ -1709,7 +1709,9 @@ test("a private toolset indexes the entire bootstrap and installs the complete e
     assert.equal(report.pins[entry.file], await digest(entry.source));
   const before = await local("workspace");
   assert.equal(before.revision, 2);
-  // The pinned reader's snapshot includes the entire catalog and argv.
+  const exported = await local("shell", { raw: "library export", revision: 2 });
+  assert.equal(exported.passed, true, exported.error);
+  assert.equal(exported.output, read(dir + "/public/library.json", "utf8"));
   // library.wasm, search and three terminators use 21 of 3584 bytes.
   const search = (size) => local("shell", {
     raw: "library search " + "x".repeat(size),
@@ -1720,7 +1722,6 @@ test("a private toolset indexes the entire bootstrap and installs the complete e
   assert.equal(empty.output, "");
   assert.match((await search(3564)).error, /usage: library/);
   assert.deepEqual(await local("workspace"), before);
-  // The reader, catalog, arguments and all granted paths share one input limit.
   const examples = group(sources(JSON.parse(modules.catalog)), "watt/examples");
   const installed = await local("shell", {
     raw: "library install watt/examples/ --disk /home",
@@ -1730,6 +1731,13 @@ test("a private toolset indexes the entire bootstrap and installs the complete e
   const after = await local("workspace");
   assert.equal(after.revision, 3);
   assert.deepEqual(after.files, { ...before.files, ...Object.fromEntries(examples) });
+  // The first file can be staged, but a later conflict must roll it back.
+  await local("delete_source", { path: examples[0][0], revision: 3 });
+  const partial = await local("workspace");
+  assert.equal(partial.revision, 4);
+  assert(!Object.hasOwn(partial.files, examples[0][0]));
+  assert.match((await local("shell", { raw: "library install watt/examples", revision: 4 })).error, /Already exists/);
+  assert.deepEqual(await local("workspace"), partial);
 });
 
 test("previously pinned tools retain only the original two compiler grants", () => {
@@ -3187,6 +3195,24 @@ test("WATT catalog commands share public bytes and install atomically on just on
       "watt/bootstrap/library.watt"
     ],
   );
+});
+
+test("only the bundled catalog has a separate 4 MiB input allowance", async () => {
+  const { libraryCommand } = await import("./site/worker/toolset.mjs");
+  const limit = 4 << 20;
+  const pinned = { library: encode(read(dir + "/worker/library.wasm")) };
+  const run = (catalog) => libraryCommand({ ...modules, catalog }, pinned, ["library.wasm", "export"]);
+  const pack = (text) => JSON.stringify([{ id: "a", owner: "π", projects: [{ id: "p", files: [["f", text]] }] }]);
+  const large = pack("x".repeat(1 << 20));
+  assert.equal(run(large).output, large + "\n");
+  const full = pack("x".repeat(limit - Buffer.byteLength(pack(""))));
+  // A full read and echo plus host calls still exceed the 8 MiB I/O budget.
+  assert.throws(() => run(full), /I\/O budget/);
+  assert.throws(() => run(full + "\n"), /4 MiB/);
+  assert.throws(() => runtimeExports(modules.runtime).prepare_catalog(limit + 1), WebAssembly.RuntimeError);
+  assert.throws(() => runtimeExports(modules.runtime).prepare((1 << 20) + 1), WebAssembly.RuntimeError);
+  for (const role of [0, 4, 5])
+    assert.throws(() => candidate(modules.runtime, modules.compilerBytes, [], {}, [], role, "x".repeat(1 << 20)), /snapshot exceeds 1 MiB/);
 });
 
 test("private catalog cannot substitute installed bytes or request extra files", async () => {
@@ -5842,4 +5868,29 @@ test("directory editor reads only mounted operands and reachable imports", async
   await assert.rejects(cmd(nested + " --write"));
   assert.deepEqual(rows("escaped import"), ["a/" + marker, "a/" + prefix + "edit.wasm", "s/" + prefix + "app/main.wat"].sort());
   assert.equal((await snapshot(env.DB, owner)).revision, revision);
+});
+
+test("stable SIMD keeps scalar suite bindings and source positions in Studio", async () => {
+  const owner = "vector-bindings";
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const source = read("tests/simd.watt.txt", "utf8");
+  const entries = [
+    ["vectors.watt", source],
+    ["checks.watt", read("tests/simd-suite.watt.txt", "utf8")],
+    ["bad.watt", source.replace("extract_lane 3", "extract_lane 4")],
+    ["relaxed.watt", source.replace("i32x4.add", "i8x16.relaxed_swizzle")],
+  ];
+  await post({ action: "install", entries, revision: 0 }, owner);
+  const suite = await cmd("test vectors.watt --suite checks.watt app.wasm tests.wasm", 1);
+  assert.equal(suite.passed, true, suite.error);
+  assert.equal(suite.output, "PASS test_inc\nPASS test_main\nPASS test_inc@wrap");
+  assert.equal((await cmd("run app.wasm")).output, "42");
+  const report = JSON.parse((await cmd("profile vectors.watt --no-sampling --json")).output);
+  assert.deepEqual(report.results, [42]);
+  assert.ok(report.sites.some(site => site.line === 12));
+  const before = await post({ action: "workspace" }, owner);
+  for (const file of ["bad", "relaxed"]) {
+    assert.match((await cmd("build " + file + ".watt app.wasm")).error, /near byte/);
+    assert.deepEqual(await post({ action: "workspace" }, owner), before);
+  }
 });

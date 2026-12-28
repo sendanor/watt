@@ -145,11 +145,20 @@ fn tool(
         frame.extend_from_slice(data);
     };
     push(&binary);
-    push(stdin.as_bytes());
+    if role == 4 {
+        let ptr = candidate::prepare_catalog(stdin.len());
+        candidate::CATALOG.with_borrow_mut(|catalog| {
+            assert_eq!(ptr, catalog.as_mut_ptr());
+            catalog.copy_from_slice(stdin.as_bytes());
+        });
+        push(b"");
+    } else {
+        push(stdin.as_bytes());
+    }
     for name in args.iter().chain(outputs) {
         push(name.as_bytes());
     }
-    let names = usize::from(!matches!(role, 5 | 9));
+    let names = usize::from(!matches!(role, 4 | 5 | 9));
     if names != 0 {
         push(b"main.watt");
     }
@@ -404,8 +413,61 @@ fn catalog_guest_creates_each_authorized_path_once() {
     let duplicate = catalog.replace("h\"", "f\"");
     assert!(tool(source, 4, &args, &outputs, &duplicate, &[]).is_err());
     assert!(tool(source, 4, &args, &outputs[..2], catalog, &[]).is_err());
+    assert!(tool(source, 4, &args, &outputs, catalog, &[("private", "x")]).is_err());
     assert!(tool(source, 2, &args, &outputs, catalog, &[]).is_err());
     assert!(tool(source, 4, &args, &["x"; 129], catalog, &[]).is_err());
+}
+
+#[test]
+fn catalog_input_does_not_increase_the_output_limit() {
+    let guest = r#"(module
+        (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 66)
+        (func (export "_start")
+            (i32.store (i32.const 0) (i32.const 65536))
+            (i32.store (i32.const 4) (i32.const 4194305))
+            (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (if (i32.ne (i32.load (i32.const 8)) (i32.const 4194304)) (then unreachable))
+            (i32.store (i32.const 4) (i32.const 1048577))
+            (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+    let catalog = "x".repeat(4 << 20);
+    let run = |source: &str| {
+        tool(
+            source,
+            4,
+            &["library.wasm", "show", "a/p/f"],
+            &[],
+            &catalog,
+            &[],
+        )
+    };
+    let data = run(&guest.replace("1048577", "1")).unwrap();
+    assert_eq!(&data[4..5], b"x");
+    assert!(run(guest).unwrap_err().contains("Tool I/O limit"));
+}
+
+#[test]
+fn large_catalog_exports_must_match_the_public_bytes_and_newline() {
+    let source = include_str!("../../../bootstrap/library.watt");
+    let args = ["library.wasm", "export"];
+    let catalog = format!(
+        r#"[{{"id":"a","owner":"{}","projects":[]}}]"#,
+        "π".repeat(1 << 19)
+    );
+    let run = |guest: &str| tool(guest, 4, &args, &[], &catalog, &[]);
+    assert!(run(source).unwrap().is_empty());
+    let newline = "(call $print (i32.const 1) (i32.const 4240))";
+    for changed in [
+        source.replace(newline, ""),
+        source.replace(newline, &newline.repeat(2)),
+        source.replace(
+            "(call $read_catalog)",
+            "(call $read_catalog) (i32.store8 (i32.const 65536) (i32.const 0))",
+        ),
+    ] {
+        assert!(run(&changed).unwrap_err().contains("Tool I/O limit"));
+    }
 }
 
 #[test]

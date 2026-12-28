@@ -7,6 +7,21 @@ const WASI: &str = "wasi_snapshot_preview1";
 const LIMIT: usize = 1 << 20;
 type Result<T> = std::result::Result<T, Error>;
 
+// Only the trusted Worker fills this allocation, once per fresh interpreter.
+// The guest can only read it as stdin through the library role.
+thread_local! {
+    pub(super) static CATALOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub extern "C" fn prepare_catalog(size: usize) -> *mut u8 {
+    assert!(size <= 4 * LIMIT);
+    CATALOG.with_borrow_mut(|data| {
+        data.resize(size, 0);
+        data.as_mut_ptr()
+    })
+}
+
 struct Descriptor {
     index: usize,
     offset: usize,
@@ -31,6 +46,8 @@ struct Workspace {
     names: Vec<Vec<u8>>,
     stdin: Vec<u8>,
     cursor: usize,
+    // Compare a large export in place instead of buffering a second catalog.
+    export_offset: Option<usize>,
     launches: Vec<u8>,
     // File tools may keep one reader and one writer open simultaneously.
     input: Option<(usize, usize)>,
@@ -120,7 +137,16 @@ fn transfer(
         put(mem, done, n)?;
         return Ok(0);
     }
-    let n = if write {
+    let n = if let (true, 1, Some(offset)) = (write, fd, state.export_offset) {
+        state.charge(length)?;
+        let end = offset + length;
+        require(end <= state.stdin.len() + 1)?;
+        let remaining = state.stdin.get(offset..).unwrap_or_default();
+        let n = remaining.len().min(length);
+        require(buf[..n] == remaining[..n] && (n == length || &buf[n..] == b"\n"))?;
+        state.export_offset = Some(end);
+        length
+    } else if write {
         state.charge(length)?;
         let dest = match (fd, state.output) {
             (1, _) => &mut state.log,
@@ -461,6 +487,7 @@ pub(super) fn execute(
         args: vec![],
         stdin: take(&mut frame)?,
         cursor: 0,
+        export_offset: None,
         names: vec![],
         launches: vec![],
         files: vec![],
@@ -493,6 +520,19 @@ pub(super) fn execute(
     }
     require(!mounted || (count == 0 && names <= 1024 && state.files.len() <= 1024))?;
     require(!isolated || (count == 0 && names == 0 && state.files.is_empty()))?;
+    if exclusive {
+        require(names == 0 && state.files.is_empty() && state.stdin.is_empty())?;
+        state.stdin = CATALOG.take();
+        // A regular result includes two length prefixes and the final LF.
+        if state.stdin.len() + 9 > LIMIT
+            && count == 0
+            && argc == 2
+            && state.args[0] == b"library.wasm\0"
+            && state.args[1] == b"export\0"
+        {
+            state.export_offset = Some(0);
+        }
+    }
     // A structured report gets the source tool's read-only input view.
     // It may report a failed check, but has no output files or stdin.
     require(
@@ -551,6 +591,11 @@ pub(super) fn execute(
     }
     let mut result = Vec::new();
     let state = store.into_data();
+    if let Some(len) = state.export_offset {
+        require(len == state.stdin.len() + 1 && state.log.is_empty())?;
+        // A zero-length frame signals that the Worker can reuse the bundled export.
+        return Ok(result);
+    }
     if let Some(stderr) = state.stderr {
         // Structured results carry two length-prefixed streams and one exit
         // status byte. Read-only roles never append output files.

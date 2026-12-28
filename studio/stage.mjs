@@ -37,7 +37,7 @@ cpSync(
 // The CLI manifest is the only source of public library entries.
 writeFileSync(
   join(site, "public/library.json"),
-  execFileSync(watt, ["library", "export"]),
+  execFileSync(watt, ["library", "export"], { maxBuffer: (4 << 20) + 1 }), // JSON plus LF
 );
 // Keep the exact byte order and escaping consumed by the WATT guest.
 const catalog = readFileSync(join(site, "public/library.json"), "utf8").trimEnd();

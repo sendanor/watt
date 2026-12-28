@@ -7,7 +7,7 @@ const decode = (bytes) => new TextDecoder().decode(bytes);
 
 export function executeWasi(module, args, files, prompt, generate, host = {}) {
   const argv = args.map((s) => utf8.encode(s + "\0"));
-  const handles = new Map([[0, { bytes: utf8.encode(prompt), offset: 0 }]]);
+  const handles = new Map([[0, { bytes: fileBytes(prompt), offset: 0 }]]);
   const output = [];
   const writes = new Map();
   let descriptor = 4,
@@ -213,6 +213,16 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main",
 // Never instantiate a user compiler in the Worker. Only the prebuilt
 // interpreter sees its bytes. Frame lengths are little-endian u32 values.
 export function candidate(runtime, code, args, files, outputs, role = 0, stdin = "", names = []) {
+  return runCandidate(runtime, code, args, files, outputs, role, stdin, names);
+}
+
+// Only the bundled catalog travels separately. The private reader, arguments
+// and trusted installation grants still have to fit in the ordinary frame.
+export function pinnedLibrary(runtime, code, args, outputs, catalog) {
+  return runCandidate(runtime, code, args, {}, outputs, 4, "", [], catalog);
+}
+
+function runCandidate(runtime, code, args, files, outputs, role, stdin, names, catalog) {
   const fields = [
     code,
     ...[stdin, ...args, ...outputs, ...names, ...Object.entries(files).flat()].map(fileBytes),
@@ -220,6 +230,10 @@ export function candidate(runtime, code, args, files, outputs, role = 0, stdin =
   const size = fields.reduce((n, field) => n + 4 + field.length, 0);
   if (size > 1048576) throw Error("compiler: snapshot exceeds 1 MiB");
   const vm = runtimeExports(runtime);
+  if (catalog) {
+    const ptr = vm.prepare_catalog(catalog.length);
+    new Uint8Array(vm.memory.buffer, ptr, catalog.length).set(catalog);
+  }
   let p = vm.prepare(size);
   const bytes = new Uint8Array(vm.memory.buffer);
   const view = new DataView(bytes.buffer);
@@ -230,6 +244,7 @@ export function candidate(runtime, code, args, files, outputs, role = 0, stdin =
   }
   const length = vm.candidate(args.length, outputs.length, names.length, role);
   if (length < 0) throw Error("compiler: " + decode(new Uint8Array(vm.memory.buffer, vm.output(), -length)));
+  if (catalog && length === 0) return null; // Runtime verified the complete catalog and LF.
   const result = new DataView(vm.memory.buffer, vm.artifact(), length);
   const writes = new Map();
   p = 0;

@@ -1,7 +1,7 @@
 // Private toolsets are immutable compiler outputs inside one owner's disk
 // revision. Never add user modules to the shared Worker module collection.
 import { sources } from "./library.mjs";
-import { candidate, compile, executeWasi } from "./wasm.mjs";
+import { candidate, compile, executeWasi, pinnedLibrary } from "./wasm.mjs";
 
 export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCode(v)).join(""));
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
@@ -149,11 +149,14 @@ export function build(modules, snapshot, files, path, test = false, override, ex
 // silently substitute code for the published sources.
 export function libraryCommand(modules, snapshot, args) {
   const { catalog } = modules;
+  const catalogBytes = new TextEncoder().encode(catalog);
+  if (catalogBytes.length > (4 << 20)) throw Error("Library catalog exceeds 4 MiB");
   const outputs = args[1] === "install" ? sources(JSON.parse(catalog)).map(([path]) => path) : [];
-  const trusted = executeWasi(modules.library, args, {}, catalog, null, { outputs, exclusive: true });
+  const trusted = executeWasi(modules.library, args, {}, catalogBytes, null, { outputs, exclusive: true });
   if (!snapshot?.library) return trusted;
   const paths = [...trusted.writes.keys()];
-  const run = candidate(modules.runtime, decode(snapshot.library), args, {}, paths, 4, catalog);
+  const run = pinnedLibrary(modules.runtime, decode(snapshot.library), args, paths, catalogBytes);
+  if (!run) return trusted;
   for (const [path, bytes] of run.writes) {
     const expected = trusted.writes.get(path);
     if (bytes.length !== expected.length || bytes.some((b, i) => b !== expected[i]))
