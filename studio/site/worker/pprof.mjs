@@ -56,7 +56,6 @@ function sameValues(a, b) {
 // The interpreter validates and executes both binaries without capabilities.
 export function collectCounters(modules, binary, name, iterations, requested = false, literals = []) {
   const vm = runtimeExports(modules.runtime);
-  if (literals.length && typeof vm.profile2 !== "function") throw Error("Profile runtime does not support --arg.");
   const utf8 = new TextEncoder();
   const label = utf8.encode(name);
   // Append a UTF-8 JSON array with one string per argv entry. A quoted
@@ -66,6 +65,7 @@ export function collectCounters(modules, binary, name, iterations, requested = f
   function run(code, prefix, sampler) {
     const size = code.length + label.length + (operands?.length ?? 0);
     if (size > 1048576) throw Error("Profile input exceeds 1 MiB.");
+    if (operands && typeof vm.profile2 !== "function") throw Error("Profile runtime does not support --arg.");
     const start = vm.prepare(size);
     const input = new Uint8Array(vm.memory.buffer, start, size);
     input.set(code);

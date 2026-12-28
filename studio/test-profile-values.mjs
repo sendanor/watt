@@ -72,6 +72,14 @@ export function checkProfileValues(modules) {
   const run = (runtime, sample = false) =>
     collectCounters({ ...modules, runtime }, code, "sum", 1, sample, ["42", "-1"]);
   assert.throws(() => run(new WebAssembly.Module(code)), /does not support --arg/);
+  // An older runtime still enforces the same byte boundary before the
+  // capability check. Neither failure may reach its input buffer.
+  const legacy = { ...modules, runtime: new WebAssembly.Module(code) };
+  const literals = ["42", "-1"];
+  const remaining = 1048576 - Buffer.byteLength("Δ sum" + JSON.stringify(literals));
+  const attempt = size => collectCounters(legacy, new Uint8Array(size), "Δ sum", 1, false, literals);
+  assert.throws(() => attempt(remaining), /does not support --arg/);
+  assert.throws(() => attempt(remaining + 1), /1 MiB/);
   // The binary and export alone fit exactly. The typed operands do not.
   assert.throws(() => collectCounters(modules, new Uint8Array(1048573), "sum", 1, false, ["42", "-1"]), /1 MiB/);
   assert.throws(() => run(runtime(build, { results: [] })), /Invalid profile result count/);

@@ -6005,3 +6005,6 @@ test("Studio resolves table 1 for tail transfers and restricts external referenc
   assert.deepEqual(await snapshot(env.DB, owner), before);
   assert.equal((await cmd("run saved.wasm")).output, "42");
 });
+
+import { checkProfileValues } from "./test-profile-values.mjs";
+test("profile transport keeps typed operands and rejects malformed results", () => checkProfileValues(modules));
