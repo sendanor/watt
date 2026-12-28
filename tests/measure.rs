@@ -2066,3 +2066,99 @@ fn rejects_profile_literals_and_arity_before_running_or_writing() {
     }
     reject("trap.wasm", "f", &["42", "-1"], "unreachable");
 }
+
+#[test]
+fn benchmark_source_checks_each_operand_before_extracting_or_timing() {
+    let p = Project::new("bench-values");
+    let emit = ["bench", "case.watt", "--emit-wasm", "-o", "case.wasm"];
+    let check = ["check", "case.watt"];
+    let signature = "(param i32 i32) (result i64)";
+    let inline = format!("(module (func (export \"sum\") {signature} (benchmark \"pair\" ");
+    let external = format!(
+        "(interface $Api (func $sum {signature}))\n\
+         (benchmark-suite $B (target $Api) (benchmark $sum \"pair\" "
+    );
+    p.put("case.wasm", "prior");
+    p.put("report.json", "prior");
+    for (open, close) in [(inline, ") unreachable))"), (external, "))")] {
+        for (clauses, reason) in [
+            ("(args 42 -1) (args 1 2)", "invalid benchmark clause"),
+            (
+                "(args 42 -1) (expect) (expect 41)",
+                "invalid benchmark clause",
+            ),
+            ("(args 42)", "expected 2 values, got 1"),
+            ("(args 42 -1 0)", "expected 2 values, got 3"),
+            ("(args 42 -1) (expect)", "expected 1 values, got 0"),
+            ("(args 42 -1) (expect 41 0)", "expected 1 values, got 2"),
+            ("(args 42 4294967296)", "(args ...): value 2 must be I32"),
+            ("(args 0.5 -1)", "(args ...): value 1 must be I32"),
+            (
+                "(args 42 -1) (expect 18446744073709551616)",
+                "(expect ...): value 1 must be I64",
+            ),
+            (
+                "(args 42 (i32.const -1))",
+                "(args ...): value 2 must be I32",
+            ),
+            (
+                "(args 42 -1) (range 0 1)",
+                "requires (i32) -> i32 for range",
+            ),
+        ] {
+            p.put("case.watt", &format!("{open}{clauses}{close}"));
+            let error = p.cli(&check, 2);
+            assert!(error.contains(reason), "{clauses}: {error}");
+        }
+        // The operands are valid. Only the v1 signature can be emitted.
+        p.put(
+            "case.watt",
+            &format!("{open}(args 42 -1) (expect 41){close}"),
+        );
+        for args in [&check[..], &emit[..]] {
+            let error = p.cli(args, 2);
+            assert!(error.contains("benchmark requires (i32) -> i32"), "{error}");
+        }
+        assert_eq!(p.read("case.wasm"), b"prior");
+    }
+    for vector in [
+        "(v128.const i32x4 1 2 3)",
+        "(v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)",
+        "(i32.const 5)",
+    ] {
+        p.put(
+            "case.watt",
+            &format!(
+                r#"(module (func (export "f") (param v128)
+            (benchmark "vec" (args {vector})) unreachable))"#
+            ),
+        );
+        let error = p.cli(&["bench", "case.watt", "--report", "report.json"], 2);
+        assert!(
+            error.contains("(args ...): value 1 must be V128"),
+            "{error}"
+        );
+        assert_eq!(p.read("report.json"), b"prior");
+    }
+}
+
+#[test]
+fn benchmark_signed_and_hexadecimal_operands_keep_the_same_v1_harness() {
+    let p = Project::new("bench-i32-bits");
+    let emit = ["bench", "id.watt", "--emit-wasm", "-o", "id.wasm"];
+    p.put(
+        "id.watt",
+        r#"(module (func (export "id") (param i32) (result i32)
+        (benchmark "identity" (args -1) (expect 0xffff_ffff)) local.get 0))"#,
+    );
+    p.cli(&emit, 0);
+    let bytes = p.read("id.wasm");
+    p.put(
+        "id.watt",
+        r#"(interface $Api (func $id (param i32) (result i32)))
+        (benchmark-suite $B (target $Api)
+          (benchmark $id "identity" (args 0xffff_ffff) (expect -1)))"#,
+    );
+    p.cli(&emit, 0);
+    assert_eq!(bytes, p.read("id.wasm"));
+}

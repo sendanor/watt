@@ -45,7 +45,7 @@ pub struct TypeImport {
 }
 
 pub struct Source {
-    pub benchmarks: Vec<(u32, Span, crate::measure::Case)>,
+    pub benchmarks: Vec<(u32, Span, crate::measure::Declaration)>,
     pub rules: BTreeMap<u32, contract::Rule>,
     pub type_imports: Vec<TypeImport>,
     pub wasm: Vec<u8>,

@@ -56,11 +56,11 @@ fn observation(value: Val) -> Result<Value> {
     })
 }
 
-// The shared ABI parses immediates. A vector on the command line is one
+// The shared ABI parses immediates. An argument vector literal is one
 // complete WAT constant, so retain the exact lane spelling between the
 // operator and its closing parenthesis. Reject extra expressions or nested
 // annotations instead of letting the WAT parser silently skip them.
-fn immediate(ty: NumericType, text: &str) -> Result<&str> {
+pub(super) fn immediate(ty: NumericType, text: &str) -> Result<&str> {
     use wast::lexer::{Lexer, TokenKind::*};
     let mut items = Vec::new();
     for token in Lexer::new(text).iter(0) {

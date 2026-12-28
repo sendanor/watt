@@ -1,6 +1,7 @@
 //! Keep timing and profiling outside the production module.
 mod abi;
 mod bench;
+mod declaration;
 mod native;
 mod pprof;
 mod probes;
@@ -27,18 +28,8 @@ pub struct Case {
     pub range: [i32; 2],
 }
 
-impl Case {
-    // TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
-    pub fn bind(&mut self, name: &str, ty: &wasmparser::FuncType) -> Result<()> {
-        use wasmparser::ValType::I32;
-        ensure!(
-            ty.params() == [I32] && ty.results() == [I32],
-            "benchmark requires (i32) -> i32"
-        );
-        self.target = name.to_owned();
-        Ok(())
-    }
-}
+// TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
+pub(crate) use declaration::Declaration;
 
 pub fn validate(cases: &[Case]) -> Result<()> {
     validate_cases(cases.iter(), |_, message| anyhow::Error::msg(message))
