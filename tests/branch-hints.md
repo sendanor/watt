@@ -1,0 +1,82 @@
+# WATT-059 and WATT-069 metadata checks
+
+This opt-in suite specifies pending behavior. It needs Node.js 24 and WABT
+1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
+fixtures alone. The second runs them and checks C0, C1 and C3 from a matching
+checkout.
+
+```sh
+node tests/branch-hints.mjs --reference
+WATT="$PWD/target/debug/watt" node tests/branch-hints.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+## What the fixtures establish
+
+[Instruction annotations](https://webassembly.github.io/spec/metadata/code/text.html)
+and the equivalent raw `@custom` payload must describe the same
+[binary records](https://webassembly.github.io/spec/metadata/code/binary.html).
+Offsets count from the first byte of the locals vector. Disassemble the code
+and match exact opcode boundaries. Both `04` and `0d` also occur as immediates
+in [the input](branch-hints.wat.txt).
+
+| Function | Standalone index | Linked index | Standalone offsets | Linked offsets |
+| --- | ---: | ---: | --- | --- |
+| `classify` | 127 | 128 | 11, 20 | 11, 20 |
+| `route` | 2 | 129 | 10 | 11 |
+
+The ordinary host import remains at 0. The call to `classify` changes from
+index 1 to 128, adding one operand byte before the final `if`. The suite also
+checks guest coverage probes, both branch outcomes, malformed records,
+preservation of the previous output and exact code without metadata.
+
+[Custom annotations](https://webassembly.github.io/spec/core/appendix/custom.html#custom-annotations)
+define separate sections even for repeated names. The [opaque fixture](custom-sections.wat.txt)
+checks exact payload bytes, an explicit `name` section, absence of generated
+debug names and only the declared export. WABT 1.0.41 rejects `before first`
+and `after last` and appends the remaining sections. The reference check omits
+those two directives for byte extraction and places the sections independently.
+It disables WABT's code metadata option for this step because that option
+drops `metadata.code.vendor`. Swapping, dropping and duplicating sections
+must fail the checker.
+
+## Integration points at `390fb86c7f1395d2ab7776cddd5a609cf9648075f2db8e66d6344da77621bc2c`
+
+* [Source parsing](../src/source.rs#L208) rejects annotations. Check the
+  [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
+  before discarding trivia. Require adjacent `(@` and balance unknown
+  annotations before inspecting imports and tests. Preserve original spans
+  in both parsing modes. Collect explicit module-level `@custom` records in
+  [source order](../src/source.rs#L757) with placement, UTF-8 name and raw
+  byte chunks. Keep their origin separate from generated debug information.
+* [Native linking](../src/compiler.rs#L1361) discards custom sections today.
+  Collect each runtime dependency once. Validate raw hints against each
+  unlinked body. Use the actual emitted function index, `native_count +
+  code.len()` before adding the body. Contract wrappers can redirect calls
+  to a different index. In ordinary and [coverage](../src/source/coverage.rs#L107)
+  paths, pair `reader.original_position() - body.range().start` before decoding
+  with `function.byte_len()` after probes and before emitting the opcode.
+* [Guest scanning](../bootstrap/compiler.watt#L802) and
+  [linking](../bootstrap/compiler.watt#L5166) need the same declaration
+  origins. Track unlinked operand widths for raw hints before resolving
+  aliases. In [each body](../bootstrap/compiler.watt#L3987), the locals
+  vector starts at `mark + 5`. Capture the output position after folded
+  operands and probes, before [if](../bootstrap/compiler.watt#L3301) or
+  [br_if](../bootstrap/compiler.watt#L3489).
+* [Native emission](../src/compiler.rs#L1401) and
+  [guest assembly](../bootstrap/compiler.watt#L1708) must order records
+  around actual section anchors. A named anchor must be present and
+  nonempty. Data count precedes code. Emit validated, ordered branch
+  records before code. Reject invalid known hints at the source declaration
+  before publishing any output. Preserve opaque bytes by default without
+  interpreting their contents or promising that embedded offsets still
+  apply. Keep production records out of the [suite assembly](../bootstrap/compiler.watt#L5676).
+* [Native profiling](../src/measure/probes.rs#L98) and
+  [guest measurement](../bootstrap/measure.watt#L707) copy custom sections
+  across rewritten code. Remap hints in each private copy after counter or
+  trace insertion, accounting for the new trace import. Keep original
+  instruction positions for reporting. Add separate private-copy tests at
+  these boundaries when integrating.
+* [Native tests](../src/host.rs#L173) and [Studio](../studio/runtime/src/lib.rs#L103)
+  currently read `watt.tests.v1` by name. How to distinguish user bytes from
+  internal records is an open integration decision. These fixtures leave
+  internal readers and their naming policy unchanged.

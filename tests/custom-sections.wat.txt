@@ -1,0 +1,20 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module $private_module
+  ;; Deliberately mix source order and placement order. Matching names
+  ;; remain separate, even when their payloads are empty or non-UTF-8.
+  (@custom "edge" (after last) "\00\fe")
+  (@custom "item" (before code) "\ff\00" "\80")
+  (@custom "type-note" (before type) "T")
+  (@custom "edge" (before first) "start")
+  (@custom "item" (after export) "A")
+  (@custom "item" (before code) "")
+  (@custom "metadata.code.vendor" (after code) "\80")
+  (@custom "m\ce\bb" "end")
+
+  ;; The user supplied one module name. Compiler-generated debug names
+  ;; for the source identifiers must not leak into the output.
+  (@custom "name" "\00\02\01N")
+  (func $private_function (export "main") (result i32)
+    i32.const 42))

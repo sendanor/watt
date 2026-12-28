@@ -8,7 +8,8 @@ import { join, resolve } from "node:path"
 import { after, test } from "node:test"
 import { WASI } from "node:wasi"
 import { defaultHostEnv } from "../scripts/default-host-env.mjs"
-import { inspectHints } from "./branch-hint-offsets.mjs"
+import { inspectHints, sections } from "./branch-hint-offsets.mjs"
+import { customCases, customReference } from "./custom-sections.mjs"
 
 const cli = resolve(process.env.WATT || "target/debug/watt")
 const env = { ...defaultHostEnv, WATT_BUILD_CACHE_DIR: "", WATT_TEST_CACHE_DIR: "" }
@@ -52,6 +53,13 @@ const entry = String.raw`(module
     end))`
 const linked = entry.replace(provider, provider.replace("(import ", "(import-source "))
 const plain = text => text.replaceAll(/\(@metadata\.code\.branch_hint "\\0[01]"\)/g, "")
+// Raw records refer to positions in each unlinked source module.
+function customHints(source) {
+  const library = String.raw`\01\7f\02\0b\01\00\14\01\01`
+  const route = String.raw`\01\02\01\0a\01\00`
+  return plain(source).replace("(module",
+    `(module (@custom "metadata.code.branch_hint" (before code) "${source === padded ? library : route}")`)
+}
 const classify = index => [[index, 11, "br_if", 0], [index, 20, "if", 1]]
 const expected = [classify(127), [[2, 10, "if", 0]], [...classify(128), [129, 11, "if", 0]]]
 
@@ -76,12 +84,37 @@ function checkGraph(bytes, hinted) {
   })
 }
 
-function assemble(source) {
+function assemble(source, flags = ["--enable-code-metadata"]) {
   put("reference.wat", source)
-  execFileSync("wat2wasm", ["--enable-annotations", "--enable-code-metadata",
+  execFileSync("wat2wasm", ["--enable-annotations", ...flags,
     "reference.wat", "-o", "reference.wasm"], { cwd: work, timeout: 10000 })
   return read("reference.wasm")
 }
+
+test("custom section payloads and ordering controls", () => {
+  const bytes = customReference(text => assemble(text, []))
+  const vendor = [...sections(bytes)].find(s => s.name === "metadata.code.vendor")
+  const withVendor = source => {
+    const body = assemble(source)
+    return Buffer.concat([body.subarray(0, 8), vendor.raw, body.subarray(8)])
+  }
+  assert.deepEqual(inspect(withVendor(fixture)), { rows: classify(0), stripped: withVendor(plain(fixture)) })
+  if (!referenceOnly) {
+    put("opaque.wasm", bytes)
+    const result = execFileSync(cli, ["run", "opaque.wasm"], { cwd: work, env, timeout: 30000 })
+    assert.equal(result.toString().trim(), "42")
+    assert.deepEqual(read("opaque.wasm"), bytes)
+  }
+})
+
+test("custom hint payloads match unlinked instruction annotations", () => {
+  const records = bytes => WebAssembly.Module.customSections(new WebAssembly.Module(bytes), "metadata.code.branch_hint")
+  for (const source of [padded, entry]) {
+    const expected = records(assemble(source))
+    assert.equal(expected.length, 1)
+    assert.deepEqual(records(assemble(customHints(source), [])), expected)
+  }
+})
 
 function mainModule(source) {
   return source.slice(0, source.lastIndexOf(")")) + `
@@ -95,7 +128,7 @@ test("WABT control across a one-byte to two-byte function index", () => {
   const combined = entry.replace(provider, definitions.replace('(export "classify")', ""))
   const graph = [padded, entry, combined]
   const control = checkGraph(graph.map(text => assemble(plain(text))), false)
-  assert.deepEqual(checkGraph(graph.map(assemble), true), control)
+  assert.deepEqual(checkGraph(graph.map(text => assemble(text)), true), control)
 })
 
 test("the metadata reader rejects invalid records even when the code is valid", () => {
@@ -154,6 +187,7 @@ function compile(guest, file, text, expect = 0, command = "build") {
   if (expect) {
     assert.ok(error.trim())
     assert.equal(result.toString(), "previous")
+    return error
   }
   return result
 }
@@ -177,6 +211,8 @@ if (!referenceOnly) {
   for (const [stage, guest] of [["C0", null], ["C1", new WebAssembly.Module(readFileSync(args[0]))],
     ["C3", new WebAssembly.Module(readFileSync(args[1]))]]) {
     const build = (file, text) => compile(guest, file, text)
+    const reject = text => compile(guest, "bad.wat", text, 2)
+    customCases(stage, build, reject)
     const graph = (transform = text => text) => [
       build("classify.wat", transform(padded)),
       build("entry.wat", transform(entry)),
@@ -189,6 +225,45 @@ if (!referenceOnly) {
     test(stage + " branch hints before and after linking", () => {
       const expected = scalar()
       assert.deepEqual(checkGraph(graph(), true), expected)
+    })
+
+    test(stage + " custom branch hints follow linked function indices and widened calls", () => {
+      const expected = scalar()
+      assert.deepEqual(checkGraph(graph(customHints), true), expected)
+    })
+
+    test(stage + " rewriting known hints leaves opaque metadata intact", () => {
+      const vendor = String.raw`(@custom "metadata.code.vendor" (before code) "\80")`
+      const mixed = source => source === padded
+        ? customHints(source).replace("(module", "(module " + vendor)
+        : customHints(source)
+      const control = scalar()
+      const stripped = checkGraph(graph(mixed), true)
+      for (const [i, bytes] of stripped.entries()) {
+        const all = [...sections(bytes)]
+        const opaque = all.filter(s => !s.id).map(s => [s.name, s.payload.toString("hex")])
+        assert.deepEqual(opaque, i === 1 ? [] : [["metadata.code.vendor", "80"]])
+        if (i !== 1) assert.deepEqual(all.slice(-2).map(s => s.id), [0, 10])
+        assert.deepEqual(Buffer.concat([bytes.subarray(0, 8), ...all.filter(s => s.id).map(s => s.raw)]),
+          control[i])
+      }
+    })
+
+    test(stage + " invalid custom branch hints identify the declaration and preserve output", () => {
+      for (const data of [
+        String.raw`\01\00\01\04\01\00`, // immediate that looks like if
+        String.raw`\01\00\01\0b\01\02`, // value outside {0, 1}
+        String.raw`\01\00\01\0b\01`, // missing payload
+      ]) {
+        const declaration = `(@custom "metadata.code.branch_hint" (before code) "${data}")`
+        const text = plain(fixture).replace("(module", "(module\n  " + declaration)
+        // The temporary path itself contains "branch-hints".
+        const diagnostic = reject(text).replaceAll(work, "")
+        assert.match(diagnostic, /branch[ _-]hint/i)
+        const byte = Number(diagnostic.match(/byte(?: offset)? (\d+)/)?.[1])
+        const start = Buffer.byteLength(text.slice(0, text.indexOf(declaration)))
+        assert.ok(byte >= start && byte < start + declaration.length, diagnostic)
+      }
     })
 
     if (guest) test(stage + " coverage probes move both branch sites", () => {
