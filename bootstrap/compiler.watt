@@ -1325,13 +1325,268 @@
     "\dfvalue.get\00" "\e0value.len\00" "\e1assert\00"
     "\ff")
 
+  ;; Stable 0xfd instruction descriptors occupy 48064..54000 after the
+  ;; float scratch limbs. Each entry holds the subopcode, three inputs
+  ;; in stack order, a result, natural alignment and a terminated name.
+  ;; i/I = i32/i64, f/F = f32/f64, v = v128, - = absent. Only memory
+  ;; operations have an alignment digit, the log2 of the access width.
+  (data (i32.const 48064)
+    "\00i--v4v128.load\00" "\01i--v3v128.load8x8_s\00" "\02i--v3v128.load8x8_u\00"
+    "\03i--v3v128.load16x4_s\00" "\04i--v3v128.load16x4_u\00" "\05i--v3v128.load32x2_s\00"
+    "\06i--v3v128.load32x2_u\00" "\07i--v0v128.load8_splat\00" "\08i--v1v128.load16_splat\00"
+    "\09i--v2v128.load32_splat\00" "\0ai--v3v128.load64_splat\00" "\0biv--4v128.store\00"
+    "\0c---v-v128.const\00" "\0dvv-v-i8x16.shuffle\00" "\0evv-v-i8x16.swizzle\00"
+    "\0fi--v-i8x16.splat\00" "\10i--v-i16x8.splat\00" "\11i--v-i32x4.splat\00"
+    "\12I--v-i64x2.splat\00" "\13f--v-f32x4.splat\00" "\14F--v-f64x2.splat\00"
+    "\15v--i-i8x16.extract_lane_s\00" "\16v--i-i8x16.extract_lane_u\00"
+    "\17vi-v-i8x16.replace_lane\00" "\18v--i-i16x8.extract_lane_s\00"
+    "\19v--i-i16x8.extract_lane_u\00" "\1avi-v-i16x8.replace_lane\00"
+    "\1bv--i-i32x4.extract_lane\00" "\1cvi-v-i32x4.replace_lane\00" "\1dv--I-i64x2.extract_lane\00"
+    "\1evI-v-i64x2.replace_lane\00" "\1fv--f-f32x4.extract_lane\00" "\20vf-v-f32x4.replace_lane\00"
+    "\21v--F-f64x2.extract_lane\00" "\22vF-v-f64x2.replace_lane\00" "\23vv-v-i8x16.eq\00"
+    "\24vv-v-i8x16.ne\00" "\25vv-v-i8x16.lt_s\00" "\26vv-v-i8x16.lt_u\00" "\27vv-v-i8x16.gt_s\00"
+    "\28vv-v-i8x16.gt_u\00" "\29vv-v-i8x16.le_s\00" "\2avv-v-i8x16.le_u\00" "\2bvv-v-i8x16.ge_s\00"
+    "\2cvv-v-i8x16.ge_u\00" "\2dvv-v-i16x8.eq\00" "\2evv-v-i16x8.ne\00" "\2fvv-v-i16x8.lt_s\00"
+    "\30vv-v-i16x8.lt_u\00" "\31vv-v-i16x8.gt_s\00" "\32vv-v-i16x8.gt_u\00" "\33vv-v-i16x8.le_s\00"
+    "\34vv-v-i16x8.le_u\00" "\35vv-v-i16x8.ge_s\00" "\36vv-v-i16x8.ge_u\00" "\37vv-v-i32x4.eq\00"
+    "\38vv-v-i32x4.ne\00" "\39vv-v-i32x4.lt_s\00" "\3avv-v-i32x4.lt_u\00" "\3bvv-v-i32x4.gt_s\00"
+    "\3cvv-v-i32x4.gt_u\00" "\3dvv-v-i32x4.le_s\00" "\3evv-v-i32x4.le_u\00" "\3fvv-v-i32x4.ge_s\00"
+    "\40vv-v-i32x4.ge_u\00" "\41vv-v-f32x4.eq\00" "\42vv-v-f32x4.ne\00" "\43vv-v-f32x4.lt\00"
+    "\44vv-v-f32x4.gt\00" "\45vv-v-f32x4.le\00" "\46vv-v-f32x4.ge\00" "\47vv-v-f64x2.eq\00"
+    "\48vv-v-f64x2.ne\00" "\49vv-v-f64x2.lt\00" "\4avv-v-f64x2.gt\00" "\4bvv-v-f64x2.le\00"
+    "\4cvv-v-f64x2.ge\00" "\4dv--v-v128.not\00" "\4evv-v-v128.and\00" "\4fvv-v-v128.andnot\00"
+    "\50vv-v-v128.or\00" "\51vv-v-v128.xor\00" "\52vvvv-v128.bitselect\00"
+    "\53v--i-v128.any_true\00" "\54iv-v0v128.load8_lane\00" "\55iv-v1v128.load16_lane\00"
+    "\56iv-v2v128.load32_lane\00" "\57iv-v3v128.load64_lane\00" "\58iv--0v128.store8_lane\00"
+    "\59iv--1v128.store16_lane\00" "\5aiv--2v128.store32_lane\00" "\5biv--3v128.store64_lane\00"
+    "\5ci--v2v128.load32_zero\00" "\5di--v3v128.load64_zero\00" "\5ev--v-f32x4.demote_f64x2_zero\00"
+    "\5fv--v-f64x2.promote_low_f32x4\00" "\60v--v-i8x16.abs\00" "\61v--v-i8x16.neg\00"
+    "\62v--v-i8x16.popcnt\00" "\63v--i-i8x16.all_true\00" "\64v--i-i8x16.bitmask\00"
+    "\65vv-v-i8x16.narrow_i16x8_s\00" "\66vv-v-i8x16.narrow_i16x8_u\00" "\67v--v-f32x4.ceil\00"
+    "\68v--v-f32x4.floor\00" "\69v--v-f32x4.trunc\00" "\6av--v-f32x4.nearest\00"
+    "\6bvi-v-i8x16.shl\00" "\6cvi-v-i8x16.shr_s\00" "\6dvi-v-i8x16.shr_u\00" "\6evv-v-i8x16.add\00"
+    "\6fvv-v-i8x16.add_sat_s\00" "\70vv-v-i8x16.add_sat_u\00" "\71vv-v-i8x16.sub\00"
+    "\72vv-v-i8x16.sub_sat_s\00" "\73vv-v-i8x16.sub_sat_u\00" "\74v--v-f64x2.ceil\00"
+    "\75v--v-f64x2.floor\00" "\76vv-v-i8x16.min_s\00" "\77vv-v-i8x16.min_u\00"
+    "\78vv-v-i8x16.max_s\00" "\79vv-v-i8x16.max_u\00" "\7av--v-f64x2.trunc\00"
+    "\7bvv-v-i8x16.avgr_u\00" "\7cv--v-i16x8.extadd_pairwise_i8x16_s\00"
+    "\7dv--v-i16x8.extadd_pairwise_i8x16_u\00" "\7ev--v-i32x4.extadd_pairwise_i16x8_s\00"
+    "\7fv--v-i32x4.extadd_pairwise_i16x8_u\00" "\80v--v-i16x8.abs\00" "\81v--v-i16x8.neg\00"
+    "\82vv-v-i16x8.q15mulr_sat_s\00" "\83v--i-i16x8.all_true\00" "\84v--i-i16x8.bitmask\00"
+    "\85vv-v-i16x8.narrow_i32x4_s\00" "\86vv-v-i16x8.narrow_i32x4_u\00"
+    "\87v--v-i16x8.extend_low_i8x16_s\00" "\88v--v-i16x8.extend_high_i8x16_s\00"
+    "\89v--v-i16x8.extend_low_i8x16_u\00" "\8av--v-i16x8.extend_high_i8x16_u\00"
+    "\8bvi-v-i16x8.shl\00" "\8cvi-v-i16x8.shr_s\00" "\8dvi-v-i16x8.shr_u\00" "\8evv-v-i16x8.add\00"
+    "\8fvv-v-i16x8.add_sat_s\00" "\90vv-v-i16x8.add_sat_u\00" "\91vv-v-i16x8.sub\00"
+    "\92vv-v-i16x8.sub_sat_s\00" "\93vv-v-i16x8.sub_sat_u\00" "\94v--v-f64x2.nearest\00"
+    "\95vv-v-i16x8.mul\00" "\96vv-v-i16x8.min_s\00" "\97vv-v-i16x8.min_u\00"
+    "\98vv-v-i16x8.max_s\00" "\99vv-v-i16x8.max_u\00" "\9bvv-v-i16x8.avgr_u\00"
+    "\9cvv-v-i16x8.extmul_low_i8x16_s\00" "\9dvv-v-i16x8.extmul_high_i8x16_s\00"
+    "\9evv-v-i16x8.extmul_low_i8x16_u\00" "\9fvv-v-i16x8.extmul_high_i8x16_u\00"
+    "\a0v--v-i32x4.abs\00" "\a1v--v-i32x4.neg\00" "\a3v--i-i32x4.all_true\00"
+    "\a4v--i-i32x4.bitmask\00" "\a7v--v-i32x4.extend_low_i16x8_s\00"
+    "\a8v--v-i32x4.extend_high_i16x8_s\00" "\a9v--v-i32x4.extend_low_i16x8_u\00"
+    "\aav--v-i32x4.extend_high_i16x8_u\00" "\abvi-v-i32x4.shl\00" "\acvi-v-i32x4.shr_s\00"
+    "\advi-v-i32x4.shr_u\00" "\aevv-v-i32x4.add\00" "\b1vv-v-i32x4.sub\00" "\b5vv-v-i32x4.mul\00"
+    "\b6vv-v-i32x4.min_s\00" "\b7vv-v-i32x4.min_u\00" "\b8vv-v-i32x4.max_s\00"
+    "\b9vv-v-i32x4.max_u\00" "\bavv-v-i32x4.dot_i16x8_s\00" "\bcvv-v-i32x4.extmul_low_i16x8_s\00"
+    "\bdvv-v-i32x4.extmul_high_i16x8_s\00" "\bevv-v-i32x4.extmul_low_i16x8_u\00"
+    "\bfvv-v-i32x4.extmul_high_i16x8_u\00" "\c0v--v-i64x2.abs\00" "\c1v--v-i64x2.neg\00"
+    "\c3v--i-i64x2.all_true\00" "\c4v--i-i64x2.bitmask\00" "\c7v--v-i64x2.extend_low_i32x4_s\00"
+    "\c8v--v-i64x2.extend_high_i32x4_s\00" "\c9v--v-i64x2.extend_low_i32x4_u\00"
+    "\cav--v-i64x2.extend_high_i32x4_u\00" "\cbvi-v-i64x2.shl\00" "\ccvi-v-i64x2.shr_s\00"
+    "\cdvi-v-i64x2.shr_u\00" "\cevv-v-i64x2.add\00" "\d1vv-v-i64x2.sub\00" "\d5vv-v-i64x2.mul\00"
+    "\d6vv-v-i64x2.eq\00" "\d7vv-v-i64x2.ne\00" "\d8vv-v-i64x2.lt_s\00" "\d9vv-v-i64x2.gt_s\00"
+    "\davv-v-i64x2.le_s\00" "\dbvv-v-i64x2.ge_s\00" "\dcvv-v-i64x2.extmul_low_i32x4_s\00"
+    "\ddvv-v-i64x2.extmul_high_i32x4_s\00" "\devv-v-i64x2.extmul_low_i32x4_u\00"
+    "\dfvv-v-i64x2.extmul_high_i32x4_u\00" "\e0v--v-f32x4.abs\00" "\e1v--v-f32x4.neg\00"
+    "\e3v--v-f32x4.sqrt\00" "\e4vv-v-f32x4.add\00" "\e5vv-v-f32x4.sub\00" "\e6vv-v-f32x4.mul\00"
+    "\e7vv-v-f32x4.div\00" "\e8vv-v-f32x4.min\00" "\e9vv-v-f32x4.max\00" "\eavv-v-f32x4.pmin\00"
+    "\ebvv-v-f32x4.pmax\00" "\ecv--v-f64x2.abs\00" "\edv--v-f64x2.neg\00" "\efv--v-f64x2.sqrt\00"
+    "\f0vv-v-f64x2.add\00" "\f1vv-v-f64x2.sub\00" "\f2vv-v-f64x2.mul\00" "\f3vv-v-f64x2.div\00"
+    "\f4vv-v-f64x2.min\00" "\f5vv-v-f64x2.max\00" "\f6vv-v-f64x2.pmin\00" "\f7vv-v-f64x2.pmax\00"
+    "\f8v--v-i32x4.trunc_sat_f32x4_s\00" "\f9v--v-i32x4.trunc_sat_f32x4_u\00"
+    "\fav--v-f32x4.convert_i32x4_s\00" "\fbv--v-f32x4.convert_i32x4_u\00"
+    "\fcv--v-i32x4.trunc_sat_f64x2_s_zero\00" "\fdv--v-i32x4.trunc_sat_f64x2_u_zero\00"
+    "\fev--v-f64x2.convert_low_i32x4_s\00" "\ffv--v-f64x2.convert_low_i32x4_u\00"
+    "\00\00")
+
+  (data (i32.const 48000) "v128\00v128.const\00")
+  (data (i32.const 48016) "i8x16\00i16x8\00i32x4\00i64x2\00f32x4\00f64x2\00")
+  ;; Lane counts for extract and replace subopcodes 21 through 34.
+  (data (i32.const 54000) "\10\10\10\08\08\08\04\04\02\02\04\04\02\02")
+
+  ;; Return the descriptor address so that 0xff remains a valid subopcode.
+  (func $vector-opcode (param $t i32) (result i32) (local $p i32) (local $word i32)
+    (local.set $p (i32.const 48064))
+    (loop $more
+      (if (i32.eqz (i32.load8_u offset=1 (local.get $p))) (then (return (i32.const 0))))
+      (local.set $word (i32.add (local.get $p) (i32.const 6)))
+      (if (i32.eqz (call $is (local.get $t) (local.get $word)))
+        (then
+          (local.set $p (i32.add (call $len (local.get $word)) (i32.add (local.get $word) (i32.const 1))))
+          (br $more))))
+    local.get $p)
+
+  ;; Semantic ID 123 belongs to the last nominal type. Keep vector ID 128
+  ;; distinct from scalar types and from read-only IDs starting at 130.
+  (func $wasm-type (param $t i32) (result i32)
+    (if (call $is (local.get $t) (i32.const 48000)) (then (return (i32.const 128))))
+    (call $type (local.get $t)))
+
+  ;; Decode a single operand or result in a vector descriptor.
+  (func $vector-type (param $tag i32) (result i32)
+    (if (i32.eq (local.get $tag) (i32.const 45)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $tag) (i32.const 118)) (then (return (i32.const 128))))
+    (if (i32.eq (local.get $tag) (i32.const 105)) (then (return (i32.const 127))))
+    (if (i32.eq (local.get $tag) (i32.const 73)) (then (return (i32.const 126))))
+    (select (i32.const 125) (i32.const 124) (i32.eq (local.get $tag) (i32.const 102))))
+
+  ;; Encode all 16 bytes in lane order. Narrow integer lanes accept the
+  ;; union of the signed and unsigned ranges just like scalar literals.
+  (func $vector-constant (param $p i32) (result i32)
+    (local $shape i32) (local $width i32) (local $left i32) (local $v i64)
+    (block $found
+      (loop $shapes
+        (br_if $found (call $is (local.get $p) (i32.add (i32.const 48016)
+              (i32.mul (local.get $shape) (i32.const 6)))))
+        (local.set $shape (i32.add (local.get $shape) (i32.const 1)))
+        (call $require (i32.lt_u (local.get $shape) (i32.const 6)) (local.get $p))
+        (br $shapes)))
+    (local.set $width (i32.shl (i32.const 1) (select (i32.sub (local.get $shape) (i32.const 2))
+          (local.get $shape) (i32.ge_u (local.get $shape) (i32.const 4)))))
+    (local.set $left (i32.const 16))
+    (loop $lanes
+      (local.set $p (call $next (local.get $p)))
+      (if (i32.ge_u (local.get $shape) (i32.const 4))
+        (then (call $float (local.get $p) (i32.eq (local.get $width) (i32.const 8))))
+        (else
+          (local.set $v (call $integer (local.get $p) (i32.eq (local.get $width) (i32.const 8)) (i32.const 0)))
+          (if (i32.eq (local.get $width) (i32.const 1))
+            (then
+              (call $require (i64.le_u (i64.add (local.get $v) (i64.const 128)) (i64.const 383)) (local.get $p))
+              (i64.store8 (call $reserve (i32.const 1)) (local.get $v))))
+          (if (i32.eq (local.get $width) (i32.const 2))
+            (then
+              (call $require (i64.le_u (i64.add (local.get $v) (i64.const 32768)) (i64.const 98303)) (local.get $p))
+              (i64.store16 (call $reserve (i32.const 2)) (local.get $v))))
+          (if (i32.eq (local.get $width) (i32.const 4))
+            (then (i64.store32 (call $reserve (i32.const 4)) (local.get $v))))
+          (if (i32.eq (local.get $width) (i32.const 8))
+            (then (i64.store (call $reserve (i32.const 8)) (local.get $v))))))
+      (local.set $left (i32.sub (local.get $left) (local.get $width)))
+      (br_if $lanes (local.get $left)))
+    (call $next (local.get $p)))
+
+  ;; Memory lane instructions accept an omitted memory index. A single
+  ;; number followed by an instruction is the lane, not the memory.
+  (func $vector-attribute (param $p i32) (param $word i32) (param $length i32) (result i32)
+    (if (i32.or (i32.ne (call $kind (local.get $p)) (i32.const 1))
+        (i32.le_u (call $size (local.get $p)) (local.get $length))) (then (return (i32.const 0))))
+    (call $equal (i32.load (local.get $p)) (local.get $word) (local.get $length)))
+
+  ;; Look ahead for the second index or a memory attribute.
+  (func $vector-memory-index (param $p i32) (param $lanes i32) (result i32)
+    (if (i32.eqz (call $index-token (local.get $p))) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $lanes)) (then (return (i32.const 1))))
+    (local.set $p (call $next (local.get $p)))
+    (i32.or (call $index-token (local.get $p))
+      (i32.or (call $vector-attribute (local.get $p) (i32.const 5360) (i32.const 7))
+        (call $vector-attribute (local.get $p) (i32.const 5540) (i32.const 6)))))
+
+  ;; Read one checked lane index. Shuffle indices select from both operands.
+  (func $vector-lane (param $p i32) (param $lanes i32) (result i32) (local $v i32)
+    (local.set $v (call $nat (local.get $p)))
+    (call $require (i32.lt_u (local.get $v) (local.get $lanes)) (local.get $p))
+    local.get $v)
+
+  ;; Parse and emit one stable vector operation. Keep immediate state local
+  ;; to this invocation while nested operand expressions compile recursively.
+  (func $simd (param $t i32) (param $desc i32) (param $folded i32) (result i32)
+    (local $p i32) (local $op i32) (local $align i32) (local $offset i32) (local $mem i32)
+    (local $lanes i32) (local $lane i32) (local $shuffle i32) (local $i i32) (local $ty i32)
+    (local.set $op (i32.load8_u (local.get $desc)))
+    (local.set $p (call $next (local.get $t)))
+    (local.set $align (i32.load8_u offset=5 (local.get $desc)))
+    (local.set $mem (i32.ne (local.get $align) (i32.const 45)))
+    (if (local.get $mem)
+      (then
+        (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $t))
+        (local.set $align (i32.sub (local.get $align) (i32.const 48)))
+        (if (call $range (local.get $op) (i32.const 84) (i32.const 91))
+          (then (local.set $lanes (i32.shr_u (i32.const 16) (local.get $align)))))
+        (if (call $vector-memory-index (local.get $p) (local.get $lanes))
+          (then (local.set $p (call $state-index (local.get $p) (i32.const 0)))))
+        (if (call $vector-attribute (local.get $p) (i32.const 5360) (i32.const 7))
+          (then
+            (local.set $offset (call $attribute (local.get $p) (i32.const 7)))
+            (local.set $p (call $next (local.get $p)))))
+        (if (call $vector-attribute (local.get $p) (i32.const 5540) (i32.const 6))
+          (then
+            (local.set $i (call $attribute (local.get $p) (i32.const 6)))
+            (call $require (i32.eq (i32.popcnt (local.get $i)) (i32.const 1)) (local.get $p))
+            (call $require (i32.le_u (i32.ctz (local.get $i)) (local.get $align)) (local.get $p))
+            (local.set $align (i32.ctz (local.get $i)))
+            (local.set $p (call $next (local.get $p)))))))
+    (if (call $range (local.get $op) (i32.const 21) (i32.const 34))
+      (then (local.set $lanes (i32.load8_u offset=53979 (local.get $op)))))
+    (if (local.get $lanes)
+      (then
+        (local.set $lane (call $vector-lane (local.get $p) (local.get $lanes)))
+        (local.set $p (call $next (local.get $p)))))
+    (if (i32.eq (local.get $op) (i32.const 13))
+      (then
+        (local.set $shuffle (local.get $p))
+        (local.set $i (i32.const 16))
+        (loop $skip-indices
+          (call $require (call $kind (local.get $p)) (local.get $t))
+          (local.set $p (call $next (local.get $p)))
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (br_if $skip-indices (local.get $i)))))
+    (if (i32.and (local.get $folded) (i32.ne (local.get $op) (i32.const 12)))
+      (then
+        (block $done
+          (loop $operands
+            (br_if $done (i32.eqz (call $kind (local.get $p))))
+            (call $require (call $list (local.get $p)) (local.get $p))
+            (call $finish (call $instruction (call $head (local.get $p)) (i32.const 1)))
+            (local.set $p (call $next (local.get $p)))
+            (br $operands)))))
+    (local.set $i (i32.const 3))
+    (loop $consume
+      (local.set $ty (call $vector-type (i32.load8_u (i32.add (local.get $desc) (local.get $i)))))
+      (if (local.get $ty) (then (call $pop (local.get $ty) (local.get $t))))
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (br_if $consume (local.get $i)))
+    (call $push (local.get $t) (call $vector-type (i32.load8_u offset=4 (local.get $desc))))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
+    (call $probe (local.get $t))
+    (call $byte (i32.const 253))
+    (call $uleb (local.get $op))
+    (if (i32.eq (local.get $op) (i32.const 12))
+      (then (return (call $vector-constant (local.get $p)))))
+    (if (local.get $mem) (then (call $uleb (local.get $align)) (call $uleb (local.get $offset))))
+    (if (local.get $lanes) (then (call $byte (local.get $lane))))
+    (if (local.get $shuffle)
+      (then
+        (loop $emit-indices
+          (call $byte (call $vector-lane (local.get $shuffle) (i32.const 32)))
+          (local.set $shuffle (call $next (local.get $shuffle)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $emit-indices (i32.lt_u (local.get $i) (i32.const 16))))))
+    local.get $p)
+
+
   ;; Look up the instruction spelling in the compact opcode table.
   (func $opcode (param $t i32) (param $quiet i32) (result i32) (local $p i32) (local $name i32)
+    (local $descriptor i32)
     (local.set $p (i32.const 8192))
     (loop $more
       (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 255))
         (then
           (if (local.get $quiet) (then (return (i32.const 255))))
+          (local.set $descriptor (call $vector-opcode (local.get $t)))
+          (if (local.get $descriptor) (then (return (local.get $descriptor))))
           ;; Preserve the location trailer understood by older source tools.
           (call $detail (i32.const 4720) (call $len (i32.const 4720)))
           (call $bad (local.get $t))))
@@ -1649,8 +1904,9 @@
     (local.set $id (call $lookup (local.get $name)))
     (call $require (local.get $id) (local.get $name))
     local.get $id)
-  ;; Erase a semantic scalar to its Wasm representation.
+  ;; Erase a semantic type to its Wasm representation.
   (func $rep (param $ty i32) (result i32)
+    (if (i32.eq (local.get $ty) (i32.const 128)) (then (return (i32.const 123))))
     (if (i32.ge_u (local.get $ty) (i32.const 124)) (then (return (local.get $ty))))
     (i32.load offset=8 (call $desc (local.get $ty))))
   ;; Return the storage width of a scalar in bytes.
@@ -1717,7 +1973,7 @@
       (if (local.get $method)
         (then
           (call $require (call $form (local.get $f) (i32.const 5020)) (local.get $f))
-          (call $finish (call $parse-signature (call $members (local.get $f)) (i32.const 7600000))))
+          (call $finish (call $parse-signature (call $members (local.get $f)) (i32.const 7600000) (i32.const 0))))
         (else
           (call $require (call $form (local.get $f) (i32.const 6060)) (local.get $f))
           (local.set $arg (call $next (call $members (local.get $f))))
@@ -1791,7 +2047,7 @@
       (local.set $i (i32.load offset=4 (local.get $slot)))
       (call $check (i32.lt_u (local.get $i) (global.get $functions)) (i32.const 6340) (local.get $f))
       (local.set $sig (i32.const 7600000))
-      (call $finish (call $parse-signature (call $members (local.get $f)) (local.get $sig)))
+      (call $finish (call $parse-signature (call $members (local.get $f)) (local.get $sig) (i32.const 0)))
       (call $check (call $equal (local.get $sig) (call $signature (local.get $i)) (call $sig-size (local.get $sig)))
         (i32.const 6340) (local.get $f))
       (local.set $f (call $next (local.get $f)))
@@ -2756,6 +3012,8 @@
 
   ;; Preserve the nominal type and any read-only view before erasure.
   (func $diagnostic-type (param $ty i32)
+    (if (i32.eq (local.get $ty) (i32.const 128))
+      (then (call $detail (i32.const 48000) (i32.const 4)) (return)))
     (if (i32.ge_u (local.get $ty) (i32.const 128))
       (then (call $detail (i32.const 6080) (i32.const 8)) (call $detail (i32.const 4740) (i32.const 1))))
     (local.set $ty (i32.and (local.get $ty) (i32.const 127)))
@@ -3127,6 +3385,8 @@
     (local.set $op (call $opcode (local.get $t) (i32.const 0)))
     (if (i32.ge_u (local.get $op) (i32.const 212))
       (then
+        (if (i32.ge_u (local.get $op) (i32.const 48064))
+          (then (return (call $simd (local.get $t) (local.get $op) (local.get $folded)))))
         (if (i32.eq (local.get $op) (i32.const 225))
           (then
             (call $require (local.get $folded) (local.get $t))
@@ -3437,6 +3697,17 @@
   ;; Check and encode a constant initializer of the requested type.
   (func $init (param $p i32) (param $ty i32) (result i32)
     (local $i i32) (local $op i32) (local $arg i32)
+    (if (i32.eq (local.get $ty) (i32.const 128))
+      (then
+        (if (call $is (select (call $head (local.get $p)) (local.get $p) (call $list (local.get $p))) (i32.const 48005))
+          (then
+            (call $byte (i32.const 253)) (call $byte (i32.const 12))
+            (local.set $arg (call $vector-constant
+                (select (call $first (local.get $p)) (call $next (local.get $p)) (call $list (local.get $p)))))
+            (call $byte (i32.const 11))
+            (if (call $list (local.get $p))
+              (then (call $finish (local.get $arg)) (return (call $next (local.get $p)))))
+            (return (local.get $arg))))))
     (if (call $list (local.get $p))
       (then
         (local.set $op (call $opcode (call $head (local.get $p)) (i32.const 0)))
@@ -3453,6 +3724,7 @@
         (call $uleb (local.get $i)))
       (else
         (local.set $ty (call $rep (local.get $ty)))
+        (call $require (i32.ne (local.get $ty) (i32.const 123)) (local.get $p))
         (call $require (i32.eq (local.get $op) (i32.sub (i32.const 192) (local.get $ty))) (local.get $p))
         (if (i32.lt_u (local.get $ty) (i32.const 126))
           (then (call $float (local.get $arg) (i32.eq (local.get $ty) (i32.const 124))))
@@ -3479,8 +3751,8 @@
     (local.set $p (call $descriptor-body (local.get $t) (local.get $mode) (i32.const 3) (global.get $globals)))
     (local.set $mutable (call $form (local.get $p) (i32.const 5140)))
     (if (local.get $mutable)
-      (then (local.set $ty (call $type (call $one (local.get $p)))))
-      (else (local.set $ty (call $type (local.get $p)))))
+      (then (local.set $ty (call $wasm-type (call $one (local.get $p)))))
+      (else (local.set $ty (call $wasm-type (local.get $p)))))
     (i32.store8 offset=7660000 (global.get $globals) (local.get $mutable))
     (global.set $globals (call $bind (i32.const 3178496) (global.get $globals) (local.get $first) (local.get $ty)))
     (if (i32.eqz (local.get $mode)) (then (call $item (i32.const 6))))
@@ -3512,7 +3784,7 @@
     (i32.eqz (call $lookup (local.get $p))))
 
   ;; Collect consecutive parameter or result declarations.
-  (func $parse-vector (param $p i32) (param $word i32) (param $v i32) (param $endp i32) (result i32)
+  (func $parse-vector (param $p i32) (param $word i32) (param $v i32) (param $endp i32) (param $scalar i32) (result i32)
     (local $a i32) (local $out i32)
     (local.set $out (local.get $v))
     (block $done
@@ -3529,7 +3801,9 @@
             (then
               (local.set $out (i32.add (local.get $out) (i32.const 1)))
               (call $limit (local.get $out) (local.get $endp))
-              (i32.store8 (local.get $out) (call $type (local.get $a)))
+              (i32.store8 (local.get $out) (if (result i32) (local.get $scalar)
+                  (then (call $type (local.get $a)))
+                  (else (call $wasm-type (local.get $a)))))
               (local.set $a (call $next (local.get $a)))
               (br $types))))
         (local.set $p (call $next (local.get $p)))
@@ -3538,11 +3812,12 @@
     local.get $p)
 
   ;; Read the parameter and result vectors into a bounded signature.
-  (func $parse-signature (param $p i32) (param $sig i32) (result i32)
+  ;; Test and benchmark interfaces are scalar even for unused members.
+  (func $parse-signature (param $p i32) (param $sig i32) (param $scalar i32) (result i32)
     (local.set $p (call $parse-vector (local.get $p) (i32.const 5160) (local.get $sig)
-        (i32.add (local.get $sig) (i32.const 126))))
+        (i32.add (local.get $sig) (i32.const 126)) (local.get $scalar)))
     (call $parse-vector (local.get $p) (i32.const 5180) (call $results (local.get $sig))
-      (i32.add (local.get $sig) (i32.const 127))))
+      (i32.add (local.get $sig) (i32.const 127)) (local.get $scalar)))
 
   ;; Record declarations before lowering any bodies, including forward calls.
   (func $declare (param $t i32) (param $import i32)
@@ -3674,7 +3949,7 @@
             (loop $var
               (local.set $ty (select (call $next (local.get $a)) (local.get $a) (call $has-name (local.get $a))))
               (global.set $locals (call $bind (i32.const 3211264) (global.get $locals)
-                  (select (i32.const 0) (local.get $a) (i32.eq (local.get $a) (local.get $ty))) (call $type (local.get $ty))))
+                  (select (i32.const 0) (local.get $a) (i32.eq (local.get $a) (local.get $ty))) (call $wasm-type (local.get $ty))))
               (local.set $argc (i32.add (local.get $argc) (local.get $param)))
               (local.set $a (call $next (local.get $ty)))
               (br_if $var (call $kind (local.get $a)))))
@@ -3983,6 +4258,7 @@
 
   ;; Match native case IDs. Sign-extend i32 but zero-extend f32 bits.
   (func $case-number (param $t i32) (param $ty i32) (result i64)
+    (call $require (i32.ne (local.get $ty) (i32.const 128)) (local.get $t))
     (local.set $ty (call $rep (local.get $ty)))
     (if (i32.eq (local.get $ty) (i32.const 124))
       (then (return (call $float-bits (local.get $t) (i32.const 52) (i32.const 1023)))))
@@ -4294,6 +4570,7 @@
     (call $finish (call $next (local.get $e)))
     (call $require (i32.eq (i32.load8_u (call $results (local.get $sig))) (i32.const 1)) (local.get $t))
     (local.set $ty (call $rep (i32.load8_u offset=1 (call $results (local.get $sig)))))
+    (call $require (i32.ne (local.get $ty) (i32.const 123)) (local.get $t))
     (local.set $e (call $one (local.get $e)))
     (global.set $trap (call $trap-kind (local.get $e)))
     (if (i32.eqz (global.get $trap))
@@ -4385,7 +4662,7 @@
       (call $suite-name (local.get $name))
       (local.set $sig (call $signature (global.get $cases)))
       (global.set $cases (call $bind (i32.const 3145728) (global.get $cases) (local.get $name) (i32.const 0)))
-      (call $finish (call $parse-signature (call $next (local.get $name)) (local.get $sig)))
+      (call $finish (call $parse-signature (call $next (local.get $name)) (local.get $sig) (i32.const 1)))
       ;; Reuse the consumed func keyword as a string view without the '$'.
       (i32.store offset=16 (local.get $p) (i32.add (i32.load (local.get $name)) (i32.const 1)))
       (i32.store offset=20 (local.get $p) (i32.sub (call $size (local.get $name)) (i32.const 1)))
@@ -4427,7 +4704,7 @@
       (local.set $index (i32.load offset=4 (call $slot (i32.const 3900000) (local.get $slot))))
       (call $check (i32.lt_u (local.get $index) (global.get $functions)) (i32.const 5910) (local.get $name))
       (local.set $actual (call $signature (local.get $index)))
-      (call $finish (call $parse-signature (call $next (local.get $name)) (local.get $expected)))
+      (call $finish (call $parse-signature (call $next (local.get $name)) (local.get $expected) (i32.const 1)))
       (call $check (i32.and (call $same-core-vector (local.get $expected) (local.get $actual))
           (call $same-core-vector (call $results (local.get $expected)) (call $results (local.get $actual))))
         (i32.const 5910) (local.get $name))
@@ -4752,7 +5029,7 @@
     (call $finish (call $next (local.get $f)))
     (call $limit (global.get $type-top) (i32.const 4095))
     (local.set $sig (i32.add (i32.const 7800000) (i32.mul (global.get $type-top) (i32.const 128))))
-    (call $finish (call $parse-signature (call $first (local.get $f)) (local.get $sig)))
+    (call $finish (call $parse-signature (call $first (local.get $f)) (local.get $sig) (i32.const 0)))
     (global.set $type-count (call $bind (global.get $type-base) (global.get $type-count) (local.get $name) (local.get $sig)))
     (global.set $type-top (i32.add (global.get $type-top) (i32.const 1)))
     (i32.store offset=4 (local.get $t) (local.get $sig)))
@@ -4790,10 +5067,10 @@
   (func $use-signature (param $p i32) (param $sig i32) (result i32)
     (local $expected i32) (local $start i32)
     (if (i32.eqz (call $form (local.get $p) (i32.const 5420)))
-      (then (return (call $parse-signature (local.get $p) (local.get $sig)))))
+      (then (return (call $parse-signature (local.get $p) (local.get $sig) (i32.const 0)))))
     (local.set $expected (call $lookup-type (local.get $p)))
     (local.set $start (call $next (local.get $p)))
-    (local.set $p (call $parse-signature (local.get $start) (local.get $sig)))
+    (local.set $p (call $parse-signature (local.get $start) (local.get $sig) (i32.const 0)))
     (if (i32.eq (local.get $p) (local.get $start))
       (then (memory.copy (local.get $sig) (local.get $expected) (i32.const 128)))
       (else (call $check-signature (local.get $sig) (local.get $expected) (local.get $start))))

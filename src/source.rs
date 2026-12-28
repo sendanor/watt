@@ -989,10 +989,12 @@ fn local_type_location(
     None
 }
 
-// The C0 profile still excludes reference types. Parameter slots
+// Suite bindings still use scalar arguments even when production code
+// accepts vectors. Both profiles exclude references. Parameter slots
 // precede result slots in both the binary and the source declaration.
 fn unsupported_signature_operand(
     signature: &wasmparser::FuncType,
+    scalar_only: bool,
 ) -> Option<(usize, &wasmparser::ValType)> {
     use wasmparser::ValType;
     signature
@@ -1000,7 +1002,7 @@ fn unsupported_signature_operand(
         .iter()
         .chain(signature.results())
         .enumerate()
-        .find(|(_, ty)| matches!(ty, ValType::Ref(_)))
+        .find(|(_, ty)| matches!(ty, ValType::Ref(_)) || scalar_only && matches!(ty, ValType::V128))
 }
 
 fn signature_location<'a>(
@@ -1025,7 +1027,7 @@ fn signature_location<'a>(
     // individual function operand to highlight.
     let declared = root.declaration("type", &[], index);
     let operand = match &group.types().next()?.composite_type.inner {
-        CompositeInnerType::Func(signature) => unsupported_signature_operand(signature),
+        CompositeInnerType::Func(signature) => unsupported_signature_operand(signature, false),
         _ => None,
     };
     let Some((operand, _)) = operand else {

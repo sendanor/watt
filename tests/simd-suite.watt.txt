@@ -1,0 +1,9 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(interface $Vectors
+  ;; Return the incremented last lane through the scalar test interface.
+  (func $inc (param i32) (result i32)))
+(test-suite $Boundaries
+  (target $Vectors)
+  (test $inc $wrap (args 2147483647) (expect -2147483648)))

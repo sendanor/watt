@@ -64,6 +64,23 @@ pages and denies 129 and 160. Its 8 MiB limit differs from the Studio tool
 limit and the native 16 MiB default. A one-page memory64 probe demonstrates
 address width only. The atomic probe uses one thread.
 
+## Stable SIMD implementation
+
+The candidate uses standard `v128` and the fixed-width `0xfd` instruction set.
+C0 validates with the WebAssembly 2.0 feature set minus reference types.
+The self-hosted compiler uses the same vector type in flat and folded WAT.
+WATT Studio explicitly disables relaxed instructions when enabling SIMD in
+the interpreter. The test cache excludes modules that use vectors. Profile
+instrumentation skips lane and memory immediates, constants and shuffles
+when counting instruction sites. Memory effect declarations cover vector
+loads and stores, including partial transfers.
+
+The same 36 probes gave 14 successful builds each for C0, C1 and C3,
+16 successful calls from precompiled modules in the CLI and 28 in the local
+Studio interpreter. Only `simd` and `simd_csv` changed from rejected to accepted.
+The profile limits and the other 34 outcomes were unchanged. This is a
+local result. It does not describe the deployed service.
+
 ## SIMD acceptance procedure
 
 1. Compare flat and folded WAT with WABT and an independent Wasm validator.

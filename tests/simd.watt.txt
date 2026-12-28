@@ -1,0 +1,19 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  (alias $Word i32)
+  (memory 1)
+
+  ;; Add one to four words and select the last lane.
+  (func $inc (export "inc") (param $n $Word) (result $Word)
+    (test (args 41) (expect 42))
+    (local $v v128)
+    (local.set $v (i32x4.add (i32x4.splat (local.get $n)) (v128.const i32x4 1 1 1 1)))
+    (v128.store offset=128 align=1 (i32.const 0) (local.get $v))
+    (i32x4.extract_lane 3 (v128.load offset=128 align=1 (i32.const 0))))
+
+  ;; Return a scalar through the command ABI.
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    (call $inc (i32.const 41))))

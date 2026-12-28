@@ -41,7 +41,7 @@ lowers to an ordinary Wasm conditional trap by default. With the setting off,
 eligible dynamic checks emit no instructions and remain subject to type
 validation.
 
-The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with the reference-types extension disabled. C0 accepts stable SIMD. [Guest parity](../PLAN.md) is in progress. Use explicit function signatures. The following forms work in both compilers.
+The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with the reference-types extension disabled. Use explicit function signatures. The following forms work in both compilers.
 
 | Area | Supported input |
 | --- | --- |
@@ -50,13 +50,18 @@ The [C0 validator](seed.md#c0-profile) targets WebAssembly 2.0 with the referenc
 | [Bindings](../examples/compat/native.wat) | Standalone or inline native imports of functions, globals, memory and tables. Put imports before definitions. Inline and separate exports, aliases and re-exports. One optional start function with no arguments or results. Local imports bind functions or check signatures. |
 | [Control](../examples/compat/control.wat) | Flat and folded `block`, `loop` and `if` with parameters, results and type uses. Named and numeric labels, `br`, `br_if`, `br_table`, `return`, `unreachable`, `nop`, `drop` and untyped `select`. Loop branches take inputs. Block and function branches take results. Unreachable code follows Wasm stack polymorphism rules. |
 | [Numbers](../examples/compat/floats.wat) | Scalar arithmetic, comparisons, conversions, reinterpretation, sign extension and saturating truncation. Decimal and hexadecimal literals, separators, exponents, infinities and NaNs with optional payload. The guest rounds to nearest with ties to even. Limit floating literals to 768 mantissa digits and exponent magnitudes to 4096. |
-| State | Mutable and immutable numeric globals. Initialize with a constant or an immutable imported global of the same type. One memory32 and one `funcref` table, each optional, with a minimum and optional maximum. Active segments accept an `i32` constant or immutable imported `i32` global as the offset. |
+| [Fixed-width SIMD](../tests/simd.watt.txt) | Standard `v128` parameters, results, locals, globals and block types. Use the same flat or folded instructions as WAT. All six constant shapes, lane indices, shuffles, memory operations and vector arithmetic use standard immediates. |
+| State | Mutable and immutable numeric or vector globals. Initialize with a constant or an immutable imported global of the same type. One memory32 and one `funcref` table, each optional, with a minimum and optional maximum. Active segments accept an `i32` constant or immutable imported `i32` global as the offset. |
 | [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. |
 | [Table](../examples/compat/segments.wat) | Active, passive and declarative function-index segments. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls accept type uses or inline signatures. |
 | [Tests](../examples/compat/report.watt) | Place tests after the function's inline exports, type use, parameters and results, before the first instruction. Local declarations may precede or follow a test. Use numeric arguments with one numeric result or an [expected trap](../examples/contracts/numbers.watt). The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
 | [Standalone tests](../examples/agent/checks.watt) | Declare an `interface` with named functions followed by one named `test-suite` targeting it. Use `(test $add (args 2 3) (expect 5))`. Every declared function must match a target export, including functions without cases. Both test and benchmark interfaces require numeric parameters and results even for unused members. |
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, SIMD, threads, GC, memory64, components and annotations fall outside this profile.
+Use a scalar wrapper to pass test inputs and observe vector results. Standalone test and benchmark interfaces accept scalar types only, even for an unused member. A vector-valued program export can be called by another Wasm module. The command line cannot supply a vector argument. Scalar programs remain usable on hosts without SIMD. A module that uses vectors requires host support.
+
+The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
+
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Typed select, relaxed SIMD, threads, GC, memory64, components and annotations fall outside this profile.
 
 ## Combined tests
 

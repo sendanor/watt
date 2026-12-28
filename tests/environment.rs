@@ -6711,3 +6711,39 @@ fn benchmark_output_cannot_replace_a_directory() {
     assert_eq!(p.read("dev/files/used.wasm/keep"), b"preserve");
     assert_eq!(p.read("dev/files/candidate.wasm"), saved);
 }
+
+#[test]
+fn vectors_keep_scalar_suite_bindings_and_disk_results() {
+    let source = include_str!("simd.watt.txt");
+    let checks = include_str!("simd-suite.watt.txt");
+    for directory in [true, false] {
+        let p = workspace("vector-bindings", directory);
+        put(&p, "vectors.watt", source);
+        put(&p, "checks.watt", checks);
+        put(
+            &p,
+            "bad.watt",
+            &source.replace("extract_lane 3", "extract_lane 4"),
+        );
+        let result = script(
+            &p,
+            "test vectors.watt --suite checks.watt app.wasm tests.wasm\nrun app.wasm\n",
+            0,
+        );
+        assert_eq!(
+            result,
+            "PASS test_inc (1)\nPASS test_main (1)\nPASS test_inc@wrap (1)\n42\n"
+        );
+        let snapshot = || {
+            if directory {
+                [p.read("dev/files/app.wasm"), p.read("dev/.watt-disk")]
+            } else {
+                [p.read("dev"), Vec::new()]
+            }
+        };
+        let saved = snapshot();
+        let error = shell(&p, &["build", "bad.watt", "app.wasm"], 2);
+        assert!(error.contains("near byte"), "{error}");
+        assert_eq!(snapshot(), saved);
+    }
+}

@@ -327,6 +327,22 @@ fn compiler_source_lines() -> Result<()> {
     let bench = ["bench", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     let square = include_str!("../examples/measure/square.watt");
     let suite = include_str!("../examples/measure/square-bench.watt");
+    // Unused declarations still describe calls made by a scalar harness.
+    for (example, command) in [
+        (include_str!("../examples/agent/checks.watt"), &tests),
+        (suite, &bench),
+    ] {
+        for signature in ["(param i32 v128)", "(result v128)"] {
+            let bad = example.replacen(
+                "(interface $Math",
+                &format!("(interface $Math (func $extra {signature})"),
+                1,
+            );
+            assert_ne!(example, bad);
+            run(&bad, command, 2, Host::Normal)?;
+        }
+    }
+
     run(square, &bench, 0, Host::Normal)?;
     let external = [
         "bench",
@@ -711,6 +727,49 @@ fn compiler_source_lines() -> Result<()> {
         "(module (func (result f64) f64.const -1e-1101))",
     ] {
         run(wat, &build, 0, Host::Normal)?;
+    }
+    // Keep distinct type ID 123 available alongside the core vector type.
+    let distinct = (1..=122)
+        .map(|i| format!("(distinct $D{i} i64)"))
+        .collect::<String>();
+    run(
+        &format!("(module {distinct} (func (param $D122 v128) (result $D122 v128) local.get 0 local.get 1))"),
+        &build, 0, Host::Normal,
+    )?;
+    run(
+        "(module (func (result v128) v128.const i32x4 0 0 0 0))",
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    run(
+        r#"(module
+        (memory $m 1)
+        (global v128 v128.const i8x16 -128 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13)
+        (global v128 (v128.const i16x8 -32768 65535 1 2 3 4 5 6))
+        (func (result i32)
+          (v128.store $m offset=128 align=1 (i32.const 0)
+            (v128.bitselect (v128.const f32x4 -0 nan:0x42 2 3)
+              (v128.const f64x2 1.5 -inf) (v128.const i64x2 0 -1)))
+          (i64x2.splat (i64.const 42)) drop
+          (f32x4.splat (f32.const 0)) drop
+          (f64x2.splat (f64.const 0)) drop
+          (i8x16.shuffle 31 30 29 28 27 26 25 24 7 6 5 4 3 2 1 0
+            (v128.load8_lane 0 15 (i32.const 0) (global.get 0))
+            (v128.load16_lane $m offset=128 align=1 7 (i32.const 0) (global.get 1)))
+          i32x4.extract_lane 1))"#,
+        &["mapped", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
+    for text in [
+        "(module (func $v (param v128)) (func i32.const 0 call $v))",
+        "(module (func $v (param i32)) (func v128.const i64x2 0 0 call $v))",
+        "(module (func (result v128) (v128.const i32x4 0 0 0 0 1)))",
+        "(module (global v128 (i32.const 0)))",
+        "(module (func (result v128) (v128.const bad 0)))",
+    ] {
+        run(text, &build, 2, Host::Normal)?;
     }
     for wat in include_str!("compat-invalid.txt").lines() {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
@@ -3980,6 +4039,15 @@ fn measurement_driver_source_lines() -> Result<()> {
     for text in [
         include_str!("../examples/compat/segments.wat"),
         boundary.as_str(),
+        r#"(module (memory 1)
+          (func $lane (param v128) (result i32) local.get 0 i32x4.extract_lane 0)
+          (func (export "main") (result i32)
+            i32.const 0 v128.const i32x4 42 11 253 64 v128.store offset=128
+            i32.const 0 i32.const 0 v128.load32_zero offset=128
+            v128.load8_lane offset=128 15
+            v128.const i64x2 0 0
+            i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 31
+            call $lane))"#,
     ] {
         let bytes = wat::parse_str(text)?;
         arena.write(&mut store, 0, &bytes)?;
