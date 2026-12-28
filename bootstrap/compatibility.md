@@ -64,7 +64,9 @@ The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64, components and annotations fall outside this shared profile. The [native C0 profile](seed.md#c0-profile) separately supports branch hints and explicit custom sections in ordinary WAT.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64, components and annotations other than explicit custom sections fall outside this shared profile. The [native C0 profile](seed.md#c0-profile) separately supports branch hints in ordinary WAT.
+
+The guest compiler accepts explicit module-level [`@custom` declarations](../tests/custom-sections.wat.txt). Names are UTF-8. Payloads are arbitrary byte strings. Place a record before the first section, before or after a named section present in the source module, or after the last section (the default). Records at the same placement retain source order. The linker contributes records once per runtime dependency before those of its importer. Generated analysis trailers follow user sections. Generated suites keep their own metadata. The guest rejects both forms of `metadata.code.branch_hint` until it can remap instruction offsets. Linking preserves other payload bytes without adjusting embedded offsets. The disposable `target` command rejects a user `watt.tests.v1` section because its coverage policy would be ambiguous. Ordinary builds keep the user section.
 
 ### Reference types and tables
 
