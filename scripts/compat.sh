@@ -23,7 +23,9 @@ timed() {
     fi
 }
 cp examples/compat/* examples/types/* bootstrap/compiler.watt "$work/"
-if [ "${WATT_COMPAT_REUSE:-}" = 1 ]; then
+# Only this gate may supply the verified inputs to its two boundary suites.
+reuse_bootstrap=${WATT_COMPAT_REUSE-1}
+if [ "$reuse_bootstrap" = 1 ]; then
     WATT="$watt" timed node node scripts/compat-bootstrap.mjs --pin "$work"
 fi
 WATT="$watt" timed node node tests/duplicates-qa.cjs
@@ -246,8 +248,8 @@ shared_bootstrap=
 if [ -f "$work/bootstrap-fixedpoint.json" ]; then
     shared_bootstrap=$(WATT="$watt" timed node node scripts/compat-bootstrap.mjs "$work")
 fi
-WATT="$watt" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-capacity.mjs
-WATT="$watt" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-name-resolution.mjs
+WATT="$watt" WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-capacity.mjs
+WATT="$watt" WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-name-resolution.mjs
 if [ -n "$shared_bootstrap" ]; then
     WATT="$watt" timed node node scripts/compat-bootstrap.mjs --verify "$shared_bootstrap"
 fi

@@ -1,5 +1,6 @@
 use super::*;
 use crate::output::single_line;
+use native::{Bound, Invocation, Results};
 use probes::Site;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -27,12 +28,11 @@ impl Policy {
     fn execute(
         &self,
         bytes: &[u8],
-        name: &str,
-        n: u32,
+        invocation: &mut Invocation,
         sites: &mut [Site],
         sample: bool,
         prefix: &str,
-    ) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
+    ) -> Result<(Results, u64, Vec<Stack>)> {
         let engine = Engine::new(
             Config::new()
                 // Precompiled inputs run once before the counter pass.
@@ -48,12 +48,13 @@ impl Policy {
         )
         .context("create profiling engine")?;
         let module = Module::from_binary(&engine, bytes)?;
+        let buffers = invocation.prepare(&module)?;
         let mut store = host::store(&engine)?;
         store.set_fuel(self.fuel.limit)?;
         store.set_epoch_deadline(1);
+        // TODO WATT-034 Check typed profile calls across the native CLI, WATTLE and Studio.
         let instance = Instance::new(&mut store, &module, &[]).map_err(self.fuel.on_error())?;
-        // TODO WATT-034 Bind checked profile arguments and compare original and instrumented results.
-        let function = host::entry_point(&instance, &mut store, name)?;
+        let mut calls = Bound::bind(invocation, buffers, &instance, &mut store)?;
         let stacks = Arc::new(Mutex::new(Vec::new()));
         if sample {
             let stacks = stacks.clone();
@@ -82,7 +83,6 @@ impl Policy {
                 Ok(UpdateDeadline::Continue(1))
             });
         }
-        let mut results = Vec::with_capacity(n as usize);
         let elapsed = std::thread::scope(|scope| -> Result<u64> {
             let (stop, rx) = mpsc::channel::<()>();
             if sample {
@@ -101,9 +101,7 @@ impl Policy {
                 });
             }
             let start = Instant::now();
-            for _ in 0..n {
-                results.push(function.call(&mut store, ())?);
-            }
+            calls.run(&mut store, invocation.iterations)?;
             let elapsed = start.elapsed().as_nanos().max(1) as u64;
             drop(stop);
             Ok(elapsed)
@@ -124,7 +122,7 @@ impl Policy {
             }
         }
         let data = std::mem::take(&mut *stacks.lock().unwrap());
-        Ok((results, elapsed, data))
+        Ok((calls.finish()?, elapsed, data))
     }
 }
 
@@ -221,6 +219,7 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
+    let mut invocation = Invocation::new(name, n, Some(&o.arguments));
     let mut sources = ProfileSources::default();
     let prebuilt = binary(path);
     let (bytes, map) = if prebuilt {
@@ -231,10 +230,9 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     // Only C0 has a native location table. Typed sources carry the WATT
     // map, while standalone binaries use instruction offsets.
     let Some(map) = map else {
-        let report = profile_guest(
+        let report = profile_wasm(
             &bytes,
-            name,
-            n,
+            &mut invocation,
             if o.json { "json" } else { "text" },
             o.pprof.is_some(),
             (!prebuilt).then_some(&sources),
@@ -255,14 +253,15 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
         site.file = source_label(&sources.root, &site.file);
     }
     let policy = Policy::read()?;
-    let (results, plain, _) = policy.execute(&bytes, name, n, &mut [], false, &prefix)?;
-    let (observed, counted, _) = policy.execute(&copy, name, n, &mut sites, false, &prefix)?;
+    let (results, plain, _) = policy.execute(&bytes, &mut invocation, &mut [], false, &prefix)?;
+    let (observed, counted, _) =
+        policy.execute(&copy, &mut invocation, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let (sampling, stacks) = if o.no_sampling {
         (None, vec![])
     } else {
         let (observed, time, stacks) =
-            policy.execute(&bytes, name, n, &mut sites, true, &prefix)?;
+            policy.execute(&bytes, &mut invocation, &mut sites, true, &prefix)?;
         ensure!(results == observed, "sampling changed results");
         (Some(time), stacks)
     };
@@ -287,23 +286,25 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
         unavailable.push("cpu_samples");
     }
     let wasm_sha256 = sha(&bytes);
+    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel.limit,
+        "sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
+    let timing = durations(plain, counted, sampling);
+    let instructions: u64 = sites.iter().map(|s| s.hits).sum();
+    let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
+    let report = results.report(&invocation, json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,
+        "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
     if let Some(file) = &o.pprof {
         write(
             file,
             &pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable),
         )?;
     }
-    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel.limit,
-        "sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
-    let timing = durations(plain, counted, sampling);
-    let instructions: u64 = sites.iter().map(|s| s.hits).sum();
-    let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
-    o.print(&json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,"results":results,
-        "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
+    o.print(&report)?;
     if !o.json {
         println!(
-            "{} results={results:?} instructions={instructions} growth_bytes={} timing={timing}",
+            "{} {} instructions={instructions} growth_bytes={} timing={timing}",
             single_line(name),
+            results.summary(&report),
             pages * 65536
         );
         if stacks.is_empty() {
@@ -400,13 +401,33 @@ fn preflight(bytes: &[u8]) -> Result<()> {
 // available for a binary, so never synthesize source positions.
 pub(crate) fn profile_guest(
     bytes: &[u8],
-    name: &str,
+    (name, literals): (&str, Option<&[String]>),
     n: u32,
     format: &str,
     pprof: bool,
     sources: Option<&ProfileSources>,
     sample: bool,
 ) -> Result<GuestProfile> {
+    profile_wasm(
+        bytes,
+        &mut Invocation::new(name, n, literals),
+        format,
+        pprof,
+        sources,
+        sample,
+    )
+}
+
+fn profile_wasm(
+    bytes: &[u8],
+    invocation: &mut Invocation,
+    format: &str,
+    pprof: bool,
+    sources: Option<&ProfileSources>,
+    sample: bool,
+) -> Result<GuestProfile> {
+    let name = invocation.name;
+    let n = invocation.iterations;
     let policy = Policy::read()?;
     // The WATT attribute and pprof ABIs accept at most 4096 stacks.
     ensure!(
@@ -452,7 +473,7 @@ pub(crate) fn profile_guest(
     compiler::validate(bytes)?;
     preflight(bytes)
         .map_err(|error| host::Rejection(single_line(&error.to_string()).into_owned()))?;
-    let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
+    let (results, plain, _) = policy.execute(bytes, invocation, &mut [], false, "")?;
     let (mut store, fuel) = driver_store(&engine)?;
     let meter = module.instantiate(&mut store)?;
     let memory = meter
@@ -485,7 +506,7 @@ pub(crate) fn profile_guest(
         });
     }
     let copy = &data[2097152..2097152 + size];
-    let (observed, counted, _) = policy.execute(copy, name, n, &mut sites, false, &prefix)?;
+    let (observed, counted, _) = policy.execute(copy, invocation, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
@@ -493,7 +514,8 @@ pub(crate) fn profile_guest(
     let instrumented_sha256 = sha(copy);
     // Only the original module is sampled. Never sample the inserted probes.
     let (sampling, stacks) = if sample {
-        let (actual, time, frames) = policy.execute(bytes, name, n, &mut sites, true, &prefix)?;
+        let (actual, time, frames) =
+            policy.execute(bytes, invocation, &mut sites, true, &prefix)?;
         ensure!(actual == results, "sampling changed results");
         (Some(time), frames)
     } else {
@@ -542,18 +564,19 @@ pub(crate) fn profile_guest(
     } else {
         Vec::new()
     };
-    let json =
-        json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"results":results,"instructions":instructions,
+    let report = results.report(invocation,
+        json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"instructions":instructions,
         "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,"timing":timing,
-        "unavailable":unavailable})
-        .to_string();
+        "unavailable":unavailable}))?;
+    let json = report.to_string();
     let text = if format == "json" {
         None
     } else {
         let mut text = format!(
-            "{} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}\n\
+            "{} {} instructions={instructions} growth_bytes={growth_bytes} timing={timing}\n\
              CPU samples={} unattributed={missing}\n",
             single_line(name),
+            results.summary(&report),
             stacks.len()
         );
         let row = site_writer(&meter, &mut store)?;

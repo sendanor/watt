@@ -6229,3 +6229,6 @@ test("paired source tests keep user policy sections opaque and bind both outputs
   assert.equal(different.origin, undefined);
   assert.match(invoke(modules.runtime, different.binary, different.suite), /^Error: Ambiguous watt\.tests\.v1 in target/);
 });
+
+import { checkProfileValues } from "./test-profile-values.mjs";
+test("profile transport keeps typed operands and rejects malformed results", () => checkProfileValues(modules));

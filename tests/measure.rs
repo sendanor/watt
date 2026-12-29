@@ -1793,3 +1793,376 @@ fn vector_immediates_do_not_create_profile_sites() {
     compare_counters(&p, &original, &report);
     assert_eq!(p.read("vector.wasm"), original);
 }
+
+#[test]
+fn profile_argument_flags_do_not_consume_options_or_change_bench() {
+    let p = project("profile-arguments");
+    p.put("old.json", "old report");
+    p.put("old.pb", "old profile");
+    let profile = |extra: &[&str]| {
+        let mut args = vec![
+            "profile",
+            "profile.watt",
+            "--report",
+            "old.json",
+            "--pprof",
+            "old.pb",
+        ];
+        args.extend_from_slice(extra);
+        p.cli(&args, 2)
+    };
+    for extra in [
+        &["--arg"][..],
+        &["--arg", ""],
+        &["--arg", "--json"],
+        &["--arg", "--arg", "42"],
+        &["--arg", "-o"],
+    ] {
+        assert!(profile(extra).contains("missing value for --arg"));
+    }
+    assert!(profile(&["--arg", "-1"]).contains("--arg"));
+    assert!(profile(&["--arg", "-1", "--arg", "-1", "--json", "--json"])
+        .contains("duplicate argument --json"));
+    assert!(p
+        .cli(&["bench", "square.watt", "--arg", "42"], 2)
+        .contains("unexpected argument --arg"));
+    assert_eq!(p.read("old.json"), b"old report");
+    assert_eq!(p.read("old.pb"), b"old profile");
+}
+
+const NUMERIC_PROFILE: &str = include_str!("measurement-args.wat.txt");
+
+#[test]
+fn profiles_typed_arguments_across_native_mapped_and_binary_programs() {
+    let p = Project::new("numeric-profile");
+    p.put("sum.wat", NUMERIC_PROFILE);
+    p.put(
+        "typed.watt",
+        r#"(module (alias $Word i32)
+        (func (export "sum") (param $left $Word) (param $right $Word) (result i64)
+            local.get 0 i64.extend_i32_s local.get 1 i64.extend_i32_s i64.add))"#,
+    );
+    p.cli(&["build", "sum.wat", "-o", "sum.wasm"], 0);
+    let production = p.read("sum.wasm");
+    for file in ["sum.wat", "sum.wasm", "typed.watt"] {
+        let report = json_run(
+            &p,
+            &[
+                "profile",
+                file,
+                "--arg",
+                "42",
+                "--invoke",
+                "sum",
+                "--arg",
+                "-1",
+                "--iterations",
+                "2",
+                "--report",
+                "result.json",
+                "--pprof",
+                "result.pb",
+            ],
+        );
+        assert_eq!(report["export"], "sum");
+        assert_eq!(report["format"], "watt.profile.v2");
+        assert_eq!(
+            report["signature"],
+            json!({"params":["i32","i32"],"results":["i64"]})
+        );
+        assert_eq!(report["args"], json!(["0x0000002a", "0xffffffff"]));
+        assert_eq!(
+            report["results"],
+            json!([["0x0000000000000029"], ["0x0000000000000029"]])
+        );
+        assert_eq!(report["instructions"], 10);
+        assert!(report["timing"]["sampled_ns"].is_number());
+        assert_eq!(
+            report,
+            serde_json::from_slice::<Value>(&p.read("result.json")).unwrap()
+        );
+        check_pprof(&p.read("result.pb"), &report);
+        if file != "typed.watt" {
+            assert_eq!(
+                report["wasm_sha256"],
+                format!("{:x}", Sha256::digest(&production))
+            );
+        }
+        let sites = report["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["hits"] != 0);
+        for site in sites {
+            assert_eq!(site["hits"], 2);
+            assert_eq!(site["file"], if file == "sum.wasm" { "" } else { file });
+        }
+    }
+    for file in ["sum.wat", "sum.wasm"] {
+        let legacy = json_run(&p, &["profile", file, "--iterations", "2", "--no-sampling"]);
+        assert_eq!(legacy["results"], json!([-1, -1]));
+        for field in ["format", "signature", "args"] {
+            assert!(legacy.get(field).is_none());
+        }
+        let text = p.cli(
+            &[
+                "profile",
+                file,
+                "--invoke",
+                "advance",
+                "--arg",
+                "-1",
+                "--iterations",
+                "2",
+                "--no-sampling",
+            ],
+            0,
+        );
+        assert!(
+            text.starts_with("advance format=watt.profile.v2 "),
+            "{text}"
+        );
+        assert!(text.contains(r#"args=["0xffffffffffffffff"] results=[["0xffffffffffffffff"],["0xfffffffffffffffe"]]"#), "{text}");
+    }
+    assert_eq!(p.read("sum.wasm"), production);
+}
+
+#[test]
+fn profiles_exact_bits_lane_order_and_empty_result_tuples() {
+    let p = Project::new("numeric-bits");
+    p.put("values.wat", NUMERIC_PROFILE);
+    p.cli(&["build", "values.wat", "-o", "values.wasm"], 0);
+    let args = json!([
+        "0x0000002a",
+        "0xffffffffffffffff",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    for file in ["values.wat", "values.wasm"] {
+        let report = json_run(
+            &p,
+            &[
+                "profile",
+                file,
+                "--invoke",
+                "echo",
+                "--no-sampling",
+                "--arg",
+                "0x2a",
+                "--arg",
+                "18446744073709551615",
+                "--arg",
+                "-0.0",
+                "--arg",
+                "-nan:0x8000000000001",
+                "--arg",
+                "(v128.const i32x4 1 2 -1 0x03020100)",
+            ],
+        );
+        let types = json!(["i32", "i64", "f32", "f64", "v128"]);
+        assert_eq!(report["signature"]["params"], types);
+        assert_eq!(report["signature"]["results"], types);
+        assert_eq!(report["args"], args);
+        assert_eq!(report["results"], json!([args]));
+        assert!(report["timing"]["sampled_ns"].is_null());
+    }
+    let empty = json_run(
+        &p,
+        &[
+            "profile",
+            "values.wat",
+            "--invoke",
+            "discard",
+            "--arg",
+            "0",
+            "--iterations",
+            "2",
+            "--no-sampling",
+        ],
+    );
+    assert_eq!(empty["signature"]["results"], json!([]));
+    assert_eq!(empty["results"], json!([[], []]));
+    assert_eq!(empty["instructions"], 4);
+
+    let pair = json_run(
+        &p,
+        &[
+            "profile",
+            "values.wasm",
+            "--invoke",
+            "pair",
+            "--no-sampling",
+        ],
+    );
+    assert_eq!(pair["args"], json!([]));
+    assert_eq!(pair["signature"]["params"], json!([]));
+    assert_eq!(
+        pair["results"],
+        json!([["0xffffffff", "0x8000000000000001"]])
+    );
+}
+
+#[test]
+fn rejects_profile_literals_and_arity_before_running_or_writing() {
+    let p = Project::new("bad-profile-args");
+    p.put("prior.pb", "profile");
+    p.put("prior.json", "report");
+    // A bad argument must fail before either the target or its start trap.
+    p.put(
+        "init.wat",
+        r#"(module (func $init unreachable) (start $init)
+        (func (export "f") (param i32 i32) (result i64) unreachable))"#,
+    );
+    p.put(
+        "trap.wat",
+        r#"(module
+        (func (export "v") (param v128) unreachable)
+        (func (export "f") (param i32 i32) (result i64) unreachable))"#,
+    );
+    p.cli(&["build", "trap.wat", "-o", "trap.wasm"], 0);
+    let reject = |file, name, args: &[&str], reason: &str| {
+        let mut command = vec![
+            "profile",
+            file,
+            "--invoke",
+            name,
+            "--report",
+            "prior.json",
+            "--pprof",
+            "prior.pb",
+            "--no-sampling",
+        ];
+        for arg in args {
+            command.extend(["--arg", *arg]);
+        }
+        let error = p.cli(&command, 2);
+        assert!(error.contains(reason), "{command:?}: {error}");
+        assert_eq!(p.read("prior.pb"), b"profile");
+        assert_eq!(p.read("prior.json"), b"report");
+    };
+    for file in ["init.wat", "trap.wasm"] {
+        reject(file, "f", &["42"], "expected 2 --arg values, got 1");
+        reject(
+            file,
+            "f",
+            &["42", "-1", "3"],
+            "expected 2 --arg values, got 3",
+        );
+        for bad in ["-2147483649", "4294967296", "1.0", "1 2", "(i32.const 5)"] {
+            reject(file, "f", &["42", bad], "invalid --arg");
+        }
+    }
+    for bad in [
+        "1",
+        "i32x4 1 2 3 4",
+        "(i32.const 1)",
+        "(v128.const i32x4 1 2 3)",
+        "(v128.const i32x4 1 2 3 4) (drop)",
+        "(v128.const i64x2 1 (@custom) 2)",
+        "(v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)",
+    ] {
+        reject("trap.wat", "v", &[bad], "invalid --arg");
+    }
+    reject("trap.wasm", "f", &["42", "-1"], "unreachable");
+}
+
+#[test]
+fn benchmark_source_checks_each_operand_before_extracting_or_timing() {
+    let p = Project::new("bench-values");
+    let emit = ["bench", "case.watt", "--emit-wasm", "-o", "case.wasm"];
+    let check = ["check", "case.watt"];
+    let signature = "(param i32 i32) (result i64)";
+    let inline = format!("(module (func (export \"sum\") {signature} (benchmark \"pair\" ");
+    let external = format!(
+        "(interface $Api (func $sum {signature}))\n\
+         (benchmark-suite $B (target $Api) (benchmark $sum \"pair\" "
+    );
+    p.put("case.wasm", "prior");
+    p.put("report.json", "prior");
+    for (open, close) in [(inline, ") unreachable))"), (external, "))")] {
+        for (clauses, reason) in [
+            ("(args 42 -1) (args 1 2)", "invalid benchmark clause"),
+            (
+                "(args 42 -1) (expect) (expect 41)",
+                "invalid benchmark clause",
+            ),
+            ("(args 42)", "expected 2 values, got 1"),
+            ("(args 42 -1 0)", "expected 2 values, got 3"),
+            ("(args 42 -1) (expect)", "expected 1 values, got 0"),
+            ("(args 42 -1) (expect 41 0)", "expected 1 values, got 2"),
+            ("(args 42 4294967296)", "(args ...): value 2 must be I32"),
+            ("(args 0.5 -1)", "(args ...): value 1 must be I32"),
+            (
+                "(args 42 -1) (expect 18446744073709551616)",
+                "(expect ...): value 1 must be I64",
+            ),
+            (
+                "(args 42 (i32.const -1))",
+                "(args ...): value 2 must be I32",
+            ),
+            (
+                "(args 42 -1) (range 0 1)",
+                "requires (i32) -> i32 for range",
+            ),
+        ] {
+            p.put("case.watt", &format!("{open}{clauses}{close}"));
+            let error = p.cli(&check, 2);
+            assert!(error.contains(reason), "{clauses}: {error}");
+        }
+        // The operands are valid. Only the v1 signature can be emitted.
+        p.put(
+            "case.watt",
+            &format!("{open}(args 42 -1) (expect 41){close}"),
+        );
+        for args in [&check[..], &emit[..]] {
+            let error = p.cli(args, 2);
+            assert!(error.contains("benchmark requires (i32) -> i32"), "{error}");
+        }
+        assert_eq!(p.read("case.wasm"), b"prior");
+    }
+    for vector in [
+        "(v128.const i32x4 1 2 3)",
+        "(v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)",
+        "(i32.const 5)",
+    ] {
+        p.put(
+            "case.watt",
+            &format!(
+                r#"(module (func (export "f") (param v128)
+            (benchmark "vec" (args {vector})) unreachable))"#
+            ),
+        );
+        let error = p.cli(&["bench", "case.watt", "--report", "report.json"], 2);
+        assert!(
+            error.contains("(args ...): value 1 must be V128"),
+            "{error}"
+        );
+        assert_eq!(p.read("report.json"), b"prior");
+    }
+}
+
+#[test]
+fn benchmark_signed_and_hexadecimal_operands_keep_the_same_v1_harness() {
+    let p = Project::new("bench-i32-bits");
+    let emit = |output: &str| {
+        assert!(!p.0.join(output).exists());
+        p.cli(&["bench", "id.watt", "--emit-wasm", "-o", output], 0);
+        let bytes = p.read(output);
+        assert!(bytes.starts_with(b"\0asm\x01\0\0\0"));
+        bytes
+    };
+    p.put(
+        "id.watt",
+        r#"(module (func (export "id") (param i32) (result i32)
+        (benchmark "identity" (args -1) (expect 0xffff_ffff)) local.get 0))"#,
+    );
+    let bytes = emit("inline.wasm");
+    p.put(
+        "id.watt",
+        r#"(interface $Api (func $id (param i32) (result i32)))
+        (benchmark-suite $B (target $Api)
+          (benchmark $id "identity" (args 0xffff_ffff) (expect -1)))"#,
+    );
+    assert_eq!(bytes, emit("standalone.wasm"));
+}

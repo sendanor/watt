@@ -292,6 +292,8 @@ target/debug/watt bench examples/measure/square.watt --report target/bench.json
 target/debug/watt profile examples/measure/profile.watt --report target/profile.json --pprof target/profile.pb
 ```
 
+The native CLI and local WATTLE accept [one argument per parameter](docs/measurement-values.md). Try `target/debug/watt profile tests/measurement-args.wat.txt --invoke sum --arg 42 --arg -1 --json`. Its signed i64 result is 41, reported as `0x0000000000000029`.
+
 Use `watt profile app.wasm --json` to inspect a compiled binary by instruction offset. For source lines, profile the original WATT file. See [profiling budgets](bootstrap/measure.md#profile-typed-source-and-binaries).
 
 The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. With Go’s pprof installed, run `go tool pprof -top -lines target/profile.pb`. The [measurement guide](bootstrap/measure.md) shows how to compare implementations and inspect memory growth.

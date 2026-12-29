@@ -1141,7 +1141,7 @@ impl Linker<'_> {
             map.record(start, file, &source.wat, raw, expanded)?;
         }
         let mut benchmarks = vec![];
-        for (index, span, mut case) in source.benchmarks {
+        for (index, span, case) in source.benchmarks {
             let located = |message| {
                 source::expand::Located(span.start, format!("{}: {message}", display(&span)))
             };
@@ -1151,8 +1151,8 @@ impl Linker<'_> {
                 .find(|(_, i)| **i == index)
                 .with_context(|| located("benchmark requires an exported function"))?
                 .0;
-            case.bind(name, &types[signatures[index as usize] as usize])
-                .with_context(|| located("invalid inline benchmark"))?;
+            let bound = case.bind(name, &types[signatures[index as usize] as usize]);
+            let case = bound.with_context(|| located("invalid inline benchmark"))?;
             benchmarks.push((span, case));
         }
         crate::measure::validate_cases(
