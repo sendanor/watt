@@ -243,20 +243,14 @@ pub(super) fn run(
     linker.func_wrap(ABI, "find", |caller: Caller<'_, Session>, ptr, n| {
         find(caller, ptr, n).map_err(host_error)
     })?;
-    linker.func_wrap(
-        ABI,
-        "read",
-        |caller: Caller<'_, Session>, handle, ptr, capacity| {
-            read(caller, handle, ptr, capacity).map_err(host_error)
-        },
-    )?;
-    linker.func_wrap(
-        ABI,
-        "replace",
-        |caller: Caller<'_, Session>, handle, ptr, n| {
-            replace(caller, handle, ptr, n).map_err(host_error)
-        },
-    )?;
+    let read_host = |caller: Caller<'_, Session>, handle, ptr, capacity| {
+        read(caller, handle, ptr, capacity).map_err(host_error)
+    };
+    linker.func_wrap(ABI, "read", read_host)?;
+    let replace_host = |caller: Caller<'_, Session>, handle, ptr, n| {
+        replace(caller, handle, ptr, n).map_err(host_error)
+    };
+    linker.func_wrap(ABI, "replace", replace_host)?;
     linker.func_wrap(ABI, "release", |caller: Caller<'_, Session>, handle| {
         release(caller, handle).map_err(host_error)
     })?;

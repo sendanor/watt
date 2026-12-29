@@ -1407,13 +1407,10 @@ pub(super) fn install(linker: &mut Linker<Command>, role: Role) -> Result<()> {
         Role::Plain | Role::Checker | Role::Inspector | Role::Record | Role::Library => {}
         Role::Shell => {
             // Store-local counter, shared by every launch from this shell.
-            linker.func_wrap(
-                ABI,
-                "launch",
-                |caller: Caller<'_, Command>, mode, argc, argv| {
-                    launch(caller, mode, argc, argv).map_err(wasmtime::Error::from_anyhow)
-                },
-            )?;
+            let launch_host = |caller: Caller<'_, Command>, mode, argc, argv| {
+                launch(caller, mode, argc, argv).map_err(wasmtime::Error::from_anyhow)
+            };
+            linker.func_wrap(ABI, "launch", launch_host)?;
         }
         Role::Child => {
             linker.func_wrap(ABI, "name", |caller: Caller<'_, Command>, index, out| {
