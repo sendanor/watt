@@ -330,7 +330,7 @@ The [separate canonical record probe](../tests/studio-io/typed-compiler-page-cei
 ran 42 requests (34 successes, eight expected denials) in 0.696 s overall
 on the same C1 and C3 artifacts, including the dynamic record-growth boundary.
 
-| External ceiling (pages) | Scalar | First typed reference | Canonical 186/187-record chain |
+| External ceiling (pages) | Scalar | First typed reference | Root plus 186 or 187 dependent records |
 | --- | --- | --- | --- |
 | 242 | 210 | Denied at 210 | — |
 | 243 or 246 | 210 | Denied at 243 | — |
@@ -341,7 +341,7 @@ The lazy signature cells consume 33 pages, followed by four initial
 canonical pages containing a 49,152-byte record area. The constructed
 root record uses 14 bytes and each dependent record 264 bytes.
 The two chains require 49,118 and 49,382 bytes respectively.
-The rejected 187-chain left the valid 186-chain output byte-identical.
+Adding the 187th dependent record at 247 pages left the previous output byte-identical.
 Both chains that fit validated and returned 1 for an explicitly null
 reference. Ordinary and typed compilations recovered in new instances.
 C1 and C3 matched status, initial and final pages, diagnostics and
