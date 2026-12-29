@@ -243,7 +243,7 @@ def vendor_inventory(stage, registry):
     for (name, version), checksum in registry.items():
         directory = vendor / f"{name}-{version}"
         require(directory.is_dir() and not directory.is_symlink(), "invalid vendored crate path")
-        check = json.loads((directory / ".cargo-checksum.json").read_text())
+        check = json.loads((directory / ".cargo-checksum.json").read_text(), object_pairs_hook=unique_keys)
         require(check["package"] == checksum, "vendored package checksum differs")
         paths = {p.relative_to(directory).as_posix() for p in directory.rglob("*")
                  if p.is_file() and p.relative_to(directory).as_posix() != ".cargo-checksum.json"}
@@ -251,6 +251,112 @@ def vendor_inventory(stage, registry):
         for path, digest in check["files"].items():
             require(safe_name(path) and sha((directory / path).read_bytes()) == digest,
                     f"vendored file checksum differs: {name}/{path}")
+
+
+VENDOR_MANIFEST = "vendor-v1.json"
+REGISTRY_ID = "index.crates.io-1949cf8c6b5b557f"
+
+
+def unique_keys(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def sparse_name(name):
+    name = name.lower()
+    require(re.fullmatch(r"[a-z0-9_-]+", name), "unexpected registry package name")
+    if len(name) < 3:
+        return f"{len(name)}/{name}"
+    if len(name) == 3:
+        return f"3/{name[0]}/{name}"
+    return f"{name[:2]}/{name[2:4]}/{name}"
+
+
+def copy_cache(source, home, registry):
+    # Cargo trusts previously expanded registry/src entries. Give the vendor
+    # process only locked, freshly hashed archives and the local sparse index.
+    def copy(name, expected=None):
+        path = source / "registry" / name
+        require(stat.S_ISREG(path.lstat().st_mode), f"nonregular registry input: {name}")
+        data = path.read_bytes()
+        if expected is not None:
+            require(sha(data) == expected, f"registry archive checksum differs: {name}")
+        write(home / "registry", name, data, 0o600)
+
+    copy(f"index/{REGISTRY_ID}/config.json")
+    for name in sorted({name for name, _ in registry}):
+        copy(f"index/{REGISTRY_ID}/.cache/{sparse_name(name)}")
+    for (name, version), checksum in sorted(registry.items()):
+        copy(f"cache/{REGISTRY_ID}/{name}-{version}.crate", checksum)
+
+
+def store_root(store, repo):
+    require(store.is_absolute() and store.resolve(strict=True) == store and store.is_dir()
+            and store.stat().st_uid == os.getuid() and stat.S_IMODE(store.stat().st_mode) == 0o700
+            and not store.is_relative_to(repo), "expected private vendor store outside checkout")
+    return store
+
+
+def seal_vendor(directory):
+    for path in directory.rglob("*"):
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), "nonregular vendor input")
+        path.chmod(0o500 if stat.S_ISDIR(mode) or mode & 0o111 else 0o400)
+    directory.chmod(0o500)
+
+
+def verify_vendor(directory, lock, registry, digest):
+    for path in (directory, *directory.rglob("*")):
+        meta = path.lstat()
+        require(meta.st_uid == os.getuid() and (
+            stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o500 or
+            stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+            and stat.S_IMODE(meta.st_mode) in (0o400, 0o500)), "unsealed vendor entry")
+    data = (directory / VENDOR_MANIFEST).read_bytes()
+    require(sha(data) == digest, "vendor manifest digest differs")
+    record = json.loads(data, object_pairs_hook=unique_keys)
+    require(record["format"] == 1 and record["lock_sha256"] == sha(lock)
+            and record["archives"] == {f"{n}-{v}": d for (n, v), d in registry.items()},
+            "vendor lock identity differs")
+    require({p.name for p in directory.iterdir()} == {"vendor", VENDOR_MANIFEST}
+            and file_inventory(directory / "vendor") == record["files"], "vendor manifest differs")
+    vendor_inventory(directory, registry)
+    return record
+
+
+def prepare_vendor(repo, store, selected, info, registry):
+    lock = selected["Cargo.lock"]
+    destination = store_root(store, repo) / sha(lock)
+    require(not os.path.lexists(destination), "vendor store already contains this lock")
+    source = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
+    with retained_work(store) as work:
+        home, stage, ready = work / "cargo", work / "source", work / "ready"
+        for directory in (home, stage, ready):
+            directory.mkdir(mode=0o700)
+        copy_cache(source, home, registry)
+        for name, data in selected.items():
+            write(stage, name, data, info[name]["mode"])
+        env = {"PATH": os.environ["PATH"], "CARGO_HOME": str(home), "HOME": str(work),
+               "CARGO_NET_OFFLINE": "true", "LC_ALL": "C"}
+        cargo = subprocess.check_output(["cargo", "--version"], cwd=stage, env=env, text=True)
+        command = ["cargo", "vendor", "--frozen", "--quiet", "--versioned-dirs", "vendor"]
+        subprocess.run(command, cwd=stage, env=env, check=True, stdout=subprocess.DEVNULL)
+        require((stage / "Cargo.lock").read_bytes() == lock, "vendor changed Cargo.lock")
+        (stage / "vendor").rename(ready / "vendor")
+        files = file_inventory(ready / "vendor")
+        vendor_inventory(ready, registry)
+        record = {"format": 1, "lock_sha256": sha(lock), "cargo": cargo.strip(), "command": command,
+                  "archives": {f"{n}-{v}": d for (n, v), d in registry.items()}, "files": files}
+        data = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
+        write(ready, VENDOR_MANIFEST, data)
+        seal_vendor(ready)
+        verify_vendor(ready, lock, registry, sha(data))
+        ready.rename(destination)
+        print(json.dumps({"vendor_manifest_sha256": sha(data), "lock_sha256": sha(lock),
+                          "packages": len(registry), "files": len(files), "cargo": cargo.strip()}))
 
 
 def file_inventory(root, *, extracted=False):
@@ -456,7 +562,9 @@ def package(repo, revision, selected, info, pins, registry, features, links, inc
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--audit", metavar="REVISION", help="read-only committed source inventory")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-vendor", type=Path, metavar="STORE", help="seal locked sources only")
+    mode.add_argument("--audit", metavar="REVISION", help="read-only committed source inventory")
     args = parser.parse_args()
     if args.audit is not None and not args.audit.strip():
         parser.error("--audit requires a nonempty revision")
@@ -469,6 +577,8 @@ def main():
                           "locked_registry_packages": len(registry), "features": sorted(features),
                           "frozen_commands": frozen_commands(features),
                           "checkout_only_links": links, "literal_rust_includes": includes}, sort_keys=True))
+    elif args.prepare_vendor is not None:
+        prepare_vendor(repo, args.prepare_vendor, selected, info, registry)
     else:
         package(repo, revision, selected, info, pins, registry, features, links, includes)
 

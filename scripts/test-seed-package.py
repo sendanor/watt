@@ -138,6 +138,64 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "extracted tree differs"):
                 seed.check_extraction(root, expected)
 
+    def test_vendor_uses_only_locked_archives_and_fresh_source(self):
+        for name, path in (("x", "1/x"), ("cc", "2/cc"), ("syn", "3/s/syn"), ("wasm", "wa/sm/wasm")):
+            self.assertEqual(seed.sparse_name(name), path)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source, home = root / "cache", root / "home"
+            index = source / "registry" / "index" / seed.REGISTRY_ID
+            seed.write(index, "config.json", b"{}")
+            seed.write(index, ".cache/an/yh/anyhow", b"sparse")
+            cache = source / "registry" / "cache" / seed.REGISTRY_ID
+            seed.write(cache, "anyhow-1.crate", b"ok")
+            seed.write(cache, "extra-1.crate", b"unused")
+            seed.write(source, "registry/src/anyhow-1/README", b"stale")
+            registry = {("anyhow", "1"): seed.sha(b"ok")}
+            seed.copy_cache(source, home, registry)
+            self.assertEqual(len(seed.file_inventory(home)), 3)
+            self.assertFalse((home / "registry/src").exists())
+            (cache / "anyhow-1.crate").write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "registry archive checksum"):
+                seed.copy_cache(source, root / "other", registry)
+
+    def test_vendor_manifest_requires_private_versioned_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            lock = b"lock"
+            store = root / seed.sha(lock)
+            vendor = store / "vendor"
+            crate = vendor / "example-1"
+            checksum = seed.sha(b"archive")
+            registry = {("example", "1"): checksum}
+            checks = {"files": {"Cargo.toml": seed.sha(b"toml")}, "package": checksum}
+            seed.write(crate, "Cargo.toml", b"toml")
+            seed.write(crate, ".cargo-checksum.json", json.dumps(checks).encode())
+            record = {"format": 1, "lock_sha256": seed.sha(lock), "archives": {"example-1": checksum},
+                      "files": seed.file_inventory(vendor)}
+            data = json.dumps(record).encode()
+            seed.write(store, seed.VENDOR_MANIFEST, data)
+            digest = seed.sha(data)
+            with self.assertRaisesRegex(ValueError, "unsealed"):
+                seed.verify_vendor(store, lock, registry, digest)
+            seed.seal_vendor(store)
+            self.assertEqual(seed.verify_vendor(store, lock, registry, digest), record)
+            for bad_lock, bad_digest in ((b"other", digest), (lock, "0" * 64)):
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    seed.verify_vendor(store, bad_lock, registry, bad_digest)
+            for path in (store, vendor, crate):
+                path.chmod(0o700)
+            source = crate / "Cargo.toml"
+            source.chmod(0o600)
+            source.write_bytes(b"evil")
+            with self.assertRaisesRegex(ValueError, "file checksum"):
+                seed.vendor_inventory(store, registry)
+            with self.assertRaisesRegex(ValueError, "package checksum"):
+                seed.vendor_inventory(store, {("example", "1"): "0" * 64})
+            seed.write(crate, "unlisted", b"extra")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                seed.vendor_inventory(store, registry)
+
     def test_replace_is_the_commit_point(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)
