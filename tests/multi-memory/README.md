@@ -20,7 +20,7 @@ Only `--baseline` and `--candidate` invoke the native CLI.
 ```sh
 node scripts/check-multi-memory.mjs --reference
 WATT="$PWD/target/debug/watt" node --no-warnings scripts/check-multi-memory.mjs \
-  --baseline target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+  --candidate target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 ```
 
 The reference enables `--enable-multi-memory` for WABT. It checks each
@@ -47,8 +47,6 @@ checks must fail on the baseline.
 ```sh
 node --no-warnings scripts/check-multi-memory.mjs \
   --guest target/bootstrap/c1.wasm target/bootstrap/c3.wasm
-WATT="$PWD/target/debug/watt" node --no-warnings scripts/check-multi-memory.mjs \
-  --candidate target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 ```
 
 ## Expected behavior
@@ -75,6 +73,7 @@ WATT="$PWD/target/debug/watt" node --no-warnings scripts/check-multi-memory.mjs 
 The compiler sources were at `694abc42759af3ac49dd49a2e55e0f8f8586c2db716d8afc612f14f8cc602b84`.
 The runner disables both native cache directories and runs C1 and C3 under
 Node WASI with a single `/home` preopen for the test directory.
+Use `--baseline` in place of `--candidate` only with those historical tools.
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -97,23 +96,24 @@ byte 121 in both guests. C0 reported the enclosing function at byte 87.
 These are observations of the old profile. The candidate must locate the
 operand or instruction itself.
 
-## Remaining integration boundaries
+## Integration boundaries
 
 - [C0 validation](../../src/compiler.rs) selects the feature profile.
-  [Source mapping](../../src/source.rs) currently expects only one memory.
-- The [guest compiler](../../bootstrap/compiler.watt) candidate uses 100
+  [Source mapping](../../src/source.rs) identifies the affected declaration
+  or selected operand, including explicit indices.
+- The [guest compiler](../../bootstrap/compiler.watt) uses 100
   memory32 bindings after the table slots. This is a declaration limit,
   independent of the host's allocation budget. Scalar and vector accesses
   share the indexed memory argument encoder. Typed borrows and generated
-  field accesses still use memory zero. Keep the existing single-memory
-  host checks until the full profile is ready.
+  field accesses still use memory zero.
 - The [profile driver](../../bootstrap/measure.watt) reads indexed memory
-  arguments and samples the selected memory. Repeat the direct rewriter
-  checks through both hosts when their profiles allow multiple memories.
-- [Effects](../../src/source/effects.rs) currently group reads and writes by
-  kind. The [native](../../src/host.rs) and [Studio](../../studio/runtime/src/lib.rs)
-  stores cap memory counts and apply byte limits per memory. Resolve ownership
-  of aliased imports and aggregate accounting across targets, suites and
-  drivers with [WATT-070](../../docs/resource-boundaries.md) before enabling
-  the profile. These tests confer no capabilities and do not cover the
-  shell, Studio, aggregate grants or the full [acceptance plan](../../PLAN.md).
+  arguments and samples the selected memory. In `pair`, only `grow` can add
+  a page. Two calls in one instance return 1 and then −1.
+- [Effects](../../src/source/effects.rs) group reads and writes by kind.
+  The [native store](../../src/host/aggregate.rs) charges an explicit byte
+  grant across distinct allocations. The [Studio program store](../../studio/runtime/src/program.rs)
+  shares its 8 MiB grant between the target and an untrusted suite. Aliased
+  imports reuse an allocation. Trusted drivers own separate stores.
+  [Native accounting](../memory_accounting.rs) and [Studio](../../studio/test.mjs)
+  have separate checks. Keep [resource policy](../../docs/resource-boundaries.md)
+  and the full [acceptance plan](../../PLAN.md) distinct from compiler checks.

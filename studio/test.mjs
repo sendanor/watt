@@ -3427,6 +3427,37 @@ test("Studio link diagnostics keep missing bindings on one line", () => {
   }
 });
 
+test("Studio selects distinct memories in saved programs, profiles and failed builds", async () => {
+  const owner = "memory-index";
+  const cases = ["pair", "vectors", "bad-index"];
+  const entries = cases.map(name => [name + ".wat", read("tests/multi-memory/" + name + ".wat.txt", "utf8")]);
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  const saved = await cmd("build pair.wat kept.wasm", 1);
+  assert.equal(saved.revision, 2, saved.error);
+  const before = await snapshot(env.DB, owner);
+  for (const file of ["kept.wasm", "pair.wat", "vectors.wat"]) {
+    assert.equal((await cmd("run " + file)).output, "42");
+    const reply = await cmd(`profile ${file} --json`);
+    assert.ok(reply.output, reply.error);
+    assert.deepEqual(JSON.parse(reply.output).results, [42]);
+  }
+  for (const [exportName, results, pages] of [["grow", [1, -1], 1], ["fixed", [-1, -1], 0]]) {
+    const reply = await cmd(`profile kept.wasm --invoke ${exportName} --iterations 2 --json`);
+    assert.ok(reply.output, reply.error);
+    const report = JSON.parse(reply.output);
+    assert.deepEqual(report.results, results);
+    assert.equal(report.growth_bytes, pages * 65536);
+  }
+  const trap = await cmd("run kept.wasm --invoke badSource");
+  assert.equal(trap.passed, false);
+  assert.match(trap.output, /out of bounds/i);
+  const bad = await cmd("build bad-index.wat kept.wasm");
+  assert.match(bad.error, /near byte/);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  assert.equal((await cmd("run kept.wasm")).output, "42");
+});
+
 test("the public program grant counts target and submitted suite bytes once per case", () => {
   const assemble = text => compile(modules.compiler, { "memory.wat": text }, "memory.wat");
   const target = assemble(`(module (memory 126 65536)
