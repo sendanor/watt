@@ -1866,8 +1866,9 @@
       (loop $more
         (br_if $done (i32.eq (local.get $p) (local.get $base)))
         (local.set $p (i32.sub (local.get $p) (i32.const 8)))
-        (local.set $s (i32.load (local.get $p)))
-        (if (i32.eq (call $size (local.get $s)) (local.get $n))
+        ;; Each miss can visit thousands of slots. Read the token length
+        ;; at the same offset as $size, saving a call on every candidate.
+        (if (i32.eq (i32.load offset=4 (local.tee $s (i32.load (local.get $p)))) (local.get $n))
           (then
             (if (call $equal (i32.load (local.get $s)) (local.get $text) (local.get $n))
               (then (return (i32.shr_u (i32.sub (local.get $p) (local.get $base)) (i32.const 3)))))))
