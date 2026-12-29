@@ -1960,6 +1960,38 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     (local.set $d (i32.add (local.get $v) (local.get $v)))))"#;
     let loads = include_str!("simd-reads.wat.txt");
     let stores = include_str!("simd-writes.wat.txt");
+    // File-backed lint can encounter malformed bytes inside a comment.
+    // Even a visible prefix must not make a broken reason suppress a hint.
+    let (head, tail) = stores.split_at(stores.find("(i32.store ").unwrap());
+    let malformed: &[&[u8]] = &[
+        b";; @lint-ignore SIMD_I32_STORE_QUAD: measured \xe2\x82", // truncated
+        b";; @lint-ignore SIMD_I32_STORE_QUAD: measured \xc3x",    // bad continuation
+        b";; @lint-ignore SIMD_I32_STORE_QUAD: measured \xed\xa0\x80", // surrogate
+        b";; @lint-ignore SIMD-I32_STORE_QUAD: measured",          // invalid rule character
+    ];
+    for &directive in malformed {
+        let input = [head.as_bytes(), directive, b"\n    ", tail.as_bytes()].concat();
+        fs::write(&file, &input)?;
+        let report: Value = serde_json::from_slice(&run(
+            &[
+                "lint",
+                "simd-probe.wat",
+                "--simd-hints",
+                "--json",
+                "--strict",
+            ],
+            "",
+            0,
+        )?)?;
+        assert_eq!(report["hints"][0]["code"], "SIMD_I32_STORE_QUAD");
+        let audit = &report["lint_ignores"][0];
+        assert_eq!(audit["status"], "malformed");
+        assert_eq!(audit["reason"], "");
+        assert!(audit.get("target").is_none());
+        assert_eq!(audit["span"]["start"], head.len());
+        assert_eq!(audit["span"]["end"], head.len() + directive.len());
+        assert_eq!(fs::read(&file)?, input);
+    }
     let narrow = |width| {
         let op = format!("i32.store{}", width * 8);
         let args = "(i32.const 65520) (local.get $v)";
@@ -2051,6 +2083,24 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         assert_eq!(report["hints"], json!([]));
         assert_eq!(report["lint_ignores"][0]["code"], code);
         assert_eq!(report["lint_ignores"][0]["status"], "suppressed");
+        if code == "SIMD_I32_STORE_QUAD" {
+            // The public text and JSON renderers must locate the same comment
+            // and the same suppressed operation as the internal review.
+            let lint = ["lint", "simd-probe.wat", "--simd-hints", "--strict"];
+            let mut json_args = lint.to_vec();
+            json_args.push("--json");
+            let public: Value = serde_json::from_slice(&run(&json_args, "", 0)?)?;
+            assert_eq!(public["hints"], json!([]));
+            assert_eq!(public["lint_ignores"], report["lint_ignores"]);
+            let text = String::from_utf8(run(&lint, "", 0)?)?;
+            assert!(
+                text.contains(&format!(
+                    "lint-ignore {code} suppressed λ ja 🚀 target simd-probe.wat:4:5"
+                )),
+                "{text}"
+            );
+            assert_eq!(fs::read_to_string(&file)?, annotated);
+        }
     }
     for (directive, status) in [
         (";; @lint-ignore SIMD_I32_LOAD_QUAD: wrong rule", "unmatched"),
@@ -2110,6 +2160,20 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
             "(local.get $b) (local.get $n)",
             "(local.get $b) (local.get $a)",
         ),
+        // Keep the record counts but move address arithmetic to a different operand.
+        byte.replace("(i32.add (local.get $a) (local.get $n))", "(local.get $a)")
+            .replace("(local.get $b)", "(i32.add (local.get $b) (i32.const 1))"),
+        endian
+            .replace("(i32.add (local.get $p) (local.get $i))", "(local.get $p)")
+            .replace(
+                "offset=50500 (local.get $i)",
+                "offset=50500 (i32.add (local.get $i) (i32.const 4))",
+            ),
+        // The source-only review must also decline a draft with duplicate parameters.
+        byte.replace("$b", "$a"),
+        endian.replace("(result i32) (local $i i32)", "(param $i i32) (result i32)"),
+        endian.replace("(param $p i32) (result i32)", "(result i32) (local $p i32)"),
+        include_str!("../experiments/simd-endian-hint/negative-quoted-helper.wat").to_owned(),
         include_str!("../experiments/simd-endian-hint/negative-import-source.wat").to_owned(),
         include_str!("../experiments/simd-endian-hint/negative-partial-write-trap.wat").to_owned(),
     ] {
