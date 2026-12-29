@@ -15,7 +15,7 @@ function run(tool, args, input, expected = 0) {
   return result.stdout
 }
 
-function assemble(source, valid = true) {
+function wabt(source, valid) {
   const args = [...features, "-", "-o", "-"]
   if (!valid) {
     run("wat2wasm", args, source, 1)
@@ -24,8 +24,44 @@ function assemble(source, valid = true) {
   }
   const bytes = run("wat2wasm", args, source)
   run("wasm-validate", [...features, "-"], bytes, valid ? 0 : 1)
+  return bytes
+}
+
+function assemble(source, valid = true) {
+  const bytes = wabt(source, valid)
   assert.equal(WebAssembly.validate(bytes), valid, source)
   return bytes
+}
+
+// Do not instantiate these declarations. A smaller host maximum must have
+// an explicit implementation-limit diagnostic and a verifiable boundary.
+function limits() {
+  const spec = 2 ** 48
+  const declaration = pages => wabt(`(module (memory i64 0 ${pages}))`, true)
+  const bytes = declaration(spec)
+  if (WebAssembly.validate(bytes)) {
+    new WebAssembly.Module(bytes)
+    console.log("V8 accepts the memory64 declaration at the core limit", spec)
+    return
+  }
+  const limited = (input, pages) => {
+    assert.equal(WebAssembly.validate(input), false)
+    let limit
+    assert.throws(() => new WebAssembly.Module(input), error => {
+      assert.ok(error instanceof WebAssembly.CompileError)
+      const match = /maximum memory size \((\d+) pages\) is larger than implementation limit \((\d+) pages\)/.exec(error.message)
+      assert.ok(match, error.message)
+      assert.equal(Number(match[1]), pages)
+      limit = Number(match[2])
+      return true
+    })
+    return limit
+  }
+  const limit = limited(bytes, spec)
+  assert.ok(Number.isSafeInteger(limit) && limit >= 2 && limit < spec)
+  assert.equal(WebAssembly.validate(declaration(limit)), true)
+  assert.equal(limited(declaration(limit + 1), limit + 1), limit)
+  console.log("WABT accepts", spec, "pages. V8 implementation limit verified at", limit)
 }
 
 const instance = bytes => new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
@@ -92,8 +128,7 @@ console.log("Node", process.version, "V8", process.versions.v8,
   "WABT", run("wat2wasm", ["--version"]).toString().trim())
 access()
 mixed()
-// Validate the full-width maximum separately. Never instantiate this module.
-assemble("(module (memory i64 0 281474976710656))")
+limits()
 const invalid = read("invalid.txt").split(/\r?\n/).filter(line => line && !line.startsWith(";;"))
 assert.equal(invalid.length, 13)
 for (const source of invalid) {

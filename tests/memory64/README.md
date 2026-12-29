@@ -12,8 +12,10 @@ The [runner](check.mjs) uses stdin and stdout. It enables memory64 and
 multiple memories explicitly in WABT. It checks each valid binary with
 `wasm-validate` and V8 before execution. For each module in [invalid.txt](invalid.txt)
 it requires text rejection, then uses `--no-check` only to produce a binary
-for independent rejection. A missing tool or validator disagreement fails
-the run. No host configuration or WATT grant changes.
+for independent rejection. A missing tool, a different verdict on an
+executable case or an unexplained rejection fails the run. The separate
+validation-only probe below distinguishes an engine limit from a core
+validation error. No host configuration or WATT grant changes.
 
 ## What to check
 
@@ -29,7 +31,11 @@ the run. No host configuration or WATT grant changes.
   source and length. Size and growth return a Number and a BigInt in that
   order. The largest instance uses four 64 KiB pages after both grows.
 - An additional zero-minimum module declares the inclusive maximum of
-  2⁴⁸ standard pages. It undergoes validation only. The invalid set includes
+  2⁴⁸ standard pages. WABT must accept it. Node 24.24.0 with V8
+  13.6.233.17-node.66 reports a smaller implementation limit of 262,144
+  pages. When V8 reports such a limit, the probe checks its exact diagnostic,
+  acceptance at that boundary and rejection one page above. It never
+  instantiates a module used to probe the maximum. The invalid set includes
   a minimum and a maximum one page beyond that bound. None of these three
   modules is instantiated. The relevant core rules cover [limits](https://webassembly.github.io/spec/core/valid/types.html#memory-types),
   [operand widths and offsets](https://webassembly.github.io/spec/core/valid/instructions.html#memory-instructions)
