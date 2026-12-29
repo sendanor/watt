@@ -69,6 +69,39 @@ SIMD revision below do not implement the other profiles.
   and test both hosts independently before enabling execution. Do not
   fall back to another engine or turn an uncaught exception into a trap.
 
+## Exception execution review
+
+At `87ef23e` the [compiler comparison](../bootstrap/compatibility.md#exception-handling)
+covers four modules, seven invalid inputs and the distinction between an
+unavailable launch and a trap. The [36 probes](wat-conformance.md) record
+the compiler and host results separately. The dependency pins remain
+Wasmtime and WASI 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
+
+For a separate native compatibility experiment, evaluate matching Wasmtime
+and WASI crates from the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
+[48.0.12](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12)
+is a concrete comparison point. Check the supported patch level again
+before adopting a pin. The [engine configuration](https://github.com/bytecodealliance/wasmtime/blob/v48.0.12/crates/wasmtime/src/config.rs#L3056-L3068)
+requires GC infrastructure for exception references. Keep the WebAssembly
+GC and typed function reference proposals separately gated. Inventory
+the enabled features of both the [command engines](../src/host/cache.rs)
+and the [sampling engine](../src/measure/profile.rs). Check WASI preview 1
+imports, resource limit callbacks, deadlines and fuel on the same fixtures.
+
+The [Wasmi support table](https://github.com/wasmi-labs/wasmi#webassembly-features)
+and [tracking issue](https://github.com/wasmi-labs/wasmi/issues/1137)
+still list exception handling as planned. The [2.0.6 configuration](https://docs.rs/wasmi/2.0.6/wasmi/struct.Config.html)
+offers no exception switch. Keep Studio on its pinned interpreter pending
+a supported version. Do not substitute the reference engine.
+
+Before enabling a host, reproduce tag identity, payload order, catches,
+forwarding and uncaught exceptions, including a catch around an out-of-bounds
+load that must still trap. Check failure before invocation for unsupported
+profiles, original stack locations, saved artifacts, replay, isolation
+and recovery. Review lockfiles, offline builds and scalar compatibility.
+Require independent QA on the exact candidate and both host results before
+closing WATT-066.
+
 ## Reproduce the starting point
 
 At `960459f30c523e0fc8b1767647c26ab9ec044175177df1ff018a45ae82bfe96b`,

@@ -8,7 +8,7 @@ and support for running it are separate questions.
 
 ## Recorded probes
 
-The snapshot is local revision `11476b2`. The 36 probe names below come from
+The snapshot is local revision `87ef23e`. The 36 probe names below come from
 the [original fixture archive](wasm-features.md#reproduce-the-starting-point).
 The archive uses `wat` 1.217.1 to assemble the reference modules and
 `wasmparser` 0.217.1 with all features enabled to validate them.
@@ -42,13 +42,15 @@ independently assembled **binary** even if WATT rejects the text.
 | `memory64` | reject | reject | reject | pass |
 | `call_ref`, `gc_array`, `gc_struct`, `i31ref` | reject | reject | reject | reject |
 | `shared_memory`, `atomic_rmw` | reject | reject | reject | reject |
-| `exceptions`, `relaxed_simd` | reject | reject | reject | reject |
-| **Successful probes out of 36** | **27** | **27 each** | **27** | **28** |
+| `exceptions` | pass | pass | reject | reject |
+| `relaxed_simd` | reject | reject | reject | reject |
+| **Successful probes out of 36** | **28** | **28 each** | **27** | **28** |
 
 At `87407e5`, C0, C1 and C3 each passed 24 cases, the CLI passed 26 and
 Studio passed 28. At `6739029` the compilers and CLI gained `multi_memory`.
 At `11476b2` all three compilers also preserved both metadata examples.
-The binary execution columns did not change in that last step.
+At `87ef23e` they also compiled the exception example. Neither change
+enabled a new execution capability in the CLI or Studio.
 
 These are selected examples. They cannot establish a conformance percentage.
 For example, the CLI and Studio can execute a binary containing a hint
@@ -58,10 +60,10 @@ rejection precedes the atomic operation, and the fixture has no second worker.
 
 | Recorded local artifact | SHA-256 |
 | --- | --- |
-| C0 CLI | `734d99771d46d417d09aae1279c7a928f09a374620772e2da50dbb3bec58c9fb` |
-| C1 and Studio's compiler | `974c44b91eeba20c5338e595514df580a57f4ce27a3c85b9a6a44799cd1a08a4` |
-| C2, C3 and independent WASI rebuild | `c7cd6319a563168a7ce91aa0269d97eddd084c927021c4cd1587164949a09c19` |
-| Studio interpreter | `731127456451a384bf8be3e879d649a583bac70d479d917b3d32ba2dc14bc2d6` |
+| C0 CLI | `7223a57d92df3dcfdb6456e96b4c248ce8059c896bcbf19ff84bc5323c2036b4` |
+| C1 and Studio's compiler | `58a12773d2a2cbf08a9ac2be29740e53edcc0226874f63a107f40ff56e831b86` |
+| C2, C3 and independent WASI rebuild | `fb3dbcd030653f37f224cda0055c5c9eef2cc1ee3ac4aad1080efeb2fff0d009` |
+| Studio interpreter | `8e7a208c4b4b2e02419c5d979d986979c4816cf09274fd6f74c31ec5edd6dbc9` |
 
 ## Independent checks and remaining gaps
 
@@ -69,8 +71,9 @@ The [compatibility script](../scripts/compat.sh) keeps the scalar corpus
 and feature-specific checks separate. For the legacy corpus it validates
 with `--disable-reference-types`. That deliberate restriction also tests
 that ordinary programs still work without the extension. It does not define
-the production profile. The [C0 validator](../src/compiler.rs) selects
-`WASM2 | TAIL_CALL | EXTENDED_CONST | MULTI_MEMORY`. The [guest](../bootstrap/README.md#supported-input)
+the production profile. The [native validator](../src/compiler.rs) uses
+`WASM2 | TAIL_CALL | EXTENDED_CONST | MULTI_MEMORY` for execution. Ordinary
+WAT builds and checks also admit standard `EXCEPTIONS`. The [guest](../bootstrap/README.md#supported-input)
 checks its own source subset. Validate emitted bytes independently.
 
 | Area | Independent check | Host and tooling boundary |
@@ -83,7 +86,7 @@ checks its own source subset. Validate emitted bytes independently.
 | Hints and annotations · WATT-059, WATT-069 | [Compare original sections](../tests/branch-hints.mjs) and [instrumented offsets](../tests/profile-branch-hints.mjs) independently of execution. | The compilers preserve explicit user sections. Tests check the origin of internal policy data and reject ambiguous saved targets. Explicit removal remains open. |
 | Multiple memories and memory64 · WATT-063, WATT-065 | [Select distinct memories](../scripts/check-multi-memory.mjs) and check aliasing, growth and traps. | Studio charges distinct program memories against one [program budget](resource-boundaries.md). The memory64 binary runs in the interpreter. The source compilers and native host still reject it. |
 | Typed references, GC and relaxed SIMD · WATT-061, WATT-067, WATT-068 | [Disabled controls](../tests/references/disabled.txt) include typed tail calls, GC and relaxed instructions. | Check rejection through source, precompiled execution and profiling. Enabling ordinary references or stable SIMD must preserve those boundaries. |
-| Threads and exceptions · WATT-064, WATT-066 | Shared memory needs actual worker synchronization tests. Exception tests must distinguish a catch, a trap and an unavailable runtime. | Neither supported source path accepts the probes. A reference engine's result supplies no new execution capability. |
+| Threads and exceptions · WATT-064, WATT-066 | Shared memory needs actual worker synchronization tests. Exception tests must distinguish a catch, a trap and an unavailable runtime. | The compilers reject shared-memory input and [assemble standard exception handlers](../bootstrap/compatibility.md#exception-handling). The CLI and Studio reject both at execution. |
 
 The [Studio shell tests](../studio/test.mjs) check source builds and saved
 binaries separately from the interpreter probes. The [runtime tests](../studio/runtime/src/tests.rs)

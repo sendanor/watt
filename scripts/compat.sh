@@ -49,6 +49,8 @@ WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarnin
 WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-extended-const.mjs "$work/c1.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-references.mjs "$work/c1.wasm" "$work/c3.wasm"
 WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-multi-memory.mjs --candidate "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --native-compile
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --guest-compile "$work/c1.wasm" "$work/c3.wasm"
 timed node node scripts/check-library-bindings.mjs "$work/c3.wasm"
 WATT="$watt" timed node node scripts/check-field-memargs.mjs "$work/c3.wasm"
 timed node node tests/field-offset-qa.mjs "$work/c3.wasm"
