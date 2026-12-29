@@ -35,6 +35,10 @@ coverage_resume() {
     python3 -IB scripts/coverage-joint.py verify "$work" "$coverage_evidence"
     if [ "$action" = --resume ]; then
         [ "$#" = 2 ] || { echo 'Expected reviewed plan and its SHA-256.' >&2; exit 2; }
+        if [ -f "$coverage_evidence/four-profile-spec.json" ] && [ -f "$coverage_evidence/four-profile-status.json" ]; then
+            echo 'Extra test evidence already retained; review its mapping log and use --finalize, not --resume.' >&2
+            exit 2
+        fi
         approved=$coverage_evidence/approved-extra-plan.json
         approved_sha=$coverage_evidence/approved-extra-plan.sha256
         actual=$(sha256sum "$1")
@@ -52,7 +56,11 @@ coverage_resume() {
             # seal, not a standalone extra-run exit code.
             echo 'Exact extra profile evidence requires joint finalization.' >&2
         else
-            echo "Extra coverage evidence retained: $coverage_evidence" >&2
+            if [ -f "$coverage_evidence/four-profile-spec.json" ] && [ -f "$coverage_evidence/four-profile-status.json" ]; then
+                echo "Extra test evidence complete; inspect mapping/uncovered result: $coverage_evidence/four-profile-review.log" >&2
+            else
+                echo "Extra coverage failed before final mapping; exact partial evidence retained: $coverage_evidence" >&2
+            fi
         fi
         exit 2
     fi
@@ -287,7 +295,11 @@ if [ "$four_gate" = 1 ]; then
     if python3 -IB scripts/coverage-extra.py "$@"; then
         echo 'Unexpected discovery success; joint coverage still pending.' >&2
     fi
-    echo "Four-mode coverage pending review; work=$work receipt=$coverage_evidence" >&2
+    if [ -f "$work/extra-review-plan.json" ]; then
+        echo "Four-mode coverage pending exact case review; work=$work receipt=$coverage_evidence" >&2
+    else
+        echo "Four-mode artifact discovery failed; exact partial evidence retained: work=$work receipt=$coverage_evidence" >&2
+    fi
     exit 2
 fi
 # The receipt records the actual joint outcome, including a coverage miss.
