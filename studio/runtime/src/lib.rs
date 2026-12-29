@@ -559,7 +559,7 @@ pub extern "C" fn profile_finish() -> usize {
         }
         let mut report = match calls {
             ProfileCalls::Scalar { results, .. } => json!({"results":results}),
-            ProfileCalls::Numeric(series) => series.report(),
+            ProfileCalls::Numeric(series) => series.report()?,
         };
         report["counters"] = json!(counters);
         Ok(report)

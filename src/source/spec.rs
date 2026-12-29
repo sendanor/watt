@@ -99,12 +99,22 @@ fn interface_signature<'a>(
     text: &str,
     member: &Form<'_>,
     fields: impl IntoIterator<Item = &'a Form<'a>>,
+    vector_target: bool,
 ) -> Result<FuncType> {
     let ty = signature(fields)
         .with_context(|| interface_error(text, member, "invalid interface signature"))?;
     // Decoding a type does not check the compiler profile. An unused
     // member may disappear before the harness itself is validated.
-    if let Some((operand, unsupported)) = super::unsupported_signature_operand(&ty, true) {
+    let invalid = if vector_target {
+        ty.params()
+            .iter()
+            .chain(ty.results())
+            .enumerate()
+            .find(|(_, ty)| matches!(ty, wasmparser::ValType::Ref(_)))
+    } else {
+        super::unsupported_signature_operand(&ty, true)
+    };
+    if let Some((operand, unsupported)) = invalid {
         let start = super::header_type_location(member, &["param", "result"], operand)
             .unwrap_or(member.start);
         let span = Span::at(text, start, 1);
@@ -185,7 +195,7 @@ fn external_cases(text: &str, file: &str, [interface, suite]: [Form<'_>; 2]) -> 
         let fields = func.children[2..]
             .iter()
             .filter(|item| !contract::annotation(item.head()));
-        let ty = interface_signature(text, func, fields)?;
+        let ty = interface_signature(text, func, fields, false)?;
         ensure!(
             functions.insert(name.into_owned(), ty).is_none(),
             located("duplicate interface function")
@@ -332,6 +342,23 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
     )
 }
 
+// A vector form retains its original source between lanes. Hide only
+// annotations the source lexer classified as trivia before the strict
+// argument parser sees them. CLI --arg values bypass source parsing.
+fn benchmark_operand(operand: &Form<'_>) -> Result<String> {
+    let text = operand.text;
+    if operand.head() != "v128.const" || !text.contains("(@") {
+        return Ok(text.to_owned());
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for token in lex(text)? {
+        if token.kind == TokenKind::Whitespace && token.src(text).starts_with("(@") {
+            super::blank(&mut bytes[token.offset..token.offset + token.len as usize]);
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Declaration> {
     let name = form
         .children
@@ -353,12 +380,12 @@ pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::De
         let words = || {
             field.children[1..]
                 .iter()
-                .map(|operand| operand.text.to_owned())
-                .collect()
+                .map(benchmark_operand)
+                .collect::<Result<Vec<_>>>()
         };
         match (field.head(), field.children.len()) {
-            ("args", _) if args.is_none() => args = Some(words()),
-            ("expect", _) if expected.is_none() => expected = Some(words()),
+            ("args", _) if args.is_none() => args = Some(words()?),
+            ("expect", _) if expected.is_none() => expected = Some(words()?),
             ("range", 3) if range.is_none() => range = Some([number(1)?, number(2)?]),
             _ => bail!("invalid benchmark clause {}", field.text),
         }
@@ -384,13 +411,19 @@ fn benchmark_cases(
         suite.head() == "benchmark-suite",
         "expected benchmark-suite"
     );
+    // Only the fixed-input benchmark ABI can bind vectors. Preserve the
+    // scalar check for unused interface declarations and standalone tests.
+    let targets: std::collections::BTreeSet<_> = suite.children[3..]
+        .iter()
+        .filter_map(|entry| identifier_key(entry.identifier()))
+        .collect();
     let mut types = BTreeMap::new();
     for func in &interface.children[2..] {
         let located = |message| interface_error(text, func, message);
         ensure!(func.head() == "func", located("expected named function"));
         let name = identifier_key(func.identifier())
             .with_context(|| located("expected named function"))?;
-        let ty = interface_signature(text, func, &func.children[2..])?;
+        let ty = interface_signature(text, func, &func.children[2..], targets.contains(&name))?;
         ensure!(
             types.insert(name, ty).is_none(),
             located("duplicate benchmark target")

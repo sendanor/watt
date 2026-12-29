@@ -399,7 +399,7 @@ fn compiler_source_lines() -> Result<()> {
     let bench = ["bench", "--emit-wasm", "input.watt", "-o", "output.wasm"];
     let square = include_str!("../examples/measure/square.watt");
     let suite = include_str!("../examples/measure/square-bench.watt");
-    // Unused declarations still describe calls made by a scalar harness.
+    // Unused members stay scalar, even when a benchmark can measure vectors.
     for (example, command) in [
         (include_str!("../examples/agent/checks.watt"), &tests),
         (suite, &bench),
@@ -415,6 +415,7 @@ fn compiler_source_lines() -> Result<()> {
         }
     }
 
+    compiler_benchmark_lines(&dir, &mut run)?;
     run(square, &bench, 0, Host::Normal)?;
     let external = [
         "bench",
@@ -1254,6 +1255,96 @@ fn compiler_source_lines() -> Result<()> {
     )?;
     compiler_section_lines(&dir, &mut run)?;
     report("compiler.watt", SOURCE, &missing, lines.len());
+    Ok(())
+}
+
+fn compiler_benchmark_lines(
+    dir: &Scratch,
+    run: &mut impl FnMut(&str, &[&str], i32, Host) -> Result<()>,
+) -> Result<()> {
+    let output = dir.0.join("output.wasm");
+    let bench = ["bench", "--emit-wasm", "input.watt", "-o", "output.wasm"];
+    let standalone = include_str!("measurement-bench.wat.txt");
+    run(standalone, &bench, 0, Host::Normal)?;
+    let signed = fs::read(&output)?;
+    let inline = include_str!("measurement-args.wat.txt").replacen(
+        "(i64.add",
+        r#"(benchmark "signed" (args 0x2a 0xffff_ffff) (expect 0x29)) (i64.add"#,
+        1,
+    );
+    run(&inline, &bench, 0, Host::Normal)?;
+    assert_eq!(fs::read(&output)?, signed);
+
+    // Check the whole wire image against C0, including the scalar range,
+    // NaN payload, lane order and the distinction between [] and null.
+    let mixed = r#"
+(interface $Api
+  (func $id (param i32) (result i32))
+  (func $echo (param i32 i64 f32 f64 v128) (result i32 i64 f32 f64 v128))
+  (func $noop))
+(benchmark-suite $B (target $Api)
+  (benchmark $id "old" (args 4) (expect 4) (range -1 -1))
+  (benchmark $echo "bits"
+    (args -1 0xffffffffffffffff -0.0 -nan:0x8000000000001 (v128.const i32x4 1 2 -1 0x03020100))
+    (expect -1 -1 -0.0 -nan:0x8000000000001 (v128.const i64x2 0x200000001 0x03020100ffffffff)))
+  (benchmark $noop "empty" (args) (expect))
+  (benchmark $noop "omitted" (args)))
+"#;
+    let reference = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&dir.0)
+            .args(["bench", "input.watt", "--emit-wasm", "-o", "reference.wasm"])
+            .output()
+    };
+    run(mixed, &bench, 0, Host::Normal)?;
+    let image = fs::read(&output)?;
+    let result = reference()?;
+    ensure!(
+        result.status.success(),
+        "C0: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let native = dir.0.join("reference.wasm");
+    assert_eq!(fs::read(&native)?, image);
+    run(
+        mixed,
+        &["check", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
+    run(
+        &mixed.replace("i32x4 1 2", "i32x4 1"),
+        &bench,
+        2,
+        Host::Normal,
+    )?;
+    assert_eq!(reference()?.status.code(), Some(2));
+    assert_eq!(fs::read(native)?, image);
+
+    let types = "i64 ".repeat(16);
+    let values = "-1 ".repeat(16);
+    run(
+        &format!(
+            r#"(module (func (export "wide") (param {types}) (result {types})
+            (benchmark "wide" (args {values}) (expect {values})) unreachable))"#
+        ),
+        &bench,
+        0,
+        Host::Normal,
+    )?;
+    for bad in [
+        standalone.replace("42 -1", "42"),
+        standalone.replace("42 -1", "42 -1 0"),
+        standalone.replace("(expect 41)", "(expect)"),
+        standalone.replace("(expect 41)", "(range -1 1)"),
+        mixed.replace("i32x4 1 2", "i32x4 1 2 3"),
+        mixed.replace("(v128.const i32x4 1 2 -1 0x03020100)", "0"),
+        mixed.replace("(args) (expect)", "(args) (expect 0)"),
+        r#"(module (func (export "ref") (result funcref) (benchmark "ref" (args)) ref.null func))"#
+            .into(),
+    ] {
+        run(&bad, &bench, 2, Host::Normal)?;
+    }
     Ok(())
 }
 

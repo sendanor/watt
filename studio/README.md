@@ -51,7 +51,9 @@ Add `;; @coverage lines >= 100%` on a separate line to require every executable 
 
 The first test command creates both modules and the report in one compilation. To export just the suite, run `test --emit-wasm main.watt -o cases.wasm`. Replay it with `test cases.wasm --target app.wasm`. The shell accepts the flags before or after the file.
 
-To [run a benchmark](../bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell), run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --report run.json`. Read the report with `cat run.json`. Use `--emit-wasm -o cases.wasm` instead of `--report run.json` for a downloadable harness. Studio checks the workload even when timing is unavailable. With complete timings, try `bench --recheck run.json --max-ns 1000000`. Use [baseline comparisons](../bootstrap/measure.md#recheck-or-compare-in-either-shell) to identify changes to the implementation or workload. Studio leaves speed comparisons unresolved because the worker does not identify its CPU. Older profiles use the bundled shell for missing commands until you rebuild your tools.
+To [run a benchmark](../bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell), run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --report run.json`. Read the report with `cat run.json`. Use `--emit-wasm -o cases.wasm` instead of `--report run.json` for a downloadable harness. A v1 run checks the workload even when timing is unavailable. With complete timings, try `bench --recheck run.json --max-ns 1000000`. Use [baseline comparisons](../bootstrap/measure.md#recheck-or-compare-in-either-shell) to identify changes to the implementation or workload. Studio leaves speed comparisons unresolved because the worker does not identify its CPU. Older profiles use the bundled shell for missing commands until you rebuild your tools.
+
+For a saved fixed harness, run `bench cases.wasm --target numbers.wasm --iterations 2 --samples 1 --json`. A v2 run checks the target signature before starting the module and compares every expected result bit during the fixture, warmup and timed calls. Each timed batch must advance the clock. JSON output, including stdout alone, may use at most 2,000,000 UTF-8 bytes. Saving also requires room on the workspace disk for the encoded artifact. A failed run leaves the previous report intact. For a summary without retaining every result row, omit both `--json` and `--report`.
 
 To test a separate implementation, run `library install watt/examples/agent` and `cd /home/watt/examples/agent` from `/home`. Run `test checks.watt --impl math.watt`. Both tests come from `checks.watt`. Export them with `test --emit-wasm checks.watt -o checks.wasm` and reuse them with `test checks.wasm --target math.watt`. Either input can be source or a saved Wasm file. To [combine tests](../bootstrap/compatibility.md#combined-tests), run `test /home/add.watt --suite checks.watt`. This includes the starter file's inline test and both external cases. Save all three with `test /home/add.watt --suite checks.watt --emit-wasm -o all.wasm`. Run `cd` to return to `/home`.
 
@@ -203,9 +205,10 @@ Run `index` to list saved files and digests below the current directory. Use `in
 
 ## Build and host a copy
 
-For the Cloudflare-independent, loopback-only Node hosting groundwork, see
-[Host WATT Studio locally](local/README.md). Local UI and execution acceptance
-remain separate from the existing Sites deployment below.
+For a loopback-only Node installation with persistent SQLite and local
+owner authentication, see [Host WATT Studio locally](local/README.md).
+The [package comparison](local/README.md#package-verification) covers
+local execution and the offline Sites tests. Deployment is separate.
 
 Apply [migration 0003](site/drizzle/0003_disk_parts.sql) before using the indexed Worker. Back up the database first. Existing one-row workspaces stay readable and convert on the first successful save. After conversion, older Workers cannot read those workspaces. Restore the matching backup if rolling back the Worker. Each owner has a manifest and separately addressed source, artifact and toolset rows. A transactional batch checks the expected head and replaces changed rows only. Erasure removes both tables' owner records.
 

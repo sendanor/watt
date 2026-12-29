@@ -2707,6 +2707,50 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
         2,
     );
     assert_eq!(p.read("wide.wasm"), p.read("dev/files/wide.wasm"));
+    // A non-i32 input is valid for a fixed fixture. Only the original
+    // unary i32 case may also request a generated range.
+    let fixed = suite.replace("param i32", "param i64");
+    put(&p, "fixed.watt", &fixed);
+    p.cli(
+        &[
+            "bench",
+            "dev/files/fixed.watt",
+            "--emit-wasm",
+            "-o",
+            "fixed.wasm",
+        ],
+        0,
+    );
+    shell(
+        &p,
+        &["bench", "fixed.watt", "--emit-wasm", "-o", "fixed.wasm"],
+        0,
+    );
+    // A reference result is invalid even with no expect clause. Both
+    // compilers must blame the benchmark opening and keep the last output.
+    let prior = p.read("fixed.wasm");
+    assert_eq!(p.read("dev/files/fixed.wasm"), prior);
+    let source =
+        r#"(module (func (export "ref") (result funcref) (benchmark "ref" (args)) ref.null func))"#;
+    p.put("ref.watt", source);
+    put(&p, "ref.watt", source);
+    let args = ["bench", "ref.watt", "--emit-wasm", "-o", "fixed.wasm"];
+    let at = source.find("(benchmark").unwrap();
+    let native = p.cli(&args, 2);
+    assert!(
+        native.contains(&format!(
+            "ref.watt: 1:{}: invalid inline benchmark: unsupported measurement value type funcref",
+            at + 1
+        )),
+        "{native}"
+    );
+    let guest = shell(&p, &args, 2);
+    assert_eq!(
+        guest.trim(),
+        format!("ref.watt: compiler: invalid or unsupported source near byte {at}")
+    );
+    assert_eq!(p.read("fixed.wasm"), prior);
+    assert_eq!(p.read("dev/files/fixed.wasm"), prior);
     for bad in [
         square.replace("small", "other"),
         square.replace("small", ""),
@@ -2721,7 +2765,7 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
         square.replace("args 43", "args nope"),
         square.replace("args 43", "other 1"),
         square.replace("(export \"square\")", ""),
-        suite.replace("param i32", "param i64"),
+        fixed.replace("(args 42)", "(args 42) (range 0 42)"),
         suite.replace("benchmark $square", "benchmark $missing"),
         suite.replace("benchmark $square", "test $square"),
     ] {
@@ -7384,5 +7428,295 @@ fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
         assert!(error.contains(reason), "{error}");
         assert!(!error.contains("command trapped"), "{error}");
         assert_eq!(p.read("dev"), before);
+    }
+}
+
+fn shell_benchmark_budget(p: &Project, budget: &str, args: &[&str], code: i32) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env("WATT_BENCH_RESULT_BYTES", budget)
+        .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{budget}: {err}");
+    if code == 0 {
+        return String::from_utf8(out.stdout).unwrap();
+    }
+    assert!(out.stdout.is_empty());
+    assert!(
+        !err.contains("command trapped") && !err.contains("unreachable"),
+        "{err}"
+    );
+    err.into_owned()
+}
+
+#[test]
+fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
+    use serde_json::{json, Value};
+    for directory in [true, false] {
+        let p = empty_workspace("measure-fixed", directory);
+        // First run the harness emitted by the native CLI without a
+        // compiler on the disk. Source emission and execution are independent.
+        std::fs::write(p.0.join("shell.wasm"), &bootstrap_modules()[1]).unwrap();
+        p.put("target.wat", include_str!("measurement-args.wat.txt"));
+        p.put("suite.watt", include_str!("measurement-bench.wat.txt"));
+        p.cli(&["build", "target.wat", "-o", "target.wasm"], 0);
+        p.cli(
+            &["bench", "suite.watt", "--emit-wasm", "-o", "suite.wasm"],
+            0,
+        );
+        for file in ["shell.wasm", "target.wasm", "suite.wasm"] {
+            p.cli(&["disk", "put", "dev", file, file], 0);
+        }
+        let args = [
+            "bench",
+            "suite.wasm",
+            "--target",
+            "target.wasm",
+            "--iterations",
+            "3",
+            "--samples",
+            "2",
+        ];
+        let native: Value =
+            serde_json::from_str(&p.cli(&[&args[..], &["--json"]].concat(), 0)).unwrap();
+        let log = shell(
+            &p,
+            &[&args[..], &["--json", "--report", "saved.json"]].concat(),
+            0,
+        );
+        let saved = p.cli(&["disk", "cat", "dev", "saved.json"], 0);
+        assert_eq!(log.strip_suffix('\n').unwrap(), saved);
+        let run: Value = serde_json::from_str(&saved).unwrap();
+        for field in [
+            "format",
+            "target_sha256",
+            "harness_sha256",
+            "workload_sha256",
+            "workload",
+        ] {
+            assert_eq!(run[field], native[field], "{field}");
+        }
+        assert_eq!(run["environment"]["driver"], "watt.measure.v1");
+        assert_eq!(run["environment"]["generator"], "fixed-v2");
+        assert_eq!(
+            run["runtime"][0]["results"],
+            json!(vec![["0x0000000000000029"]; 6])
+        );
+        assert_eq!(
+            run["runtime"][0]["checksum"],
+            native["runtime"][0]["checksum"]
+        );
+        let failure = shell(
+            &p,
+            &[&args[..], &["--max-ns", "0", "--report", "saved.json"]].concat(),
+            1,
+        );
+        assert!(failure.contains("FAIL"), "{failure}");
+        assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
+
+        // A report quota must reject these fixed rows before executing the target.
+        let denied = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_DISK_FILE_BYTES", "4194304")
+            .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
+            .args(&args[..4])
+            .args(["--iterations", "1000000", "--report", "saved.json"])
+            .output()
+            .unwrap();
+        let rejected = String::from_utf8_lossy(&denied.stderr);
+        assert_eq!(denied.status.code(), Some(2), "{rejected}");
+        assert!(denied.stdout.is_empty());
+        assert!(
+            rejected.contains("benchmark report exceeds disk quota"),
+            "{rejected}"
+        );
+        assert!(!rejected.contains("command trapped"), "{rejected}");
+        assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
+
+        if !directory {
+            // Replay the same six saved i64 rows on both hosts. An operator
+            // reducing the packed-result budget must also constrain rechecks.
+            p.put("saved.json", &saved);
+            let recheck = [
+                "bench",
+                "--recheck",
+                "saved.json",
+                "--max-ns",
+                "18446744073709551615",
+                "--json",
+                "--report",
+                "checked.json",
+            ];
+            let replay = |budget: &str| {
+                Command::new(env!("CARGO_BIN_EXE_watt"))
+                    .current_dir(&p.0)
+                    .env("WATT_BENCH_RESULT_BYTES", budget)
+                    .args(recheck)
+                    .output()
+                    .unwrap()
+            };
+            let ok = replay("48");
+            assert!(ok.status.success(), "{ok:?}");
+            let local: Value = serde_json::from_slice(&ok.stdout).unwrap();
+            let text = shell_benchmark_budget(&p, "48", &recheck, 0);
+            let disk: Value = serde_json::from_str(&text).unwrap();
+            for checked in [local, disk] {
+                assert_eq!(
+                    checked["runtime"][0]["results"],
+                    run["runtime"][0]["results"]
+                );
+                assert_eq!(
+                    checked["runtime"][0]["checksum"],
+                    run["runtime"][0]["checksum"]
+                );
+            }
+            let prior = p.read("checked.json");
+            let before = p.read("dev");
+            let short = replay("47");
+            assert_eq!(short.status.code(), Some(2));
+            assert!(short.stdout.is_empty());
+            let err = shell_benchmark_budget(&p, "47", &recheck, 2);
+            let reason = "benchmark results need 48 bytes, exceeding WATT_BENCH_RESULT_BYTES=47";
+            assert!(String::from_utf8_lossy(&short.stderr).contains(reason));
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(p.read("checked.json"), prior);
+            assert_eq!(p.read("dev"), before);
+
+            // A well-formed module with the wrong digest is rejected input.
+            // It must never be reported as a trap in the current workload.
+            let wrong = [
+                &args[..],
+                &[
+                    "--baseline",
+                    "saved.json",
+                    "--baseline-target",
+                    "suite.wasm",
+                    "--report",
+                    "checked.json",
+                ],
+            ]
+            .concat();
+            let err = shell_benchmark_budget(&p, "48", &wrong, 2);
+            assert_eq!(
+                err.lines().next(),
+                Some("error: baseline target digest mismatch")
+            );
+            assert!(!err.contains("wasm backtrace"), "{err}");
+            assert_eq!(p.read("dev"), before);
+
+            // Flip only the lowest checksum bit. At this magnitude both
+            // integers round to the same f64, but replay compares exact i64s.
+            let checksum = run["runtime"][0]["checksum"].as_i64().unwrap();
+            let changed = saved.replacen(&checksum.to_string(), &(checksum ^ 1).to_string(), 1);
+            assert_ne!(saved, changed);
+            put(&p, "changed.json", &changed);
+            let before = p.read("dev");
+            let err = shell_benchmark_budget(
+                &p,
+                "48",
+                &[
+                    "bench",
+                    "--recheck",
+                    "changed.json",
+                    "--max-ns",
+                    "1",
+                    "--json",
+                    "--report",
+                    "saved.json",
+                ],
+                2,
+            );
+            assert_eq!(
+                err.lines().next(),
+                Some("error: invalid benchmark checksum")
+            );
+            assert!(!err.contains("wasm backtrace"), "{err}");
+            assert_eq!(p.read("dev"), before);
+
+            // A v1 harness on the same host ignores the v2 result budget.
+            command(
+                &p,
+                "square",
+                include_str!("../examples/measure/square.watt"),
+            );
+            p.cli(
+                &["bench", "square.watt", "--emit-wasm", "-o", "legacy.wasm"],
+                0,
+            );
+            p.cli(&["disk", "put", "dev", "legacy.wasm", "legacy.wasm"], 0);
+            let legacy = ["bench", "legacy.wasm", "--target", "square.wasm"];
+            assert!(shell_benchmark_budget(&p, "0", &legacy, 0).contains("small result=1764"));
+            // Each of the six timed calls returns one packed i64.
+            let exact = shell_benchmark_budget(&p, "48", &[&args[..], &["--json"]].concat(), 0);
+            let accepted: Value = serde_json::from_str(&exact).unwrap();
+            assert_eq!(
+                accepted["runtime"][0]["results"],
+                run["runtime"][0]["results"]
+            );
+            assert!(shell_benchmark_budget(&p, "49", &args, 0).contains("PASS"));
+            for budget in ["47", "0"] {
+                let err = shell_benchmark_budget(&p, budget, &args, 2);
+                assert!(err.contains("WATT_BENCH_RESULT_BYTES"), "{err}");
+            }
+
+            // Both checks must finish before the trapping initializer can run.
+            for (file, first, budget, reason) in [
+                ("short", "i32", "47", "WATT_BENCH_RESULT_BYTES"),
+                ("wrong", "f32", "48", "incompatible benchmark signature"),
+            ] {
+                command(
+                    &p,
+                    file,
+                    &format!(
+                        r#"(module (func $bad unreachable) (start $bad)
+                  (func (export "sum") (param {first} i32) (result i64) unreachable))"#
+                    ),
+                );
+                let before = p.read("dev");
+                let target = format!("{file}.wasm");
+                let mut request = args;
+                request[3] = &target;
+                let flags = [&request[..], &["--json", "--report", "saved.json"]].concat();
+                let err = shell_benchmark_budget(&p, budget, &flags, 2);
+                assert!(err.contains(reason), "{err}");
+                assert_eq!(p.read("dev"), before);
+            }
+
+            // Now build both modules on this same disk. The guest harness must
+            // drive the same six calls and reject the wrong signature before start.
+            std::fs::write(p.0.join("compiler.wasm"), &bootstrap_modules()[0]).unwrap();
+            for file in ["compiler.wasm", "suite.watt", "target.wat"] {
+                p.cli(&["disk", "put", "dev", file, file], 0);
+            }
+            script(
+                &p,
+                "build target.wat app.wasm\n\
+                 bench suite.watt --emit-wasm -o guest.wasm\n\
+                 bench guest.wasm --target app.wasm --iterations 3 --samples 2 --report guest.json\n",
+                0,
+            );
+            let saved = p.cli(&["disk", "cat", "dev", "guest.json"], 0);
+            let guest: Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(guest["format"], "watt.bench.v2");
+            assert_eq!(guest["harness_sha256"], native["harness_sha256"]);
+            assert_eq!(
+                guest["runtime"][0]["results"],
+                json!(vec![["0x0000000000000029"]; 6])
+            );
+            let before = p.read("dev");
+            let mut wrong = args;
+            wrong[1] = "guest.wasm";
+            wrong[3] = "wrong.wasm";
+            let err = shell(&p, &[&wrong[..], &["--report", "guest.json"]].concat(), 2);
+            assert!(err.contains("incompatible benchmark signature"), "{err}");
+            assert!(
+                !err.contains("command trapped") && !err.contains("unreachable"),
+                "{err}"
+            );
+            assert_eq!(p.read("dev"), before);
+        }
     }
 }

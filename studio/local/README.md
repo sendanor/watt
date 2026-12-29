@@ -1,10 +1,8 @@
 # Host WATT Studio locally
 
-**Implementation groundwork, 29 December 2026.** This is a separate local
-hosting path for the existing Studio, not a remote execution service. The
-local service and persistent storage/authentication fixtures pass; building
-the actual local UI and verifying the staged runtime are still acceptance
-work. Do not describe this as an accepted production deployment.
+**Verified locally, 29 December 2026.** The Node host uses the shared
+Studio UI, MCP service, shell and Wasmi runtime. See the [package checks](#package-verification)
+for the tested versions. Native execution remains a separate task.
 
 ## Architecture
 
@@ -142,6 +140,60 @@ bearer grants expire after 24 hours and remain independent of browser
 sessions. The local server has no OAuth discovery or callbacks for cloud
 clients. Do not forward the local port to the Internet.
 
+### Cancellation boundary
+
+The local listener discards a pending UI or MCP workspace batch if it
+**observes** a disconnect before the SQLite transaction begins. An active
+transaction completes atomically or rolls back on failure. Reload the
+workspace revision before retrying an interrupted write. A completed
+save, a separate statement or an earlier quota charge is outside this guard.
+
+Wasmi 0.46.0 executes synchronously. A guest may finish before Node observes
+the disconnect. The listener cannot stop a running guest. WATT-133 requires
+a supervised native process with cancellation during execution, a deadline,
+reaping and recovery without publishing a cancelled job's results. The
+local [native job commit guard](job.mjs) records one terminal receipt per
+job. A cancellation waits for the supervisor to confirm teardown. SQLite
+publication and the success receipt occur in one synchronous turn. The
+guard expects a supervised worker whose successful exit and output have
+already been verified before publication. The normal listener still uses Wasmi.
+
+The [local native job registry](jobs.mjs) binds a server-generated random
+ID to the initiating owner, credential and workspace. Status, cancellation
+and publication checks require the original owner and starting session or
+bearer grant to remain authorized. Publication also requires the pinned
+workspace head. An authorized client may still cancel a stale job. The
+registry is process-local. Only the [loopback test adapter](job-service.mjs)
+uses it on the existing local UI and MCP paths. No public method is enabled.
+
+The trusted writer checks the original grant and workspace before staging
+and again before the SQLite transaction. Losing authorization, a stale
+revision or a failed write ends that attempt. A later disconnect or cleanup
+failure cannot undo a successful commit. During shutdown the test host
+rejects new jobs and waits for all admitted jobs to settle before closing
+the database. It reports any unconfirmed teardown.
+
+The local [supervisor proof](supervisor.mjs) accepts a trusted leaf that
+cannot spawn other processes. The host fixes the executable, arguments,
+one-byte fixture ticket, output checker and limits before admission.
+The child has only its private pipes and a bounded set of numeric settings.
+Closing a request, stopping a job or reaching a deadline blocks publication.
+The supervisor targets its own child handle and requires observed exit and
+pipe closure before confirming teardown. A failed launch has no child.
+Success also requires checked output and the original workspace guard at
+commit. The [blocking fixture](fixtures/native-wait.mjs) tests supervision
+without opening a listener. The proof does not provide a sandbox for
+arbitrary executables, support orphaned descendants or enable native
+execution in the service.
+
+The [native fixture](native.mjs) also exercises an operator-pinned WATT
+executable with a closed, memoryless module and a single `main` export.
+Only verified result text leaves its private directory. The request cannot
+choose executable paths, arguments or module bytes. The operator must keep
+the installation immutable. This tests a direct child and a bounded result.
+It does not establish process-tree supervision or OS-level isolation.
+The Sites request path uses its existing D1 transaction handling.
+
 ### Check saved source from a local MCP client
 
 Use a read-only token and call the `check` tool with a saved `.watt` or
@@ -168,7 +220,15 @@ staged UI:
 
 ```sh
 node --test --test-concurrency=1 studio/local/test.mjs
+node --test --test-concurrency=1 studio/local/supervisor.test.mjs
+node --test --test-concurrency=1 studio/local/job-service.test.mjs
 ```
+
+To include the real native fixtures, set `WATT_NATIVE_TEST_EXECUTABLE` to
+the absolute path of a reviewed local WATT binary and set
+`WATT_NATIVE_TEST_SHA256` to its independently verified digest. Run
+`node --test --test-concurrency=1 studio/local/native.test.mjs studio/local/job-service.test.mjs`.
+Unset both variables to skip only the real binary cases.
 
 The test exercises the actual shared service for persistent authenticated
 workspace reads/writes, stale revision denial, explicit MCP read scope and
@@ -181,27 +241,60 @@ changed, extra, missing or linked assets with tiny synthetic Wasm and
 frontend files. They do not execute the real Wasm runtime or compile the
 production UI. There is no mock Cloudflare service in these tests.
 
-Before marking local self-hosting complete:
+## Package verification
 
-- Build the local pinned UI and exact matching runtime/toolset in a clean
-  candidate, then independently verify a real local browser against the
-  same Studio component: login, editor, Build, Test, Run, Settings,
-  library, artifact downloads, sign-out, restart and preserved sources.
-  Compare authenticated MCP and UI command results, coverage, artifacts
-  and previous revision on failure using the same inputs and pins.
-- Verify old saved layouts and sequential migrations, D1-interface and
-  SQLite transaction/rollback parity with the existing Worker fixtures;
-  exercise backup/restore, invalid or partial migrations, busy database,
-  session expiry/logout/revocation, host/origin/CSRF, private file access,
-  process restart and malformed request denial.
-- Keep the existing Worker and Wasmi full line/function coverage
-  requirements, add this local adapter and its security fixtures to the
-  required coverage matrix, preserve all original assertions and use
-  targeted checks during iteration. At the next necessary gate measure
-  affected combined coverage and independently compare Sites and local
-  results. No repeated broad test solely for documentation or staging.
-- Record exact source, frontend lock/build, compiler/runtime/catalog
-  digests and current operator policy; independent QA verifies rollback
-  and actual end-to-end behavior. Keep the existing public protections
-  and separate WATT-064/remote-service approvals. No exposure or deployment
-  is part of this groundwork.
+On 29 December 2026 independent QA exercised a clean, local-only installation
+on Linux x86-64 with Node 24.24.0 and Chrome 159.0.8154.112. The guest ran in
+the server's Wasmi 0.46.0 interpreter. No cloud login or cloud database was
+used. The comparison used an offline Sites package and the shared Worker
+tests. It makes no claim about a deployed revision.
+
+| Input or output | Tested revision or SHA-256 |
+| --- | --- |
+| Local host | `453a535` |
+| Offline Sites package and C0 staging CLI source | `7e1a87a` |
+| Staging CLI | `9e62e0c5e3efef93003a19e3ad141d91f769ab5161aee5105f25d2d858c43a85` |
+| Local UI lockfile | `7f847ed44dba3a1ddfb9d5477159f13d4a3a95a7c204029638af87f9137065cd` |
+| Local input manifest | `929e25a85e87d27ecb9897e2fe3b583b84f2389a0c73a1b35eb4a01d2fe229d6` |
+| Sealed UI manifest | `71defd8da86ac1fa09c7d522812c0890fa9521ac238160e1f1d0e2d4e0b65319` |
+| Guest compiler | `58a12773d2a2cbf08a9ac2be29740e53edcc0226874f63a107f40ff56e831b86` |
+| Runtime | `238e83cf4b4d7f76deee199b5e80f720992d7c98f0715705d63d569340930081` |
+| Tool catalog | `943771b421c2bc03dcb51c1afb775881fa533c51322eaba100c02ff88130b85f` |
+
+The compiler, runtime, UI sources and shared site inputs were unchanged
+between the two test revisions. The local listener and database adapter
+changed, so QA repeated the local staging and end-to-end checks at
+`453a535`. All 54 shared files matched byte for byte, including nine Wasm
+modules. The local package contained 63 inputs and the Sites package 62.
+Each used the same five SQL migrations. The local seal covered all ten
+built UI files. Regenerate both manifests after changing the checkout.
+
+- **Offline Sites.** Nine checks exercised identity and origin requirements,
+  shared revisions, traps, imports, token scope and revocation, per-owner
+  and global quotas, directories and storage. Sites retains its own
+  authentication, hosting metadata and D1 binding. Its MCP tool list
+  remains unchanged. The additional saved-source MCP `check` is local.
+- **Local installation.** Five focused checks covered migrations, rollback,
+  sessions, source pins and the sealed UI. The loader verified all nine
+  modules and ten UI files. The browser and MCP produced identical 86-byte
+  builds, returned 169, passed both tests and reported the same sample
+  coverage of one of two lines. A type mismatch near byte 306 preserved
+  the saved revision. Restart preserved revision four. A second editor
+  could not overwrite revision five with a stale save.
+- **Local denials.** Separate installations rejected foreign cookies and
+  bearer grants. A SQL failure after the head update left both the head
+  and parts unchanged. Ten shell checks and ten MCP checks consumed the
+  same owner's full minute allowance. The next MCP run returned `-32029`
+  and the UI received HTTP 429. In a separate fresh installation, check
+  and build accepted modules importing `wasi_snapshot_preview1.path_open`
+  or `sock_accept`. Both execution routes rejected those imports at link
+  time, kept the revisions intact and ran a subsequent program returning 42.
+
+## Remaining checks
+
+Exercise backup and restore, invalid or partial migrations, busy databases
+and malformed requests when changing persistence. Keep the Worker and
+Wasmi line and function coverage requirements, include the local adapter
+and its fixtures in the coverage matrix, and preserve the original assertions.
+Use a fresh combined gate for the accepted toolchain. WATT-133 and WATT-064
+remain prerequisites for native execution with fixed shared memory.

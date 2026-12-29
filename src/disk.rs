@@ -565,6 +565,13 @@ impl Disk {
                 .any(|(i, _)| self.exists(&name[..i]))
     }
 
+    // Bound a streamed replacement before materializing it. The final
+    // insert still checks the path, entry count and both byte quotas.
+    pub(crate) fn replacement_budget(&self, name: &str) -> usize {
+        let retained = self.used - self.files.get(name).map_or(0, Payload::len);
+        self.quotas.file.min(self.quotas.data - retained)
+    }
+
     pub fn insert(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
         self.attach(name, Payload::Owned(std::sync::Arc::new(data)))
     }

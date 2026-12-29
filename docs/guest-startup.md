@@ -1,6 +1,6 @@
 # Where WATTLE startup time goes
 
-The [external report test](../tests/environment.rs#L4427) compares native and
+The [external report test](../tests/environment.rs#L4471) compares native and
 guest reports for four source layouts. It starts 24 direct shell sessions
 and 12 sessions that read commands from standard input. Four scripts must
 stop at the first rejection. No session inherits a previous store, disk

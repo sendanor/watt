@@ -51,6 +51,9 @@ export async function shell(env, owner, body, modules) {
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
+  // Keep the sources granted by this command for a subsequent coverage
+  // request. A legacy disk row may already have every source in memory.
+  const compilerInputs = Object.create(null);
   let testOrigin;
   const result = { revision, output: "", passed: true };
   let changed = false,
@@ -281,7 +284,7 @@ export async function shell(env, owner, body, modules) {
     requireInput(src !== out, "Choose a separate output for the source.");
     // Keep workspace-relative names for imports and diagnostics. Filter
     // before either the bundled or a user-selected compiler gets the files.
-    let sources = loaded(files);
+    let sources = compilerInputs;
     if (rootedCompile(args, temporary)) {
       const root = resolvePath(disk, cwd, args[6], true);
       requireInput(!root || directories.includes(root), "Source directory not found.");
@@ -696,9 +699,6 @@ export async function shell(env, owner, body, modules) {
               const recordName = typeIndex < 0 ? null : flags.splice(typeIndex, 2)[1];
               if (stream) sources[path] = input;
               requireInput(Object.hasOwn(sources, path), "Source not found.");
-              // A new buffer has no workspace, even under an existing root.
-              const imports = !saved ? {} : Object.fromEntries(Object.entries(files)
-                .filter(([key]) => !sourceRoot || key.startsWith(sourceRoot + "/")));
               // Only the compiler sees expanded code. The second source
               // invocation always uses the original revision and symbols.
               const prepare = saved ? "query-input" : "isolated-input";
@@ -713,7 +713,17 @@ export async function shell(env, owner, body, modules) {
                 requireInput(!prepared || prepared.startsWith("T"), "Invalid query preparation record.");
                 const code = prepared ? prepared.slice(1) : sources[path];
                 try {
-                  await prepareImports(imports, path, edges);
+                  // A new buffer has no workspace. Older shells pass raw
+                  // text, so discover imports with the bundled parser only.
+                  let imports = {};
+                  if (saved && args[1] === "inspect") {
+                    imports = await projectSources(disk, modules, [path], sourceRoot, code);
+                  } else if (saved) {
+                    imports = Object.fromEntries(Object.keys(files)
+                      .filter(key => !sourceRoot || key.startsWith(sourceRoot + "/"))
+                      .map(key => [key, null]));
+                    await prepareImports(imports, path, edges);
+                  }
                   compileWith(modules, toolset, ["compiler.wasm", "check", path, "-o", "out.wasm"],
                     { ...loaded(imports), [path]: code }, ["out.wasm"]);
                 } catch (error) {
@@ -747,7 +757,10 @@ export async function shell(env, owner, body, modules) {
               run = tool(modules, toolset, "source", args, sources, [], [], input);
             }
           } else {
-            run = tool(modules, toolset, "source", args, loaded(files), outputs);
+            const inputs = Object.fromEntries([path, stub]
+              .filter(name => name !== undefined && Object.hasOwn(files, name))
+              .map(name => [name, files[name]]));
+            run = tool(modules, toolset, "source", args, inputs, outputs);
           }
         } catch (error) {
           // A strict report is complete even when warnings fail the command.
@@ -782,7 +795,7 @@ export async function shell(env, owner, body, modules) {
         const roots = [resolve(args[["test", "bench"].includes(args[1]) ? 3 : 2])];
         const suite = args.indexOf("--suite");
         if (suite >= 0) roots.push(resolve(args[suite + 1]));
-        await projectSources(disk, modules, roots, root);
+        Object.assign(compilerInputs, await projectSources(disk, modules, roots, root));
         if (path) await loadArtifacts(disk, [path]);
         else await loadTools(disk, ["compiler"]);
         compiler(args, temporary, path);

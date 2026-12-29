@@ -15,7 +15,120 @@ src=examples/measure/square.watt
 
 Look for `small result=1764` and `other result=1849`. Those are the answers for 42 and 43. The timed calls use a sequence of inputs prepared after compilation. The fixture argument alone does not describe that sequence.
 
-An inline case belongs to an exported `(i32) -> i32` function. Give each case a unique name. Use `(args 42)` for the required fixture, `(expect 1764)` for an optional check and `(range -100 100)` for an inclusive input interval. The default interval is 0 through 255. Without an expectation the report records the observed result. Use deterministic functions that accept the whole interval. Cases share an instance in declaration order, including fixture calls and warmup.
+The original v1 workload uses an exported `(i32) -> i32` function. Give each case a unique name. Use `(args 42)` for the required fixture, `(expect 1764)` for an optional check and `(range -100 100)` for an inclusive input interval. The default interval is 0 through 255. Without an expectation the report records the observed result. Use deterministic functions that accept the whole interval. Cases share an instance in declaration order, including fixture calls and warmup.
+
+## Repeat a fixed input in the native CLI
+
+For other numeric signatures, C0 can extract a v2 harness and run it against
+a matching export. The [example suite](../tests/measurement-bench.wat.txt)
+checks that adding 42 and −1 as signed 64-bit integers gives 41.
+
+```sh
+watt=target/debug/watt
+src=tests/measurement-args.wat.txt
+suite=tests/measurement-bench.wat.txt
+"$watt" bench "$src" --suite "$suite" --iterations 2 --samples 1 --json
+"$watt" bench "$suite" --emit-wasm -o target/add.wasm
+"$watt" bench target/add.wasm --target "$src" --iterations 2 --samples 1 --report target/add.json
+"$watt" bench --recheck target/add.json --max-ns 1000000
+```
+
+The equivalent inline declaration is
+`(benchmark "signed" (args 42 -1) (expect 41))` on an exported
+`(param i32 i32) (result i64)` function. Use one WAT immediate per scalar
+and one complete `(v128.const ...)` per vector, in signature order.
+Write `(args)` for zero arguments and `(expect)` for zero results. Omitting
+`expect` records observations without requiring a particular answer.
+References cannot be benchmark inputs or results.
+
+Each fixed case repeats the same arguments for the initial check, 32 warmup
+calls and every measured call. An expectation checks every call bit for bit,
+including floating-point signed zeros and NaN payloads. Runtime samples
+include the wrapper call, checking and packing each result. The host checks
+the work budget, reserves output space and prepares arguments before timing.
+The checksum and JSON conversion run afterwards. For this workload the seed
+remains part of the workload digest but never changes the arguments.
+Only the original scalar cases use `range` and the seeded generator, including
+when a harness contains both kinds of cases.
+
+For the native CLI and local WATTLE, the host may set
+`WATT_BENCH_RESULT_BYTES` to a positive decimal byte count. Leaving it
+unset keeps the existing work and host limits. Before the target starts,
+the runner adds the result widths of all fixed cases and multiplies by
+iterations and samples with checked arithmetic. The budget counts 4 bytes
+per i32 or f32, 8 per i64 or f64, 16 per v128 and zero per empty tuple.
+It excludes warmup and fixture calls. A v1 scalar case keeps its existing
+checksum and consumes no fixed rows. For example, an i64 and a v128 with
+three iterations and two samples fit exactly in 144 bytes. A 143-byte
+budget rejects that workload, even for text output.
+
+The budget covers packed results per workload. Rust allocations, JSON
+encoding, disk space and process RSS have separate costs. Text output
+without a report or comparison keeps one sample at a time and folds all
+its bytes into the checksum outside the timed interval. Reports and
+comparisons retain every measured row. An invalid budget, overflow, excess
+or a fixed sample with no clock advance fails without replacing a report.
+The same budget applies when validating stored v2 observations.
+
+A v2 harness declares `watt.bench.v2` in its custom section. It has one
+function type per case, in order. Each wrapper forwards every parameter to
+the matching import and returns every result unchanged. The native runner
+reconstructs the harness exactly and validates each binding to the target
+before running its start function. C0 and the guest compiler both emit
+v2 harnesses for inline declarations and standalone suites. Local WATTLE
+can run a saved harness from either compiler. For example, on a disk with
+the guest compiler and the two example sources named `suite.watt` and
+`numbers.wat`, use the following commands.
+
+```text
+build numbers.wat numbers.wasm
+bench suite.watt --emit-wasm -o add.wasm
+bench add.wasm --target numbers.wasm --iterations 2 --samples 1 --report add.json
+```
+
+Only a unary i32 case returning i32 may specify a generated range.
+A malformed declaration leaves the previous harness in place. A target
+signature mismatch leaves any earlier report intact.
+
+For example, after generating `target/add.wasm` above, use a development
+disk named `dev` with the matching shell. Only the two saved modules need
+to be on the disk alongside the shell.
+
+```sh
+"$watt" build "$src" -o target/numbers.wasm
+"$watt" disk put dev add.wasm target/add.wasm
+"$watt" disk put dev numbers.wasm target/numbers.wasm
+"$watt" run --shell --disk dev shell.wasm -- bench add.wasm --target numbers.wasm --iterations 2 --samples 1 --report add.json
+"$watt" run --shell --disk dev shell.wasm -- bench --recheck add.json --max-ns 1000000
+```
+
+WATTLE uses the same fixed input and packed observations as the native
+runner. The bundled WATT driver checks work, computes statistics and applies
+limits. When saving a report, the host checks the minimum row size against
+the remaining disk quota before running and checks the full encoded size
+before replacing the file.
+
+The JSON report has `format` set to `watt.bench.v2`. Each fixed case in
+`workload.cases` contains `target`, `name`, `signature`, `args` and `expected`.
+The last field is null for an omitted check. The signature and bit strings
+follow the [numeric profile format](../docs/measurement-values.md#reading-the-report).
+The corresponding `runtime` entry contains the initial `result` tuple and
+one tuple in `results` per timed call, in sample order. In this example the
+latter is `[["0x0000000000000029"], ["0x0000000000000029"]]`.
+The signed 64-bit checksum starts at zero. For each timed result in order,
+take each byte from least to most significant, multiply the accumulator by
+31 and add the unsigned byte, wrapping modulo 2⁶⁴. Empty results still
+produce one empty array per call and use the same work budget.
+Rechecking validates every shape, applicable expectation and checksum before
+applying the new limit. Timing comparisons check the recorded rows as well
+as the initial result and checksum.
+
+For native v2 runs and rechecks, the CLI streams a requested report to a
+private staging directory next to the resolved output. It flushes and
+syncs the file before replacing the destination with one rename. An error
+while writing leaves the previous report intact. The same directory,
+ownership and permission checks apply as for [paired profile reports](#export-a-counter-profile).
+A single benchmark report requires no temporary hard link.
 
 ## Reuse one benchmark across implementations
 
@@ -36,7 +149,7 @@ cmp target/inline.wasm target/external.wasm
 "$watt" bench target/external.wasm --target examples/square/b.wat
 ```
 
-Each harness entry imports `target.<function>` and exports `bench_<case>` with the same signature. The body forwards a runtime argument and returns the result to the host. Inspect it with `wasm-objdump -d target/inline.wasm`. The host checks the entire harness against the declarations in its `watt.bench.v1` custom section. An ordinary build omits the declarations and harness. C3 and WABT can supply compiled targets for the Rust CLI.
+Each v1 harness entry imports `target.<function>` and exports `bench_<case>` with the same signature. The body forwards a runtime argument and returns the result to the host. Inspect it with `wasm-objdump -d target/inline.wasm`. The host checks the entire harness against the declarations in its `watt.bench.v1` custom section. An ordinary build omits the declarations and harness. C3 and WABT can supply compiled targets for the Rust CLI.
 
 ### Save a harness in Studio or the virtual shell
 
@@ -130,7 +243,9 @@ Without the old target, a changed workload is incomparable. A missing export or 
 
 ### Change a time limit
 
-`--max-ns N` requires **every** measured batch average to be strictly below N ns/op. Exit 1 indicates a missed limit. Exit 2 indicates invalid input, a fixture mismatch or an execution error. Reclassify saved samples without calling the target again.
+`--max-ns N` requires **every** measured batch average to be strictly below N ns/op. Exit 1 indicates a missed limit. Exit 2 indicates invalid input, a fixture mismatch or an execution error. When a v2 run or recheck misses its limit, the native CLI prints the text or JSON verdict and leaves the report path untouched. The native CLI retains the v1 behavior of saving the report even on a missed limit.
+
+Reclassify saved samples without calling the target again.
 
 ```sh
 target/debug/watt bench --recheck target/old.json --max-ns 1000000 --report target/rechecked.json

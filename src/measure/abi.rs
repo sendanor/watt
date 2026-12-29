@@ -1,6 +1,6 @@
-//! Internal numeric values shared by future benchmark and profile drivers.
+//! Internal numeric values shared by benchmark and profile drivers.
 //!
-//! This is not a public argument syntax or saved report format. The existing
+//! Only type names and signatures are serialized directly. The existing
 //! scalar measurement ABI remains unchanged. A signature supplies the types
 //! and ordering for a packed tuple of little-endian numeric bit patterns;
 //! no reference or ambient host object can enter this representation.
@@ -8,7 +8,8 @@ use anyhow::{bail, ensure, Result};
 use wasmparser::{FuncType, ValType};
 use wast::parser::{parse, ParseBuffer};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum NumericType {
     I32,
     I64,
@@ -104,7 +105,8 @@ impl Value {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Signature {
     params: Vec<NumericType>,
     results: Vec<NumericType>,

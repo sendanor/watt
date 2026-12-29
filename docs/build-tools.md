@@ -171,6 +171,23 @@ each case. Disk creation, migration, bootstrap and cold-start controls
 perform their own setup. Check [bootstrap identity](../scripts/compat-bootstrap.mjs)
 and use the [scratch ownership rules](../scripts/scratch.sh).
 
+For the compiler tests, expand selectors against the built test inventory.
+Starting with `f072a4c`, the `ai` target has six `shell_authoring_` cases,
+and `cli` has fourteen `semantic_types_are_checked_before_erasure_` cases.
+The old authoring name now selects one case. The old exact semantic name
+selects none. For the two complete families, use these filters on that tree.
+
+```sh
+cargo test --locked --test ai -- shell_authoring_ --test-threads=1
+cargo test --locked --test cli -- semantic_types_are_checked_before_erasure_ --test-threads=1
+```
+
+Check the exact names and counts before accepting a result. Keep the two
+listing profiles separate from the execution profiles. The local run
+recorded 20 distinct tests. This changes the Linux inventory from 604 to
+622 on that tree. It leaves the earlier full run pinned to its original
+inventory. The worker acceptance still requires a complete profile union.
+
 Admit work by physical host. Count VMs on that host together. Check CPU
 placement, available memory, disk and pressure before running at most
 two one-CPU workers in one heavy gate. Bound list and execution time,
