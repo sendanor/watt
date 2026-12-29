@@ -39,3 +39,13 @@ emits nullable/non-null references using the reserved raw member base.
 Invalid group sizes, arena-exceeding reservations or implicit multi-member groups trap. No probe export or
 GC source syntax is enabled in the shipping compiler; canonical recursive
 identity, source binding and instruction validation remain separate gates.
+
+The private parser probe recognizes a restricted explicit source recursion
+group of named struct/array members, one unnamed storage type per field,
+packed/scalar fields and nullable/non-null references to named members of
+the same group. It first reserves the complete source namespace, rejects
+duplicates/unknown names and invalid shapes, and normalizes into the
+validated emitter records in a caller-owned arena. External/numeric
+references, named fields, subtypes and function members are deliberately
+not accepted by this private slice. The ordinary compiler still rejects
+GC source.
