@@ -1,13 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { d1, migrate } from "./database.mjs";
-import { initialize, openState, listener } from "./server.mjs";
+import { initialize, openState, listener, loadStage, cleanCheckout } from "./server.mjs";
+import { inventory, stageIgnored, sha } from "./ui/integrity.mjs";
 import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { serve } from "../site/worker/service.mjs";
@@ -46,7 +48,8 @@ test("persistent local owner uses the actual Studio and MCP service, never Sites
   const token = initialize(statePath);
   assert.throws(() => initialize(statePath));
   let state = openState(statePath);
-  let dispatch = localHandler({ origin, ...state, modules: {}, publicRoot });
+  const assets = inventory(publicRoot);
+  let dispatch = localHandler({ origin, ...state, modules: {}, publicRoot, assets });
   const call = (path, body, headers = {}, method = "POST") => dispatch(new Request(origin + path, {
     method,
     headers: { Host: new URL(origin).host, Origin: origin, "Content-Type": "application/json", ...headers },
@@ -85,7 +88,7 @@ test("persistent local owner uses the actual Studio and MCP service, never Sites
     // Session and saved disk persist across actual close/reopen.
     state.database.close();
     state = openState(statePath);
-    dispatch = localHandler({ origin, ...state, modules: {}, publicRoot });
+    dispatch = localHandler({ origin, ...state, modules: {}, publicRoot, assets });
     const after = await studio({ action: "workspace" });
     assert.equal(after.body.revision, 1);
     assert.equal(after.body.files["local.watt"], source);
@@ -129,16 +132,34 @@ test("session expiry, duplicate-cookie rejection, hashed token and login rate ca
     const auth = localAuth(database, () => clock);
     assert.equal(database.prepare("SELECT digest FROM watt_local_owner").get().digest.length, 64);
     assert(!database.prepare("SELECT digest FROM watt_local_owner").get().digest.includes(token));
-    const { cookie } = auth.login(token);
+    const { cookie } = auth.login(token, origin);
     const head = new Headers({ Cookie: cookie.split(";")[0] });
-    assert(auth.session(head));
-    assert.equal(auth.session(new Headers({ Cookie: head.get("Cookie") + "; " + head.get("Cookie") })), null);
+    assert(auth.session(head, origin));
+    const otherOrigin = "http://127.0.0.1:8788";
+    assert.equal(auth.session(head, otherOrigin), null);
+    const copied = new Headers({ Cookie: head.get("Cookie").replace("8787=", "8788=") });
+    assert.equal(auth.session(copied, otherOrigin), null);
+    assert.equal(auth.session(new Headers({ Cookie: head.get("Cookie") + "; " + head.get("Cookie") }), origin), null);
     clock += 86_400_000;
-    assert.equal(auth.session(head), null);
-    for (let i = 0; i < 10; i++) assert.deepEqual(auth.login("invalid"), {});
-    assert.deepEqual(auth.login(token), { limited: true });
+    assert.equal(auth.session(head, origin), null);
+    for (let i = 0; i < 10; i++) assert.deepEqual(auth.login("invalid", origin), {});
+    assert.deepEqual(auth.login(token, origin), { limited: true });
     clock += 60_000;
-    assert(auth.login(token).cookie);
+    assert(auth.login(token, origin).cookie);
+  } finally { database.close(); }
+});
+
+test("upgrade early local session rows without preserving host-wide unbound sessions", () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    const token = initOwner(database);
+    const owner = database.prepare("SELECT id,digest FROM watt_local_owner").get();
+    database.exec("DROP TABLE watt_local_sessions; CREATE TABLE watt_local_sessions (digest text PRIMARY KEY, expires integer NOT NULL); INSERT INTO watt_local_sessions VALUES ('old', 9999999999999)");
+    const auth = localAuth(database);
+    assert.equal(database.prepare("SELECT count(*) AS n FROM watt_local_sessions").get().n, 0);
+    assert.deepEqual(database.prepare("SELECT id,digest FROM watt_local_owner").get(), owner);
+    assert(auth.login(token, origin).cookie);
+    assert.equal(database.prepare("SELECT audience FROM watt_local_sessions").get().audience, origin);
   } finally { database.close(); }
 });
 
@@ -200,4 +221,114 @@ test("real loopback HTTP listener preserves login and shared Studio API over res
     state.database.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("private state rejects unsafe ancestors, symlinks, hardlinks and unsafe SQLite sidecars", () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-paths-"));
+  const parent = join(root, "parent"), alias = join(root, "alias");
+  mkdirSync(parent, { mode: 0o700 });
+  try {
+    chmodSync(parent, 0o777);
+    assert.throws(() => initialize(join(parent, "unsafe")), /unsafe ancestor/);
+    chmodSync(parent, 0o700);
+    symlinkSync(parent, alias);
+    assert.throws(() => initialize(join(alias, "unsafe")), /unsafe ancestor/);
+    const state = join(parent, "state");
+    initialize(state);
+    const linked = join(root, "linked");
+    linkSync(join(state, "settings.key"), linked);
+    assert.throws(() => openState(state), /regular, unlinked/);
+    unlinkSync(linked);
+    linkSync(join(state, "studio.sqlite"), linked);
+    assert.throws(() => openState(state), /regular, unlinked/);
+    unlinkSync(linked);
+    symlinkSync(join(root, "missing"), join(state, "studio.sqlite-journal"));
+    assert.throws(() => openState(state), /regular, unlinked/);
+    unlinkSync(join(state, "studio.sqlite-journal"));
+    const reopened = openState(state);
+    reopened.database.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("serve source pin rejects dirty, untracked and hidden index changes", () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-source-"));
+  try {
+    const git = (...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    writeFileSync(join(root, "source"), "verified");
+    git("add", "source");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+    assert.equal(cleanCheckout(root), git("rev-parse", "HEAD"));
+    writeFileSync(join(root, "source"), "changed");
+    assert.throws(() => cleanCheckout(root), /clean matching/);
+    git("restore", "source");
+    writeFileSync(join(root, "untracked"), "");
+    assert.throws(() => cleanCheckout(root), /clean matching/);
+    unlinkSync(join(root, "untracked"));
+    git("update-index", "--assume-unchanged", "source");
+    assert.throws(() => cleanCheckout(root), /ordinary tracked/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("local stage and complete sealed UI inventory reject changed/added/missing/link assets and stale inputs", async () => {
+  const stage = mkdtempSync(join(tmpdir(), "watt-local-stage-"));
+  const revision = "fixture";
+  const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];
+  try {
+    for (const dir of ["worker", "public", "dist", "dist/assets"]) mkdirSync(join(stage, dir));
+    // Minimal valid empty Wasm fixtures verify manifest plumbing only.
+    const binary = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+    const files = Object.fromEntries(names.map(name => {
+      const file = "worker/" + name + ".wasm";
+      writeFileSync(join(stage, file), binary);
+      return [file, sha(binary)];
+    }));
+    const catalog = Buffer.from("[]\n");
+    writeFileSync(join(stage, "public/library.json"), catalog);
+    files["public/library.json"] = sha(catalog);
+    writeFileSync(join(stage, "ui.tsx"), "original source");
+    const manifest = { version: 2, revision, files, inputs: inventory(stage, stageIgnored) };
+    writeFileSync(join(stage, "local-stage.json"), JSON.stringify(manifest), { mode: 0o600 });
+    const asset = join(stage, "dist/assets/app.js");
+    const original = "console.log('fixture');";
+    writeFileSync(asset, original);
+    writeFileSync(join(stage, "dist/index.html"), "<script src='/assets/app.js'></script>");
+    writeFileSync(join(stage, "dist/library.json"), catalog);
+    const seal = new URL("./ui/seal-build.mjs", import.meta.url).pathname;
+    execFileSync(process.execPath, [seal, "--check-inputs"], { cwd: stage });
+    execFileSync(process.execPath, [seal, "--seal"], { cwd: stage });
+    const staged = loadStage(stage, revision);
+    assert.deepEqual(Object.keys(staged.assets).sort(), ["assets/app.js", "index.html", "library.json"]);
+    // The local handler receives only the validated asset set. A changed
+    // asset after server verification is denied rather than served.
+    const handler = localHandler({ origin, auth: { session: () => null }, ...staged });
+    const get = path => handler(new Request(origin + path, { headers: { Host: new URL(origin).host } }));
+    assert.equal((await get("/assets/app.js")).status, 200);
+    writeFileSync(asset, "modified");
+    assert.equal((await get("/assets/app.js")).status, 404);
+    assert.throws(() => loadStage(stage, revision), /UI receipt, inventory/);
+    writeFileSync(asset, original);
+    writeFileSync(join(stage, "dist/extra.js"), "extra");
+    assert.equal((await get("/extra.js")).status, 404);
+    assert.throws(() => loadStage(stage, revision), /UI receipt, inventory/);
+    unlinkSync(join(stage, "dist/extra.js"));
+    unlinkSync(asset);
+    assert.throws(() => loadStage(stage, revision), /UI receipt, inventory/);
+    symlinkSync(join(stage, "ui.tsx"), asset);
+    assert.throws(() => loadStage(stage, revision), /Unsafe local stage file/);
+    unlinkSync(asset);
+    writeFileSync(asset, original);
+    linkSync(asset, join(stage, "other"));
+    assert.throws(() => loadStage(stage, revision), /Unsafe local stage file/);
+    unlinkSync(join(stage, "other"));
+    assert.doesNotThrow(() => loadStage(stage, revision));
+    writeFileSync(join(stage, "ui.tsx"), "changed source");
+    assert.throws(() => loadStage(stage, revision), /input inventory or digest mismatch/);
+    writeFileSync(join(stage, "ui.tsx"), "original source");
+    chmodSync(stage, 0o755);
+    assert.throws(() => loadStage(stage, revision), /directory must be private/);
+    chmodSync(stage, 0o700);
+    assert.throws(() => loadStage(stage, "different"), /source revisions differ/);
+    assert.doesNotThrow(() => loadStage(stage, revision));
+  } finally { rmSync(stage, { recursive: true, force: true }); }
 });

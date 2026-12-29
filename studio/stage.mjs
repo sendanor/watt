@@ -1,6 +1,7 @@
 // Stage Studio assets for a private Sites checkout or a separate local host.
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { inventory, stageIgnored, sha } from "./local/ui/integrity.mjs";
+import { privateDirectory, secureAncestors } from "./local/ui/paths.mjs";
 import { execFileSync } from "node:child_process";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,12 +15,17 @@ const watt = process.env.WATT ? resolve(process.env.WATT) : join(root, "target/d
 const cleanRevision = () => {
   const status = execFileSync("git", ["-C", root, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" });
   if (status) throw Error("Stage a local host from a clean Git checkout");
+  const flags = execFileSync("git", ["-C", root, "ls-files", "-v"], { encoding: "utf8" });
+  if (flags.trimEnd().split("\n").some(line => !line.startsWith("H ")))
+    throw Error("Stage a local host from ordinary tracked files");
   return execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 };
 const localRevision = local ? cleanRevision() : null;
 if (local) {
   // Never overwrite an existing local stage or copy Sites metadata.
+  secureAncestors(resolve(site, ".."));
   mkdirSync(site, { mode: 0o700 });
+  privateDirectory(site);
   cpSync(join(root, "studio/local/ui"), site, { recursive: true });
 } else {
   const manifest = join(site, ".openai/hosting.json");
@@ -86,11 +92,11 @@ for (const name of ["editor", "source", "compiler"]) {
 }
 
 if (local) {
-  const sha = bytes => createHash("sha256").update(bytes).digest("hex");
   const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];
   const files = Object.fromEntries([...names.map(name => "worker/" + name + ".wasm"), "public/library.json"]
     .map(name => [name, sha(readFileSync(join(site, name)))]));
   if (localRevision !== cleanRevision()) throw Error("Local source revision changed during staging");
   writeFileSync(join(site, "local-stage.json"),
-    JSON.stringify({ version: 1, revision: localRevision, watt_sha256: sha(readFileSync(watt)), files }, null, 2) + "\n");
+    JSON.stringify({ version: 2, revision: localRevision, watt_sha256: sha(readFileSync(watt)), files,
+      inputs: inventory(site, stageIgnored) }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
 }

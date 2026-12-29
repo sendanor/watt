@@ -62,13 +62,20 @@ matching CLI if the approved build is elsewhere. The same staging
 algorithm assembles the compiler, shell, source, editor, tools, library
 and other binaries; the local mode does not request or copy a Sites
 project or its identity helper. It records the clean source revision,
-native CLI digest, runtime/tool/catalog digests in `local-stage.json`.
-These are identity records, not evidence that the actual build passed
-QA. The local server requires the matching Git revision and rechecks the
-runtime/toolset bytes and the UI library catalog before opening. Only
-the Vite `dist` directory is served; the stage is not a database or
-credentials location. The planned full UI/actual runtime gate is still
-required before accepting this setup.
+native CLI digest, runtime/tool/catalog digests and complete staged source
+inventory (including the frontend dependency lock and build inputs) in
+`local-stage.json`. The build verifies those inputs before and after Vite
+runs, and writes a new `local-ui.json` receipt binding every generated
+frontend file's length and SHA-256 to that exact stage. Rebuilding requires
+a new private stage rather than silently updating a previously sealed
+receipt. These are identity records, not evidence that the actual build
+passed QA. The server requires the matching clean Git revision and ordinary
+tracked files (no hidden assume-unchanged or sparse input), rechecks the
+complete input and output inventories, runtime/toolset bytes and UI catalog
+before opening, and checks each served asset against the sealed digest
+again. Only the exact recorded files in Vite's `dist` directory are served.
+The stage is not a database or credentials location. The planned full
+UI/actual runtime gate is still required before accepting this setup.
 
 Initialize a new **private state directory outside the stage**, once:
 
@@ -85,10 +92,19 @@ The generated settings encryption key stays in a separate private file.
 Use the same state directory on restart. Keep its database and key private
 and back up while the server is stopped. Losing that key loses access to
 saved provider keys; never regenerate it silently. This first adapter is
-intended for POSIX hosts that enforce private file ownership and mode
-checks, one local owner and one server process. Cross-platform permissions,
-local token recovery/rotation, multi-user installation and network-facing
-auth are not accepted here.
+intended for POSIX hosts, one local owner and one server process. State and
+stage must be separate, canonical owner-only directories under trusted
+ancestors. Symlink ancestors, shared-writable directories (except a
+system-owned sticky temporary directory), foreign-owned non-system
+ancestors, multiply linked private files, unsafe SQLite sidecars and
+unsafe stage links are rejected. Conventional root system mount anchors
+on mapped-UID hosts may have system uid 65534. Check identity before and
+after opening private files. SQLite opens by path, so private ancestor
+ownership and the absence of other untrusted local writers remain
+essential. These checks do not protect against a malicious operator,
+another process with the same OS identity, root or a compromised machine.
+Cross-platform permissions, local token recovery/rotation, multi-user
+installation and network-facing auth are not accepted here.
 
 Open `http://127.0.0.1:8787/` and enter the local token. An optional final
 port argument supports another loopback port (1024–65535). The backend
@@ -96,10 +112,18 @@ never binds to a non-loopback address. It requires an exact local Host
 header to prevent DNS-rebinding, origin/profile validation and same-origin
 browser writes. It discards Sites/forwarded identity headers and supplies
 only the authenticated local owner to the server's existing authorization.
-A random session is persisted by digest, expires after 24 hours, and uses
-an HttpOnly, SameSite=Strict cookie. The cookie intentionally uses loopback
-HTTP, not a network TLS deployment; do not proxy or expose this listener.
-Logout revokes the session and leaves the saved workspace intact.
+A random session is persisted by digest, bound to the exact loopback
+origin, expires after 24 hours, and uses a port-specific HttpOnly,
+SameSite=Strict cookie name. This avoids accidental collision and replay
+between two legitimate local installations; old unbound draft sessions
+are revoked on upgrade while the owner token and workspace remain.
+Browser cookies are host-wide, **not isolated by port**. A malicious
+localhost process controlling another port can receive those cookies;
+origin binding is not protection against such a process replaying a
+stolen token. Use a trusted local machine and operator only. The cookie
+intentionally uses loopback HTTP, not a network TLS deployment; do not
+proxy or expose this listener. Logout revokes the session and leaves the
+saved workspace intact.
 Use the existing Settings to issue and revoke explicit read-only or
 writable MCP tokens for a local client at `/api/mcp`. Those separate
 bearer grants expire after 24 hours and remain independent of browser
@@ -121,10 +145,13 @@ node --test --test-concurrency=1 studio/local/test.mjs
 
 The test exercises the actual shared service for persistent authenticated
 workspace reads/writes, stale revision denial, explicit MCP read scope and
-revocation, D1 rollback and migration history, session security and a real
-loopback HTTP listener with database close/reopen and logout. It does not
-exercise Wasm or a compiled production UI. There is no mock Cloudflare
-service in these tests.
+revocation, D1 rollback and migration history, port-bound session security
+and a real loopback HTTP listener with database close/reopen and logout.
+The additional focused controls verify unsafe ancestor/link/sidecar denial,
+dirty or hidden input rejection, complete sealed frontend receipts and denied
+changed, extra, missing or linked assets with tiny synthetic Wasm and
+frontend files. They do not execute the real Wasm runtime or compile the
+production UI. There is no mock Cloudflare service in these tests.
 
 Before marking local self-hosting complete:
 
