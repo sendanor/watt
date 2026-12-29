@@ -1,7 +1,7 @@
 //! Bind source operands to their actual inline or interface function type.
 use super::abi::{NumericType, Signature, Value};
-use super::{native, Case};
-use anyhow::{bail, ensure, Context, Result};
+use super::{native, Case, Fixed, Scalar};
+use anyhow::{ensure, Context, Result};
 use wasmparser::FuncType;
 
 pub(crate) struct Declaration {
@@ -66,24 +66,30 @@ impl Declaration {
     }
 
     pub(crate) fn bind(self, target: &str, ty: &FuncType) -> Result<Case> {
-        // Only the v1 harness is executable. Never discard an operand or
-        // narrow a result when extracting it for a saved benchmark.
         let fixture = self.resolve(ty)?;
-        let [Value::I32(input)] = fixture.args.as_slice() else {
-            bail!("benchmark requires (i32) -> i32")
-        };
-        let expected = match (fixture.signature.results(), fixture.expected.as_deref()) {
-            ([NumericType::I32], None) => None,
-            ([NumericType::I32], Some([Value::I32(bits)])) => Some(*bits as i32),
-            _ => bail!("benchmark requires (i32) -> i32"),
-        };
-        Ok(Case {
-            name: self.name,
+        if let ([Value::I32(input)], [NumericType::I32]) =
+            (fixture.args.as_slice(), fixture.signature.results())
+        {
+            // The checked fixture has exactly one i32 when present.
+            let expected = match fixture.expected.as_deref() {
+                Some([Value::I32(bits)]) => Some(*bits as i32),
+                _ => None,
+            };
+            return Ok(Case::Scalar(Scalar {
+                name: self.name,
+                target: target.to_owned(),
+                input: *input as i32,
+                expected,
+                range: self.range.unwrap_or([0, 255]),
+            }));
+        }
+        Ok(Case::Fixed(Fixed {
             target: target.to_owned(),
-            input: *input as i32,
-            expected,
-            range: self.range.unwrap_or([0, 255]),
-        })
+            name: self.name,
+            signature: fixture.signature,
+            args: native::bits(&fixture.args),
+            expected: fixture.expected.as_deref().map(native::bits),
+        }))
     }
 }
 

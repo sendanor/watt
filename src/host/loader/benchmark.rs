@@ -81,6 +81,9 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
     } else {
         Some(json_path(report)?)
     };
+    let room = output
+        .as_deref()
+        .map(|name| mount.disk.replacement_budget(name));
     let read = |name: &str| -> Result<&[u8]> {
         let path = json_path(name)?;
         ensure!(
@@ -165,11 +168,12 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
             [iterations, samples, seed, limit],
             base,
             before.as_deref(),
+            room,
         )?
     };
-    result.publish_guest(format == "json", |bytes| {
+    result.publish_guest(format == "json", room, |bytes| {
         if let Some(path) = output {
-            save_output(&mut mount.disk, &path, bytes.to_vec())?;
+            save_output(&mut mount.disk, &path, bytes)?;
         }
         Ok(())
     })

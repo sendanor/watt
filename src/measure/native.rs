@@ -24,7 +24,7 @@ fn numeric(ty: wasmtime::ValType) -> Result<wasmparser::ValType> {
     })
 }
 
-fn signature(module: &Module, name: &str) -> Result<Signature> {
+pub(super) fn signature(module: &Module, name: &str) -> Result<Signature> {
     let Some(wasmtime::ExternType::Func(export)) = module.get_export(name) else {
         bail!(Rejection(format!(
             "failed to find function export `{}`",
@@ -38,7 +38,7 @@ fn signature(module: &Module, name: &str) -> Result<Signature> {
     Signature::from_wasm(&wasmparser::FuncType::new(params, results), true)
 }
 
-fn argument(value: Value) -> Val {
+pub(super) fn argument(value: Value) -> Val {
     match value {
         Value::I32(n) => Val::I32(n as i32),
         Value::I64(n) => Val::I64(n as i64),
@@ -48,7 +48,7 @@ fn argument(value: Value) -> Val {
     }
 }
 
-fn observation(value: Val) -> Result<Value> {
+pub(super) fn observation(value: Val) -> Result<Value> {
     Ok(match value {
         Val::I32(n) => Value::I32(n as u32),
         Val::I64(n) => Value::I64(n as u64),

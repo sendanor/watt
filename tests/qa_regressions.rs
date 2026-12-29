@@ -2747,9 +2747,10 @@ fn benchmark_errors_mark_the_original_declaration() {
         let prior = p.read("bench.wasm");
         for (text, marker, reason) in [
             (
-                good.replace("(param i32) (result i32)", "(param i64) (result i64)"),
+                good.replace("(param i32) (result i32)", "(param i64) (result i64)")
+                    .replace("(args 1)", "(args 1) (range 0 1)"),
                 "first",
-                "benchmark requires",
+                "benchmark requires (i32) -> i32 for range",
             ),
             (
                 good.replace("(args 6)", "(args 6 7)"),
