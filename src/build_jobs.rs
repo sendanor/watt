@@ -106,6 +106,7 @@ impl Artifact {
         let shape = match name {
             "module.wasm" => ("module.wasm", "application/wasm"),
             "stdout" => ("stdout", "application/octet-stream"),
+            "profile-manifest" => ("profile-manifest", "application/json"),
             "stderr" => ("stderr", "application/octet-stream"),
             _ => anyhow::bail!("unknown build artifact"),
         };
@@ -177,6 +178,13 @@ fn check_manifest(receipt: &Receipt, manifest: &[Artifact], max_bytes: u64) -> R
     ensure!(
         names.contains("module.wasm") == built,
         "unexpected build artifact manifest"
+    );
+    let profiled = receipt.identity.recipe == Recipe::Test
+        && receipt.identity.entry.starts_with("rust-llvm:")
+        && receipt.status == Status::Succeeded;
+    ensure!(
+        names.contains("profile-manifest") == profiled && (!profiled || !names.contains("stderr")),
+        "unexpected Rust profile manifest"
     );
     // The test recipe emits at least one result line on success. A
     // diagnostic stream alone cannot stand in for the test report.
@@ -283,6 +291,13 @@ impl Job {
                 self.products
                     .push(Product::new(name, "application/octet-stream", bytes));
             }
+        }
+        if let Some(manifest) = execution.profile_manifest {
+            self.products.push(Product::new(
+                "profile-manifest",
+                "application/json",
+                manifest,
+            ));
         }
         if let Some(wasm) = execution.wasm {
             self.products
@@ -856,7 +871,7 @@ impl Project {
         };
         // The socket must be able to acknowledge this exact identity before
         // allocating worker scratch, reserving resources or launching a job.
-        let rust = match entry {
+        let mut rust = match entry {
             Input::Source(_) => None,
             Input::Rust(target, profile) => Some(Box::new(target.bind(profile, &identity)?)),
         };
@@ -872,6 +887,9 @@ impl Project {
                 saved,
                 rust.as_deref(),
             )?;
+            if let Some(program) = &mut rust {
+                program.ticket = Some(reservation.journal_ticket()?);
+            }
             self.reservations.insert(name.clone(), reservation);
             if let Some(durable) = &self.durable {
                 let reservation = self
@@ -1033,17 +1051,16 @@ impl Project {
                     let profiles = profiles
                         .as_deref()
                         .context("missing reserved Rust profile directory")?;
-                    let limits = &placement
+                    let placement = placement
                         .as_ref()
-                        .context("missing compiler worker placement")?
-                        .limit;
+                        .context("missing compiler worker placement")?;
                     execute::run_rust(
                         &program,
                         &dir,
                         &request,
                         deadline,
                         &flag,
-                        (profiles, limits),
+                        (profiles, placement),
                         &mut child_safe,
                     )?
                 } else {

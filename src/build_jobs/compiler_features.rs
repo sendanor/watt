@@ -3,6 +3,7 @@
 //! The trusted operator registers these typed profiles; a client selects only
 //! the name/version. Runtime inventories and result receipts must come from
 //! independently authenticated, sealed adapter objects, not from the client.
+use super::profile_manifest as coverage;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -518,6 +519,12 @@ pub fn rust_adapter_id() -> [u8; 32] {
     Sha256::digest(b"watt-rust-libtest-pretty-leaf-v1").into()
 }
 
+/// Separate operator pin: the build manifest must attest the exact
+/// instrumented object, rustc and LLVM settings. No client can opt in.
+pub fn rust_llvm_adapter_id() -> [u8; 32] {
+    Sha256::digest(b"watt-rust-libtest-pretty-leaf-llvm-v1").into()
+}
+
 struct SealedInput {
     path: std::path::PathBuf,
     pin: String,
@@ -595,6 +602,7 @@ pub(super) struct BoundRust {
     selection: Selection,
     invocation: RustInvocation,
     job: [u8; 32],
+    pub(super) ticket: Option<coverage::Pin>,
 }
 
 fn rust_stdout() -> ArtifactId {
@@ -602,6 +610,13 @@ fn rust_stdout() -> ArtifactId {
         phase: Phase::Rust,
         kind: ArtifactKind::Report,
         name: "stdout".into(),
+    }
+}
+
+fn rust_manifest() -> ArtifactId {
+    ArtifactId {
+        name: "profile-manifest".into(),
+        ..rust_stdout()
     }
 }
 
@@ -620,7 +635,7 @@ impl RustTarget {
                     "{:x}",
                     sha2::digest::Output::<Sha256>::from(pinned.toolchain)
                 )
-            || pinned.adapter != rust_adapter_id()
+            || (pinned.adapter != rust_adapter_id() && pinned.adapter != rust_llvm_adapter_id())
             || pinned.build != artifact.sha256
             || !token(&artifact.target)
             || [&project.storage, &project.output]
@@ -655,15 +670,22 @@ impl RustTarget {
             .profiles
             .get(id)
             .ok_or_else(|| invalid("unknown compiler feature"))?;
-        if profile.artifacts != [rust_stdout()]
+        let (prefix, reports) = if self.registry.candidate.adapter == rust_llvm_adapter_id() {
+            ("rust-llvm", vec![rust_manifest(), rust_stdout()])
+        } else {
+            ("rust", vec![rust_stdout()])
+        };
+        if profile.artifacts != reports
             || !profile
                 .cases
                 .iter()
                 .all(|case| case.phase == Phase::Rust && case.target == self.artifact.target)
         {
-            return Err(invalid("expected a single Rust target and stdout report"));
+            return Err(invalid(
+                "expected a single Rust target and its exact adapter reports",
+            ));
         }
-        let entry = format!("rust:{}@{}", id.name, id.version);
+        let entry = format!("{prefix}:{}@{}", id.name, id.version);
         let mut h = Sha256::new_with_prefix(b"watt-rust-feature-snapshot-v1\0");
         h.update(serde_json::to_vec(&(
             &entry,
@@ -673,7 +695,7 @@ impl RustTarget {
             &self.executable.pin,
             &self.manifest.pin,
             self.registry.candidate.toolchain,
-            rust_adapter_id(),
+            self.registry.candidate.adapter,
             profile
                 .cases
                 .iter()
@@ -718,6 +740,7 @@ impl RustTarget {
             selection,
             invocation,
             job,
+            ticket: None,
         })
     }
 }
@@ -740,12 +763,112 @@ impl BoundRust {
         self.target.executable.verify(&check)
     }
 
-    pub(super) fn verify_result(&self, cases: &[CaseResult], stdout: &[u8]) -> io::Result<()> {
-        let artifact = ArtifactResult {
-            id: rust_stdout(),
-            bytes: stdout.len() as u64,
-            sha256: Sha256::digest(stdout).into(),
+    pub(super) fn profiles(
+        &self,
+        identity: &super::Identity,
+        root: &std::path::Path,
+        placement: &super::reserved::Placement,
+    ) -> io::Result<Option<RustProfiles>> {
+        let pins = self.selection.identity();
+        if pins.adapter != rust_llvm_adapter_id() {
+            return Ok(None);
+        }
+        let ticket = self
+            .ticket
+            .ok_or_else(|| invalid("missing Rust admission ticket"))?;
+        if self.job != <coverage::Pin>::from(Sha256::digest(serde_json::to_vec(identity)?)) {
+            return Err(invalid("Rust worker submission changed"));
+        }
+        // The ticket commits to the fresh ledger epoch and gate. Bind its
+        // admitted output directory and limits too, before either launch.
+        use std::os::unix::fs::MetadataExt;
+        let directory = coverage::ProfileDirectory::for_worker(root, &placement.audit_dir)?;
+        let meta = placement.audit_dir.metadata()?;
+        let limit = &placement.limit;
+        let worker = Sha256::new_with_prefix(b"watt-rust-worker-v1\0")
+            .chain_update(ticket)
+            .chain_update(serde_json::to_vec(&(
+                meta.dev(),
+                meta.ino(),
+                limit.memory,
+                limit.disk,
+                limit.tasks,
+            ))?)
+            .finalize()
+            .into();
+        let job = coverage::Job {
+            project: identity.project.clone(),
+            job: identity.job.clone(),
+            generation: identity.generation,
+            submission: self.job,
+            worker,
+            snapshot: pins.snapshot,
+            build: pins.build,
+            toolchain: pins.toolchain,
+            adapter: pins.adapter,
+            instrumentation: Sha256::new_with_prefix(b"watt-rust-instrument-coverage-v1\0")
+                .chain_update(pins.snapshot)
+                .chain_update(pins.build)
+                .finalize()
+                .into(),
         };
+        let cases: Vec<_> = self
+            .selection
+            .profile()
+            .cases
+            .iter()
+            .map(coverage_case)
+            .collect();
+        let producer = |role: coverage::Role, cases| -> io::Result<coverage::Producer> {
+            let process: coverage::Pin = Sha256::new_with_prefix(b"watt-rust-leaf-process-v1\0")
+                .chain_update(serde_json::to_vec(&(&job, role))?)
+                .finalize()
+                .into();
+            Ok(coverage::Producer {
+                id: Sha256::new_with_prefix(b"watt-rust-leaf-slot-v1\0")
+                    .chain_update(process)
+                    .finalize()
+                    .into(),
+                process,
+                object: *self.invocation.artifact_sha256(),
+                role,
+                format: coverage::Format::LlvmRaw,
+                expected_exit: 0,
+                cases,
+            })
+        };
+        let listing = producer(coverage::Role::Discovery, vec![])?;
+        let execution = producer(coverage::Role::Execution, cases.clone())?;
+        let expected = coverage::Expected::new(
+            job,
+            &cases,
+            vec![listing.clone(), execution.clone()],
+            limit.disk,
+        )?;
+        Ok(Some(RustProfiles {
+            directory,
+            expected,
+            listing,
+            execution,
+            observed: Vec::new(),
+        }))
+    }
+
+    pub(super) fn verify_result(
+        &self,
+        cases: &[CaseResult],
+        stdout: &[u8],
+        manifest: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let report = |id, bytes: &[u8]| ArtifactResult {
+            id,
+            bytes: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        };
+        let mut artifacts = vec![report(rust_stdout(), stdout)];
+        if let Some(bytes) = manifest {
+            artifacts.push(report(rust_manifest(), bytes));
+        }
         self.selection
             .verify_result(
                 self.target.registry.project(),
@@ -753,9 +876,80 @@ impl BoundRust {
                 &self.target.registry.candidate,
                 &self.job,
                 cases,
-                &[artifact],
+                &artifacts,
             )
             .map_err(|_| invalid("compiler feature result mismatch"))
+    }
+}
+
+fn coverage_case(case: &Case) -> coverage::Case {
+    coverage::Case {
+        phase: coverage::Phase::Rust,
+        target: case.target.clone(),
+        name: case.name.clone(),
+    }
+}
+
+/// Exactly two direct children of the reviewed quiet leaf adapter. Neither
+/// user input nor the observed directory can extend this roster.
+pub(super) struct RustProfiles {
+    directory: coverage::ProfileDirectory,
+    expected: coverage::Expected,
+    listing: coverage::Producer,
+    execution: coverage::Producer,
+    observed: Vec<coverage::Observed>,
+}
+
+impl RustProfiles {
+    pub(super) fn slots(&self) -> [String; 2] {
+        [&self.listing, &self.execution].map(|p| coverage::slot_name(p.id, p.format))
+    }
+
+    pub(super) fn listed(
+        &mut self,
+        completion: coverage::Completion,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let listing = self.directory.capture(
+            &self.expected,
+            &self.listing,
+            &[],
+            completion,
+            vec![],
+            check,
+        )?;
+        self.observed.push(listing);
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        mut self,
+        completion: coverage::Completion,
+        results: &[CaseResult],
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<coverage::Verified> {
+        let results = results
+            .iter()
+            .map(|result| coverage::CaseResult {
+                case: coverage_case(&result.case),
+                outcome: match result.status {
+                    CaseStatus::Passed => coverage::Outcome::Passed,
+                    CaseStatus::Failed => coverage::Outcome::Failed,
+                    CaseStatus::Cancelled => coverage::Outcome::Cancelled,
+                },
+            })
+            .collect();
+        let execution = self.directory.capture(
+            &self.expected,
+            &self.execution,
+            &self.observed,
+            completion,
+            results,
+            check,
+        )?;
+        self.observed.push(execution);
+        self.directory
+            .verify_monitored(&self.expected, self.observed, check)
     }
 }
 

@@ -421,25 +421,44 @@ impl ProfileDirectory {
             "coverage output root changed",
         )
     }
-    fn files(&self, expected: &Expected) -> Result<()> {
-        self.verify_root()?;
-        let wanted: BTreeSet<_> = expected
-            .producers
-            .values()
-            .map(|p| std::ffi::OsString::from(slot_name(p.id, p.format)))
-            .collect();
-        let actual = fs::read_dir(descriptor(&self.directory))?
-            .map(|entry| entry.map(|e| e.file_name()))
-            .collect::<Result<BTreeSet<_>>>()?;
+    pub(super) fn for_worker(root: &Path, admitted: &File) -> Result<Self> {
+        // LLVM expands percent escapes anywhere in LLVM_PROFILE_FILE.
         require(
-            actual == wanted,
-            "coverage output directory contains missing or unexpected slots",
-        )
+            !root.as_os_str().as_encoded_bytes().contains(&b'%'),
+            "invalid LLVM profile root",
+        )?;
+        let directory = Self::open(root)?;
+        require(
+            file_id(&admitted.metadata()?) == file_id(&directory.directory.metadata()?)
+                && fd_mount_id(admitted)? == directory.mount,
+            "profile directory differs from reservation",
+        )?;
+        directory.slots(std::iter::empty())?;
+        Ok(directory)
     }
-    fn open_record(&self, record: &Observed) -> Result<Opened<File>> {
+
+    fn slots(&self, slots: impl Iterator<Item = (Pin, Format)>) -> Result<()> {
+        self.verify_root()?;
+        let mut wanted: BTreeSet<_> = slots
+            .map(|(id, format)| std::ffi::OsString::from(slot_name(id, format)))
+            .collect();
+        for entry in fs::read_dir(descriptor(&self.directory))? {
+            require(
+                wanted.remove(&entry?.file_name()),
+                "unexpected coverage output slot",
+            )?;
+        }
+        require(wanted.is_empty(), "missing coverage output slot")
+    }
+
+    fn files(&self, expected: &Expected) -> Result<()> {
+        self.slots(expected.producers.values().map(|p| (p.id, p.format)))
+    }
+
+    fn open_slot(&self, producer: Pin, format: Format) -> Result<Opened<File>> {
         use rustix::fs::{openat, Mode, OFlags};
         self.verify_root()?;
-        let name = slot_name(record.producer, record.format);
+        let name = slot_name(producer, format);
         let pin = || -> Result<File> {
             Ok(File::from(openat(
                 &self.directory,
@@ -455,23 +474,79 @@ impl ProfileDirectory {
                 && meta.uid() == self.directory.metadata()?.uid()
                 && meta.mode() & 0o022 == 0
                 && meta.nlink() == 1
-                && fd_mount_id(&pinned)? == self.mount
-                && meta.len() == record.length
-                && file_id(&meta) == record.file,
+                && fd_mount_id(&pinned)? == self.mount,
             "invalid, linked or changed coverage output",
         )?;
         let file = File::open(descriptor(&pinned))?;
         require(
-            file_id(&file.metadata()?) == record.file
-                && file_id(&pin()?.metadata()?) == record.file,
+            file_id(&file.metadata()?) == file_id(&meta)
+                && file_id(&pin()?.metadata()?) == file_id(&meta),
             "coverage output changed while opening",
         )?;
         self.verify_root()?;
         Ok(Opened {
-            file: record.file,
+            file: file_id(&meta),
             reader: file,
         })
     }
+
+    fn open_record(&self, record: &Observed) -> Result<Opened<File>> {
+        let opened = self.open_slot(record.producer, record.format)?;
+        require(
+            opened.file == record.file && opened.reader.metadata()?.len() == record.length,
+            "coverage output identity or size changed",
+        )?;
+        Ok(opened)
+    }
+
+    // Only called after a monitored leaf has exited normally and both
+    // readers confirmed EOF. Capture discovery before launching execution,
+    // so the second child cannot supply a missing discovery profile.
+    pub(super) fn capture(
+        &self,
+        expected: &Expected,
+        producer: &Producer,
+        prior: &[Observed],
+        completion: Completion,
+        results: Vec<CaseResult>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Observed> {
+        self.slots(
+            prior
+                .iter()
+                .map(|r| (r.producer, r.format))
+                .chain(std::iter::once((producer.id, producer.format))),
+        )?;
+        let file = self.open_slot(producer.id, producer.format)?;
+        let length = file.reader.metadata()?.len();
+        let remaining =
+            prior
+                .iter()
+                .try_fold(expected.max_profile_bytes, |remaining, record| {
+                    remaining
+                        .checked_sub(record.length)
+                        .ok_or_else(|| invalid("coverage byte budget exceeded"))
+                })?;
+        require(
+            length > 0 && length <= remaining,
+            "invalid coverage output size",
+        )?;
+        let sha256 = hash_bytes(&mut CheckedFile(file.reader, check), length)?;
+        Ok(Observed {
+            job: expected.job.clone(),
+            producer: producer.id,
+            process: producer.process,
+            object: producer.object,
+            role: producer.role,
+            format: producer.format,
+            completion,
+            file: file.file,
+            length,
+            sha256,
+            results,
+        })
+    }
+
     /// Read all expected actual raw files and refuse any additional file.
     /// Repeat identity checks after hashing; immutable output sealing and
     /// retirement still belong to the independently trusted supervisor.
@@ -480,9 +555,23 @@ impl ProfileDirectory {
         expected: &Expected,
         observed: Vec<Observed>,
     ) -> Result<Verified> {
+        self.verify_monitored(expected, observed, &|| Ok(()))
+    }
+
+    pub(super) fn verify_monitored(
+        &self,
+        expected: &Expected,
+        observed: Vec<Observed>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Verified> {
         self.files(expected)?;
-        let verified =
-            expected.verify_successful(observed.clone(), |record| self.open_record(record))?;
+        let verified = expected.verify_successful(observed.clone(), |record| {
+            let opened = self.open_record(record)?;
+            Ok(Opened {
+                file: opened.file,
+                reader: CheckedFile(opened.reader, check),
+            })
+        })?;
         self.files(expected)?;
         for record in &observed {
             self.open_record(record)?;
@@ -491,7 +580,24 @@ impl ProfileDirectory {
     }
 }
 
+// Both the initial capture and the independent final read remain subject
+// to the same worker deadline and cancellation checks as the executable.
+struct CheckedFile<'a>(File, &'a dyn Fn() -> Result<()>);
+impl Read for CheckedFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        (self.1)()?;
+        self.0.read(buf)
+    }
+}
+
 fn verify_bytes(reader: &mut impl Read, expected: u64, sha256: Pin) -> Result<()> {
+    require(
+        hash_bytes(reader, expected)? == sha256,
+        "coverage output bytes differ from collection receipt",
+    )
+}
+
+fn hash_bytes(reader: &mut impl Read, expected: u64) -> Result<Pin> {
     let cap = expected
         .checked_add(1)
         .ok_or_else(|| invalid("coverage output size overflow"))?;
@@ -510,9 +616,10 @@ fn verify_bytes(reader: &mut impl Read, expected: u64, sha256: Pin) -> Result<()
         hash.update(&buffer[..n]);
     }
     require(
-        total == expected && <Pin>::from(hash.finalize()) == sha256,
-        "coverage output bytes differ from collection receipt",
-    )
+        total == expected,
+        "coverage output length differs from collection receipt",
+    )?;
+    Ok(hash.finalize().into())
 }
 
 #[derive(Serialize)]

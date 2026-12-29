@@ -243,6 +243,7 @@ fn broker_polls_without_joining_running_job() -> Result<()> {
                 status: 0,
                 stdout: vec![],
                 stderr: vec![],
+                profile_manifest: None,
                 wasm: Some(b"\0asm\x01\0\0\0".to_vec()),
             });
         (Duration::ZERO, result)
@@ -1447,6 +1448,140 @@ fn rust_worker_policy(
 
 #[test]
 fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> {
+    reserved_rust_feature(false)
+}
+
+#[test]
+fn reserved_rust_profiles_verify_both_child_products() -> Result<()> {
+    reserved_rust_feature(true)
+}
+
+// Rebuild the plan from admission and registration, without trusting the
+// output roster, case names or raw digests to describe what was required.
+fn check_rust_profiles(
+    bytes: &[u8],
+    receipt: &Receipt,
+    root: &Path,
+    candidate: &feature::Identity,
+    target: &str,
+    names: [&str; 2],
+    ticket: [u8; 32],
+) -> Result<()> {
+    use crate::build_jobs::profile_manifest as pm;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let meta = root.metadata()?;
+    let worker = Sha256::new_with_prefix(b"watt-rust-worker-v1\0")
+        .chain_update(ticket)
+        .chain_update(serde_json::to_vec(&(
+            meta.dev(),
+            meta.ino(),
+            1u64 << 30,
+            1u64 << 29,
+            3u64,
+        ))?)
+        .finalize()
+        .into();
+    let job = pm::Job {
+        project: "rust".into(),
+        job: receipt.identity.job.clone(),
+        generation: receipt.identity.generation,
+        submission: Sha256::digest(serde_json::to_vec(&receipt.identity)?).into(),
+        worker,
+        snapshot: candidate.snapshot,
+        build: candidate.build,
+        toolchain: candidate.toolchain,
+        adapter: candidate.adapter,
+        instrumentation: Sha256::new_with_prefix(b"watt-rust-instrument-coverage-v1\0")
+            .chain_update(candidate.snapshot)
+            .chain_update(candidate.build)
+            .finalize()
+            .into(),
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
+    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["job"], json!(job));
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    let records = manifest["producers"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    let cases = names.map(|name| pm::Case {
+        phase: pm::Phase::Rust,
+        target: target.into(),
+        name: name.into(),
+    });
+    let mut producers = Vec::new();
+    let mut total = 0;
+    for role in [pm::Role::Discovery, pm::Role::Execution] {
+        let process: pm::Pin = Sha256::new_with_prefix(b"watt-rust-leaf-process-v1\0")
+            .chain_update(serde_json::to_vec(&(&job, role))?)
+            .finalize()
+            .into();
+        let id = Sha256::new_with_prefix(b"watt-rust-leaf-slot-v1\0")
+            .chain_update(process)
+            .finalize()
+            .into();
+        let owned = if role == pm::Role::Execution {
+            cases.to_vec()
+        } else {
+            vec![]
+        };
+        let raw = root.join(pm::slot_name(id, pm::Format::LlvmRaw));
+        let meta = raw.symlink_metadata()?;
+        assert!(meta.is_file() && meta.nlink() == 1 && meta.len() > 0);
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(raw)?, &mut hash)?;
+        let observed = pm::Observed {
+            job: job.clone(),
+            producer: id,
+            process,
+            object: candidate.build,
+            role,
+            format: pm::Format::LlvmRaw,
+            completion: pm::Completion::Exited {
+                code: 0,
+                reaped: true,
+                output_closed: true,
+            },
+            file: pm::FileId {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+            length: meta.len(),
+            sha256: hash.finalize().into(),
+            results: owned
+                .iter()
+                .cloned()
+                .map(|case| pm::CaseResult {
+                    case,
+                    outcome: pm::Outcome::Passed,
+                })
+                .collect(),
+        };
+        assert!(records.contains(&json!(observed)));
+        total += meta.len();
+        producers.push(pm::Producer {
+            id,
+            process,
+            object: candidate.build,
+            role,
+            format: pm::Format::LlvmRaw,
+            expected_exit: 0,
+            cases: owned,
+        });
+    }
+    let expected = pm::Expected::new(job, &cases, producers, 1 << 29)?;
+    assert_eq!(manifest["profile_bytes"], total);
+    assert_eq!(manifest["expected_sha256"], json!(expected.sha256()));
+    let digest = Sha256::new_with_prefix(b"watt-coverage-manifest-v1\0")
+        .chain_update(bytes)
+        .finalize();
+    println!("reserved Rust coverage manifest {digest:x} ({total} profile bytes)");
+    println!("{}", std::str::from_utf8(bytes)?);
+    Ok(())
+}
+
+fn reserved_rust_feature(profiled: bool) -> Result<()> {
     use crate::build_jobs::compiler_features as feature;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -1454,25 +1589,73 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     let fixture = MaintenanceFixture::new()?;
     let root = &fixture.root.0;
     let mut project = fixture.project("rust")?;
-    // Allow the complete unit-test listing plus the two selected results.
     project.limits.output_bytes = 1 << 20;
     project.limits.time = Duration::from_secs(30);
 
-    // List the reviewed unit executable independently of the sealed worker copy.
-    let original = std::env::current_exe()?;
-    let listing = std::process::Command::new(&original)
-        .args(["--list", "--format", "pretty"])
-        .env("LLVM_PROFILE_FILE", root.join("inventory-%p.profraw"))
-        .output()?;
-    assert!(listing.status.success() && listing.stderr.is_empty());
-    let inventory: Vec<_> = std::str::from_utf8(&listing.stdout)?
-        .lines()
-        .filter_map(|s| s.strip_suffix(": test").map(str::to_owned))
-        .collect();
-    let names = [
-        "build_jobs::compiler_features::tests::deterministic_selection_and_all_phases",
-        "build_jobs::compiler_features::tests::invalid_registry_and_unsafe_ids_rejected",
-    ];
+    // An external instrumented leaf has a fixed, independently known
+    // inventory. Never execute it to derive its own expected names or pin.
+    let (leaf, leaf_pin) = if profiled {
+        (
+            std::env::var_os("WATT_TEST_RUST_LEAF"),
+            std::env::var_os("WATT_TEST_RUST_LEAF_SHA256"),
+        )
+    } else {
+        (None, None)
+    };
+    assert_eq!(
+        leaf.is_some(),
+        leaf_pin.is_some(),
+        "incomplete instrumented fixture"
+    );
+    let target = if leaf.is_some() {
+        "profile-leaf"
+    } else {
+        "watt"
+    };
+    let (original, inventory, names, source, instrumented) = if let Some(path) = leaf {
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_absolute() && path.canonicalize()? == path);
+        assert!(fs::symlink_metadata(&path)?.is_file());
+        let names = ["isolated_worker_directory", "private_llvm_output_slot"];
+        let inventory: Vec<String> = vec![
+            names[0].into(),
+            names[1].into(),
+            "unselected_control".into(),
+        ];
+        (
+            path,
+            inventory,
+            names,
+            Sha256::digest(include_bytes!("../build-service/profile-leaf.rs")),
+            true,
+        )
+    } else {
+        // The ordinary unit binary must fail closed if the operator requests
+        // profiles of an uninstrumented object. In a coverage build the same
+        // two real WATT feature tests must produce a complete manifest.
+        let original = std::env::current_exe()?;
+        let probe = root.join("inventory.profraw");
+        let listing = std::process::Command::new(&original)
+            .args(["--list", "--format", "pretty"])
+            .env("LLVM_PROFILE_FILE", &probe)
+            .output()?;
+        assert!(listing.status.success() && listing.stderr.is_empty());
+        let inventory = std::str::from_utf8(&listing.stdout)?
+            .lines()
+            .filter_map(|s| s.strip_suffix(": test").map(str::to_owned))
+            .collect();
+        let names = [
+            "build_jobs::compiler_features::tests::deterministic_selection_and_all_phases",
+            "build_jobs::compiler_features::tests::invalid_registry_and_unsafe_ids_rejected",
+        ];
+        (
+            original,
+            inventory,
+            names,
+            Sha256::digest(include_bytes!("../../src/build_jobs/compiler_features.rs")),
+            probe.try_exists()?,
+        )
+    };
     let count = inventory.len();
     assert!(count > names.len());
     let executable = root.join("unit");
@@ -1480,39 +1663,61 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o500))?;
     let mut hash = Sha256::new();
     std::io::copy(&mut fs::File::open(original)?, &mut hash)?;
-    let build: [u8; 32] = hash.finalize().into();
+    let digest = hash.finalize();
+    if let Some(expected) = leaf_pin {
+        assert_eq!(expected, std::ffi::OsString::from(format!("{digest:x}")));
+    }
+    let build: [u8; 32] = digest.into();
     let snapshot = project.root.join("compiler.snapshot");
-    let source = Sha256::digest(include_bytes!("../../src/build_jobs/compiler_features.rs"));
     fs::write(&snapshot, source)?;
     fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
     let candidate = feature::Identity {
         snapshot: Sha256::digest(source).into(),
         build,
         toolchain: Sha256::digest(fs::read(&fixture.compiler)?).into(),
-        adapter: feature::rust_adapter_id(),
+        adapter: if profiled {
+            feature::rust_llvm_adapter_id()
+        } else {
+            feature::rust_adapter_id()
+        },
     };
     let profile = feature::ProfileId {
         name: "rust-only".into(),
         version: 1,
     };
-    let registry = feature::Registry::new(
-        "rust".into(),
-        candidate,
-        vec![feature::Profile {
-            id: profile.clone(),
+    let mut wrong = profile.clone();
+    wrong.name = "wrong-artifacts".into();
+    let make_profile = |id, required: bool| {
+        let mut reports = vec!["stdout"];
+        if required {
+            reports.push("profile-manifest");
+        }
+        feature::Profile {
+            id,
             cases: names
                 .map(|name| feature::Case {
                     phase: feature::Phase::Rust,
-                    target: "watt".into(),
+                    target: target.into(),
                     name: name.into(),
                 })
                 .into(),
-            artifacts: vec![feature::ArtifactId {
-                phase: feature::Phase::Rust,
-                kind: feature::ArtifactKind::Report,
-                name: "stdout".into(),
-            }],
-        }],
+            artifacts: reports
+                .into_iter()
+                .map(|name| feature::ArtifactId {
+                    phase: feature::Phase::Rust,
+                    kind: feature::ArtifactKind::Report,
+                    name: name.into(),
+                })
+                .collect(),
+        }
+    };
+    let registry = feature::Registry::new(
+        "rust".into(),
+        candidate.clone(),
+        vec![
+            make_profile(profile.clone(), profiled),
+            make_profile(wrong.clone(), !profiled),
+        ],
     )
     .unwrap();
     let mut broker = Broker::new(1, 2)?;
@@ -1521,7 +1726,7 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     broker.register_rust_target(
         "rust",
         feature::RustArtifact {
-            target: "watt".into(),
+            target: target.into(),
             sha256: build,
             inventory,
         },
@@ -1541,6 +1746,9 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     )?;
     let before = fs::read(ledger.join("ledger"))?;
     assert!(broker
+        .submit_rust_feature(&session, &wrong, &policy)
+        .is_err());
+    assert!(broker
         .submit_rust_feature(&reader, &profile, &policy)
         .is_err());
     assert_eq!(fs::read(ledger.join("ledger"))?, before);
@@ -1548,6 +1756,7 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
 
     let job = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     assert!(broker.has_pending(&session)?);
+    let ticket = broker.projects["rust"].reservations[&job].journal_ticket()?;
     let list = |job: &str| Request::List { job: job.into() };
     assert!(broker.dispatch(&reader, list(&job)).is_err());
     broker.maintain_pending(|| Ok(available.clone()))?;
@@ -1565,6 +1774,18 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     else {
         panic!("missing compiler test result")
     };
+    if profiled && !instrumented {
+        assert_eq!(receipt.status, Status::Failed, "{receipt:?}");
+        assert_eq!(
+            receipt.error.as_deref(),
+            Some("missing coverage output slot")
+        );
+        assert!(
+            matches!(broker.dispatch(&reader, list(&job))?, Response::List { artifacts, .. } if artifacts.is_empty())
+        );
+        assert!(broker.projects["rust"].reservations.is_empty());
+        return Ok(());
+    }
     assert_eq!(receipt.status, Status::Succeeded, "{receipt:?}");
     assert_eq!(receipt.exit_code, Some(0));
     assert!(receipt.queued_for.is_some());
@@ -1594,6 +1815,34 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
         fs::read_to_string(ledger.join("ledger"))?.lines().count(),
         1
     );
+    if profiled {
+        let Response::Get {
+            artifact, bytes, ..
+        } = broker.dispatch(
+            &reader,
+            Request::Get {
+                job: job.clone(),
+                artifact: "profile-manifest".into(),
+                offset: 0,
+                length: CHUNK_BYTES,
+            },
+        )?
+        else {
+            panic!("missing profile manifest")
+        };
+        assert_eq!(artifact.media_type, "application/json");
+        artifact.verify_bytes(&bytes)?;
+        check_rust_profiles(
+            &bytes,
+            &receipt,
+            &fixture.profiles.join(&job),
+            &candidate,
+            target,
+            names,
+            ticket,
+        )?;
+        return Ok(());
+    }
     let cancelled = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     assert!(matches!(
         broker.dispatch(
