@@ -112,3 +112,53 @@ The actual reference does not implement that broker integration, a
 restart journal, a production recovery protocol, verified disk quota or
 complete coverage manifest. Those remain separate WATT-143/WATT-076
 acceptance requirements. See the [build-service contract](../../../docs/build-tools.md).
+
+## Cooperative Rust supervisor probe
+
+The standalone [Rust probe](proof.rs) exercises the host's
+[generation supervisor](../../../src/build_jobs/generation_supervisor.rs)
+on a worker authorized for the reference above. Run this separately from
+ordinary tests. Use the same physical-host lock and an explicitly reserved
+CPU set. The launcher copies the calling thread's affinity into each
+transient service and checks the actual gate process before dispatch.
+Reserve room for both services and the controller. Use an owner-private
+empty scratch directory as `HOME`.
+
+Compile with the exact locked artifacts from the same build. Use the
+serde artifact with derive support and rustix with net, thread and fs.
+
+```sh
+rustc --edition 2021 tests/build-service/containment/proof.rs \
+  -L dependency="$DEPS" --extern serde="$SERDE" --extern serde_json="$JSON" \
+  --extern sha2="$SHA2" --extern rustix="$RUSTIX" -o "$PROOF"
+```
+
+Set `WATT_SYSTEMCTL`, `WATT_SYSTEMD_RUN` and `WATT_PYTHON` to the canonical
+absolute paths of the reviewed native binaries. Use the real interpreter
+behind any wrapper. Export their reviewed SHA-256 values as
+`WATT_SYSTEMCTL_SHA256`, `WATT_SYSTEMD_RUN_SHA256` and `WATT_PYTHON_SHA256`.
+Set `WATT_UNIT_SHA256` to the independently pinned probe digest and
+`WATT_WORKER_SHA256` to the reviewed worker digest above. The probe embeds
+those exact worker bytes. Run `WATT_SUPERVISOR_PROOF=1 "$PROOF"` within the
+reserved CPU set. Retain the output, status, files and hashes privately.
+
+Each job has its own new journal. The approval records the planned service
+name and Running state before asking the manager to start a trusted gate.
+The gate connects by local socket and waits. The controller checks peer
+credentials against the manager's main PID, the executable, working
+directory, invocation ID, exact cgroup mount and inode, membership,
+affinity and controls. It repeats these checks after persisting the
+observed identity. A final grant and durable record check precedes the
+single dispatch byte. The controller rejects stale invocation, inode and
+sibling substitutions while both jobs remain live. A successful stop
+requires the original identity, manager collection and a removed or
+empty original cgroup. Unit names must be reserved exclusively and never
+reused. The manager's stop interface addresses a unit by name.
+
+This probe authorizes only the fixed fixture. It does not certify a disk
+quota, recover an interrupted generation, publish a result or release an
+admission ticket. Its journal records deliberately remain Running. The
+service continues to refuse active journaled work. A production operator
+must check aggregate quota, resource grants, cancellation and ownership in
+the authorization hooks, keep the grant stable through dispatch, and
+validate all output, retained products and exact lease evidence separately.

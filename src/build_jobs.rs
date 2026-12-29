@@ -14,6 +14,7 @@ pub mod compiler_features;
 mod durable_queue;
 mod execute;
 pub mod frontend;
+pub mod generation_supervisor;
 pub mod journal;
 pub mod local;
 mod product;
