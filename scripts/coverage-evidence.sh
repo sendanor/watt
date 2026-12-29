@@ -96,8 +96,12 @@ coverage_evidence_finish() {
         umask 077
         cd "$coverage_evidence" &&
         printf 'coverage_gate_exit=%s\n' "$1" > outcome.txt &&
+        set --
+        if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+            set -- reviewed-inventory.json shard-receipts.json
+        fi
         sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
-            summary.profdata rust.lcov rust.txt tests.log outcome.txt > SHA256SUMS &&
+            summary.profdata rust.lcov rust.txt tests.log outcome.txt "$@" > SHA256SUMS &&
         sha256sum --quiet -c SHA256SUMS &&
         printf '%s\n' watt-coverage-evidence-v1 > COMPLETE
     )
