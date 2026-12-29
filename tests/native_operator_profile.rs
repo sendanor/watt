@@ -106,14 +106,6 @@ fn operator_refuses_bad_requests_invalid_modules_and_other_proposals() {
             "missing.wasm",
             "--wasm-profile",
             "relaxed-simd",
-            "--wasm-profile",
-            "relaxed-simd",
-        ],
-        vec![
-            "run",
-            "missing.wasm",
-            "--wasm-profile",
-            "relaxed-simd",
             "--root",
             "missing",
         ],
@@ -150,6 +142,24 @@ fn operator_refuses_bad_requests_invalid_modules_and_other_proposals() {
     ] {
         let error = operator(&p, &args, 2, &[]);
         assert!(!error.contains("read missing"), "{args:?}: {error}");
+    }
+    // Profile conflicts are rejected before input/authority lookup, in either
+    // order and even when an invocation name separated the selections.
+    for (first, second) in [
+        ("relaxed-simd", "deterministic"),
+        ("deterministic", "relaxed-simd"),
+        ("relaxed-simd", "relaxed-simd"),
+    ] {
+        for tail in [vec![], vec!["--invoke", "selected"]] {
+            let mut args = vec!["run", "missing.wasm", "--wasm-profile", first];
+            args.extend(tail);
+            args.extend(["--wasm-profile", second]);
+            let error = operator(&p, &args, 2, &[]);
+            assert!(
+                error.contains("duplicate argument --wasm-profile"),
+                "{args:?}: {error}"
+            );
+        }
     }
     let mut invalid_lane = put(&p, SWIZZLE);
     let at = invalid_lane

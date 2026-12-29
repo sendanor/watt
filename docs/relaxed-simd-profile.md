@@ -22,11 +22,15 @@ benchmark/profile and coverage are not relaxed execution transports.
 The optional `native-operator-profiles` Cargo feature builds
 `watt-native-profile`. Installation and invocation are controlled by the local
 host operator, separately from any ordinary CLI, agent, worker or Studio/MCP
-request. Do not install this executable in a hosted service account or expose
-it to request-driven command launchers. Its executable access is the local OS
-operator trust boundary, not a feature flag granting authority to `watt`. The compiled executable identity, not its filename, argv, environment
-or a module, establishes this trusted entrypoint. A closed request is still
-required:
+request. Install it only for the authorized local operator, in a private
+directory (for example mode 0700 on Unix) with private executable access.
+Do not install it in a hosted service account, share the operator's OS account
+with an untrusted request-driven launcher, or expose the executable to such a
+launcher. Anyone able to execute this binary as the operator could request a
+relaxed run; the compiled identity separates entrypoints but is not OS
+authentication. The identity is not derived from its filename, argv,
+environment or a module, nor does the Cargo feature grant authority to
+`watt`. A closed request is still required:
 
 ```sh
 watt-native-profile run FILE.wasm --wasm-profile relaxed-simd --invoke main

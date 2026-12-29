@@ -49,6 +49,13 @@ fn execute(args: &[String]) -> Result<u8> {
             && crate::binary(Path::new(file)),
         "expected a pure native .wasm run with an explicit operator profile"
     );
+    // A second profile is a conflict, not a fallback. An export name that
+    // itself starts with a dash is still the separate --invoke operand.
+    ensure!(
+        !rest.first().is_some_and(|flag| flag == "--wasm-profile")
+            && !matches!(rest, [flag, _, next, ..] if flag == "--invoke" && next == "--wasm-profile"),
+        "duplicate argument --wasm-profile"
+    );
     let profile = match RequestedWasmProfile::parse(requested)? {
         RequestedWasmProfile::RelaxedSimd => OperatorProfile::RelaxedSimd,
         RequestedWasmProfile::Deterministic => {

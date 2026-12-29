@@ -143,6 +143,34 @@ fn explicit_wasm_profile_is_a_request_not_host_authority() {
         let log = p.cli(&args, 2);
         assert!(log.contains(expected), "{args:?}: {log}");
     }
+    // Reversing the conflict must not silently fall back to deterministic
+    // execution, even when the real saved module would otherwise run.
+    for source in ["plain.wasm", "missing.wasm"] {
+        let log = p.cli(
+            &[
+                "run",
+                source,
+                "--wasm-profile",
+                "relaxed-simd",
+                "--wasm-profile",
+                "deterministic",
+            ],
+            2,
+        );
+        assert!(log.contains("duplicate argument --wasm-profile"), "{log}");
+    }
+    let log = p.cli(
+        &[
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "relaxed-simd",
+            "--wasm-profile",
+            "relaxed-simd",
+        ],
+        2,
+    );
+    assert!(log.contains("duplicate argument --wasm-profile"), "{log}");
     assert_eq!(p.read("plain.wasm"), raw);
     assert!(!p.0.join("untouched.wasm").exists());
     assert!(!p.0.join("missing.disk").exists());
