@@ -1,0 +1,31 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory $small (export "small") 1 2)
+  (memory $wide (export "wide") i64 1 2)
+  (data (memory $small) (i32.const 5) "\11")
+  (data (memory $wide) (i64.const 5) "\19")
+  (data $patch "\aa\bb")
+
+  ;; Each address uses its own width. The copy length uses the narrower one.
+  (func (export "main") (result i32)
+    (memory.copy $wide $small (i64.const 10) (i32.const 5) (i32.const 1))
+    (memory.copy $small $wide (i32.const 10) (i64.const 5) (i32.const 1))
+    (i32.add (i32.load8_u $small (i32.const 10)) (i32.load8_u $wide (i64.const 10))))
+
+  ;; Data segment offsets and lengths stay i32 even for a wide destination.
+  (func (export "patch")
+    i64.const 12 i32.const 0 i32.const 2 memory.init 1 $patch
+    i64.const 14 i64.const 12 i64.const 2 memory.copy 1 1
+    i64.const 16 i32.const 7 i64.const 2 memory.fill 1)
+
+  (func (export "pages") (result i32 i64) memory.size 0 memory.size 1)
+  (func (export "grow") (result i32 i64)
+    i32.const 1 memory.grow 0
+    i64.const 1 memory.grow 1)
+
+  ;; Neither a wide source nor a wide destination can wrap into page zero.
+  (func (export "badSource")
+    (memory.copy 0 1 (i32.const 10) (i64.const 4294967296) (i32.const 1)))
+  (func (export "badDestination")
+    (memory.copy 1 0 (i64.const 4294967296) (i32.const 5) (i32.const 1))))
