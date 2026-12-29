@@ -72,7 +72,7 @@ fn wait(timeout: Duration, mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
         assert!(start.elapsed() < timeout, "build service deadline exceeded");
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
@@ -128,15 +128,20 @@ impl Client<'_> {
             );
             status["status"] == "Succeeded"
         });
+        let result = self.cli(&["result", "--job", job]);
+        let receipt = &result["receipt"];
+        let queue: Duration = serde_json::from_value(receipt["queued_for"].clone()).unwrap();
         let text = self.command(&["status", "--job", job]).output().unwrap();
         assert!(text.status.success() && text.stderr.is_empty(), "{text:?}");
         let project = submitted["identity"]["project"].as_str().unwrap();
         assert_eq!(
             text.stdout,
-            format!("{job}  succeeded\nProject  {project}\nWorker   local\n").as_bytes()
+            format!(
+                "{job}  succeeded\nProject  {project}\nWorker   local\nQueue    {:.3} s\n",
+                queue.as_secs_f64()
+            )
+            .as_bytes()
         );
-        let result = self.cli(&["result", "--job", job]);
-        let receipt = &result["receipt"];
         assert_eq!(receipt["identity"], submitted["identity"]);
         assert_eq!(receipt["status"], "Succeeded");
         assert_eq!(receipt["exit_code"], 0);

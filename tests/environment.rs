@@ -2864,6 +2864,9 @@ fn watt_benchmark_driver_runs_in_both_disk_formats() {
                 assert!(t["median_ns_per_op"].as_f64().unwrap() > 0.0);
             }
         }
+        if !directory {
+            assert_benchmark_publication_conflict(&p, "pkg/harness.wasm", "pkg/app.wasm");
+        }
         let failure = shell(
             &p,
             &[
@@ -7431,6 +7434,37 @@ fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
     }
 }
 
+fn assert_benchmark_publication_conflict(p: &Project, suite: &str, target: &str) {
+    // The benchmark itself succeeds. The destination is a directory, so
+    // publishing the successful report must fail without printing a result.
+    let output = "occupied.json";
+    let child = "occupied.json/child";
+    put(p, child, "preserve");
+    let before = p.read("dev");
+    let error = shell_benchmark_budget(
+        p,
+        "48",
+        &[
+            "bench",
+            suite,
+            "--target",
+            target,
+            "--iterations",
+            "1",
+            "--samples",
+            "1",
+            "--json",
+            "--report",
+            output,
+        ],
+        2,
+    );
+    assert!(error.contains("conflicting disk path"), "{error}");
+    assert!(!error.contains("PASS"), "{error}");
+    assert_eq!(p.read("dev"), before);
+    assert_eq!(p.cli(&["disk", "cat", "dev", child], 0), "preserve");
+}
+
 fn shell_benchmark_budget(p: &Project, budget: &str, args: &[&str], code: i32) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_watt"))
         .current_dir(&p.0)
@@ -7537,6 +7571,7 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
         assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
 
         if !directory {
+            assert_benchmark_publication_conflict(&p, "suite.wasm", "target.wasm");
             // Replay the same six saved i64 rows on both hosts. An operator
             // reducing the packed-result budget must also constrain rechecks.
             p.put("saved.json", &saved);

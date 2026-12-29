@@ -31,7 +31,7 @@ pub(super) fn engine(timed: bool) -> Result<Engine> {
     engine_for(slot, timed, OptLevel::Speed)
 }
 
-// TODO WATT-097 Confine opt-in test compilation reuse to a new private run with no grants.
+// Only the private test feature may attach a per-run cache to a grant-free image.
 pub(super) fn bundled_engine() -> Result<Engine> {
     // The CLI usually runs a bundled tool once. Avoid optimizing its native
     // code for longer execution, while keeping fuel and deadlines enabled.

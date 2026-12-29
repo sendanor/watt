@@ -276,8 +276,9 @@ shares one aggregate allowance for distinct memory allocations and growth.
 A large grant does not reserve memory or guarantee an allocation.
 The separate private compiler, tool and editor limits remain unchanged.
 A request or interpreted program cannot increase this host grant, including
-an already running store. The local listener requires separate host
-integration. The Worker reads this value only from its own configuration.
+an already running store. The Worker reads this value only from its own
+configuration. The [local server](local/README.md#local-program-memory)
+accepts the same setting when it starts.
 
 ## Editor input budgets
 

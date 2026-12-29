@@ -289,6 +289,15 @@ def call(k, *args, code=0):
     while p.poll() is None:
         pause(end, key)
     event("reply", key=key, status=p.returncode, elapsed_ns=now()-started)
+    if args[0] == "cancel" and p.returncode == 1:
+        # A concurrent admission tick can hold the ledger gate. Never
+        # resubmit the cancellation. The terminal checks must still pass.
+        assert (evidence / (key + ".out")).read_bytes() == b""
+        assert (evidence / (key + ".err")).read_bytes() == (
+            b"error: Cancellation outcome uncertain. Host reservation release unconfirmed. Check job status.\n"
+            b"Cancellation unconfirmed. Check the job with 'watt build status --job ID'.\n"
+        )
+        return None
     assert p.returncode == code, (key, p.returncode)
     assert not (evidence / (key + ".err")).stat().st_size, key
     return json.loads((evidence / (key + ".out")).read_bytes())
@@ -353,6 +362,7 @@ def finish(k, reaped=False):
     end = now() + timeout
     while status(k, outcome, "Queued" if cancelled else "Running") != outcome:
         pause(end, "terminal " + k)
+        sleep(0.08)
     result = call(k, "result", "--job", jobs[k], code=int(cancelled))["receipt"]
     assert result["identity"] == receipts[k] and result["status"] == outcome
     assert result["exit_code"] == (None if cancelled else 0) and result["error"] is None
@@ -403,7 +413,8 @@ def exercise():
     status("D", "Queued")
     snapshot("aggregate", "Abd", 4)
     cancel = call("D", "cancel", "--job", jobs["D"])
-    assert cancel["status"] == "Cancelled" and cancel["job"] == jobs["D"]
+    if cancel is not None:
+        assert cancel["status"] == "Cancelled" and cancel["job"] == jobs["D"]
     finish("D")
     snapshot("cancelled", "Ab", 4)
     status("A", "Running")
