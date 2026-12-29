@@ -13,6 +13,9 @@ here = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("seed", here / "seed-package.py")
 seed = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(seed)
+runner = importlib.util.spec_from_file_location("offline", here / "seed-offline.py")
+offline = importlib.util.module_from_spec(runner)
+runner.loader.exec_module(offline)
 
 CARGO = b"""[package]
 name = "watt"
@@ -138,6 +141,160 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "extracted tree differs"):
                 seed.check_extraction(root, expected)
 
+    def test_digest_tree_and_reviewed_targets_match_cargo(self):
+        names = {"watt": ["unit::works"], "suite": ["integration"]}
+        inventory = {"tree": "tree", "total": 2, "targets": names}
+        selected = {"tests/suite.rs", "tests/native_operator_profile.rs", "tests/helpers/sample.rs"}
+        data = json.dumps(inventory).encode()
+        self.assertEqual(seed.reviewed_inventory(data, seed.sha(data), "tree", selected), names)
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            seed.reviewed_inventory(data, "0" * 64, "tree", selected)
+        for change in ({"tree": "wrong"}, {"total": 0}, {"targets": {"watt": ["unit::works"]}},
+                       {"targets": names | {"suite": []}},
+                       {"targets": names | {"suite": ["x", "x"]}},
+                       {"targets": names | {"suite": ["x", "--ignored"]}}):
+            altered = json.dumps(inventory | change).encode()
+            with self.assertRaises(ValueError):
+                seed.reviewed_inventory(altered, seed.sha(altered), "tree", selected)
+
+    def test_private_environment_starts_empty_and_excludes_host_settings(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as work, patch.dict(seed.os.environ, {
+            "PATH": "/bin", "CARGO_HOME": "/stale", "CARGO_TARGET_DIR": "/old",
+            "CARGO_BUILD_JOBS": "1", "RUST_TEST_THREADS": "1", "RAYON_NUM_THREADS": "1",
+            "RUSTC_WRAPPER": "bad", "HTTPS_PROXY": "bad", "WATT_TEST_CACHE_DIR": "bad",
+            "WATT_BUILD_CACHE_DIR": "bad", "SSH_AUTH_SOCK": "bad", "TOKEN": "bad",
+        }, clear=True):
+            env = seed.isolated_environment(Path(work))
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertNotIn("bad", env.values())
+            directories = [Path(env[key]) for key in
+                           ("HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "TMPDIR", "XDG_CACHE_HOME")]
+            self.assertEqual(len(set(directories)), 5)
+            self.assertTrue(all(path.parent == Path(work) and not any(path.iterdir()) for path in directories))
+            with self.assertRaises(FileExistsError):
+                seed.isolated_environment(Path(work))
+
+    def test_discovery_and_the_terminal_result_are_both_required(self):
+        names = ["accept", "reject"]
+        offline.listed("reject: test\naccept: test", names)
+        for lines in ("", "reject: test", "reject: test\nreject: test",
+                      "accept: test\nreject: test\nother: test", "accept: benchmark\nreject: test"):
+            with self.assertRaises(ValueError):
+                offline.listed(lines, names)
+        good = (b"test accept ... ok\ntest reject - should panic ... ok\n"
+                b"test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n")
+        offline.passed(good, names)
+        for changed in (b"", good + good, good.replace(b"0 ignored", b"1 ignored"),
+                        good.replace(b"2 passed", b"0 passed"), good.replace(b"0 filtered", b"1 filtered"),
+                        good.replace(b"test accept", b"test reject")):
+            with self.assertRaises(ValueError):
+                offline.passed(changed, names)
+
+    def test_frozen_product_identity_survives_feature_replacement(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cargo = {"package": {"name": "watt"}, "bin": [
+                {"name": "watt-native-profile", "required-features": ["native-operator-profiles"]},
+                {"name": "watt-thread-pair", "required-features": ["native-threads"]}]}
+            seed.write(root, "watt", b"ordinary", 0o700)
+            first = offline.products(root, "ordinary", cargo)
+            (root / "watt").write_bytes(b"changed")
+            self.assertEqual(first["watt"]["sha256"], seed.sha(b"ordinary"))
+            with self.assertRaisesRegex(ValueError, "missing frozen product"):
+                offline.products(root, "threads", cargo)
+            for mode, companion in (("operator", "watt-native-profile"), ("threads", "watt-thread-pair")):
+                seed.write(root, companion, b"companion", 0o700)
+                products = offline.products(root, mode, cargo)
+                self.assertEqual(set(products), {"watt", companion})
+                self.assertEqual(products["watt"]["sha256"], seed.sha(b"changed"))
+
+    def test_network_fails_closed_before_cargo(self):
+        with patch.object(offline.os, "readlink", return_value="inside"), \
+                patch.object(offline.os, "getuid", return_value=1000), \
+                patch.object(offline.os, "getgid", return_value=1000), \
+                patch.object(Path, "read_text", side_effect=lambda: next(records)), \
+                patch.object(offline.socket, "if_nameindex") as links, \
+                patch.object(offline, "output") as output:
+            plan = {"outer_net": "outside", "uid": 1000, "gid": 1000}
+            for outer, cap, interfaces, route in [
+                ("inside", 0, ["lo"], ""), ("outside", 1, ["lo"], ""),
+                ("outside", 0, ["lo", "extra"], ""), ("outside", 0, ["lo"], "default"),
+                ("outside", 0, ["lo"], "")
+            ]:
+                records = iter(["1000 0 1", "1000 0 1", f"CapEff: {cap}\n"])
+                links.return_value = list(enumerate(interfaces))
+                output.return_value = route
+                if outer == "outside" and cap == 0 and interfaces == ["lo"] and not route:
+                    self.assertFalse(offline.network(plan)["external_routes"])
+                else:
+                    with self.assertRaises(ValueError):
+                        offline.network(plan | {"outer_net": outer})
+
+    def test_vendor_uses_only_locked_archives_and_fresh_source(self):
+        for name, path in (("x", "1/x"), ("cc", "2/cc"), ("syn", "3/s/syn"), ("wasm", "wa/sm/wasm")):
+            self.assertEqual(seed.sparse_name(name), path)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source, home = root / "cache", root / "home"
+            index = source / "registry" / "index" / seed.REGISTRY_ID
+            seed.write(index, "config.json", b"{}")
+            seed.write(index, ".cache/an/yh/anyhow", b"sparse")
+            cache = source / "registry" / "cache" / seed.REGISTRY_ID
+            seed.write(cache, "anyhow-1.crate", b"ok")
+            seed.write(cache, "extra-1.crate", b"unused")
+            seed.write(source, "registry/src/anyhow-1/README", b"stale")
+            registry = {("anyhow", "1"): seed.sha(b"ok")}
+            seed.copy_cache(source, home, registry)
+            self.assertEqual(len(seed.file_inventory(home)), 3)
+            self.assertFalse((home / "registry/src").exists())
+            (cache / "anyhow-1.crate").write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "registry archive checksum"):
+                seed.copy_cache(source, root / "other", registry)
+
+    def test_vendor_manifest_requires_private_versioned_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            lock = b"lock"
+            destination = root / seed.sha(lock)
+            store = seed.vendor_stage(destination)
+            self.assertEqual(store.parent, destination.parent)
+            vendor = store / "vendor"
+            crate = vendor / "example-1"
+            checksum = seed.sha(b"archive")
+            registry = {("example", "1"): checksum}
+            checks = {"files": {"Cargo.toml": seed.sha(b"toml")}, "package": checksum}
+            seed.write(crate, "Cargo.toml", b"toml")
+            seed.write(crate, ".cargo-checksum.json", json.dumps(checks).encode())
+            record = {"format": 1, "lock_sha256": seed.sha(lock), "archives": {"example-1": checksum},
+                      "files": seed.file_inventory(vendor)}
+            data = json.dumps(record).encode()
+            seed.write(store, seed.VENDOR_MANIFEST, data)
+            digest = seed.sha(data)
+            with self.assertRaisesRegex(ValueError, "unsealed"):
+                seed.verify_vendor(store, lock, registry, digest)
+            seed.seal_vendor(store)
+            self.assertEqual(seed.verify_vendor(store, lock, registry, digest), record)
+            store.rename(destination)
+            store = destination
+            vendor = store / "vendor"
+            crate = vendor / "example-1"
+            self.assertEqual(seed.verify_vendor(store, lock, registry, digest), record)
+            for bad_lock, bad_digest in ((b"other", digest), (lock, "0" * 64)):
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    seed.verify_vendor(store, bad_lock, registry, bad_digest)
+            for path in (store, vendor, crate):
+                path.chmod(0o700)
+            source = crate / "Cargo.toml"
+            source.chmod(0o600)
+            source.write_bytes(b"evil")
+            with self.assertRaisesRegex(ValueError, "file checksum"):
+                seed.vendor_inventory(store, registry)
+            with self.assertRaisesRegex(ValueError, "package checksum"):
+                seed.vendor_inventory(store, {("example", "1"): "0" * 64})
+            seed.write(crate, "unlisted", b"extra")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                seed.vendor_inventory(store, registry)
+
     def test_replace_is_the_commit_point(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)
@@ -213,5 +370,28 @@ class ManifestTests(unittest.TestCase):
                 seed.file_inventory(root)
 
 
+def smoke(scratch):
+    """Optional Linux check of the actual namespace and Cargo runner, without WATT."""
+    seed.store_root(scratch, here.parent)
+    with seed.retained_work(scratch) as fresh:
+        fixture = fresh / "fixture"
+        seed.write(fixture, "Cargo.toml", b'[package]\nname="seed-smoke"\nversion="0.0.1"\nedition="2021"\n')
+        seed.write(fixture, "Cargo.lock", b'version=4\n[[package]]\nname="seed-smoke"\nversion="0.0.1"\n')
+        seed.write(fixture, "src/main.rs", b"fn main() {}\n#[test] fn unit_probe() {}\n")
+        seed.write(fixture, "tests/named-case.rs",
+                   b'#[test] #[should_panic] fn rejection_probe() { panic!("intentional"); }\n')
+        for name in ("scripts/vendor.toml", "scripts/seed-offline.py", "rust-toolchain.toml"):
+            seed.write(fixture, name, (here.parent / name).read_bytes())
+        (fixture / "vendor").mkdir()
+        tests = {"ordinary": {"seed_smoke": ["unit_probe"], "named_case": ["rejection_probe"]}}
+        result = seed.run_frozen(fresh, fixture, seed.frozen_commands([]), tests)
+        print((result / "platform.json").read_text())
+        print((result / "ordinary.log").read_text())
+        print("PASS isolated dependency-free Cargo smoke (2 probes only)")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--smoke":
+        smoke(Path(sys.argv[2]))
+    else:
+        unittest.main()

@@ -161,13 +161,50 @@ The regular Cargo tests require 100% executable line coverage of the compiler, s
 
 The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-validate`) and Node.js. It assembles reference modules, validates C0 output, checks imports and exports and runs the same suite in a second engine. The expected results are `1,1,0`. Set `WATT` to an absolute executable path to check another build. The earlier check used Rust 1.98.1, Wasmtime 25.0.3, WABT 1.0.41 and Node.js 24. Repeat it with the [current engine pins](../Cargo.toml) before accepting the migration.
 
+## Verify the offline distribution
+
 Use Git and Python 3.11 or newer to audit a specific commit with `scripts/seed.sh --audit HEAD`. This read-only check lists the exact Git commit and frozen commands, checks direct pins, committed public inputs, literal Rust includes and inline Markdown destination paths, and needs no Cargo or registry access.
 
-At the separately authorized packaging gate, run `scripts/seed.sh` from a clean checkout of that commit. It vendors locked dependencies into a new private staging directory and builds the archive from committed public blobs and those dependencies. It runs the frozen commands once in an empty extraction with a fresh Cargo home and registry access disabled. It checks every extracted file against the manifest before and after the tests and verifies the archive digest again before replacing `target/watt-c0.tar.gz`. A failed gate preserves its private scratch and the previous archive. A successful gate retains logs and the archive digest.
+The distribution gate runs as a regular Linux user. Put the installed Rust toolchain from [rust-toolchain.toml](../rust-toolchain.toml), Cargo, a C compiler and linker, Git, Python, Node.js 24, `mkfifo`, `unshare` and `ip` on a trusted PATH. Use the actual toolchain binaries so changing HOME cannot trigger a toolchain download. The host must provide `/proc`, nested unprivileged user namespaces, private network namespaces, Unix sockets and an executable scratch filesystem. Keep the [shared host reservation](../docs/build-tools.md) for all children. The script respects the allocated Cargo, test and Rayon limits, defaulting to one each.
 
-The archive is the public MIT C0 source distribution, not a full Git checkout. `OFFLINE-SCOPE.md` labels each link to excluded Studio, CI, PLAN.md, BACKLOG.md, CHANGELOG.md and CONTRIBUTING.md files; `SEED-MANIFEST.json` records the Git revision, source and payload hashes, exact dependency pins and feature inventory. Studio retains its separate license. The separate full Git coverage gates above are not an extracted-archive check.
+### Prepare immutable dependency sources
 
-Use Linux with the pinned Rust toolchain, a native linker, Git, Node.js 24 and `mkfifo` for the full check. The tests need `/proc`, local Unix sockets and a short, writable, private home directory. Extract the archive in an empty directory. Check that the `commit` in `SEED-MANIFEST.json` matches the full Git commit from the audit. Run these commands without registry access.
+Set `CARGO_HOME` to an existing Cargo home with the locked crates.io archives and sparse index. Choose a private, absolute directory outside the checkout for `STORE`. Use a single writer. These checks do not build WATT.
+
+```sh
+umask 077
+mkdir -m 700 "$STORE"
+scripts/seed.sh --prepare-vendor "$STORE"
+```
+
+Preparation checks each compressed archive against Cargo.lock, then copies only the verified archives and matching index entries into a fresh Cargo home. It runs `cargo vendor --frozen --quiet --versioned-dirs vendor` and verifies every package, file list and file digest against the lock and Cargo checksum files. The read-only result lives under `$STORE/<Cargo.lock SHA256>/`. Retain the printed `vendor_manifest_sha256` independently as `VENDOR_SHA256`. Any lock change requires fresh preparation. A previous source manifest or a working registry cache cannot establish a passing distribution.
+
+### Test a candidate
+
+Set `INVENTORY` and `INVENTORY_SHA256` from the independently reviewed ordinary [test inventory](../scripts/coverage-shards.py) for the exact final Git tree. Its JSON fields are `tree`, `targets` (target names mapped to sorted, unique case names) and `total`. Keep the absolute scratch path short for Unix sockets. Use a private path without whitespace or ancestor Cargo configuration. The optional smoke command checks the namespace and Cargo runner on a two-test dependency-free fixture.
+
+```sh
+scratch=$(mktemp -d /tmp/ws.XXXXXXXX)
+python3 -IB scripts/test-seed-package.py --smoke "$scratch"
+```
+
+At the authorized packaging gate, start in a clean checkout of the reviewed commit. Keep the same reservation and use a private scratch directory as above.
+
+```sh
+scripts/seed.sh --vendor "$STORE" --vendor-sha256 "$VENDOR_SHA256" \
+  --inventory "$INVENTORY" --inventory-sha256 "$INVENTORY_SHA256" \
+  --scratch "$scratch"
+```
+
+The script verifies the store again and packages committed public blobs and dependency **sources**. It extracts the candidate into an empty directory outside the checkout. The build, tests and descendants share a new network namespace with only loopback for local fixtures. The runner verifies the namespace, routes, user mapping and effective capabilities. It starts with empty home, Cargo home, cache, temporary and target directories. Each newly built test executable must list the reviewed cases and then run all of them once with no filters, ignored cases or failures. The optional integrations run separately.
+
+Every extracted file must match the manifest before and after the tests. The script rechecks the archive hash before replacing `target/watt-c0.tar.gz`. Failures preserve the private scratch and the previous archive. On success, keep the private `target/seed-evidence-*/` directory with its platform, command logs, status, timings, inventory, per-command product and test executable digests and `SHA256SUMS`. Compare the archive digest in `result.json` before using the archive. This local check grants no release or deployment authority.
+
+### Build from the extracted archive
+
+`OFFLINE-SCOPE.md` identifies full-checkout links to Studio, CI, PLAN.md, BACKLOG.md, CHANGELOG.md and CONTRIBUTING.md. The archive includes the MIT C0 sources and each dependency under its own license. Studio retains its separate license. The full Git coverage gates above remain separate.
+
+Extract in an empty directory. Compare the `commit` in `SEED-MANIFEST.json` to the full Git commit from the audit. The manifest also records source and payload hashes, exact dependency pins, features and the frozen test inventory. The gate runs the following commands. For independent reproduction, use the same local-only network isolation, installed tools and fresh directories described above. Cargo's frozen flag alone cannot isolate subprocesses.
 
 ```sh
 cargo --config scripts/vendor.toml build --frozen

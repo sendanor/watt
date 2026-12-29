@@ -246,7 +246,7 @@ def vendor_inventory(stage, registry):
     for (name, version), checksum in registry.items():
         directory = vendor / f"{name}-{version}"
         require(directory.is_dir() and not directory.is_symlink(), "invalid vendored crate path")
-        check = json.loads((directory / ".cargo-checksum.json").read_text())
+        check = json.loads((directory / ".cargo-checksum.json").read_text(), object_pairs_hook=unique_keys)
         require(check["package"] == checksum, "vendored package checksum differs")
         paths = {p.relative_to(directory).as_posix() for p in directory.rglob("*")
                  if p.is_file() and p.relative_to(directory).as_posix() != ".cargo-checksum.json"}
@@ -254,6 +254,120 @@ def vendor_inventory(stage, registry):
         for path, digest in check["files"].items():
             require(safe_name(path) and sha((directory / path).read_bytes()) == digest,
                     f"vendored file checksum differs: {name}/{path}")
+
+
+VENDOR_MANIFEST = "vendor-v1.json"
+REGISTRY_ID = "index.crates.io-1949cf8c6b5b557f"
+
+
+def unique_keys(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def sparse_name(name):
+    name = name.lower()
+    require(re.fullmatch(r"[a-z0-9_-]+", name), "unexpected registry package name")
+    if len(name) < 3:
+        return f"{len(name)}/{name}"
+    if len(name) == 3:
+        return f"3/{name[0]}/{name}"
+    return f"{name[:2]}/{name[2:4]}/{name}"
+
+
+def copy_cache(source, home, registry):
+    # Cargo trusts previously expanded registry/src entries. Give the vendor
+    # process only locked, freshly hashed archives and the local sparse index.
+    def copy(name, expected=None):
+        path = source / "registry" / name
+        require(stat.S_ISREG(path.lstat().st_mode), f"nonregular registry input: {name}")
+        data = path.read_bytes()
+        if expected is not None:
+            require(sha(data) == expected, f"registry archive checksum differs: {name}")
+        write(home / "registry", name, data, 0o600)
+
+    copy(f"index/{REGISTRY_ID}/config.json")
+    for name in sorted({name for name, _ in registry}):
+        copy(f"index/{REGISTRY_ID}/.cache/{sparse_name(name)}")
+    for (name, version), checksum in sorted(registry.items()):
+        copy(f"cache/{REGISTRY_ID}/{name}-{version}.crate", checksum)
+
+
+def store_root(store, repo):
+    require(store.is_absolute() and store.resolve(strict=True) == store and store.is_dir()
+            and store.stat().st_uid == os.getuid() and stat.S_IMODE(store.stat().st_mode) == 0o700
+            and not store.is_relative_to(repo), "expected private directory outside checkout")
+    return store
+
+
+def seal_vendor(directory):
+    for path in directory.rglob("*"):
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), "nonregular vendor input")
+        path.chmod(0o500 if stat.S_ISDIR(mode) or mode & 0o111 else 0o400)
+    directory.chmod(0o500)
+
+
+def verify_vendor(directory, lock, registry, digest):
+    for path in (directory, *directory.rglob("*")):
+        meta = path.lstat()
+        require(meta.st_uid == os.getuid() and (
+            stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o500 or
+            stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+            and stat.S_IMODE(meta.st_mode) in (0o400, 0o500)), "unsealed vendor entry")
+    data = (directory / VENDOR_MANIFEST).read_bytes()
+    require(sha(data) == digest, "vendor manifest digest differs")
+    record = json.loads(data, object_pairs_hook=unique_keys)
+    require(record["format"] == 1 and record["lock_sha256"] == sha(lock)
+            and record["archives"] == {f"{n}-{v}": d for (n, v), d in registry.items()},
+            "vendor lock identity differs")
+    require({p.name for p in directory.iterdir()} == {"vendor", VENDOR_MANIFEST}
+            and file_inventory(directory / "vendor") == record["files"], "vendor manifest differs")
+    vendor_inventory(directory, registry)
+    return record
+
+
+def vendor_stage(destination):
+    # Rename across parents needs write access to change the directory's
+    # ".." entry on Linux. Keep the final 0500 directory a sibling throughout.
+    return Path(tempfile.mkdtemp(prefix=".vendor-", dir=destination.parent))
+
+
+def prepare_vendor(repo, store, selected, info, registry):
+    lock = selected["Cargo.lock"]
+    destination = store_root(store, repo) / sha(lock)
+    require(not os.path.lexists(destination), "vendor store already contains this lock")
+    source = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
+    with retained_work(store) as work:
+        home, stage = work / "cargo", work / "source"
+        for directory in (home, stage):
+            directory.mkdir(mode=0o700)
+        copy_cache(source, home, registry)
+        for name, data in selected.items():
+            write(stage, name, data, info[name]["mode"])
+        env = {"PATH": os.environ["PATH"], "CARGO_HOME": str(home), "HOME": str(work),
+               "CARGO_NET_OFFLINE": "true", "LC_ALL": "C"}
+        cargo = subprocess.check_output(["cargo", "--version"], cwd=stage, env=env, text=True)
+        command = ["cargo", "vendor", "--frozen", "--quiet", "--versioned-dirs", "vendor"]
+        subprocess.run(command, cwd=stage, env=env, check=True, stdout=subprocess.DEVNULL)
+        require((stage / "Cargo.lock").read_bytes() == lock, "vendor changed Cargo.lock")
+        ready = vendor_stage(destination)
+        print(f"Vendor staging directory: {ready}", file=sys.stderr, flush=True)
+        (stage / "vendor").rename(ready / "vendor")
+        files = file_inventory(ready / "vendor")
+        vendor_inventory(ready, registry)
+        record = {"format": 1, "lock_sha256": sha(lock), "cargo": cargo.strip(), "command": command,
+                  "archives": {f"{n}-{v}": d for (n, v), d in registry.items()}, "files": files}
+        data = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
+        write(ready, VENDOR_MANIFEST, data)
+        seal_vendor(ready)
+        verify_vendor(ready, lock, registry, sha(data))
+        ready.rename(destination)
+        print(json.dumps({"vendor_manifest_sha256": sha(data), "lock_sha256": sha(lock),
+                          "packages": len(registry), "files": len(files), "cargo": cargo.strip()}))
 
 
 def file_inventory(root, *, extracted=False):
@@ -376,39 +490,135 @@ def check_thread_tests(log):
     check_test_results(log, THREAD_TESTS, "missing native thread process tests")
 
 
-def package(repo, revision, selected, info, pins, registry, features, links, includes):
+def reviewed_inventory(data, pin, tree, selected):
+    require(sha(data) == pin, "reviewed test inventory digest differs")
+    inventory = json.loads(data, object_pairs_hook=unique_keys)
+    require(set(inventory) == {"tree", "targets", "total"} and inventory["tree"] == tree,
+            "reviewed test inventory tree differs")
+    # Cargo auto-discovers these integrations and one binary unit harness.
+    excluded = {path for _, _, _, path in OPTIONAL_SUITES}
+    ordinary = {Path(name).stem for name in selected
+                if re.fullmatch(r"tests/\w+\.rs", name) and name not in excluded}
+    targets = inventory["targets"]
+    require(isinstance(targets, dict) and set(targets) == ordinary | {"watt"},
+            "unexpected ordinary Cargo targets")
+    for names in targets.values():
+        require(isinstance(names, list) and names and names == sorted(set(names))
+                and all(re.fullmatch(r"[a-zA-Z0-9_:]+", name) for name in names),
+                "invalid exact test names")
+    require(type(inventory["total"]) is int and inventory["total"] == sum(map(len, targets.values())),
+            "reviewed inventory total differs")
+    return targets
+
+
+def test_suites(commands, ordinary):
+    cases = {"operator": OPERATOR_TESTS | LINUX_OPERATOR_TESTS, "threads": THREAD_TESTS}
+    suites = {"ordinary": ordinary}
+    for mode, _, name, _ in OPTIONAL_SUITES:
+        if mode in commands:
+            suites[mode] = {name.replace("-", "_"): sorted(n.decode() for n in cases[mode])}
+    return suites
+
+
+def isolated_environment(root):
+    # Do not forward credentials, tool wrappers, flags, Cargo settings, WATT
+    # caches or host sockets. Keep the job's already allocated CPU limits.
+    env = {"PATH": os.environ["PATH"], "CARGO_NET_OFFLINE": "true", "LC_ALL": "C",
+           "CARGO_TERM_COLOR": "never"}
+    for key in ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "RAYON_NUM_THREADS"):
+        value = os.environ.get(key, "1")
+        require(re.fullmatch(r"[1-9][0-9]*", value) and int(value) <= len(os.sched_getaffinity(0)),
+                f"invalid reservation for {key}")
+        env[key] = value
+    for key, name in (("HOME", "h"), ("CARGO_HOME", "cargo"), ("CARGO_TARGET_DIR", "build"),
+                      ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")):
+        path = root / name
+        path.mkdir(mode=0o700)
+        env[key] = str(path)
+    require(len(os.fsencode(env["HOME"])) <= 42, "shorter scratch path required for Unix sockets")
+    return env
+
+
+def run_frozen(root, extracted, commands, suites):
+    env = isolated_environment(root)
+    evidence = root / "evidence"
+    evidence.mkdir(mode=0o700)
+    plan = {"commands": commands, "suites": suites, "outer_net": os.readlink("/proc/self/ns/net"),
+            "uid": os.getuid(), "gid": os.getgid()}
+    require(plan["uid"] != 0, "offline checks require an unprivileged user")
+    data = json.dumps(plan).encode()
+    write(root, "plan.json", data)
+    # The outer user namespace only brings up loopback. The second restores
+    # the operator's numeric identity, without capabilities in the netns.
+    args = ["unshare", "--user", "--map-root-user", "--net", "sh", "-ec",
+            'ip link set lo up; exec unshare --user --map-user="$1" --map-group="$2" -- "$3" -IB "$4" "$5"',
+            "seed", str(plan["uid"]), str(plan["gid"]), sys.executable,
+            str(extracted / "scripts/seed-offline.py"), sha(data)]
+    with (evidence / "isolation.log").open("xb") as log:
+        subprocess.run(args, cwd=extracted, env=env, stdin=subprocess.DEVNULL,
+                       stdout=log, stderr=subprocess.STDOUT, check=True)
+    require((root / "plan.json").read_bytes() == data, "seed plan changed")
+    write(evidence, "plan.json", data)
+    for mode, command in commands.items():
+        log = (evidence / f"{mode}.log").read_bytes()
+        result = json.loads((evidence / f"{mode}.json").read_bytes())
+        require(result["exit"] == 0 and result["command"] == command and result["log_sha256"] == sha(log),
+                "frozen command evidence differs")
+        if mode == "operator":
+            check_operator_tests(log)
+        elif mode == "threads":
+            check_thread_tests(log)
+        for name, names in suites.get(mode, {}).items():
+            record = json.loads((evidence / mode / f"{name}.json").read_bytes())
+            require(record["names"] == names and record["exit"] == 0
+                    and re.fullmatch("[a-f0-9]{64}", record["binary_sha256"]),
+                    f"frozen target evidence differs: {name}")
+    return evidence
+
+
+def package(repo, revision, selected, info, pins, registry, features, links, includes, args):
     commands = frozen_commands(features)
-    require("threads" not in commands or sys.platform == "linux",
-            "verifying the native thread pair requires Linux")
+    require(sys.platform == "linux", "verifying the offline seed requires Linux")
     require(not git(repo, "status", "--porcelain", "--untracked-files=no")
             and all(line.startswith(b"H ") for line in git(repo, "ls-files", "-v").splitlines()),
             "packaging requires a clean tracked checkout")
+    tree = git(repo, "rev-parse", revision + "^{tree}").decode().strip()
+    review = args.inventory.read_bytes()
+    ordinary = reviewed_inventory(review, args.inventory_sha256, tree, selected)
+    suites = test_suites(commands, ordinary)
+    scratch = store_root(args.scratch, repo)
+    require(not re.search(r"\s", str(scratch) + sys.executable), "runner paths cannot contain whitespace")
+    for ancestor in (scratch, *scratch.parents):
+        for config in ("config", "config.toml"):
+            require(not os.path.lexists(ancestor / ".cargo" / config), "ancestor Cargo config outside seed")
+    lock = selected["Cargo.lock"]
+    sealed = store_root(args.vendor, repo) / sha(lock)
+    vendor = verify_vendor(sealed, lock, registry, args.vendor_sha256)
     target = repo / "target"
     target.mkdir(exist_ok=True)
     require(target.is_dir() and target.resolve() == target, "unsafe target directory")
-    with retained_work(target) as work:
-        stage, extracted, home = [work / name for name in ("source", "extracted", "cargo-home")]
-        for directory in (stage, extracted, home):
+    with retained_work(target) as work, retained_work(scratch) as fresh:
+        stage, extracted = work / "source", fresh / "extracted"
+        for directory in (stage, extracted):
             directory.mkdir(mode=0o700)
         for name, data in selected.items():
             write(stage, name, data, info[name]["mode"])
-        subprocess.run(["cargo", "vendor", "--locked", "--quiet", "--versioned-dirs", "vendor"],
-                       cwd=stage, check=True)
-        # Reject every symlink/device before reading vendored checksum files.
-        inventory = file_inventory(stage)
-        vendor_inventory(stage, registry)
+        for name, item in vendor["files"].items():
+            require(safe_name(name), "invalid vendor path")
+            write(stage, f"vendor/{name}", (sealed / "vendor" / name).read_bytes(), item["mode"])
         write(stage, SCOPE, scope_document(revision, links))
         inventory = file_inventory(stage)
-        require(set(inventory) == set(selected) | {SCOPE} |
-                {name for name in inventory if name.startswith("vendor/")},
-                "unexpected generated stage entry")
+        require(set(inventory) == set(selected) | {SCOPE} | {f"vendor/{n}" for n in vendor["files"]}
+                and all(inventory[f"vendor/{n}"] == item for n, item in vendor["files"].items()),
+                "vendor copy differs")
         require(all(inventory[name]["sha256"] == info[name]["sha256"]
                     and inventory[name]["mode"] == info[name]["mode"] for name in selected),
-                "committed source bytes changed during vendoring")
-        receipt = {"commit": revision, "tree": git(repo, "rev-parse", revision + "^{tree}").decode().strip(),
-                   "direct_pins": pins, "cargo_features": sorted(features),
+                "committed source bytes changed during staging")
+        receipt = {"commit": revision, "tree": tree, "direct_pins": pins, "cargo_features": sorted(features),
                    "checkout_only_links": links, "literal_rust_includes": includes,
-                   "git_sources": info, "payload": inventory}
+                   "vendor_manifest_sha256": args.vendor_sha256, "locked_archives": vendor["archives"],
+                   "reviewed_inventory_sha256": args.inventory_sha256, "frozen_commands": commands,
+                   "frozen_suites": suites, "git_sources": info, "payload": inventory}
         manifest = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode()
         write(stage, MANIFEST, manifest)
         archive = work / "watt-c0.tar.gz"
@@ -417,50 +627,43 @@ def package(repo, revision, selected, info, pins, registry, features, links, inc
         make_archive(stage, archive, archive_inventory)
         digest = archive_sha(archive)
         extract_checked(archive, extracted, archive_inventory)
-        # A fresh Cargo home prevents an existing registry cache from hiding
-        # a missing vendored crate. Keep generated output outside the extracted
-        # tree so every extracted input can be verified again after testing.
-        env = {key: value for key, value in os.environ.items()
-               if (key == "CARGO_BUILD_JOBS" or not key.startswith(("CARGO_", "WATT_", "RUSTC_")))
-               and key not in {"CARGO", "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS",
-                               "RUSTUP_TOOLCHAIN", "OPENAI_API_KEY", "OPENAI_API_TOKEN"}}
-        (work / "tmp").mkdir(mode=0o700)
-        env.update(CARGO_HOME=str(home), CARGO_NET_OFFLINE="true",
-                   CARGO_TARGET_DIR=str(work / "build"), TMPDIR=str(work / "tmp"))
-        toolchain = tomllib.loads((extracted / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-        rustc = subprocess.check_output(["rustc", "--version"], cwd=extracted, env=env, text=True)
-        require(rustc.split()[:2] == ["rustc", toolchain], "pinned Rust toolchain unavailable")
-        cargo_version = subprocess.check_output(["cargo", "--version"], cwd=extracted, env=env, text=True)
-        for name, command in commands.items():
-            print(f"Offline seed {name}: {' '.join(command)}", flush=True)
-            with (work / f"{name}.log").open("xb") as log:
-                subprocess.run(command, cwd=extracted, env=env, stdout=log,
-                               stderr=subprocess.STDOUT, check=True)
-            if name == "operator":
-                check_operator_tests((work / "operator.log").read_bytes())
-            elif name == "threads":
-                check_thread_tests((work / "threads.log").read_bytes())
+        vendor_inventory(extracted, registry)
+        run = run_frozen(fresh, extracted, commands, suites)
         require(git(repo, "rev-parse", "HEAD").decode().strip() == revision
                 and not git(repo, "status", "--porcelain", "--untracked-files=no"),
                 "source changed during package verification")
         check_extraction(extracted, archive_inventory)
         evidence = Path(tempfile.mkdtemp(prefix=f"seed-evidence-{revision[:12]}-", dir=target))
-        for name in commands:
-            shutil.copyfile(work / f"{name}.log", evidence / f"{name}.log")
+        shutil.copytree(run, evidence, dirs_exist_ok=True)
+        require(file_inventory(run) == file_inventory(evidence), "evidence copy differs")
         write(evidence, MANIFEST, manifest)
+        write(evidence, "reviewed-inventory.json", review)
         write(evidence, "result.json", (json.dumps({
-            "archive_sha256": digest, "commit": revision,
-            "rustc": rustc.strip(), "cargo": cargo_version.strip(),
+            "archive_sha256": digest, "commit": revision, "tree": tree,
+            "platform": json.loads((run / "platform.json").read_bytes()),
             "commands": commands, "status": {name: 0 for name in commands},
-            "cargo_net_offline": True,
+            "cargo_net_offline": True, "vendor_manifest_sha256": args.vendor_sha256,
+            "reviewed_inventory_sha256": args.inventory_sha256,
         }, sort_keys=True, indent=2) + "\n").encode())
+        write(evidence, "SHA256SUMS", "".join(f"{item['sha256']}  {name}\n"
+              for name, item in file_inventory(evidence).items()).encode())
         publish(archive, target, digest, evidence)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--audit", metavar="REVISION", help="read-only committed source inventory")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-vendor", type=Path, metavar="STORE", help="seal locked sources only")
+    mode.add_argument("--audit", metavar="REVISION", help="read-only committed source inventory")
+    mode.add_argument("--vendor", type=Path, metavar="STORE", help="use prepared vendor sources")
+    parser.add_argument("--vendor-sha256", help="independently retained vendor manifest pin")
+    parser.add_argument("--inventory", type=Path, help="reviewed ordinary test inventory for this tree")
+    parser.add_argument("--inventory-sha256", help="independently reviewed inventory pin")
+    parser.add_argument("--scratch", type=Path, help="short, private directory outside the checkout")
     args = parser.parse_args()
+    gate = [args.vendor, args.vendor_sha256, args.inventory, args.inventory_sha256, args.scratch]
+    if not ((args.audit is not None or args.prepare_vendor is not None) and not any(gate) or all(gate)):
+        parser.error("packaging requires a vendor store, reviewed inventory, both SHA256 pins and scratch")
     if args.audit is not None and not args.audit.strip():
         parser.error("--audit requires a nonempty revision")
     repo = Path(__file__).resolve().parents[1]
@@ -472,8 +675,10 @@ def main():
                           "locked_registry_packages": len(registry), "features": sorted(features),
                           "frozen_commands": frozen_commands(features),
                           "checkout_only_links": links, "literal_rust_includes": includes}, sort_keys=True))
+    elif args.prepare_vendor is not None:
+        prepare_vendor(repo, args.prepare_vendor, selected, info, registry)
     else:
-        package(repo, revision, selected, info, pins, registry, features, links, includes)
+        package(repo, revision, selected, info, pins, registry, features, links, includes, args)
 
 
 if __name__ == "__main__":
