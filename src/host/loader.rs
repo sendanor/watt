@@ -102,7 +102,7 @@ pub(crate) fn simd_hint_record(text: &str) -> Result<Vec<u8>> {
     disk.insert("input.watt", text.as_bytes().to_vec())?;
     let (status, record) = source_record(
         Workspace::Scoped(disk, super::bundled_source(), None),
-        &["simd-hints".into(), "input.watt".into()],
+        &["simd-review".into(), "input.watt".into()],
     )?;
     ensure!(
         status == 0,

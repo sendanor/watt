@@ -5347,6 +5347,50 @@ fn shared_patch_previews_and_publishes_only_checked_revisions() {
         shell(&p, &write, 2);
         assert_eq!(before, p.read("dev"));
     }
+    // A stored patch from the same source revision must not retarget a later
+    // equal description when a formerly editable lint marker becomes policy.
+    let duplicate = "(module\r\n  ;; @lint-ignore SIMD_I64_PAIR: reason\r\n  ;; Same words.\r\n  ;; Same words.\r\n  (func $f))";
+    let file = "duplicate-doc.wat";
+    put(&p, file, duplicate);
+    p.put(file, duplicate);
+    let view = parse(&p.cli(&["query", file], 0));
+    assert_eq!(view, parse(&shell(&p, &["query", file], 0)));
+    let fields = view["symbols"][0]["fields"].as_array().unwrap();
+    let offsets: Vec<_> = duplicate
+        .match_indices("Same words.")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(fields.len(), 2);
+    for (i, field) in fields.iter().enumerate() {
+        assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
+        assert_eq!(field["span"]["start"], offsets[i]);
+    }
+    let revision = &view["revision"];
+    let removed = serde_json::json!({"revision":revision,"edits":[{"id":"f/doc/description/0","old":"@lint-ignore SIMD_I64_PAIR: reason","value":"removed"}]});
+    put(&p, "duplicate.json", &removed.to_string());
+    p.put("duplicate.json", &removed.to_string());
+    let before = p.read("dev");
+    shell(&p, &["patch", file, "duplicate.json", "--write"], 2);
+    p.cli(&["patch", file, "duplicate.json", "--write"], 2);
+    assert_eq!(p.read("dev"), before);
+    assert_eq!(p.read(file), duplicate.as_bytes());
+    for (i, at) in offsets.into_iter().enumerate() {
+        put(&p, file, duplicate);
+        p.put(file, duplicate);
+        let saved = serde_json::json!({"revision":revision,"edits":[{"id":format!("f/doc/description/{}",i+1),"old":"Same words.","value":"Edited."}]});
+        put(&p, "duplicate.json", &saved.to_string());
+        p.put("duplicate.json", &saved.to_string());
+        let args = ["patch", file, "duplicate.json", "--write", "--json"];
+        assert_eq!(parse(&shell(&p, &args, 0)), parse(&p.cli(&args, 0)));
+        let mut expected = duplicate.to_owned();
+        expected.replace_range(at..at + "Same words.".len(), "Edited.");
+        assert_eq!(p.read(file), expected.as_bytes());
+        assert_eq!(
+            p.cli(&["disk", "cat", "dev", file], 0).as_bytes(),
+            expected.as_bytes()
+        );
+    }
+    put(&p, "a.watt", source);
     // A replacement guest can fail between proposing and checking a patch.
     // The failed second invocation must roll back even an explicit write.
     put(&p, "edit.patch.json", patch);
@@ -7001,6 +7045,64 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
             "end": array.find("\n    (local.get $p)").unwrap()
         })
     );
+    assert_eq!(p.read("dev"), before);
+
+    let annotated = source.replacen(
+        "    (i32.store (",
+        "    ;; @lint-ignore SIMD_I32_STORE_QUAD: mittaus, λ ja 🚀\n    (i32.store (",
+        1,
+    );
+    put(&p, "annotated.wat", &annotated);
+    p.put("annotated.wat", &annotated);
+    let before = p.read("dev");
+    let native: serde_json::Value = serde_json::from_str(&p.cli(
+        &[
+            "lint",
+            "annotated.wat",
+            "--simd-hints",
+            "--json",
+            "--strict",
+        ],
+        0,
+    ))
+    .unwrap();
+    let guest: serde_json::Value = serde_json::from_str(&shell(
+        &p,
+        &[
+            "lint",
+            "annotated.wat",
+            "--simd-hints",
+            "--json",
+            "--strict",
+        ],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(native, guest);
+    assert_eq!(native["hints"], serde_json::json!([]));
+    let audit = &native["lint_ignores"][0];
+    assert_eq!(audit["status"], "suppressed");
+    assert_eq!(audit["code"], "SIMD_I32_STORE_QUAD");
+    assert_eq!(audit["reason"], "mittaus, λ ja 🚀");
+    assert_eq!(
+        audit["target"]["start"],
+        annotated.find("(i32.store (").unwrap()
+    );
+    assert_eq!(
+        p.cli(&["lint", "annotated.wat", "--simd-hints", "--strict"], 0),
+        shell(
+            &p,
+            &["lint", "annotated.wat", "--simd-hints", "--strict"],
+            0
+        )
+    );
+    let ordinary: serde_json::Value = serde_json::from_str(&shell(
+        &p,
+        &["lint", "annotated.wat", "--json", "--strict"],
+        0,
+    ))
+    .unwrap();
+    assert!(ordinary.get("lint_ignores").is_none());
     assert_eq!(p.read("dev"), before);
 }
 

@@ -1,0 +1,12 @@
+(module
+  (memory 1)
+  (func $equal (param $a i32) (param $b i32) (param $n i32) (result i32)
+    (; θ ;) (loop $more
+      (if (local.get $n)
+        (then
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+          (if (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $n)))
+              (i32.load8_u (i32.add (local.get $b) (local.get $n))))
+            (then (return (i32.const 0))))
+          (br $more))))
+    i32.const 1))
