@@ -124,6 +124,48 @@ export function indexTransferTests({ modules, env, post, dir }) {
       join(entry("json", source)));
   });
 
+  test("private index checks serialized bytes through both real tool boundaries", async () => {
+    const toolset = {
+      index: true, source: encode(modules.sourceBytes), compiler: encode(modules.compilerBytes),
+    };
+    const plan = ["index", "json", ".", file];
+    const request = text => {
+      const disk = { files: { [file]: text }, directories: [], toolset, revision: 1,
+        artifacts: { "prior.wasm": "AGFzbQEAAAA=" } };
+      const before = hash(JSON.stringify(disk));
+      return indexSources(modules, disk, "", plan).finally(() =>
+        assert.equal(hash(JSON.stringify(disk)), before));
+    };
+    // A task is present in both records. A plain comment occurs only in the
+    // public JSON. Tabs expand to six bytes and lambda occupies two in UTF-8.
+    const fill = n => "\t".repeat(Math.floor(n / 6)) + "x".repeat(n % 6);
+    for (const framed of [true, false]) {
+      const cap = framed ? 1 << 20 : 4 << 20;
+      const base = framed ? "(module)\n;; FIXME: λ" + "\t".repeat(100000) : "(module)\n;; λ";
+      const size = text => framed ? 8 + Buffer.byteLength(entry("meta", text)) :
+        Buffer.byteLength(join(entry("json", text)));
+      // A non-whitespace terminator keeps trailing tabs in the task text.
+      const below = base + fill(cap - 1 - size(base + "x")) + "x";
+      for (const [text, bytes] of [[below, cap - 1], [below + "x", cap]]) {
+        const expected = join(entry("json", text));
+        assert.equal(size(text), bytes);
+        const actual = await request(text);
+        // Keep multi-megabyte payloads out of failure messages.
+        assert.equal(hash(actual), hash(expected));
+        assert.equal(Buffer.byteLength(actual), Buffer.byteLength(expected));
+      }
+      const over = below + "xx";
+      if (framed) {
+        assert.equal(size(over), cap + 1);
+      } else {
+        const length = text => Buffer.byteLength(entry("json", text));
+        assert.equal(length(over), length(below) + 2);
+      }
+      await assert.rejects(request(over), framed ?
+        /compiler: Tool I\/O limit or invalid request/ : /Source tool capacity exceeded/);
+    }
+  });
+
   test("private index transfer keeps the framed 1 MiB and joined 4 MiB limits", async () => {
     // Each tab adds six public bytes. Only the task comment adds them to
     // metadata too. Generate boundary records in the bundled source tool.
