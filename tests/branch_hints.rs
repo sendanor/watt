@@ -49,7 +49,22 @@ fn branch_hints_follow_widened_calls_and_folded_conditions() {
         r#"(module (@custom "metadata.code.branch_hint" (before code) "\01\01\01\05\81\00\01")"#,
         1,
     );
+    p.put("main.wasm", "previous");
     assert_eq!(build(&raw), bytes);
+
+    // Re-import the same library in binary notation. Both inputs now
+    // supply explicit sections. The linker must combine their rows once
+    // and still account for the wider call in the entry module.
+    p.cli(&["build", "lib.wat", "-o", "lib.wasm"], 0);
+    let mut binary = String::new();
+    for byte in p.read("lib.wasm") {
+        use std::fmt::Write;
+        write!(&mut binary, "\\{byte:02x}").unwrap();
+    }
+    p.put("lib.wat", &format!(r#"(module binary "{binary}")"#));
+    p.put("main.wasm", "previous");
+    assert_eq!(build(&raw), bytes);
+
     // Both imports link the same library. Keep its explicit records once,
     // around a single remapped branch section at its requested boundary.
     let mixed = raw
@@ -211,6 +226,22 @@ fn malformed_branch_hints_never_replace_the_previous_binary() {
     let message = p.cli(&["build", "bad.wat", "-o", "fresh.wasm"], 2);
     assert!(message.contains("duplicate section"), "{message}");
     assert!(!p.0.join("fresh.wasm").exists());
+
+    // An if in an initializer has no function body to own its hint.
+    // Report the placement error before validating constant expressions.
+    p.put(
+        "bad.wat",
+        r#"(module (global i32
+          (@metadata.code.branch_hint "\01")
+          (if (result i32) (i32.const 1)
+            (then (i32.const 42)) (else (i32.const 0)))))"#,
+    );
+    let message = p.cli(&["build", "bad.wat", "-o", "out.wasm"], 2);
+    assert!(
+        message.contains("branch hint outside a function body"),
+        "{message}"
+    );
+    assert_eq!(p.read("out.wasm"), b"previous");
 }
 
 #[test]

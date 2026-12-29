@@ -319,8 +319,8 @@ fn reencoder_declares_the_remapped_private_library_reference_once() -> Result<()
 
 #[test]
 fn binary_locations_follow_section_items_and_offset_instructions() -> Result<()> {
-    // Core Wasm accepts the tag. C0 stops there, so inspect later sections
-    // directly as well. The expressions use distinct operators in both forms.
+    // Test imported and defined tags separately. The offset expressions use
+    // distinct operators so the flat and folded forms cannot mask each other.
     let raw = r#"(module
         (; λ 🌊 ;) (type $init (func))
         (import "env" "base" (global $base i64))
@@ -365,7 +365,11 @@ fn binary_locations_follow_section_items_and_offset_instructions() -> Result<()>
             }
             Payload::MemorySection(s) => check(s.original_position(), "(memory $mem 1"),
             Payload::TableSection(s) => check(s.original_position(), "(table $tab 1"),
-            Payload::TagSection(s) => check(s.range().start, "(tag $local"),
+            Payload::TagSection(s) => {
+                // The count byte only names a field when the tag limit is exceeded.
+                assert_eq!(source::binary_location(raw, &bytes, s.range().start), None);
+                check(s.original_position(), "(tag $local");
+            }
             Payload::StartSection { range, .. } => check(range.start, "(start $boot"),
             Payload::GlobalSection(s) => {
                 check(third(s.into_iter().next().unwrap()?.init_expr)?, "i32.add");
