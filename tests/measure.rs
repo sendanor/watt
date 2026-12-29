@@ -2602,3 +2602,59 @@ fn benchmark_v2_reserves_the_resolved_report_before_publication() {
         std::path::Path::new("result.json")
     );
 }
+
+#[test]
+fn benchmark_result_budget_counts_all_fixed_rows_before_start() {
+    let p = project("bench-result-budget");
+    let source = r#"(module
+      (func (export "wide") (result i64) (benchmark "wide" (args)) i64.const 42)
+      (func (export "vector") (result v128) (benchmark "vector" (args))
+        v128.const i32x4 1 0 0 0))"#;
+    p.put("fixed.wat", source);
+    p.put(
+        "trap.wat",
+        &source.replacen("(module", "(module (func $bad unreachable) (start $bad)", 1),
+    );
+    let run = |file: &str, budget: &str, flags: &[&str], code| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_BENCH_RESULT_BYTES", budget)
+            .args(["bench", file, "--iterations", "3", "--samples", "2"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{budget}: {err}");
+        if code == 0 {
+            return String::from_utf8(out.stdout).unwrap();
+        }
+        assert!(out.stdout.is_empty());
+        assert!(
+            err.contains("WATT_BENCH_RESULT_BYTES") && !err.contains("unreachable"),
+            "{err}"
+        );
+        err.into_owned()
+    };
+    // Two cases share one budget. The fixture and warmups add no timed rows.
+    let flags = ["--json", "--report", "kept.json"];
+    let ok = run("fixed.wat", "144", &flags, 0);
+    let saved = p.read("kept.json");
+    assert_eq!(saved, ok.trim_end().as_bytes());
+    let report: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        report["runtime"][0]["results"],
+        json!(vec![["0x000000000000002a"]; 6])
+    );
+    assert_eq!(
+        report["runtime"][1]["results"],
+        json!(vec![["0x00000000000000000000000000000001"]; 6])
+    );
+    assert!(run("fixed.wat", "145", &[], 0).contains("PASS"));
+    run("fixed.wat", "143", &[], 2);
+    run("trap.wat", "143", &flags, 2);
+    for invalid in ["0", "+144", "0x90", "18446744073709551616"] {
+        assert!(run("fixed.wat", invalid, &flags, 2).contains("positive decimal"));
+    }
+    assert_eq!(p.read("kept.json"), saved);
+    assert!(run("square.watt", "0", &[], 0).contains("small result=1764"));
+}

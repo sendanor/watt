@@ -245,12 +245,15 @@ impl Workload {
                     <= 10_000_000,
             "invalid benchmark work budget"
         );
+        if version(&self.cases).is_some() {
+            fixed::check_budget(&self.cases, self.calls())?;
+        }
         Ok(())
     }
 
     fn measure(&self, bytes: &[u8], build_ns: Option<u64>, limit: Option<u64>) -> Result<Report> {
         self.check()?;
-        self.execute(bytes, build_ns, limit, false)
+        self.execute(bytes, build_ns, limit, false, true)
     }
 
     fn execute(
@@ -259,6 +262,7 @@ impl Workload {
         build_ns: Option<u64>,
         limit: Option<u64>,
         guest: bool,
+        retain: bool,
     ) -> Result<Report> {
         let version = version(&self.cases);
         compiler::validate(bytes)?;
@@ -273,15 +277,18 @@ impl Workload {
             // case can run. Comparing byte widths alone would accept f32
             // in place of i32 or a result tuple in the wrong order.
             for c in &self.cases {
-                let signature = native::signature(&target, c.target())?;
+                let signature = native::signature(&target, c.target())
+                    .map_err(|error| host::Rejection(error.to_string()))?;
                 let matches = match c {
                     Case::Scalar(_) => fixed::scalar(&signature),
                     Case::Fixed(case) => case.signature == signature,
                 };
                 ensure!(
                     matches,
-                    "incompatible benchmark signature for {}",
-                    single_line(c.target())
+                    host::Rejection(format!(
+                        "incompatible benchmark signature for {}",
+                        single_line(c.target())
+                    ))
                 );
             }
         }
@@ -321,8 +328,9 @@ impl Workload {
                     let func = runner
                         .get_func(&mut store, &name)
                         .context("missing checked benchmark entry")?;
-                    let (timing, ok) = fixed::sample(&mut store, func, self, case, driver, limit)
-                        .map_err(per_case.on_error())?;
+                    let (timing, ok) =
+                        fixed::sample(&mut store, func, self, case, driver, limit, retain)
+                            .map_err(per_case.on_error())?;
                     runtime.push(timing);
                     passed &= ok;
                     continue;
@@ -739,14 +747,13 @@ pub(super) fn run(
         samples: o.samples.unwrap_or(7),
         seed: o.seed.unwrap_or(42),
     };
-    let mut report = workload.measure(&bytes, build, o.limit)?;
-    if let Some(baseline) = &o.baseline {
-        report.compare(
-            &Report::load(baseline)?,
-            o.previous.as_deref(),
-            &bytes,
-            workspace,
-        )?;
+    workload.check()?;
+    // Preflight both observation budgets before any target initializer.
+    let baseline = o.baseline.as_deref().map(Report::load).transpose()?;
+    let retain = o.json || o.report.is_some() || baseline.is_some();
+    let mut report = workload.execute(&bytes, build, o.limit, false, retain)?;
+    if let Some(baseline) = baseline {
+        report.compare(&baseline, o.previous.as_deref(), &bytes, workspace)?;
     }
     report.finish(o, workspace.outputs)
 }

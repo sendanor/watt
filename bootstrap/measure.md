@@ -51,6 +51,25 @@ remains part of the workload digest but never changes the arguments.
 Only the original scalar cases use `range` and the seeded generator, including
 when a harness contains both kinds of cases.
 
+For the native CLI and local WATTLE, the host may set
+`WATT_BENCH_RESULT_BYTES` to a positive decimal byte count. Leaving it
+unset keeps the existing work and host limits. Before the target starts,
+the runner adds the result widths of all fixed cases and multiplies by
+iterations and samples with checked arithmetic. The budget counts 4 bytes
+per i32 or f32, 8 per i64 or f64, 16 per v128 and zero per empty tuple.
+It excludes warmup and fixture calls. A v1 scalar case keeps its existing
+checksum and consumes no fixed rows. For example, an i64 and a v128 with
+three iterations and two samples fit exactly in 144 bytes. A 143-byte
+budget rejects that workload, even for text output.
+
+The budget covers packed results per workload. Rust allocations, JSON
+encoding, disk space and process RSS have separate costs. Text output
+without a report or comparison keeps one sample at a time and folds all
+its bytes into the checksum outside the timed interval. Reports and
+comparisons retain every measured row. An invalid budget, overflow, excess
+or a fixed sample with no clock advance fails without replacing a report.
+The same budget applies when validating stored v2 observations.
+
 A v2 harness declares `watt.bench.v2` in its custom section. It has one
 function type per case, in order. Each wrapper forwards every parameter to
 the matching import and returns every result unchanged. The native runner

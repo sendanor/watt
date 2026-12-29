@@ -168,7 +168,7 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
             [iterations, samples, seed, limit],
             base,
             before.as_deref(),
-            room,
+            (room, format == "json"),
         )?
     };
     result.publish_guest(format == "json", room, |bytes| {

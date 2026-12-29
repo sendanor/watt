@@ -1,13 +1,42 @@
 use super::*;
 
 #[test]
+fn fixed_budget_and_clock_reject_overflow_and_zero_without_a_target() -> Result<()> {
+    use fixed::{result_bytes, sample_time};
+    assert_eq!(
+        result_bytes([16; 16].into_iter(), 10_000_000)?,
+        2_560_000_000
+    );
+    assert_eq!(result_bytes([].into_iter(), 10_000_000)?, 0);
+    for overflow in [
+        result_bytes([u64::MAX, 1].into_iter(), 1),
+        result_bytes([16].into_iter(), u64::MAX),
+    ] {
+        assert!(overflow.unwrap_err().is::<host::Rejection>());
+    }
+    let error = sample_time(0, 2).unwrap_err();
+    assert!(error.is::<host::Rejection>());
+    assert_eq!(error.to_string(), "benchmark clock did not advance");
+    assert_eq!(sample_time(1, 2)?, 0.5);
+    Ok(())
+}
+
+#[test]
 fn benchmark_guest_v2_checks_saved_rows_and_output_boundaries() -> Result<()> {
     let source = include_str!("../measurement-bench.wat.txt");
     let cases = spec::benchmarks(source)?;
     let suite = harness(&cases)?;
     let target = wat::parse_str(include_str!("../measurement-args.wat.txt"))?;
     let run = |bytes: &[u8], room| {
-        measure_guest(&target, bytes, None, ["3", "2", "42", ""], None, None, room)
+        measure_guest(
+            &target,
+            bytes,
+            None,
+            ["3", "2", "42", ""],
+            None,
+            None,
+            (room, true),
+        )
     };
     // A v1 label must not smuggle a v2 declaration through the decoder.
     let mut mislabelled = suite.clone();
@@ -87,8 +116,24 @@ fn benchmark_guest_v2_mixed_runs_keep_exact_rows_even_when_checksums_collide() -
         ["2", "2", "42", ""],
         None,
         None,
-        Some(65_536),
+        (Some(65_536), false),
     )?;
+    let text = measure_guest(
+        &target,
+        &suite,
+        None,
+        ["2", "2", "42", ""],
+        None,
+        None,
+        (None, false),
+    )?;
+    assert_eq!(report.runtime.len(), text.runtime.len());
+    for (full, summary) in report.runtime.iter().zip(&text.runtime) {
+        assert!(summary.results.is_none());
+        assert_eq!(full.checksum, summary.checksum);
+        assert!(full.result == summary.result);
+        assert!(summary.median_ns_per_op > 0.0);
+    }
     report.environment["cpu"] = json!("test CPU");
     let mut earlier = serde_json::to_value(&report)?;
     let rows = &mut earlier["runtime"];
@@ -141,7 +186,7 @@ fn benchmark_guest_v2_checks_every_call_and_counts_empty_tuples() -> Result<()> 
             [iters, samples, "42", ""],
             None,
             None,
-            room,
+            (room, true),
         )
     };
     let empty = suite("", "")?;
