@@ -6162,6 +6162,14 @@ test("compiler closure resolves canceled directories and reads only the editor b
   const outside = source.replace("../absent/../lib/math.watt", "../../lib/math.watt");
   const confined = await projectSources(disk, modules, [main], "demo", outside);
   assert.deepEqual({ ...confined }, { [main]: outside });
+  // If dependency discovery traps, only the replacement entry may reach
+  // the compiler. Never substitute the disk's full source set.
+  const failed = new WebAssembly.Module(compile(modules.compiler, {
+    "main.watt": '(module (func (export "_start") unreachable))',
+  }, "main.watt"));
+  const stopped = await projectSources(disk, { source: failed }, [main], "demo", source);
+  assert.deepEqual({ ...stopped }, { [main]: source });
+  assert.equal(disk.files[main], null);
   assert.deepEqual(reads, []);
 });
 
