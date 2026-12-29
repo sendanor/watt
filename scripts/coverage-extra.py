@@ -570,13 +570,17 @@ def main():
     REGIONS.identity(root, base)
     combined = receipt / "four-profile-spec.json"
     json_new(combined, base)
+    spec_sha = digest(combined)
     command = [sys.executable, "-IB", str(HERE / "coverage-profile-regions.py"), str(combined)]
     if args.reviewed_delta_sha256:
         command += ["--reviewed-delta-sha256", args.reviewed_delta_sha256]
-    with (receipt / "four-profile-review.log").open("xb") as log:
+    review = receipt / "four-profile-review.log"
+    with review.open("xb") as log:
         process = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, pass_fds=(LOCK,))
+    require(digest(combined) == spec_sha, "joint profile spec changed during classification")
     json_new(receipt / "four-profile-status.json", {"status": process.returncode,
-                                                    "spec_sha256": digest(combined)})
+                                                    "spec_sha256": spec_sha,
+                                                    "review_log_sha256": digest(review)})
     return process.returncode
 
 

@@ -89,6 +89,34 @@ class Joint(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "classifier failed"):
             self.review(spec, value, 2, "arbitrary failure")
 
+    def test_classifier_status_pins_both_spec_and_exact_review_log(self):
+        spec, clean = self.mapping()
+        missed = copy.deepcopy(clean)
+        missed["uncovered"]["threads"]["lines"].append(["source", 1])
+        pending = "\nCoverage profile supplement: exact feature mapping review required\n"
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "four-profile-spec.json"
+            log = root / "four-profile-review.log"
+            result = root / "four-profile-status.json"
+            source.write_text(json.dumps(spec))
+            log.write_text(json.dumps(missed) + pending)
+            status = {"status": 2, "spec_sha256": joint.digest(source), "review_log_sha256": joint.digest(log)}
+            result.write_text(json.dumps(status))
+            self.assertEqual(joint.classifier_result(root), (spec, status, log.read_text()))
+            log.write_text(json.dumps(clean) + pending)
+            with self.assertRaisesRegex(ValueError, "classifier status"):
+                joint.classifier_result(root)
+            log.write_text(json.dumps(missed) + pending)
+            source.write_text(json.dumps(dict(spec, tree="other")))
+            with self.assertRaisesRegex(ValueError, "classifier status"):
+                joint.classifier_result(root)
+            source.write_text(json.dumps(spec))
+            del status["review_log_sha256"]
+            result.write_text(json.dumps(status))
+            with self.assertRaisesRegex(ValueError, "classifier status"):
+                joint.classifier_result(root)
+
     def test_manifest_exact_membership_and_content(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work).resolve()

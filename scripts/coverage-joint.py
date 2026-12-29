@@ -288,15 +288,26 @@ def check_harness(attempt, processes, objects, kind, names):
             "missing or failed scope test harness")
 
 
+def classifier_result(receipt):
+    # Runs with identical mappings can have different uncovered regions.
+    # Read and verify the exact classifier input and output for this status.
+    status = json.loads((receipt / "four-profile-status.json").read_bytes())
+    spec = (receipt / "four-profile-spec.json").read_bytes()
+    output = (receipt / "four-profile-review.log").read_bytes()
+    require(set(status) == {"status", "spec_sha256", "review_log_sha256"}
+            and type(status["status"]) is int
+            and status["spec_sha256"] == hashlib.sha256(spec).hexdigest()
+            and status["review_log_sha256"] == hashlib.sha256(output).hexdigest(),
+            "classifier status, spec or review log differs")
+    return json.loads(spec), status, output.decode("utf-8")
+
+
 def finalize(root, work, receipt, reviewed):
     require(not (receipt / "COMPLETE").exists() and not (receipt / "four-profile-final.json").exists(),
             "coverage receipt already finalized")
     base = verify_base(root, work, receipt)
-    combined_path = receipt / "four-profile-spec.json"
-    combined = json.loads(combined_path.read_text())
-    status = json.loads((receipt / "four-profile-status.json").read_text())
-    require(status["spec_sha256"] == digest(combined_path)
-            and set(combined["modes"]) == set(REGIONS.MODES), "joint profile spec differs")
+    combined, status, output = classifier_result(receipt)
+    require(set(combined["modes"]) == set(REGIONS.MODES), "joint profile spec differs")
     require(all(combined[key] == value for key, value in base.items() if key != "modes")
             and all(combined["modes"][mode] == entries for mode, entries in base["modes"].items()),
             "joint base profile identity differs")
@@ -337,11 +348,14 @@ def finalize(root, work, receipt, reviewed):
             for raw in (entry for records in grouped.values() for entry in records):
                 require(SHARDS["profile_record"](kept / raw["id"]) == raw,
                         "retained scope raw profile differs")
-    output = (receipt / "four-profile-review.log").read_text()
     reviewed_mapping(combined, status["status"], output, reviewed)
+    require(digest(receipt / "four-profile-spec.json") == status["spec_sha256"]
+            and digest(receipt / "four-profile-review.log") == status["review_log_sha256"]
+            and json.loads((receipt / "four-profile-status.json").read_bytes()) == status,
+            "classifier evidence changed during finalization")
     json_new(receipt / "four-profile-final.json", {
-        "status": 0, "reviewed_delta_sha256": reviewed, "spec_sha256": digest(combined_path),
-        "review_log_sha256": digest(receipt / "four-profile-review.log"),
+        "status": 0, "reviewed_delta_sha256": reviewed, "spec_sha256": status["spec_sha256"],
+        "review_log_sha256": status["review_log_sha256"],
         "base_seal_sha256": digest(receipt / "base-seal.json"), "extra_manifests": manifests})
     print("Verified four independently retained same-run coverage scopes; exact mapping review accepted.")
 

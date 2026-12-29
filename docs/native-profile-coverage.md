@@ -226,7 +226,9 @@ scripts/coverage.sh --resume "$work" "$receipt" "$reviewed_plan" "$reviewed_plan
 ```
 
 This executes the two exact feature scopes and retains their actual
-producer evidence, four-profile spec and mapping review log. It still
+producer evidence, four-profile spec and mapping review log. The classifier
+status pins the SHA-256 digests of both the spec and the log. Two runs can
+share a mapping digest even when different regions are uncovered. The gate
 exits nonzero until the exact mapping digest is independently approved.
 If a feature fails, completed same-run scopes remain verifiable and
 incomplete evidence is not silently overwritten.
