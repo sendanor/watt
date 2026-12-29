@@ -32,11 +32,7 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
   // A private compiler shares a 1 MiB frame with its inputs. Resolve each
   // entry with the bundled parser on a view containing only selected files.
   // This view has no backing store from which to fetch an unselected import.
-  const selected = {
-    files,
-    directories: disk.directories.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)),
-  };
-  const inputs = file => snapshot ? projectSources(selected, modules, [file]) : files;
+  const inputs = file => snapshot ? projectSources({ files }, modules, [file]) : files;
   if (mode === "duplicates") {
     if (selection.includes("@") || pins.size !== selection.split("\n").length)
       throw Error("Select distinct source paths without pins.");

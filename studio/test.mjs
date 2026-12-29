@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
-import { commit, snapshot, operate } from "./site/worker/disk.mjs";
+import { commit, snapshot, operate, projectSources } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, candidate, compile, executeWasi, invoke, stripCustom, wasiDiagnostic } from "./site/worker/wasm.mjs";
 import { build, buildWithOrigin, dispatch, encode } from "./site/worker/toolset.mjs";
@@ -1747,6 +1747,8 @@ test("a private index confines each dependency to the explicitly selected paths"
   ]);
   const linked = ["src/main.watt", "lib/math.watt"];
   for (const name of linked) entries.push(["demo/" + name, read("examples/link/" + name, "utf8")]);
+  entries.push(["demo/src/alias.watt", read("examples/link/src/main.watt", "utf8")
+    .replace("../lib/math.watt", "../absent/../lib/math.watt")]);
   assert.equal((await local("install", { revision: 0, entries })).revision, 1);
   const active = await local("set_toolset", { revision: 1, folder });
   assert.equal(active.revision, 2, active.error);
@@ -1754,6 +1756,9 @@ test("a private index confines each dependency to the explicitly selected paths"
   const pair = await index(linked);
   assert.equal(pair.passed, true, pair.error);
   assert.deepEqual(JSON.parse(pair.output).entries.map(entry => entry.file), linked);
+  const alias = await index(["src/alias.watt", linked[1]]);
+  assert.equal(alias.passed, true, alias.error);
+  assert.deepEqual(JSON.parse(alias.output).entries.map(entry => entry.file), ["src/alias.watt", linked[1]]);
   const missing = await index(linked.slice(0, 1));
   assert.match(missing.error, /compiler:/);
   assert(!missing.output);
@@ -6138,6 +6143,27 @@ function countedDatabase(reads) {
     },
   };
 }
+
+test("compiler closure resolves canceled directories and reads only the editor buffer dependencies", async () => {
+  const owner = "compiler-closure-buffer";
+  const main = "demo/src/main.watt", lib = "demo/lib/math.watt";
+  const library = read("examples/link/lib/math.watt", "utf8");
+  const source = read("examples/link/src/main.watt", "utf8")
+    .replace("../lib/math.watt", "../absent/../lib/math.watt");
+  const files = { [main]: "(module)", [lib]: library, "lib/math.watt": library };
+  await commit(env.DB, owner, { revision: 0, directories: ["demo", "demo/lib", "demo/src", "lib"], files });
+  const reads = [];
+  const DB = countedDatabase(reads);
+  const disk = await snapshot(DB, owner, []);
+  const closure = await projectSources(disk, modules, [main], "demo", source);
+  assert.deepEqual({ ...closure }, { [main]: source, [lib]: library });
+  assert.deepEqual(reads.splice(0), [["s/" + lib, Buffer.byteLength(library)]]);
+  assert.equal(disk.files[main], null);
+  const outside = source.replace("../absent/../lib/math.watt", "../../lib/math.watt");
+  const confined = await projectSources(disk, modules, [main], "demo", outside);
+  assert.deepEqual({ ...confined }, { [main]: outside });
+  assert.deepEqual(reads, []);
+});
 
 test("versioned payloads load only requested sources and reject stale batches", async () => {
   const owner = "lazy-workspace";

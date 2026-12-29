@@ -1,7 +1,7 @@
 import { digest } from "./access.mjs";
 import { compile, executeWasi, invoke, wasiDiagnostic } from "./wasm.mjs";
 import { buildWithOrigin, buildTools, cover } from "./toolset.mjs";
-import { parent, resolvePath } from "./paths.mjs";
+import { parent } from "./paths.mjs";
 
 const initial = {
   "main.watt": `(module
@@ -392,28 +392,48 @@ export async function commit(db, owner, original, preview) {
   return { revision: revision + 1 };
 }
 
+// The guest linker normalizes the entire import before opening a file.
+// Canceled path components need no backing directory or storage access.
+function compilerPath(file, edge) {
+  const parts = edge.split("/");
+  if (parts.some(part => !part || /[\x00-\x1f\\:]/.test(part)) ||
+      parts.at(-1) === "." || parts.at(-1) === "..") return null;
+  let base = parent(file);
+  for (const part of parts) {
+    if (part === ".") continue;
+    if (part === "..") {
+      if (!base) return null;
+      base = parent(base);
+    } else {
+      base = base ? base + "/" + part : part;
+      if (new TextEncoder().encode(base).length > 512) return null;
+    }
+  }
+  return base;
+}
+
 // Resolve imports with the bundled WATT parser, never by matching comments
 // or strings. Pin every frontier to the manifest used for the entry.
 // An editor buffer may replace the first saved entry for this read only.
 export async function projectSources(disk, modules, roots, root = "", buffer) {
   const sources = Object.create(null);
   let pending = roots;
+  const buffered = buffer === undefined ? undefined : roots[0];
   const inside = path => !root || path.startsWith(root + "/");
   check(roots.every(inside), "Source outside build root.");
   while (pending.length) {
-    await loadSources(disk, pending);
+    const frontier = pending.filter(path => Object.hasOwn(disk.files, path) && !Object.hasOwn(sources, path));
+    await loadSources(disk, frontier.filter(path => path !== buffered));
     const next = new Set();
-    for (const path of pending) {
-      if (!Object.hasOwn(disk.files, path) || Object.hasOwn(sources, path)) continue;
-      const text = sources[path] = path === roots[0] && buffer !== undefined ? buffer : disk.files[path];
+    for (const path of frontier) {
+      const text = sources[path] = path === buffered ? buffer : disk.files[path];
       try {
         const { output } = executeWasi(modules.source, ["source.wasm", "dependency-input", path],
           { [path]: text }, "", null, { outputs: [] });
         if (!output.startsWith("D")) continue;
         for (const edge of JSON.parse(output.slice(1, output.indexOf("\n")))) {
-          if (edge.startsWith("/")) continue;
-          const dependency = resolvePath(disk, parent(path), edge, true);
-          if (inside(dependency)) next.add(dependency);
+          const dependency = compilerPath(path, edge);
+          if (dependency && inside(dependency)) next.add(dependency);
         }
       } catch {
         // The compiler provides the authoritative diagnostic for malformed input.
