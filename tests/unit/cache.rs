@@ -1,5 +1,7 @@
 use super::*;
 
+include!("engine_profile.rs");
+
 #[test]
 fn reuse_code_only_for_identical_inputs_and_engine() -> Result<()> {
     let a = engine(false)?;
@@ -41,19 +43,13 @@ fn engines_support_external_values_without_typed_calls_gc_or_relaxed_simd() -> R
     type External = Option<Rooted<ExternRef>>;
 
     let pure = engine(false)?;
+    check_engine_profile(&[
+        ("pure", &pure),
+        ("command", &engine(true)?),
+        ("bundled", &bundled_engine()?),
+        ("test", &test_engine()?),
+    ])?;
     let bytes = wat::parse_str(include_str!("../references/extern.wat"))?;
-    let denied = include_str!("../references/disabled.txt")
-        .lines()
-        .map(wat::parse_str)
-        .collect::<Result<Vec<_>, _>>()?;
-    // Check each Wasmtime configuration directly, before the C0 validator
-    // can mask a missing runtime feature restriction.
-    for lane in [&pure, &engine(true)?, &bundled_engine()?, &test_engine()?] {
-        Module::validate(lane, &bytes)?;
-        for binary in &denied {
-            assert!(Module::validate(lane, binary).is_err());
-        }
-    }
 
     // Only the test embedding supplies an object. Both tables, the global
     // and the return value must preserve its identity within one store.

@@ -1,0 +1,80 @@
+// Check raw bytes on the actual engines before a C0 rejection can mask
+// an accidentally enabled proposal. Both callers own private engine factories.
+fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use wasmparser::{Validator, WasmFeatures};
+    use wasmtime::Module;
+
+    // A core module header is valid. The same bytes followed by a truncated
+    // type section must fail independently of any proposal setting.
+    for &(lane, engine) in engines {
+        Module::validate(engine, b"\0asm\x01\0\0\0")?;
+        ensure!(
+            Module::validate(engine, b"\0asm\x01\0\0\0\x01\x01\x01").is_err(),
+            "{lane} accepted a truncated function type"
+        );
+    }
+
+    for (name, source) in [
+        ("scalar", "(module (func (result i32) i32.const 42))"),
+        ("externref", include_str!("../references/extern.wat")),
+        (
+            "fixed SIMD and multi-memory",
+            include_str!("../multi-memory/vectors.wat.txt"),
+        ),
+        (
+            "extended constants",
+            include_str!("../extended-const-closed.wat.txt"),
+        ),
+        ("tail call", "(module (func $f) (func return_call $f))"),
+    ] {
+        let bytes = wat::parse_str(source)?;
+        crate::compiler::validate(&bytes)?;
+        for &(lane, engine) in engines {
+            Module::validate(engine, &bytes)
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("{lane} rejected {name}"))?;
+        }
+    }
+
+    // Existing controls hold both typed call forms, typed locals, GC and
+    // relaxed SIMD outside the runtime. Neither a parse error nor a malformed
+    // binary counts as a rejection. Only the independent decoder opts in.
+    let denied = include_str!("../references/disabled.txt")
+        .lines()
+        .chain(["(module (memory i64 1))", "(module (memory 1 1 shared))"]);
+    let exceptions = [
+        include_str!("../exceptions.wat.txt"),
+        "(module (type (func (param exnref))))",
+        "(module (func try_table nop end))",
+    ];
+    for (source, build_only) in denied
+        .map(|s| (s, false))
+        .chain(exceptions.map(|s| (s, true)))
+    {
+        let bytes = wat::parse_str(source)?;
+        Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::MEMORY64)
+            .validate_all(&bytes)?;
+        for &(lane, engine) in engines {
+            ensure!(
+                Module::validate(engine, &bytes).is_err(),
+                "{lane} accepted {source}"
+            );
+        }
+        let error = crate::compiler::validate(&bytes).unwrap_err();
+        if build_only {
+            crate::compiler::validate_for_build(&bytes)?;
+            assert!(error.is::<crate::host::Rejection>(), "{error:#}");
+            assert_eq!(
+                error.to_string(),
+                "WebAssembly exception handling is not supported by the Wasmtime runtime"
+            );
+        } else {
+            assert_eq!(
+                error.to_string(),
+                "invalid WebAssembly or unsupported C0 feature"
+            );
+        }
+    }
+    Ok(())
+}
