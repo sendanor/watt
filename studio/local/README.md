@@ -36,8 +36,8 @@ No Cloudflare account, Wrangler, Sites manifest, OAuth callbacks, or
 Cloudflare runtime is needed by this local path. Dependencies of the local
 UI have their own [pinned lockfile](ui/package-lock.json). The default
 local runtime remains Wasmi. The optional supervised native adapter
-accepts only closed, memoryless modules. Fixed shared memory requires
-WATT-064 and a separate acceptance decision.
+accepts only closed, memoryless modules. The [WATT-064 Linux pair](../../docs/threads.md)
+does not grant Studio permission to use shared memory.
 
 ## Set up from a matching source revision
 
@@ -373,4 +373,4 @@ and malformed requests when changing persistence. Keep the Worker and
 Wasmi line and function coverage requirements, include the local adapter
 and its fixtures in the coverage matrix, and preserve the original assertions.
 The [accepted local adapter](../../CHANGELOG.md) handles memoryless runs only.
-Fixed shared memory still requires WATT-064 and a separate acceptance decision.
+Sharing memory in Studio would require a separate acceptance decision.

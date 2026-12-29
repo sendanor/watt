@@ -253,8 +253,8 @@ fn observe_wake(child: &mut Child) -> ((u32, u64), mpsc::Receiver<String>, threa
             let (id, started) = identity.split_once(' ').unwrap();
             pid = Some((id.parse::<u32>().unwrap(), started.parse::<u64>().unwrap()));
         }
-        // In the pinned park/send fixture sender 1 returns only after notify
-        // actually wakes its peer. The parked peer then waits indefinitely.
+        // In the park/send fixture the sender returns only after notify
+        // wakes its peer. In the busy fixture it first observes two RMWs.
         if line == "worker 1 returned" {
             let identity = pid.unwrap();
             assert_eq!(starttime(identity.0).unwrap(), identity.1);
@@ -363,4 +363,85 @@ fn pin_rejects_nonregular_or_replaced_inode_and_hidden_ticket_wait_is_bounded() 
     let waiting = Running(Some(hidden(&input.0, "120").spawn().unwrap())).finish();
     assert_eq!(waiting.status.code(), Some(124));
     assert!(waiting.stdout.is_empty());
+
+    // EOF on the private pipe before the launch byte has a distinct
+    // cancellation status. The child cannot have entered either guest.
+    let mut startup = hidden(&input.0, "2500");
+    startup.stdin(Stdio::null());
+    let cancelled = run(startup);
+    assert_eq!(cancelled.status.code(), Some(125));
+    assert!(cancelled.stdout.is_empty());
+    assert!(cancelled.stderr.is_empty());
+}
+
+#[test]
+fn fixed_pair_checks_memory_indices_zero_growth_and_busy_cancellation() {
+    let scratch = Scratch::new();
+    let source = include_str!("lifecycle.wat.txt");
+    let input = scratch.module("lifecycle.wasm", source);
+    let load = "i32.atomic.load (i32.const 0)";
+    let import = r#"(import "watt" "memory" (memory 1 1 shared))"#;
+    let unknown = scratch.module(
+        "index.wasm",
+        &source.replace(load, "i32.atomic.load 1 (i32.const 0)"),
+    );
+    failure_reason(run(command(&unknown, "size", "size")), "unknown memory 1");
+    let duplicate = scratch.module(
+        "twice.wasm",
+        &source.replace(import, &format!("{import} {import}")),
+    );
+    failure_reason(
+        run(command(&duplicate, "size", "size")),
+        "expected exactly one watt.memory binding",
+    );
+
+    // A zero delta reports the current page count at the exact byte grant.
+    let bigger = scratch.module("double.wasm", &source.replace("memory 1 1", "memory 2 2"));
+    let mut two = command(&bigger, "size", "size");
+    two.env("WATT_MEMORY_BYTES", "131072");
+    success(run(two), b"2 2\n");
+
+    let busy = || {
+        let mut launch = command(&input, "busy", "observe");
+        launch
+            .arg("--cancel-on-eof")
+            .env("WATT_COMMAND_TIMEOUT_MS", "10000");
+        // Keep all three test grants finite but well above the fuel burned
+        // during the two pipe handoffs. The original spin test checks fuel.
+        for key in ["WATT_RUN_FUEL", "WATT_TEST_FUEL", "WATT_COMMAND_FUEL"] {
+            launch.env(key, "1000000000000");
+        }
+        launch
+    };
+    // Pre-closed public input requests cancellation from process startup.
+    // The test above separately pins cancellation before the launch byte.
+    let mut immediate = busy();
+    immediate.stdin(Stdio::null());
+    failure_reason(run(immediate), "native pair cancelled");
+
+    let mut command_line = busy();
+    command_line.arg("--trace").stdin(Stdio::piped());
+    let mut running = Running(Some(command_line.spawn().unwrap()));
+    let child = running.0.as_mut().unwrap();
+    // Here worker 1 returns only after observing two RMWs by the worker
+    // that never waits. Do not schedule cancellation using a fixed sleep.
+    let ((pid, started), diagnostics, reader) = observe_wake(child);
+    drop(child.stdin.take());
+    failure(running.finish());
+    reader.join().unwrap();
+    let messages: Vec<_> = diagnostics.try_iter().collect();
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("native pair cancelled")),
+        "{messages:?}"
+    );
+    match starttime(pid) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(current) => assert_ne!(current, started, "original busy child not reaped"),
+        Err(error) => panic!("could not verify child identity: {error}"),
+    }
+    success(run(command(&input, "size", "size")), b"1 1\n");
+    let fresh = scratch.module("fresh.wasm", SOURCE);
+    success(run(command(&fresh, "send", "receive32")), b"1 42\n");
 }

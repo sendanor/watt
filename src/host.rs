@@ -20,6 +20,9 @@ pub(crate) use aggregate::Aggregate as StoreLimits;
 mod ai;
 mod cache;
 pub(crate) mod expression;
+// WATT-067: independent native operator groundwork; no public grant yet.
+#[cfg(test)]
+mod gc_profile;
 pub(crate) mod type_query;
 use cache::load;
 mod loader;
@@ -129,7 +132,7 @@ fn execution_limits_for(instances: usize, wide: bool) -> Result<StoreLimits> {
             .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?;
         limits = limits.table_elements(elements as usize);
     }
-    // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
+    // The separate Linux pair supervisor owns its fixed shared allocation. Ordinary stores have no sharing grant.
     // Module validation already bounds the number of memories. Keep
     // Wasmtime's store count limit and share one optional byte grant across
     // all untrusted allocations, including any submitted test harness.
@@ -308,6 +311,10 @@ pub(crate) fn run_operator(
                 OperatorProfile::RelaxedSimd => ExecutionProfile::RelaxedSimd,
                 OperatorProfile::Exceptions => ExecutionProfile::Exceptions,
                 OperatorProfile::Memory64 => ExecutionProfile::Memory64,
+                #[cfg(test)]
+                OperatorProfile::Gc => {
+                    return gc_profile::run(bytes, name).map(OperatorResult::Scalar)
+                }
             };
             Ok(OperatorResult::Scalar(run_with_profile(
                 bytes, name, profile,

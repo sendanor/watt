@@ -880,3 +880,206 @@ fn operator_memory64_measurement_fails_closed_without_a_safe_file_input_adapter(
     );
     assert!(error.contains("currently Linux with procfs"), "{error}");
 }
+
+#[test]
+fn operator_exceptions_keep_original_source_sites_before_dispatch() {
+    let p = Project::new("native-operator-exception-sites");
+    // A previous, valid use of the same tag must not attract the diagnostic.
+    let prefix = concat!(
+        "(module (tag $value (param i32))\r\n",
+        "  (func (throw $value (i32.const 1)))\r\n",
+        "  (func (export \"main\") (result i32) (; λ🌊 ;) (",
+    );
+    for (body, reason) in [
+        ("throw $value (i64.const 2)", "type mismatch"),
+        ("try_table (catch $value 2)", "unknown label"),
+    ] {
+        let source = format!("{prefix}{body})))");
+        p.put("input.wat", &source);
+        for error in [
+            p.cli(&["run", "input.wat"], 2),
+            operator(
+                &p,
+                &["run", "input.wat", "--wasm-profile", "exceptions"],
+                2,
+                &[],
+            ),
+        ] {
+            assert!(error.contains(reason), "{error}");
+            assert!(
+                error.contains(&format!("near byte {}:", prefix.len())),
+                "{error}"
+            );
+            for unexpected in ["not supported", "uncaught", "backtrace"] {
+                assert!(!error.contains(unexpected), "{error}");
+            }
+        }
+        let query: serde_json::Value =
+            serde_json::from_str(&p.cli(&["query", "input.wat"], 0)).unwrap();
+        let issue = &query["diagnostics"][0];
+        let column = prefix.lines().last().unwrap().chars().count() + 1;
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(
+            issue["span"],
+            serde_json::json!({
+                "start":prefix.len(), "end":prefix.len()+1, "line":3, "column":column
+            })
+        );
+        assert_eq!(p.read("input.wat"), source.as_bytes());
+    }
+}
+
+#[test]
+fn operator_exceptions_keep_throw_trap_and_caller_frames_on_pure_and_wasi_paths() {
+    use wasmparser::{Operator, Parser, Payload};
+
+    // Derive PCs from the input module, independently of Wasmtime's stack
+    // formatter. A source launch uses C0's bytes, which may omit debug names.
+    fn frames(error: &str, bytes: &[u8], thrown: bool, wasi: bool, named: bool) {
+        let mut sites = Vec::new();
+        for payload in Parser::new(0).parse_all(bytes) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                for op in body
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter_with_offsets()
+                {
+                    let (op, offset) = op.unwrap();
+                    match op {
+                        Operator::Throw { .. } if thrown => sites.push(offset),
+                        Operator::Unreachable if !thrown => sites.push(offset),
+                        Operator::Call { .. } => sites.push(offset),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(sites.len(), 4);
+        let stack: Vec<_> = error
+            .lines()
+            .filter_map(|line| {
+                let (order, rest) = line.trim_start().split_once(':')?;
+                let frame = order.parse::<usize>().ok()?;
+                let (pc, symbol) = rest.trim_start().split_once(" - ")?;
+                Some((frame, pc, symbol.split(':').next().unwrap()))
+            })
+            .collect();
+        assert_eq!(error.matches("wasm backtrace:").count(), 1, "{error}");
+        assert_eq!(stack.len(), 3, "{error}");
+        let entry = if wasi {
+            (sites[3], "trace!command")
+        } else {
+            (sites[2], "trace!entry")
+        };
+        let expected = [(sites[0], "trace!leaf"), (sites[1], "trace!bridge"), entry];
+        for (i, (pc, symbol)) in expected.into_iter().enumerate() {
+            assert_eq!(stack[i].0, i, "{error}");
+            assert_eq!(stack[i].1, format!("{pc:#x}"), "{error}");
+            if named {
+                assert_eq!(stack[i].2, symbol, "{error}");
+            }
+        }
+        assert_eq!(
+            error.contains("uncaught WebAssembly exception"),
+            thrown,
+            "{error}"
+        );
+        assert_eq!(error.contains("unreachable"), !thrown, "{error}");
+        assert_eq!(
+            error.contains("command trapped"),
+            wasi && !thrown,
+            "{error}"
+        );
+        assert!(!error.contains("missing pending object"), "{error}");
+        assert!(!thrown || !error.contains("wasm trap"), "{error}");
+        assert!(!error.contains("123456789"), "{error}");
+    }
+
+    let p = Project::new("native-operator-exception-frames");
+    for (tag, op) in [
+        (
+            "(tag $signal (param i32))",
+            "i32.const 123456789 throw $signal",
+        ),
+        ("(tag $signal (param i32))", "unreachable"),
+        ("", "unreachable"),
+    ] {
+        let source = format!(
+            r#"(module $trace {tag}
+            (memory (export "memory") 1)
+            (func $leaf {op})
+            (func $bridge call $leaf)
+            (func $entry (export "main") (result i32) call $bridge i32.const 0)
+            (func $command (export "_start") call $bridge))"#
+        );
+        let raw = put(&p, &source);
+        let thrown = op != "unreachable";
+        for wasi in [false, true] {
+            let mut args = vec!["run", "raw.wasm"];
+            if wasi {
+                args.push("--wasi");
+            }
+            let ordinary = p.cli(&args, 2);
+            if tag.is_empty() {
+                frames(&ordinary, &raw, false, wasi, true);
+            } else {
+                assert!(
+                    ordinary.contains("exception handling is not supported"),
+                    "{ordinary}"
+                );
+                assert!(!ordinary.contains("backtrace"), "{ordinary}");
+                args.insert(2, "exceptions");
+                args.insert(2, "--wasm-profile");
+                frames(&operator(&p, &args, 2, &[]), &raw, thrown, wasi, true);
+            }
+        }
+        assert_eq!(p.read("raw.wasm"), raw);
+        if !tag.is_empty() {
+            p.put("input.wat", &source);
+            p.cli(&["build", "input.wat", "-o", "emitted.wasm"], 0);
+            let error = operator(
+                &p,
+                &["run", "input.wat", "--wasm-profile", "exceptions"],
+                2,
+                &[],
+            );
+            frames(&error, &p.read("emitted.wasm"), thrown, false, false);
+        }
+    }
+}
+
+#[test]
+fn gc_is_not_selectable_or_inherited_by_other_operator_profiles() {
+    let p = Project::new("gc-operator-denials");
+    let request = &["run", "missing.wasm", "--wasm-profile", "gc"];
+    for error in [p.cli(request, 2), operator(&p, request, 2, &[])] {
+        assert!(error.contains("expected --wasm-profile"), "{error}");
+        assert!(!error.contains("read missing.wasm"), "{error}");
+    }
+    let bytes = put(&p, include_str!("gc/tree.wat.txt"));
+    assert!(p
+        .cli(&["run", "raw.wasm", "--invoke", "nullable"], 2)
+        .contains("unsupported C0 feature"));
+    for (profile, reason) in [
+        ("relaxed-simd", "unsupported C0 feature"),
+        ("exceptions", "unsupported C0 feature"),
+        ("memory64", "requires a 64-bit memory"),
+    ] {
+        let error = operator(
+            &p,
+            &[
+                "run",
+                "raw.wasm",
+                "--wasm-profile",
+                profile,
+                "--invoke",
+                "nullable",
+            ],
+            2,
+            &[],
+        );
+        assert!(error.contains(reason), "{profile}: {error}");
+    }
+    assert_eq!(p.read("raw.wasm"), bytes);
+    assert!(!p.0.join("cache").exists());
+}

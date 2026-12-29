@@ -291,3 +291,86 @@ See the [guest compiler measurements](../../docs/guest-capacity-audit.md#indepen
 for the distinct probe revisions and compiler pins. These historical
 measurements leave the current toolchain, physical allocation and
 deployment checks open.
+
+## Offline Worker allocator observations
+
+The [paired driver](runtime-allocation-audit.mjs) compares an ordinary
+wasm32 runtime with a separately supplied diagnostic binary. This checkout
+ships neither that binary nor its allocator override. The ordinary runtime
+has no observer export. Keep the two binaries separate from deployment,
+ordinary staging and coverage.
+
+For a replay, first verify the approved manifest and digests of the
+ordinary stage, its compiler, Worker adapter and policy, and the external
+observer. The pin argument labels the run. The driver logs hashes but does
+not authenticate the stage or the JavaScript it imports. Use a fresh
+Node.js 24 process for each workload. The diagnostic temporarily wraps
+typed array and text operations and restores the original descriptors
+before the next trial.
+
+```sh
+for workload in stream append; do
+  timeout -k 2s 25s node tests/studio-io/runtime-allocation-audit.mjs \
+    "$PLAIN_STAGE" "$VERIFIED_BASE_PIN" "$AUDIT_RUNTIME" "$workload" \
+    > "$EMPTY_PRIVATE_DIR/$workload.runtime-allocations.jsonl" || exit 1
+done
+```
+
+The driver requires zero imports in both runtimes and exactly one
+additional function export, `watt_allocation_audit_counter`, in the
+diagnostic. Each scenario alternates the order of the two runtimes across
+four pairs of fresh instances. The driver checks results, visible JavaScript
+operations and repeatable fuel in the diagnostic arm. The ordinary arm
+cannot report remaining fuel. Its value is recorded as `null`.
+
+### Historical observations on 29 December 2026
+
+The report at `ca06c14f` records a separate instrumented build from
+`2cb623e` and an ordinary runtime from `5c88722` (`72e6314f…`).
+Both used compiler `2f39fd23…`, adapter `be50d639…` and policy `5092b59b…`.
+The instrumented runtime SHA-256 was
+`9d79167403746524000a6bec486a7a38052aea8fb43329169bca0d7e3ecd8469`.
+The recorded Node.js 24.24.0 run passed 20 pairs across 40 instances.
+These measurements apply only to those inputs. The later memory64
+source compiler requires a separate comparison.
+
+The counters describe logical Rust allocator requests and selected
+explicit copies. The initial 19 outer pages grew to 20 in `prepare`,
+which requested 1,600 bytes for stream or 174 bytes for append.
+The following counts cover the subsequent call. Peaks are cumulative
+from the start of each fresh instance.
+
+| Actual `candidate` or `execute` phase | Stream 1 write | Stream 16 writes | Append default or exact limit | Append one byte below |
+| --- | ---: | ---: | ---: | ---: |
+| Rust alloc calls | 155 | 155 | 89 | 89 |
+| Alloc requested bytes | 1,145,088 | 1,129,728 | 138,913 | 138,913 |
+| Realloc calls | 60 | 64 | 18 | 18 |
+| Realloc new requested bytes | 56,308 | 87,028 | 16,646,488 | 16,646,488 |
+| Realloc with changed address | 25 | 25 | 9 | 9 |
+| Prior layout bytes for changed addresses | 2,184 | 2,184 | 8,323,168 | 8,323,168 |
+| Peak live requested bytes (since fresh instance) | 1,146,070 | 1,146,070 | 8,460,172 | 8,460,173 |
+| Outer pages, before / after | 20 / 38 | 20 / 38 | 20 / 283 | 20 / 283 |
+| Final instrumented guest fuel | 9,999,709 | 9,999,769 | 1,691,498 | 1,694,566 |
+
+The [stream input](transfer.wat.txt) emitted 16,384 identical bytes
+through one write or sixteen writes. Four frame fields accounted for
+1,584 bytes. Explicit I/O copies increased from 2 to 17 calls for the
+same 17,408 bytes. Both result frames were 16,393 bytes. The JavaScript
+observations matched across those workloads. A change of address on
+reallocation does not establish how many bytes the host physically copied.
+
+The [append workload](../multi-memory/accounting/append.wat.txt) attempts
+up to 100 operations in one invocation. It returned 100 under the default
+grant and at 6,684,672 bytes, and −1 one byte below the boundary. The
+wrapper returns −1 on the first unexpected value without reporting
+which iteration produced it. All three cases reached 283 outer pages.
+
+Reported SHA-256 digests for independent review
+
+- Evidence manifest `fc3dd05524ed490b914a77d5437cc1344ac665ec99982fca415ebce4c05dd7ab`
+- Stream JSONL `d1fdb41d0a1d3ee662064b87492936e533ec36c007eef95efb0dc31ebd53806b`
+- Append JSONL `9963e9fa0834fbdb6634063da171e95a5e0c7683914ae0c1f47b33ef4ab35383`
+
+These records leave physical copy volume, allocator overhead, RSS,
+timing comparisons and the cost of disabling accounting open. They do
+not justify changing a grant or deploying the observer.

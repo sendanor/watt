@@ -53,9 +53,16 @@ independent reference. Their allowed-result assertions check every lane, all
 invalid operands, ordinary scalar/fixed SIMD, denied unrelated proposals,
 disabled validation before and after the opt-in, independent engine identities,
 and a deliberately planted PASS record that may not authorize a disabled
-execution. Run the exact native unit binary with the filters
-`private_relaxed_simd` and `relaxed_simd_never_reuses_a_pass` after the next
-coordinated native build. No native test result is asserted until that run.
+execution. At `e8b6def`, independent review confirmed all four controls on
+the same binary. Reproduce the checks with a matching CLI, operator and
+[local Studio stage](../../studio/README.md).
+
+```sh
+cargo test --locked --features native-operator-profiles --bin watt -- private_relaxed_simd relaxed_simd_never_reuses_a_pass
+node scripts/check-relaxed-reuse.mjs "$PWD/target/debug/watt" "$PWD/target/debug/watt-native-profile"
+WATT="$PWD/target/debug/watt" node studio/check-relaxed-hosts.mjs "$STAGE" studio
+WATT="$PWD/target/debug/watt" node studio/check-relaxed-hosts.mjs "$STAGE" wattle
+```
 
 ### Proposed public contract (requires separate approval and implementation)
 
@@ -78,11 +85,10 @@ only stable instructions. Prove/check-certificate/replay and deterministic
 profiling comparisons must reject an opt-in unless their semantics and reports
 are explicitly extended to support permissible result sets. Prior deterministic
 artifacts and receipts do not authorize a relaxed request. Compiled code reuse,
-if later enabled, needs a separately reviewed profile and engine identity key;
-no cached test verdicts may be imported. This pilot does not enable public
-operations or claim WATT-068 completion.
+if later enabled, needs a separately reviewed profile and engine identity key.
+Do not import cached test verdicts.
 
-### Local operator entrypoint candidate
+### Local operator entry point
 
 The optional `watt-native-profile` executable exposes only an explicit raw
 native run. The same private engine and proposals are selected through a

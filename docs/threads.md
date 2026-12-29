@@ -1,10 +1,13 @@
 # WATT-064 threads and atomics design review
 
-**Native experiment approved, 29 December 2026.** The
+**Fixed native pair approved, 29 December 2026.** The
 [shared profile](../bootstrap/compatibility.md) still excludes threads.
 Only an explicitly launched, separately supervised native process with
 fixed shared memory is in scope. This leaves ordinary commands, the
-public service and its permissions unchanged.
+public service and its permissions unchanged. [WATT-153](../CHANGELOG.md)
+records the first Linux delivery. It covers the pair and its supervision.
+The [WATT-064 delivery](../CHANGELOG.md) also verifies invalid modules,
+denied host operations and unchanged single-threaded behavior.
 The [earlier atomic probe](wasm-features.md#reproduce-the-starting-point)
 ran on one thread. It cannot demonstrate communication.
 
@@ -33,10 +36,10 @@ allocation without granting permission to share it. Neither the
 `runtime`, `cranelift`, `std`, `gc-drc`, `anyhow` and `backtrace` for Wasmtime
 and `p1` for WASI. Only the optional `native-threads` feature requests
 `wasmtime/threads`. Even with Cargo feature unification, the
-[ordinary and operator profiles](../src/host.rs#L66)
+[ordinary and operator profiles](../src/host.rs#L69)
 explicitly exclude threads. The ordinary profile also governs [cached engines](../src/host/cache.rs#L94)
-and [profiling](../src/measure/profile.rs#L12). [Pure run](../src/host.rs#L328) supplies
-no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L132).
+and [profiling](../src/measure/profile.rs#L12). [Pure run](../src/host.rs#L379) supplies
+no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L135).
 In 25.0.3 the [build feature](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L755-L776)
 set the [default](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L1821).
 
@@ -57,11 +60,11 @@ arithmetic and leave the grant unchanged on failure. Preserve module maxima
 and address checks. A separate per-memory ceiling requires an explicit
 operator setting and evidence of need.
 
-* The [native host](../src/host.rs#L122) applies one optional `WATT_MEMORY_BYTES`
+* The [native host](../src/host.rs#L125) applies one optional `WATT_MEMORY_BYTES`
   grant to the program and any submitted test harness. If unset, the host
-  adds no byte cap. The [bundled measurement driver](../src/host.rs#L156) has a
+  adds no byte cap. The [bundled measurement driver](../src/host.rs#L159) has a
   separate scratch allowance.
-* Studio shares [one grant](../studio/runtime/src/lib.rs#L330) between the
+* Studio shares [one grant](../studio/runtime/src/lib.rs#L333) between the
   program and its submitted suite. The [default](../studio/runtime/src/lib.rs#L47)
   is 8 MiB. An operator may set [a different allowance](../studio/README.md#program-memory-grant).
   The [private tool store](../studio/runtime/src/candidate.rs#L491)
@@ -74,12 +77,13 @@ exercise unshared allocations. They do not prove accounting across workers.
 
 ## Approved execution boundary
 
-For the initial reference case, bind a single one-page memory32 import with
-equal minimum and maximum to two instances of one validated module. Use
-host-selected entries, no start function and no active initialization of
-shared data. Initialize the memory once before either entry runs. These are
-test conditions. They do not impose a one-page language limit. Reject
-unauthorized launches and growth before granting access to shared storage.
+Standard shared memory requires an explicit maximum. The
+[operator's binding check](../src/thread_pair/engine.rs#L89) additionally
+requires equal minimum and maximum, one memory32 import named
+`watt.memory` and no other import. The two instances receive the same
+fresh, zeroed allocation. The module cannot start itself or initialize
+shared bytes with an active data segment. The reference fixture uses one
+page. Other fixed sizes are subject to the same byte grant.
 
 Run the pair in a disposable process with one store per native thread and
 one host-created shared memory. An independent supervisor owns the deadline
@@ -94,8 +98,11 @@ At `95c28f2`, a native C0 build of a module with
 `(memory 1 1 shared)` reports `threads must be enabled for shared memories`.
 An atomic instruction on ordinary memory can instead report
 `threads support is not enabled`. Both failures concern module validation.
-The CLI rejects a precompiled shared-memory module before calling the guest.
-A reference experiment with its own engine does not change these paths.
+The ordinary CLI rejects a precompiled shared-memory module before
+calling the guest. The pair takes a pinned Wasm binary. Its
+[validator](../src/thread_pair/engine.rs#L81) admits the threads proposal,
+and its [Wasmtime configuration](../src/thread_pair/engine.rs#L159) also
+enables shared allocation. Neither permission transfers to the CLI.
 
 A future compiler profile may build and validate the standard module
 without enabling execution. Keep Studio and MCP on their shared server
@@ -108,11 +115,19 @@ path. Two independent constraints apply to running the result there.
   [isolate security model](https://developers.cloudflare.com/workers/reference/security-model/)
   also excludes sharing memory between concurrent contexts.
 
-Report unsupported execution before dispatch through both interfaces.
-Keep the previous output and revision intact. There is no separate browser
-executor, container deployment or automatic fallback. A local native host
-can request the supervised path only after its own acceptance.
-Growing shared memory needs a separate accounting decision.
+The [WATTLE check](../scripts/check-thread-hosts.mjs#L29) and
+[Studio check](../studio/test.mjs#L7069) separate three cases from an
+ordinary scalar control. A module can declare shared storage, issue atomic
+instructions on private memory, or do both. The guest compiler rejects the
+source at the unsupported token. On saved binaries, the ordinary WATTLE
+and Studio hosts reject the unavailable feature before calling the guest.
+The checks retain the previous artifact and disk state.
+
+Studio MCP accepts source paths. A rejected build through its run tool
+returns a sanitized error. This response does not demonstrate execution
+of a saved binary. The Studio shell exercises the interpreter on that
+binary. No request field selects the pair. The existing Studio native
+adapter remains limited to eligible memoryless jobs.
 
 ## Resource ownership and termination
 
@@ -137,7 +152,7 @@ Keep an independent deadline for uncooperative guests. Join native workers
 or terminate and reap the child. Discard run references. Never rely on guest cleanup or a
 final message. Reject late replies. Never reuse shared pages for a new job.
 
-## Explicit native pair candidate
+## Explicit native pair
 
 The optional Cargo feature [`native-threads`](../Cargo.toml#L16) builds a separate
 [`watt-thread-pair` executable](../src/thread_pair/main.rs#L319). The ordinary `watt` remains the default
@@ -171,7 +186,8 @@ memory are denied. Growing by zero pages returns the current size. Positive grow
 fails under the fixed maximum.
 
 The [total fuel budget](../src/thread_pair/engine.rs#L52) is the lowest of
-the run, test and command grants. The two workers split that budget. A disposable child validates and
+the run, test and command grants. [Worker 0](../src/thread_pair/engine.rs#L64)
+gets half, rounded down, and worker 1 gets the remainder. A disposable child validates and
 pins the binary before creating the shared memory or executing either entry.
 The [parent](../src/thread_pair/main.rs#L203) checks the deadline across
 startup, file read, validation,
@@ -200,16 +216,30 @@ cargo test --locked --features native-threads --test native-thread-pair
 ```
 
 Keep the Linux pair checks separate from the ordinary and operator profiles.
-On an admitted worker with the locked Wasmtime 48 toolchain, require all
-three process tests to pass, including the [teardown](../tests/native-thread-pair/verify.rs#L267)
-and [file identity](../tests/native-thread-pair/verify.rs#L310) controls.
-A filtered or empty test run supplies no evidence of thread execution. Growing shared memory,
-multiple host bindings, guest spawning and Studio integration remain
-outside this scope.
+Require all four process tests on Linux. A filtered or empty run supplies
+no evidence of the full set. Distinguish the following outcomes.
+
+* The [file and ticket test](../tests/native-thread-pair/verify.rs#L310)
+  expects status 124 while the private pipe stays open without a launch
+  byte and 125 on EOF before that byte. Neither case publishes a result.
+* The [lifecycle test](../tests/native-thread-pair/verify.rs#L378)
+  rejects an unknown atomic memory index during validation and a duplicate
+  import during authorization. It checks zero-page growth on one and two
+  pages and cancellation with closed input at startup.
+* In the [busy loop](../tests/native-thread-pair/lifecycle.wat.txt#L9),
+  the peer observes at least two atomic increments before returning.
+  The supervisor then receives cancellation. The
+  [waiting pair](../tests/native-thread-pair/verify.rs#L267) instead
+  requires a successful wake before cancellation or deadline expiry.
+  Both tests check the original child identity, empty stdout and a fresh
+  successful job. The wake establishes the first wait. The trace does
+  not identify the precise instant the next wait begins.
 
 ## Acceptance evidence
 
-Use common fixtures for native execution and explicit refusal on unsupported hosts. Check the
+The table lists acceptance criteria for the fixed pair and for ordinary
+hosts where the capability is unavailable. Use the same input bytes on
+each applicable route. Check the
 [draft validation rules](https://webassembly.github.io/threads/core/valid/instructions.html#atomic-memory-instructions)
 against a pinned independent assembler and validator with threads enabled
 and disabled. Record which failures are invalid modules, missing capability,
@@ -218,10 +248,10 @@ binding errors, runtime traps or ordinary instruction results.
 | Check | Required observation |
 | --- | --- |
 | Validation and linking | A shared memory requires a maximum. Reject missing or inverted limits, unknown memories and encoded atomic alignment above or below the accessed width. Reject mismatched shared and unshared bindings. A naturally aligned instruction with a dynamically misaligned or out-of-bounds address traps. Test narrow operations at their actual access width. |
-| Allocation identity | Compare two bindings of one allocation with two distinct allocations of equal size. At the exact grant and one byte short, verify the charged total, failure recovery and unchanged trusted driver allowance. If growth is approved, race reservations and check the final byte total against successful growth only. |
-| Real communication | Record two live agent identities and a bounded rendezvous. Publish a payload with an atomic flag and verify the peer's observation. Race two sets of `N` atomic increments from zero. Require the exact final value `2N` and each old value from zero through `2N − 1` once. Check successful and unsuccessful compare-exchange. |
-| Wait and notify | For both `memory.atomic.wait32` and `wait64`, require mismatch 1, equal with zero timeout 2 and a real wake 0. Confirm one waiter woken by the peer at the same address. A ready message alone cannot prove parking. Bound retries, keep the expected word unchanged and check notify count zero at a different address. Negative timeouts have no expiry. Wait on unshared memory traps even though ordinary atomic accesses there are valid. |
-| Failure and recovery | Cancel during launch, while waiting indefinitely and during a busy loop. Trap one participant while its peer waits. Verify bounded teardown, expired handles, unchanged disk and prior outputs, no cross-owner visibility, and a fresh successful run. Check exact grants and one-unit shortfalls. |
+| Allocation identity | Charge the single allocation once across both stores. Check the exact byte grant and one byte short. A zero growth request returns the current page count. A positive request returns −1. A second allocation or binding is refused. |
+| Real communication | Identify the two workers by entry order and require a bounded rendezvous. Publish 42 with an atomic compare-exchange and verify that the peer reads it after a wake. Race two sets of `N` atomic increments from zero. Require the exact final value `2N` and each old value from zero through `2N − 1` once. Check successful and unsuccessful compare-exchange. |
+| Wait and notify | For both `memory.atomic.wait32` and `wait64`, require mismatch 1, equal with zero timeout 2 and a real wake 0. Confirm one waiter woken by the peer at the same address. A ready message alone cannot prove parking. Bound retries, keep the expected word unchanged and check notify count zero at a different address. Negative timeouts have no expiry. The pair refuses unshared bindings before any wait can run. |
+| Failure and recovery | Cancel during launch, while waiting indefinitely and during a busy loop. Trap one participant while its peer waits. Verify bounded teardown, no partial result and a fresh successful run. On hosts with storage, retain the previous output and disk revision. Check exact grants and one-unit shortfalls. |
 | Regression | Compare ordinary scalar module bytes, return values, diagnostics and resource denials with the feature disabled. Check compiler, host, effects and measurement paths separately. Unsupported operations must fail before producing a partial artifact. |
 
 Retain module digests, compiler and engine versions and flags, host identity,
@@ -229,5 +259,19 @@ isolation checks, grant inputs, event order, trap categories,
 deadlines and observed teardown. Use the [WATT-070 measurement record](resource-boundaries.md#measurement-record-required-for-each-proposed-change)
 to compare accounting costs on matching workloads. Share one evidence set
 for independent review.
-The [plan](../PLAN.md) stays open until the complete host requirements have independent evidence.
-Native acceptance alone cannot establish supported Studio execution.
+Independent review must distinguish the fixed-pair results from each
+ordinary host's refusal and recovery results.
+
+## Outside the fixed pair
+
+Growing shared memory, multiple shared allocations and guest spawning
+require separate decisions. A future host admitting multiple allocations
+must distinguish aliases from distinct equal-sized allocations and check
+the aggregate grant, failure recovery and trusted driver allowance. Growth
+would also require concurrent reservation and rollback tests. An engine
+that admits private memory atomics must separately check that waiting on
+unshared memory traps.
+
+Studio execution of shared modules remains unauthorized. Any future service
+grant would need its own owner isolation, job lifetime and cancellation
+evidence. The local Linux pair provides no such service authorization.
