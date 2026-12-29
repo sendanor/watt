@@ -3,6 +3,9 @@
 //! Operator-only explicit native pair. The parent owns a disposable child,
 //! deadline, cancellation pipe and complete response; ordinary WATT remains
 //! unaffected even when this opt-in feature is present.
+#[cfg(all(target_os = "linux", watt_coverage))]
+#[path = "../../tests/common/coverage_process.rs"]
+mod coverage_process;
 mod engine;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -237,6 +240,8 @@ fn supervise(input: Input, trace: bool, cancel_on_eof: bool, end: Instant) -> Re
             command.env(name, value);
         }
     }
+    #[cfg(all(target_os = "linux", watt_coverage))]
+    coverage_process::forward(&mut command)?;
     let mut job = Job(command.spawn()?);
     if trace {
         eprintln!(

@@ -2,6 +2,10 @@
 //! select this feature; no guest job or test is counted as a compile-only pass.
 #![cfg(target_os = "linux")]
 
+#[cfg(watt_coverage)]
+#[path = "../common/coverage_process.rs"]
+mod coverage_process;
+
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, Write};
@@ -83,9 +87,13 @@ fn command(input: &(PathBuf, String), first: &str, second: &str) -> Command {
         .arg(second)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(watt_coverage)]
+    coverage_process::forward(&mut command).unwrap();
     command
 }
 fn run(mut command: Command) -> Output {
+    #[cfg(watt_coverage)]
+    coverage_process::forward(&mut command).unwrap();
     Running(Some(command.spawn().unwrap())).finish()
 }
 fn success(output: Output, expected: &[u8]) {
@@ -345,6 +353,8 @@ fn pin_rejects_nonregular_or_replaced_inode_and_hidden_ticket_wait_is_bounded() 
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(watt_coverage)]
+        coverage_process::forward(&mut command).unwrap();
         command
     };
     let mut launch = Running(Some(hidden(&replacement, "2500").spawn().unwrap()));

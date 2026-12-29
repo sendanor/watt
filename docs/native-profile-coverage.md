@@ -123,3 +123,76 @@ negative checks. Add the GC test-only module to ordinary rather than
 dropping it. The exact test inventories must come from the compiled
 libtest executables and independently reviewed lists, not source regex
 counts or a Cargo process's status alone.
+
+## Extra-scope runner prototype
+
+The additive Linux runner `scripts/coverage-extra.py` uses the ordinary
+coverage run's actual inherited fd9 lease. Supply a private retained
+evidence directory and a base spec containing the independently verified
+ordinary/JIT object/profdata pairs, source/config/toolchain identity and
+exact preflight inventory. The caller must validate the original complete
+ordinary/JIT receipts; this prototype does not replace those gates.
+For discovery only, the base spec needs the identity fields but not the
+completed ordinary/JIT modes.
+
+Compile the two extra scopes separately and discover their exact actual
+libtest inventories once:
+
+```sh
+python3 -IB scripts/coverage-extra.py "$work" "$receipt" "$identity_spec" --discover-only
+```
+
+This returns 2 pending independent case-list review and leaves exact
+artifacts, Cargo JSON, embedded CLI dependency paths and discovery profiles
+in the private run. Review the proposed `extra-review-plan.json`; its
+digest binds both prepared artifact receipts. Resume on the same objects
+without compilation:
+
+```sh
+python3 -IB scripts/coverage-extra.py "$work" "$receipt" "$verified_base_spec" \
+    "$work/extra-review-plan.json" --reviewed-plan-sha256 "$reviewed_plan_sha" --resume
+```
+
+A pre-reviewed complete list can instead use the one-shot command without
+`--resume`. The current thread integration inventory has four actual Linux
+tests (including fixed-pair memory index/zero growth/busy cancellation).
+All integration cases must execute; only explicitly reviewed feature-unit
+selectors are run. Future additions are reviewed against actual libtest
+discovery. The source-only required selectors are a lower bound, never a
+substitute for the complete actual test listing. The original complete
+ordinary and JIT suites are not rerun by this runner. A completed extra
+scope from this exact run can be verified and reused if the other scope
+failed; an incomplete scope is retained rather than overwritten.
+
+The caller supplies actual reserved CPUs and `CARGO_BUILD_JOBS`. Optional
+`--operator-warm-target` and `--threads-warm-target` are already completed,
+operator-authorized dependency targets on the admitted host. Copy them
+only by reflink, never modify the donors or hard-link mutable targets.
+The actual root compiler artifacts must be fresh builds of the current
+coverage configuration. No whole native suite is run per extra scope.
+A fresh target without a verified warm dependency donor will build its
+necessary dependency graph; coordinate that compilation with the shared
+resource admission.
+
+The instrumentation wrapper uses a private compile-time cfg. Only that
+build forwards the exact private LLVM profile destination and verified
+inherited lease root through the thread test and supervisor environment
+clears. The ordinary shipping pair and uninstrumented tests do not compile
+this adapter. A separate watchdog owns the tracer; runner death or expiry
+terminates its process group, and strace kills tracees on tracer death.
+Each normal process must have one matching module/PID raw profile opened
+by that actual traced PID or its own CLONE_THREAD descendant. A genuinely
+SIGKILLed hidden worker has no admissible raw profile; the actual integration
+test must still prove cancellation/reaping and successful subsequent run.
+Do not count discovery, build-script, test harness or killed-worker counters.
+Merge only verified raw files per exact executable using failure-mode=any.
+Retain all producer, profile, artifact and test receipts.
+
+The final classifier sees the four independent mode specs. If its reviewed
+mapping digest is absent, it writes the proposed mapping and uncovered
+regions, returns nonzero and preserves all raw evidence. Reverify directly
+with `coverage-profile-regions.py four-profile-spec.json
+--reviewed-delta-sha256 ...` after independent mapping review; no tests
+need repeat. A scope runner success is not a joint coverage PASS until
+the full final classifier, original ordinary/JIT statuses, reviewed
+inventory and independent QA all succeed.
