@@ -167,6 +167,26 @@ fn width(value: &Val) -> Result<usize, Error> {
     })
 }
 
+// Keep the output boundary numeric even if a future binding admits another
+// Wasmi value kind. A failed conversion must never expose reference bits.
+fn pack_result(value: &Val, output: &mut [u8]) -> Result<usize, Error> {
+    let mut write = |bytes: &[u8]| -> Result<usize, Error> {
+        output
+            .get_mut(..bytes.len())
+            .ok_or("Short benchmark result")?
+            .copy_from_slice(bytes);
+        Ok(bytes.len())
+    };
+    match value {
+        Val::I32(n) => write(&n.to_le_bytes()),
+        Val::I64(n) => write(&n.to_le_bytes()),
+        Val::F32(n) => write(&n.to_bits().to_le_bytes()),
+        Val::F64(n) => write(&n.to_bits().to_le_bytes()),
+        Val::V128(n) => write(&n.as_u128().to_le_bytes()),
+        _ => Err("Expected numeric benchmark values".into()),
+    }
+}
+
 impl Bound {
     fn new(
         func: wasmi::Func,
@@ -225,18 +245,7 @@ impl Bound {
             let start = cursor;
             self.func.call(&mut *store, &self.args, &mut self.results)?;
             for result in &self.results {
-                let mut pack = |bytes: &[u8]| {
-                    output[cursor..cursor + bytes.len()].copy_from_slice(bytes);
-                    cursor += bytes.len();
-                };
-                match result {
-                    Val::I32(n) => pack(&n.to_le_bytes()),
-                    Val::I64(n) => pack(&n.to_le_bytes()),
-                    Val::F32(n) => pack(&n.to_bits().to_le_bytes()),
-                    Val::F64(n) => pack(&n.to_bits().to_le_bytes()),
-                    Val::V128(n) => pack(&n.as_u128().to_le_bytes()),
-                    _ => unreachable!("checked numeric signature"),
-                }
+                cursor += pack_result(result, &mut output[cursor..])?;
             }
             if self
                 .expected
@@ -339,6 +348,19 @@ mod tests {
         INPUT.set([target.as_slice(), &suite].concat());
         bench_open(target.len());
         bench_select(0)
+    }
+
+    #[test]
+    fn result_packing_rejects_references_and_short_slots_without_writes() {
+        use wasmi::core::ValType;
+        let mut bytes = [0x55; 16];
+        for ty in [ValType::FuncRef, ValType::ExternRef] {
+            let err = pack_result(&Val::default(ty), &mut bytes).unwrap_err();
+            assert_eq!(err.to_string(), "Expected numeric benchmark values");
+        }
+        let err = pack_result(&Val::I64(123), &mut bytes[..7]).unwrap_err();
+        assert_eq!(err.to_string(), "Short benchmark result");
+        assert_eq!(bytes, [0x55; 16]);
     }
 
     #[test]
