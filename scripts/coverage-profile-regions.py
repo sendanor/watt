@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Compare independently exported coverage mappings of optional native profiles.
+
+This is a supplement verifier, not a test runner or a substitute for the ordinary
+and JIT gates. Each export comes from one matching instrumented object/profdata
+pair. No counters are merged between feature modes.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+INCLUDE = "src/native_profile_main.rs"
+INCLUDE_SHA = "68e99b666f8e7c6fdcf1c29d90e2c41a480c3efdac88c56b729028a023fc51f0"
+SPECIAL = {"jit": {"src/host/test_jit_cache.rs"},
+           "operator": {"src/native_operator.rs"}}
+MODES = ("ordinary", "jit", "operator")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        result = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def source_path(root, filename, tracked):
+    path = (root / filename).resolve(strict=True)
+    require(path.is_relative_to(root), f"foreign mapped source: {filename}")
+    name = path.relative_to(root).as_posix()
+    require(name in tracked and path == root / name, f"untracked source: {filename}")
+    return name
+
+
+def hit(mapping, key, count):
+    require(type(count) is int and count >= 0, f"invalid count for {key}")
+    mapping[key] = mapping.get(key, False) or count > 0
+
+
+def parse_lcov(root, tracked, text):
+    require(text.endswith("end_of_record\n"), "truncated LCOV")
+    lines, files, totals = {}, set(), {}
+    for part in text.split("end_of_record\n")[:-1]:
+        rows = part.splitlines()
+        require(rows and rows[0].startswith("SF:"), "missing LCOV source")
+        name = source_path(root, rows[0][3:], tracked)
+        require(name not in files, f"duplicate LCOV source {name}")
+        files.add(name)
+        counters, seen = {}, set()
+        for row in rows[1:]:
+            tag, sep, body = row.partition(":")
+            require(sep, "invalid LCOV row")
+            if tag in ("LF", "LH", "FNF", "FNH"):
+                require(tag not in counters, "duplicate LCOV total")
+                counters[tag] = int(body)
+            elif tag == "DA":
+                line, count, *_ = body.split(",")
+                line = int(line)
+                require(line > 0 and line not in seen, "duplicate/invalid LCOV line")
+                seen.add(line)
+                hit(lines, (name, line), int(count))
+        require(set(counters) == {"LF", "LH", "FNF", "FNH"}
+                and counters["LF"] == len(seen)
+                and counters["LH"] == sum(lines[(name, line)] for line in seen)
+                and 0 <= counters["FNH"] <= counters["FNF"],
+                f"inconsistent LCOV totals for {name}")
+        totals[name] = counters
+    return files, lines, totals
+
+
+def parse_json(root, tracked, document):
+    require(document["type"] == "llvm.coverage.json.export"
+            and document["version"] == "3.0.1"
+            and len(document["data"]) == 1, "unexpected LLVM export format")
+    data = document["data"][0]
+    functions, regions = {}, {}
+    for function in data["functions"]:
+        names = function["filenames"]
+        code = set()
+        for row in function["regions"]:
+            require(len(row) == 8 and all(type(n) is int for n in row), "invalid region")
+            start, col, end, stop, count, file_id, expanded, kind = row
+            require(0 <= file_id < len(names) and 0 <= count and
+                    min(start, col, end, stop) > 0
+                    and (start, col) <= (end, stop), "invalid region span")
+            # LLVM's code regions alone are executable source. Explicitly
+            # reject unknown region kinds rather than silently deleting them.
+            require(kind in (0, 1, 2, 3), "unreviewed LLVM region kind")
+            if kind != 0:
+                continue
+            require((start, col) < (end, stop), "empty code region")
+            filename = source_path(root, names[file_id], tracked)
+            key = (filename, start, col, end, stop)
+            code.add(key)
+            hit(regions, key, count)
+        require(code, "mapped function without a source code region")
+        # A lexical source function may have multiple generic instantiations
+        # and different crate-name mangling in the companion. Identify it by
+        # its complete executable source mapping, not by stripping symbol
+        # suffixes or by just its starting line. Exact shape changes are new
+        # evidence, not silently equated to an ordinary function.
+        key = tuple(sorted(code))
+        hit(functions, key, function["count"])
+    return functions, regions
+
+
+def union(mappings):
+    result = {}
+    for mapping in mappings:
+        for key, value in mapping.items():
+            result[key] = result.get(key, False) or value
+    return result
+
+
+def compare(scopes, tracked):
+    require(set(scopes) == set(MODES), "incomplete mode inventory")
+    ordinary = scopes["ordinary"]
+    expected = tracked - {INCLUDE} - set.union(*SPECIAL.values())
+    require(ordinary["files"] == expected, "ordinary source inventory differs")
+    for mode in MODES[1:]:
+        require(scopes[mode]["files"] == expected | SPECIAL[mode],
+                f"{mode} source inventory differs")
+    require(all(ordinary["lines"].values()) and all(ordinary["functions"].values()),
+            "ordinary mapped source coverage is incomplete")
+    review, missed = {}, {}
+    for mode in MODES[1:]:
+        review[mode], missed[mode] = {}, {}
+        for kind in ("lines", "functions", "regions"):
+            # Never transfer counts between modes. Only compare exact source
+            # mapping identities to discover which evidence is additional.
+            extra = set(scopes[mode][kind]) - set(ordinary[kind])
+            review[mode][kind] = sorted(extra)
+            missed[mode][kind] = sorted(key for key in extra if not scopes[mode][kind][key])
+        for path in SPECIAL[mode]:
+            require(any(key[0] == path for key in review[mode]["lines"])
+                    and any(any(region[0] == path for region in key)
+                            for key in review[mode]["functions"]),
+                    f"missing actual executable coverage mapping for {path}")
+    return review, missed
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", root, *args], text=True)
+
+
+def identity(root, spec):
+    require(git(root, "rev-parse", "HEAD").strip() == spec["commit"] and
+            git(root, "rev-parse", "HEAD^{tree}").strip() == spec["tree"] and
+            not git(root, "status", "--porcelain", "--untracked-files=all") and
+            all(line.startswith("H ") for line in git(root, "ls-files", "-v").splitlines()),
+            "expected clean exact tracked checkout")
+    tracked = set(git(root, "ls-files", "src/*.rs").splitlines())
+    require(INCLUDE in tracked and all((root / p).is_file()
+            and (root / p).resolve() == root / p for p in tracked), "invalid source inventory")
+    actual = {p: digest(root / p) for p in sorted(tracked)}
+    require(actual == spec["sources"] and actual[INCLUDE] == INCLUDE_SHA,
+            "source identity/include-only body differs; review the new tree")
+    return tracked
+
+
+def export(root, tracked, item):
+    paths = {}
+    for kind in ("object", "profdata"):
+        path = Path(item[kind])
+        require(path.is_absolute() and path.resolve(strict=True) == path
+                and path.is_file() and digest(path) == item[kind + "_sha256"],
+                f"invalid {kind} identity")
+        paths[kind] = path
+    def invoke(fmt):
+        command = ["llvm-cov", "export", "-format=" + fmt, str(paths["object"]),
+                   "-instr-profile=" + str(paths["profdata"]), str(root / "src")]
+        result = subprocess.run(command, cwd=root, capture_output=True, check=True)
+        require(not result.stderr, f"LLVM export warnings: {result.stderr!r}")
+        return result.stdout.decode()
+    files, lines, totals = parse_lcov(root, tracked, invoke("lcov"))
+    functions, regions = parse_json(root, tracked, json.loads(invoke("text")))
+    require({key[0] for key in lines} == files and
+            {key[0] for key in regions} <= files, "inconsistent LLVM source mappings")
+    for kind, path in paths.items():
+        require(digest(path) == item[kind + "_sha256"], f"{kind} changed during export")
+    return {"files": files, "lines": lines, "functions": functions, "regions": regions,
+            "totals": totals}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spec", type=Path)
+    parser.add_argument("--reviewed-delta-sha256")
+    args = parser.parse_args()
+    root = Path.cwd().resolve()
+    spec = json.loads(args.spec.read_text())
+    tracked = identity(root, spec)
+    require(set(spec["modes"]) == set(MODES), "unexpected feature modes")
+    scopes, used_objects, used_profiles = {}, set(), set()
+    for mode in MODES:
+        items = spec["modes"][mode]
+        require(items, f"missing {mode} object/profile pairs")
+        objects = {item["object_sha256"] for item in items}
+        profiles = {item["profdata_sha256"] for item in items}
+        require(len(objects) == len(items) and objects.isdisjoint(used_objects)
+                and profiles.isdisjoint(used_profiles), "object/profile reused across feature modes")
+        used_objects.update(objects)
+        used_profiles.update(profiles)
+        exports = [export(root, tracked, item) for item in items]
+        scopes[mode] = {"files": set.union(*(part["files"] for part in exports))}
+        for kind in ("lines", "functions", "regions"):
+            scopes[mode][kind] = union(part[kind] for part in exports)
+    review, missed = compare(scopes, tracked)
+    require(identity(root, spec) == tracked, "source changed during export")
+    delta = hashlib.sha256(canonical({"sources": spec["sources"], "delta": review})).hexdigest()
+    print(json.dumps({"delta_sha256": delta, "delta": review, "uncovered": missed}, sort_keys=True))
+    require(args.reviewed_delta_sha256 == delta, "exact feature mapping review required")
+    require(not any(keys for mode in missed.values() for keys in mode.values()),
+            "additional feature coverage is incomplete")
+    print("Verified independently mapped additional feature source coverage.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print(f"Coverage profile supplement: {error}", file=sys.stderr)
+        sys.exit(2)
