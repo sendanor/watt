@@ -2144,3 +2144,47 @@ fn durable_history_requires_explicit_restore_and_fresh_authorization() -> Result
     assert!(rejected.jobs.is_empty());
     Ok(())
 }
+
+#[test]
+fn durable_history_rejects_timeout_before_the_admission_deadline() -> Result<()> {
+    use crate::build_jobs::journal::{Budget, JobBinding, Journal, TerminalStatus};
+    use sha2::{Digest, Sha256};
+    let fixture = MaintenanceFixture::new()?;
+    let policy = fixture.policy(0)?;
+    let mut project = fixture.project("early-timeout")?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let mut journal = Journal::initialize(
+        &root,
+        policy.journal_binding(&project)?,
+        Budget {
+            bytes: 16384,
+            jobs: 1,
+        },
+    )?;
+    let mut early = receipt(&project, "early", Status::Failed);
+    early.identity.generation = journal.allocate_generation()?;
+    early.queued_for = Some(Duration::ZERO);
+    early.error = Some("host admission wait deadline exceeded".into());
+    let binding = JobBinding {
+        generation: early.identity.generation,
+        submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(serde_json::to_vec(&early.identity)?)
+            .finalize()
+            .into(),
+        ticket: [42; 32],
+    };
+    let envelope = serde_json::to_vec(&(early, Vec::<Artifact>::new(), "never-started", binding))?;
+    journal.queue("early", binding)?;
+    journal.publish_terminal("early", binding, TerminalStatus::Failed, envelope)?;
+    project.attach_durable_queue(&policy, journal)?;
+    assert_eq!(
+        project
+            .restore_durable_history(&policy)
+            .unwrap_err()
+            .to_string(),
+        "invalid never-started outcome"
+    );
+    assert!(project.jobs.is_empty());
+    Ok(())
+}

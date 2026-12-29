@@ -155,10 +155,21 @@ impl DurableQueue {
             receipt.exit_code.is_none(),
             "unexpected exit from never-started job"
         );
+        let queued = receipt.queued_for.context("missing admission wait time")?;
+        ensure!(
+            receipt.elapsed.is_zero(),
+            "never-started job has worker time"
+        );
         let status = match receipt.status {
-            Status::Cancelled => journal::TerminalStatus::Cancelled,
-            Status::Failed => journal::TerminalStatus::Failed,
-            _ => anyhow::bail!("only never-started cancellation/failure can settle durable queue"),
+            Status::Cancelled if receipt.error.is_none() => journal::TerminalStatus::Cancelled,
+            Status::Failed
+                if queued >= receipt.identity.limits.time
+                    && receipt.error.as_deref()
+                        == Some("host admission wait deadline exceeded") =>
+            {
+                journal::TerminalStatus::Failed
+            }
+            _ => anyhow::bail!("invalid never-started outcome"),
         };
         let artifacts: Vec<Artifact> = Vec::new();
         super::check_manifest(receipt, &artifacts, receipt.identity.limits.output_bytes)?;
@@ -263,17 +274,6 @@ impl Project {
             let (saved, _, _, _): (SavedReceipt, IgnoredAny, IgnoredAny, IgnoredAny) =
                 serde_json::from_slice(envelope).context("invalid historical receipt")?;
             let receipt = saved.restore(self, record)?;
-            ensure!(
-                receipt.elapsed.is_zero()
-                    && match receipt.status {
-                        Status::Cancelled => receipt.error.is_none(),
-                        Status::Failed =>
-                            receipt.error.as_deref()
-                                == Some("host admission wait deadline exceeded"),
-                        _ => false,
-                    },
-                "invalid never-started outcome"
-            );
             let (expected, bytes) = DurableQueue::envelope(&receipt, record.binding)?;
             ensure!(
                 *status == expected && bytes == *envelope,
