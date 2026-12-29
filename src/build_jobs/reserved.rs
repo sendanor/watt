@@ -644,6 +644,22 @@ impl Reservation {
         self.state = State::Active(lease);
         Ok(true)
     }
+    pub(super) fn start_recorded(
+        &mut self,
+        available: &admission::Available,
+        record: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let State::Pending { pool, ticket } = &self.state else {
+            return Err(std::io::Error::other("reservation already started"));
+        };
+        let Some(lease) =
+            pool.try_start_with(*ticket, available, std::time::Duration::ZERO, record)?
+        else {
+            return Ok(false);
+        };
+        self.state = State::Active(lease);
+        Ok(true)
+    }
     pub(super) fn before_spawn(&mut self) {
         self.safe.store(false, Ordering::Release);
     }

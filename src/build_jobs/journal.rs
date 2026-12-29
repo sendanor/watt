@@ -3,7 +3,7 @@
 //! establish retirement and seal all products before publishing it. Recovery
 //! returns unsettled records unchanged; it never reclaims a ledger lease.
 use super::admission::{checked_private_root, descriptor, pin_path};
-use super::generation_supervisor::{LeafIdentity, PreparedSeal, Retired};
+use super::generation_supervisor::{Captured, LeafIdentity, PreparedSeal, Retired};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -79,27 +79,46 @@ pub struct WorkerPlan {
     pub identity: Vec<u8>,
 }
 
+fn validate_submission(binding: JobBinding, identity: &[u8]) -> Result<()> {
+    let digest: Binding = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+        .chain_update(identity)
+        .finalize()
+        .into();
+    require(
+        !identity.is_empty() && binding.submission == digest,
+        "different submitted identity",
+    )
+}
+
 impl WorkerPlan {
     fn validate(&self, binding: JobBinding, unit: &str, plan: Option<Binding>) -> Result<()> {
-        let digest: Binding = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
-            .chain_update(&self.identity)
-            .finalize()
-            .into();
+        validate_submission(binding, &self.identity)?;
         require(
-            !self.identity.is_empty()
-                && binding == self.seal.binding
-                && binding.submission == digest
-                && self.seal.unit == unit
-                && plan == Some(self.seal.plan),
+            binding == self.seal.binding && self.seal.unit == unit && plan == Some(self.seal.plan),
             "different prepared worker or submission",
         )
     }
+}
+
+/// Positive retirement is distinct from a complete worker command. The
+/// latter also requires a wait status and both closed output streams.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopEvidence {
+    pub worker: WorkerPlan,
+    pub elapsed: std::time::Duration,
+    pub captured: Option<(u32, i32)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "state", deny_unknown_fields)]
 pub enum State {
     Queued,
+    /// The ledger may already be active. Ordinary queue cancellation and
+    /// replay must not consume this handoff after an interrupted write.
+    Admitting {
+        identity: Vec<u8>,
+    },
     Running,
     /// External launch was authorized only for this freshly allocated unit.
     Starting {
@@ -114,9 +133,16 @@ pub enum State {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker: Option<Box<WorkerPlan>>,
     },
+    /// The manager confirmed stop but the job cannot be published yet.
+    Stopped {
+        leaf: Box<LeafIdentity>,
+        evidence: Box<StopEvidence>,
+    },
     /// Only the generation supervisor can provide the retirement capability.
     WorkerTerminal {
         leaf: Box<LeafIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Box<StopEvidence>>,
         products: (u64, u64, u64),
         child_pid: u32,
         status: TerminalStatus,
@@ -191,6 +217,7 @@ impl Contents {
                 "duplicate journal reservation or submission identity",
             )?;
             match &record.state {
+                State::Admitting { identity } => validate_submission(record.binding, identity)?,
                 State::Starting { unit, plan, worker } => {
                     require(!unit.is_empty(), "missing worker unit")?;
                     if let Some(worker) = worker {
@@ -203,8 +230,36 @@ impl Contents {
                         worker.validate(record.binding, &leaf.unit, leaf.plan)?;
                     }
                 }
-                State::WorkerTerminal { leaf, .. } => {
+                State::Stopped { leaf, evidence } => {
+                    require(leaf.binding == record.binding, "stopped worker differs")?;
+                    evidence
+                        .worker
+                        .validate(record.binding, &leaf.unit, leaf.plan)?;
+                }
+                State::WorkerTerminal {
+                    leaf,
+                    evidence,
+                    child_pid,
+                    status,
+                    ..
+                } => {
                     require(leaf.binding == record.binding, "worker generation differs")?;
+                    if let Some(evidence) = evidence {
+                        evidence
+                            .worker
+                            .validate(record.binding, &leaf.unit, leaf.plan)?;
+                        require(
+                            evidence.captured.is_some_and(|(pid, code)| {
+                                pid == *child_pid
+                                    && matches!(
+                                        (code, *status),
+                                        (0, TerminalStatus::Succeeded)
+                                            | (1..=255, TerminalStatus::Failed)
+                                    )
+                            }),
+                            "terminal command differs from retired capture",
+                        )?;
+                    }
                 }
                 _ => {}
             }
@@ -543,6 +598,18 @@ impl Journal {
         })
     }
 
+    pub(super) fn admitting(
+        &mut self,
+        job: &str,
+        binding: JobBinding,
+        identity: Vec<u8>,
+    ) -> Result<()> {
+        self.transition(job, binding, |state| {
+            require(*state == State::Queued, "missing queued admission")?;
+            Ok(State::Admitting { identity })
+        })
+    }
+
     pub(super) fn plan_worker(
         &mut self,
         job: &str,
@@ -550,7 +617,10 @@ impl Journal {
         identity: Vec<u8>,
     ) -> Result<()> {
         self.transition(job, seal.binding, |state| {
-            require(*state == State::Queued, "generation already planned")?;
+            require(
+                matches!(state, State::Admitting { identity: original } if *original == identity),
+                "different admission or generation already planned",
+            )?;
             Ok(State::Starting {
                 unit: seal.unit.clone(),
                 plan: seal.plan,
@@ -599,6 +669,50 @@ impl Journal {
         Ok(self.bound_worker(job, binding)?.1)
     }
 
+    /// Persist the exact stop even if capture failed or a grant expired.
+    /// This records evidence only and never releases a reservation.
+    pub(super) fn mark_retired(
+        &mut self,
+        job: &str,
+        retired: &Retired,
+        capture: Option<&Captured>,
+    ) -> Result<()> {
+        let leaf = retired.identity();
+        self.transition(job, leaf.binding, |state| {
+            let State::Bound {
+                leaf: observed,
+                worker: Some(worker),
+            } = state
+            else {
+                return Err(invalid("missing worker at retirement"));
+            };
+            require(observed.as_ref() == leaf, "retired worker differs")?;
+            let captured = capture
+                .filter(|c| c.identity() == leaf)
+                .map(|c| (c.child_pid, c.exit_code));
+            Ok(State::Stopped {
+                leaf: observed.clone(),
+                evidence: Box::new(StopEvidence {
+                    worker: worker.as_ref().clone(),
+                    elapsed: retired.elapsed(),
+                    captured,
+                }),
+            })
+        })
+    }
+
+    pub(super) fn stopped_worker(&self, job: &str, retired: &Retired) -> Result<&StopEvidence> {
+        let observed = retired.identity();
+        match &self.record(job, observed.binding)?.state {
+            State::Stopped { leaf, evidence }
+                if leaf.as_ref() == observed && retired.elapsed() == evidence.elapsed =>
+            {
+                Ok(evidence)
+            }
+            _ => Err(invalid("missing exact retirement evidence")),
+        }
+    }
+
     /// Check the entire terminal replacement, including capacity, before
     /// retiring a ledger entry. The caller still holds our single-writer
     /// guard through release and publication.
@@ -612,9 +726,10 @@ impl Journal {
         envelope: Vec<u8>,
     ) -> Result<Publication> {
         let leaf = retired.identity();
+        let evidence = self.stopped_worker(job, retired)?;
         require(
-            self.worker(job, leaf.binding)? == leaf,
-            "retired worker differs",
+            evidence.captured.is_some(),
+            "missing completed command capture",
         )?;
         let mut next = self.contents.clone();
         let record = next
@@ -624,6 +739,7 @@ impl Journal {
             .ok_or_else(|| invalid("missing retired worker"))?;
         record.state = State::WorkerTerminal {
             leaf: Box::new(leaf.clone()),
+            evidence: Some(Box::new(evidence.clone())),
             products,
             child_pid,
             status,

@@ -1292,16 +1292,17 @@ impl Pool {
         })
     }
     pub fn try_start(&self, ticket: Ticket, available: &Available) -> Result<Option<Lease>> {
-        self.try_start_with(ticket, available, LOCK_WAIT)
+        self.try_start_with(ticket, available, LOCK_WAIT, || Ok(()))
     }
     pub fn try_start_now(&self, ticket: Ticket, available: &Available) -> Result<Option<Lease>> {
-        self.try_start_with(ticket, available, std::time::Duration::ZERO)
+        self.try_start_with(ticket, available, std::time::Duration::ZERO, || Ok(()))
     }
-    fn try_start_with(
+    pub(super) fn try_start_with(
         &self,
         ticket: Ticket,
         available: &Available,
         wait: std::time::Duration,
+        before_activation: impl FnOnce() -> Result<()>,
     ) -> Result<Option<Lease>> {
         let n = self.ticket(ticket)?;
         let granted = self.transaction_with(wait, |l| {
@@ -1318,6 +1319,9 @@ impl Pool {
             if !l.ready(n, available) {
                 return Ok(false);
             }
+            // Only a ready job needs the durable handoff marker. Commit
+            // it before an active row can become visible in the ledger.
+            before_activation()?;
             l.entries.get_mut(&n).unwrap().active = true;
             Ok(true)
         })?;

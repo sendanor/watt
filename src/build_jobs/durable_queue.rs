@@ -92,7 +92,11 @@ impl DurableQueue {
         ensure!(
             self.journal()?.records()?.iter().all(|record| matches!(
                 record.state,
-                journal::State::Terminal { .. } | journal::State::WorkerTerminal { .. }
+                journal::State::Terminal { .. }
+                    | journal::State::WorkerTerminal {
+                        evidence: Some(_),
+                        ..
+                    }
             )),
             "durable journal has unresolved work"
         );

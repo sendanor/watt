@@ -1083,3 +1083,36 @@ fn recovery_observation_requires_the_original_active_claim_and_never_releases() 
     assert!(pool.load()?.entries.is_empty());
     Ok(())
 }
+
+#[test]
+fn ready_handoff_records_before_activation_and_never_while_waiting() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let artifact = f.artifact("compiler");
+    let ticket = pool.submit(f.light("main", &artifact, &[0], 10, 10))?;
+    let mut full = free();
+    full.tasks = 0;
+    let wait = std::time::Duration::ZERO;
+    assert!(pool
+        .try_start_with(ticket, &full, wait, || panic!("busy handoff"))?
+        .is_none());
+    let before = pool.load()?.encode();
+    assert!(pool
+        .try_start_with(ticket, &free(), wait, || Err(invalid(
+            "journal unavailable"
+        )))
+        .is_err());
+    assert_eq!(pool.load()?.encode(), before);
+    let mut recorded = false;
+    let mut lease = pool
+        .try_start_with(ticket, &free(), wait, || {
+            assert_eq!(pool.load()?.encode(), before);
+            recorded = true;
+            Ok(())
+        })?
+        .unwrap();
+    assert!(recorded);
+    assert_ne!(pool.load()?.encode(), before);
+    lease.release()?;
+    Ok(())
+}

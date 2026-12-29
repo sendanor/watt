@@ -385,6 +385,17 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
         main_pid: 4,
     };
     assert!(journal.bind_worker("generation", &leaf).is_err());
+    assert!(journal.admitting("generation", ticket, vec![1]).is_err());
+    journal.admitting("generation", ticket, input.clone())?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert!(
+        matches!(&journal.record("generation",ticket)?.state,State::Admitting {identity} if identity == &input)
+    );
+    assert!(journal
+        .publish_terminal("generation", ticket, TerminalStatus::Cancelled, vec![1])
+        .is_err());
+    assert!(journal.bound_worker("generation", ticket).is_err());
     let plan = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
     assert!(journal.plan_worker("generation", &plan, vec![1]).is_err());
     journal.plan_worker("generation", &plan, input.clone())?;
@@ -422,7 +433,8 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
         worker.seal.plan[0] ^= 1;
     }
     assert!(journal.commit(changed).is_err());
-    let mut legacy = journal.contents.clone();
+    let original = journal.contents.clone();
+    let mut legacy = original.clone();
     if let State::Bound { worker, .. } = &mut legacy.records[0].state {
         *worker = None;
     }
@@ -431,6 +443,36 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
     assert!(journal.bind_worker("generation", &leaf).is_err());
     assert!(journal
         .publish_terminal("generation", ticket, TerminalStatus::Succeeded, vec![1])
+        .is_err());
+    journal.commit(original)?;
+    let elapsed = std::time::Duration::from_millis(30);
+    let mut sibling = leaf.clone();
+    sibling.invocation = "b".repeat(32);
+    let wrong = Retired::fixture(sibling, elapsed);
+    assert!(journal.mark_retired("generation", &wrong, None).is_err());
+    let retired = Retired::fixture(leaf.clone(), elapsed);
+    journal.mark_retired("generation", &retired, None)?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert!(journal.bound_worker("generation", ticket).is_err());
+    assert!(journal.mark_retired("generation", &retired, None).is_err());
+    let stopped = journal.stopped_worker("generation", &retired)?;
+    assert_eq!(stopped.worker.seal, plan);
+    assert_eq!(stopped.worker.identity, input);
+    assert_eq!(stopped.elapsed, elapsed);
+    assert_eq!(stopped.captured, None);
+    assert!(journal
+        .prepare_retired(
+            "generation",
+            &retired,
+            (1, 2, 3),
+            5,
+            TerminalStatus::Succeeded,
+            vec![1]
+        )
+        .is_err());
+    assert!(journal
+        .publish_terminal("generation", ticket, TerminalStatus::Cancelled, vec![1])
         .is_err());
     Ok(())
 }
@@ -590,6 +632,14 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         job: "saved".into(),
         binding: ticket,
         state: State::WorkerTerminal {
+            evidence: Some(Box::new(StopEvidence {
+                worker: WorkerPlan {
+                    seal: PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]),
+                    identity: serde_json::to_vec(&receipt.identity)?,
+                },
+                elapsed: Duration::from_millis(10),
+                captured: Some((5, 0)),
+            })),
             leaf: Box::new(leaf),
             products: (dev, ino, mount),
             child_pid: 5,

@@ -454,6 +454,7 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
     {
         let State::WorkerTerminal {
             leaf,
+            evidence: Some(evidence),
             status,
             child_pid,
             ..
@@ -463,6 +464,19 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
         };
         assert_eq!(*status, expected);
         assert_eq!(leaf.binding, record.binding);
+        assert_eq!(evidence.worker.seal.binding, record.binding);
+        assert_eq!(Some(evidence.worker.seal.plan), leaf.plan);
+        assert_eq!(
+            evidence.captured,
+            Some((
+                *child_pid,
+                if expected == TerminalStatus::Succeeded {
+                    0
+                } else {
+                    2
+                }
+            ))
+        );
         assert!(leaf.cgroup.is_absolute());
         assert!(leaf.plan.is_some());
         assert_ne!(*child_pid, leaf.main_pid);

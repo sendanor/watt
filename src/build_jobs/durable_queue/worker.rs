@@ -82,6 +82,7 @@ pub(super) fn restore(
 ) -> Result<Job> {
     let journal::State::WorkerTerminal {
         leaf,
+        evidence: Some(evidence),
         products: directory,
         child_pid,
         status,
@@ -104,7 +105,11 @@ pub(super) fn restore(
         .collect::<Result<Vec<_>>>()?;
     let (expected, encoded) = envelope(&receipt, &manifest, leaf, *child_pid)?;
     ensure!(
-        leaf.binding == record.binding && expected == *status && encoded == *bytes,
+        leaf.binding == record.binding
+            && expected == *status
+            && encoded == *bytes
+            && serde_json::to_vec(&receipt.identity)? == evidence.worker.identity
+            && evidence.captured == receipt.exit_code.map(|code| (*child_pid, code)),
         "supervised terminal envelope differs"
     );
     let root = product_root(policy, &record.job)?;
@@ -257,7 +262,7 @@ impl Project {
     /// journal unresolved and the ticket charged pending reconciliation.
     pub fn retire_bound_build(
         &self,
-        journal: &journal::Journal,
+        journal: &mut journal::Journal,
         job: &str,
         expected: JobBinding,
         owner: &mut SupervisedBuild<'_>,
@@ -345,6 +350,7 @@ impl Project {
             },
         )?;
         ensure!(retirement.identity() == leaf, "different retired worker");
+        journal.mark_retired(job, &retirement, None)?;
         Ok(retirement)
     }
 
@@ -401,9 +407,19 @@ impl Project {
             .reservations
             .get_mut(id)
             .context("missing pending lease")?;
-        match reservation.start_now(available) {
+        let submitted = serde_json::to_vec(&identity)?;
+        let mut recording = false;
+        match reservation.start_recorded(available, || {
+            let mut journal = queue.journal().map_err(io::Error::other)?;
+            recording = true;
+            let result = journal.admitting(id, binding, submitted);
+            if result.as_ref().is_err_and(journal::rejected_before_write) {
+                recording = false;
+            }
+            result
+        }) {
             Ok(false) => return Ok(false),
-            Err(e) if !admission::may_be_published(&e) => return Err(e.into()),
+            Err(e) if !recording && !admission::may_be_published(&e) => return Err(e.into()),
             Err(e) => {
                 reservation.before_spawn();
                 self.pending = None;
@@ -468,12 +484,18 @@ impl Project {
         // Even a failed command exchange needs retirement of the exact
         // previously identified leaf. A missing capture is never success.
         let retired = supervisor.retire(&active, &recorded)?;
+        // Record a positive stop even if the capture failed or a late
+        // cancellation prevents publication. Never turn it into a release.
+        queue
+            .journal()?
+            .mark_retired(id, &retired, captured.as_ref().ok())?;
         let captured = captured?;
         ensure!(
             retired.identity() == captured.identity(),
             "wrong build producer"
         );
-        approval.verify_leaf(retired.identity())?;
+        queue.journal()?.stopped_worker(id, &retired)?;
+        approval.check()?;
         let receipt = Receipt {
             identity: identity.clone(),
             status: if captured.exit_code == 0 {
@@ -513,7 +535,8 @@ impl Project {
             root_identity(&root)? == directory,
             "retained product root changed"
         );
-        approval.verify_leaf(retired.identity())?;
+        queue.journal()?.stopped_worker(id, &retired)?;
+        approval.check()?;
         let mut journal = queue.journal()?;
         let publication = journal.prepare_retired(
             id,

@@ -1043,9 +1043,14 @@ and profile roots. The broker flushes each job's products to a fresh private
 `receipt-JOB` directory there. Both scratch and profiles can then pass the
 ordinary empty-directory check at shutdown and on restart. A queue-only
 journal keeps its existing binding and cannot authorize supervised builds.
-The existing journal format
-adds unresolved `Starting` and `Bound` states and a distinct
-`WorkerTerminal` state. It records the product directory identity, child
+The broker records `Admitting` under the ledger lock before activating
+the reservation. A crash during preparation leaves the original submission
+and ticket available for reconciliation. `Starting` records the prepared
+seal before the manager starts. `Bound` adds the observed live generation.
+After a verified stop, `Stopped` preserves both records and the retirement
+evidence even when capture fails or a late cancellation prevents publication.
+All four states block queue activation on restart. A complete
+`WorkerTerminal` record also includes the product directory identity, child
 PID, generation proof, receipt and exact manifest. The writer validates the
 prospective record and metadata capacity. It locks and verifies the exact
 active claim, checks authority again after staging and immediately before
@@ -1065,7 +1070,8 @@ and independently approved recovery grant. The controller checks the
 original prepared seal, canonical identity, current source, exact active
 ledger claim, storage and live manager generation before stopping the
 still-live gate. Earlier records without the seal, a planned name alone,
-a missing gate or a different reservation remain unresolved. Stop does not
+a missing gate or a different reservation remain unresolved. A verified
+recovery stop records `Stopped` without a command receipt. It does not
 publish a result, replay work, issue a new lease or remove a ledger entry.
 Keep all private evidence for explicit owner reconciliation. There is no
 client command for this operation.
