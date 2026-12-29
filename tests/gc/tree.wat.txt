@@ -1,0 +1,33 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; A node may own an array of nullable nodes. Only its value can change.
+  (rec
+    (type $Node (struct (field $value (mut i32)) (field $children (ref null $Children))))
+    (type $Children (array (ref null $Node))))
+
+  ;; Only scalars cross the host boundary.
+  (func $read (param $item anyref) (result i32)
+    (struct.get $Node $value (ref.cast (ref $Node) (local.get $item))))
+
+  ;; The array holds the same leaf after the scalar field is updated.
+  (func (export "visit") (param $index i32) (result i32)
+    (local $leaf (ref null $Node))
+    (local $root (ref null $Node))
+    (local.set $leaf (struct.new $Node (i32.const 41) (ref.null $Children)))
+    (local.set $root
+      (struct.new $Node (i32.const 0)
+        (array.new_fixed $Children 2 (local.get $leaf) (ref.null $Node))))
+    (struct.set $Node $value (local.get $leaf)
+      (i32.add (call $read (local.get $leaf)) (i32.const 1)))
+    (call $read
+      (array.get $Children (struct.get $Node $children (local.get $root)) (local.get $index))))
+
+  (func (export "nullable") (result i32)
+    (ref.is_null (ref.cast (ref null $Node) (ref.null any))))
+  (func (export "wrong_type") (result i32)
+    (call $read (ref.i31 (i32.const 42))))
+  (func (export "signed") (param $n i32) (result i32)
+    (i31.get_s (ref.i31 (local.get $n))))
+  (func (export "unsigned") (param $n i32) (result i32)
+    (i31.get_u (ref.i31 (local.get $n)))))
