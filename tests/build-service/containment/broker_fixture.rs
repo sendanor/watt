@@ -224,6 +224,7 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
                 "restart" => restart(true),
                 "producer" => produce_approved(true),
                 "gate" => exercise_gate(),
+                "dispatch" => dispatch_controller(),
                 "withdraw" | "abandon" | "recover" => {
                     service_cases::authorize()?;
                     exercise_role(None, Some(&role))
@@ -233,6 +234,35 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn dispatch_controller() -> Result<()> {
+    let parent = env::var("WATT_BROKER_PARENT")?;
+    ensure!(
+        env::var("WATT_BROKER_DISPATCH")? == "operator-sealed-cli"
+            && parent.parse::<u32>()? > 1
+            && fs::read_to_string("/proc/self/status")?
+                .lines()
+                .any(|row| row
+                    .strip_prefix("PPid:")
+                    .is_some_and(|p| p.trim() == parent)),
+        "dispatch requires approval from the exact parent proof process"
+    );
+    let path = PathBuf::from(env::var("WATT_BROKER_CONFIG")?);
+    ensure!(path.is_absolute(), "expected absolute dispatch config");
+    let worker = tool("WATT_BUILD_CLI")?;
+    let gate = tool("WATT_GATE")?;
+    ensure!(
+        worker.path() == gate.path()
+            && worker.digest() == gate.digest()
+            && env::var("WATT_BUILD_CLI_SHA256")? == env::var("WATT_GATE_SHA256")?
+            && config(&path)?.compiler_sha256 == env::var("WATT_BUILD_CLI_SHA256")?,
+        "dispatch requires the same reviewed gate and compiler"
+    );
+    std::println!("\nWATT_DISPATCH_START {}", std::process::id());
+    activation::serve_dispatch(&path, &worker)?;
+    std::println!("\nWATT_DISPATCH_STOP {}", std::process::id());
+    Ok(())
 }
 
 // A stopped transient gate cannot flush counters at normal exit. Exercise

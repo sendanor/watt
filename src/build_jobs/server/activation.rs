@@ -403,17 +403,67 @@ fn pause() {
 
 pub(super) fn serve(path: &Path) -> Result<()> {
     let (authority, config) = Authority::open(path)?;
+    let (settings, limits, pipe) = startup(&config)?;
+    let compiler = std::env::current_exe()?;
+    let worker = open_worker(path, &config, settings, &compiler)?;
+    let project = config.project(compiler)?;
+    run_controller(authority, &config, settings, limits, pipe, worker, project)
+}
+
+// Only the operator test runs an instrumented controller with a separate
+// sealed compiler. Production must keep both executable checks in Config::project.
+#[cfg(test)]
+pub(super) fn serve_dispatch(path: &Path, reviewed: &manager::Tool) -> Result<()> {
+    let (authority, config) = Authority::open(path)?;
+    let (settings, limits, pipe) = startup(&config)?;
+    ensure!(
+        hash(&config.compiler_sha256)? == reviewed.digest(),
+        "dispatch compiler differs from reviewed CLI"
+    );
+    let compiler = reviewed.path();
+    let pinned =
+        crate::build_jobs::admission::sealed_input(compiler, &config.compiler_sha256, true)?;
+    ensure!(
+        id(&pinned.metadata()?) != id(&fs::metadata("/proc/self/exe")?),
+        "dispatch requires a separate compiler"
+    );
+    let worker = open_worker(path, &config, settings, compiler)?;
+    let project = Project::open_reserved(
+        config.project.clone(),
+        config.source.clone(),
+        config.scratch.clone(),
+        config.output.clone(),
+        config.limits()?,
+        compiler.to_owned(),
+        &config.compiler_sha256,
+    )?;
+    ensure!(
+        id(&pin_path(&project.compiler)?.metadata()?) == id(&pinned.metadata()?),
+        "dispatch compiler changed during startup"
+    );
+    run_controller(authority, &config, settings, limits, pipe, worker, project)
+}
+
+fn startup(config: &Config) -> Result<(&Settings, manager::Limits, File)> {
     let settings = config.durable.as_ref().context("missing durable grant")?;
-    let limits = settings.limits(&config)?;
+    let limits = settings.limits(config)?;
     config.settings().check()?;
     let mut pipe = supervisor(io::stdin())?;
     ensure!(
         connected(&mut pipe)?,
         "build supervisor disconnected at startup"
     );
-    let compiler = std::env::current_exe()?;
-    config.paths(path, &compiler)?;
-    settings.separate(&config, path, &compiler)?;
+    Ok((settings, limits, pipe))
+}
+
+fn open_worker(
+    path: &Path,
+    config: &Config,
+    settings: &Settings,
+    compiler: &Path,
+) -> Result<manager::Tool> {
+    config.paths(path, compiler)?;
+    settings.separate(config, path, compiler)?;
     // A generation inherits this exact affinity. Decline an impossible
     // service before a client can leave a ticket in its journal.
     let affinity = rustix::thread::sched_getaffinity(None)?;
@@ -426,10 +476,23 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         "service affinity differs from the supervised reservation"
     );
     if config.grants.build {
-        crate::build_jobs::admission::sealed_input(&compiler, &config.compiler_sha256, true)?;
+        crate::build_jobs::admission::sealed_input(compiler, &config.compiler_sha256, true)?;
     }
-    let worker = manager::Tool::open(&compiler, hash(&config.compiler_sha256)?)?;
-    let mut project = config.project(compiler)?;
+    Ok(manager::Tool::open(
+        compiler,
+        hash(&config.compiler_sha256)?,
+    )?)
+}
+
+fn run_controller(
+    authority: Authority<'_>,
+    config: &Config,
+    settings: &Settings,
+    limits: manager::Limits,
+    mut pipe: File,
+    worker: manager::Tool,
+    mut project: Project,
+) -> Result<()> {
     let (policy, budget) = config.admission.policy(&config.profiles)?;
     let host = &config.admission.host;
     let unit = host
@@ -445,7 +508,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         &config.profiles,
         &budget,
     )?;
-    if dispatch_capacity(&config, &budget)?.is_some() {
+    if dispatch_capacity(config, &budget)?.is_some() {
         unit.verify(&pin_path(&config.scratch)?, &pin_path(&config.profiles)?)?;
     }
     let policy = policy.service_unit(unit)?.enforce()?;
@@ -472,10 +535,10 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let policy = settings.products_policy(policy)?;
     settings.attach(&mut project, &policy)?;
     let mut broker = Broker::new(1, 1)?;
-    let session = session(&mut broker, &config, project)?;
+    let session = session(&mut broker, config, project)?;
     let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
     let controller = Controller {
-        config: &config,
+        config,
         authority,
         policy,
         budget,
