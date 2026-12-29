@@ -105,6 +105,7 @@ async function post(
   user = "alice",
   endpoint = "/api/studio",
   headers = {},
+  localIdentity,
 ) {
   const origin = "https://studio.test";
   const req = new Request(origin + endpoint, {
@@ -119,7 +120,7 @@ async function post(
     },
     body: JSON.stringify(data),
   });
-  const response = await serve(req, env, modules);
+  const response = await serve(req, env, modules, localIdentity);
   if (response.status === 202) return null;
   assert.equal(response.headers.get("cache-control"), "private, no-store");
   return response.json();
@@ -204,6 +205,54 @@ test("require identity and same origin, keep MCP away from secrets and disk dele
     ).error,
     "Request too large.",
   );
+});
+
+test("local MCP check uses Studio validation and keeps Sites tools unchanged", async () => {
+  const owner = "local-mcp-check";
+  const studio = (data) => post(data, owner, "/api/studio", {}, { owner });
+  const path = "main.watt";
+  const valid = '(module (func (export "main") (result i32) unreachable))';
+  const invalidPath = "broken.watt";
+  const invalid = "(module (func (result i32) i64.const 1))";
+  assert.equal((await studio({ action: "write_source", path, source: valid, revision: 0 })).revision, 1);
+  assert.equal((await studio({ action: "write_source", path: invalidPath, source: invalid, revision: 1 })).revision, 2);
+  const grant = await studio({ action: "connect", label: "Check fixture", writable: false });
+  // External MCP uses the bearer owner, without a browser session.
+  const call = (method, params) => post(
+    { jsonrpc: "2.0", id: 1, method, params }, owner, "/api/mcp",
+    { Authorization: "Bearer " + grant.token }, { owner: null },
+  );
+  const callCheck = (args) => call("tools/call", { name: "check", arguments: args });
+  const tools = (await call("tools/list")).result.tools;
+  const check = tools.find((entry) => entry.name === "check");
+  assert.deepEqual(check.inputSchema.required, ["path"]);
+  assert.deepEqual(check.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+  assert(!tools.some((entry) => entry.name === "write_source"));
+  assert.equal((await callCheck({})).error.code, -32602);
+  assert.equal((await callCheck({ path, revision: 1 })).error.code, -32602);
+
+  const before = storedDisk(owner);
+  const checked = (await callCheck({ path })).result;
+  assert.equal(checked.isError, false);
+  assert.deepEqual(checked.structuredContent, await studio({ action: "check", path, revision: 2 }));
+  assert.match(checked.structuredContent.output, /^OK · \d+ bytes$/);
+  assert.deepEqual(Object.keys(checked.structuredContent).sort(), ["output", "passed"]);
+  const failed = (await callCheck({ path: invalidPath })).result;
+  assert.equal(failed.isError, true);
+  assert.equal(failed.content[0].text, (await studio({ action: "check", path: invalidPath, revision: 2 })).error);
+  assert.equal((await callCheck({ path: "../outside.watt" })).result.isError, true);
+  assert.deepEqual(storedDisk(owner), before);
+  assert.equal((await studio({ action: "workspace" })).revision, 2);
+
+  const bucket = "compute:day:user:" + await digest("limits:" + owner);
+  assert.equal(db.prepare("SELECT used FROM limits WHERE bucket=?").get(bucket).used, 5);
+  assert(!(await rpc("tools/list", {}, owner)).result.tools.some((entry) => entry.name === "check"));
+  assert.equal((await rpc("tools/call", { name: "check", arguments: { path } }, owner)).error.code, -32602);
+  const siteBearer = await post({ jsonrpc: "2.0", id: 1, method: "tools/list" }, owner, "/api/mcp",
+    { Authorization: "Bearer " + grant.token });
+  assert(!siteBearer.result.tools.some((entry) => entry.name === "check"));
+  assert.equal((await studio({ action: "disconnect", id: grant.id })).connected, false);
+  assert.equal((await callCheck({ path })).error, "Missing or expired MCP token.");
 });
 
 test("MCP and editor share one revisioned disk per user", async () => {

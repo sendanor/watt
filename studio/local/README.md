@@ -139,8 +139,23 @@ saved workspace intact.
 Use the existing Settings to issue and revoke explicit read-only or
 writable MCP tokens for a local client at `/api/mcp`. Those separate
 bearer grants expire after 24 hours and remain independent of browser
-sessions. OAuth discovery/callbacks for external cloud clients and public
-exposure are not included. Do not forward the local port to the Internet.
+sessions. The local server has no OAuth discovery or callbacks for cloud
+clients. Do not forward the local port to the Internet.
+
+### Check saved source from a local MCP client
+
+Use a read-only token and call the `check` tool with a saved `.watt` or
+`.wat` path relative to `/home`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check","arguments":{"path":"main.watt"}}}
+```
+
+A successful call returns `passed: true` and an `OK` message with the
+compiled module size. On failure, read the diagnostic from the tool result.
+The check does not run the program, save an artifact or change the disk
+revision. It uses the same compute budget as `build`, `run` and `test`.
+This tool is available through the local server.
 
 Provider requests remain available only under their existing explicit
 user confirmation and saved-key policy. Normal workspace, sign-in and

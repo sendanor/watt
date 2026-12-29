@@ -16,6 +16,21 @@ const revision = {
   minimum: 0,
   description: "Current disk revision from list_files or read_source",
 };
+const toolSchema = ([name, description, properties]) => ({
+  name,
+  description,
+  inputSchema: {
+    type: "object",
+    properties,
+    required: Object.keys(properties).filter((k) => !["call", "compiler", "suite", "coverage", "symbol", "select"].includes(k)),
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: !properties.revision,
+    destructiveHint: name === "write_source" || name === "rmdir",
+    openWorldHint: false,
+  },
+});
 const tools = [
   ["list_files", "List files, directories and the current revision of your WATT Studio disk.", {}],
   ["read_source", "Read one WATT source file and the disk revision.", { path }],
@@ -51,21 +66,17 @@ const tools = [
   ],
   ["mkdir", "Create a directory under an existing directory.", { path: folder, revision }],
   ["rmdir", "Remove an empty directory.", { path: folder, revision }],
-].map(([name, description, properties]) => ({
-  name,
-  description,
-  inputSchema: {
-    type: "object",
-    properties,
-    required: Object.keys(properties).filter((k) => !["call", "compiler", "suite", "coverage", "symbol", "select"].includes(k)),
-    additionalProperties: false,
-  },
-  annotations: {
-    readOnlyHint: !properties.revision,
-    destructiveHint: name === "write_source" || name === "rmdir",
-    openWorldHint: false,
-  },
-}));
+].map(toolSchema);
+
+// Only the trusted local ingress exposes this existing read-only operation.
+const localTools = [
+  ...tools,
+  toolSchema([
+    "check",
+    "Validate and compile saved source without running it or saving an artifact.",
+    { path, compiler },
+  ]),
+];
 
 function json(body, status = 200) {
   return Response.json(body, {
@@ -78,7 +89,7 @@ const message = (e) =>
 
 const capped = () => json({ error: "Request limit reached. Try again later." }, 429);
 const compute = (name) => ["build", "check", "run", "test", "repl", "review", "query"].includes(name);
-async function mcp(body, env, owner, modules, writable) {
+async function mcp(body, env, owner, modules, writable, availableTools) {
   const { id, method, params } = body;
   const respond = (result) => json({ jsonrpc: "2.0", id, result });
   const fail = (code, message) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
@@ -94,10 +105,10 @@ async function mcp(body, env, owner, modules, writable) {
   if (method === "server/discover")
     return respond({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} } });
   if (method === "tools/list")
-    return respond({ tools: writable ? tools : tools.filter((t) => t.annotations.readOnlyHint) });
+    return respond({ tools: writable ? availableTools : availableTools.filter((t) => t.annotations.readOnlyHint) });
   if (method !== "tools/call") return fail(-32601, "Unknown method");
   if (!owner) return fail(-32001, "Sign in to WATT Studio");
-  const tool = tools.find((t) => t.name === params?.name);
+  const tool = availableTools.find((t) => t.name === params?.name);
   const args = params?.arguments ?? {};
   if (tool && !writable && !tool.annotations.readOnlyHint) return fail(-32003, "Read-only connection");
   if (
@@ -310,6 +321,7 @@ export async function serve(request, env, modules, localIdentity) {
         external ? connection.owner : owner,
         modules,
         !external || connection.writable === 1,
+        localIdentity === undefined ? tools : localTools,
       );
     if (
       !["forget", "disconnect", "erase"].includes(body.action) &&
