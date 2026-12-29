@@ -250,6 +250,14 @@ function guestBindings(stage, build) {
       return bytes
     }
   }
+  // This was rejected by the former single-memory profile. Check the
+  // first memory and the import minimum against the actual JS linker.
+  const declared = compile('(module (import "state" "m" (memory 1)) (memory 1))')
+  const module = new WebAssembly.Module(declared)
+  assert.deepEqual(WebAssembly.Module.imports(module), [{ module: "state", name: "m", kind: "memory" }])
+  const state = { m: new WebAssembly.Memory({ initial: 1 }) }
+  new WebAssembly.Instance(module, { state })
+  assert.throws(() => new WebAssembly.Instance(module, { state: { m: new WebAssembly.Memory({initial: 0}) } }), WebAssembly.LinkError)
   const named = compile(String.raw`(module
     (memory $first (data "\11"))
     (table $last 1 funcref)
