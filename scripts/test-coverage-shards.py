@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import select
 import signal
@@ -13,6 +14,7 @@ import time
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 RUNNER = Path(__file__).with_name("coverage-shards.py").resolve()
 NAMES = ["alpha", "beta", "delta", "gamma"]
@@ -42,6 +44,34 @@ if "--list" in args:
     sys.exit(0)
 selected = [name for name in names if name in args] if "--exact" in args else names
 (scratch / "own").write_text(",".join(selected))
+if mode in ("overlap", "peer-fail"):
+    root = scratch.parent
+    kind = Path(sys.argv[0]).name.rsplit("-", 1)[0]
+    group = profile.name.rsplit("-", 2)[0]
+    def wait_for(marker):
+        deadline = time.monotonic() + 4
+        while not (root / marker).is_file():
+            assert time.monotonic() < deadline, "other target did not progress"
+            time.sleep(0.01)
+    assert scratch.name.startswith(group + "-")
+    with (root / "events").open("a") as out:
+        out.write("start " + group + "\n")
+    if group == "group-environment-0":
+        (root / "started").touch()
+        wait_for("second-peer")
+        lines = (root / "runner.log").read_text().splitlines()
+        assert any(line.startswith("Coverage dispatch: watt/0 ") and "verified_ns=" in line
+                   and line.endswith("count=4 cases=alpha,beta,delta,gamma") for line in lines)
+    elif kind == "watt":
+        wait_for("started")
+        if mode == "peer-fail":
+            sys.exit(7)
+        (root / "first-peer").touch()
+    elif group == "group-cli-0":
+        wait_for("first-peer")
+        (root / "second-peer").touch()
+    with (root / "events").open("a") as out:
+        out.write("end " + group + "\n")
 if mode == "hold":
     (scratch.parent / "held-child").write_text(str(os.getpid()))
     time.sleep(30)
@@ -177,6 +207,7 @@ class ShardTests(unittest.TestCase):
         result = self.run_case("producer-schema", slots=1)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("leader module schema differs", result.stdout)
+        self.assertNotIn("verified_ns=", result.stdout)
         self.assertFalse((self.work / "receipt-environment.json").exists())
 
     def test_same_module_child_may_accompany_the_leader(self):
@@ -193,17 +224,112 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(list(self.work.glob("*.profraw"))), 3)
 
-    def test_complete_target_receipts(self):
-        (self.work / "reviewed-inventory.json").unlink()
-        self.assertEqual(self.run_case(action="--prepare").returncode, 0)
-        self.assertEqual(self.run_case(action="--verify").returncode, 2)
+    def register_all(self, mode, tamper=False):
         for kind in TARGETS:
             binary = self.binary.with_name(kind + "-fake")
             if binary != self.binary:
                 binary.write_bytes(self.binary.read_bytes())
                 binary.chmod(0o700)
-            result = self.run_case(binary=binary)
+            command, env = self.command(mode, binary=binary)
+            command.insert(-2, "--register")
+            log = self.work / "runner.log"
+            with log.open("w") as out:
+                result = subprocess.run(command, env=env, pass_fds=(9,), stdout=out, stderr=subprocess.PIPE,
+                                        text=True, timeout=12)
+            result.stdout = log.read_text()
+            if kind == TARGETS[-1]:
+                return result
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(list(self.work.glob("*.profraw")))
+            self.assertFalse(list(self.work.glob("receipt-*.json")))
+            if tamper and kind == TARGETS[0]:
+                binary.write_bytes(binary.read_bytes() + b"\n")
+
+    def check_interrupted_registration(self, lose_parent):
+        _, env = self.command(slots=1)
+        register = runpy.run_path(str(RUNNER))["test_target"]
+        scope = register.__globals__
+        write = scope["write_json"]
+
+        def interrupted(path, value):
+            write(path, value)
+            if lose_parent:
+                scope["PARENT"] = -1
+            else:
+                scope["stop"](signal.SIGTERM, None)
+
+        args = [str(RUNNER), "--register", str(self.binary), "--show-output"]
+        with patch.dict(os.environ, env), patch.object(sys, "argv", args), patch.dict(scope, write_json=interrupted):
+            with self.assertRaisesRegex(ValueError, "cancelled during Cargo registration"):
+                register(self.work)
+        self.assertFalse(list(self.work.glob("receipt-*.json")))
+        self.assertFalse(list(self.work.glob("registered-*.json")))
+        self.assertFalse(list(self.work.glob("inventory-*")))
+
+    def test_registration_cannot_acknowledge_interruption(self):
+        self.check_interrupted_registration(False)
+
+    def test_registration_cannot_acknowledge_parent_loss(self):
+        self.check_interrupted_registration(True)
+
+    def test_interrupt_after_link_removes_only_the_new_claim(self):
+        scope = runpy.run_path(str(RUNNER))
+        registered = self.work / "registered-watt.json"
+        registered.write_text("prior")
+        link = os.link
+
+        def interrupted(source, dest):
+            link(source, dest)
+            if dest.name == "registered-ai.json":
+                scope["stop"](signal.SIGHUP, None)
+
+        with patch.object(os, "link", interrupted):
+            with self.assertRaisesRegex(ValueError, "cancelled during Cargo registration"):
+                scope["register_target"](self.work, "ai", {"ai": NAMES, "watt": NAMES}, {})
+        self.assertEqual(registered.read_text(), "prior")
+        self.assertFalse((self.work / "registered-ai.json").exists())
+        self.assertFalse((self.work / "inventory-ai").exists())
+
+    def test_registration_rechecks_the_original_object(self):
+        result = self.register_all("ok", tamper=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("registered coverage executable changed", result.stderr)
+        self.assertFalse(list(self.work.glob("receipt-*.json")))
+
+    def test_peer_failure_cancels_running_and_queued_targets(self):
+        result = self.register_all("peer-fail")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("leader=", result.stdout)
+        self.assertIn("status=7", result.stdout)
+        self.assertIn("status=124", result.stdout)
+        self.assertEqual(set((self.work / "events").read_text().splitlines()),
+                         {"start group-environment-0", "start group-watt-0"})
+        self.assertFalse(list(self.work.glob("receipt-*.json")))
+
+    def test_complete_target_receipts(self):
+        (self.work / "reviewed-inventory.json").unlink()
+        self.assertEqual(self.run_case(action="--prepare").returncode, 0)
+        self.assertEqual(self.run_case(action="--verify").returncode, 2)
+        result = self.register_all("overlap")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = (self.work / "events").read_text().splitlines()
+        active = set()
+        for event in events:
+            action, group = event.split()
+            if action == "start":
+                self.assertNotIn(group, active)
+                active.add(group)
+                self.assertLessEqual(len(active), 2)
+            else:
+                active.remove(group)
+        self.assertFalse(active)
+        self.assertEqual(len(events), 28)
+        self.assertEqual(result.stdout.count("verified_ns="), 14)
+        self.assertLess(events.index("end group-watt-0"), events.index("start group-cli-0"))
+        self.assertLess(events.index("start group-cli-0"), events.index("end group-environment-0"))
+        self.assertEqual(len(list(self.work.glob("group-*/own"))), 14)
+        self.assertEqual((self.work / "unit-object").read_text(),
+                         str(self.binary.with_name("watt-fake")) + "\n")
         # A genuine build profile is excluded; a measured raw file altered
         # after group acceptance must fail even with unchanged path/length.
         (self.work / "build-profiles" / self.raw.name).write_bytes(self.raw.read_bytes())

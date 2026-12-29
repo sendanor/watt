@@ -752,9 +752,16 @@ lease and observed CPU/RAM/disk headroom, select `WATT_COVERAGE_SHARDS=N`
 (up to the assigned CPU affinity) and `CARGO_BUILD_JOBS=M` (same bound).
 Retain `RUST_TEST_THREADS=1` and `RAYON_NUM_THREADS=1`. Cargo builds once,
 selects the unfiltered native suite and provides its normal runtime environment.
-Only `ai`, `cli`, `environment`, `measure`, `qa_regressions`, and
-`source_tools` use deterministic disjoint groups of exact names, preserving per-process immutable setup reuse; all other targets run
-once as before. Python 3.11+ and Linux flock support are required.
+Each Cargo callback registers its executable and digest. The final callback
+checks the reviewed target set and runs all groups in one pool of up to
+`N` workers. Workers take the next group as they finish, even if a different
+target is still running. Only `ai`, `cli`, `environment`, `measure`, `qa_regressions`,
+and `source_tools` split sorted case names round-robin across up to `N` groups.
+Other targets run once each. Every group has its own scratch directory and
+raw profile prefix. Progress lines report exact names and monotonic dispatch,
+return and verification times after case and producer checks. The complete
+run still requires final verification. Python 3.11+ and Linux flock support
+are required.
 
 Require `WATT_COVERAGE_EVIDENCE_DIR`, an independently reviewed JSON inventory
 at absolute `WATT_COVERAGE_INVENTORY`, and its independently fixed SHA-256

@@ -159,7 +159,7 @@ coverage_tests() {
             # Build-script instrumentation is not suite execution. Keep its
             # raw records in a separate retained directory, never in the merge.
             mkdir -m 700 "$work/build-profiles" || return 2
-            env "$runner=$PWD/scripts/coverage-shards.py" \
+            env "$runner=$PWD/scripts/coverage-shards.py --register" \
                 LLVM_PROFILE_FILE="$work/build-profiles/%m-%p.profraw" \
                 cargo test --locked -- --show-output ;;
     esac

@@ -20,6 +20,7 @@ import time
 SHARDED = {"ai", "cli", "environment", "measure", "qa_regressions", "source_tools"}
 EXACT = runpy.run_path(str(Path(__file__).with_name("run-environment-exact.py")))
 STOP = threading.Event()
+PROGRESS = threading.Lock()
 LOCK = 9
 PARENT = os.getppid()
 
@@ -343,22 +344,93 @@ def verify(work):
           f"{sum(map(len, targets.values()))} cases, {len(profiles)} profiles")
 
 
+def register_target(work, kind, targets, registration):
+    # Stage both markers privately. Link complete files exclusively and
+    # roll back only our own links if this callback is interrupted.
+    require(not STOP.is_set() and os.getppid() == PARENT, "cancelled before Cargo registration")
+    with tempfile.TemporaryDirectory(dir=work) as temporary:
+        claim = Path(temporary) / f"inventory-{kind}"
+        claim.write_text("\n".join(targets[kind]) + "\n")
+        markers = [claim]
+        if registration is not None:
+            record = Path(temporary) / f"registered-{kind}.json"
+            write_json(record, registration)
+            markers.append(record)
+        linked = []
+        try:
+            for marker in markers:
+                require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
+                os.link(marker, work / marker.name)
+                linked.append(marker)
+            paths = {p.stem.removeprefix("registered-"): p for p in work.glob("registered-*.json")}
+            require(paths.keys() <= targets.keys(), "unexpected Cargo registration")
+            if registration is not None and paths.keys() != targets.keys():
+                print(f"Registered coverage target: {kind}", flush=True)
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
+            return paths
+        except BaseException:
+            for marker in reversed(linked):
+                published = work / marker.name
+                if os.path.samestat(marker.stat(), published.lstat()):
+                    published.unlink()
+            raise
+
+
 def test_target(work):
-    require(len(sys.argv) == 3 and sys.argv[2] == "--show-output", "unexpected Cargo test arguments")
+    collect = sys.argv[1:2] == ["--register"]
+    args = sys.argv[2:] if collect else sys.argv[1:]
+    require(len(args) == 2 and args[1] == "--show-output", "unexpected Cargo test arguments")
     slots = workers()
     require(os.environ["LLVM_PROFILE_FILE"] == str(work / "build-profiles" / "%m-%p.profraw"),
             "unexpected Cargo build profile destination")
-    binary = Path(sys.argv[1]).resolve(strict=True)
+    binary = Path(args[0]).resolve(strict=True)
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     require(binary.parent == target / "debug" / "deps" and binary.is_file(), "unexpected Cargo test executable")
     kind = binary.name.rsplit("-", 1)[0]
-    names = inventory((work / "reviewed-inventory.json").read_bytes())[kind]
-    # Exclusive claim before even listing the executable.
-    with (work / f"inventory-{kind}").open("x") as claim:
-        claim.write("\n".join(names) + "\n")
-    identity = digest(binary)
+    targets = inventory((work / "reviewed-inventory.json").read_bytes())
+    require(kind in targets, "unexpected Cargo target")
     cli = target / "debug" / "watt"
     cli_identity = digest(cli)
+    # Cargo calls its runner serially. Pin each selected object, then run
+    # every group from the last callback, while Cargo still owns this run.
+    # All targets belong to one package with the same test runtime paths.
+    runtime = [os.getcwd(), os.getenv("PATH"), os.getenv("LD_LIBRARY_PATH"),
+               os.getenv("CARGO_MANIFEST_DIR"), os.getenv("OUT_DIR")]
+    context = {"cli_sha256": cli_identity, "slots": slots,
+               "runtime_sha256": hashlib.sha256(json.dumps(runtime).encode()).hexdigest()}
+    registration = {"binary": str(binary), "binary_sha256": digest(binary), "context": context}
+    paths = register_target(work, kind, targets, registration if collect else None)
+    if collect:
+        if paths.keys() != targets.keys():
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
+            return
+        selected = {k: json.loads(p.read_bytes(), object_pairs_hook=unique_pairs) for k, p in paths.items()}
+    else:
+        selected = {kind: registration}
+    for name, item in selected.items():
+        path = Path(item["binary"])
+        require(path.resolve(strict=True) == path and path.parent == target / "debug" / "deps"
+                and path.name.rsplit("-", 1)[0] == name and item["context"] == context,
+                "Cargo registration or runtime changed")
+
+    def discover(name):
+        try:
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled before discovery")
+            item = selected[name]
+            path = Path(item["binary"])
+            require(digest(path) == item["binary_sha256"], "registered coverage executable changed")
+            return list_target(work, path, name, targets[name], slots, item["binary_sha256"], cli_identity)
+        except BaseException:
+            STOP.set()
+            raise
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=slots) as pool:
+        kinds = sorted(selected)
+        plans = dict(zip(kinds, pool.map(discover, kinds)))
+        dispatch(pool, work, plans, cli, cli_identity)
+
+
+def list_target(work, binary, kind, names, slots, identity, cli_identity):
     discovery = Path(tempfile.mkdtemp(prefix="discovery-", dir=work))
     env = os.environ | {"TMPDIR": str(discovery), "WATT_TEST_SCRATCH": str(discovery),
                         "LLVM_PROFILE_FILE": str(discovery / "%m-%p.profraw")}
@@ -377,7 +449,8 @@ def test_target(work):
 
     def group(item):
         index, selected = item
-        if STOP.is_set():
+        if STOP.is_set() or os.getppid() != PARENT:
+            STOP.set()
             return False, "cancelled before launch\n", None
         # Do not collect scratch in the runner: a surviving descendant may
         # still hold its inherited run lease. The outer trap owns cleanup.
@@ -389,7 +462,9 @@ def test_target(work):
         if kind in SHARDED:
             command += ["--exact", *selected, "--test-threads=1", "--color", "never"]
         try:
+            start = time.monotonic_ns()
             status, output, pid = run(command, env, 600 * len(selected))
+            end = time.monotonic_ns()
         except (OSError, ValueError) as error:
             STOP.set()
             return False, f"Could not start test group: {error}\n", None
@@ -400,30 +475,73 @@ def test_target(work):
             leader = leader_record(records, pid, discovery_record["module"])
             require(profile_schema(work / leader["id"]) == schema, "leader module schema differs from discovery")
             require(profile_record(work / leader["id"], prefix) == leader, "leader changed during decoding")
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during group checks")
+            # One complete line per checked group while peers are running.
+            # Only the later inventory verification can accept the run.
+            with PROGRESS:
+                print(f"Coverage dispatch: {kind}/{index} start_ns={start} finish_ns={end} "
+                      f"leader={pid} status={status} verified_ns={time.monotonic_ns()} "
+                      f"count={len(selected)} cases={','.join(selected)}", flush=True)
             return True, output, {"index": index, "names": selected, "leader_pid": pid,
                                   "leader_profile": leader["id"], "profiles": records}
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             STOP.set()
+            with PROGRESS:
+                print(f"Coverage rejection: {kind}/{index} leader={pid} status={status} reason={error}", flush=True)
             return False, output + f"Coverage profile rejected: {error}\n", None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
-        results = list(pool.map(group, enumerate(groups)))
-    for index, (passed, output, record) in enumerate(results):
-        print(f"Coverage group: {kind}/{index} {'PASS' if passed else 'FAIL'}; cases={','.join(groups[index])}")
-        print(output, end="")
-        if record:
-            print("Coverage leader PID:", record["leader_pid"], "profile:", record["leader_profile"])
-            print("Coverage profile IDs:", ",".join(p["id"] for p in record["profiles"]))
-    require(not STOP.is_set() and all(passed for passed, _, _ in results), "incomplete sharded test run")
-    require(digest(binary) == identity and digest(cli) == cli_identity, "coverage executable changed")
-    records = [record for _, _, record in results]
-    write_json(work / f"receipt-{kind}.json", {"binary": str(binary), "binary_sha256": identity,
-               "cli_sha256": cli_identity, "names": names,
-               "discovery": {"directory": discovery.name, "profile": discovery_record, "schema_sha256": schema},
-               "groups": records, "profiles": [p["id"] for group in records for p in group["profiles"]]})
-    if kind == "watt":
-        with (work / "unit-object").open("x") as marker:
-            marker.write(str(binary) + "\n")
+    receipt = {"binary": str(binary), "binary_sha256": identity, "cli_sha256": cli_identity, "names": names,
+               "discovery": {"directory": discovery.name, "profile": discovery_record, "schema_sha256": schema}}
+    return groups, group, receipt
+
+
+def dispatch(pool, work, plans, cli, cli_identity):
+    # Leave space for the unsplit unit suite alongside the first
+    # environment groups. Offer the first CLI group on the next free
+    # slot. These are queue priorities, never barriers between targets.
+    def priority(job):
+        kind, index = job
+        if kind == "watt" or (kind == "environment" and index < max(1, len(plans[kind][0]) - 1)):
+            return 0, index, kind
+        if kind == "cli" and index == 0:
+            return 1, index, kind
+        if kind in ("environment", "guest_coverage"):
+            return 2, index, kind
+        return 3, index, kind
+
+    def execute(job):
+        kind, index = job
+        groups, group, _ = plans[kind]
+        try:
+            return group((index, groups[index]))
+        except BaseException:
+            STOP.set()
+            raise
+
+    jobs = sorted(((kind, index) for kind, (groups, _, _) in plans.items()
+                   for index in range(len(groups))), key=priority)
+    results = dict(zip(jobs, pool.map(execute, jobs)))
+    for kind, (groups, _, _) in plans.items():
+        for index, names in enumerate(groups):
+            passed, output, record = results[kind, index]
+            print(f"Coverage group: {kind}/{index} {'PASS' if passed else 'FAIL'}; cases={','.join(names)}")
+            print(output, end="")
+            if record:
+                print("Coverage leader PID:", record["leader_pid"], "profile:", record["leader_profile"])
+                print("Coverage profile IDs:", ",".join(p["id"] for p in record["profiles"]))
+    require(not STOP.is_set() and all(passed for passed, _, _ in results.values()), "incomplete sharded test run")
+    require(digest(cli) == cli_identity, "coverage CLI changed")
+    for _, _, receipt in plans.values():
+        require(digest(Path(receipt["binary"])) == receipt["binary_sha256"], "coverage executable changed")
+    for kind, (groups, _, receipt) in plans.items():
+        require(not STOP.is_set() and os.getppid() == PARENT, "cancelled before target receipt")
+        records = [results[kind, index][2] for index in range(len(groups))]
+        receipt["groups"] = records
+        receipt["profiles"] = [p["id"] for group in records for p in group["profiles"]]
+        write_json(work / f"receipt-{kind}.json", receipt)
+        if kind == "watt":
+            with (work / "unit-object").open("x") as marker:
+                marker.write(receipt["binary"] + "\n")
 
 
 def main():
