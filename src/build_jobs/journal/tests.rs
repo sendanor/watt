@@ -449,17 +449,32 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             &pin,
         )
     };
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|&n| allowed.is_set(n))
+        .unwrap() as u32;
     let pool = admission::Pool::initialize_new(
         &scratch.0.join("ledger"),
         admission::Budget {
-            cpus: [0].into_iter().collect(),
+            cpus: [cpu].into_iter().collect(),
             tasks: 4,
             jobs: 1,
             disk: 100,
             memory: 100,
         },
     )?;
-    let policy = reserved::Policy::new(pool, [0].into_iter().collect(), 50, 50, make("profiles")?)?;
+    let profiles = make("profiles")?;
+    let make_policy = || {
+        reserved::Policy::new(
+            pool.clone(),
+            [cpu].into_iter().collect(),
+            50,
+            50,
+            profiles.clone(),
+        )
+        .map(|p| p.tasks(4))
+    };
+    let policy = make_policy()?.enforce()?;
     let project = new_project()?;
     let epoch = policy.journal_binding(&project)?;
     let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
@@ -525,8 +540,54 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             envelope,
         },
     });
+    // A valid envelope cannot transfer an active worker receipt to a
+    // policy which never enforced its placements.
+    let weak = make_policy()?;
+    let mut unprotected = new_project()?;
+    let weak_binding = weak.journal_binding(&unprotected)?;
+    let mut weak_journal = Journal::initialize(&make("weak")?, weak_binding, LIMIT)?;
+    let mut saved = next.clone();
+    saved.binding = weak_binding;
+    weak_journal.commit(saved)?;
+    unprotected.attach_durable_queue(&weak, weak_journal)?;
+    assert!(unprotected
+        .restore_durable_history(&weak)
+        .unwrap_err()
+        .to_string()
+        .contains("enforced host reservation"));
+    assert!(unprotected.jobs.is_empty());
+
+    // A canonical, correctly checksummed envelope carrying a different
+    // snapshot still fails the original submission digest.
+    let mut altered = next.clone();
+    let State::WorkerTerminal { envelope, .. } = &mut altered.records[0].state else {
+        unreachable!()
+    };
+    let slot = envelope.windows(64).position(|w| w == [b'b'; 64]).unwrap();
+    envelope[slot] = b'c';
+    journal.commit(altered)?;
+    let mut wrong = new_project()?;
+    wrong.attach_durable_queue(&policy, journal)?;
+    assert!(wrong.restore_durable_history(&policy).is_err());
+    assert!(wrong.jobs.is_empty());
+    drop(wrong);
+    let mut journal = Journal::open(&journal_root, epoch, LIMIT)?;
     journal.commit(next)?;
     drop(journal);
+
+    // Replacing an authorized workspace or storage root at the same path
+    // must not transfer its history even to an otherwise correct policy.
+    for dir in [&source, &storage] {
+        let original = scratch.0.join("original");
+        fs::rename(dir, &original)?;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+        let mut changed = new_project()?;
+        assert!(changed
+            .attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)
+            .is_err());
+        fs::remove_dir(dir)?;
+        fs::rename(original, dir)?;
+    }
     let mut recovered = new_project()?;
     recovered.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
     recovered.restore_durable_history(&policy)?;
@@ -577,5 +638,27 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     assert!(corrupt.restore_durable_history(&policy).is_err());
     assert!(corrupt.jobs.is_empty());
     assert!(!output.join("stale.wasm").exists());
+    Ok(())
+}
+
+#[test]
+fn revoked_after_staging_preserves_prior_journal_and_evidence() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let generation = journal.allocate_generation()?;
+    journal.queue("worker", binding("worker", generation))?;
+    let original = fs::read(scratch.0.join(STATE))?;
+    let mut next = journal.contents.clone();
+    next.records[0].state = State::Running;
+    let refused = journal.commit_checked(next, File::sync_all, || {
+        assert_ne!(fs::read(scratch.0.join(STAGED))?, original);
+        Err(invalid("grant revoked at commit"))
+    });
+    assert_eq!(refused.unwrap_err().to_string(), "grant revoked at commit");
+    assert_eq!(fs::read(scratch.0.join(STATE))?, original);
+    assert!(scratch.0.join(STAGED).is_file());
+    assert!(journal.records().is_err());
+    drop(journal);
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
     Ok(())
 }

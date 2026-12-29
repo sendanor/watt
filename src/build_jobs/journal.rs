@@ -383,6 +383,15 @@ impl Journal {
         next: Contents,
         sync: impl Fn(&File) -> Result<()>,
     ) -> Result<()> {
+        self.commit_checked(next, sync, || Ok(()))
+    }
+
+    fn commit_checked(
+        &mut self,
+        next: Contents,
+        sync: impl Fn(&File) -> Result<()>,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.usable()?;
         let json = self.encode(&next)?;
         let directory = descriptor(&self.directory);
@@ -417,6 +426,9 @@ impl Journal {
             "staged journal file changed",
         )?;
         drop(bytes);
+        // Recheck the grant after all blocking staging and readback. A
+        // refusal leaves the previous durable state and private evidence.
+        authorize()?;
         fs::rename(directory.join(STAGED), directory.join(STATE))?;
         sync(&self.directory)?;
         self.verify_root()?;
@@ -560,12 +572,16 @@ impl Journal {
         })
     }
 
-    pub(super) fn publish_retired(&mut self, publication: Publication) -> Result<()> {
+    pub(super) fn publish_retired(
+        &mut self,
+        publication: Publication,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         require(
             self.state_seal == publication.previous,
             "journal changed before publication",
         )?;
-        self.commit(publication.next)
+        self.commit_checked(publication.next, File::sync_all, authorize)
     }
 
     /// Only the trusted supervisor/broker may call this, after exact lease

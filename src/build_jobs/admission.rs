@@ -1311,7 +1311,12 @@ impl Lease {
     // ticket and exact live claim. Recheck under the ledger gate, including
     // during the final retirement mutation. An absent ticket is ambiguous
     // on this path and cannot authorize publication.
-    pub(super) fn check_worker(&self, ticket: [u8; 32], claim: &Claim, retire: bool) -> Result<()> {
+    pub(super) fn with_worker(
+        &self,
+        ticket: [u8; 32],
+        claim: &Claim,
+        operation: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
         check(
             !self.released && self.ticket.journal_digest() == ticket,
             "different generation lease",
@@ -1326,7 +1331,9 @@ impl Lease {
                 "active generation claim differs",
             )?;
             claim.verify(&self.pool, &self.pool.mount_view()?)?;
-            if retire {
+            // The final authority check and journal commit run with this
+            // exact claim locked. An error keeps the reservation intact.
+            if operation()? {
                 ledger.entries.remove(&n);
             }
             Ok(())

@@ -1037,10 +1037,14 @@ The broker verifies and flushes products under a separate private
 adds unresolved `Starting` and `Bound` states and a distinct
 `WorkerTerminal` state. It records the product directory identity, child
 PID, generation proof, receipt and exact manifest. The writer validates the
-prospective record and metadata capacity, then retires the exact active
-claim before terminal publication. Incomplete proof withholds all results.
-A failure between retirement and publication leaves unresolved evidence
-for operator reconciliation. Restart never relaunches or reclaims such a
+prospective record and metadata capacity. It locks and verifies the exact
+active claim, checks authority again after staging and immediately before
+replacement, then flushes the journal before removing the ledger entry.
+The owner callback must never acquire either lock. A refusal keeps the
+claim. A crash between journal publication and ledger removal prevents
+history import while that ticket is charged. The private evidence remains
+for operator reconciliation. Empty non-instrumented profile directories
+are removed only after successful settlement. Restart never relaunches or reclaims such a
 generation. A fresh reader can use Result, List and Get only after the
 entire restored set passes verification. No old installation generation
 is recreated.

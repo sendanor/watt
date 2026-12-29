@@ -461,8 +461,19 @@ pub(super) struct Reservation {
     launched: bool,
     released: bool,
 }
+fn remove_empty_profiles(path: &Path, pinned: &File) -> Result<()> {
+    let meta = pinned.metadata()?;
+    ensure!(
+        admission::checked_private_root(path)? == (meta.dev(), meta.ino())
+            && fd_mount_id(&pin_path(path)?)? == fd_mount_id(pinned)?,
+        "worker profile directory replaced"
+    );
+    fs::remove_dir(path)?;
+    Ok(())
+}
+
 impl Reservation {
-    pub(super) fn check_worker(&self, ticket: [u8; 32], retire: bool) -> Result<()> {
+    fn active_worker(&self) -> Result<&admission::Lease> {
         let State::Active(lease) = &self.state else {
             anyhow::bail!("missing active generation lease")
         };
@@ -470,14 +481,39 @@ impl Reservation {
             !self.released && !self.safe.load(Ordering::Acquire),
             "unprotected generation lease"
         );
-        lease.check_worker(ticket, &self.claim, retire)?;
+        Ok(lease)
+    }
+
+    pub(super) fn check_worker(&self, ticket: [u8; 32]) -> Result<()> {
+        self.active_worker()?
+            .with_worker(ticket, &self.claim, || Ok(false))?;
         Ok(())
     }
 
-    // Only after both exact retirement and durable publication may Drop
-    // clean scratch. Preserve all private evidence if either step failed.
-    pub(super) fn worker_published(&mut self) {
+    pub(super) fn publish_worker(
+        &self,
+        retired: &super::generation_supervisor::Retired,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
+        let ticket = retired.identity().binding.ticket;
+        self.active_worker()?.with_worker(ticket, &self.claim, || {
+            publish()?;
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    // A non-instrumented gate must leave its own empty directory only.
+    // Never recursively delete a replaced directory or unexpected raw data.
+    pub(super) fn worker_published(&mut self) -> Result<()> {
+        let pinned = &self
+            .resources
+            .as_ref()
+            .context("missing profile pin")?
+            .audit_dir;
+        remove_empty_profiles(&self.profiles, pinned)?;
         self.released = true;
+        Ok(())
     }
 
     pub(super) fn journal_ticket(&self) -> Result<super::journal::Binding> {

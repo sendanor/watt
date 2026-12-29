@@ -298,6 +298,7 @@ impl Project {
                 envelope,
             } = &record.state
             {
+                policy.require_enforced()?;
                 let restored =
                     worker::restore(self, record, leaf, *products, *child_pid, *status, envelope)?;
                 jobs.insert(record.job.clone(), restored);

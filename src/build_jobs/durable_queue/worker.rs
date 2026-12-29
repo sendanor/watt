@@ -153,7 +153,19 @@ impl Approval<'_, '_> {
             .reservations
             .get(&self.identity.job)
             .context("missing supervised reservation")?;
-        reserved.check_worker(self.binding.ticket, false)?;
+        reserved.check_worker(self.binding.ticket)?;
+        self.check_authority()
+    }
+
+    // Also called with the journal and exact ledger claim already locked.
+    // Neither this method nor the operator callback may reacquire them.
+    fn check_authority(&mut self) -> Result<()> {
+        self.owner.policy.check(self.project)?;
+        let reserved = self
+            .project
+            .reservations
+            .get(&self.identity.job)
+            .context("missing supervised reservation")?;
         ensure!(
             fs::read_dir(&reserved.profiles)?.next().is_none(),
             "unexpected coverage producer"
@@ -398,13 +410,22 @@ impl Project {
             status,
             encoded,
         )?;
-        let reservation = self
-            .reservations
+        // The journal may be durable while the ledger still charges this
+        // ticket after a crash. Neither live nor restored readers can see
+        // the result until the original ledger confirms retirement.
+        self.reservations
+            .get(id)
+            .context("missing generation lease")?
+            .publish_worker(&retired, || {
+                approval.check_authority().map_err(io::Error::other)?;
+                journal.publish_retired(publication, || {
+                    approval.check_authority().map_err(io::Error::other)
+                })
+            })?;
+        self.reservations
             .get_mut(id)
-            .context("missing generation lease")?;
-        reservation.check_worker(binding.ticket, true)?;
-        journal.publish_retired(publication)?;
-        reservation.worker_published();
+            .context("missing generation lease")?
+            .worker_published()?;
         self.reservations.remove(id);
         let job = self.jobs.get_mut(id).context("missing completed build")?;
         job.receipt = receipt;

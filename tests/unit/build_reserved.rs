@@ -936,3 +936,24 @@ fn actual_service_capacity_must_fit_the_worker_even_with_larger_declared_ceiling
     assert!(minimum.check(41, 10, 39).is_err());
     Ok(())
 }
+
+#[test]
+fn supervised_cleanup_removes_only_the_original_empty_profile_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let profiles = &fixture.profiles;
+    let pinned = admission::pin_path(profiles)?;
+    let saved = fixture.root.0.join("original-profiles");
+    fs::rename(profiles, &saved)?;
+    DirBuilder::new().mode(0o700).create(profiles)?;
+    assert!(remove_empty_profiles(profiles, &pinned).is_err());
+    fs::remove_dir(profiles)?;
+    fs::rename(&saved, profiles)?;
+    let unexpected = profiles.join("unexpected.profraw");
+    fs::write(&unexpected, b"preserve")?;
+    assert!(remove_empty_profiles(profiles, &pinned).is_err());
+    assert_eq!(fs::read(&unexpected)?, b"preserve");
+    fs::remove_file(unexpected)?;
+    remove_empty_profiles(profiles, &pinned)?;
+    assert!(!profiles.try_exists()?);
+    Ok(())
+}

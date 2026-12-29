@@ -1019,18 +1019,31 @@ fn generation_retirement_checks_exact_active_claim_before_removal() -> Result<()
     let mut second = pool.try_start(other, &free())?.unwrap();
     let original = pool.load()?.encode();
     assert!(lease
-        .check_worker(other.journal_digest(), &claim, true)
+        .with_worker(other.journal_digest(), &claim, || Ok(true))
         .is_err());
     assert!(lease
-        .check_worker(ticket.journal_digest(), &sibling, true)
+        .with_worker(ticket.journal_digest(), &sibling, || Ok(true))
         .is_err());
-    lease.check_worker(ticket.journal_digest(), &claim, false)?;
+    lease.with_worker(ticket.journal_digest(), &claim, || Ok(false))?;
+    let denied = lease.with_worker(ticket.journal_digest(), &claim, || {
+        assert_eq!(
+            pool.lock(false, std::time::Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Err(invalid("grant revoked during publication"))
+    });
+    assert_eq!(
+        denied.unwrap_err().to_string(),
+        "grant revoked during publication"
+    );
     assert_eq!(pool.load()?.encode(), original);
-    lease.check_worker(ticket.journal_digest(), &claim, true)?;
+    lease.with_worker(ticket.journal_digest(), &claim, || Ok(true))?;
     assert!(lease
-        .check_worker(ticket.journal_digest(), &claim, true)
+        .with_worker(ticket.journal_digest(), &claim, || Ok(true))
         .is_err());
-    second.check_worker(other.journal_digest(), &sibling, false)?;
+    second.with_worker(other.journal_digest(), &sibling, || Ok(false))?;
     second.release()?;
     assert!(pool.load()?.entries.is_empty());
     Ok(())
