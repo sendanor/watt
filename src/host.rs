@@ -20,6 +20,9 @@ pub(crate) use aggregate::Aggregate as StoreLimits;
 mod ai;
 mod cache;
 pub(crate) mod expression;
+// WATT-067: independent native operator groundwork; no public grant yet.
+#[cfg(test)]
+mod gc_profile;
 pub(crate) mod type_query;
 use cache::load;
 mod loader;
@@ -310,6 +313,10 @@ pub(crate) fn run_operator(
                 OperatorProfile::RelaxedSimd => ExecutionProfile::RelaxedSimd,
                 OperatorProfile::Exceptions => ExecutionProfile::Exceptions,
                 OperatorProfile::Memory64 => ExecutionProfile::Memory64,
+                #[cfg(test)]
+                OperatorProfile::Gc => {
+                    return gc_profile::run(bytes, name).map(OperatorResult::Scalar)
+                }
             };
             Ok(OperatorResult::Scalar(run_with_profile(
                 bytes, name, profile,

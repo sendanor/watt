@@ -152,7 +152,7 @@ fn key(suite: &[u8], target: &[u8]) -> Key {
 fn deterministic_suite<'a>(suite: &'a [u8], target: &[u8]) -> Option<Vec<&'a str>> {
     fn inspect<'a>(bytes: &'a [u8], suite: bool, names: &mut Vec<&'a str>) -> Option<()> {
         let features = WasmFeatures::WASM2
-            // TODO WATT-068 Never admit an opt-in execution profile to result reuse.
+            // A previously accepted result cannot grant a relaxed execution profile.
             - WasmFeatures::RELAXED_SIMD
             - WasmFeatures::SIMD
             - WasmFeatures::REFERENCE_TYPES

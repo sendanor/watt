@@ -33,10 +33,10 @@ allocation without granting permission to share it. Neither the
 `runtime`, `cranelift`, `std`, `gc-drc`, `anyhow` and `backtrace` for Wasmtime
 and `p1` for WASI. Only the optional `native-threads` feature requests
 `wasmtime/threads`. Even with Cargo feature unification, the
-[ordinary and operator profiles](../src/host.rs#L66)
+[ordinary and operator profiles](../src/host.rs#L69)
 explicitly exclude threads. The ordinary profile also governs [cached engines](../src/host/cache.rs#L94)
-and [profiling](../src/measure/profile.rs#L12). [Pure run](../src/host.rs#L328) supplies
-no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L132).
+and [profiling](../src/measure/profile.rs#L12). [Pure run](../src/host.rs#L379) supplies
+no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L135).
 In 25.0.3 the [build feature](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L755-L776)
 set the [default](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L1821).
 
@@ -57,9 +57,9 @@ arithmetic and leave the grant unchanged on failure. Preserve module maxima
 and address checks. A separate per-memory ceiling requires an explicit
 operator setting and evidence of need.
 
-* The [native host](../src/host.rs#L122) applies one optional `WATT_MEMORY_BYTES`
+* The [native host](../src/host.rs#L125) applies one optional `WATT_MEMORY_BYTES`
   grant to the program and any submitted test harness. If unset, the host
-  adds no byte cap. The [bundled measurement driver](../src/host.rs#L156) has a
+  adds no byte cap. The [bundled measurement driver](../src/host.rs#L159) has a
   separate scratch allowance.
 * Studio shares [one grant](../studio/runtime/src/lib.rs#L330) between the
   program and its submitted suite. The [default](../studio/runtime/src/lib.rs#L47)
@@ -137,7 +137,7 @@ Keep an independent deadline for uncooperative guests. Join native workers
 or terminate and reap the child. Discard run references. Never rely on guest cleanup or a
 final message. Reject late replies. Never reuse shared pages for a new job.
 
-## Explicit native pair candidate
+## Explicit native pair
 
 The optional Cargo feature [`native-threads`](../Cargo.toml#L16) builds a separate
 [`watt-thread-pair` executable](../src/thread_pair/main.rs#L319). The ordinary `watt` remains the default

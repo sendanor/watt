@@ -1141,7 +1141,7 @@ fn signature_location<'a>(
                 None
             }
         }
-        // TODO WATT-066 Carry tag signatures and source positions through imports, throws and handlers.
+        // Imported tags have their own ordinal even when they share a function type.
         TypeRef::Tag(tag) => {
             let ordinal = tag_index;
             tag_index += 1;

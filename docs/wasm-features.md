@@ -77,10 +77,10 @@ unavailable launch and a trap. The [36 probes](wat-conformance.md) record
 the compiler and host results separately. That comparison used Wasmtime
 and `wasmtime-wasi` 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
 
-The [WATT-142 migration](../CHANGELOG.md) [pins both native crates](../Cargo.toml#L23) to
+The [WATT-142 migration](../CHANGELOG.md) [pins both native crates](../Cargo.toml#L53) to
 [48.0.12](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12)
 on the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
-The [native execution profile](../src/host.rs#L62) enables `WASM2` plus
+The [native execution profile](../src/host.rs#L65) enables `WASM2` plus
 tail calls, extended constants and multiple memories. It disables branch
 hinting and keeps fuel accounting enabled. The [raw module checks](../tests/unit/engine_profile.rs)
 cover the command and profiling engines, including rejection of typed
@@ -97,13 +97,25 @@ still list exception handling as planned. The [2.0.6 configuration](https://docs
 offers no exception switch. Keep Studio on its pinned interpreter pending
 a supported version. Do not substitute the reference engine.
 
-Before enabling a host, reproduce tag identity, payload order, catches,
+The [operator companion](relaxed-simd-profile.md#standard-exception-operator-profile-watt-066)
+uses a fresh store for the selected operation. The tests distinguish caught
+and uncaught exceptions, ordinary traps and Preview 1 exits. With Node.js
+24, WABT 1.0.41 and a matching local Studio stage, check the ordinary hosts
+from the repository root.
+
+```sh
+WATT="$PWD/target/debug/watt" node --no-experimental-wasm-legacy-eh studio/check-exception-hosts.mjs "$STAGE" both
+```
+
+The Studio shell tests saved binaries. The Studio MCP run tool accepts
+source paths. Both paths retain the interpreter's execution restrictions.
+
+Before enabling another host, reproduce tag identity, payload order, catches,
 forwarding and uncaught exceptions, including a catch around an out-of-bounds
 load that must still trap. Check failure before invocation for unsupported
 profiles, original stack locations, saved artifacts, replay, isolation
 and recovery. Review lockfiles, offline builds and scalar compatibility.
-Require independent QA on the exact candidate and both host results before
-closing WATT-066.
+Require independent QA on the exact candidate and both host results.
 
 ## Reproduce the starting point
 
@@ -245,7 +257,7 @@ checks those records and the exact candidate before integration. Keep the
 WATT-060 covers nullable function and external references in ordinary WAT.
 WATT-061 is active in [isolated native candidates](../tests/typed-references/README.md#wasmtime-48-candidates).
 The `gc-drc` feature of Wasmtime 48.0.12 supplies storage for `externref`.
-Both the [host](../src/host.rs#L62) and the [profiler](../src/measure/profile.rs#L12)
+Both the [host](../src/host.rs#L65) and the [profiler](../src/measure/profile.rs#L12)
 enable ordinary reference types and disable typed function references,
 Wasm GC and relaxed SIMD. Keep the [disabled proposals](../tests/references/disabled.txt)
 out of source builds and precompiled runs, including the profiler. Keep
