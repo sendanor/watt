@@ -481,7 +481,7 @@ pub(super) fn render(
             if let Some(target) = &ignored.target {
                 print!(" target {}:{}", ignored.file, target);
             }
-            println!();
+            print!("\n");
         }
     }
     Ok(())
