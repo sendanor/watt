@@ -148,3 +148,18 @@ source review did not run.
    Compare optional accounting on and off only in the isolated harness.
    Retain identical probes and document unavailable counters. No service
    quota follows from this review alone.
+
+## Staged nested editor query failure and recovery
+
+The [offline role 8 probe](../tests/studio-io/README.md#staged-editor-nested-query-recovery)
+sent three requests in one open document on stage `07fa0d1`. The
+[nested compiler invocation](../studio/runtime/src/editor.rs#L108)
+includes four NUL terminators. A 3,584-byte argument vector reached
+record lookup and returned `unknown record`. One extra byte yielded
+`record layout failed`. Both errors carried JSON-RPC code −32602.
+
+The next valid request returned the open document's `value` field at
+offset zero. Its result matched both fresh controls. The saved document
+had a different field and retained its original digest. No session
+proposed writes or launched a child. This demonstrates synchronous
+recovery. Cancellation during a running request remains unverified.
