@@ -128,6 +128,44 @@ WATT worker accepts only the native WATT entry-point recipe; a compiler Cargo
 profile is an adapter integration requirement, not an available public recipe.
 Do not add a free-form command or reinterpret an untrusted manifest as code.
 
+For example, the following is an illustrative **adapter selection record**
+for the fixed-v2 benchmark regression family, with exact case names present
+in the compiler tree when this policy was written. It is not a public request
+schema or a claim that these are every affected case for a future change.
+The trusted adapter expands its reviewed profiles from such selections and
+adds all affected cases, fixtures and the input/build identities before
+admission. Unit cases are selected by their full module-qualified libtest IDs.
+
+```json
+{
+  "profile": "fixed-v2-benchmark-regressions",
+  "native": {
+    "measure": [
+      "benchmark_v2_checks_every_call_and_rejects_bad_bindings_before_start",
+      "benchmark_v2_checks_ordered_bits_and_empty_rows_in_mixed_suites",
+      "benchmark_v2_reserves_the_resolved_report_before_publication",
+      "benchmark_v2_roundtrips_typed_inputs_and_observations"
+    ]
+  },
+  "wattle": {
+    "environment": [
+      "watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports"
+    ]
+  },
+  "studio": {
+    "studio/test.mjs": [
+      "Studio binds C0 fixed and mixed benchmark wrappers before invoking any case"
+    ]
+  }
+}
+```
+
+A compiler-profile job returns one feature result with every selected phase's
+status and immutable report/artifact IDs, while preserving the original
+per-case receipts. A missing phase or case prevents feature acceptance. The
+operator chooses the profile by its registered name and version; the client
+never supplies a shell, executable path or an unrestricted argument vector.
+
 A feature's scoped receipt is eligible for independent integration when every
 required affected check passes and QA verifies the exact snapshot and dependency
 closure. Compatible independent changes may be reconciled immediately, without
