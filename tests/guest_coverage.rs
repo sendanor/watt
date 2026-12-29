@@ -3826,6 +3826,119 @@ fn editor_source_lines() -> Result<()> {
     Ok(())
 }
 
+// Use the linked-source fixture's instruction bytes. Insert the raw metadata
+// ourselves so malformed sections reach the same instrumented driver.
+fn check_profile_hints(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
+    use wasm_encoder::{CustomSection, Section};
+    use wasmparser::{Parser, Payload};
+
+    const HINT: &str = "metadata.code.branch_hint";
+    const OUTPUT: usize = 2_097_152;
+    let core = wat::parse_str(
+        include_str!("branch-hints.wat.txt")
+            .replace(r#"(@metadata.code.branch_hint "\00")"#, "")
+            .replace(r#"(@metadata.code.branch_hint "\01")"#, "")
+            .replacen(
+                "(module",
+                r#"(module (func) (@custom "metadata.code.branch_Hint" "\ff")"#,
+                1,
+            ),
+    )?;
+    let insert = |bytes: &[u8], at: usize, data: &[u8]| {
+        let mut input = bytes[..at].to_vec();
+        CustomSection {
+            name: HINT.into(),
+            data: data.into(),
+        }
+        .append_to(&mut input);
+        let offset = input.len() - data.len();
+        input.extend_from_slice(&bytes[at..]);
+        (input, offset)
+    };
+    let early = |data: &[u8]| insert(&core, 8, data);
+    // Empty function 0, then br_if and if in classify. Pad the first length.
+    let hints = [2, 0, 0, 1, 2, 11, 0x81, 0x80, 0x80, 0x80, 0, 0, 20, 1, 1];
+    let (input, offset) = early(&hints);
+    let mut body = 0;
+    for payload in Parser::new(0).parse_all(&input) {
+        if let Payload::CodeSectionEntry(code) = payload? {
+            body = code.range().start;
+        }
+    }
+    let arena = driver.get_memory(&mut *store, "memory").unwrap();
+    let words = |store: &Store<()>, at: usize| {
+        let bytes = &arena.data(store)[at..at + 16];
+        std::array::from_fn::<_, 4, _>(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        })
+    };
+    for (mode, shift, branch, condition) in [("instrument", 0, 46, 83), ("trace", 1, 41, 74)] {
+        let rewrite = driver.get_typed_func::<u32, u32>(&mut *store, mode)?;
+        arena.write(&mut *store, 0, &input)?;
+        let n = rewrite.call(&mut *store, input.len() as u32)? as usize;
+        let saved = arena.data(&*store)[OUTPUT..OUTPUT + n].to_vec();
+        Validator::new().validate_all(&saved)?;
+        assert_eq!(&arena.data(&*store)[..input.len()], input);
+        assert_eq!(words(store, 4_001_200), [13, 6, 13, 0]);
+        // The private tick import changes only the emitted function index.
+        for (site, at) in [(4, 11), (8, 20)] {
+            assert_eq!(
+                words(store, 1_048_576 + 16 * site),
+                [1, (body + at) as u32, site as u32, 0]
+            );
+        }
+        let custom = Parser::new(0)
+            .parse_all(&saved)
+            .filter_map(|p| match p.unwrap() {
+                Payload::CustomSection(c) if c.name() != "name" => Some((c.name(), c.data())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected = [2, shift, 0, 1 + shift, 2, branch, 1, 0, condition, 1, 1];
+        assert_eq!(
+            custom,
+            [
+                (HINT, expected.as_slice()),
+                ("metadata.code.branch_Hint", &b"\xff"[..])
+            ]
+        );
+
+        for (bad, at) in [
+            early(&[]),
+            early(&[0, 0]), // trailing bytes
+            early(&[1, 1, 1, 11, 0x81, 0x80, 0x80, 0x80, 16, 0]),
+            early(&[1, 1, 1, 11, 2, 0, 1]),
+            early(&[1, 1, 1, 11, 1, 2]),
+            early(&[1, 1, 1, 3, 1, 0]), // i32.const
+            early(&[1, 1, 1, 4, 1, 1]), // its immediate resembles if
+            early(&[1, 1, 2, 11, 1, 0, 11, 1, 1]),
+            early(&[1, 2, 0]), // nonexistent function
+            insert(&input, offset + hints.len(), &hints),
+            insert(&core, core.len(), &hints),
+        ] {
+            arena.write(&mut *store, 0, &bad)?;
+            let err = rewrite.call(&mut *store, bad.len() as u32).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<wasmtime::Trap>(),
+                Some(&wasmtime::Trap::UnreachableCodeReached)
+            );
+            assert_eq!(words(store, 4_001_200), [0, 0, 0, at as u32]);
+            assert_eq!(&arena.data(&*store)[..bad.len()], bad);
+            assert_eq!(&arena.data(&*store)[OUTPUT..OUTPUT + n], saved);
+        }
+        // A non-hint trap and a successful retry must both clear the diagnostic.
+        if mode == "trace" {
+            assert!(rewrite.call(&mut *store, 1_048_577).is_err());
+            assert_eq!(words(store, 4_001_200), [0; 4]);
+        }
+        arena.write(&mut *store, 0, &input)?;
+        assert_eq!(rewrite.call(&mut *store, input.len() as u32)? as usize, n);
+        assert_eq!(words(store, 4_001_200), [13, 6, 13, 0]);
+        assert_eq!(&arena.data(&*store)[OUTPUT..OUTPUT + n], saved);
+    }
+    Ok(())
+}
+
 #[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
@@ -4019,6 +4132,7 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(capture.call(&mut store, (32768, 1))?, 0);
     }
     assert_eq!(capture.call(&mut store, (3, 1))?, 1);
+    check_profile_hints(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(
