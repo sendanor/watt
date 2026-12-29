@@ -120,7 +120,10 @@ impl Client<'_> {
             assert_eq!(status["worker"], "local");
             assert_eq!(status["job"], job);
             assert!(
-                matches!(status["status"].as_str(), Some("Running" | "Succeeded")),
+                matches!(
+                    status["status"].as_str(),
+                    Some("Queued" | "Running" | "Succeeded")
+                ),
                 "{status}"
             );
             status["status"] == "Succeeded"

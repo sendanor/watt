@@ -117,6 +117,8 @@ pub enum Response {
         status: Status,
         project: String,
         worker: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queued_for: Option<std::time::Duration>,
     },
     Cancel {
         job: String,
@@ -416,7 +418,7 @@ impl Broker {
         policy: &super::reserved::Policy,
         available: &super::admission::Available,
     ) -> Result<Identity> {
-        self.submit_checked(session, recipe, entry, policy, available, |_| Ok(()))
+        self.submit_checked(session, recipe, entry, policy, Some(available), |_| Ok(()))
     }
 
     pub(super) fn submit_checked(
@@ -425,7 +427,7 @@ impl Broker {
         recipe: Recipe,
         entry: &Path,
         policy: &super::reserved::Policy,
-        available: &super::admission::Available,
+        available: Option<&super::admission::Available>,
         check: impl FnOnce(&Identity) -> Result<()>,
     ) -> Result<Identity> {
         let auth = self.authorization(session)?;
@@ -470,6 +472,30 @@ impl Broker {
             .get_mut(&project_id)
             .context("project unavailable")?
             .submit_inner(recipe, entry, None, Some((policy, available)), check)
+    }
+
+    // A private listener owns one authenticated project. One bounded
+    // pending attempt in each tick preserves cross-ledger ticket ordering.
+    pub(super) fn has_pending(&self, session: &Session) -> Result<bool> {
+        let auth = self.authorization(session)?;
+        Ok(self
+            .projects
+            .get(&auth.project)
+            .context("project unavailable")?
+            .pending
+            .is_some())
+    }
+
+    pub(super) fn advance_pending(
+        &mut self,
+        session: &Session,
+        available: &super::admission::Available,
+    ) -> Result<()> {
+        let id = self.authorization(session)?.project.clone();
+        self.projects
+            .get_mut(&id)
+            .context("project unavailable")?
+            .advance_pending(available)
     }
 
     pub fn dispatch(&mut self, session: &Session, request: Request) -> Result<Response> {
@@ -520,11 +546,13 @@ impl Broker {
             Request::Status { job } => {
                 ensure!(grants.read, "read denied");
                 let status = p.status(&job)?;
+                let queued_for = p.queue_elapsed(&job)?;
                 Response::Status {
                     job,
                     status,
                     project: project_id,
                     worker: "local",
+                    queued_for,
                 }
             }
             Request::Cancel { job } => {
@@ -536,6 +564,7 @@ impl Broker {
                     Status::Failed,
                     Status::Succeeded,
                     Status::Running,
+                    Status::Queued,
                 ] {
                     check(&Response::Cancel {
                         job: job.clone(),
@@ -637,7 +666,10 @@ fn disjoint(a: Directory<'_>, b: Directory<'_>) -> Result<()> {
 /// operation until the worker has finished. The actor can then serve polling
 /// requests from both clients without waiting for compilation to complete.
 fn terminal(p: &mut Project, job: &str) -> Result<()> {
-    ensure!(p.status(job)? != Status::Running, "job still running");
+    ensure!(
+        !matches!(p.status(job)?, Status::Queued | Status::Running),
+        "job still running"
+    );
     Ok(())
 }
 

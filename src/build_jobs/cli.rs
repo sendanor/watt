@@ -314,6 +314,7 @@ fn same(value: &Value, key: &str, expected: &str) -> Result<()> {
 
 fn status(value: &Value) -> Result<&'static str> {
     match field(value, "status")? {
+        "Queued" => Ok("queued"),
         "Running" => Ok("running"),
         "Cancelled" => Ok("cancelled"),
         "Failed" => Ok("failed"),
@@ -348,13 +349,25 @@ fn artifact(value: &Value) -> Result<super::Artifact> {
     )
 }
 
+fn queue_time(out: &mut String, value: &Value) -> Result<()> {
+    if let Some(raw) = value.get("queued_for") {
+        let elapsed: std::time::Duration = serde_json::from_value(raw.clone())?;
+        writeln!(out, "Queue    {:.3} s", elapsed.as_secs_f64())?;
+    }
+    Ok(())
+}
+
 fn result_text(out: &mut String, receipt: &Value, job: &str) -> Result<bool> {
     let identity_value = &receipt["identity"];
     same(identity_value, "job", job)?;
     let observed = status(receipt)?;
-    ensure!(observed != "running", "expected a terminal build receipt");
+    ensure!(
+        !matches!(observed, "running" | "queued"),
+        "expected a terminal build receipt"
+    );
     writeln!(out, "{}  {observed}", single_line(job))?;
     identity(out, identity_value, true)?;
+    queue_time(out, receipt)?;
     let code = match receipt.get("exit_code") {
         Some(Value::Null) => None,
         Some(Value::Number(n)) => Some(
@@ -414,6 +427,7 @@ pub fn render(request: &Request, response: &Value, format: Format) -> Result<(St
                 field(response, "worker")?;
             }
             identity(&mut out, response, false)?;
+            queue_time(&mut out, response)?;
             success = !cancel || observed == "cancelled";
         }
         Request::Result { job } => {

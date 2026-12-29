@@ -354,19 +354,26 @@ impl Endpoint {
         // Failures in authentication and accept must never discard a
         // pending maintenance error. Advance one turn even on idle ticks.
         let maintenance = broker.reap_finished();
+        // Advance only the accepted ticket, never replay a client request.
+        // Observe again just before trying admission; idle ticks do not
+        // sample the host when no pending job exists.
+        let pending = if broker.has_pending(session)? {
+            broker.advance_pending(session, &observer()?)
+        } else {
+            Ok(())
+        };
         // Never dispatch Submit through the legacy unreserved path.
         // Each operation, including chunk reads, checks the live session.
         self.clients.retain_mut(|client| {
             client
                 .advance(settings, |request, limit| match request {
                     Request::Submit { recipe, entry } => {
-                        let free = observer()?;
                         let identity = broker.submit_checked(
                             session,
                             recipe,
                             Path::new(&entry),
                             policy,
-                            &free,
+                            None,
                             |identity| {
                                 encode(
                                     Some(&Response::Submit {
@@ -392,7 +399,7 @@ impl Endpoint {
                 })
                 .unwrap_or(false)
         });
-        maintenance
+        maintenance.and(pending)
     }
 }
 

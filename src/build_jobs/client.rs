@@ -360,6 +360,7 @@ impl<'a, R: BufRead, W: Write> Client<'a, R, W> {
         let status = self.exchange(json!({"op":op,"job":id}), 0, |_, s: State| {
             ensure!(
                 s.job == id
+                    && s.status != Status::Queued
                     && (old == Status::Running || old == s.status)
                     && (!cancel || s.status != Status::Running),
                 "invalid worker job state"
@@ -402,6 +403,7 @@ impl<'a, R: BufRead, W: Write> Client<'a, R, W> {
                         status: r.status,
                         exit_code: r.exit_code,
                         elapsed: r.elapsed,
+                        queued_for: None,
                         error: r.error,
                     })
                 })?;

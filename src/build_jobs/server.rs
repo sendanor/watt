@@ -361,10 +361,15 @@ impl Host {
             memory: self.pressure.memory,
             io: self.pressure.io,
         };
-        observation
+        Ok(observation
             .for_start(self.tasks, pressure)?
             .cloned()
-            .context("insufficient observed build host headroom")
+            .unwrap_or(Available {
+                tasks: 0,
+                cpus: BTreeSet::new(),
+                memory: 0,
+                disk: 0,
+            }))
     }
 }
 

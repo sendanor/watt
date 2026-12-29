@@ -27,6 +27,7 @@ fn receipt() -> Result<Receipt> {
         status: Status::Succeeded,
         exit_code: Some(0),
         elapsed: Duration::ZERO,
+        queued_for: None,
         error: None,
     })
 }

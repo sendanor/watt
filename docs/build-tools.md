@@ -518,9 +518,10 @@ binds one host ledger, explicit CPU IDs and RAM/disk reservation estimates,
 and an owner-private profile parent. `Broker::submit_reserved` accepts this
 policy only from the trusted in-process operator, binds the broker to one
 ledger epoch and checks every registered project's paths against the profile
-parent. Public wire/CLI/MCP submission still uses the original conservative
-local-worker gate; it cannot select this route or mix with unsettled reserved
-jobs. Older noncooperating jobs still require the existing global exclusion.
+parent. The owner-private socket service selects the reservation route for its
+explicit CLI and MCP jobs. The separate remote wire path still uses the
+original conservative local-worker gate; it cannot select this route or mix
+with unsettled reserved jobs. Older noncooperating jobs still require the existing global exclusion.
 
 The pilot makes an independent private scratch and profile directory, captures
 an immutable source snapshot, checks compiler seal/digest, and acquires the
@@ -550,8 +551,14 @@ lease is durably retired. Profiles are kept separately for the trusted operator;
 this pilot does not yet turn them into authenticated coverage receipts. A denied
 one-shot submission cancels its pending ticket and reports retryable contention;
 failed cancellation or uncertain ledger commit retains evidence and fails closed.
-A persistent pending queue with recovery and authenticated identity is still an
-integration requirement, not a cached or fabricated test verdict.
+The private socket accepts one bounded pending job per project, retains its
+original ledger ticket and captured source until an idle host tick can admit it,
+and reports Queued with queue time. The configured job time is also a separate
+upper bound on admission waiting; execution time begins after reservation.
+Pending cancellation removes only that exact ticket without launching a child.
+The trusted controller must arrange recovery after process loss; a retained
+ledger entry without a live broker fails closed and cannot be replayed.
+Cross-restart receipt recovery and OS-level enforcement remain open.
 
 Source-only regressions exercise an actual sealed test fixture subprocess held
 at a FIFO rendezvous, a separate short fixture worker admitted while the long

@@ -1120,8 +1120,19 @@ impl Pool {
         })
     }
     pub fn try_start(&self, ticket: Ticket, available: &Available) -> Result<Option<Lease>> {
+        self.try_start_with(ticket, available, LOCK_WAIT)
+    }
+    pub fn try_start_now(&self, ticket: Ticket, available: &Available) -> Result<Option<Lease>> {
+        self.try_start_with(ticket, available, std::time::Duration::ZERO)
+    }
+    fn try_start_with(
+        &self,
+        ticket: Ticket,
+        available: &Available,
+        wait: std::time::Duration,
+    ) -> Result<Option<Lease>> {
         let n = self.ticket(ticket)?;
-        let granted = self.transaction(|l| {
+        let granted = self.transaction_with(wait, |l| {
             let e = l.entries.get(&n).ok_or_else(|| invalid("unknown ticket"))?;
             check(!e.active, "ticket already active")?;
             let points = self.mount_view()?;
