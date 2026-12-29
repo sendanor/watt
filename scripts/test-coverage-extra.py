@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -41,12 +42,35 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extra.validated_plan(altered, plan)
 
-    def test_required_thread_cache_selector_exists_before_discovery(self):
-        prefix = "host::cache::tests::"
-        case, = [name.removeprefix(prefix) for name in extra.CASES["threads"]["unit"]
-                 if name.startswith(prefix)]
-        source = (here.parent / "tests/unit/cache.rs").read_text()
-        self.assertIn(f"#[test]\nfn {case}(", source)
+    def test_exact_unfiltered_linux_targets_match_source_and_deny_substitutions(self):
+        for mode, (_, _, _, target) in extra.TARGETS.items():
+            source = (here.parent / target).read_text()
+            rows = re.findall(r'^(?:#\[cfg\((.+)\)\]\n)?#\[test\]\nfn (\w+)\(', source, re.MULTILINE)
+            cases = [name for guard, name in rows if not guard or guard == 'target_os = "linux"']
+            self.assertEqual(sorted(cases), sorted(extra.CASES[mode]["integration"]))
+            for case in [*cases, "unreviewed"]:
+                plan = self.plan()
+                selected = sorted(set(cases) ^ {case})
+                plan["modes"][mode]["integration"] = {"all": selected, "run": selected}
+                with self.assertRaises(ValueError):
+                    extra.validated_plan(plan, plan)
+
+    def test_required_unit_selectors_exist_before_discovery(self):
+        files = {
+            "host::cache::tests": "tests/unit/cache.rs",
+            "measure::profile::reports::tests": "tests/unit/profile_reports.rs",
+            "native_operator::tests": "src/native_operator.rs",
+            "host::exception_native_host_tests": "tests/unit/exception_native_host.rs",
+        }
+        for mode, cases in extra.CASES.items():
+            for case in cases["unit"]:
+                prefix, name = case.rsplit("::", 1)
+                source = (here.parent / files[prefix]).read_text()
+                self.assertRegex(source, rf"(?m)^ *#\[test\]\n *fn {name}\(")
+                plan = self.plan()
+                plan["modes"][mode]["unit"]["run"].remove(case)
+                with self.assertRaisesRegex(ValueError, "missing required case"):
+                    extra.validated_plan(plan, plan)
 
     def test_actual_process_path_and_terminal_status(self):
         path = self.root / "binary"

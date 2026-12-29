@@ -25,20 +25,12 @@ require = REGIONS.require
 digest = REGIONS.digest
 LOCK = 9
 
+# The Linux coverage and offline distribution gates require the same
+# unfiltered integration targets. Keep the platform policy in one place.
+SEED = runpy.run_path(str(HERE / "seed-package.py"))
 CASES = {
     "operator": {
-        "integration": {
-            "operator_runs_allowed_sets_without_widening_ordinary_authority_or_caches",
-            "operator_refuses_bad_requests_invalid_modules_and_other_proposals",
-            "operator_exceptions_runs_pure_source_and_saved_bytes_without_widening_authority",
-            "operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_grants",
-            "operator_memory64_runs_exact_saved_bytes_and_preserves_ordinary_authority",
-            "operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_execution",
-            "operator_memory64_profile_reports_exact_mixed_growth_and_numeric_results",
-            "operator_memory64_profile_refuses_ungranted_routes_and_withholds_reports_on_traps",
-            "operator_exceptions_keep_original_source_sites_before_dispatch",
-            "operator_exceptions_keep_throw_trap_and_caller_frames_on_pure_and_wasi_paths",
-        },
+        "integration": {name.decode("ascii") for name in SEED["OPERATOR_TESTS"] | SEED["LINUX_OPERATOR_TESTS"]},
         "unit": {
             "native_operator::tests::profile_input_rejects_fifo_and_replaced_path_without_reading_replacement",
             "native_operator::tests::feature_on_ordinary_identity_cannot_construct_operator_authority",
@@ -48,12 +40,7 @@ CASES = {
         },
     },
     "threads": {
-        "integration": {
-            "explicit_fixed_shared_pair_preserves_default_denial_and_checks_real_atomic_operations",
-            "after_actual_wake_deadline_or_cancellation_reaps_the_pair_without_publishing",
-            "pin_rejects_nonregular_or_replaced_inode_and_hidden_ticket_wait_is_bounded",
-            "fixed_pair_checks_memory_indices_zero_growth_and_busy_cancellation",
-        },
+        "integration": {name.decode("ascii") for name in SEED["THREAD_TESTS"]},
         "unit": {
             "host::cache::tests::engines_support_typed_and_external_values_without_gc_or_relaxed_simd",
             "measure::profile::reports::tests::profile_engines_enforce_the_raw_module_profile",
@@ -90,7 +77,8 @@ def validated_plan(plan, base):
             require(CASES[mode][kind] <= set(selection["run"]) <= set(selection["all"]),
                     "missing required case")
             if kind == "integration":
-                require(selection["all"] == selection["run"], "integration inventory cannot be filtered")
+                require(selection["all"] == selection["run"] == sorted(CASES[mode][kind]),
+                        "integration inventory differs from the exact Linux target")
     if "prepared_sha256" in plan:
         require(set(plan["prepared_sha256"]) == set(CASES)
                 and all(re.fullmatch(r"[a-f0-9]{64}", value)
@@ -540,6 +528,7 @@ def main():
                 "integration": {"all": actual["integration"], "run": actual["integration"]},
             }
         REGIONS.identity(root, base)
+        validated_plan(plan, base)
         candidate = work / "extra-review-plan.json"
         json_new(candidate, plan)
         print(f"Actual artifact inventory requires review: {candidate} SHA256={digest(candidate)}")

@@ -47,6 +47,8 @@ def directory_identity(path):
 
 def run_identity(work, receipt):
     SHARDS["work_directory"](str(work))
+    require(work != receipt and not receipt.is_relative_to(work),
+            "receipt must survive scratch cleanup")
     lock = (work / ".watt-test-lock").lstat()
     return {"work": str(work), "receipt": str(receipt),
             "work_id": directory_identity(work), "receipt_id": directory_identity(receipt),
@@ -302,8 +304,20 @@ def classifier_result(receipt):
     return json.loads(spec), status, output.decode("utf-8")
 
 
+def record_assessment(receipt, result):
+    # A previous attempt may have completed verification but failed to
+    # reacquire the lease. Recompute everything before allowing a retry.
+    final = receipt / "four-profile-final.json"
+    if final.exists():
+        require(final.is_file() and not final.is_symlink()
+                and final.read_text() == json.dumps(result, sort_keys=True, indent=2) + "\n",
+                "existing final assessment differs")
+    else:
+        json_new(final, result)
+
+
 def finalize(root, work, receipt, reviewed):
-    require(not (receipt / "COMPLETE").exists() and not (receipt / "four-profile-final.json").exists(),
+    require(not (receipt / "COMPLETE").exists() and not (receipt / "COMPLETE").is_symlink(),
             "coverage receipt already finalized")
     base = verify_base(root, work, receipt)
     combined, status, output = classifier_result(receipt)
@@ -353,10 +367,11 @@ def finalize(root, work, receipt, reviewed):
             and digest(receipt / "four-profile-review.log") == status["review_log_sha256"]
             and json.loads((receipt / "four-profile-status.json").read_bytes()) == status,
             "classifier evidence changed during finalization")
-    json_new(receipt / "four-profile-final.json", {
+    result = {
         "status": 0, "reviewed_delta_sha256": reviewed, "spec_sha256": status["spec_sha256"],
         "review_log_sha256": status["review_log_sha256"],
-        "base_seal_sha256": digest(receipt / "base-seal.json"), "extra_manifests": manifests})
+        "base_seal_sha256": digest(receipt / "base-seal.json"), "extra_manifests": manifests}
+    record_assessment(receipt, result)
     print("Verified four independently retained same-run coverage scopes; exact mapping review accepted.")
 
 

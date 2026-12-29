@@ -69,15 +69,7 @@ coverage_resume() {
         --reviewed-delta-sha256 "$1"
     coverage_commit=$(git rev-parse HEAD)
     coverage_tree=$(git rev-parse 'HEAD^{tree}')
-    coverage_evidence_finish 0
-    # Only the current approved complete gate may collect its own private
-    # scratch. Retained receipt objects, profiles and manifests stay intact.
-    exec 9>&-
-    (
-        flock -n 8 || exit 2
-        [ "$(cat "$work/.watt-test-owner")" = watt-sharded-retained-v1 ] || exit 2
-        rm -rf "$work"
-    ) 8<"$work/.watt-test-lock"
+    coverage_joint_finish
     exit 0
 }
 case "${1:-}" in
@@ -217,8 +209,8 @@ fi
 # Restore the normal binary so subsequent commands do not write raw profiles.
 cargo build --locked "$@"
 
-find src -type f -name '*.rs' -print | sort > "$work/expected"
-sed -n 's|^SF:.*/src/|src/|p' "$out/rust.lcov" | sort > "$work/measured"
+find src -type f -name '*.rs' -print | LC_ALL=C sort > "$work/expected"
+sed -n 's|^SF:.*/src/|src/|p' "$out/rust.lcov" | LC_ALL=C sort > "$work/measured"
 gate=0
 if [ "$four_gate" = 1 ]; then
     python3 -IB scripts/coverage-profile-regions.py --inventory-only | \
@@ -251,7 +243,7 @@ if [ "$jit_gate" = 1 ]; then
             # record its independently verified object/profile manifest.
             if [ -f "$work/jit.measured" ] &&
                 [ "$(cat "$work/jit.measured")" = 'src/host/test_jit_cache.rs' ] &&
-                (cat "$work/measured" "$work/jit.measured" | sort > "$work/joint.measured") &&
+                (cat "$work/measured" "$work/jit.measured" | LC_ALL=C sort > "$work/joint.measured") &&
                 { [ "$four_gate" = 1 ] || diff -u "$work/expected" "$work/joint.measured"; } &&
                 cp "$work/jit.measured" "$coverage_evidence/jit.measured" &&
                 (cd "$coverage_evidence/jit" && sha256sum --quiet -c SHA256SUMS); then

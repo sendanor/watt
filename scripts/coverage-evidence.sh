@@ -53,8 +53,8 @@ coverage_evidence_begin() {
     # tree is unaffected. Check before spending time running the test gate.
     coverage_commit=$(git rev-parse HEAD) || return 1
     coverage_tree=$(git rev-parse 'HEAD^{tree}') || return 1
-    status=$(git status --porcelain --untracked-files=all) || return 1
-    [ -z "$status" ] || {
+    coverage_git_status=$(git status --porcelain --untracked-files=all) || return 1
+    [ -z "$coverage_git_status" ] || {
         echo 'Retaining coverage evidence requires a clean tracked checkout.' >&2
         return 1
     }
@@ -96,8 +96,8 @@ coverage_evidence_begin() {
     ) || return 1
     # Reject a nonignored destination inside the checkout now, not after
     # a long gate; it would break the source identity check.
-    status=$(git status --porcelain --untracked-files=all) || return 1
-    [ -z "$status" ] || {
+    coverage_git_status=$(git status --porcelain --untracked-files=all) || return 1
+    [ -z "$coverage_git_status" ] || {
         echo 'Coverage evidence destination must not dirty the checkout.' >&2
         return 1
     }
@@ -124,10 +124,10 @@ coverage_evidence_finish() {
     # Never label a receipt complete if the source changed while measuring.
     commit=$(git rev-parse HEAD) || return 1
     tree=$(git rev-parse 'HEAD^{tree}') || return 1
-    status=$(git status --porcelain --untracked-files=all) || return 1
+    coverage_git_status=$(git status --porcelain --untracked-files=all) || return 1
     if [ "$commit" != "$coverage_commit" ] ||
        [ "$tree" != "$coverage_tree" ] ||
-       [ -n "$status" ] ||
+       [ -n "$coverage_git_status" ] ||
        ! sha256sum --quiet -c "$coverage_evidence/source.sha256"; then
         echo 'Coverage evidence source changed during the run.' >&2
         return 1
@@ -135,6 +135,7 @@ coverage_evidence_finish() {
     (
         umask 077
         cd "$coverage_evidence" || exit 1
+        [ ! -e COMPLETE ] && [ ! -L COMPLETE ] || exit 1
         joint_status=$1
         printf 'coverage_gate_exit=%s\n' "$joint_status" > outcome.txt || exit 1
         set --
@@ -166,7 +167,28 @@ coverage_evidence_finish() {
         fi
         sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
             summary.profdata rust.lcov rust.txt tests.log outcome.txt "$@" > SHA256SUMS &&
-        sha256sum --quiet -c SHA256SUMS &&
-        printf '%s\n' watt-coverage-evidence-v1 > COMPLETE
+        sha256sum --quiet -c SHA256SUMS || exit 1
+        # Readers must never see a short marker or a replaced receipt.
+        marker=$(mktemp .complete.XXXXXXXX) || exit 1
+        printf '%s\n' watt-coverage-evidence-v1 > "$marker" || exit 1
+        ln -T "$marker" COMPLETE || exit 1
+        rm -f "$marker" || echo 'Warning: retained temporary coverage marker.' >&2 || :
     )
+}
+
+# Run in the original shell. A subshell would keep the old descriptor alive
+# and make a surviving producer indistinguishable from our own caller.
+coverage_joint_finish() {
+    exec 8<"$work/.watt-test-lock"
+    [ /proc/self/fd/8 -ef /proc/self/fd/9 ] || return 2
+    exec 9>&-
+    flock -n 8 || { echo 'Coverage descendant still owns the run.' >&2; return 2; }
+    [ -d "$work" ] && [ ! -L "$work" ] &&
+        [ /proc/self/fd/8 -ef "$work/.watt-test-lock" ] &&
+        [ ! -L "$work/.watt-test-owner" ] &&
+        [ "$(cat "$work/.watt-test-owner")" = watt-sharded-retained-v1 ] || return 2
+    coverage_evidence_finish 0 || return 2
+    # COMPLETE commits the verified outcome. Keep this lease through
+    # collection and never invalidate a committed verdict on a cleanup error.
+    rm -rf "$work" || echo "Warning: coverage passed but scratch cleanup failed: $work" >&2 || :
 }

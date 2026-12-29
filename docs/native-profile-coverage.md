@@ -156,10 +156,10 @@ python3 -IB scripts/coverage-extra.py "$work" "$receipt" "$verified_base_spec" \
 A pre-reviewed complete list can instead use the one-shot command without
 `--resume`. The current thread integration inventory has four actual Linux
 tests (including fixed-pair memory index/zero growth/busy cancellation).
-All integration cases must execute; only explicitly reviewed feature-unit
-selectors are run. Future additions are reviewed against actual libtest
-discovery. The source-only required selectors are a lower bound, never a
-substitute for the complete actual test listing. The original complete
+The complete Linux integration listings must match the named operator and
+thread tests in `scripts/seed-package.py`. All those cases must execute.
+The required unit selectors are a lower bound. Review the complete actual
+libtest discovery before adding any other unit selectors. The original complete
 ordinary and JIT suites are not rerun by this runner. A completed extra
 scope from this exact run can be verified and reused if the other scope
 failed; an incomplete scope is retained rather than overwritten.
@@ -245,9 +245,14 @@ identities, approved extra plan and all four statuses. It recomputes
 the reviewed exact mapping digest from the already evaluated immutable
 spec/log, so it does not rerun tests or LLVM exports. Any missing,
 changed, failed or uncovered evidence returns nonzero and preserves the
-private directory. Only an actual joint pass writes
-`four-profile-final.json`, the complete receipt and the final pass status.
-No phase may accept evidence from another checkout, lease or run.
+private directory. The checked assessment in `four-profile-final.json`
+is provisional until the runner reacquires the same lease, checks ownership,
+verifies the receipt checksums and publishes `COMPLETE` atomically. If a
+descendant still holds the lease, retry finalization after it exits. The
+runner revalidates the evidence and requires an identical assessment.
+A later scratch cleanup failure produces a warning and leaves the verified
+result in force. No phase may accept evidence from another checkout, lease
+or run.
 
 LLVM may report more summary lines than explicit LCOV DA rows; compare
 LF/LH/FNF/FNH with the exact matching LLVM JSON file summary, check each

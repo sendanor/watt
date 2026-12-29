@@ -117,6 +117,20 @@ class Joint(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "classifier status"):
                 joint.classifier_result(root)
 
+    def test_retry_after_lease_failure_requires_identical_assessment(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = {"status": 0, "source": "fixture"}
+            final = root / "four-profile-final.json"
+            joint.record_assessment(root, result)
+            original = final.stat()
+            joint.record_assessment(root, result)
+            self.assertEqual(original.st_ino, final.stat().st_ino)
+            with self.assertRaisesRegex(ValueError, "existing final assessment"):
+                joint.record_assessment(root, dict(result, source="changed"))
+            self.assertEqual(json.loads(final.read_bytes()), result)
+            self.assertFalse((root / "COMPLETE").exists())
+
     def test_manifest_exact_membership_and_content(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work).resolve()

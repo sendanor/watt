@@ -87,6 +87,66 @@ printf changed >> Cargo.lock
 if coverage_evidence_finish 0 2>/dev/null; then exit 1; fi
 test ! -e "$scratch/changed/COMPLETE"
 git restore Cargo.lock
+# Exercise finalization with a real lease and synthetic artifacts. The
+# duplicate descriptor models a surviving child without a timing race.
+for scenario in held wrong-owner swapped cleanup success; do
+    (
+        work=$scratch/work-$scenario
+        mkdir "$work"
+        printf '%s\n' watt-sharded-retained-v1 > "$work/.watt-test-owner"
+        exec 9>"$work/.watt-test-lock"
+        flock -n 9
+        WATT_COVERAGE_EVIDENCE_DIR=$scratch/joint-$scenario
+        coverage_evidence_begin
+        preserve
+        four_gate=1
+        jit_gate=1
+        (
+            cd "$coverage_evidence"
+            mkdir jit extra-operator extra-threads
+            for name in reviewed-inventory.json shard-receipts.json build-profile-receipts.json \
+                    base-seal.json base-spec.json jit-cli-joint.profdata approved-extra-plan.json \
+                    approved-extra-plan.sha256 four-profile-spec.json four-profile-review.log \
+                    four-profile-status.json four-profile-final.json extra-operator/SHA256SUMS \
+                    extra-threads/SHA256SUMS; do
+                echo fixture > "$name"
+            done
+            echo 0 > ordinary.status
+            echo 0 > jit.status
+            echo src/host/test_jit_cache.rs > jit.measured
+            (cd jit && echo data > profile && sha256sum profile > SHA256SUMS)
+        )
+        case "$scenario" in
+            held) exec 7<&9 ;;
+            wrong-owner) echo other > "$work/.watt-test-owner" ;;
+            swapped) mv "$work/.watt-test-lock" "$work/stale" && : > "$work/.watt-test-lock" ;;
+            cleanup) rm() { [ "$1" != -rf ] && command rm "$@"; } ;;
+        esac
+        result=0
+        coverage_joint_finish 2>"$scratch/$scenario.log" || result=$?
+        case "$scenario" in
+            held|wrong-owner|swapped)
+                test "$result" = 2
+                test ! -e "$coverage_evidence/COMPLETE"
+                test -d "$work" ;;
+            cleanup|success)
+                test "$result" = 0
+                test "$(cat "$coverage_evidence/COMPLETE")" = watt-coverage-evidence-v1
+                (cd "$coverage_evidence" && sha256sum --quiet -c SHA256SUMS)
+                if [ "$scenario" = cleanup ]; then
+                    grep -q 'Warning: coverage passed but scratch cleanup failed' "$scratch/$scenario.log"
+                    test -d "$work"
+                else
+                    test ! -e "$work"
+                fi ;;
+        esac
+    )
+done
+# A second publication must leave the entire first receipt unchanged.
+coverage_evidence=$scratch/receipt-0
+if coverage_evidence_finish 1; then exit 1; fi
+test "$(cat "$coverage_evidence/outcome.txt")" = coverage_gate_exit=0
+(cd "$coverage_evidence" && sha256sum --quiet -c SHA256SUMS)
 # A change to retained evidence must fail verification.
 printf changed >> "$scratch/receipt-0/summary.profdata"
 if (cd "$scratch/receipt-0" && sha256sum --quiet -c SHA256SUMS) >/dev/null 2>&1; then exit 1; fi
