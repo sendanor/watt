@@ -1,0 +1,11 @@
+(module
+  ;; A short saved-artifact test has two independently named cases.
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 42)
+  (func (export "add") (param $a i32) (param $b i32) (result i32)
+    (test (args 20 22) (expect 42))
+    local.get $a local.get $b i32.add))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
