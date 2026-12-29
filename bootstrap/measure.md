@@ -246,6 +246,8 @@ Source profiling needs a guest compiler with the `mapped` command. If your priva
 
 ### Export a counter profile
 
+For a native profile with both output paths, the CLI resolves aliases and stages both reports beside their destinations in private directories with a `.writing` suffix. Both parents must permit staging. Existing targets must be writable regular files. On Unix a replacement keeps the same owner, group and read/write bits. The first file system must support a temporary hard link when replacing an existing pprof file. If the second rename fails, the CLI restores the previous pprof or removes the newly created one. Each rename is separate. A concurrent reader can see the first change before the second. A crash or a second filesystem failure during rollback can require manual recovery from `previous` in the pprof staging directory.
+
 Run `profile grow.watt --iterations 2 --report counts.json --pprof counts.pb` in either shell. A successful command saves both files together. Use a `.pb` or `.pprof` suffix. Studio also offers the binary as a download. For a local virtual disk named `dev`, run these commands on the host.
 
 ```sh
