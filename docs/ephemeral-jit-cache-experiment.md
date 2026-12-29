@@ -120,10 +120,14 @@ clean revision. Run the synthetic admission tests with
 Run `python3 -IB scripts/test-coverage-jit-lifecycle.py` on Linux to check
 that an interrupted launcher reaps its child and releases the scratch lock
 both during startup and while a job is active.
-The supplementary driver is designed to run inside the coverage
-launcher with its private scratch lock, ordinary receipt and fresh
-feature target. Integration requires the launcher to call both the
-preflight and the supplemental checks.
+Run `scripts/coverage.sh` without feature or test filters, with a new
+absolute `WATT_COVERAGE_EVIDENCE_DIR`. Set `CARGO_NET_OFFLINE=true` for a
+fully provisioned offline worker. The launcher requires both coverage
+scopes when this feature source is present. It runs the preflight before
+the ordinary suite and again before building the feature in a new target
+under the private run directory. The joint receipt records both statuses
+and authenticates the separately retained feature manifest. An ordinary
+pass alone is not a joint pass.
 
 1. Run the full ordinary suite with the feature disabled. Require every
    executable WATT line and every Rust line and function in its 69

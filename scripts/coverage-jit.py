@@ -95,10 +95,11 @@ def anchors(hits, path, *needles):
         require(hits[path].get(line, 0) > 0, f"missing {path}:{line} {needle}")
 
 
-def build(stage, args):
+def build(stage, work, args):
     # Cargo embeds an absolute CLI path in the environment test. Build all
     # three artifacts together and retain that executable at the original path.
-    target = Path("target/jit-coverage").resolve()
+    target = work / "jit-target"
+    target.mkdir(mode=0o700)
     command = ["cargo", "test", "--no-run", "--locked", *args, "--features", "test-jit-cache",
                "--bin", "watt", "--test", "environment", "--message-format=json"]
     env = dict(os.environ, WATT_COVERAGE_WRAPPER="1",
@@ -178,7 +179,15 @@ def preflight(work, receipt):
     require(not work.is_relative_to(receipt) and not receipt.is_relative_to(work),
             "keep evidence outside scratch")
     require(os.sched_getaffinity(0) and all(shutil.which(name) for name in
-            ("strace", "flock", "llvm-cov", "llvm-profdata")), "missing host tools or CPU")
+            ("strace", "flock", "rustc", "llvm-cov", "llvm-profdata")), "missing host tools or CPU")
+    # Match the producer's LLVM version, not merely command availability.
+    rust = subprocess.check_output(["rustc", "-vV"], text=True, timeout=10)
+    version = re.search(r"^LLVM version:\s*(\d+\.\d+\.\d+)", rust, re.MULTILINE)
+    require(version is not None, "missing Rust LLVM identity")
+    for tool in ("llvm-cov", "llvm-profdata"):
+        text = subprocess.check_output([tool, "--version"], text=True, timeout=10)
+        actual = re.search(r"LLVM version:?\s*(\d+\.\d+\.\d+)", text)
+        require(actual is not None and actual[1] == version[1], f"incompatible LLVM tool: {tool}")
     lock = (work / ".watt-test-lock").lstat()
     require(stat.S_ISREG(lock.st_mode) and lock.st_nlink == 1 and
             os.path.samestat(lock, os.fstat(9)), "scratch ownership descriptor missing")
@@ -416,7 +425,10 @@ def main(work, receipt, args):
     anchors(stock_hits, HOST, "cache::image_engine(")
     stage = receipt / "jit"
     stage.mkdir(mode=0o700)  # No input directory, old counters or accepted stamp.
-    paths = build(stage, args)
+    # Recheck the live host and the inherited lease after the ordinary gate;
+    # no feature compilation begins on stale admission evidence.
+    preflight(work, receipt)
+    paths = build(stage, work, args)
     unit, cli = stage / "unit", stage / "cli"
     objects = {name: digest(stage / name) for name in paths}
     require(len(set(objects.values())) == 3 and set(objects.values()).isdisjoint(before.values()),

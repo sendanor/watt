@@ -107,7 +107,7 @@ def supervise(phase, sig):
 class PairLifecycle(unittest.TestCase):
     def test_interruption_reaps_child_and_releases_lease(self):
         for phase in ("active", "spawn"):
-            for sig in (signal.SIGTERM, signal.SIGHUP):
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
                 with self.subTest(phase=phase, signal=sig.name), tempfile.TemporaryDirectory() as work:
                     result = subprocess.run(
                         [sys.executable, "-IB", HERE, "--supervise", phase, sig.name],

@@ -15,7 +15,15 @@ command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
 export CARGO_TARGET_DIR="$PWD/target"
 out="$CARGO_TARGET_DIR/coverage"
 mkdir -p "$out"
-if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then umask 077; fi
+# The optional executable feature is not optional evidence once its source
+# is present. Ordinary coverage stays feature-off; its separate supplement
+# is a mandatory second scope on the same clean revision.
+jit_gate=0
+if [ -e src/host/test_jit_cache.rs ]; then
+    jit_gate=1
+    [ "$#" = 0 ] || { echo 'Private JIT coverage requires the full unfiltered, feature-off suite; set CARGO_NET_OFFLINE for offline operation.' >&2; exit 2; }
+fi
+if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then umask 077; fi
 . ./scripts/scratch.sh
 watt_testdir "$out/run.XXXXXXXX"
 work=$watt_tmp
@@ -33,13 +41,19 @@ coverage_shard_cleanup() {
         rm -rf "$work"
     ) 8<"$work/.watt-test-lock" || :
 }
-if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then
     command -v flock >/dev/null || exit 2
     printf '%s\n' watt-sharded-retained-v1 > "$work/.watt-test-owner"
     trap 'coverage_shard_cleanup "$?"' EXIT
 fi
 . ./scripts/coverage-evidence.sh
 coverage_evidence_begin "$@"
+if [ "$jit_gate" = 1 ]; then
+    [ -n "$coverage_evidence" ] || { echo 'Private JIT coverage requires retained evidence.' >&2; exit 2; }
+    python3 -IB scripts/test-coverage-jit.py
+    python3 -IB scripts/test-coverage-jit-lifecycle.py
+    python3 -IB scripts/coverage-jit.py --preflight "$work" "$coverage_evidence"
+fi
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
     [ -n "$coverage_evidence" ] || { echo 'Sharded coverage requires retained evidence.' >&2; exit 2; }
 fi
@@ -78,12 +92,14 @@ grep '^test result:' "$work/tests.log"
 for source in bootstrap/*.watt; do
     grep -F "${source##*/}: " "$work/tests.log"
 done
-if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then
     # Cargo ended; reacquire on a distinct open description. Any child
     # retaining the original lease means profiles may still be changing.
     exec 9>&-
     exec 9<"$work/.watt-test-lock"
-    flock -n 9 || { echo 'Sharded coverage descendants still own the run.' >&2; exit 2; }
+    flock -n 9 || { echo 'Coverage descendants still own the run.' >&2; exit 2; }
+fi
+if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
     WATT_TEST_SCRATCH="$work" python3 scripts/coverage-shards.py --verify >> "$work/tests.log"
     unit=$(cat "$work/unit-object")
     cp "$work/reviewed-inventory.json" "$coverage_evidence/reviewed-inventory.json"
@@ -104,7 +120,7 @@ if ! coverage_evidence_objects "$CARGO_TARGET_DIR/debug/watt" "$unit" \
     "$work/merged" "$out/rust.lcov" "$out/rust.txt" "$work/tests.log"; then
     echo 'Coverage evidence copy incomplete; the test gate continues.' >&2
     evidence_complete=0
-    [ -z "${WATT_COVERAGE_SHARDS:-}" ] || exit 2
+    [ -z "${WATT_COVERAGE_SHARDS:-}" ] && [ "$jit_gate" = 0 ] || exit 2
 fi
 # Restore the normal binary so subsequent commands do not write raw profiles.
 cargo build --locked "$@"
@@ -112,7 +128,16 @@ cargo build --locked "$@"
 find src -type f -name '*.rs' -print | sort > "$work/expected"
 sed -n 's|^SF:.*/src/|src/|p' "$out/rust.lcov" | sort > "$work/measured"
 gate=0
-diff -u "$work/expected" "$work/measured" || gate=$?
+if [ "$jit_gate" = 1 ]; then
+    # The complete inventory remains all 70 files. The ordinary executable
+    # cannot contain the feature-only guard, whose own counters must follow.
+    grep -vxF 'src/host/test_jit_cache.rs' "$work/expected" > "$work/ordinary.expected"
+    [ "$(wc -l < "$work/expected" | tr -d ' ')" = 70 ] &&
+        [ "$(wc -l < "$work/ordinary.expected" | tr -d ' ')" = 69 ] || gate=2
+    diff -u "$work/ordinary.expected" "$work/measured" || gate=$?
+else
+    diff -u "$work/expected" "$work/measured" || gate=$?
+fi
 # WATT-004 Compare the full inventory and exact totals, including failure replay.
 # Check exact counts. A percentage rounded to 100.00 can hide missed lines.
 awk -F: '
@@ -122,12 +147,46 @@ awk -F: '
     /^FNH:/ { called += $2 }
     END { exit !(lines && functions && lines == hit && functions == called) }
 ' "$out/rust.lcov" || gate=$?
-# The optional receipt contains the true gate outcome, including a coverage
-# miss, so an uncovered line can be investigated without losing its profile.
+if [ "$jit_gate" = 1 ]; then
+    printf '%s\n' "$gate" > "$coverage_evidence/ordinary.status"
+    if [ "$gate" = 0 ]; then
+        if python3 -IB scripts/coverage-jit.py "$work" "$coverage_evidence"; then
+            # The supplement must prove exactly the one absent source and
+            # record its independently verified object/profile manifest.
+            if [ -f "$work/jit.measured" ] &&
+                [ "$(cat "$work/jit.measured")" = 'src/host/test_jit_cache.rs' ] &&
+                (cat "$work/measured" "$work/jit.measured" | sort > "$work/joint.measured") &&
+                diff -u "$work/expected" "$work/joint.measured" &&
+                cp "$work/jit.measured" "$coverage_evidence/jit.measured" &&
+                (cd "$coverage_evidence/jit" && sha256sum --quiet -c SHA256SUMS); then
+                printf '%s\n' 0 > "$coverage_evidence/jit.status"
+            else
+                gate=2
+                printf '%s\n' "$gate" > "$coverage_evidence/jit.status"
+            fi
+        else
+            gate=$?
+            printf '%s\n' "$gate" > "$coverage_evidence/jit.status"
+        fi
+        # Any descendant that outlives the supplement holds the original
+        # lease and prevents a clean joint verdict or scratch deletion.
+        exec 9>&-
+        exec 9<"$work/.watt-test-lock"
+        if ! flock -n 9; then
+            echo 'Private JIT coverage descendants still own the run.' >&2
+            gate=2
+            printf '%s\n' "$gate" > "$coverage_evidence/jit.status"
+        fi
+    else
+        printf '%s\n' not-run > "$coverage_evidence/jit.status"
+    fi
+fi
+# The receipt records the actual joint outcome, including a coverage miss.
+# Neither an ordinary-only pass nor a missing feature receipt can pass.
 if [ "$evidence_complete" = 1 ]; then
     if ! coverage_evidence_finish "$gate"; then
         echo 'Coverage evidence incomplete; see the independent gate status.' >&2
-        [ -z "${WATT_COVERAGE_SHARDS:-}" ] || exit 2
+        [ -z "${WATT_COVERAGE_SHARDS:-}" ] && [ "$jit_gate" = 0 ] || exit 2
     fi
 fi
 exit "$gate"
