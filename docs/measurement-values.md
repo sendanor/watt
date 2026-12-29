@@ -1,6 +1,6 @@
 # Numeric arguments and results in profiles
 
-The native CLI, local WATTLE and WATT Studio support numeric `profile` calls. The command reads the parameter and result types of the selected Wasm export. Use `--invoke NAME` to select an export other than `main`. Supply one `--arg VALUE` per parameter, in declaration order. The same arguments apply to each iteration and each measurement pass. The [profiling budgets](../bootstrap/measure.md#profiling-limits) still apply.
+The native CLI, local WATTLE and Studio built from this checkout support numeric `profile` calls. The command reads the parameter and result types of the selected Wasm export. Use `--invoke NAME` to select an export other than `main`. Supply one `--arg VALUE` per parameter, in declaration order. The same arguments apply to each iteration and each measurement pass. The [profiling budgets](../bootstrap/measure.md#profiling-limits) still apply.
 
 Try the [profile fixture](../tests/measurement-args.wat.txt) from a checkout with the native CLI built.
 
@@ -40,6 +40,16 @@ The first profile includes source positions. The second uses offsets in the save
 Save the [same source](../tests/measurement-args.wat.txt) as `values.wat` in Studio. Run the three lines between `COMMANDS` above individually in the terminal. The interpreter checks the export signature and parses the arguments before instantiation on every pass. An older runtime that lacks `profile2` rejects a request with arguments.
 
 The Wasm module, UTF-8 export name and JSON array of argument strings share a 1 MiB input allowance on each pass. The plain, counted and optional sampled copies each have two million fuel units for all iterations together. See [Studio counter collection](../studio/PORTABILITY.md#studio-counter-collection) for the runtime interface.
+
+### Studio package measurement
+
+The local Wasmi 0.46.0 build at `76e6f57` uses `wast` 217.0.1 for numeric
+argument literals. In a comparison with the same 61 staged files, only
+`worker/runtime.wasm` changed. It grew from 1,746,414 to 1,808,489 bytes.
+The 33 Worker files grew from 3,668,174 to 3,730,249 bytes in total.
+Summing individual gzip level 9 sizes gave 892,767 and 914,932 bytes,
+an increase of 22,165 bytes. These local measurements exclude deployment
+settings. The running site may use an earlier runtime.
 
 ## Reading the report
 

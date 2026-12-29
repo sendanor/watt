@@ -209,7 +209,7 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
-WATT Studio accepts the same [numeric profile arguments](../docs/measurement-values.md#run-the-workload-in-watt-studio) as local WATTLE. Each interpreter pass has 1 MiB for the module, export name and optional argument array together. All 1 to 100 calls in a pass share two million fuel units.
+WATT Studio built from this checkout accepts the same [numeric profile arguments](../docs/measurement-values.md#run-the-workload-in-watt-studio) as local WATTLE. Each interpreter pass has 1 MiB for the module, export name and optional argument array together. All 1 to 100 calls in a pass share two million fuel units.
 
 The native CLI and local WATTLE profile closed modules with [numeric parameters and results](../docs/measurement-values.md). They select `main` by default. Use `--invoke NAME` and supply one `--arg VALUE` for each parameter. The original `() -> i32` signature keeps its scalar report. Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The native host imposes no additional Wasmtime memory-size cap unless `WATT_MEMORY_BYTES` is configured.
 
