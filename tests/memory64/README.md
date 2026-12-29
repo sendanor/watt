@@ -74,3 +74,46 @@ denial without mutation and measured growth per selected memory. The
 [existing invalid list](../compat-invalid.txt) still treats a valid i64
 declaration as unsupported. Replace that expectation only when the shared
 profile changes.
+
+## Staged C0 build implementation (not yet a shared profile change)
+
+This isolated candidate adds memory64 to C0 build validation only, with
+explicit rejection of imported and defined table64 despite the pinned
+validator's coupled feature flag. Ordinary valid modules keep their
+original validation path; only failed build validation with a memory64
+declaration retries with the wide proposal. Runtime `validate` and the
+Wasmtime engine configuration still deny memory64 execution, and valid
+build-only output is not an execution receipt. Keep the shared C1/C3
+negative corpus and its current rejection case until the guest compiler
+is updated. The native CLI controls replace only the previous C0 denial
+of the valid declaration with C0 build acceptance and explicit runtime
+refusal; all other negative inputs and output-preservation checks remain.
+
+The next compiler slice must retain per-memory width in the existing
+100-slot index space, without overwriting adjacent compiler arenas. In
+`bootstrap/compiler.watt`, `$memory` and `$limits` must parse unsigned
+64-bit pages for i64 declarations and encode the memory64 flag and ULEB64
+limits, up to 2^48 pages without allocating them. Keep `$state-number`
+index resolution identical; add width lookup for `$memarg` (64-bit
+unsigned offsets for wide memory, 32-bit bound for narrow memory),
+`memory.size`/`memory.grow` stack and result typing, scalar/SIMD load/store,
+data initializers, and `memory.copy`, `memory.fill`, `memory.init` with
+the correct selected-memory width and mixed-width length rule. Preserve
+inline-data sizing and existing WATT field/layout rules; test imported,
+defined and mixed memory indices. Table64 must remain rejected.
+
+Before runtime enablement, update native `src/measure/probes.rs` and
+portable `bootstrap/measure.watt` to read the selected memory width and
+extend `memory.size` only for memory32; add mixed-growth, failed-growth
+and unchanged trap/report controls for both measurement routes. Keep
+unsigned wide offset decoding in all binary walkers. Check the existing
+aggregate limiter against real small memory64 allocations and preserve
+memory32 under the same byte grants. Explicit grants above the memory32
+address-space ceiling need host-representability and resource-policy
+review, not a larger implicit cap or a large allocation test. Studio's
+existing Wasmi server path requires its own compatible address-width,
+validation, grant and measurement checks; no new browser execution path.
+
+The C0 candidate has not been compiled or run. Do not merge it into the
+shared profile or change the public feature status before C1/C3 and the
+native/portable host checks satisfy their own acceptance gates.

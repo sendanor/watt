@@ -1266,9 +1266,116 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
         .lines()
         .chain(include_str!("extended-const-invalid.txt").lines())
     {
+        // Memory64 is now a C0 build-only case, not a malformed module.
+        // Keep the original C1 rejection until its own compiler gate.
+        if invalid == "(module (memory i64 1))" {
+            p.put("input.wat", invalid);
+            p.guest("c1.wasm", &["build", "input.wat", "-o", "keep.wasm"], 2);
+            assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");
+            continue;
+        }
         p.put("input.wat", invalid);
         p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
         assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");
+    }
+}
+
+// WATT-065 staged C0 proof. C1/C3, execution and profiling remain gated.
+#[test]
+fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
+    use wasmparser::{Operator, Parser, Payload, Validator, WasmFeatures};
+    let p = Project::new("memory64-c0-build");
+    let profile = WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64;
+    for (name, source, widths) in [
+        (
+            "access",
+            include_str!("memory64/access.wat.txt"),
+            &[true][..],
+        ),
+        (
+            "mixed",
+            include_str!("memory64/mixed.wat.txt"),
+            &[false, true][..],
+        ),
+        (
+            "imported",
+            r#"(module (import "env" "mem" (memory i64 1 2)) (func (export "size") (result i64) memory.size))"#,
+            &[true][..],
+        ),
+        (
+            "ceiling",
+            "(module (memory i64 0 281474976710656))",
+            &[true][..],
+        ),
+    ] {
+        p.put("input.wat", source);
+        p.cli(&["build", "input.wat", "-o", "out.wasm"], 0);
+        p.cli(&["check", "out.wasm"], 0);
+        let bytes = p.read("out.wasm");
+        Validator::new_with_features(profile)
+            .validate_all(&bytes)
+            .unwrap();
+        let mut actual = Vec::new();
+        let mut far = false;
+        for item in Parser::new(0).parse_all(&bytes) {
+            match item.unwrap() {
+                Payload::ImportSection(imports) => {
+                    for item in imports {
+                        if let wasmparser::TypeRef::Memory(memory) = item.unwrap().ty {
+                            actual.push(memory.memory64);
+                        }
+                    }
+                }
+                Payload::MemorySection(memories) => {
+                    actual.extend(memories.into_iter().map(|m| m.unwrap().memory64));
+                }
+                Payload::CodeSectionEntry(body) => {
+                    for op in body.get_operators_reader().unwrap() {
+                        if let Operator::I32Store8 { memarg } = op.unwrap() {
+                            far |= memarg.offset == 4294967296;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(actual.as_slice(), widths, "{name}");
+        assert_eq!(far, name == "access");
+        if name != "ceiling" {
+            let error = p.cli(&["run", "out.wasm"], 2);
+            assert!(error.contains("memory64 is not supported"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn memory64_c0_rejects_width_mismatches_and_table64_without_overwriting_output() {
+    let p = Project::new("memory64-c0-rejections");
+    p.put("keep.wasm", "original");
+    let invalid = include_str!("memory64/invalid.txt");
+    let mut cases = 0;
+    for source in invalid
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(";;"))
+    {
+        cases += 1;
+        p.put("input.wat", source);
+        p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
+        assert_eq!(p.read("keep.wasm"), b"original", "{source}");
+    }
+    assert_eq!(cases, 13);
+    for source in [
+        "(module (table i64 1 funcref))",
+        "(module (import \"env\" \"t\" (table i64 1 funcref)))",
+        "(module (memory i64 1) (table i64 1 funcref))",
+    ] {
+        p.put("input.wat", source);
+        let error = p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
+        assert!(
+            error.contains("table64 remains unsupported"),
+            "{source}: {error}"
+        );
+        assert_eq!(p.read("keep.wasm"), b"original", "{source}");
     }
 }
 

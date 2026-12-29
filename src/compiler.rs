@@ -26,20 +26,31 @@ pub struct Build {
 // The validator includes decoded export names verbatim. Keep its binary
 // offset for source mapping, but never let a name add a line to the log.
 #[derive(Debug)]
-struct ValidationError(wasmparser::BinaryReaderError);
+struct ValidationError {
+    message: String,
+    offset: usize,
+}
+
+impl From<wasmparser::BinaryReaderError> for ValidationError {
+    fn from(error: wasmparser::BinaryReaderError) -> Self {
+        Self {
+            message: error.to_string(),
+            offset: error.offset(),
+        }
+    }
+}
 
 impl std::fmt::Display for ValidationError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(&crate::output::single_line(&self.0.to_string()))
+        out.write_str(&crate::output::single_line(&self.message))
     }
 }
 
 impl std::error::Error for ValidationError {}
 
 // The runtime profile is deliberately narrower than the C0 build profile.
-// Keep ordinary modules on the single validation path. If validation fails,
-// retry with only standard exceptions added. This recognizes exception types
-// and instructions even without tags, and keeps malformed module diagnostics.
+// Keep ordinary modules on the single validation path. Build-only proposals
+// are considered only after rejection by the narrower execution profile.
 fn runtime_profile() -> WasmFeatures {
     // WASM2 includes fixed-width SIMD and nullable function and external
     // references. Extended constants add integer add/sub/mul. Reading a
@@ -56,6 +67,11 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
         .is_err()
     {
         validate_for_build(bytes)?;
+        if memory_widths(bytes)?.0 {
+            bail!(crate::host::Rejection(
+                "WebAssembly memory64 is not supported by the Wasmtime runtime".into()
+            ));
+        }
         bail!(crate::host::Rejection(
             "WebAssembly exception handling is not supported by the Wasmtime runtime".into()
         ));
@@ -63,14 +79,69 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Typed function references, Wasm GC, legacy exceptions and relaxed SIMD
-// remain disabled. Successful compilation does not authorize execution.
+// The pinned wasmparser MEMORY64 flag also admits table64. Detect the
+// actual memory declaration and keep imported and defined table64 outside
+// this build-only experiment. Offsets are binary locations for diagnostics.
+fn memory_widths(bytes: &[u8]) -> Result<(bool, Option<usize>)> {
+    let mut wide = false;
+    let mut table64 = None;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::ImportSection(imports) => {
+                for item in imports.into_iter_with_offsets() {
+                    let (at, import) = item?;
+                    match import.ty {
+                        TypeRef::Memory(memory) => wide |= memory.memory64,
+                        TypeRef::Table(table) if table.table64 => {
+                            table64.get_or_insert(at);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Payload::MemorySection(memories) => {
+                for memory in memories {
+                    wide |= memory?.memory64;
+                }
+            }
+            Payload::TableSection(tables) => {
+                for item in tables.into_iter_with_offsets() {
+                    let (at, table) = item?;
+                    if table.ty.table64 {
+                        table64.get_or_insert(at);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((wide, table64))
+}
+
+// Typed function references, Wasm GC, table64, legacy exceptions and
+// relaxed SIMD remain disabled. Successful compilation does not authorize
+// execution; C1/C3 and the portable measurement driver are separate gates.
 pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
-    Validator::new_with_features(runtime_profile() | WasmFeatures::EXCEPTIONS)
-        .validate_all(bytes)
-        .map_err(ValidationError)
-        .context("invalid WebAssembly or unsupported C0 feature")?;
-    Ok(())
+    let base = runtime_profile() | WasmFeatures::EXCEPTIONS;
+    let original = match Validator::new_with_features(base).validate_all(bytes) {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    // Do not change the existing error path for ordinary malformed input.
+    let error = match memory_widths(bytes) {
+        Ok((_, Some(offset))) => ValidationError {
+            message: "WebAssembly table64 remains unsupported by the C0 profile".into(),
+            offset,
+        },
+        Ok((true, None)) => {
+            match Validator::new_with_features(base | WasmFeatures::MEMORY64).validate_all(bytes) {
+                Ok(_) => return Ok(()),
+                Err(error) => error.into(),
+            }
+        }
+        _ => original.into(),
+    };
+    Err(error).context("invalid WebAssembly or unsupported C0 feature")
 }
 
 #[derive(Clone)]
@@ -995,9 +1066,7 @@ impl Linker<'_> {
         if let Err(e) = validate_for_build(&source.wasm) {
             let at = e
                 .downcast_ref::<ValidationError>()
-                .and_then(|error| {
-                    source::binary_location(&source.wat, &source.wasm, error.0.offset())
-                })
+                .and_then(|error| source::binary_location(&source.wat, &source.wasm, error.offset))
                 .unwrap_or_default();
             // Editor diagnostics map the expanded offset back to the original
             // buffer themselves. Render the original byte in the CLI message.
