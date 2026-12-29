@@ -1,6 +1,32 @@
 # Optional, private evidence for one complete instrumented coverage run.
 # Source this helper from coverage.sh. Never use retained evidence as a
 # substitute for running tests on different source, objects or settings.
+# Discover the mandatory optional source scope from the manifest and module
+# declaration, not just the presence of the file that must be measured.
+# A missing, symlinked or inconsistent source fails before any compiler work.
+coverage_jit_mode() {
+    guard=src/host/test_jit_cache.rs
+    [ -f Cargo.toml ] && [ -f src/host/cache.rs ] || {
+        echo 'Missing coverage feature declarations.' >&2; return 2;
+    }
+    feature=0
+    module=0
+    tracked=0
+    if grep -Eq '^[[:space:]]*(test-jit-cache|"test-jit-cache")[[:space:]]*=' Cargo.toml; then feature=1; fi
+    if grep -Eq '^[[:space:]]*mod[[:space:]]+test_jit_cache[[:space:]]*;' src/host/cache.rs; then module=1; fi
+    if command -v git >/dev/null 2>&1 && git ls-files --error-unmatch -- "$guard" >/dev/null 2>&1; then tracked=1; fi
+    if [ "$feature" = 0 ] && [ "$module" = 0 ] && [ "$tracked" = 0 ] &&
+        [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        printf '%s\n' 0
+        return 0
+    fi
+    if [ "$feature" != 1 ] || [ "$module" != 1 ] || [ ! -f "$guard" ] || [ -L "$guard" ]; then
+        echo 'Incomplete private JIT coverage scope: expected Cargo feature, host module and regular guard source.' >&2
+        return 2
+    fi
+    printf '%s\n' 1
+}
+
 coverage_evidence_begin() {
     coverage_evidence=
     requested=${WATT_COVERAGE_EVIDENCE_DIR:-}

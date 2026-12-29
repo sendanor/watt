@@ -7,6 +7,8 @@ if [ "${WATT_COVERAGE_WRAPPER:-}" = 1 ]; then
 fi
 # Keep each run bound to one revision and preserve evidence for every test identity.
 cd "$(dirname "$0")/.."
+. ./scripts/coverage-evidence.sh
+jit_gate=$(coverage_jit_mode) || exit 2
 PATH="$(rustc --print target-libdir)/../bin:$PATH"
 command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
     echo 'Install llvm-tools-preview or matching LLVM tools on PATH.' >&2
@@ -18,9 +20,7 @@ mkdir -p "$out"
 # The optional executable feature is not optional evidence once its source
 # is present. Ordinary coverage stays feature-off; its separate supplement
 # is a mandatory second scope on the same clean revision.
-jit_gate=0
-if [ -e src/host/test_jit_cache.rs ]; then
-    jit_gate=1
+if [ "$jit_gate" = 1 ]; then
     [ "$#" = 0 ] || { echo 'Private JIT coverage requires the full unfiltered, feature-off suite; set CARGO_NET_OFFLINE for offline operation.' >&2; exit 2; }
 fi
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then umask 077; fi
@@ -46,7 +46,6 @@ if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then
     printf '%s\n' watt-sharded-retained-v1 > "$work/.watt-test-owner"
     trap 'coverage_shard_cleanup "$?"' EXIT
 fi
-. ./scripts/coverage-evidence.sh
 coverage_evidence_begin "$@"
 if [ "$jit_gate" = 1 ]; then
     [ -n "$coverage_evidence" ] || { echo 'Private JIT coverage requires retained evidence.' >&2; exit 2; }

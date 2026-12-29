@@ -4,6 +4,7 @@ from hashlib import sha256
 import fcntl
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,57 @@ class Admission(unittest.TestCase):
                 (stage / f"{name}.profraw").write_bytes(b"fixture")
                 with self.assertRaisesRegex(ValueError, "incomplete unit counters"):
                     gate["export"](stage, "unit", {})
+
+    def test_feature_expectation_rejects_missing_guard_before_coverage(self):
+        helper = Path(__file__).with_name("coverage-evidence.sh").resolve()
+        for label, feature, module, source, tracked, expected in (
+            ("baseline", False, False, False, False, 0),
+            ("complete", True, True, True, False, 1),
+            ("missing-guard", True, True, False, False, 2),
+            ("manifest-only", True, False, False, False, 2),
+            ("module-only", False, True, False, False, 2),
+            ("orphan-guard", False, False, True, False, 2),
+            ("tracked-deleted", False, False, False, True, 2),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                host = root / "src/host"
+                host.mkdir(parents=True)
+                (root / "Cargo.toml").write_text('[features]\n' + ('test-jit-cache = ["wasmtime/cache"]\n' if feature else ''))
+                (host / "cache.rs").write_text('mod test_jit_cache;\n' if module else '// ordinary\n')
+                path = host / "test_jit_cache.rs"
+                if source or tracked:
+                    path.write_text('// guard\n')
+                if tracked:
+                    subprocess.run(["git", "init", "-q", root], check=True)
+                    subprocess.run(["git", "add", "src/host/test_jit_cache.rs"], cwd=root, check=True)
+                    path.unlink()
+                result = subprocess.run(["sh", "-eu", "-c", '. "$1"; coverage_jit_mode',
+                                         "fixture", str(helper)], cwd=root, capture_output=True, text=True)
+                if expected == 2:
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertIn("Incomplete private JIT coverage scope", result.stderr)
+                    if label == "missing-guard":
+                        # Exercise the actual launcher, not merely its helper.
+                        scripts = root / "scripts"
+                        scripts.mkdir()
+                        shutil.copyfile(helper, scripts / helper.name)
+                        shutil.copyfile(helper.with_name("coverage.sh"), scripts / "coverage.sh")
+                        tools = root / "tools"
+                        tools.mkdir()
+                        compiler = tools / "rustc"
+                        compiler.write_text('#!/bin/sh\ntouch "$PROBE"\nexit 99\n')
+                        compiler.chmod(0o700)
+                        probe = root / "compiler-called"
+                        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], PROBE=str(probe))
+                        env.pop("WATT_COVERAGE_WRAPPER", None)
+                        launch = subprocess.run(["sh", scripts / "coverage.sh"], cwd=root,
+                                                env=env, capture_output=True, text=True, timeout=5)
+                        self.assertEqual(launch.returncode, 2, launch.stderr)
+                        self.assertFalse(probe.exists(), "compiler invoked before missing-guard rejection")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), str(expected))
 
     def test_scratch_lease_requires_the_actual_held_description(self):
         with tempfile.TemporaryDirectory() as tmp:
