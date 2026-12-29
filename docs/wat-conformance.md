@@ -1,0 +1,143 @@
+# Standard WAT conformance matrix
+
+Use this matrix to choose a compiler, validation profile and host for ordinary
+WebAssembly text. The [shared profile](../bootstrap/compatibility.md#shared-source-profile)
+documents the accepted syntax. The [plan](../PLAN.md) tracks work that still
+needs acceptance. A proposal's standardization, the ability to parse its text
+and support for running it are separate questions.
+
+## Recorded probes
+
+The snapshot is local revision `87407e5`. The 36 probe names below come from
+the [original fixture archive](wasm-features.md#reproduce-the-starting-point).
+The archive uses `wat` 1.217.1 to assemble the reference modules and
+`wasmparser` 0.217.1 with all features enabled to validate them.
+Every reference binary returned `42` in Node 24.24.0 (V8). A **pass** in a
+text column means the compiler produced Wasm and V8 returned `42`. Both
+guest generations agreed on every row. The last two columns use the
+independently assembled **binary** even if WATT rejects the text.
+
+- **C0** uses the [native compiler](../src/compiler.rs) and its validator.
+  **C1/C3** use the [guest parser and type checker](../bootstrap/compiler.watt)
+  under WASI. A guest rejection may occur before binary validation.
+- **CLI** runs the binary through `watt run`, including native validation
+  before Wasmtime. A rejection here need not reach the engine.
+- **Studio** calls the [Wasmi interpreter](../studio/runtime/src/lib.rs)
+  directly. The recorded interpreter and all 36 input hashes match the
+  snapshot. This column measures neither Studio source compilation nor
+  publication. Shell and profiling checks are listed separately below.
+
+| Probe names | C0 text | C1/C3 text | CLI | Studio |
+| --- | --- | --- | --- | --- |
+| `integer_bits`, `scalar_float`, `sign_extension`, `saturating`, `select` | pass | pass | pass | pass |
+| `mutable_global`, `multivalue`, `call_indirect`, `bulk_table` | pass | pass | pass | pass |
+| `bulk_memory`, `passive_data`, `memory_growth` | pass | pass | pass | pass |
+| `simd`, `simd_csv` | pass | pass | pass | pass |
+| `return_call`, `return_call_indirect` | pass | pass | pass | pass |
+| `extended_const` | pass | pass | pass | pass |
+| `externref`, `multi_table`, `typed_select` | pass | pass | pass | pass |
+| `table_fill`, `table_get`, `table_grow`, `table_set` | pass | pass | pass | pass |
+| `branch_hint`, `custom_section` | reject | reject | pass | pass |
+| `multi_memory`, `memory64` | reject | reject | reject | pass |
+| `call_ref`, `gc_array`, `gc_struct`, `i31ref` | reject | reject | reject | reject |
+| `shared_memory`, `atomic_rmw` | reject | reject | reject | reject |
+| `exceptions`, `relaxed_simd` | reject | reject | reject | reject |
+| **Successful probes out of 36** | **24** | **24 each** | **26** | **28** |
+
+These are selected examples. They cannot establish a conformance percentage.
+For example, the CLI and Studio can execute a binary containing a hint
+without acting on it. The reference check inspects the custom sections
+separately. The memory64 example allocates one page. The shared-memory
+rejection precedes the atomic operation, and the fixture has no second worker.
+
+| Recorded local artifact | SHA-256 |
+| --- | --- |
+| C0 CLI | `8690b515cb95da53647d5dcfc38e937effe1fb036e6ed51d7aabbbe0c45eea9e` |
+| C1 and Studio's compiler | `e0a86fa09ed84d9c026fd60ec6f1ffc66c94ce3f5a057ae262986e61c74c4885` |
+| C2, C3 and independent WASI rebuild | `517584c2ce1b2263ddd3f116cb6956f3316bfc07e7a95031168215bab39d0d6c` |
+| Studio interpreter | `4d436cc072a1e9b278f9acf597ae7e838bc747c9c63c240691df73c69802e4c7` |
+
+## Independent checks and remaining gaps
+
+The [compatibility script](../scripts/compat.sh) keeps the scalar corpus
+and feature-specific checks separate. For the legacy corpus it validates
+with `--disable-reference-types`. That deliberate restriction also tests
+that ordinary programs still work without the extension. It does not define
+the production profile. The [C0 validator](../src/compiler.rs) selects
+`WASM2 | TAIL_CALL | EXTENDED_CONST`. The [guest](../bootstrap/README.md#supported-input)
+checks its own source subset. Validate emitted bytes independently.
+
+| Area | Independent check | Host and tooling boundary |
+| --- | --- | --- |
+| Core scalar, control, memory32 and bulk operations | [WAT fixtures](../examples/compat), [generated operations](../scripts/scalars.cjs), [V8 comparisons](../scripts/compat.cjs) and [negative corpus](../tests/compat-invalid.txt) | Compare imports, exports, results, side effects and traps. The pure CLI supplies no host imports. |
+| Fixed-width SIMD · WATT-057 | [SIMD check](../scripts/check-simd.mjs) compares 236 operations in flat and folded WAT with WABT, including instruction bodies and memory. | [Native CLI](../tests/cli.rs), [both WATTLE disk formats](../tests/environment.rs) and [local Studio](../studio/test.mjs) use scalar entries. [Profiling](../tests/measure.rs) must skip lane and memory immediates. [Test reuse](../src/test_cache.rs) excludes vectors. |
+| Tail calls · WATT-058 | [Direct and indirect calls](../scripts/check-tail-calls.mjs) with WABT `--enable-tail-call` | Deep transfers and indirect traps are tested. Studio checks sampled frames. Typed `return_call_ref` depends on WATT-061. |
+| Extended constants · WATT-062 | [Initializers and offsets](../scripts/check-extended-const.mjs) with WABT `--enable-extended-const` and a disabled control | Check wrapping, immutable imported globals and instantiation traps. Studio checks the original offset and preserved output on failure. |
+| Nullable references and tables · WATT-060 | [Reference checks](../scripts/check-references.mjs) enable tail calls and extended constants for the combined fixture. Disable references separately and retain the legacy segment control. | [Host tests](../tests/references.rs) distinguish table limits from syntax. Wasmtime's `gc` crate feature supplies storage. The [native engine](../src/host/cache.rs) and [profiler](../src/measure/profile.rs) disable Wasm GC and typed function references. Studio tests dispatch through table 1 and rejects non-scalar command arguments. |
+| Hints and annotations · WATT-059, WATT-069 | Check section contents, order and relocated offsets independently of execution. | C0 rejects annotation text and skips custom sections when linking. Retention and relocation remain open. |
+| Multiple memories and memory64 · WATT-063, WATT-065 | Require distinct memory indices, address-width checks and out-of-bounds cases. | Direct interpreter success does not supply guest syntax, native validation or [aggregate accounting](resource-boundaries.md). |
+| Typed references, GC and relaxed SIMD · WATT-061, WATT-067, WATT-068 | [Disabled controls](../tests/references/disabled.txt) include typed tail calls, GC and relaxed instructions. | Check rejection through source, precompiled execution and profiling. Enabling ordinary references or stable SIMD must preserve those boundaries. |
+| Threads and exceptions · WATT-064, WATT-066 | Shared memory needs actual worker synchronization tests. Exception tests must distinguish a catch, a trap and an unavailable runtime. | Neither supported source path accepts the probes. A reference engine's result supplies no new execution capability. |
+
+The [Studio shell tests](../studio/test.mjs) check source builds and saved
+binaries separately from the interpreter probes. The [runtime tests](../studio/runtime/src/tests.rs)
+reject even an unused relaxed instruction in a target or suite.
+A [source query](../bootstrap/source-tools.md)
+can inspect a draft before compilation. Use `check`, `build` and actual
+execution to establish the respective claims. A valid Wasm signature can
+also exceed the [test interface](../bootstrap/compatibility.md#combined-tests)
+or the [measurement interface](../bootstrap/measure.md).
+
+## Why a valid SIMD module used to fail
+
+At `441c8eb`, the seed README explicitly excluded SIMD and reference types.
+The validator subtracted both from `WasmFeatures::WASM2`. The CLI test
+expected a valid `v128.const i32x4 0 0 0 0` result to fail as an unsupported
+C0 feature. At `bb458d0` the compatibility checks applied
+`wasm-validate --disable-reference-types --disable-simd` and put that valid
+module in the rejection corpus. At `960459f` the validator, CLI expectation
+and corpus still had this restriction. The guest's `$type` and `$opcode`
+also lacked vector support. The tests enforced the selected subset and
+could pass while standard SIMD failed. The history documents the mechanism
+and scope. It does not establish why the original subset was chosen.
+
+Inspect the historical files in a full Git checkout.
+
+```sh
+git show 441c8eb:README.md
+git show 441c8eb:src/compiler.rs
+git show bb458d0:scripts/compat.sh
+git show 960459f:tests/cli.rs
+git show 960459f:tests/compat-invalid.txt
+git show 960459f:bootstrap/compiler.watt
+```
+
+The stable SIMD changes included native validation and Studio configuration
+at `8781908` and guest assembly at `58cab67`. See the [SIMD milestone](wasm-features.md#stable-simd-implementation)
+for the later probe results.
+
+## Prevent a profile regression
+
+With matched compiler artifacts, WABT 1.0.41 and Node 24 on PATH, run the
+focused check from the repository root.
+
+```sh
+unset WATT_BUILD_CACHE_DIR WATT_TEST_CACHE_DIR
+WATT="$PWD/target/debug/watt" node scripts/check-simd.mjs --profile-only target/bootstrap/c3.wasm
+```
+
+WABT assembles without disabling any feature. Its default validator must
+accept the WABT, C0 and C3 binaries. V8 and the native CLI must return
+`42` for lane 3. Lane 4 is invalid for `i32x4`. All three assemblers must
+reject it, and C0 and C3 must preserve the previous output. A separate
+`wasm-validate --disable-simd` invocation must reject the same vector bytes
+and accept the scalar control. This catches a silent reversion to a
+restricted validator even when all rejection tests pass. The normal
+compatibility run adds C1 and the full operation matrix.
+
+When changing a feature, update its row and the positive and negative checks
+together. Record the revision, tool versions, feature flags, commands,
+artifact hashes, original diagnostics and output preservation. Use the
+[archive procedure](wasm-features.md#reproduce-the-starting-point) with a
+fresh compiler source and C1 for a new snapshot. Record prebuilt, source,
+shell and instrumentation outcomes separately. Keep untested paths explicit.

@@ -474,6 +474,7 @@ impl Snapshot {
         Ok(one)
     }
 
+    // TODO WATT-071 Report proven independent SIMD candidates on request without changing strict lint.
     fn lint(&mut self, tree: &Tree<'_>) {
         for top in &tree.root.children {
             let Some(f) = top.function_body() else {

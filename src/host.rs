@@ -392,6 +392,36 @@ pub(crate) fn bundled_compiler() -> &'static [u8] {
     include_bytes!(concat!(env!("OUT_DIR"), "/compiler.wasm"))
 }
 
+// The C0 assembler omits the WAT parser's trailing debug-name section.
+// Match either exact representation, never an arbitrary module with the
+// same filename. Only inspect the trusted embedded module, not guest data.
+fn bundled_tool(bytes: &[u8], named: &[u8]) -> bool {
+    if bytes == named {
+        return true;
+    }
+    if !named.starts_with(bytes) {
+        return false;
+    }
+    let mut previous_end = 8; // magic and version
+    for payload in wasmparser::Parser::new(0).parse_all(named) {
+        let Ok(payload) = payload else {
+            return false;
+        };
+        if let wasmparser::Payload::CustomSection(section) = &payload {
+            if section.name() == "name"
+                && section.range().end == named.len()
+                && previous_end == bytes.len()
+            {
+                return true;
+            }
+        }
+        if let Some((_, range)) = payload.as_section() {
+            previous_end = range.end;
+        }
+    }
+    false
+}
+
 pub(crate) fn record_layout(
     compiler: Option<&[u8]>,
     text: &[u8],
@@ -751,10 +781,12 @@ fn execute_command(
                 Some(bytes) => bytes,
                 None => disk.get(path.to_str().context("invalid command path")?)?,
             };
-            // A guest can choose a compiler by name. Use the short-lived
-            // engine only when the executable matches the embedded tool.
-            let bundled = (role == Role::Checker && bytes == bundled_compiler())
-                || (role == Role::Plain && bytes == bundled_source());
+            // A guest can replace a tool by name. Use the short-lived
+            // engine only for exact bundled code, including C0's stripped
+            // bootstrap representation. Source reports run the same tool
+            // as a record, a scoped child or a standalone command.
+            let bundled = (role == Role::Checker && bundled_tool(bytes, bundled_compiler()))
+                || bundled_tool(bytes, bundled_source());
             let engine = if bundled {
                 cache::bundled_engine()?
             } else {

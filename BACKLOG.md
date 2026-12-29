@@ -235,9 +235,3 @@ Undocumented command differences confuse users. Choose a full parity audit or ta
 ### WATT-052 · Repeated trailing slashes
 
 Repeated trailing slashes may exhaust the snapshot budget before the argument limit on a private install. This is a size estimate for an unusual spelling. Decide whether to retain the literal path or normalize redundant separators before dispatch. A change requires a decision on preserving the supplied spelling in messages. Compare [scope selection](bootstrap/library.watt) with [snapshot accounting](studio/site/worker/wasm.mjs). Check ordinary installation, the last fitting argument, usage failures and rollback if approved.
-
-### WATT-056 · Repeated guest startup
-
-The slowest [environment test](tests/environment.rs#L4244) at `9dd9b06` took 157 seconds and launched 36 WATTLE sessions. There is also a separate cost to measure in [editor startup](src/host/loader/editor/protocol.rs#L495). Each of the two isolated instances [compiles the same driver](src/host/loader/editor.rs#L26). The timing data does not isolate compilation time. Decide whether to retain separate launches, group compatible successful test requests, or measure reuse of compiled code within one editor session.
-
-**If approved**, time startup and execution separately. Preserve standalone rejection checks, separate stores, memory, imports and fuel limits. Compare complete transcripts, interruption behavior and recovery on the same inputs before changing either path.
