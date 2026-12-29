@@ -58,6 +58,7 @@ pub(super) fn prepared() -> Prepared {
         limits: LIMITS,
         affinity: "1,3".into(),
         plan: None,
+        seal: None,
     }
 }
 
@@ -258,5 +259,87 @@ fn one_go_only_after_two_observations_and_exact_durable_binding() -> Result<()> 
         gate.read_to_end(&mut received)?;
         assert_eq!(received, if success { vec![1] } else { vec![] });
     }
+    Ok(())
+}
+
+#[test]
+fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut manager = scratch.manager()?;
+    manager.manager_path = scratch.0.clone();
+    manager.systemctl = scratch.tool(
+        "ctl-check",
+        r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#,
+    )?;
+    manager.systemd_run = scratch.tool(
+        "run-check",
+        r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#,
+    )?;
+    let gate = scratch.tool("gate", "exit 1")?;
+    let worker = scratch.tool("compiler", "exit 1")?;
+    let work = scratch.0.join("work");
+    let profiles = scratch.0.join("profiles");
+    let input = work.join("input");
+    for path in [&work, &input, &profiles] {
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    fs::write(
+        input.join("main.watt"),
+        b"(module (func (result i32) i32.const 42))",
+    )?;
+    let build = BuildCapture {
+        worker: &worker,
+        entry: Path::new("main.watt"),
+        work: &work,
+        profiles: &profiles,
+        files: 1,
+        input_limit: 128,
+        output_limit: 65536,
+        deadline: Instant::now(),
+        host_limits: &BTreeMap::new(),
+        snapshot: "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794",
+    };
+    let mut planned = manager.prepare(BINDING, LIMITS)?;
+    assert!(planned.seal().is_err());
+    planned.plan = Some(build.plan_digest()?);
+    planned.seal = Some(Box::new(manager.seal_build(&planned, &gate, &build)?));
+    let bytes = serde_json::to_vec(planned.seal()?)?;
+    drop(planned);
+    let recovered: PreparedSeal = serde_json::from_slice(&bytes)?;
+    let leaf = LeafIdentity {
+        binding: BINDING,
+        unit: recovered.unit.clone(),
+        invocation: "1".repeat(32),
+        cgroup: scratch.0.join(&recovered.unit),
+        device: 1,
+        inode: 2,
+        mount: manager.mount,
+        gate_mount: manager.mount,
+        main_pid: std::process::id(),
+        plan: Some(recovered.plan),
+    };
+    recovered.check_binding(&leaf)?;
+    let refused = manager.retire_recovered(&recovered, &leaf, &gate, &build, |_, _| {
+        Err(invalid("not bound"))
+    });
+    assert_eq!(refused.err().unwrap().to_string(), "not bound");
+    let fabricated = PreparedSeal::fixture(BINDING, recovered.unit.clone(), recovered.plan);
+    assert_ne!(fabricated, recovered);
+    for field in 0..5 {
+        let mut changed = recovered.clone();
+        match field {
+            0 => changed.binding.ticket[0] ^= 1,
+            1 => changed.plan[0] ^= 1,
+            2 => changed.manager.1 ^= 1,
+            3 => changed.gate.digest[0] ^= 1,
+            _ => changed.boot.push('x'),
+        }
+        assert!(manager
+            .retire_recovered(&changed, &leaf, &gate, &build, |_, _| Ok(()))
+            .is_err());
+    }
+    let missing = manager.retire_recovered(&recovered, &leaf, &gate, &build, |_, _| Ok(()));
+    assert_eq!(missing.err().unwrap().kind(), io::ErrorKind::NotFound);
+    assert!(!scratch.0.join("contacted").try_exists()?);
     Ok(())
 }

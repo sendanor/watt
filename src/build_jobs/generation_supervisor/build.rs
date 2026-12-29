@@ -401,7 +401,7 @@ impl Control {
 }
 
 pub(super) struct Pending<'a> {
-    spec: &'a BuildCapture<'a>,
+    pub(super) spec: &'a BuildCapture<'a>,
     cancelled: &'a Arc<AtomicBool>,
     plan: Plan,
 }
@@ -528,6 +528,16 @@ impl BuildCapture<'_> {
                 .map(|(&k, &v)| (k.to_owned(), v))
                 .collect(),
         })
+    }
+    pub fn plan_digest(&self) -> Result<[u8; 32]> {
+        self.plan()?.digest()
+    }
+    pub(super) fn verify_recovery(&self, expected: [u8; 32], check: Check<'_>) -> Result<()> {
+        let plan = self.plan()?;
+        require(plan.digest()? == expected, "recovered build plan differs")?;
+        plan.check()?;
+        plan.verify_sources(check)?;
+        self.worker.check_with(check)
     }
     /// Receive only the result for the exact authorized plan. There is no
     /// dispatch path here. Keep the Active handle for retirement on error.
@@ -994,6 +1004,36 @@ mod tests {
             .to_string();
         assert_eq!(error.len(), ERROR_BYTES);
         assert!(error.starts_with("gated build verify compiler:"));
+        Ok(())
+    }
+
+    #[test]
+    fn short_plan_frames_report_eof_without_readiness_or_products() -> Result<()> {
+        let payload = serde_json::to_vec(&request())?;
+        let mut data = vec![BUILD_STAGE];
+        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(&payload);
+        // No tag, no length, partial length, no payload, final byte missing.
+        for n in [0, 1, 4, 5, data.len() - 1] {
+            let (mut client, mut gate) = UnixStream::pair()?;
+            client.write_all(&data[..n])?;
+            client.shutdown(Shutdown::Write)?;
+            let refusal = read_plan(&mut gate).unwrap_err();
+            assert_eq!(refusal.kind(), io::ErrorKind::UnexpectedEof, "prefix {n}");
+            fail_gate(&mut gate, "read plan", &refusal)?;
+            gate.shutdown(Shutdown::Write)?;
+            let error = expect_frame(&mut client, GATE_READY, &|| Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                format!("gated build read plan: {refusal}")
+            );
+            assert_eq!(
+                client.read(&mut [0])?,
+                0,
+                "unexpected data after refusal at {n}"
+            );
+        }
         Ok(())
     }
 

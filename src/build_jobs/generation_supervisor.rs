@@ -120,7 +120,8 @@ pub enum Trust {
 
 /// Each value is the caller's explicit reservation; no universal language
 /// limits or worker-count caps are selected here.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub cpu_percent: u32,
     pub memory_bytes: u64,
@@ -142,6 +143,116 @@ impl Limits {
     }
 }
 
+/// Private journal evidence. No deserialized seal by itself grants a stop,
+/// starts a unit, releases a ticket or establishes that work was dispatched.
+/// Recovery requires the original durable Bound transition as well.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedSeal {
+    pub binding: JobBinding,
+    pub unit: String,
+    pub plan: [u8; 32],
+    pub limits: Limits,
+    pub affinity: String,
+    boot: String,
+    owner: u32,
+    manager: Id,
+    manager_path: PathBuf,
+    mount: u64,
+    runtime: Id,
+    systemctl: ToolSeal,
+    systemd_run: ToolSeal,
+    gate: ToolSeal,
+    compiler: ToolSeal,
+    cwd: PathBuf,
+    directory: Id,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolSeal {
+    path: PathBuf,
+    digest: [u8; 32],
+    inode: Id,
+    mount: u64,
+}
+
+impl ToolSeal {
+    fn capture(tool: &Tool) -> Result<Self> {
+        Ok(Self {
+            path: tool.path.clone(),
+            digest: tool.digest,
+            inode: id(&tool.pin.metadata()?),
+            mount: fd_mount_id(&tool.pin)?,
+        })
+    }
+}
+
+impl PreparedSeal {
+    fn check_binding(&self, leaf: &LeafIdentity) -> Result<()> {
+        self.limits.check()?;
+        let prefix = format!("watt-generation-{}-", self.binding.generation);
+        let valid = self
+            .unit
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".service"))
+            .is_some_and(|nonce| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+        require(
+            valid
+                && self.binding.generation > 0
+                && self.binding == leaf.binding
+                && self.unit == leaf.unit
+                && leaf.plan == Some(self.plan)
+                && self.mount == leaf.mount
+                && leaf.main_pid > 0
+                && leaf.cgroup.starts_with(&self.manager_path)
+                && leaf.cgroup.file_name() == Some(OsStr::new(&self.unit))
+                && leaf
+                    .cgroup
+                    .components()
+                    .skip(1)
+                    .all(|c| matches!(c, Component::Normal(_))),
+            "recovered worker does not match the authorized plan",
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(binding: JobBinding, unit: String, plan: [u8; 32]) -> Self {
+        // Intentionally cannot match a live manager or executable.
+        let tool = ToolSeal {
+            path: PathBuf::new(),
+            digest: [0; 32],
+            inode: (0, 0),
+            mount: 0,
+        };
+        Self {
+            binding,
+            unit,
+            plan,
+            limits: Limits {
+                cpu_percent: 50,
+                memory_bytes: 64 << 20,
+                tasks: 8,
+                runtime: Duration::from_secs(25),
+                stop: Duration::from_secs(1),
+            },
+            affinity: "0".into(),
+            boot: String::new(),
+            owner: 0,
+            manager: (0, 0),
+            manager_path: PathBuf::new(),
+            mount: 0,
+            runtime: (0, 0),
+            systemctl: tool.clone(),
+            systemd_run: tool.clone(),
+            gate: tool.clone(),
+            compiler: tool,
+            cwd: PathBuf::new(),
+            directory: (0, 0),
+        }
+    }
+}
+
 /// A unique planned name belongs to one exact durable submission and ledger
 /// ticket. The internal manager marker stops another controller from using
 /// the prepared capability. No name is accepted from a remote client.
@@ -152,8 +263,15 @@ pub struct Prepared {
     limits: Limits,
     affinity: String,
     plan: Option<[u8; 32]>,
+    seal: Option<Box<PreparedSeal>>,
 }
 impl Prepared {
+    /// Available to the journal's pre-launch hook for a sealed build only.
+    pub fn seal(&self) -> Result<&PreparedSeal> {
+        self.seal
+            .as_deref()
+            .ok_or_else(|| invalid("missing prepared worker seal"))
+    }
     pub fn plan(&self) -> Option<[u8; 32]> {
         self.plan
     }
@@ -745,6 +863,7 @@ impl Supervisor {
             limits,
             affinity: affinity("thread-self")?,
             plan: None,
+            seal: None,
         })
     }
     fn show(&self, unit: &str) -> Result<BTreeMap<String, String>> {
@@ -819,7 +938,7 @@ impl Supervisor {
 
     fn launch(
         &self,
-        prepared: Prepared,
+        mut prepared: Prepared,
         gate: &Tool,
         cwd: &Path,
         approval: &mut impl Authorization,
@@ -851,6 +970,9 @@ impl Supervisor {
             self.absent(&prepared.unit)?,
             "generation unit already exists",
         )?;
+        if let Some(build) = build {
+            prepared.seal = Some(Box::new(self.seal_build(&prepared, gate, build.spec)?));
+        }
         approval.record_running(&prepared)?;
         // Any subsequent error retains the unresolved Running record. A
         // newly observed unit name alone is never permission to stop it.
@@ -1003,38 +1125,123 @@ impl Supervisor {
         })
     }
     fn verify_active(&self, active: &Active) -> Result<()> {
+        check_peer(&active.channel, active.identity.main_pid)?;
+        self.verify_leaf(&active.prepared, &active.identity, &active.pin)
+    }
+    fn verify_leaf(&self, prepared: &Prepared, identity: &LeafIdentity, held: &File) -> Result<()> {
         require(
-            Arc::ptr_eq(&self.manager, &active.prepared.manager)
-                && active.identity.binding == active.prepared.binding
-                && active.identity.plan == active.prepared.plan
-                && active.identity.unit == active.prepared.unit,
+            Arc::ptr_eq(&self.manager, &prepared.manager)
+                && identity.binding == prepared.binding
+                && identity.plan == prepared.plan
+                && identity.unit == prepared.unit,
             "wrong supervisor generation",
         )?;
-        let state = self.show(&active.identity.unit)?;
-        let (path, invocation) = self.properties(&active.prepared, &state)?;
+        let state = self.show(&identity.unit)?;
+        let (path, invocation) = self.properties(prepared, &state)?;
         let pin = pin_path(&path)?;
         require(
-            path == active.identity.cgroup
-                && invocation == active.identity.invocation
-                && id(&pin.metadata()?) == (active.identity.device, active.identity.inode)
+            path == identity.cgroup
+                && invocation == identity.invocation
+                && id(&pin.metadata()?) == (identity.device, identity.inode)
                 && pin.metadata()?.uid() == uid()?
-                && id(&active.pin.metadata()?) == (active.identity.device, active.identity.inode)
-                && fd_mount_id(&pin)? == active.identity.mount
-                && active.identity.mount == self.mount
-                && gate_mount(active.identity.main_pid, &path, id(&pin.metadata()?))?
-                    == active.identity.gate_mount
-                && number(field(&state, "MainPID")?)? == u64::from(active.identity.main_pid)
+                && id(&held.metadata()?) == (identity.device, identity.inode)
+                && fd_mount_id(&pin)? == identity.mount
+                && identity.mount == self.mount
+                && number(field(&state, "MainPID")?)? == u64::from(identity.main_pid)
+                && gate_mount(identity.main_pid, &path, id(&pin.metadata()?))?
+                    == identity.gate_mount
                 && populated(&pin, self.mount)?,
             "stale worker invocation or leaf",
         )?;
-        check_peer(&active.channel, active.identity.main_pid)?;
-        verify_membership(&active.identity)?;
+        verify_membership(identity)?;
         require(
-            affinity(&active.identity.main_pid.to_string())? == active.prepared.affinity,
+            affinity(&identity.main_pid.to_string())? == prepared.affinity,
             "worker gate CPU affinity differs",
         )?;
-        self.check_limits(&active.prepared, &pin)
+        self.check_limits(prepared, &pin)
     }
+    fn seal_build(
+        &self,
+        prepared: &Prepared,
+        gate: &Tool,
+        build: &BuildCapture<'_>,
+    ) -> Result<PreparedSeal> {
+        self.check_manager()?;
+        Ok(PreparedSeal {
+            binding: prepared.binding,
+            unit: prepared.unit.clone(),
+            plan: prepared
+                .plan
+                .ok_or_else(|| invalid("missing prepared build plan"))?,
+            limits: prepared.limits,
+            affinity: prepared.affinity.clone(),
+            boot: fs::read_to_string("/proc/sys/kernel/random/boot_id")?,
+            owner: uid()?,
+            manager: id(&self.manager_pin.metadata()?),
+            manager_path: self.manager_path.clone(),
+            mount: self.mount,
+            runtime: id(&self.runtime_pin.metadata()?),
+            systemctl: ToolSeal::capture(&self.systemctl)?,
+            systemd_run: ToolSeal::capture(&self.systemd_run)?,
+            gate: ToolSeal::capture(gate)?,
+            compiler: ToolSeal::capture(build.worker)?,
+            cwd: build.work.into(),
+            directory: checked_private_root(build.work)?,
+        })
+    }
+
+    /// Retire an observed, still-live cooperative generation after a
+    /// controller crash. The trusted caller holds the exclusive journal
+    /// and original reservation throughout. It must re-read the authenticated
+    /// Bound phase and authorize this exact seal and leaf under that lock.
+    /// Starting, missing, already stopped, or unverifiable work remains
+    /// unresolved. There is deliberately no resume or launch operation.
+    pub fn retire_recovered(
+        &self,
+        seal: &PreparedSeal,
+        bound: &LeafIdentity,
+        gate: &Tool,
+        build: &BuildCapture<'_>,
+        approve: impl FnOnce(&PreparedSeal, &LeafIdentity) -> Result<()>,
+    ) -> Result<Retired> {
+        seal.check_binding(bound)?;
+        approve(seal, bound)?;
+        // Local verification context only. Do not generate a nonce, create
+        // a service, mint an Active channel, or issue another dispatch.
+        let prepared = Prepared {
+            manager: self.manager.clone(),
+            binding: seal.binding,
+            unit: seal.unit.clone(),
+            limits: seal.limits,
+            affinity: seal.affinity.clone(),
+            plan: Some(seal.plan),
+            seal: None,
+        };
+        let until = deadline(self.control_timeout)?;
+        let check = || require(Instant::now() < until, "recovery preflight timed out");
+        require(
+            self.seal_build(&prepared, gate, build)? == *seal,
+            "recovery manager or toolchain changed",
+        )?;
+        build.verify_recovery(seal.plan, &check)?;
+        gate.check_with(check)?;
+        let pin = pin_path(&bound.cgroup)?;
+        self.verify_leaf(&prepared, bound, &pin)?;
+        // A replaced worker must not be stopped through a stale unit name.
+        // Confirm the live MainPID's actual gate and root between two
+        // independent manager observations of the pinned original cgroup.
+        let process = PathBuf::from(format!("/proc/{}", bound.main_pid));
+        require(
+            id(&fs::metadata(process.join("exe"))?) == seal.gate.inode
+                && id(&fs::metadata(process.join("cwd"))?) == seal.directory
+                && self.seal_build(&prepared, gate, build)? == *seal,
+            "recovered gate or root differs",
+        )?;
+        self.verify_leaf(&prepared, bound, &pin)?;
+        check()?;
+        self.stop_verified(bound, &pin, seal.limits)
+    }
+
     /// Exact bounded manager stop and positive retirement observation. A
     /// changed/missing leaf before stop, unknown manager result, or surviving
     /// process tree returns no proof. Never kill a guessed PID or new unit.
@@ -1044,10 +1251,16 @@ impl Supervisor {
             "retirement differs from recorded generation",
         )?;
         self.verify_active(active)?;
+        self.stop_verified(&active.identity, &active.pin, active.prepared.limits)
+    }
+    fn stop_verified(
+        &self,
+        identity: &LeafIdentity,
+        held: &File,
+        limits: Limits,
+    ) -> Result<Retired> {
         let start = Instant::now();
-        let timeout = active
-            .prepared
-            .limits
+        let timeout = limits
             .stop
             .checked_add(self.control_timeout)
             .ok_or_else(|| invalid("stop deadline overflow"))?;
@@ -1057,37 +1270,37 @@ impl Supervisor {
             &[
                 "--user".into(),
                 "stop".into(),
-                active.identity.unit.as_str().into(),
+                identity.unit.as_str().into(),
             ],
             timeout,
         )?;
         // Never reinterpret another inactive invocation as retirement.
         // The synchronized stop and --collect must remove this exact unit.
         require(
-            self.absent(&active.identity.unit)?,
+            self.absent(&identity.unit)?,
             "unit still present after stop",
         )?;
         let end = deadline(self.control_timeout)?;
         loop {
-            let empty = match pin_path(&active.identity.cgroup) {
+            let empty = match pin_path(&identity.cgroup) {
                 Ok(pin) => {
                     require(
-                        id(&pin.metadata()?) == (active.identity.device, active.identity.inode)
-                            && fd_mount_id(&pin)? == active.identity.mount,
+                        id(&pin.metadata()?) == (identity.device, identity.inode)
+                            && fd_mount_id(&pin)? == identity.mount,
                         "worker leaf replaced after stop",
                     )?;
-                    !populated(&pin, active.identity.mount)?
-                        && read_control(&pin, "cgroup.procs", active.identity.mount)?
+                    !populated(&pin, identity.mount)?
+                        && read_control(&pin, "cgroup.procs", identity.mount)?
                             .trim()
                             .is_empty()
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     // A renamed leaf can still be populated. Linux reports
                     // the original deleted name on the pinned descriptor.
-                    let mut deleted = active.identity.cgroup.as_os_str().to_owned();
+                    let mut deleted = identity.cgroup.as_os_str().to_owned();
                     deleted.push(" (deleted)");
                     require(
-                        fs::read_link(descriptor(&active.pin))?.as_os_str() == deleted,
+                        fs::read_link(descriptor(held))?.as_os_str() == deleted,
                         "worker leaf moved without retirement",
                     )?;
                     true
@@ -1096,11 +1309,11 @@ impl Supervisor {
             };
             if empty {
                 require(
-                    self.absent(&active.identity.unit)?,
+                    self.absent(&identity.unit)?,
                     "worker generation name reused",
                 )?;
                 return Ok(Retired {
-                    identity: active.identity.clone(),
+                    identity: identity.clone(),
                     elapsed: start.elapsed(),
                 });
             }
