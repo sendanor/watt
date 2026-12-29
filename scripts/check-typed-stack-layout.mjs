@@ -57,11 +57,15 @@ try {
   const api = new WebAssembly.Instance(module, imports).exports
   const mem = new DataView(api.memory.buffer)
   const tokens = [0, 1048576, 1048592, 3145664, 3145680]
-  const types = [1, 2, 123, 124, 128, 130, 251, 252, 253, 254, 255, 256, 4095, 8447, 16383, 32767]
+  // The packed operand word uses three spare codes for non-null abstract references.
+  const markers = new Map([[32768, 0], [32769, 129], [32770, 255]])
+  const types = [1, 2, 123, 124, 128, 130, 251, 252, 253, 254, 256, 4095, 8447, 16383, 32767, ...markers.keys()]
+  for (const reserved of [129, 255, 32771])
+    assert.throws(() => api.__layout_push(0, reserved), WebAssembly.RuntimeError)
   for (const token of tokens) for (const type of types) {
     api.__layout_push(token, type)
     const word = mem.getUint32(4194304, true)
-    assert.equal(word, (token ? (token - 1048560) / 16 : 0) * 32768 + type)
+    assert.equal(word, (token ? (token - 1048560) / 16 : 0) * 32768 + (markers.get(type) ?? type))
     assert.equal(api.__layout_site(word), token)
     assert.equal(api.__layout_pop(0), type)
   }
@@ -95,7 +99,7 @@ try {
     const api = new WebAssembly.Instance(new WebAssembly.Module(read("out.wasm"))).exports
     assert.equal(api.main(), [42, 42, 1][i])
   }
-  console.log("PASS 80 stack type/token pairs, 65536 operand slots, C1 scalar output, producer diagnostic, 3 typed calls/locals and GC/relaxed SIMD denials")
+  console.log("PASS 90 stack type/token pairs, 65536 operand slots, C1 scalar output, producer diagnostic, 3 typed calls/locals and GC/relaxed SIMD denials")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

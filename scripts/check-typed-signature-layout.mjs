@@ -78,7 +78,11 @@ try {
   for (let i = 0; i < cells.length; i++) assert.equal(api.__layout_get(cells[i] - 1, 0), 256 + i)
   for (const cell of [3276799, 3817600, 7599999, 7600128, 7799999, 8324288])
     assert.throws(() => api.__layout_store(cell, 256), WebAssembly.RuntimeError)
-  for (const invalid of [255, 32768, -1])
+  for (const id of [32768, 32769, 32770]) {
+    api.__layout_store(a + 1, id)
+    assert.equal(api.__layout_get(a, 0), id)
+  }
+  for (const invalid of [255, 32771, -1])
     assert.throws(() => api.__layout_store(a + 1, invalid), WebAssembly.RuntimeError)
   // Two identical marker layouts do not imply equal concrete IDs.
   memory().set(scalar, a); memory().set(scalar, b)

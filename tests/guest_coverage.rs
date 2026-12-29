@@ -75,6 +75,7 @@ fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
 enum Host {
     Normal,
     CompileWideMemory,
+    CompileTypedReference,
     ReturningExit,
     ExpandedCases,
     WriteError,
@@ -234,6 +235,16 @@ fn compiler_source_lines() -> Result<()> {
                     use wasmparser::WasmFeatures;
                     Validator::new_with_features(
                         WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64,
+                    )
+                    .validate_all(&fs::read(&output)?)?;
+                } else if host == Host::CompileTypedReference {
+                    use wasmparser::WasmFeatures;
+                    Validator::new_with_features(
+                        WasmFeatures::WASM2
+                            | WasmFeatures::MULTI_MEMORY
+                            | WasmFeatures::FUNCTION_REFERENCES
+                            | WasmFeatures::TAIL_CALL
+                            | WasmFeatures::EXTENDED_CONST,
                     )
                     .validate_all(&fs::read(&output)?)?;
                 } else {
@@ -972,15 +983,23 @@ fn compiler_source_lines() -> Result<()> {
         r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
           (table 1 externref) (elem $empty externref (ref.null extern))
           (func i32.const 0 i32.const 0 i32.const 1 table.init $empty call $get drop))"#,
-    ]
-    .into_iter()
-    .chain(include_str!("typed-references/ordinary.txt").lines())
-    .chain([
-        include_str!("typed-references/calls.wat.txt"),
-        include_str!("typed-references/branches.wat.txt"),
-    ])
-    {
+    ] {
         run(wat, &["mapped", "input.watt", "-o", "output.wasm"], 0, Host::Normal)?;
+    }
+    for wat in include_str!("typed-references/ordinary.txt")
+        .lines()
+        .chain([
+            include_str!("typed-references/calls.wat.txt"),
+            include_str!("typed-references/branches.wat.txt"),
+            include_str!("typed-references/profile.wat.txt"),
+        ])
+    {
+        run(
+            wat,
+            &["mapped", "input.watt", "-o", "output.wasm"],
+            0,
+            Host::CompileTypedReference,
+        )?;
     }
     for wat in include_str!("references/invalid.txt")
         .lines()

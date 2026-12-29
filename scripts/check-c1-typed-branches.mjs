@@ -66,6 +66,8 @@ try {
     prefix_nonnull_taken: 47, prefix_nonnull_fallthrough: -1, nonnull_assert: 42,
   })) assert.equal(e[name](), expected, name)
   assert.throws(() => e.null_assert(), /null/i)
+  assert.equal(e.abstract_assert(e.nonnull_assert), undefined)
+  assert.throws(() => e.abstract_assert(null), /null/i)
   const denied = readFileSync(new URL("invalid-branches.txt", fixtures), "utf8").trimEnd().split("\n")
   assert.equal(denied.length, 6)
   for (const bad of denied) compileBoth(compilers, bad, 2)

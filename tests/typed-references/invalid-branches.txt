@@ -3,4 +3,4 @@
 (module (type $T (func (result i32))) (type $U (func (result i64))) (func (param (ref null $T)) block (result i64 (ref $T)) i32.const 0 local.get 0 br_on_non_null 0 unreachable end drop drop))
 (module (type $T (func (result i32))) (type $U (func (result i64))) (func block (result i32) unreachable br_on_non_null 0 unreachable end drop))
 (module (type $T (func (result i32))) (type $U (func (result i64))) (func i32.const 0 ref.as_non_null drop))
-(module (type $T (func (result i32))) (type $U (func (result i64))) (func (param funcref) local.get 0 ref.as_non_null drop))
+(module (type $T (func (result i32))) (type $U (func (result i64))) (func (param funcref) local.get 0 ref.as_non_null call_ref $T drop))
