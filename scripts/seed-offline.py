@@ -91,6 +91,24 @@ def target(plan, mode, binary):
     save(receipt, {"names": names, "binary_sha256": before, "exit": process.returncode})
 
 
+def products(directory, mode, cargo):
+    # A later feature build may replace target/debug/watt. Record each
+    # individual command's product while those exact bytes are still present.
+    feature = {"operator": "native-operator-profiles", "threads": "native-threads"}.get(mode)
+    names = {cargo["package"]["name"]}
+    if feature:
+        companion, = [item["name"] for item in cargo["bin"]
+                      if item.get("required-features") == [feature]]
+        names.add(companion)
+    result = {}
+    for name in sorted(names):
+        path = directory / name
+        require(path.parent == directory and path.is_file() and path.resolve() == path
+                and os.access(path, os.X_OK), "missing frozen product")
+        result[name] = {"size": path.stat().st_size, "sha256": digest(path)}
+    return result
+
+
 def run(plan, pin):
     work = Path(os.environ["HOME"]).parent
     evidence = work / "evidence"
@@ -112,6 +130,7 @@ def run(plan, pin):
     save(evidence / "platform.json", {**identity, **tools, "host": host, "kernel": os.uname().release,
          "affinity": sorted(os.sched_getaffinity(0)), "build_jobs": os.environ["CARGO_BUILD_JOBS"],
          "test_threads": os.environ["RUST_TEST_THREADS"], "rayon_threads": os.environ["RAYON_NUM_THREADS"]})
+    cargo = tomllib.loads(Path("Cargo.toml").read_text())
     for mode, command in plan["commands"].items():
         env = os.environ.copy()
         expected = plan["suites"].get(mode)
@@ -123,8 +142,11 @@ def run(plan, pin):
         with log.open("xb") as stream:
             process = subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT)
         elapsed = time.monotonic_ns() - start
-        save(evidence / f"{mode}.json", {"command": command, "exit": process.returncode,
-             "elapsed_ns": elapsed, "log_sha256": digest(log)})
+        record = {"command": command, "exit": process.returncode,
+                  "elapsed_ns": elapsed, "log_sha256": digest(log)}
+        if process.returncode == 0:
+            record["products"] = products(Path(env["CARGO_TARGET_DIR"]) / "debug", mode, cargo)
+        save(evidence / f"{mode}.json", record)
         process.check_returncode()
         require(network(plan) == identity, "isolation changed")
         if expected:

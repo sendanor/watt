@@ -190,6 +190,24 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 offline.passed(changed, names)
 
+    def test_frozen_product_identity_survives_feature_replacement(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cargo = {"package": {"name": "watt"}, "bin": [
+                {"name": "watt-native-profile", "required-features": ["native-operator-profiles"]},
+                {"name": "watt-thread-pair", "required-features": ["native-threads"]}]}
+            seed.write(root, "watt", b"ordinary", 0o700)
+            first = offline.products(root, "ordinary", cargo)
+            (root / "watt").write_bytes(b"changed")
+            self.assertEqual(first["watt"]["sha256"], seed.sha(b"ordinary"))
+            with self.assertRaisesRegex(ValueError, "missing frozen product"):
+                offline.products(root, "threads", cargo)
+            for mode, companion in (("operator", "watt-native-profile"), ("threads", "watt-thread-pair")):
+                seed.write(root, companion, b"companion", 0o700)
+                products = offline.products(root, mode, cargo)
+                self.assertEqual(set(products), {"watt", companion})
+                self.assertEqual(products["watt"]["sha256"], seed.sha(b"changed"))
+
     def test_network_fails_closed_before_cargo(self):
         with patch.object(offline.os, "readlink", return_value="inside"), \
                 patch.object(offline.os, "getuid", return_value=1000), \
