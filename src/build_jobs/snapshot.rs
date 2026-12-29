@@ -61,22 +61,32 @@ mod local {
         PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
+    fn no_follow() -> Result<i32> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Ok(0x8000)
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
+        {
+            Ok(0x2_0000)
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )))]
+        {
+            anyhow::bail!("unsupported Linux file flags for local build snapshots");
+        }
+    }
+
     // Open one basename at a time under a pinned directory. O_PATH avoids
     // opening a device or waiting on a FIFO. With O_NOFOLLOW a symlink is
     // pinned as a link and cannot pass either directory or regular-file checks.
     fn pin(base: &File, relative: &Path) -> Result<File> {
         const O_PATH: i32 = 0x20_0000;
-        let no_follow = if cfg!(target_arch = "aarch64") {
-            0x8000
-        } else if cfg!(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64"
-        )) {
-            0x2_0000
-        } else {
-            anyhow::bail!("unsupported Linux file flags for local build snapshots");
-        };
+        let no_follow = no_follow()?;
         let mut current = base.try_clone()?;
         for component in relative.components() {
             let Component::Normal(name) = component else {

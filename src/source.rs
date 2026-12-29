@@ -767,6 +767,15 @@ pub(crate) fn parse_with_location(
     input.with_module(|root| parse_module(input, root, origin))
 }
 
+// Group lengths are host-sized, but both the group count and the next
+// type index must fit the binary format. Preserve the two distinct errors.
+fn add_declared_types(declared: u32, members: usize) -> Result<u32> {
+    let count = u32::try_from(members)?;
+    declared
+        .checked_add(count)
+        .context("declared type index overflow")
+}
+
 fn parse_module(
     input: Input<'_>,
     module: &Form<'_>,
@@ -821,19 +830,15 @@ fn parse_module(
                 // entries. Invalid group syntax still belongs to the WAT
                 // parser; only direct type declarations reserve raw slots.
                 let members = if field.head() == "rec" {
-                    u32::try_from(
-                        field
-                            .children
-                            .iter()
-                            .filter(|child| child.head() == "type")
-                            .count(),
-                    )?
+                    field
+                        .children
+                        .iter()
+                        .filter(|child| child.head() == "type")
+                        .count()
                 } else {
                     1
                 };
-                declared_types = declared_types
-                    .checked_add(members)
-                    .context("declared type index overflow")?;
+                declared_types = add_declared_types(declared_types, members)?;
             }
             "import-source" | "import" => {
                 let is_func = field.children.get(3).is_some_and(|n| n.head() == "func");
@@ -1693,6 +1698,19 @@ mod recursive_type_site_tests {
             (rec (type $node (struct)) (type $items (array i32)))
             (type $after (func (param (ref null $node) anyref)))
             (func $implicit (param (ref null $items) eqref)))";
+        // Check the final representable index and both overflow paths
+        // without allocating a multi-billion-member source buffer.
+        assert_eq!(add_declared_types(0, u32::MAX as usize)?, u32::MAX);
+        assert_eq!(add_declared_types(u32::MAX - 2, 2)?, u32::MAX);
+        let overflow = add_declared_types(u32::MAX - 1, 2).unwrap_err();
+        assert_eq!(overflow.to_string(), "declared type index overflow");
+        #[cfg(target_pointer_width = "64")]
+        {
+            let too_many = u32::MAX as usize + 1;
+            let error = add_declared_types(0, too_many).unwrap_err();
+            assert!(error.is::<std::num::TryFromIntError>());
+        }
+
         // The group reserves two member indices even though it occupies
         // just one entry in the type section.
         let source = parse(

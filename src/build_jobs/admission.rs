@@ -67,15 +67,21 @@ fn physical(path: &Path) -> Result<fs::Metadata> {
 const O_PATH: i32 = 0x20_0000;
 const O_NONBLOCK: i32 = 0x800;
 fn no_follow() -> Result<i32> {
-    if cfg!(target_arch = "aarch64") {
+    #[cfg(target_arch = "aarch64")]
+    {
         Ok(0x8000)
-    } else if cfg!(any(
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
+    {
+        Ok(0x2_0000)
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
         target_arch = "x86_64",
         target_arch = "x86",
         target_arch = "riscv64"
-    )) {
-        Ok(0x2_0000)
-    } else {
+    )))]
+    {
         Err(invalid("unsupported Linux admission file flags"))
     }
 }
