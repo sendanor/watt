@@ -721,6 +721,42 @@ fn shell_authoring_enforces_call_budget_and_retries_in_order() {
     assert_eq!(unchanged, p.read("dev"));
 }
 
+// Preserve the original ordering precondition for tests that followed the
+// completed file-disk checkpoint. Recreate it through the real provider,
+// compiler and test path, not a fabricated JSON record or a shared disk.
+fn complete_file_checkpoint(p: &Project, provider: &AuthorProvider<'_>, checked: &str) -> String {
+    let rejected = provider.invoke(
+        "dev",
+        "1",
+        &["optimize", "--session", "progress.json"],
+        &author_mutant(),
+        2,
+    );
+    assert!(rejected.contains("draft rejected"), "{rejected}");
+    let read = || p.cli(&["disk", "cat", "dev", "progress.json"], 0);
+    let first: serde_json::Value = serde_json::from_str(&read()).unwrap();
+    assert_eq!(first["attempts"], 1);
+    let accepted = provider.invoke(
+        "dev",
+        "1",
+        &[
+            "optimize",
+            "--session=progress.json",
+            "--iterations=2",
+            "--resume",
+        ],
+        AUTHOR_SQUARE,
+        0,
+    );
+    assert!(accepted.contains("PASS test_square"), "{accepted}");
+    let completed = read();
+    let done: serde_json::Value = serde_json::from_str(&completed).unwrap();
+    assert_eq!(done["attempts"], 2);
+    assert_eq!(done["passed"], true);
+    assert_eq!(p.cli(&["disk", "cat", "dev", "main.watt"], 0), checked);
+    completed
+}
+
 fn checkpoint_case(disk: &str) {
     let (p, checked) = author_project(&format!("shell-author-checkpoint-{disk}"));
     let square = AUTHOR_SQUARE;
@@ -730,6 +766,11 @@ fn checkpoint_case(disk: &str) {
         &["disk", "create", "--dir", "tree", "shell.wasm", "main.watt"],
         0,
     );
+    // The original loop completed dev/progress.json before the tree ran the
+    // same name. Restore that exact completed state with real invocations.
+    if disk == "tree" {
+        complete_file_checkpoint(&p, &provider, &checked);
+    }
     // Each case creates both independent disk formats; the opposite disk is
     // a sentinel and must remain byte-identical across every transition.
     fn tree_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
@@ -830,12 +871,20 @@ fn shell_authoring_checkpoints_directory_disk_independently() {
 
 #[test]
 fn shell_authoring_reserves_interrupted_attempt_and_rejects_pending_edits() {
-    let (p, _) = author_project("shell-author-interrupted");
+    let (p, checked) = author_project("shell-author-interrupted");
     let square = AUTHOR_SQUARE;
     let provider = AuthorProvider::new(&p);
+    let completed = complete_file_checkpoint(&p, &provider, &checked);
+    let check_completed = || {
+        assert_eq!(
+            p.cli(&["disk", "cat", "dev", "progress.json"], 0),
+            completed
+        )
+    };
     assert!(provider
         .request(&["optimize", "--session=main.watt"], square, 2)
         .contains(".json"));
+    check_completed();
     let stopped = ["optimize", "--iterations=3", "--session=interrupted.json"];
     assert!(provider
         .invoke("dev", "3", &stopped, "interrupt", 2)
@@ -843,6 +892,7 @@ fn shell_authoring_reserves_interrupted_attempt_and_rejects_pending_edits() {
     let reservation: serde_json::Value =
         serde_json::from_str(&p.cli(&["disk", "cat", "dev", "interrupted.json"], 0)).unwrap();
     assert_eq!(reservation["attempts"], 1);
+    check_completed();
     // A checkpoint never commits edits made earlier in a command stream.
     let mut granted = AUTHOR_ARGS;
     granted[5] = "openai";
@@ -856,6 +906,7 @@ fn shell_authoring_reserves_interrupted_attempt_and_rejects_pending_edits() {
     );
     assert!(log.contains("pending disk edits"), "{log}");
     assert_eq!(before, p.read("dev"));
+    check_completed();
     let broken = include_str!("../bootstrap/shell.watt").replace(
         "(i32.shr_u (i32.sub (local.get $next) (i32.const 19000)) (i32.const 2))",
         "(i32.const 1)",
@@ -865,6 +916,7 @@ fn shell_authoring_reserves_interrupted_attempt_and_rejects_pending_edits() {
     p.cli(&["disk", "put", "dev", "shell.wasm", "broken.wasm"], 0);
     assert!(run(&p, &AUTHOR_ARGS, "generate task --output x.watt\n", 2)
         .contains("invalid authoring request"));
+    check_completed();
 }
 
 #[test]
