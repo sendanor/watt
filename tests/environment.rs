@@ -7222,7 +7222,7 @@ fn profiles_accept_instruction_free_exports() {
         }
         let native = p.cli(&command, 0);
         let guest = shell(&p, &command, 0);
-        for output in [&native, &guest] {
+        for (output, on_disk) in [(&native, false), (&guest, true)] {
             let report: Value = serde_json::from_str(output).unwrap();
             assert_eq!(report["format"], "watt.profile.v2");
             assert_eq!(report["signature"], json!({"params": [], "results": []}));
@@ -7230,7 +7230,12 @@ fn profiles_accept_instruction_free_exports() {
             assert_eq!(report["instructions"], 0);
             assert_eq!(report["sites"], json!([]));
             assert_eq!(report["growth_bytes"], 0);
-            assert_eq!(report["cpu"]["requested"], requested);
+            // The native epoch sampler reports only its enabled state.
+            if on_disk {
+                assert_eq!(report["cpu"]["requested"], requested);
+            } else {
+                assert!(report["cpu"].get("requested").is_none());
+            }
             assert_eq!(report["cpu"]["enabled"], requested);
         }
         assert_eq!(
