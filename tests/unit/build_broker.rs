@@ -838,3 +838,143 @@ fn broker_checks_each_chunk_grant_but_validates_each_immutable_product_only_once
     assert_eq!(checks(&broker, "good"), 1);
     Ok(())
 }
+
+fn complete_example(broker: &mut Broker, id: &str) -> Result<u64> {
+    let project = broker.projects.get_mut("guarded").unwrap();
+    let (_, input) = project.observe(Path::new("example.watt"))?;
+    let mut saved = receipt(project, id, Status::Succeeded);
+    saved.identity.generation = input.number;
+    saved.identity.snapshot.clone_from(&input.snapshot);
+    project.current = Some(input.clone());
+    project.jobs.insert(
+        id.into(),
+        Job {
+            receipt: saved,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            products: vec![Product::new(
+                "module.wasm",
+                "application/wasm",
+                b"\0asm\x01\0\0\0".to_vec(),
+            )],
+        },
+    );
+    Ok(input.number)
+}
+
+fn pull(id: &str, name: &str) -> Request {
+    Request::Pull {
+        job: id.into(),
+        artifact: "module.wasm".into(),
+        destination: name.into(),
+    }
+}
+
+#[test]
+fn broker_requires_a_separate_install_grant_and_never_replaces_output() -> Result<()> {
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let (_keep, p) = fixture("guarded")?;
+    fs::write(p.root.join("example.watt"), "(module)")?;
+    let out = p.output.clone();
+    let mut broker = Broker::new(1, 2)?;
+    let editor = broker.register_coordinated(p)?;
+    let (_other, other) = fixture("guarded")?;
+    let mut foreign = Broker::new(1, 1)?;
+    let foreign_editor = foreign.register_coordinated(other)?;
+    assert!(broker.authorize_pull(&foreign_editor, READER).is_err());
+    assert!(broker.authorize_pull(&editor, EMPTY).is_err());
+    let reader = broker.authorize("guarded", READER)?;
+    let writer = broker.authorize_pull(&editor, READER)?;
+    assert_eq!(complete_example(&mut broker, "first")?, 1);
+    let request = || pull("first", "out.wasm");
+    assert!(broker.dispatch(&reader, request()).is_err());
+    assert!(broker
+        .dispatch(&writer, pull("first", "../escaped"))
+        .is_err());
+    assert!(fs::read_dir(&out)?.next().is_none());
+    let result = broker.dispatch(&writer, request())?;
+    assert!(matches!(result, Response::Pull {job,artifact,destination}
+        if job=="first" && artifact.length==8 && destination=="out.wasm"));
+    let file = out.join("out.wasm");
+    let meta = fs::symlink_metadata(&file)?;
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&file)?, b"\0asm\x01\0\0\0");
+    fs::write(&file, b"local edit")?;
+    symlink("out.wasm", out.join("link"))?;
+    symlink("missing", out.join("dangling"))?;
+    for name in ["out.wasm", "link", "dangling"] {
+        assert!(broker.dispatch(&writer, pull("first", name)).is_err());
+    }
+    assert_eq!(fs::read(&file)?, b"local edit");
+    assert_eq!(fs::metadata(&file)?.ino(), meta.ino());
+    assert_eq!(fs::read_link(out.join("link"))?, Path::new("out.wasm"));
+    assert_eq!(fs::read_link(out.join("dangling"))?, Path::new("missing"));
+    broker.revoke(&writer)?;
+    assert!(broker.dispatch(&writer, pull("first", "fresh")).is_err());
+    assert_eq!(fs::read_dir(out)?.count(), 3);
+    drop(broker);
+    assert_eq!(
+        editor.edit(|_| Ok(())).unwrap_err().to_string(),
+        "workspace closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn broker_observes_editor_revisions_even_when_the_bytes_return_to_the_original() -> Result<()> {
+    let (_keep, p) = fixture("guarded")?;
+    let source = p.root.join("example.watt");
+    fs::write(&source, "(module $a)")?;
+    let out = p.output.clone();
+    let mut broker = Broker::new(1, 1)?;
+    let editor = broker.register_coordinated(p)?;
+    let writer = broker.authorize_pull(&editor, READER)?;
+    assert_eq!(complete_example(&mut broker, "before")?, 1);
+    assert_eq!(complete_example(&mut broker, "same")?, 1);
+    let request = || pull("before", "out.wasm");
+    editor.edit(|root| {
+        let busy = broker.dispatch(&writer, request()).err().unwrap();
+        assert_eq!(busy.to_string(), "workspace busy");
+        assert!(fs::read_dir(&out)?.next().is_none());
+        assert!(complete_example(&mut broker, "during").is_err());
+        fs::write(root.join("example.watt"), "(module $b)")?;
+        Ok(())
+    })?;
+    editor.edit(|root| {
+        fs::write(root.join("example.watt"), "(module $a)")?;
+        Ok(())
+    })?;
+    // Neither edit submitted a job. A content-only check would accept this.
+    let stale = broker.dispatch(&writer, request()).err().unwrap();
+    assert_eq!(stale.to_string(), "project edited since submission");
+    assert_eq!(complete_example(&mut broker, "after")?, 2);
+    assert!(broker.dispatch(&writer, request()).is_err());
+    assert!(matches!(broker.dispatch(&writer, Request::Get {
+        job:"before".into(),artifact:"module.wasm".into(),offset:0,length:8,
+    })?,Response::Get{bytes,..} if bytes==b"\0asm\x01\0\0\0"));
+    let failed: Result<()> = editor.edit(|_| anyhow::bail!("interrupted save"));
+    assert!(failed.is_err());
+    assert!(broker.dispatch(&writer, pull("after", "old")).is_err());
+    assert_eq!(complete_example(&mut broker, "last")?, 3);
+    // A changed file also fails the final live snapshot check.
+    fs::write(&source, "(module $b)")?;
+    assert!(broker.dispatch(&writer, pull("last", "invalid")).is_err());
+    assert!(fs::read_dir(out)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn abandoned_install_leaves_a_replacement_file_alone() -> Result<()> {
+    let (_keep, p) = fixture("staged")?;
+    let path = p.output.join(".private.part");
+    let staged = crate::build_jobs::Staged {
+        file: fs::File::create_new(&path)?,
+        path: path.clone(),
+    };
+    fs::rename(&path, p.output.join("moved"))?;
+    fs::write(&path, b"replacement")?;
+    drop(staged);
+    assert_eq!(fs::read(path)?, b"replacement");
+    Ok(())
+}

@@ -157,6 +157,21 @@ the client's destination. An authorized client can list and read an
 older immutable result by its exact ID and original snapshot. A stale
 result cannot be installed into the active workspace.
 
+The in-process broker keeps installation disabled for an ordinary
+registration. A host that exclusively owns the source writers and
+private output directory can register a fresh coordinated project.
+Every save must run through its editor handle, including writes that
+may fail after changing files. Drain in-flight saves before transferring
+ownership. The handle expires with its project. Do not enable this
+mode for a directory also edited by independent processes.
+
+An authenticated session needs explicit installation permission in
+addition to artifact read access. Snapshot capture and the final
+check and link share the editor guard. A busy editor causes a retryable
+refusal. A save invalidates older installs even if later edits restore
+the same bytes without submitting a job. This contract does not enable
+any public command or grant a remote worker access to local paths.
+
 ## Compiler project adapter
 
 Build once for the exact source tree, Cargo.lock, toolchain, ABI,

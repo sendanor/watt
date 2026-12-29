@@ -290,6 +290,7 @@ fn materialize(work: &Path, snapshot: &snapshot::Snapshot) -> Result<()> {
 // different workers or a later return to identical bytes grant no access.
 struct Generation {
     number: u64,
+    edit: u64,
     entry: String,
     snapshot: String,
 }
@@ -385,6 +386,7 @@ pub struct Project {
     reserved_compiler: bool,
     limits: Limits,
     host_limits: HostLimits,
+    editor: Option<Arc<broker::WorkspaceState>>,
     current: Option<Arc<Generation>>,
     jobs: BTreeMap<String, Job>,
     reservations: BTreeMap<String, reserved::Reservation>,
@@ -476,6 +478,7 @@ impl Project {
             reserved_compiler: false,
             limits,
             host_limits: HostLimits::read()?,
+            editor: None,
             current: None,
             jobs: BTreeMap::new(),
             reservations: BTreeMap::new(),
@@ -504,10 +507,27 @@ impl Project {
     // Local and remote observations advance the same sequence. A test of
     // the just-built source can precede pull, but A -> B -> A cannot
     // reauthorize an earlier receipt, even with an identical digest.
-    fn generation_for(&self, snapshot: &snapshot::Snapshot) -> Result<Arc<Generation>> {
+    fn observe(&self, entry: &Path) -> Result<(snapshot::Snapshot, Arc<Generation>)> {
+        // The editor and the installer acquire the same nonblocking guard.
+        // Never hold it while waiting for a worker or a host reservation.
+        let guard = self
+            .editor
+            .as_deref()
+            .map(broker::WorkspaceState::lock)
+            .transpose()?;
+        let edit = guard.as_deref().copied().unwrap_or(0);
+        let snapshot = self.capture(entry)?;
+        let local = self.generation_for(&snapshot, edit)?;
+        Ok((snapshot, local))
+    }
+
+    fn generation_for(&self, snapshot: &snapshot::Snapshot, edit: u64) -> Result<Arc<Generation>> {
         let mut number = 1;
         if let Some(current) = &self.current {
-            if current.entry == snapshot.entry && current.snapshot == snapshot.digest {
+            if current.edit == edit
+                && current.entry == snapshot.entry
+                && current.snapshot == snapshot.digest
+            {
                 return Ok(current.clone());
             }
             number = current
@@ -517,6 +537,7 @@ impl Project {
         }
         Ok(Arc::new(Generation {
             number,
+            edit,
             entry: snapshot.entry.clone(),
             snapshot: snapshot.digest.clone(),
         }))
@@ -525,7 +546,7 @@ impl Project {
     /// Observe the authorized local sources before asking the remote worker
     /// to submit a job. This neither starts work nor materializes an output.
     pub fn prepare_remote(&mut self, recipe: Recipe, entry: &Path) -> Result<RemoteSubmission> {
-        let local = self.generation_for(&self.capture(entry)?)?;
+        let (_, local) = self.observe(entry)?;
         self.current = Some(local.clone());
         Ok(RemoteSubmission {
             project: self.id.clone(),
@@ -646,12 +667,11 @@ impl Project {
                 .all(|j| j.worker.as_ref().is_none_or(JoinHandle::is_finished)),
             "project worker busy"
         );
-        let snapshot = self.capture(entry)?;
+        let (snapshot, local) = self.observe(entry)?;
         ensure!(
             expected.is_none_or(|value| snapshot.digest == value),
             "source differs from authorized snapshot"
         );
-        let local = self.generation_for(&snapshot)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("{}-{now}-{}", std::process::id(), self.jobs.len());
         ensure!(
@@ -816,6 +836,10 @@ impl Project {
         let job = self.jobs.get(id).context("unknown build job")?;
         ensure!(job.worker.is_none(), "read the completed job result first");
         ensure!(
+            job.receipt.identity.project == self.id && job.receipt.identity.job == id,
+            "job identity mismatch"
+        );
+        ensure!(
             !self.reservations.contains_key(id),
             "host admission not confirmed released"
         );
@@ -860,17 +884,31 @@ impl Drop for Project {
     }
 }
 
-struct Staged(PathBuf);
+// Keep the opened inode pinned through cleanup. Only the broker writes
+// this private directory. Never unlink a replacement observed on failure.
+struct Staged {
+    path: PathBuf,
+    file: File,
+}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let (Ok(path), Ok(open)) = (fs::symlink_metadata(&self.path), self.file.metadata()) {
+            if (path.dev(), path.ino()) == (open.dev(), open.ino()) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
 impl Project {
     pub fn pull(&mut self, id: &str, name: &str, destination: &str) -> Result<()> {
-        let identity = &self.completed(id)?.receipt.identity;
+        self.pull_info(id, name, destination).map(|_| ())
+    }
+
+    fn pull_info(&self, id: &str, name: &str, destination: &str) -> Result<Artifact> {
+        let job = self.completed(id)?;
+        let identity = &job.receipt.identity;
         let local = self
             .current
             .as_ref()
@@ -880,8 +918,13 @@ impl Project {
                     && input.snapshot == identity.snapshot
             })
             .context("stale build generation")?;
-        let product = self.product(id, name)?;
-        self.install(id, local, product.info(), product.verified()?, destination)
+        let product = job
+            .products
+            .iter()
+            .find(|p| p.info().name == name)
+            .context("unknown build artifact")?;
+        self.install(id, local, product.info(), product.verified()?, destination)?;
+        Ok(product.info().clone())
     }
 
     /// Install one explicitly requested artifact. Listing or retrieving it
@@ -944,17 +987,28 @@ impl Project {
         );
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
         let tmp = pinned.join(format!(".watt-{id}.part"));
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp)?;
-        let staged = Staged(tmp);
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let mut staged = Staged { path: tmp, file };
+        staged.file.write_all(bytes)?;
+        staged.file.sync_all()?;
         ensure!(
-            file.metadata()?.len() == info.length && digest(&staged.0)? == info.sha256,
+            staged.file.metadata()?.len() == info.length && digest(&staged.path)? == info.sha256,
             "staged artifact mismatch"
+        );
+        // A registered editor can save while the artifact is staging.
+        // Hold the final guard until no-replace publication has completed.
+        let guard = self
+            .editor
+            .as_deref()
+            .map(broker::WorkspaceState::lock)
+            .transpose()?;
+        ensure!(
+            guard.as_deref().is_none_or(|edit| *edit == local.edit),
+            "project edited since submission"
         );
         let live = self.capture(Path::new(&local.entry))?;
         ensure!(
@@ -965,7 +1019,18 @@ impl Project {
             directory(&self.output)? == self.output_id,
             "project output directory changed"
         );
-        fs::hard_link(&staged.0, pinned.join(destination))
+        let current = fs::symlink_metadata(&staged.path)?;
+        let created = staged.file.metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && current.mode() & 0o777 == 0o600
+                && current.len() == info.length
+                && (current.dev(), current.ino()) == (created.dev(), created.ino())
+                && parent.metadata()?.mode() & 0o777 == 0o700,
+            "artifact staging or output directory changed"
+        );
+        fs::hard_link(&staged.path, pinned.join(destination))
             .context("install new artifact without replacing an existing path")?;
         Ok(())
     }

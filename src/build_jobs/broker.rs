@@ -9,7 +9,46 @@ use mounts::Mounts;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+/// Only for a host that owns all writers of this project. A transport
+/// cannot construct this capability or pass a lock name in a request.
+#[derive(Clone)]
+pub struct Workspace(Weak<WorkspaceState>);
+
+pub(super) struct WorkspaceState {
+    project: String,
+    root: std::path::PathBuf,
+    identity: (u64, u64),
+    revision: Mutex<u64>,
+}
+
+impl WorkspaceState {
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, u64>> {
+        let guard = self.revision.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => anyhow::anyhow!("workspace busy"),
+            std::sync::TryLockError::Poisoned(_) => anyhow::anyhow!("workspace edit interrupted"),
+        })?;
+        ensure!(
+            directory(&self.root)? == self.identity,
+            "workspace directory changed"
+        );
+        Ok(guard)
+    }
+}
+
+impl Workspace {
+    /// The host supplies its already authorized save operation. Invalidate
+    /// prior generations before writing: an error can follow a partial save.
+    pub fn edit<T>(&self, save: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let state = self.0.upgrade().context("workspace closed")?;
+        let mut guard = state.lock()?;
+        *guard = guard
+            .checked_add(1)
+            .context("workspace revision exhausted")?;
+        save(&state.root)
+    }
+}
 
 /// Independent grants, deliberately unrelated to the virtual disk MCP
 /// execute permission. An adapter may only issue these after owner approval.
@@ -24,6 +63,7 @@ pub struct Grants {
 struct Authorization {
     project: String,
     grants: Grants,
+    install: bool,
 }
 
 /// An in-process capability, never deserialized or sent as a client token.
@@ -93,6 +133,11 @@ pub enum Response {
         offset: u64,
         bytes: Vec<u8>,
     },
+    Pull {
+        job: String,
+        artifact: Artifact,
+        destination: String,
+    },
 }
 
 const CHUNK_BYTES: u32 = 64 * 1024;
@@ -142,6 +187,26 @@ impl Broker {
             reap_cursor: None,
             maintenance_fault: None,
         })
+    }
+
+    /// Register a fresh local project only when every editor uses the
+    /// returned guard. Drain active edits before moving the workspace to
+    /// another owner. Ordinary registration keeps pull disabled.
+    pub fn register_coordinated(&mut self, mut project: Project) -> Result<Workspace> {
+        ensure!(
+            project.current.is_none() && project.jobs.is_empty() && project.editor.is_none(),
+            "workspace needs a fresh project"
+        );
+        let state = Arc::new(WorkspaceState {
+            project: project.id.clone(),
+            root: project.root.clone(),
+            identity: project.root_id,
+            revision: Mutex::new(0),
+        });
+        let editor = Workspace(Arc::downgrade(&state));
+        project.editor = Some(state);
+        self.register(project)?;
+        Ok(editor)
     }
 
     /// Owner-only registration. Project::open checks canonical root,
@@ -215,6 +280,24 @@ impl Broker {
     /// Only the trusted transport calls this after authenticating the
     /// principal and checking the configured local project authorization.
     pub fn authorize(&mut self, project: &str, grants: Grants) -> Result<Session> {
+        self.issue(project, grants, false)
+    }
+
+    /// The host separately authorizes file installation for this session.
+    /// Read, submit and cancel grants alone never allow a workspace write.
+    pub fn authorize_pull(&mut self, editor: &Workspace, grants: Grants) -> Result<Session> {
+        ensure!(grants.read, "pull requires artifact read access");
+        let state = editor.0.upgrade().context("workspace closed")?;
+        let current = self
+            .projects
+            .get(&state.project)
+            .and_then(|p| p.editor.as_ref())
+            .context("unregistered workspace")?;
+        ensure!(Arc::ptr_eq(&state, current), "foreign workspace");
+        self.issue(&state.project, grants, true)
+    }
+
+    fn issue(&mut self, project: &str, grants: Grants, install: bool) -> Result<Session> {
         ensure!(self.projects.contains_key(project), "unknown project");
         ensure!(
             self.sessions.len() < self.max_sessions,
@@ -227,6 +310,7 @@ impl Broker {
             Authorization {
                 project: project.into(),
                 grants,
+                install,
             },
         );
         Ok(Session {
@@ -359,6 +443,7 @@ impl Broker {
         let auth = self.authorization(session)?;
         let project_id = auth.project.clone();
         let grants = auth.grants;
+        let install = auth.install;
         self.check_mounts(std::iter::empty())?;
 
         // A broker does not create multiple concurrent local native jobs.
@@ -442,14 +527,24 @@ impl Broker {
                 }
             }
             Request::Pull {
-                job: _,
-                artifact: _,
-                destination: _,
+                job,
+                artifact,
+                destination,
             } => {
-                // A broker mutex does not serialize edits performed by the
-                // host's editor. Until the owner registers their common
-                // workspace write guard, do not expose Project::pull here.
-                anyhow::bail!("artifact pull requires the authorized workspace write guard")
+                // Session revocation and project replacement require exclusive
+                // broker access. Installation also checks the live editor
+                // revision and exact snapshot under the workspace guard.
+                ensure!(
+                    grants.read && install && p.editor.is_some(),
+                    "artifact pull denied"
+                );
+                terminal(p, &job)?;
+                let item = p.pull_info(&job, &artifact, &destination)?;
+                Response::Pull {
+                    job,
+                    artifact: item,
+                    destination,
+                }
             }
         })
     }
