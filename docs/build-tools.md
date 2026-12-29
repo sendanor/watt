@@ -746,9 +746,11 @@ and an owner-private profile parent. `Broker::submit_reserved` accepts this
 policy only from the trusted in-process operator, binds the broker to one
 ledger epoch and checks every registered project's paths against the profile
 parent. The owner-private socket service selects the reservation route for its
-explicit CLI and MCP jobs. The separate remote wire path still uses the
-original conservative local-worker gate; it cannot select this route or mix
-with unsettled reserved jobs. Older noncooperating jobs still require the existing global exclusion.
+explicit CLI and MCP jobs. The operator-only `wire::serve_reserved` path
+uses immediate admission and its own session maintenance thread to release
+completed jobs even when the client is idle. Account for that thread in the
+supervisor's control budget. The original `wire::serve` fixture still uses
+the legacy gate. Keep global exclusion for noncooperating jobs.
 
 The pilot makes an independent private scratch and profile directory, captures
 the source closure or saved pair, checks the compiler seal and digest, and

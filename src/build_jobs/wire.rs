@@ -165,20 +165,58 @@ pub fn serve_reserved(
             cancel: true,
         },
     )?;
-    let result = (|| {
-        emit(&mut out, greeting)?;
-        frames(input, out, &permit, |request| {
-            dispatch_reserved(&mut broker, &session, &grant, policy, &mut observe, request).map_err(
-                |error| {
-                    if error.is::<Unconfirmed>() {
-                        anyhow::anyhow!("worker cancellation unconfirmed; check status")
-                    } else {
-                        anyhow::anyhow!("worker request declined")
+    let result = {
+        // The authenticated transport may wait for input or a reader until
+        // its own deadline. Never hold a finished job's lease for that wait.
+        // The supervisor budgets this control thread for the whole session.
+        let shared = std::sync::Mutex::new(&mut broker);
+        std::thread::scope(|scope| -> Result<()> {
+            let (stop, wake) = std::sync::mpsc::channel::<()>();
+            let shared = &shared;
+            let maintenance = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut first = None;
+                while matches!(
+                    wake.recv_timeout(Duration::from_millis(2)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    if let Ok(mut broker) = shared.try_lock() {
+                        if let Err(error) = broker.reap_finished() {
+                            if !error
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                            {
+                                first.get_or_insert(error);
+                            }
+                        }
                     }
-                },
-            )
+                }
+                first
+            })?;
+            let result = emit(&mut out, greeting).and_then(|()| {
+                frames(input, out, &permit, |request| {
+                    let mut owner = shared
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("worker unavailable"))?;
+                    dispatch_reserved(&mut owner, &session, &grant, policy, &mut observe, request)
+                        .map_err(|error| {
+                            if error.is::<Unconfirmed>() {
+                                anyhow::anyhow!("worker cancellation unconfirmed; check status")
+                            } else {
+                                anyhow::anyhow!("worker request declined")
+                            }
+                        })
+                })
+            });
+            drop(stop);
+            if let Some(error) = maintenance
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker maintenance failed"))?
+            {
+                return Err(error.context("reserved worker maintenance failed"));
+            }
+            result
         })
-    })();
+    };
     let revoked = broker.revoke(&session);
     // Project::drop cancels and joins its children before settling reservations.
     // On uncertain reaping or lease release, the reservation retains scratch.

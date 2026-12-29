@@ -533,7 +533,16 @@ fn loopback_build(reserved: bool) -> Result<()> {
                     r#"worker rejected request: "worker request declined""#
                 );
                 assert!(!submission.is_bound());
-                if !exhausted {
+                if exhausted {
+                    // This denial must have acquired and retired its own
+                    // ticket, unlike the stale snapshot refusal.
+                    let header = fs::read_to_string(&ledger)?;
+                    let (prior, next) = std::str::from_utf8(&before)?
+                        .trim_end()
+                        .rsplit_once('\t')
+                        .unwrap();
+                    assert_eq!(header, format!("{prior}\t{}\n", next.parse::<u64>()? + 1));
+                } else {
                     assert_eq!(fs::read(&ledger)?, before);
                 }
                 assert_eq!(fs::read_to_string(&ledger)?.lines().count(), 1);
@@ -547,6 +556,18 @@ fn loopback_build(reserved: bool) -> Result<()> {
         assert_eq!(identity.snapshot, submission.snapshot());
         let job = identity.job;
         let deadline = Instant::now() + timeout;
+        if reserved {
+            // No status, cancel, submit, or EOF wakes the service. Only
+            // trusted idle maintenance can release the active lease.
+            let ledger = worker.join("ledger/ledger");
+            while fs::read_to_string(&ledger)?.lines().count() > 1 {
+                ensure!(
+                    Instant::now() < deadline,
+                    "idle worker failed to release lease"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         while client.status(&job)? == Status::Running {
             ensure!(Instant::now() < deadline, "loopback worker did not finish");
             std::thread::sleep(Duration::from_millis(10));
