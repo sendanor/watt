@@ -5,7 +5,7 @@ set -eu
 if [ "${WATT_COVERAGE_WRAPPER:-}" = 1 ]; then
     exec "$@" -C instrument-coverage
 fi
-# TODO WATT-096 Verify the accepted revision and every original test identity with fresh coverage.
+# Keep each run bound to one revision and preserve evidence for every test identity.
 cd "$(dirname "$0")/.."
 PATH="$(rustc --print target-libdir)/../bin:$PATH"
 command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
