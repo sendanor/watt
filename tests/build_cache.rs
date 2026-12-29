@@ -494,3 +494,46 @@ fn seed_inline_tests_check_type_only_dependencies_even_with_a_build_cache() {
     expect(run(), 2, "incompatible signature");
     assert!(!store.0.join("watt-build-v1").exists());
 }
+
+#[test]
+fn interleave_applies_after_every_cache_path_without_replacing_the_entry() {
+    let p = Project::new("interleave-cache");
+    let store = Project::new("interleave-store");
+    p.put(
+        "main.watt",
+        r#"(module (distinct $Count i32)
+        (func (export "main") (result i32) (local $x i32) (local $y i32)
+          (local.set $x (i32.const 20))
+          (local.set $x (i32.add (local.get $x) (i32.const 1)))
+          (local.set $y (i32.const 21))
+          (i32.add (local.get $x) (local.get $y))))"#,
+    );
+    let compile = |options: &[&str], status| {
+        expect(
+            build(&p, &store.0, "out.wasm")
+                .args(options)
+                .output()
+                .unwrap(),
+            0,
+            status,
+        );
+        p.read("out.wasm")
+    };
+    let scheduled = compile(&["--interleave=3"], "build cache: miss");
+    let plain = compile(&[], "build cache: hit");
+    assert_ne!(scheduled, plain);
+    assert_eq!(compile(&["--interleave=3"], "build cache: hit"), scheduled);
+    assert_eq!(
+        compile(
+            &["--interleave=3", "--verify-cache"],
+            "build cache: verified"
+        ),
+        scheduled
+    );
+    assert_eq!(
+        compile(&["--interleave=3", "--no-cache"], "build cache: bypass"),
+        scheduled
+    );
+    assert_eq!(compile(&["--interleave=off"], "build cache: hit"), plain);
+    assert_eq!(entries(&store.0).len(), 1);
+}

@@ -2313,3 +2313,6 @@ fn generation_gate_needs_its_own_manager_and_cannot_accept_a_command() {
     );
     assert_eq!(fs::read_dir(&p.0).unwrap().count(), 0);
 }
+
+#[path = "interleave/cli.rs"]
+mod interleave;

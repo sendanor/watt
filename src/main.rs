@@ -259,6 +259,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut no_cache = false;
     let mut verify_cache = false;
     let mut strip_custom = false;
+    let mut interleave = None;
     let mut image = None;
     let mut input = None;
     let mut root = None;
@@ -304,6 +305,12 @@ fn cli(args: Vec<String>) -> Result<u8> {
         }
         match arg.as_str() {
             "--require-verified" if command == "build" => proof.require = true,
+            flag if command == "build" && flag.starts_with("--interleave=") => {
+                ensure!(interleave.is_none(), "duplicate --interleave policy");
+                interleave = Some(compiler::interleave::Policy::parse(
+                    &flag["--interleave=".len()..],
+                )?);
+            }
             "--strip-custom" if command == "build" => strip_custom = true,
             "--no-cache" if matches!(command.as_str(), "build" | "test") => no_cache = true,
             "--verify-cache" if matches!(command.as_str(), "build" | "test") => verify_cache = true,
@@ -384,6 +391,11 @@ fn cli(args: Vec<String>) -> Result<u8> {
     ensure!(
         !verify_cache || image.is_none(),
         "--verify-cache requires native files"
+    );
+    let interleave = interleave.unwrap_or_default();
+    ensure!(
+        !verifying || !interleave.enabled(),
+        "--interleave cannot change the final Wasm covered by a certificate"
     );
     let path = input.context("missing input file")?;
     // The ordinary CLI has no operator capability.
@@ -556,6 +568,9 @@ fn cli(args: Vec<String>) -> Result<u8> {
             if strip_custom {
                 compiler::validate_for_build(&bytes)?;
                 bytes = compiler::hints::strip_custom(&bytes)?;
+            }
+            if interleave.enabled() {
+                bytes = compiler::interleave::apply(bytes, &interleave)?;
             }
             write(&output, &bytes)?;
         }
