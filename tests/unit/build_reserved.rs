@@ -256,7 +256,7 @@ fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Resu
     let policy = f.policy(0)?;
     let dir = p.storage.join("reserved-proof");
     DirBuilder::new().mode(0o700).create(&dir)?;
-    let mut reservation = policy.prepare(&p, "reserved-proof", Scratch(dir.clone()))?;
+    let mut reservation = policy.prepare(&p, "reserved-proof", Scratch(dir.clone()), false)?;
     assert!(reservation.start(&available())?);
     reservation.before_spawn();
     assert!(reservation.settle().is_err());
@@ -875,5 +875,37 @@ fn reserved_cancel_acknowledges_uncertainty_without_joining_a_live_worker() -> R
         .job;
     wait_until(|| Ok(broker_status(&mut b, &light, &next)? == Status::Succeeded))?;
     wait_until(|| Ok(broker_status(&mut b, &held, &id)? == Status::Cancelled))?;
+    Ok(())
+}
+
+#[test]
+fn worker_diagnostic_only_uses_the_pinned_profile_directory_and_disk_grant() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let profiles = &fixture.profiles;
+    let work = fixture.root.0.join("audit-input");
+    DirBuilder::new().mode(0o700).create(&work)?;
+    let mut placement = Placement {
+        cpus: cpus(&[0]),
+        audit_dir: admission::pin_path(profiles)?,
+        limit: crate::build_jobs::execute::Resources {
+            memory: 1 << 20,
+            tasks: 4,
+            disk: 1,
+        },
+    };
+    let record = br#"{"event":"worker_failure"}"#;
+    let audit = |p: &Placement| crate::build_jobs::execute::audit(p, &work, profiles, record);
+    let path = profiles.join("worker-error.json");
+    assert!(audit(&placement).is_err());
+    assert!(!path.try_exists()?);
+    placement.limit.disk = 1 << 20;
+    audit(&placement)?;
+    assert_eq!(fs::read(&path)?, record);
+    assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+    assert!(audit(&placement).is_err());
+    fs::rename(profiles, fixture.root.0.join("saved-audit"))?;
+    DirBuilder::new().mode(0o700).create(profiles)?;
+    assert!(audit(&placement).is_err());
+    assert!(!path.try_exists()?);
     Ok(())
 }

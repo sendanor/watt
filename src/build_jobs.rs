@@ -416,6 +416,7 @@ pub struct Project {
     compiler: PathBuf,
     pin: String,
     reserved_compiler: bool,
+    saved: Option<Arc<snapshot::SavedPair>>,
     limits: Limits,
     host_limits: HostLimits,
     editor: Option<Arc<broker::WorkspaceState>>,
@@ -522,6 +523,7 @@ impl Project {
             compiler,
             pin,
             reserved_compiler: false,
+            saved: None,
             limits,
             host_limits: HostLimits::read()?,
             editor: None,
@@ -538,6 +540,13 @@ impl Project {
             directory(&self.root)? == self.root_id,
             "project root changed"
         );
+        if entry.as_os_str() == snapshot::SUITE {
+            return self
+                .saved
+                .as_ref()
+                .context("no saved test authorized")?
+                .capture();
+        }
         let captured = snapshot::capture(
             &self.root,
             entry,
@@ -593,6 +602,10 @@ impl Project {
     /// Observe the authorized local sources before asking the remote worker
     /// to submit a job. This neither starts work nor materializes an output.
     pub fn prepare_remote(&mut self, recipe: Recipe, entry: &Path) -> Result<RemoteSubmission> {
+        ensure!(
+            entry.as_os_str() != snapshot::SUITE,
+            "saved tests require a reserved local worker"
+        );
         let (_, local) = self.observe(entry)?;
         self.current = Some(local.clone());
         Ok(RemoteSubmission {
@@ -724,6 +737,13 @@ impl Project {
                 .all(|j| j.worker.as_ref().is_none_or(JoinHandle::is_finished)),
             "project worker busy"
         );
+        let saved = entry.as_os_str() == snapshot::SUITE;
+        if saved {
+            ensure!(
+                recipe == Recipe::Test && admit.is_some() && self.reserved_compiler,
+                "saved tests require a reserved test worker"
+            );
+        }
         let (snapshot, local) = self.observe(entry)?;
         ensure!(
             expected.is_none_or(|value| snapshot.digest == value),
@@ -760,8 +780,12 @@ impl Project {
         DirBuilder::new().mode(0o700).create(&dir)?;
         let mut scratch = Some(Scratch(dir.clone()));
         if let Some((policy, available)) = admit {
-            let reservation =
-                policy.prepare(self, &name, scratch.take().context("missing job scratch")?)?;
+            let reservation = policy.prepare(
+                self,
+                &name,
+                scratch.take().context("missing job scratch")?,
+                saved,
+            )?;
             self.reservations.insert(name.clone(), reservation);
             let available = match available {
                 AdmissionMode::Immediate(free) => free,
@@ -835,6 +859,11 @@ impl Project {
         let deadline = start
             .checked_add(self.limits.time)
             .context("invalid job deadline")?;
+        let saved = if identity.entry == snapshot::SUITE {
+            Some(self.saved.clone().context("missing saved test binding")?)
+        } else {
+            None
+        };
         let (profiles, proof, placement) =
             if let Some(reservation) = self.reservations.get_mut(&name) {
                 reservation.before_spawn();
@@ -855,6 +884,12 @@ impl Project {
                 }
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 materialize(&dir, &snapshot)?;
+                if let Some(pair) = &saved {
+                    // The queued bytes, original pinned sources and private
+                    // files must still describe the identical test pair.
+                    ensure!(pair.capture()? == snapshot, "stale saved test");
+                    pair.check_copy(&dir.join("input"))?;
+                }
                 let execution = execute::run(
                     &compiler,
                     &dir,
@@ -885,18 +920,15 @@ impl Project {
                 proof.store(child_safe, Ordering::Release);
             }
             let result = cleaned.and(outcome);
-            if placement.is_some() {
-                if let Err(cause) = &result {
-                    // This stream belongs to the operator. The local protocol
-                    // returns only a generic failure and authorized products.
-                    let record = serde_json::json!({
-                        "event": "worker_failure",
-                        "job": request.job,
-                        "reaped_or_not_started": child_safe,
-                        "causes": cause.chain().map(ToString::to_string).collect::<Vec<_>>(),
-                    });
-                    let _ = writeln!(io::stderr().lock(), "{record}");
-                }
+            if let (Some(placement), Some(profiles), Err(cause)) = (&placement, &profiles, &result)
+            {
+                let record = serde_json::json!({
+                    "event": "worker_failure",
+                    "job": request.job,
+                    "reaped_or_not_started": child_safe,
+                    "causes": cause.chain().map(ToString::to_string).collect::<Vec<_>>(),
+                });
+                let _ = execute::audit(placement, &dir, profiles, record.to_string().as_bytes());
             }
             (start.elapsed(), result)
         });
@@ -972,6 +1004,16 @@ impl Project {
         match reservation.start_now(available) {
             Ok(false) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if !admission::may_be_published(&e) => {
+                // In particular a queued input may have changed. No start
+                // was committed. Cancel this exact pending ticket, retaining
+                // its guards if the durable cancellation must be retried.
+                self.pending = None;
+                let job = self.jobs.get_mut(&id).context("missing queued job")?;
+                job.receipt.status = Status::Failed;
+                job.receipt.error = Some("host admission rejected before launch".into());
+                return self.settle_reservation_with(&id, false);
+            }
             Err(e) => {
                 // A durable commit may have taken effect before an I/O error.
                 // Never retry/spawn or discard scratch on an uncertain ticket.

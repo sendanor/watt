@@ -5,6 +5,8 @@ use super::Recipe;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 
+const SAVED_SUITE: &str = "suite.wasm";
+
 fn tool(name: &str, description: &str, properties: &Value, required: &[&str]) -> Value {
     json!({
         "name": name, "description": description,
@@ -22,11 +24,22 @@ pub(super) fn tools() -> Value {
     let job = json!({"job": id});
     let submit = json!({
         "source": {
-            "type": "string", "description": "Project-relative .wat or .watt entry",
-            "pattern": format!(r"^({component}/)*{component}\.watt?$")
+            "type": "string", "description": "Project-relative .wat or .watt entry, or suite.wasm for test only"
         },
         "recipe": {"type": "string", "enum": ["build", "test"]}
     });
+    let mut submit = tool(
+        "build_submit",
+        "Submit a saved project entry for build or test.",
+        &submit,
+        &["source", "recipe"],
+    );
+    // The operator owns the target. A saved suite is one exact entry,
+    // never a caller-selected pair of Wasm paths.
+    submit["inputSchema"]["oneOf"] = json!([
+        {"properties":{"source":{"pattern":format!(r"^({component}/)*{component}\.watt?$")}}},
+        {"properties":{"source":{"const":SAVED_SUITE},"recipe":{"const":"test"}}}
+    ]);
     let get = json!({
         "job": id, "artifact": id,
         "offset": {"type": "integer", "minimum": 0, "maximum": u64::MAX, "default": 0},
@@ -40,7 +53,7 @@ pub(super) fn tools() -> Value {
         }
     });
     json!({"tools": [
-        tool("build_submit", "Submit a saved project entry for build or test.", &submit, &["source", "recipe"]),
+        submit,
         tool("build_status", "Read the current job status.", &job, &["job"]),
         tool("build_cancel", "Request cancellation of the job.", &job, &["job"]),
         tool("build_result", "Read the completed job receipt.", &job, &["job"]),
@@ -68,19 +81,25 @@ pub(super) fn request(name: &str, arguments: Value) -> Result<Request> {
     let request = match name {
         "build_submit" => {
             let entry = text(&mut args, "source")?;
-            ensure!(
-                (entry.ends_with(".watt") || entry.ends_with(".wat"))
-                    && !entry.contains([':', '\\'])
-                    && entry
-                        .split('/')
-                        .all(|part| !part.is_empty() && !part.starts_with('.')),
-                "expected a relative .watt or .wat source"
-            );
+            if entry != SAVED_SUITE {
+                ensure!(
+                    (entry.ends_with(".watt") || entry.ends_with(".wat"))
+                        && !entry.contains([':', '\\'])
+                        && entry
+                            .split('/')
+                            .all(|part| !part.is_empty() && !part.starts_with('.')),
+                    "expected a relative .watt or .wat source"
+                );
+            }
             let recipe = match text(&mut args, "recipe")?.as_str() {
                 "build" => Recipe::Build,
                 "test" => Recipe::Test,
                 _ => bail!("expected build or test recipe"),
             };
+            ensure!(
+                entry != SAVED_SUITE || recipe == Recipe::Test,
+                "suite.wasm requires the test recipe"
+            );
             Request::Submit { recipe, entry }
         }
         "build_status" => Request::Status {

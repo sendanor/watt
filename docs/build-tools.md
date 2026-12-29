@@ -144,6 +144,48 @@ editor can also authorize installation under its shared write lock and
 monotonic revision. A matching digest alone cannot detect an intervening
 edit followed by restoration of the original bytes.
 
+### Test a saved Wasm pair
+
+The operator can authorize one pair on a reserved local worker. Omit
+`saved_test` to disable this option. To enable it, add a top-level
+`saved_test` object to the operator configuration with exactly these
+four string fields. Hash each complete file as stored and use 64 lowercase
+hexadecimal digits per SHA-256 digest.
+
+| Field | Value |
+| --- | --- |
+| `suite` | `suite.wasm` |
+| `suite_sha256` | Digest of `suite.wasm` |
+| `target` | `target.wasm` |
+| `target_sha256` | Digest of `target.wasm` |
+
+Place both regular files directly under `source` with one link each,
+no symlinks and no write bits. Exclude all writers for the service
+lifetime. Set `immutable_source` and `grants.test` to true. Allow at
+least two files and their combined size in `limits.files` and
+`limits.input_bytes`. Reading results still requires `grants.read`.
+
+Submit `watt build submit --source suite.wasm --recipe test` or call
+`build_submit` with `{"source":"suite.wasm","recipe":"test"}`. Only
+this exact binary name works. A prefix such as `./`, a different Wasm
+file or the `build` recipe fails. Clients cannot supply a target,
+digests or a case filter. Ordinary `.wat` and `.watt` entries still
+select source jobs.
+
+At startup the service checks the file identities, limits and pins
+and validates both modules. Submission captures a two-file snapshot.
+The reservation includes read claims for both inputs. Before launch
+the worker checks the original pair against the queued snapshot and
+both private copies against the pins. It runs the following fixed
+command in the private input directory.
+
+```sh
+watt test ./suite.wasm --target ./target.wasm --no-cache
+```
+
+The runner checks the target bindings and runs the suite afresh, with
+a separate instance per test. A digest match alone gives no test result.
+
 ### Submit and retrieve a job
 
 In a second terminal use the operator's socket. The following example
@@ -538,8 +580,8 @@ original conservative local-worker gate; it cannot select this route or mix
 with unsettled reserved jobs. Older noncooperating jobs still require the existing global exclusion.
 
 The pilot makes an independent private scratch and profile directory, captures
-an immutable source snapshot, checks compiler seal/digest, and acquires the
-physical-host ledger lease before spawning the fixed build/test recipe. The
+the source closure or saved pair, checks the compiler seal and digest, and
+acquires the physical-host ledger lease before spawning the fixed build/test recipe. The
 Project retains the lease instead of moving it into the worker closure. The
 actual fixed child must be reaped, scoped output readers joined, and worker
 operations complete before this proof permits release. A failed wait or panic
@@ -575,7 +617,7 @@ this pilot does not yet turn them into authenticated coverage receipts. A denied
 one-shot submission cancels its pending ticket and reports retryable contention;
 failed cancellation or uncertain ledger commit retains evidence and fails closed.
 The private socket accepts one bounded pending job per project, retains its
-original ledger ticket and captured source until an idle host tick can admit it,
+original ledger ticket and captured inputs until an idle host tick can admit it,
 and reports Queued with queue time. The configured job time is also a separate
 upper bound on admission waiting; execution time begins after reservation.
 Pending cancellation removes only that exact ticket without launching a child.

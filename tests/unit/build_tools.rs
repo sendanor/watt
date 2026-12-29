@@ -92,6 +92,54 @@ fn build_tool_schemas_and_requests_agree() -> Result<()> {
 }
 
 #[test]
+fn saved_suite_is_a_test_only_entry_on_both_frontends() -> Result<()> {
+    let listed = tools();
+    let schema = &listed["tools"][0]["inputSchema"];
+    let branches = schema["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 2);
+    let component = r"[^./:\\\x00-\x1f\x7f-\x9f][^/:\\\x00-\x1f\x7f-\x9f]*";
+    assert_eq!(
+        branches[0],
+        json!({"properties":{"source":{"pattern":format!(r"^({component}/)*{component}\.watt?$")}}})
+    );
+    assert_eq!(
+        branches[1],
+        json!({"properties":{"source":{"const":"suite.wasm"},"recipe":{"const":"test"}}})
+    );
+    let submit = |source: &str, recipe: &str| {
+        request("build_submit", json!({"source": source, "recipe": recipe}))
+    };
+    for (source, recipe) in [
+        ("suite.wasm", "test"),
+        ("lib/a.watt", "test"),
+        ("lib/a.wat", "build"),
+    ] {
+        let args = ["submit", "--recipe", recipe, "--source", source].map(str::to_owned);
+        let cli = crate::build_jobs::frontend::command(&args)?.unwrap();
+        assert_eq!(
+            serde_json::to_value(cli)?,
+            serde_json::to_value(submit(source, recipe)?)?
+        );
+    }
+    assert!(submit("suite.wasm", "build").is_err());
+    for source in [
+        "./suite.wasm",
+        "dir/suite.wasm",
+        "Suite.wasm",
+        "suiteXwasm",
+        "target.wasm",
+    ] {
+        assert!(submit(source, "test").is_err(), "{source}");
+    }
+    assert!(request(
+        "build_submit",
+        json!({"source":"suite.wasm","recipe":"test","target":"target.wasm"})
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
 fn build_tool_get_requires_unsigned_and_bounded_chunks() -> Result<()> {
     let get = |extra: Value| {
         let mut args = json!({"job":"j","artifact":"stderr"});

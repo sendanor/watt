@@ -346,3 +346,222 @@ exit 1
         .release()?;
     Ok(())
 }
+
+fn saved_test_fixture() -> Result<(Scratch, PathBuf, Value)> {
+    let (root, mut policy) = fixture()?;
+    let path = root.0.join("service.json");
+    fs::write(&path, serde_json::to_vec(&policy)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(config(&path)?.saved_pair()?.is_none());
+
+    let source = root.0.join("source");
+    for (name, mode) in [("suite.wasm", 0o400), ("target.wasm", 0o500)] {
+        let file = source.join(name);
+        fs::write(&file, b"\0asm\x01\0\0\0")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode))?;
+    }
+    policy["immutable_source"] = json!(true);
+    policy["grants"]["test"] = json!(true);
+    policy["limits"]["files"] = json!(2);
+    policy["limits"]["input_bytes"] = json!(16);
+    policy["saved_test"] = json!({
+        "suite": "suite.wasm", "suite_sha256": digest(&source.join("suite.wasm"))?,
+        "target": "target.wasm", "target_sha256": digest(&source.join("target.wasm"))?,
+    });
+    fs::write(&path, serde_json::to_vec(&policy)?)?;
+    assert!(config(&path)?.saved_pair()?.is_some());
+    Ok((root, path, policy))
+}
+
+#[test]
+fn saved_test_requires_one_complete_operator_object() -> Result<()> {
+    let (_root, path, policy) = saved_test_fixture()?;
+    let pair = &policy["saved_test"];
+    let mut extra = pair.clone();
+    extra["grant"] = json!(true);
+    let mut missing = pair.clone();
+    missing.as_object_mut().unwrap().remove("target_sha256");
+    for bad in [
+        Value::Null,
+        json!([
+            pair["suite"],
+            pair["suite_sha256"],
+            pair["target"],
+            pair["target_sha256"]
+        ]),
+        extra,
+        missing,
+    ] {
+        let mut candidate = policy.clone();
+        candidate["saved_test"] = bad;
+        fs::write(&path, serde_json::to_vec(&candidate)?)?;
+        assert!(config(&path).is_err());
+    }
+    let text = policy.to_string();
+    for field in [
+        format!(r#""saved_test":{pair}"#),
+        r#""suite":"suite.wasm""#.to_owned(),
+    ] {
+        let duplicate = text.replacen(&field, &format!("{field},{field}"), 1);
+        assert_ne!(duplicate, text);
+        assert_eq!(serde_json::from_str::<Value>(&duplicate)?, policy);
+        fs::write(&path, duplicate)?;
+        assert!(config(&path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_test_checks_grants_limits_names_and_both_pins() -> Result<()> {
+    let (_root, path, policy) = saved_test_fixture()?;
+    for (key, value) in [
+        ("/grants/test", json!(false)),
+        ("/immutable_source", json!(false)),
+        ("/limits/files", json!(1)),
+        ("/limits/input_bytes", json!(15)),
+        ("/saved_test/suite", json!("./suite.wasm")),
+        ("/saved_test/target", json!("../source/target.wasm")),
+        ("/saved_test/target", json!("suite.wasm")),
+        ("/saved_test/suite_sha256", json!("0".repeat(64))),
+        ("/saved_test/target_sha256", json!("0".repeat(64))),
+        (
+            "/saved_test/suite_sha256",
+            json!(policy["saved_test"]["suite_sha256"]
+                .as_str()
+                .unwrap()
+                .to_ascii_uppercase()),
+        ),
+    ] {
+        let mut candidate = policy.clone();
+        *candidate.pointer_mut(key).unwrap() = value;
+        fs::write(&path, serde_json::to_vec(&candidate)?)?;
+        assert!(config(&path).and_then(|c| c.saved_pair()).is_err(), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_test_rechecks_each_private_regular_file() -> Result<()> {
+    let (root, path, _) = saved_test_fixture()?;
+    let policy = config(&path)?;
+    for name in ["suite.wasm", "target.wasm"] {
+        let file = root.0.join("source").join(name);
+        let saved = root.0.join(name);
+        let permissions = fs::metadata(&file)?.permissions();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        assert!(policy.saved_pair().is_err());
+        fs::set_permissions(&file, permissions)?;
+        fs::rename(&file, &saved)?;
+        assert!(policy.saved_pair().is_err());
+        symlink(&saved, &file)?;
+        assert!(policy.saved_pair().is_err());
+        fs::remove_file(&file)?;
+        fs::hard_link(&saved, &file)?;
+        assert!(policy.saved_pair().is_err());
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
+        assert!(policy.saved_pair().is_err());
+        fs::remove_dir(&file)?;
+        fs::rename(&saved, &file)?;
+        assert!(policy.saved_pair()?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_saved_pair_replacement_retires_the_original_ticket_without_launch() -> Result<()> {
+    use crate::build_jobs::{broker::Response, Status};
+
+    for name in [snapshot::SUITE, snapshot::TARGET] {
+        let (root, path, _) = saved_test_fixture()?;
+        let c = config(&path)?;
+        let compiler = root.0.join("compiler");
+        fs::write(&compiler, "#!/bin/sh\nprintf started > ../../../started\n")?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+        let mut project = Project::open_reserved(
+            c.project.clone(),
+            c.source.clone(),
+            c.scratch.clone(),
+            c.output.clone(),
+            c.limits()?,
+            compiler.clone(),
+            &digest(&compiler)?,
+        )?;
+        project.saved = c.saved_pair()?.map(std::sync::Arc::new);
+        let mut broker = Broker::new(1, 1)?;
+        let owner = session(&mut broker, &c, project)?;
+        let pool = Pool::initialize_new(
+            &c.admission.ledger,
+            Budget {
+                tasks: 1,
+                cpus: [0].into(),
+                memory: 40,
+                disk: 40,
+                jobs: 1,
+            },
+        )?;
+        let policy = Policy::new(pool, [0].into(), 40, 40, c.profiles.clone())?;
+        let available = |memory| Available {
+            tasks: 1,
+            cpus: [0].into(),
+            memory,
+            disk: 40,
+        };
+        let submitted = broker.submit_checked(
+            &owner,
+            Recipe::Test,
+            Path::new(snapshot::SUITE),
+            &policy,
+            None,
+            |_| Ok(()),
+        )?;
+        let ledger = c.admission.ledger.join("ledger");
+        let parked = fs::read_to_string(&ledger)?;
+        let (header, ticket) = parked.split_once('\n').context("missing ledger header")?;
+        assert!(ticket.starts_with("1\t0\t"));
+        broker.maintain_pending(|| Ok(available(39)))?;
+        assert_eq!(fs::read_to_string(&ledger)?, parked);
+        assert!(broker.has_pending(&owner)?);
+        assert!(c.scratch.join(&submitted.job).is_dir());
+        assert!(c.profiles.join(&submitted.job).is_dir());
+
+        // The digest and mode still match. Only the original file was authorized.
+        let original = root.0.join(name);
+        let input = c.source.join(name);
+        fs::rename(&input, &original)?;
+        fs::copy(&original, &input)?;
+        assert_eq!(digest(&original)?, digest(&input)?);
+        assert_ne!(id(&fs::metadata(&original)?), id(&fs::metadata(&input)?));
+        assert!(c.saved_pair()?.is_some());
+        broker.maintain_pending(|| Ok(available(40)))?;
+
+        // Reading a result can perform maintenance. Check retirement first.
+        assert!(!broker.has_pending(&owner)?);
+        assert_eq!(fs::read_to_string(&ledger)?, format!("{header}\n"));
+        for dir in [&c.scratch, &c.profiles, &c.output] {
+            assert!(fs::read_dir(dir)?.next().is_none());
+        }
+        let Response::Result { receipt } = broker.dispatch(
+            &owner,
+            Request::Result {
+                job: submitted.job.clone(),
+            },
+        )?
+        else {
+            anyhow::bail!("expected a terminal saved-test receipt");
+        };
+        assert_eq!(receipt.identity.job, submitted.job);
+        assert_eq!(receipt.identity.snapshot, submitted.snapshot);
+        assert_eq!(receipt.status, Status::Failed);
+        assert_eq!(
+            receipt.error.as_deref(),
+            Some("host admission rejected before launch")
+        );
+        assert!(receipt.queued_for.is_some());
+        assert_eq!(receipt.elapsed, Duration::ZERO);
+        assert_eq!(receipt.exit_code, None);
+        broker.maintain_pending(|| anyhow::bail!("retired ticket observed again"))?;
+        assert!(!root.0.join("started").try_exists()?);
+    }
+    Ok(())
+}

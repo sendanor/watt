@@ -6,7 +6,13 @@ window on one idle v3 ledger. A builds long, B builds long or short, C runs
 the short source tests, D queues a build and never runs. The optional
 --barrier holds A with its own pidfd. Barrier times are not performance
 samples. Allow for C, D and the barrier in the configured deadlines.
-This source test does not certify the separate saved-artifact workload.
+For --saved-test DIR, put sealed main.watt, cases.json, suite.wasm and
+target.wasm in a private operator directory. Its provenance.json maps
+each filename and compiler_sha256 to lowercase SHA-256 digests from the
+preparation run. C's project must contain only copies of the two Wasms.
+The default source route does not certify the saved-artifact workload.
+With --natural --saved-test DIR use the same arguments but launch only A
+and C. No stop or resume signals are used. Missing overlap is inconclusive.
 """
 import argparse
 import hashlib
@@ -50,12 +56,13 @@ def event(kind, **fields):
         print(json.dumps(dict(mono_ns=now(), event=kind, **fields)), file=out)
 
 
-def pause(end, reason):
+def pause(end, reason, delay=0.001):
     if interrupted:
         raise InterruptedError(interrupted[0])
     if now() >= end:
         raise TimeoutError(reason)
-    sleep(0.001)
+    if delay:
+        sleep(delay)
 
 
 def limits(k):
@@ -64,8 +71,67 @@ def limits(k):
     return sorted(w["cpus"]), w["memory_bytes"], w["disk_bytes"], a["host"]["tasks"]
 
 
+def saved_fixture(directory):
+    # This operator receipt is local evidence only. No path, digest or
+    # authority from this directory is sent in the submission.
+    owner = os.geteuid()
+    mode = directory.stat()
+    assert stat.S_ISDIR(mode.st_mode) and mode.st_uid == owner and not mode.st_mode & 0o077
+    for c in cfg.values():
+        for key in ("source", "scratch", "profiles", "output"):
+            root = Path(c[key])
+            assert not (root.is_relative_to(directory) or directory.is_relative_to(root))
+    data = {}
+    for name in ("provenance.json", "main.watt", "cases.json", "suite.wasm", "target.wasm"):
+        path = directory / name
+        m = path.lstat()
+        assert stat.S_ISREG(m.st_mode) and m.st_nlink == 1 and m.st_uid == owner
+        assert not m.st_mode & 0o077
+        data[name] = path.read_bytes()
+    receipt = data.pop("provenance.json")
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in data.items()}
+    assert json.loads(receipt) == dict(hashes, compiler_sha256=pin)
+    short = manifest["short"]
+    source = data["main.watt"]
+    assert len(source) == short["files"][0]["bytes"] == 367
+    assert hashes["main.watt"] == short["files"][0]["sha256"]
+    # Reviewed deterministic binaries. These pins cover the actual function
+    # exports (test_main/test_add and main/add), not just an asserted report.
+    cases = json.loads(data["cases.json"])
+    assert hashes["suite.wasm"] == cases["suite_sha256"] == (
+        "afb905dc2cbcfab04febbf2821c73e5952da6a29e710f8a3de21a8790f1e821d")
+    assert hashes["target.wasm"] == cases["implementation_sha256"] == (
+        "26d3bcd569dd2771e7164f29c4355fd0689197e73d94fa070b47343a14c8c439")
+    expected = []
+    for target, values, line, start, end, case_id in (
+        ("main", [], 4, 117, 142, "d5c2928be0edf538918d37e396941cbbe10c7b689d27838c1bc15734d65b507f"),
+        ("add", [20, 22], 7, 231, 262, "363fabbe7d207e152259be30159512af4be8236ad782b2cea2d5dcdecc625a33"),
+    ):
+        assert source[start:end] == source.splitlines()[line - 1].strip()
+        expected.append(dict(export="test_" + target, id="case_" + case_id, target=target,
+                             params=["i32"] * len(values), result="i32", args=values, expect=42,
+                             span=dict(line=line, column=5, start=start, end=end)))
+    assert cases["tests"] == expected
+    # Match snapshot::seal for a sorted two-file closure. Encode byte lengths
+    # as u64 little endian and file digests as binary, not hexadecimal text.
+    entry = "suite.wasm"
+    h = hashlib.sha256(b"watt-source-snapshot-v1\0")
+    h.update(len(entry).to_bytes(8, "little") + entry.encode() + (2).to_bytes(8, "little"))
+    files = []
+    for name in (entry, "target.wasm"):
+        size = len(data[name])
+        h.update(len(name).to_bytes(8, "little") + name.encode())
+        h.update(size.to_bytes(8, "little") + bytes.fromhex(hashes[name]))
+        files.append(dict(name=name, bytes=size, sha256=hashes[name]))
+    return dict(entry=entry, files=files, snapshot=h.hexdigest(), expected_stdout=short["expected_stdout"],
+                sha256=hashes, provenance_sha256=hashlib.sha256(receipt).hexdigest(), cases=expected)
+
+
 def check_source(k):
     root = Path(cfg[k]["source"])
+    if k == "C" and saved:
+        assert set(os.listdir(root)) == {"suite.wasm", "target.wasm"}
+        assert all(p.lstat().st_nlink == 1 for p in root.iterdir())
     for item in fixtures[k]["files"]:
         path = root / item["name"]
         assert path.resolve(strict=True) == path and path.is_file()
@@ -78,14 +144,22 @@ def check_policies():
         assert f.read(4) == b"\x7fELF"
     assert identity(cli) == seal
     for field in ("project", "source", "scratch", "output", "profiles", "socket"):
-        assert len({c[field] for c in cfg.values()}) == 4, field
+        assert len({c[field] for c in cfg.values()}) == len(cfg), field
     for k, c in cfg.items():
         assert c["compiler_sha256"] == pin and c["grants"]["read"]
         assert c["grants"]["test" if k == "C" else "build"]
         root = control(c["source"])
         fixture = "long" if (root / "lib/work.watt").is_file() else "short"
         assert k not in "AC" or fixture == ("long" if k == "A" else "short")
-        fixtures[k] = manifest[fixture]
+        if k == "C" and saved:
+            fixtures[k] = saved_fixture(saved)
+            hashes = fixtures[k]["sha256"]
+            assert c["immutable_source"] is True and c["grants"]["test"] is True
+            assert c["saved_test"] == dict(suite="suite.wasm", suite_sha256=hashes["suite.wasm"],
+                                           target="target.wasm", target_sha256=hashes["target.wasm"])
+            event("saved-test", service=k, **fixtures[k])
+        else:
+            fixtures[k] = manifest[fixture]
         check_source(k)
         assert c["socket"].startswith("/") and not os.path.lexists(c["socket"])
         for field in ("output", "scratch", "profiles"):
@@ -95,14 +169,17 @@ def check_policies():
         for key in ("ledger", "epoch", "budget"):
             assert c["admission"][key] == admission[key]
         event("policy", service=k, sha256=digest(paths[k]), reservation=limits(k))
-    assert cfg["D"]["grants"]["cancel"] and budget["jobs"] >= 3
-    assert limits("A")[0] == limits("B")[0]
-    for k in "CD":
+    if natural:
+        assert budget["jobs"] >= 2
+    else:
+        assert cfg["D"]["grants"]["cancel"] and budget["jobs"] >= 3
+        assert limits("A")[0] == limits("B")[0]
+    for k in ("C" if natural else "CD"):
         assert set(limits("A")[0]).isdisjoint(limits(k)[0])
     maximum = [budget[x] for x in ("memory_bytes", "disk_bytes", "tasks")]
     for k in cfg:
         assert all(0 < n <= cap for n, cap in zip(limits(k)[1:], maximum))
-    for pair in ("AC", "BC", "AD"):
+    for pair in (("AC",) if natural else ("AC", "BC", "AD")):
         total = [a + b for a, b in zip(limits(pair[0])[1:], limits(pair[1])[1:])]
         assert all(n <= cap for n, cap in zip(total, maximum)) == (pair != "AD"), pair
         event("aggregate", pair=pair, requested=total, capacity=maximum)
@@ -129,11 +206,14 @@ def snapshot(name, expected, count):
     for state, row in zip(expected, rows):
         k = state.upper()
         ticket, active, cpus, mem, disk, tasks, *resources = row.split("\t")
-        assert int(ticket) == int(initial[12]) + "ABCD".index(k)
+        assert int(ticket) == int(initial[12]) + order.index(k)
         assert active == str(int(state.isupper()))
         assert (list(map(int, cpus.split(","))), int(mem), int(disk), int(tasks)) == limits(k)
         roots = {("p", str(Path(cfg[k][d]) / jobs[k])) for d in ("scratch", "profiles")}
         roots.add((pin, str(cli)))
+        if k == "C" and saved:
+            for item in fixtures[k]["files"]:
+                roots.add((item["sha256"], str(Path(cfg[k]["source"]) / item["name"])))
         assert len(resources) == len(roots)
         for resource in resources:
             mode, dev, ino, encoded = resource.split(":")
@@ -189,6 +269,21 @@ def exited(fd):
     return bool(poll.poll(0))
 
 
+def live_long(phase):
+    # A pidfd distinguishes the original process from a reused PID. Check
+    # both the parent and the start ticks again before accepting overlap.
+    pid, fd, ticks = workers["A"]
+    try:
+        mode, parent, start, cpu = state(pid)
+    except (FileNotFoundError, ProcessLookupError) as err:
+        raise RuntimeError(f"inconclusive: A gone at C {phase}") from err
+    if mode in "TtZXx" or exited(fd):
+        raise RuntimeError(f"inconclusive: A stopped or exited at C {phase}")
+    observed = now()
+    assert (parent, start) == (servers["A"].pid, ticks)
+    event("A-live", phase=phase, observed_ns=observed, pid=pid, start_ticks=start, state=mode, cpu=cpu)
+
+
 def observe(k):
     # Verify a post-exec direct child by pidfd, server PID, executable
     # identity of the already SHA-checked seal, argv and private job cwd.
@@ -197,7 +292,9 @@ def observe(k):
         try:
             proc = Path(f"/proc/{pid}")
             args = [str(cli), "test" if k == "C" else "build", "./main.watt", "--root", ".", "--no-cache"]
-            if k != "C":
+            if k == "C" and saved:
+                args = [str(cli), "test", "./suite.wasm", "--target", "./target.wasm", "--no-cache"]
+            elif k != "C":
                 args.extend(["-o", "../result.wasm"])
             if (proc / "cmdline").read_bytes() != b"\0".join(map(os.fsencode, args)) + b"\0":
                 continue  # Still between fork and exec.
@@ -211,10 +308,19 @@ def observe(k):
             assert identity(proc / "exe") == seal
             allowed = sorted(os.sched_getaffinity(pid))
             assert allowed == limits(k)[0], (k, allowed)
-            assert not exited(fd)
+            if k == "C" and natural:
+                if exited(fd):
+                    raise RuntimeError("inconclusive: lost live C during overlap check")
+                live_long("start")
+            else:
+                assert not exited(fd)
+                if k == "C":
+                    assert not exited(workers["A"][1])
+                    assert not barrier or state(workers["A"][0])[0] == "T"
             workers[k] = (pid, fd, ticks)
             fd = None
-            snapshot("live-" + k, *{"A": ("A", 1), "C": ("AbC", 3), "B": ("B", 4)}[k])
+            layout = ("AC", 2) if natural else ("AbC", 3)
+            snapshot("live-" + k, *{"A": ("A", 1), "C": layout, "B": ("B", 4)}[k])
             event("worker", service=k, job=job, pid=pid, parent=parent, start_ticks=ticks,
                   start_observed_ns=start, last_cpu=cpu, cpus=allowed, argv=args, compiler_sha256=pin)
             if k == "A" and barrier:
@@ -257,6 +363,8 @@ def reap(k):
     end = now() + timeout
     while not exited(fd):
         pause(end, f"{k} exit")
+    if natural and k == "C":
+        live_long("exit")
     event("exit", service=k, pid=pid)
     while True:
         try:
@@ -265,6 +373,15 @@ def reap(k):
         except (FileNotFoundError, ProcessLookupError):
             break
         pause(end, f"{k} reap")
+    if natural and k == "C":
+        live_long("reap")
+        # C's service can retire its lease as soon as the worker is
+        # reaped. The exact active A claim must remain in either case.
+        data = ledger.read_bytes()
+        save("short-reaped.ledger", data)
+        live = (evidence / "live-C.ledger").read_bytes()
+        assert data in (live, b"".join(live.splitlines(keepends=True)[:2]))
+        event("short-before-long", barrier=False, ledger_sha256=hashlib.sha256(data).hexdigest())
     event("reaped", service=k, pid=pid)
 
 
@@ -277,15 +394,29 @@ def call(k, *args, code=0):
     # Watch the actual child concurrently with the acknowledgement, which
     # can reach the driver after a small build has already started.
     if args[0] == "submit" and k in "AC":
+        short = k == "C" and saved
+        hot_until = 0
         while k not in workers:
-            seen = observe(k)
+            try:
+                seen = observe(k)
+            except (ProcessLookupError, FileNotFoundError) as err:
+                if short:
+                    raise RuntimeError("inconclusive: lost direct C observation") from err
+                raise
             if seen is not None:
                 assert seen < end
                 event("dispatch", service=k, delay_ns=seen-started)
                 break
             if p.poll() not in (0, None):
                 break
-            pause(end, key)
+            if short and p.returncode == 0:
+                # The worker materializes input after the potentially slow
+                # compiler pin check. Poll tightly for at most 50 ms then.
+                if not hot_until and any(Path(cfg[k]["scratch"]).glob("*/input")):
+                    hot_until = now() + 50_000_000
+                pause(end, "inconclusive: no live C worker observed", 0 if now() < hot_until else 0.00025)
+            else:
+                pause(end, key)
     while p.poll() is None:
         pause(end, key)
     event("reply", key=key, status=p.returncode, elapsed_ns=now()-started)
@@ -305,10 +436,11 @@ def call(k, *args, code=0):
 
 def submit(k):
     recipe = "test" if k == "C" else "build"
-    answer = call(k, "submit", "--source", "main.watt", "--recipe", recipe)
+    entry = fixtures[k]["entry"]
+    answer = call(k, "submit", "--source", entry, "--recipe", recipe)
     item = answer["identity"]
     assert answer["op"] == "submit" and item["recipe"] == recipe.title()
-    assert item["entry"] == "main.watt" and item["compiler_sha256"] == pin
+    assert item["entry"] == entry and item["compiler_sha256"] == pin
     assert item["project"] == cfg[k]["project"] and item["snapshot"] == fixtures[k]["snapshot"]
     job = item["job"]
     assert job and job == Path(job).name and job not in (".", "..")
@@ -399,7 +531,7 @@ def finish(k, reaped=False):
 
 
 def exercise():
-    event("parameters", barrier=barrier, wait_ms=args.wait_ms, compiler_sha256=pin)
+    event("parameters", natural=natural, barrier=barrier, wait_ms=args.wait_ms, compiler_sha256=pin)
     check_policies()
     snapshot("before", "", 0)
     for k in cfg:
@@ -416,6 +548,16 @@ def exercise():
             pause(end, k + " socket")
         event("ready", service=k, pid=servers[k].pid)
     submit("A")
+    if natural:
+        # submit(A) has witnessed its worker exec. Start C immediately.
+        # Receipt and artifact checks can take longer than either worker.
+        submit("C")
+        reap("C")
+        reap("A")
+        finish("C", reaped=True)
+        finish("A", reaped=True)
+        snapshot("idle", "", 2)
+        return
     status("A", "Running")
     submit("B")
     status("B", "Queued")
@@ -486,9 +628,11 @@ def main():
     assert not interrupted
     for k in cfg:
         check_source(k)
+    if saved:
+        assert saved_fixture(saved) == fixtures["C"]
     # Independent correctness outside the overlap interval, using only
     # artifacts from these fixed inputs and the same sealed executable.
-    for k in "AB":
+    for k in ("A" if natural else "AB"):
         path = evidence / (k + ".module.wasm")
         assert identity(cli) == seal
         env = os.environ.copy()
@@ -499,8 +643,11 @@ def main():
         event("verified-run", service=k, status=out.returncode)
         assert out.returncode == 0 and not out.stderr
         assert out.stdout == (b"4096\n" if fixtures[k] is manifest["long"] else b"42\n")
-    event("pass", jobs=jobs, barrier=barrier, compiler_sha256=pin)
-    print(f"PASS barrier={barrier}, C completed before A, D cancelled, B followed A, all reaped")
+    event("pass", jobs=jobs, natural=natural, barrier=barrier, saved_test=bool(saved), compiler_sha256=pin)
+    if natural:
+        print("PASS natural saved test C completed and reaped while A was live, both reaped")
+    else:
+        print(f"PASS barrier={barrier}, C completed before A, D cancelled, B followed A, all reaped")
 
 
 if __name__ == "__main__":
@@ -511,9 +658,14 @@ if __name__ == "__main__":
     parser.add_argument("configs", type=control, nargs=4, metavar="POLICY")
     parser.add_argument("evidence", type=control)
     parser.add_argument("--wait-ms", type=int, required=True)
+    parser.add_argument("--saved-test", type=control, metavar="DIR", help="verify precompiled short tests")
+    parser.add_argument("--natural", action="store_true", help="run only A and saved C without a barrier")
     parser.add_argument("--barrier", action="store_true", help="hold A during the correctness exercise")
     args = parser.parse_args()
-    barrier = args.barrier
+    barrier, saved, natural = args.barrier, args.saved_test, args.natural
+    if natural and (barrier or not saved):
+        parser.error("--natural requires --saved-test and excludes --barrier")
+    order = "AC" if natural else "ABCD"
     manifest = json.loads(Path(__file__).with_name("scheduler").joinpath("manifest.json").read_bytes())["projects"]
     fixtures = {}
     cli, evidence = args.cli, args.evidence
@@ -523,7 +675,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     timeout = args.wait_ms * 1_000_000
     paths = dict(zip("ABCD", args.configs))
-    cfg = {k: json.loads(path.read_bytes()) for k, path in paths.items()}
+    cfg = {k: json.loads(paths[k].read_bytes()) for k in order}
     admission = cfg["A"]["admission"]
     budget = admission["budget"]
     ledger = control(admission["ledger"]) / "ledger"

@@ -48,7 +48,7 @@ fn help(topic: &str) -> String {
             false,
         ),
         "submit" => (
-            "Submit a saved project source for build or test. Copy the job identifier to check its status.",
+            "Submit a project source for build or test. Copy the job identifier to check its status.\nFor an operator-approved saved pair, use --source suite.wasm --recipe test.",
             "--source FILE --recipe build|test",
             "--source app/main.watt --recipe test",
             true,

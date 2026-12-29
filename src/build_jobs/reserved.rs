@@ -105,16 +105,26 @@ impl Policy {
         project: &Project,
         name: &str,
         mut scratch: Scratch,
+        saved: bool,
     ) -> Result<Reservation> {
         self.check(project)?;
         let profiles = self.profile_root.join(name);
         DirBuilder::new().mode(0o700).create(&profiles)?;
         let mut profile_guard = Scratch(profiles.clone());
+        let audit_dir = admission::pin_path(&profiles)?;
+        let suite = project.root.join(super::snapshot::SUITE);
+        let target = project.root.join(super::snapshot::TARGET);
+        let mut sealed = vec![(project.compiler.as_path(), project.pin.as_str())];
+        if saved {
+            let pair = project.saved.as_ref().context("missing saved test grant")?;
+            sealed.push((&suite, &pair.pins[0]));
+            sealed.push((&target, &pair.pins[1]));
+        }
         let claim = admission::Claim::isolated(
             self.cpus.clone(),
             self.memory,
             self.disk,
-            &[(&project.compiler, &project.pin)],
+            &sealed,
             &scratch.0,
             &profiles,
         )?
@@ -147,6 +157,7 @@ impl Policy {
             },
             scratch,
             resources: self.enforce.then(|| Placement {
+                audit_dir,
                 cpus: self.cpus.clone(),
                 limit: super::execute::Resources {
                     memory: self.memory,
@@ -164,6 +175,7 @@ impl Policy {
 }
 
 pub(super) struct Placement {
+    pub(super) audit_dir: fs::File,
     cpus: BTreeSet<u32>,
     pub(super) limit: super::execute::Resources,
 }

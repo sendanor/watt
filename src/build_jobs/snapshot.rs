@@ -14,6 +14,19 @@ pub(super) struct Snapshot {
     pub(super) digest: String,
 }
 
+pub(super) const SUITE: &str = "suite.wasm";
+pub(super) const TARGET: &str = "target.wasm";
+
+// Bound by the operator at startup. Neither the worker protocol nor a tool
+// argument can construct a pair or choose a replacement implementation.
+pub(super) struct SavedPair {
+    root: std::path::PathBuf,
+    directory: (u64, u64),
+    pub(super) pins: [String; 2],
+    versions: [std::fs::Metadata; 2],
+    budget: u64,
+}
+
 pub(super) fn capture(
     root: &Path,
     entry: &Path,
@@ -155,6 +168,78 @@ mod local {
             "source changed during read"
         );
         Ok((before, bytes))
+    }
+
+    impl SavedPair {
+        pub(in crate::build_jobs) fn check_copy(&self, root: &Path) -> Result<()> {
+            let dir = project(root)?;
+            let mut remaining = self.budget;
+            for (i, name) in [SUITE, TARGET].into_iter().enumerate() {
+                let (meta, bytes) = read(&dir, name, remaining)?;
+                ensure!(
+                    format!("{:x}", Sha256::digest(&bytes)) == self.pins[i],
+                    "saved test copy changed"
+                );
+                remaining -= meta.len();
+            }
+            Ok(())
+        }
+
+        pub(in crate::build_jobs) fn open(
+            root: &Path,
+            pins: [String; 2],
+            budget: u64,
+        ) -> Result<Self> {
+            let dir = project(root)?;
+            let versions = [
+                pin(&dir, Path::new(SUITE))?.metadata()?,
+                pin(&dir, Path::new(TARGET))?.metadata()?,
+            ];
+            let pair = Self {
+                root: root.into(),
+                directory: identity(&dir.metadata()?),
+                pins,
+                versions,
+                budget,
+            };
+            for bytes in pair.capture()?.files.values() {
+                ensure!(
+                    bytes.starts_with(b"\0asm\x01\0\0\0"),
+                    "expected a saved Wasm module"
+                );
+                crate::compiler::validate_for_build(bytes)?;
+            }
+            Ok(pair)
+        }
+
+        // Both path identities and both digests must match even after a
+        // queue wait. The operator excludes all writes for this interval.
+        pub(in crate::build_jobs) fn capture(&self) -> Result<Snapshot> {
+            let dir = project(&self.root)?;
+            ensure!(
+                identity(&dir.metadata()?) == self.directory,
+                "saved test project changed"
+            );
+            let mut remaining = self.budget;
+            let mut files = BTreeMap::new();
+            for (i, name) in [SUITE, TARGET].into_iter().enumerate() {
+                let (meta, bytes) = read(&dir, name, remaining)?;
+                ensure!(
+                    unchanged(&self.versions[i], &meta)
+                        && meta.mode() & 0o222 == 0
+                        && format!("{:x}", Sha256::digest(&bytes)) == self.pins[i],
+                    "saved test artifact changed or unsealed"
+                );
+                remaining -= meta.len();
+                files.insert(name.to_string(), (meta, bytes));
+            }
+            let captured = seal(&dir, SUITE.to_string(), files)?;
+            ensure!(
+                identity(&project(&self.root)?.metadata()?) == self.directory,
+                "saved test project changed"
+            );
+            Ok(captured)
+        }
     }
 
     // V1 uses UTF-8 names in byte order, u64 little-endian lengths and

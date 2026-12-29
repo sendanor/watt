@@ -1,23 +1,19 @@
 # WATT-143 real shared-host acceptance fixture
 
-**Staged, not a passing acceptance result.** The current public service at
-`bf06fc5` exposes only source-build/source-test recipes and the four
-`Running`, `Succeeded`, `Failed`, `Cancelled` states. Its snapshot adapter
-requires UTF-8 source, the reservation route cancels a rejected one-shot
-submission, and the worker has no enforced process-tree resource isolation.
-It cannot yet execute the following acceptance gate. Do not weaken the gate
-to the existing synthetic FIFO/sleep test, resubmit a denied job, or infer
-physical admission from an aggregate ledger alone.
+The saved-pair and queue controls answer different questions. This
+fixture specifies the evidence still required for full acceptance.
+Keep their receipts separate. A pending job must keep its original
+ticket. Observe the actual child as well as the ledger.
 
 ## Exact workload inputs
 
-The operator copies the two independent project roots `long/` and `short/`
-verbatim into separately authorized saved workspaces. They have no shared
+Use the two independent project roots `long/` and `short/` as the original
+inputs for preparation. They have no shared
 writable files. `manifest.json` binds each input path, byte length, digest,
 entry and the existing source-snapshot digest. `fixture.rs` checks the
 saved bytes and snapshot without touching user data or writing either
-workspace; use it in the external verifier alongside `verify.rs` once the
-new service contract exists. These are MIT-licensed actual WATT programs.
+workspace. The source checks in `../verify.rs` exercise a separate CLI
+and MCP path. These are MIT-licensed WATT programs.
 
 * Long build: `long/main.watt` selects the typed compiler and imports a
   real linked library. `lib/work.watt` contains 128 distinct functions
@@ -34,21 +30,46 @@ new service contract exists. These are MIT-licensed actual WATT programs.
   invent binary bytes, replace the saved-artifact job with a fresh source
   build, or count this preparation as the concurrent test pass.
 
-The manifest predicts the result and case names; they still need actual
-compiler/runner proof. If the real long build is too fast to observe the
-required overlap, that is an inconclusive/failed concurrency experiment,
-not permission to insert sleep. Use the measured workload to choose a
-larger real typed source graph in a separately reviewed fixture revision.
-No workload calibration or actual build has been run for this candidate.
+## Prepare the saved pair
+
+Use the same sealed CLI for preparation and execution. From the repository
+root, set `WATT` to its absolute path and `DIR` to an empty operator-owned
+0700 directory outside every project, scratch, profile and output root.
+Run these commands with both cache directory variables unset.
+
+```sh
+(
+  set -eu
+  umask 077
+  cp tests/build-service/scheduler/short/main.watt "$DIR/main.watt"
+  cd "$DIR"
+  "$WATT" build main.watt --no-cache -o target.wasm
+  "$WATT" test --emit-wasm main.watt --no-cache -o suite.wasm --report cases.json
+)
+```
+
+Write `DIR/provenance.json` as a JSON object mapping `compiler_sha256`
+to the executable digest and `main.watt`, `cases.json`, `suite.wasm` and
+`target.wasm` to their respective file digests. Use lowercase SHA-256
+hex. Keep all five files private, singly linked and sealed. The
+[observer](../overlap.py) checks these bytes, the original short source,
+both reviewed binary pins and the report's exact two case IDs, targets,
+arguments, expected results and source spans. The two-file snapshot differs from
+the source snapshot in `manifest.json`.
+
+Put only separate read-only copies of `suite.wasm` and `target.wasm`
+in C's project. Configure its [saved test pair](../../../docs/build-tools.md#test-a-saved-wasm-pair)
+with the matching `suite_sha256` and `target_sha256`. The latter must
+match `implementation_sha256` in the report. The operator keeps the
+provenance and case report outside the service inputs.
 
 ## Operator setup and readiness
 
 Use the existing private `watt build serve --config FILE` supervisor
 contract and the public CLI and stdio MCP described in `../verify.rs`.
 The operator provisions and approves the host before execution, not the
-fixture or a project request. One real physical host ledger with a single
-verified epoch and budget must be shared by both independently authorized
-project services. Each service has a separate private socket, source
+fixture or a project request. Every participating service must share one
+physical host ledger, epoch and budget. Each service has a separate private socket, source
 root, scratch, output, profile and worker-containment root. Pin the same
 sealed instrumented native CLI, exact source/lock/toolchain, and actual
 CPU/memory/process/disk reservation and live headroom. Keep the existing
@@ -56,48 +77,69 @@ host exclusion locks until all cooperating workers use these reservations.
 There is no network publication, credential copying, user-required build
 script, sleep-based worker or unauthorized process cleanup.
 
-The operator must provide two resource-compatible worker allocations A
-and B (disjoint CPU sets, fitting aggregate memory/disk/process budgets)
-and a bounded configured wait limit. To distinguish aggregate denial
-from CPU/path conflict, provision a separate authorized over-budget
-worker policy with an otherwise disjoint CPU allocation and separate
-mutable paths (it may use the same immutable short project inputs).
-Alternatively, use the future operator-declared resource profiles if
-those expose exactly this distinction. Do not invent a request field to
-change a worker's policy. All active processes and pending tickets must
-be visible to the same authoritative ledger and actual containment.
+Give A the long source project and build access. Give C test access.
+Both need read access, disjoint CPUs and enough aggregate memory, disk
+and tasks to run together. Allow at least two ledger slots. Leave the
+scratch, output and profile directories empty.
 
-**Readiness blocker:** the public service must first expose a real pending
-submission with stable job and durable ticket identity, status without
-resubmission, cancellation of that same pending ticket, a way to select
-operator-authorized saved test artifacts with exact pins, and actual
-process-tree/CPU/memory/disk enforcement and reaping evidence. The
-operator receipts must expose phase times and profile inventory. The
-verifier must bind to those reviewed actual field names and use existing
-CLI/MCP clients; this document deliberately does not invent an API.
+For the four-service control, give B the same CPU allocation as A and
+give D CPUs disjoint from A. B+C must fit the shared budget. A+D must
+exceed the aggregate memory, disk or task allowance while each fits
+alone. Give B and D their own source copies and read and build access,
+grant D cancel access and allow at least three ledger slots.
 
-## One bounded exact acceptance run
+## Observe the saved pair without a barrier
+
+On Linux, use canonical absolute paths for all four policies in A, B,
+C, D order and a fresh empty 0700 `EVIDENCE` directory. Set `WAIT_MS`
+to a positive observation bound. Start from an idle ledger.
+
+```sh
+python3 -IB tests/build-service/overlap.py "$WATT" "$A" "$B" "$C" "$D" \
+  "$EVIDENCE" --wait-ms "$WAIT_MS" --natural --saved-test "$DIR"
+```
+
+`--natural` requires `--saved-test DIR` and excludes `--barrier`. All
+four paths must resolve. Only A and C policies are read and only those
+two services start. Once the observer sees A's long build running, it
+submits `suite.wasm` once through the CLI. Require C's actual child,
+its exit observed through a Linux pidfd and its reaping while A's child
+is still live. Check A's active ledger claim throughout these events.
+A job status or delayed collection of a receipt cannot establish that
+ordering. Check C's receipt and actual stdout against `manifest.json`,
+including exactly `PASS test_main (1)` and `PASS test_add (1)` in order.
+Verify the retrieved A module returns 4096 after the observation.
+A missed overlap is inconclusive. Keep the evidence and avoid adding
+delays or treating this observation as a speed measurement.
+
+The earlier source-based `--barrier` control holds A to observe B
+queued on conflicting CPUs, a compatible C worker, D queued on the
+aggregate bound and cancelled before launch, and B progressing after
+A. It uses separate project inputs and evidence. It cannot establish
+natural overlap with the saved pair or full process-tree enforcement.
+
+## Remaining requirements for one combined acceptance run
 
 1. Check both source snapshots and the sealed saved-artifact manifest;
-   verify the ledger is idle and the two private services have independent
+   verify the ledger is idle and the four private services have independent
    project identities. Record a common monotonic clock and configured
    wait bound. Start the real long build on A, obtaining job and ticket
    identity. Observe its active ledger claim and actual live worker in
    its enforced reservation, not merely a `Running` string.
-2. While A is active, submit another real build to A. It conflicts with
+2. While A is active, submit a conflicting build to B. It conflicts with
    the reserved CPU and worker resources. Its acknowledgement must retain
    one stable pending identity/ticket. Poll the identical job and verify
    its pending state, no worker process, no output, no raw profile and no
    lease granted. Use no resubmission.
-3. While A remains active, submit the short **saved-artifact** test on B.
+3. While A remains active, submit the short **saved-artifact** test on C.
    Verify the scheduler can bypass the older blocked request without
-   consuming its future capacity. Require B's actual admission and start
+   consuming its future capacity. Require C's actual admission and start
    within the configured wait bound, and the fresh runner's completion
    before A's actual completion. Require both the observed live A worker
-   and its active claim at B start/completion; use receipt monotonic event
+   and its active claim at C start/completion; use receipt monotonic event
    times as well as observer times. The expected two cases must each run
-   exactly once and succeed, with no build of the sealed input on B.
-4. Submit the independent over-budget reservation while A is active.
+   exactly once and succeed, with no build of the sealed input on C.
+4. Submit the independent over-budget reservation on D while A is active.
    Its CPU and mutable paths do not collide. Verify that only aggregate
    capacity causes pending admission; the stable ticket survives status
    polls, and no spawned process, output or profile exists. Cancel the

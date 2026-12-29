@@ -397,6 +397,63 @@ fn nonblocking_pipe(source: io::PipeReader) -> Result<File> {
     Ok(file)
 }
 
+// A closed or backlogged diagnostic pipe must never keep a lease alive.
+// Retain a host-only record in the original job directory when its disk
+// grant allows it. This file is neither a result nor an LLVM profile.
+pub(super) fn audit(
+    placement: &super::reserved::Placement,
+    work: &Path,
+    profiles: &Path,
+    record: &[u8],
+) -> Result<()> {
+    use std::io::Write;
+    let pin = &placement.audit_dir;
+    let meta = pin.metadata()?;
+    let current = pin_path(profiles)?.metadata()?;
+    ensure!(
+        meta.is_dir()
+            && meta.mode() & 0o777 == 0o700
+            && (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
+        "job audit directory changed"
+    );
+    let limits = Limits {
+        used: AtomicU64::new(0),
+        limit: placement.limit.disk,
+        deadline: Instant::now() + PIPE_GRACE,
+        cancelled: &AtomicBool::new(false),
+    };
+    let mut used = record.len() as u64;
+    let output = WatchedTree {
+        root: profiles,
+        pin: pin.try_clone()?,
+        mount: fd_mount_id(pin)?,
+    };
+    let input = WatchedTree::new(work)?;
+    tree_blocks(&input, &mut used, placement.limit.disk, &limits)?;
+    tree_blocks(&output, &mut used, placement.limit.disk, &limits)?;
+    let path = descriptor(pin).join("worker-error.json");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let write = || -> Result<()> {
+        file.write_all(record)?;
+        file.sync_data()?;
+        ResourceMonitor {
+            work: input,
+            profiles: output,
+            budget: &placement.limit,
+        }
+        .disk(&limits)
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     watt: &Path,
     private_dir: &Path,
@@ -458,8 +515,16 @@ pub(super) fn run(
         })
         // The snapshot already checked this relative path. Prefixing it
         // keeps a leading dash in a file name out of the CLI option parser.
-        .arg(format!("./{}", identity.entry))
-        .args(["--root", ".", "--no-cache"]);
+        .arg(format!("./{}", identity.entry));
+    if identity.entry == super::snapshot::SUITE {
+        ensure!(
+            recipe == Recipe::Test && profiles.is_some(),
+            "unreserved saved test"
+        );
+        command.args(["--target", "./target.wasm", "--no-cache"]);
+    } else {
+        command.args(["--root", ".", "--no-cache"]);
+    }
     // Use the receipt's snapshot, even if the host environment has changed.
     for (&key, value) in &identity.host_limits.0 {
         command.env(key, value.to_string());

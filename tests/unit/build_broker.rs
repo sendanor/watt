@@ -463,7 +463,7 @@ impl MaintenanceFixture {
     ) -> Result<std::path::PathBuf> {
         let dir = p.storage.join(name);
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut reservation = policy.prepare(p, name, Scratch(dir.clone()))?;
+        let mut reservation = policy.prepare(p, name, Scratch(dir.clone()), false)?;
         assert!(reservation.start(&self.available())?);
         // Deliberately withhold the no-process/reap proof for the orphan
         // fixture. No actual child is launched by this helper.

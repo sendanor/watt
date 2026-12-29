@@ -9,7 +9,7 @@ use super::admission::{
 use super::broker::{Broker, Grants, PendingObservationFailure, Session};
 use super::local::{Endpoint, Settings};
 use super::reserved::Policy;
-use super::{Limits, Project};
+use super::{snapshot, Limits, Project};
 use anyhow::{ensure, Context, Result};
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -56,6 +56,8 @@ struct Config {
     socket: PathBuf,
     compiler_sha256: String,
     immutable_source: bool,
+    #[serde(default, deserialize_with = "saved_grant")]
+    saved_test: Option<SavedGrant>,
     #[serde(deserialize_with = "object")]
     grants: Permissions,
     #[serde(deserialize_with = "object")]
@@ -64,6 +66,21 @@ struct Config {
     transport: Transport,
     #[serde(deserialize_with = "object")]
     admission: Admission,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedGrant {
+    suite: String,
+    suite_sha256: String,
+    target: String,
+    target_sha256: String,
+}
+
+fn saved_grant<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<SavedGrant>, D::Error> {
+    object(input).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -298,12 +315,33 @@ impl Config {
         Ok(())
     }
 
+    fn saved_pair(&self) -> Result<Option<snapshot::SavedPair>> {
+        let Some(pair) = &self.saved_test else {
+            return Ok(None);
+        };
+        ensure!(
+            self.immutable_source && self.grants.test,
+            "saved tests require immutable inputs and test access"
+        );
+        ensure!(self.limits.files >= 2, "saved test exceeds file limit");
+        ensure!(
+            pair.suite == snapshot::SUITE && pair.target == snapshot::TARGET,
+            "expected suite.wasm and target.wasm"
+        );
+        snapshot::SavedPair::open(
+            &self.source,
+            [pair.suite_sha256.clone(), pair.target_sha256.clone()],
+            self.limits.input_bytes,
+        )
+        .map(Some)
+    }
+
     fn project(&self, compiler: PathBuf) -> Result<Project> {
         ensure!(
             id(&pin_path(&compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
             "build executable changed"
         );
-        let project = Project::open_reserved(
+        let mut project = Project::open_reserved(
             self.project.clone(),
             self.source.clone(),
             self.scratch.clone(),
@@ -312,6 +350,7 @@ impl Config {
             compiler,
             &self.compiler_sha256,
         )?;
+        project.saved = self.saved_pair()?.map(std::sync::Arc::new);
         ensure!(
             id(&pin_path(&project.compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
             "build executable changed during startup"

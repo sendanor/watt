@@ -176,6 +176,10 @@ mod tests {
             matches!(request("submit --recipe test --source lib/λ.wat")?,
             Some(Request::Submit {recipe: Recipe::Test, entry}) if entry == "lib/λ.wat")
         );
+        assert!(
+            matches!(request("submit --source suite.wasm --recipe test")?,
+            Some(Request::Submit {recipe: Recipe::Test, entry}) if entry == "suite.wasm")
+        );
         assert!(matches!(request("status --job a")?, Some(Request::Status {job}) if job=="a"));
         assert!(matches!(request("cancel --job b")?, Some(Request::Cancel {job}) if job=="b"));
         assert!(matches!(request("result --job c")?, Some(Request::Result {job}) if job=="c"));
@@ -224,6 +228,11 @@ mod tests {
             "cancel --job a\nb",
             "result --job a --socket s",
             "submit --source ../escape.watt --recipe build",
+            "submit --source suite.wasm --recipe build",
+            "submit --source ./suite.wasm --recipe test",
+            "submit --source lib/suite.wasm --recipe test",
+            "submit --source other.wasm --recipe test",
+            "submit --source suite.wasm --recipe test --target target.wasm",
             "artifact pull --job a --artifact stdout --destination ../output",
             "artifact submit --source x --recipe build",
             "artifact list --job a --artifact b",
