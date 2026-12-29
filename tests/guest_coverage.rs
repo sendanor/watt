@@ -2589,6 +2589,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             for command in [
                 "build x -o",
                 "build x -o --json",
+                "build x -o --strip-custom",
+                "build x --strip-custom --strip-custom",
                 "profile x --pprof --typo.pb",
                 "profile x --report --typo.json",
                 "profile x --pprof a.json",
@@ -2896,6 +2898,20 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["run", "--root", "src", "--disk", "dev", "x.wasm"], "", 2)?;
             run(&["check", "--root", "src"], "", 2)?;
             run(&["build", "--root", "--bad"], "", 2)?;
+            run(
+                &[
+                    "build",
+                    "--strip-custom",
+                    "src/x",
+                    "--root",
+                    "src",
+                    "-o",
+                    "out.wasm",
+                ],
+                "",
+                0,
+            )?;
+            run(&["build", "--strip-custom"], "", 0)?;
             run(&["run", "x", "--", "--wasi"], "", 2)?;
             run(&["run", "--invoke", "f", "x", "-4"], "", 0)?;
             run(&["build", "--help"], "", 0)?;

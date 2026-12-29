@@ -1,5 +1,5 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
-import { candidate, evaluate, invoke } from "./wasm.mjs";
+import { candidate, evaluate, invoke, stripCustom } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
 import { editablePath, snapshot, loadTools, loadSources, loadArtifacts, projectSources, commit, diskToken, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
@@ -271,6 +271,9 @@ export async function shell(env, owner, body, modules) {
 
   function compiler(args, temporary, candidatePath) {
     requireInput(args[1] !== "check" || temporary, "Source checks need temporary output.");
+    const strip = !temporary && args[1] === "build" && args[3] === "-o" &&
+      (args.length === 6 || args.length === 8) && args.at(-1) === "--strip-custom";
+    if (strip) args.pop();
     const i = ["test", "bench"].includes(args[1]) ? 3 : 2;
     const src = pathOf(resolve(args[i]), args[1] === "bench" && args[6] === "--suite");
     const out = pathOf(resolve(args[i + 2]), true);
@@ -306,7 +309,8 @@ export async function shell(env, owner, body, modules) {
     }
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
-    const { writes, origin } = compileWith(modules, toolset, args, sources, outputs, override);
+    const { writes, origin } = compileWith(modules, toolset, args, sources, outputs, override, strip);
+    if (strip) writes.set(out, stripCustom(writes.get(out)));
     // The shell can request a probe or a separate suite between the
     // implementation build and the test. Neither replaces that object.
     // The final launch must still present the exact pending outputs.

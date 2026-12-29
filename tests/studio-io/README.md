@@ -43,6 +43,6 @@ top of access, even if the file is absent.
 
 Existing checks cover [persistent mount rollback](../../studio/test.mjs#L1266),
 [oversized snapshots](../../studio/test.mjs#L3430) and [EOF exhaustion
-during catalog export](../../studio/runtime/src/tests.rs#L505). This probe
+during catalog export](../../studio/runtime/src/tests.rs#L582). This probe
 stops at the adapter. Publication, owner isolation, CPU cost and allocation
 measurements remain separate [audit work](../../docs/resource-boundaries.md).

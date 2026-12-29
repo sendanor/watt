@@ -11,7 +11,16 @@ offset 5 to 42 while the profile still reports the original instructions.
 ```sh
 cargo test --locked --test branch_hints --test custom_sections
 cargo test --locked --bin watt branch_hints_follow
+cargo test --locked --test build_cache stripped_typed_output
+cargo test --locked --test environment guest_strip_custom
+cargo test --locked --manifest-path studio/runtime/Cargo.toml strip_custom_checks_hints
 ```
+
+The [strip fixture](strip-custom.wat.txt) combines a branch hint, a name,
+repeated opaque sections and a user section named `watt.tests.v1`.
+The [replacement compiler](strip-compiler.wat.txt) returns a structurally
+valid module whose hint points to an instruction immediate. Both WATTLE
+and Studio must reject that result before replacing the output.
 
 For explicit guest custom sections, use Node.js 24 and the compiler under
 test. The C3 path is optional. This check covers both extraction outputs,

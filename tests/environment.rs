@@ -1864,6 +1864,83 @@ fn guest_coverage_matches_native_and_only_publishes_clean_artifacts() {
 }
 
 #[test]
+fn guest_strip_custom_is_scoped_to_one_validated_build() {
+    let p = workspace("strip-custom", true);
+    let source = include_str!("strip-custom.wat.txt");
+    put(&p, "src/app.watt", source);
+    put(
+        &p,
+        "src/strict.watt",
+        &format!("{source};; @coverage lines >= 1%\n"),
+    );
+    put(
+        &p,
+        "src/bad.watt",
+        &source.replace(r#"_hint "\01""#, r#"_hint "\02""#),
+    );
+    command(&p, "bad-tool", include_str!("strip-compiler.wat.txt"));
+    let log = script(
+        &p,
+        concat!(
+            "build --strip-custom src/app.watt -o out.wasm\n",
+            "run out.wasm\n",
+            "build src/app.watt full.wasm\n",
+            "--compiler compiler.wasm build src/app.watt scoped.wasm --root src --strip-custom\n",
+            "test src/strict.watt app.wasm tests.wasm\n",
+        ),
+        0,
+    );
+    assert!(
+        log.starts_with("42\nPASS coverage ") && log.ends_with("\nPASS test_main (1)\n"),
+        "{log}"
+    );
+    let read = |file: &str| p.read(&format!("dev/files/{file}"));
+    let names = |file: &str| {
+        wasmparser::Parser::new(0)
+            .parse_all(&read(file))
+            .filter_map(|payload| match payload.unwrap() {
+                wasmparser::Payload::CustomSection(c) => Some(c.name().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(names("out.wasm").is_empty());
+    assert_eq!(read("out.wasm"), read("scoped.wasm"));
+    assert_eq!(
+        names("full.wasm"),
+        [
+            "tag",
+            "metadata.code.branch_hint",
+            "watt.tests.v1",
+            "name",
+            "tag"
+        ]
+    );
+    assert_eq!(read("full.wasm"), read("app.wasm"));
+    assert!(names("tests.wasm")
+        .iter()
+        .any(|name| name == "watt.tests.v1"));
+    let before = read("out.wasm");
+    let revision = p.read("dev/.watt-disk");
+    for (raw, expected) in [
+        (
+            "build src/bad.watt out.wasm --strip-custom",
+            "invalid branch hint",
+        ),
+        (
+            "--compiler bad-tool.wasm build src/app.watt --strip-custom -o out.wasm",
+            "offset 2 at byte 58 is not an instruction boundary",
+        ),
+        ("build src/app.watt --strip-custom --strip-custom", "usage"),
+    ] {
+        let error = script(&p, &format!("{raw}\n"), 2);
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(read("out.wasm"), before);
+        assert_eq!(p.read("dev/.watt-disk"), revision);
+    }
+}
+
+#[test]
 fn guest_source_pairs_keep_user_sections_out_of_coverage_policy() {
     let p = workspace("policy-origin", true);
     let source = r#"(module

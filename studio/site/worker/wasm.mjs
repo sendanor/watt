@@ -194,6 +194,32 @@ export function evaluate(modules, operation, source) {
     return JSON.stringify({ kind: "diagnostic", message: e.message.slice(0, 600) });
   }
 }
+
+// The bundled compiler verifies hints as it builds. Pinned and replacement
+// compilers must pass the interpreter's role 10 checks first. Compact the
+// private result in place, retaining even nonminimal section size encodings.
+export function stripCustom(bytes) {
+  // Validate the full module before relying on its u32 section lengths.
+  // This checks structure only and never instantiates the output.
+  if (!WebAssembly.validate(bytes)) throw Error("Invalid Wasm compiler output");
+  let write = 8;
+  for (let read = 8; read < bytes.length;) {
+    const start = read, id = bytes[read++];
+    let size = 0, shift = 0, byte;
+    do {
+      byte = bytes[read++];
+      size += (byte & 127) * 2 ** shift;
+      shift += 7;
+    } while (byte & 128);
+    read += size;
+    if (id !== 0) {
+      bytes.copyWithin(write, start, read);
+      write += read - start;
+    }
+  }
+  return bytes.subarray(0, write);
+}
+
 // TODO WATT-075 Review the proposed execution boundary and test provenance before enabling any new host.
 export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure, origin) {
   const vm = runtimeExports(runtime);

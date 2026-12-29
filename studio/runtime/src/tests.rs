@@ -26,6 +26,83 @@ fn invoke_mode(source: &str, tests: &str, command: &str, mode: u32) -> String {
 }
 
 #[test]
+fn strip_custom_checks_hints_without_running_the_artifact() {
+    let check =
+        |bytes: &[u8]| candidate::section::inspect(bytes, |_| Ok(())).map_err(|e| e.to_string());
+    let base = r#"(module
+        (import "env" "f" (func))
+        (func unreachable) (start 1)
+        (func i32.const 4 if end))"#;
+    let plain = wat::parse_str(base).unwrap();
+    check(&plain).unwrap();
+    let hints =
+        |data: &str| format!(r#"(@custom "metadata.code.branch_hint" (before code) "{data}")"#);
+    let tagged = |decl: &str| {
+        wat::parse_str(base.replacen(
+            "(module",
+            &format!(
+                r#"(module {decl}
+        (@custom "tag" (before first) "\ff\00") (@custom "watt.tests.v1" "\ff")"#
+            ),
+            1,
+        ))
+        .unwrap()
+    };
+    let valid = hints(r"\01\02\01\03\81\00\01");
+    check(&tagged(&valid)).unwrap();
+    for (data, reason) in [
+        (r"\01\02\01\01\01\00", "requires if or br_if"),
+        (r"\01\02\01\02\01\00", "instruction boundary"),
+        (r"\01\02\01\63\01\00", "outside body"),
+        (r"\01\02\01\03\01\02", "invalid branch hint value"),
+        (r"\01\02\01\03\02\00", "expected one branch hint byte"),
+        (r"\01\02\01\03\01", "invalid branch hint at byte"),
+        (
+            r"\01\02\02\03\01\01\03\01\00",
+            "unordered branch hint offset",
+        ),
+        (r"\02\02\00\02\00", "unordered branch hint function"),
+        (r"\01\00\00", "missing or imported function"),
+        (r"\00\00", "trailing branch hint bytes"),
+    ] {
+        let error = check(&tagged(&hints(data))).unwrap_err();
+        assert!(error.contains(reason) && error.contains("byte "), "{error}");
+    }
+    let late = tagged(&valid.replace("before code", "after code"));
+    assert!(check(&late).unwrap_err().contains("before code"));
+    let empty = wat::parse_str(r#"(module (@custom "metadata.code.branch_hint" "\00"))"#).unwrap();
+    assert!(check(&empty).unwrap_err().contains("requires code"));
+
+    let toolchain = include_str!("../../../tests/strip-compiler.wat.txt");
+    let args = ["local.wasm", "build", "main.wat", "-o", "out.wasm"];
+    let run = |source, role, args: &[&str]| {
+        tool(
+            source,
+            role,
+            args,
+            &["out.wasm"],
+            "",
+            &[("main.wat", "(module)")],
+        )
+    };
+    let valid = toolchain.replace(r"\01\00\01\02\01\01", r"\01\00\01\03\01\01");
+    assert_eq!(
+        run(&valid, 10, &args).unwrap(),
+        run(&valid, 0, &args).unwrap()
+    );
+    assert!(run(toolchain, 0, &args).is_ok());
+    assert!(run(toolchain, 10, &args)
+        .unwrap_err()
+        .contains("offset 2 at byte 58"));
+    for field in [1, 3, 4] {
+        let mut wrong = args;
+        wrong[field] = "test";
+        assert!(run(&valid, 10, &wrong).is_err());
+    }
+    assert!(run(&valid, 10, &args[..4]).is_err());
+}
+
+#[test]
 fn shell_calls_preserve_each_argument_including_empty_exports() {
     let source = r#"(module
         (func (export "scale") (param i32) (result i32) local.get 0)
@@ -158,7 +235,7 @@ fn tool(
     for name in args.iter().chain(outputs) {
         push(name.as_bytes());
     }
-    let names = usize::from(!matches!(role, 4 | 5 | 9));
+    let names = usize::from(!matches!(role, 4 | 5 | 9 | 10));
     if names != 0 {
         push(b"main.watt");
     }

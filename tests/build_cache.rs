@@ -59,6 +59,41 @@ fn entries(cache: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn stripped_typed_output_never_becomes_a_cached_build() {
+    let p = Project::new("strip-cache");
+    let store = Project::new("strip-cache-store");
+    let source = include_str!("strip-custom.wat.txt").replacen(
+        "(module",
+        "(module (distinct $Count i32)",
+        1,
+    );
+    p.put("main.watt", &source);
+    let compile = |options: &[&str], status| {
+        expect(
+            build(&p, &store.0, "out.wasm")
+                .args(options)
+                .output()
+                .unwrap(),
+            0,
+            status,
+        );
+        p.read("out.wasm")
+    };
+    let stripped = compile(&["--strip-custom"], "build cache: miss");
+    let full = compile(&[], "build cache: hit");
+    assert!(full.len() > stripped.len());
+    assert_eq!(
+        stripped,
+        compile(
+            &["--strip-custom", "--verify-cache"],
+            "build cache: verified"
+        )
+    );
+    assert_eq!(full, compile(&[], "build cache: hit"));
+    assert_eq!(entries(&store.0).len(), 1);
+}
+
+#[test]
 fn build_cache_uses_the_confined_content_snapshot() {
     let first = Project::new("build-cache-first");
     let other = Project::new("build-cache-other");

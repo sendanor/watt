@@ -1,0 +1,16 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  (@custom "tag" (before first) "\ff\00")
+  (@custom "watt.tests.v1" "\ff")
+  (@custom "name" "\00\02\01N")
+  (@custom "tag" (after last) "\01")
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 4
+    (@metadata.code.branch_hint "\01") if (result i32)
+      i32.const 42
+    else
+      i32.const 13
+    end))

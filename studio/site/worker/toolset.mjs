@@ -118,11 +118,11 @@ export function tool(modules, snapshot, name, args, files, outputs, names = [], 
   return executeWasi(modules[name], args, files, stdin, null, { names, outputs });
 }
 
-export function compiler(modules, snapshot, args, files, outputs, override) {
+export function compiler(modules, snapshot, args, files, outputs, override, inspect = false) {
   const pinned = snapshot && (args[1] !== "bench" || snapshot.bench);
   const code = override ?? (pinned && decode(snapshot.compiler));
   const result = code
-    ? candidate(modules.runtime, code, args, files, outputs)
+    ? candidate(modules.runtime, code, args, files, outputs, inspect ? 10 : 0)
     : executeWasi(modules.compiler, args, files, "", null, { outputs });
   // The host knows which compiler actually ran. Keep the receipt on this
   // invocation, never on a disk, a path or a user-controlled module.

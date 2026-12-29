@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } f
 import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
-import { ask, candidate, compile, executeWasi, invoke, wasiDiagnostic } from "./site/worker/wasm.mjs";
+import { ask, candidate, compile, executeWasi, invoke, stripCustom, wasiDiagnostic } from "./site/worker/wasm.mjs";
 import { build, buildWithOrigin, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
@@ -6286,6 +6286,75 @@ test("Studio resolves table 1 for tail transfers and restricts external referenc
   assert.ok(rejected.error);
   assert.deepEqual(await snapshot(env.DB, owner), before);
   assert.equal((await cmd("run saved.wasm")).output, "42");
+});
+
+test("strip-custom preserves ordinary section bytes and rejects malformed lengths", () => {
+  const module = (...bytes) => Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, ...bytes);
+  const type = [1, 0x84, 0, 1, 0x60, 0, 0];
+  assert.deepEqual(stripCustom(module(0, 1, 0, ...type, 0, 1, 0)), module(...type));
+  assert.throws(() => stripCustom(module(0, 0x80)), /Invalid Wasm compiler output/);
+  assert.throws(() => stripCustom(module(0, 128, 128, 128, 128, 16)), /Invalid Wasm compiler output/);
+  assert.throws(() => stripCustom(module(0, 2, 0)), /Invalid Wasm compiler output/);
+});
+
+test("strip-custom checks the compiler result and changes only the requested build", async () => {
+  const owner = "strip-custom";
+  const source = read("tests/strip-custom.wat.txt", "utf8");
+  const files = {
+    "src/app.watt": source,
+    "src/bad.watt": source.replace('_hint "\\01"', '_hint "\\02"'),
+  };
+  const tool = read("tests/strip-compiler.wat.txt", "utf8");
+  const artifacts = {
+    "local.wasm": encode(modules.compilerBytes),
+    "bad-tool.wasm": encode(compile(modules.compiler, { "tool.wat": tool }, "tool.wat")),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: ["src"], files, artifacts });
+  let revision = 1;
+  const cmd = raw => post({ action: "shell", raw, revision }, owner);
+  const full = compile(modules.compiler, files, "src/app.watt");
+  const clean = source.replace(/^.*\(@custom.*$/gm, "").replace('(@metadata.code.branch_hint "\\01")', "");
+  const plain = compile(modules.compiler, { "src/app.watt": clean }, "src/app.watt");
+  assert.ok(full.length > plain.length);
+  for (const [raw, bytes] of [
+    ["build --strip-custom src/app.watt -o out.wasm", plain],
+    ["build src/app.watt full.wasm", full],
+    ["--compiler local.wasm build src/app.watt --root src scoped.wasm --strip-custom", plain],
+  ]) {
+    const saved = await cmd(raw);
+    assert.equal(saved.revision, ++revision, saved.error);
+    assert.equal(saved.download.wasm, encode(bytes));
+    assert.equal(saved.output, "OK · " + bytes.length + " bytes");
+  }
+  assert.equal((await cmd("run out.wasm")).output, "42");
+  assert.equal((await cmd("test src/app.watt")).output, "PASS test_main");
+  const before = await snapshot(env.DB, owner);
+  for (const [raw, reason] of [
+    ["build src/bad.watt out.wasm --strip-custom", /invalid branch hint/],
+    ["--compiler bad-tool.wasm build src/app.watt --strip-custom -o out.wasm", /offset 2 at byte 58 is not an instruction boundary/],
+    ["build src/app.watt --strip-custom --strip-custom", /usage/],
+  ]) {
+    const result = await cmd(raw);
+    assert.match(result.error, reason, raw);
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+  }
+
+  // An older compiler may emit a bad hint even for a valid source. A
+  // profile must pass the same check as an explicit compiler override.
+  const pinned = "strip-pinned";
+  const toolset = {
+    folder: "bootstrap", revision: 1, paired: true,
+    shell: encode(read(dir + "/worker/watt.wasm")),
+    compiler: artifacts["bad-tool.wasm"],
+  };
+  await commit(env.DB, pinned, {
+    revision: 0, directories: ["src"], files, toolset,
+    artifacts: { "out.wasm": encode(full) },
+  });
+  const prior = await snapshot(env.DB, pinned);
+  const rejected = await post({ action: "shell", raw: "build src/app.watt --strip-custom", revision: 1 }, pinned);
+  assert.match(rejected.error, /offset 2 at byte 58 is not an instruction boundary/);
+  assert.deepEqual(await snapshot(env.DB, pinned), prior);
 });
 
 test("paired source tests keep user policy sections opaque and bind both outputs", async () => {

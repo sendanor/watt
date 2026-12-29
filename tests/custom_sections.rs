@@ -129,6 +129,95 @@ fn malformed_custom_sections_never_replace_previous_output() {
     assert!(!p.0.join("fresh.wasm").exists());
 }
 
+#[test]
+fn strip_custom_only_filters_complete_production_builds() {
+    let p = Project::new("strip-production");
+    let text = include_str!("strip-custom.wat.txt");
+    p.put("app.wat", text);
+    p.cli(&["build", "app.wat", "-o", "full.wasm"], 0);
+    let full = p.read("full.wasm");
+    let names = sections(&full)
+        .into_iter()
+        .filter(|s| s.0 == 0)
+        .map(|s| s.1)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "tag",
+            "metadata.code.branch_hint",
+            "watt.tests.v1",
+            "name",
+            "tag"
+        ]
+    );
+    let args = ["build", "app.wat", "-o", "out.wasm", "--strip-custom"];
+    p.cli(&args, 0);
+    let out = p.read("out.wasm");
+    assert_eq!(p.cli(&["run", "out.wasm"], 0), "42\n");
+    assert!(sections(&out).iter().all(|s| s.0 != 0));
+    // Compile an independent, annotation-free source as the byte oracle.
+    let plain = text
+        .lines()
+        .filter(|s| !s.contains("(@custom"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(r#"(@metadata.code.branch_hint "\01")"#, "");
+    p.put("plain.wat", &plain);
+    p.cli(&["build", "plain.wat", "-o", "plain.wasm"], 0);
+    assert_eq!(out, p.read("plain.wasm"));
+    p.cli(&["build", "app.wat", "-o", "again.wasm"], 0);
+    assert_eq!(full, p.read("again.wasm"));
+    let rejected: &[&[&str]] = &[
+        &[
+            "build",
+            "--strip-custom",
+            "app.wat",
+            "--strip-custom",
+            "-o",
+            "out.wasm",
+        ],
+        &[
+            "test",
+            "--emit-wasm",
+            "app.wat",
+            "--strip-custom",
+            "-o",
+            "out.wasm",
+        ],
+        &[
+            "build",
+            "--strip-custom",
+            "--require-verified",
+            "app.wat",
+            "-o",
+            "out.wasm",
+        ],
+    ];
+    for args in rejected {
+        assert!(p.cli(args, 2).contains("--strip-custom"));
+        assert_eq!(out, p.read("out.wasm"));
+    }
+    p.put(
+        "named.wat",
+        r#"(module (func (export "--strip-custom") (result i32) i32.const 83))"#,
+    );
+    assert_eq!(
+        p.cli(&["run", "named.wat", "--invoke", "--strip-custom"], 0),
+        "83\n"
+    );
+    for (from, to, reason) in [
+        (r#"_hint "\01""#, r#"_hint "\02""#, "branch hint"),
+        ("before first", "before memory", "custom section"),
+        ("i32.const 42", "i64.const 42", "type mismatch"),
+    ] {
+        p.put("app.wat", &text.replace(from, to));
+        let error = p.cli(&args, 2);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(out, p.read("out.wasm"));
+    }
+}
+
 const POLICY: &str = r#"{"effects":{},"traps":{},"samples":{},"minimum":100}"#;
 
 fn field(json: &str) -> String {
