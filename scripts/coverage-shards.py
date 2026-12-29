@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 SHARDED = {"ai", "cli", "environment", "measure", "qa_regressions", "source_tools"}
 EXACT = runpy.run_path(str(Path(__file__).with_name("run-environment-exact.py")))
@@ -273,7 +274,61 @@ def write_json(path, value):
         out.write("\n")
 
 
+def preflight_cargo(*, callback=False):
+    # Cargo chooses target and runner before calling us. Check every
+    # candidate, including the legacy file when both spellings exist.
+    # An include could introduce an unseen runner outside this search.
+    cwd = Path.cwd()
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for folder in dict.fromkeys([*(base / ".cargo" for base in (cwd, *cwd.parents)), home]):
+        for name in ("config", "config.toml"):
+            path = folder / name
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            require(path.is_file(), f"invalid Cargo config: {path}")
+            with path.open("rb") as stream:
+                config = tomllib.load(stream)
+            build, targets = config.get("build", {}), config.get("target", {})
+            require("include" not in config and isinstance(build, dict) and "target" not in build
+                    and isinstance(targets, dict) and all(isinstance(item, dict) and "runner" not in item
+                                                        for item in targets.values()),
+                    f"unapproved Cargo target, runner or include: {path}")
+    require("CARGO_BUILD_TARGET" not in os.environ, "unapproved Cargo build target")
+    runners = [value for name, value in os.environ.items()
+               if name.startswith("CARGO_TARGET_") and name.endswith("_RUNNER")]
+    require(not runners or (callback and runners == [str(Path(__file__).resolve()) + " --register"]),
+            "unapproved Cargo target runner")
+
+
+def runtime_sha256(env):
+    # Null and an explicitly empty path are different. Do not retain local
+    # search paths in a receipt, only their ordered digest.
+    runtime = [os.getcwd(), env.get("PATH"), env.get("LD_LIBRARY_PATH"),
+               env.get("CARGO_MANIFEST_DIR"), env.get("OUT_DIR")]
+    return hashlib.sha256(json.dumps(runtime).encode()).hexdigest()
+
+
+def verify_runtimes(work, receipts, slots):
+    registrations = {p.stem.removeprefix("registered-"): p for p in work.glob("registered-*.json")}
+    require(registrations.keys() == receipts.keys(), "missing or extra Cargo registrations")
+    runtime = receipts["watt"]["runtime_sha256"]
+    require(isinstance(runtime, str) and re.fullmatch(r"[a-f0-9]{64}", runtime), "invalid Cargo runtime")
+    for kind, receipt in receipts.items():
+        path = registrations[kind]
+        require(path.is_file() and not path.is_symlink(), "invalid Cargo registration")
+        registered = json.loads(path.read_bytes(), object_pairs_hook=unique_pairs)
+        require(registered == {"binary": receipt["binary"], "binary_sha256": receipt["binary_sha256"],
+                               "context": {"cli_sha256": receipt["cli_sha256"], "slots": slots,
+                                           "runtime_sha256": runtime}}
+                and receipt["runtime_sha256"] == runtime
+                and all(group["runtime_sha256"] == runtime for group in receipt["groups"]),
+                "Cargo registration or dispatch runtime changed")
+
+
 def prepare(work):
+    preflight_cargo()
     workers()
     manifest = Path(os.environ["WATT_COVERAGE_INVENTORY"])
     require(manifest.is_absolute() and manifest.resolve() == manifest and manifest.is_file(),
@@ -291,6 +346,7 @@ def verify(work):
     receipts = {p.stem.removeprefix("receipt-"): json.loads(p.read_bytes(), object_pairs_hook=unique_pairs)
                 for p in work.glob("receipt-*.json")}
     require(receipts.keys() == targets.keys(), "missing or extra Cargo target receipts")
+    verify_runtimes(work, receipts, workers())
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     cli = digest(target / "debug" / "watt")
     profiles = set()
@@ -367,6 +423,11 @@ def register_target(work, kind, targets, registration):
             if registration is not None and paths.keys() != targets.keys():
                 print(f"Registered coverage target: {kind}", flush=True)
             require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
+            if registration is not None:
+                for path in paths.values():
+                    require(path.is_file() and not path.is_symlink()
+                            and json.loads(path.read_bytes(), object_pairs_hook=unique_pairs)["context"]
+                            == registration["context"], "Cargo registration or runtime changed")
             return paths
         except BaseException:
             for marker in reversed(linked):
@@ -378,6 +439,7 @@ def register_target(work, kind, targets, registration):
 
 def test_target(work):
     collect = sys.argv[1:2] == ["--register"]
+    preflight_cargo(callback=collect)
     args = sys.argv[2:] if collect else sys.argv[1:]
     require(len(args) == 2 and args[1] == "--show-output", "unexpected Cargo test arguments")
     slots = workers()
@@ -394,12 +456,10 @@ def test_target(work):
     # Cargo calls its runner serially. Pin each selected object, then run
     # every group from the last callback, while Cargo still owns this run.
     # All targets belong to one package with the same test runtime paths.
-    runtime = [os.getcwd(), os.getenv("PATH"), os.getenv("LD_LIBRARY_PATH"),
-               os.getenv("CARGO_MANIFEST_DIR"), os.getenv("OUT_DIR")]
     context = {"cli_sha256": cli_identity, "slots": slots,
-               "runtime_sha256": hashlib.sha256(json.dumps(runtime).encode()).hexdigest()}
+               "runtime_sha256": runtime_sha256(os.environ)}
     registration = {"binary": str(binary), "binary_sha256": digest(binary), "context": context}
-    paths = register_target(work, kind, targets, registration if collect else None)
+    paths = register_target(work, kind, targets, registration)
     if collect:
         if paths.keys() != targets.keys():
             require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
@@ -419,7 +479,8 @@ def test_target(work):
             item = selected[name]
             path = Path(item["binary"])
             require(digest(path) == item["binary_sha256"], "registered coverage executable changed")
-            return list_target(work, path, name, targets[name], slots, item["binary_sha256"], cli_identity)
+            return list_target(work, path, name, targets[name], slots, item["binary_sha256"],
+                               cli_identity, context["runtime_sha256"])
         except BaseException:
             STOP.set()
             raise
@@ -427,13 +488,15 @@ def test_target(work):
     with concurrent.futures.ThreadPoolExecutor(max_workers=slots) as pool:
         kinds = sorted(selected)
         plans = dict(zip(kinds, pool.map(discover, kinds)))
+        preflight_cargo(callback=collect)
         dispatch(pool, work, plans, cli, cli_identity)
 
 
-def list_target(work, binary, kind, names, slots, identity, cli_identity):
+def list_target(work, binary, kind, names, slots, identity, cli_identity, runtime):
     discovery = Path(tempfile.mkdtemp(prefix="discovery-", dir=work))
     env = os.environ | {"TMPDIR": str(discovery), "WATT_TEST_SCRATCH": str(discovery),
                         "LLVM_PROFILE_FILE": str(discovery / "%m-%p.profraw")}
+    require(runtime_sha256(env) == runtime, "Cargo discovery runtime changed")
     status, listing, discovery_pid = run([binary, "--list", "--format", "terse"], env, 10)
     require(status == 0 and EXACT["exact_names"](listing, names), "unexpected full libtest inventory")
     discoveries = [profile_record(p) for p in sorted(discovery.glob("*.profraw"))]
@@ -462,6 +525,7 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity):
         if kind in SHARDED:
             command += ["--exact", *selected, "--test-threads=1", "--color", "never"]
         try:
+            require(runtime_sha256(env) == runtime, "Cargo dispatch runtime changed")
             start = time.monotonic_ns()
             status, output, pid = run(command, env, 600 * len(selected))
             end = time.monotonic_ns()
@@ -480,10 +544,10 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity):
             # Only the later inventory verification can accept the run.
             with PROGRESS:
                 print(f"Coverage dispatch: {kind}/{index} start_ns={start} finish_ns={end} "
-                      f"leader={pid} status={status} verified_ns={time.monotonic_ns()} "
+                      f"leader={pid} status={status} verified_ns={time.monotonic_ns()} runtime_sha256={runtime} "
                       f"count={len(selected)} cases={','.join(selected)}", flush=True)
             return True, output, {"index": index, "names": selected, "leader_pid": pid,
-                                  "leader_profile": leader["id"], "profiles": records}
+                                  "leader_profile": leader["id"], "profiles": records, "runtime_sha256": runtime}
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             STOP.set()
             with PROGRESS:
@@ -491,6 +555,7 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity):
             return False, output + f"Coverage profile rejected: {error}\n", None
 
     receipt = {"binary": str(binary), "binary_sha256": identity, "cli_sha256": cli_identity, "names": names,
+               "runtime_sha256": runtime,
                "discovery": {"directory": discovery.name, "profile": discovery_record, "schema_sha256": schema}}
     return groups, group, receipt
 
@@ -545,6 +610,9 @@ def dispatch(pool, work, plans, cli, cli_identity):
 
 
 def main():
+    if sys.argv[1:] == ["--preflight-cargo"]:
+        preflight_cargo()
+        return 0
     if len(sys.argv) >= 6 and sys.argv[1] == "--watchdog":
         return watchdog(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])
     if len(sys.argv) == 3 and sys.argv[1] == "--verify-excluded":
