@@ -1,0 +1,5 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+;; Negative outer wasm32 instance control. WABT encodes this only with --no-check.
+(module (table i64 0 4294967296 funcref)
+  (func (export "main") (result i32) i32.const 42))

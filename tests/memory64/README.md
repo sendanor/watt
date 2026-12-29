@@ -76,6 +76,22 @@ available only on the memory64 route. The allowance reserves no memory. The
 [reference tests](../unit/aggregate.rs) also compare memory32 and memory64
 under the same byte grants.
 
+## Studio raw execution
+
+The [Studio service controls](../../studio/test-memory64.mjs) pin the
+original source and C1 binary digests for access, mixed memories and the
+memory32 control. The shell runs saved binaries. For the two wide modules,
+the existing MCP compiler override returns those same bytes. The memory32
+control uses the staged compiler. MCP still requires a source path.
+Both routes check results, traps and byte grants without changing the disk.
+
+Wasmi couples table64 to its memory64 validation flag. The
+[table64 fixture](table64.wat.txt) checks small raw tables, wide indices
+and growth. WABT encodes the [overflow fixture](table64-overflow.wat.txt)
+with `--no-check` for the expected rejection of its maximum by the wasm32
+runtime. Its minimum is zero. C0, the guest compiler and the native
+operator profile still reject table64.
+
 ## Remaining checks
 
 The [native probes](../../src/measure/probes.rs) and [guest driver](../../bootstrap/measure.watt)
@@ -88,8 +104,8 @@ host before claiming profiling support.
 
 The [recorded Studio probe](../../docs/wat-conformance.md#recorded-probes)
 ran an independently assembled one-page binary. Wasmi 0.46.0 enables
-memory64 by default and [Studio](../../studio/runtime/src/lib.rs) keeps
-that setting. The wasm32 interpreter still requires representable byte
+memory64 by default and [Studio](../../studio/runtime/src/lib.rs) sets
+that flag explicitly. The wasm32 interpreter still requires representable byte
 sizes for allocation and growth. [Staging](../../studio/stage.mjs) builds
 the compiler from this checkout. Repeat source compilation and execution
 on a matching stage after integration, including grant boundaries and
