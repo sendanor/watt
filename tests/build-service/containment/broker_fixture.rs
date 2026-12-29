@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::sync::atomic::AtomicBool;
 
+#[path = "wire_fixture.rs"]
+pub mod wire_fixture;
+
 fn tool(name: &str) -> Result<Tool> {
     let path = PathBuf::from(env::var(name)?);
     let digest = env::var(format!("{name}_SHA256"))?;
