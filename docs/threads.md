@@ -25,7 +25,7 @@ also accepts standard exceptions. Both exclude `THREADS`. The
 declarations per module, including imports. A memory index selects an
 allocation without granting permission to share it. Neither the
 [instruction encoder](../bootstrap/compiler.watt#L3759) nor the
-[measurement decoder](../bootstrap/measure.watt#L366) handles atomic instructions.
+[measurement decoder](../bootstrap/measure.watt#L433) handles atomic instructions.
 
 **Native execution.** [Cargo.toml](../Cargo.toml#L19) pins Wasmtime and
 wasmtime-wasi 25.0.3. Wasmtime defaults are off and its direct features

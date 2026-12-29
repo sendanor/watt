@@ -65,7 +65,7 @@ The private interpreter's transfer counter does not cover this path.
   a growing string (`5404172`), outside private result framing.
   [Compiler detail](../studio/site/worker/shell.mjs#L16) over 1,024 UTF-8
   bytes falls back to a generic message (`dae4190`). The
-  [shell error handler](../studio/site/worker/shell.mjs#L801) takes the
+  [shell error handler](../studio/site/worker/shell.mjs#L803) takes the
   first 600 UTF-16 code units (`2d12423`). Check truncation with non-ASCII
   names separately from a rejected transfer.
 - **Charges.** Each [memory access through the adapter](../studio/runtime/src/candidate.rs#L81)
@@ -98,14 +98,14 @@ The private interpreter's transfer counter does not cover this path.
 | [Tests and coverage](../studio/runtime/src/lib.rs#L633) · `ab500bf`, `c8e2ae4`, `d4382d8` | A fresh instance per case retains the remaining run fuel. Each [coverage replay](../studio/runtime/src/lib.rs#L185) starts a separate run, admits up to 16,384 line probes and subtracts one unit per probe per case before host reads. [Trap metadata](../studio/runtime/src/lib.rs#L88) stops at 1,024 names. Both test and trap names stop at 512 bytes even if `WATT_TEST_CASES` permits more exports. [Expression evaluation](../studio/runtime/src/lib.rs#L520) uses one million fuel (`b6bb1b3`). |
 | [Benchmark](../studio/runtime/src/benchmark.rs#L21) · `3590e30` | Target and harness share [1 MiB](../studio/site/worker/benchmark.mjs#L52). Up to 32 cases share two million fuel across validation calls, warmups and samples. The bundled meter independently checks the requested workload. |
 | [Profile](../studio/runtime/src/lib.rs#L315) · `b9d4002`, `fc5d4dc` | Each plain, instrumented or sampled run accepts 1–100 iterations sharing two million fuel and [1 MiB of input](../studio/site/worker/pprof.mjs#L28) including the export name. A [64-event pause](../studio/runtime/src/lib.rs#L245) resumes without replenishment. The [Worker](../studio/site/worker/pprof.mjs#L38) checks the last event of each full batch against a 200 µs interval and retains up to 4,096 stacks. This sampling schedule supplies no CPU deadline. |
-| [Location decoding](../studio/site/worker/pprof.mjs#L4) · `7daea97`, [pprof packing](../studio/site/worker/pprof.mjs#L139) · `eb49d9e` | Each adapter uses a 2 MiB input view and reads output starting at byte 2,097,152. Packing needs 32 bytes per site, four per function ID, four per stack length and frame, and length-prefixed UTF-8 labels. Count before comparing to the view size. Preserve bounds failures and prior reports. |
+| [Location decoding](../studio/site/worker/pprof.mjs#L4) · `7daea97`, [pprof packing](../studio/site/worker/pprof.mjs#L161) · `eb49d9e` | Each adapter uses a 2 MiB input view and reads output starting at byte 2,097,152. Packing needs 32 bytes per site, four per function ID, four per stack length and frame, and length-prefixed UTF-8 labels. Count before comparing to the view size. Preserve bounds failures and prior reports. |
 
 ## Evidence still needed
 
-Start with the existing [quota](../studio/test.mjs#L502),
-[storage](../studio/test.mjs#L4481), [mount](../studio/test.mjs#L1315),
+Start with the existing [quota](../studio/test.mjs#L504),
+[storage](../studio/test.mjs#L4637), [mount](../studio/test.mjs#L1317),
 [EOF accounting](../studio/runtime/src/tests.rs#L582),
-[editor](../studio/test.mjs#L4910) and [profile](../studio/test.mjs#L1924)
+[editor](../studio/test.mjs#L5066) and [profile](../studio/test.mjs#L1926)
 fixtures. These are starting points for the following checks, which this
 source review did not run.
 
