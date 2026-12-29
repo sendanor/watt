@@ -119,6 +119,20 @@ pub(super) fn run(
         // keeps a leading dash in a file name out of the CLI option parser.
         .arg(format!("./{entry}"))
         .args(["--root", ".", "--no-cache"]);
+    // Only the operator can set the existing numeric resource limits.
+    // In particular no home, credentials, grant flags or caches are inherited.
+    for key in [
+        "WATT_MEMORY_BYTES",
+        "WATT_TABLE_ELEMENTS",
+        "WATT_TEST_FUEL",
+        "WATT_RUN_FUEL",
+        "WATT_COMMAND_FUEL",
+        "WATT_COMPILER_FUEL",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     if matches!(recipe, Recipe::Build) {
         command.args(["-o", "../result.wasm"]);
     }

@@ -393,6 +393,7 @@ impl Project {
                     &flag,
                 )?;
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
+                ensure!(Instant::now() < deadline, "WATT job timed out");
                 Ok(execution)
             })();
             let cleaned = fs::remove_dir_all(&scratch.0).context("remove private job inputs");

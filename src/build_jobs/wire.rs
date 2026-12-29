@@ -64,7 +64,13 @@ fn dispatch(p: &mut Project, grant: &Permit, request: Request) -> Result<Value> 
         }
         Request::Status { job } => json!({"job":job,"status":p.status(&job)?}),
         Request::Cancel { job } => json!({"job":job,"status":p.cancel(&job)?}),
-        Request::Result { job } => json!(p.result(&job)?),
+        Request::Result { job } => {
+            ensure!(
+                p.status(&job)? != super::Status::Running,
+                "job still running"
+            );
+            json!(p.result(&job)?)
+        }
         Request::List { job } => json!({"job":job,"artifacts":p.list(&job)?}),
         Request::Get { job, artifact } => {
             let product = p.product(&job, &artifact)?;
