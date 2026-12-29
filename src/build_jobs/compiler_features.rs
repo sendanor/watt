@@ -5,7 +5,7 @@
 //! independently authenticated, sealed adapter objects, not from the client.
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Phase {
@@ -290,6 +290,95 @@ impl RustInvocation {
         result.extend(["--test-threads=1", "--color", "never"].map(str::to_owned));
         result
     }
+
+    /// Verify the complete, separately captured pretty listing of the same
+    /// sealed executable. Listing does not distinguish ignored tests.
+    pub fn verify_inventory(&self, stdout: &[u8], expected: &[String]) -> io::Result<()> {
+        let inventory = rust_test_names(expected)?;
+        let selected = rust_test_names(&self.cases)?;
+        if !selected.is_subset(&inventory) {
+            return Err(invalid("selected Rust test absent from inventory"));
+        }
+        let mut listing = Vec::new();
+        for name in &inventory {
+            writeln!(listing, "{name}: test")?;
+        }
+        writeln!(listing, "\n{}, 0 benchmarks", pretty_count(inventory.len()))?;
+        if stdout != listing {
+            return Err(invalid("Rust test inventory mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Check only a successful, reaped run of trusted quiet leaf tests.
+    /// Use the verified listing count, never one inferred from the result.
+    /// Pretty libtest sorts names. Its first successes block must be empty:
+    /// captured test output can itself contain a convincing terminal banner.
+    pub fn verify_passed(&self, stdout: &[u8], total: usize) -> io::Result<Vec<CaseResult>> {
+        let names = rust_test_names(&self.cases)?;
+        let count = names.len();
+        let filtered = total
+            .checked_sub(count)
+            .ok_or_else(|| invalid("invalid Rust test count"))?;
+        let mut prefix = Vec::new();
+        writeln!(prefix, "\nrunning {}", pretty_count(count))?;
+        for name in &names {
+            writeln!(prefix, "test {name} ... ok")?;
+        }
+        writeln!(prefix, "\nsuccesses:\n\nsuccesses:")?;
+        for name in &names {
+            writeln!(prefix, "    {name}")?;
+        }
+        write!(prefix, "\ntest result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out; finished in ")?;
+        if !stdout
+            .strip_prefix(prefix.as_slice())
+            .is_some_and(pretty_elapsed)
+        {
+            return Err(invalid("Rust test result mismatch"));
+        }
+        Ok(names
+            .into_iter()
+            .map(|name| CaseResult {
+                case: Case {
+                    phase: Phase::Rust,
+                    target: self.target.clone(),
+                    name: name.into(),
+                },
+                status: CaseStatus::Passed,
+            })
+            .collect())
+    }
+}
+
+fn rust_test_names(names: &[String]) -> io::Result<BTreeSet<&str>> {
+    let mut set = BTreeSet::new();
+    for name in names {
+        if !label(name) || !name.split("::").all(rust_name) || !set.insert(name.as_str()) {
+            return Err(invalid("invalid or duplicate Rust test name"));
+        }
+    }
+    if set.is_empty() {
+        return Err(invalid("empty Rust test selection"));
+    }
+    Ok(set)
+}
+
+fn pretty_count(n: usize) -> String {
+    format!("{n} test{}", if n == 1 { "" } else { "s" })
+}
+
+// The sole variable field is libtest's unsigned seconds with two decimals.
+fn pretty_elapsed(tail: &[u8]) -> bool {
+    let Some((whole, fraction)) = std::str::from_utf8(tail)
+        .ok()
+        .and_then(|text| text.strip_suffix("s\n\n"))
+        .and_then(|text| text.split_once('.'))
+    else {
+        return false;
+    };
+    whole.parse::<u64>().is_ok_and(|n| n.to_string() == whole)
+        && fraction.len() == 2
+        && fraction.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Selection {
@@ -419,6 +508,239 @@ impl Selection {
             return Err(Error::InvalidArtifact);
         }
         Ok(())
+    }
+}
+
+// The operator owns the immutable source/build manifest, compiler and
+// executable. Only reviewed, quiet, self-contained leaf tests are eligible.
+// Neither registration nor process launch is part of the client protocol.
+pub fn rust_adapter_id() -> [u8; 32] {
+    Sha256::digest(b"watt-rust-libtest-pretty-leaf-v1").into()
+}
+
+struct SealedInput {
+    path: std::path::PathBuf,
+    pin: String,
+    executable: bool,
+    fd: std::fs::File,
+}
+
+impl SealedInput {
+    fn new(path: std::path::PathBuf, sha: [u8; 32], executable: bool) -> io::Result<Self> {
+        let pin = format!("{:x}", sha2::digest::Output::<Sha256>::from(sha));
+        let fd = super::admission::sealed_input(&path, &pin, executable)?;
+        let input = Self {
+            path,
+            pin,
+            executable,
+            fd,
+        };
+        input.verify()?;
+        Ok(input)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let current =
+            super::admission::sealed_input(&self.path, &self.pin, self.executable)?.metadata()?;
+        let original = self.fd.metadata()?;
+        if original.nlink() != 1
+            || (original.dev(), original.ino()) != (current.dev(), current.ino())
+        {
+            return Err(invalid("sealed compiler input changed"));
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        self.check()?;
+        let mut file = std::fs::File::open(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))?;
+        let mut sha = Sha256::new();
+        if io::copy(&mut file, &mut sha)? == 0 || format!("{:x}", sha.finalize()) != self.pin {
+            return Err(invalid("compiler input digest mismatch"));
+        }
+        self.check()
+    }
+
+    fn claim(&self) -> (&std::path::Path, &str) {
+        (&self.path, &self.pin)
+    }
+}
+
+pub(super) struct RustTarget {
+    registry: std::sync::Arc<Registry>,
+    artifact: RustArtifact,
+    executable: SealedInput,
+    manifest: SealedInput,
+}
+
+pub(super) struct BoundRust {
+    target: std::sync::Arc<RustTarget>,
+    selection: Selection,
+    invocation: RustInvocation,
+    job: [u8; 32],
+}
+
+fn rust_stdout() -> ArtifactId {
+    ArtifactId {
+        phase: Phase::Rust,
+        kind: ArtifactKind::Report,
+        name: "stdout".into(),
+    }
+}
+
+impl RustTarget {
+    pub(super) fn register(
+        project: &super::Project,
+        registry: std::sync::Arc<Registry>,
+        artifact: RustArtifact,
+        path: std::path::PathBuf,
+    ) -> io::Result<Self> {
+        let pinned = &registry.candidate;
+        if !project.reserved_compiler
+            || project.id != registry.project
+            || project.pin
+                != format!(
+                    "{:x}",
+                    sha2::digest::Output::<Sha256>::from(pinned.toolchain)
+                )
+            || pinned.adapter != rust_adapter_id()
+            || pinned.build != artifact.sha256
+            || !token(&artifact.target)
+            || [&project.storage, &project.output]
+                .iter()
+                .any(|dir| path.starts_with(dir))
+        {
+            return Err(invalid("compiler project or build identity mismatch"));
+        }
+        rust_test_names(&artifact.inventory)?;
+        let executable = SealedInput::new(path, pinned.build, true)?;
+        let manifest = SealedInput::new(
+            project.root.join("compiler.snapshot"),
+            pinned.snapshot,
+            false,
+        )?;
+        Ok(Self {
+            registry,
+            artifact,
+            executable,
+            manifest,
+        })
+    }
+
+    // One opaque snapshot binds the independently authenticated manifest,
+    // target, adapter version, CLI, inventory and the entire requested subset.
+    // None of these are source names understood by WATT or the SSH protocol.
+    pub(super) fn snapshot(&self, id: &ProfileId) -> io::Result<super::snapshot::Snapshot> {
+        self.executable.check()?;
+        self.manifest.check()?;
+        let profile = self
+            .registry
+            .profiles
+            .get(id)
+            .ok_or_else(|| invalid("unknown compiler feature"))?;
+        if profile.artifacts != [rust_stdout()]
+            || !profile
+                .cases
+                .iter()
+                .all(|case| case.phase == Phase::Rust && case.target == self.artifact.target)
+        {
+            return Err(invalid("expected a single Rust target and stdout report"));
+        }
+        let entry = format!("rust:{}@{}", id.name, id.version);
+        let mut h = Sha256::new_with_prefix(b"watt-rust-feature-snapshot-v1\0");
+        h.update(serde_json::to_vec(&(
+            &entry,
+            &self.artifact.target,
+            &self.artifact.inventory,
+            &self.registry.project,
+            &self.executable.pin,
+            &self.manifest.pin,
+            self.registry.candidate.toolchain,
+            rust_adapter_id(),
+            profile
+                .cases
+                .iter()
+                .map(|case| &case.name)
+                .collect::<Vec<_>>(),
+        ))?);
+        Ok(super::snapshot::Snapshot {
+            entry,
+            files: BTreeMap::new(),
+            digest: format!("{:x}", h.finalize()),
+        })
+    }
+
+    pub(super) fn bind(
+        self: &std::sync::Arc<Self>,
+        id: &ProfileId,
+        identity: &super::Identity,
+    ) -> io::Result<BoundRust> {
+        let job = Sha256::digest(serde_json::to_vec(identity)?).into();
+        let candidate = &self.registry.candidate;
+        let inventory = self
+            .artifact
+            .inventory
+            .iter()
+            .map(|name| Case {
+                phase: Phase::Rust,
+                name: name.clone(),
+                target: self.artifact.target.clone(),
+            })
+            .collect::<Vec<_>>();
+        let selection = self
+            .registry
+            .select(id, candidate, candidate, &inventory, job)
+            .map_err(|_| invalid("unavailable compiler feature cases"))?;
+        let [invocation]: [RustInvocation; 1] = selection
+            .rust_dispatch(candidate, std::slice::from_ref(&self.artifact))
+            .map_err(|_| invalid("compiler feature object mismatch"))?
+            .try_into()
+            .map_err(|_| invalid("expected one Rust target"))?;
+        Ok(BoundRust {
+            target: self.clone(),
+            selection,
+            invocation,
+            job,
+        })
+    }
+}
+
+impl BoundRust {
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.target.executable.path
+    }
+    pub(super) fn invocation(&self) -> &RustInvocation {
+        &self.invocation
+    }
+    pub(super) fn inventory(&self) -> &[String] {
+        &self.target.artifact.inventory
+    }
+    pub(super) fn claims(&self) -> [(&std::path::Path, &str); 2] {
+        [self.target.manifest.claim(), self.target.executable.claim()]
+    }
+    pub(super) fn verify_file(&self) -> io::Result<()> {
+        self.target.manifest.verify()?;
+        self.target.executable.verify()
+    }
+
+    pub(super) fn verify_result(&self, cases: &[CaseResult], stdout: &[u8]) -> io::Result<()> {
+        let artifact = ArtifactResult {
+            id: rust_stdout(),
+            bytes: stdout.len() as u64,
+            sha256: Sha256::digest(stdout).into(),
+        };
+        self.selection
+            .verify_result(
+                self.target.registry.project(),
+                &self.selection.profile.id,
+                &self.target.registry.candidate,
+                &self.job,
+                cases,
+                &[artifact],
+            )
+            .map_err(|_| invalid("compiler feature result mismatch"))
     }
 }
 
@@ -890,6 +1212,106 @@ mod tests {
         assert_eq!(
             selected.rust_dispatch(&identity, &bad),
             Err(Error::UnexpectedTarget)
+        );
+    }
+
+    fn rust_leaf(cases: &[&str]) -> RustInvocation {
+        RustInvocation {
+            target: "cli".into(),
+            artifact_sha256: [7; 32],
+            cases: cases.iter().map(|name| (*name).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn rust_pretty_inventory_matches_the_complete_registered_target() {
+        let invocation = rust_leaf(&["zed"]);
+        let full = ["zed".into(), "a::apple".into()];
+        let listing = b"a::apple: test\nzed: test\n\n2 tests, 0 benchmarks\n";
+        invocation.verify_inventory(listing, &full).unwrap();
+        invocation
+            .verify_inventory(b"zed: test\n\n1 test, 0 benchmarks\n", &full[..1])
+            .unwrap();
+        assert!(invocation.verify_inventory(listing, &full[..1]).is_err());
+        assert!(invocation
+            .verify_inventory(listing, &["zed".into(), "zed".into()])
+            .is_err());
+        assert!(rust_leaf(&["other"])
+            .verify_inventory(listing, &full)
+            .is_err());
+        assert!(rust_leaf(&[]).verify_inventory(listing, &full).is_err());
+        for bad in [
+            "zed: test\nzed: test\n\n2 tests, 0 benchmarks\n",
+            "a::apple: test\nother: test\n\n2 tests, 0 benchmarks\n",
+            "a::apple: test\nzed: test\n\n1 test, 0 benchmarks\n",
+            "a::apple: test\nzed: benchmark\n\n1 test, 1 benchmark\n",
+            "a::apple: test\nzed: test\n",
+        ] {
+            assert!(invocation.verify_inventory(bad.as_bytes(), &full).is_err());
+        }
+    }
+
+    #[test]
+    fn rust_pretty_run_rejects_payloads_and_requires_both_exact_lists() {
+        let invocation = rust_leaf(&["zed", "a::apple"]);
+        let clean = concat!(
+            "\nrunning 2 tests\ntest a::apple ... ok\ntest zed ... ok\n",
+            "\nsuccesses:\n\nsuccesses:\n    a::apple\n    zed\n",
+            "\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s\n\n"
+        );
+        let results = invocation.verify_passed(clean.as_bytes(), 6).unwrap();
+        assert_eq!(
+            results,
+            ["a::apple", "zed"].map(|name| CaseResult {
+                case: case(Phase::Rust, "cli", name),
+                status: CaseStatus::Passed,
+            })
+        );
+        assert!(invocation.verify_passed(clean.as_bytes(), 1).is_err());
+        assert!(invocation.verify_passed(clean.as_bytes(), 5).is_err());
+        for invalid in [
+            rust_leaf(&[]),
+            rust_leaf(&["zed", "zed"]),
+            rust_leaf(&["--help"]),
+        ] {
+            assert!(invalid.verify_passed(clean.as_bytes(), 6).is_err());
+        }
+        for (original, corrupt) in [
+            ("running 2", "running 0"),
+            ("test zed ... ok", "test zed ... ignored"),
+            ("test zed ... ok", "test zed ... FAILED"),
+            ("test zed ... ok\n", ""),
+            ("test zed", "test a::apple"),
+            ("    zed", "    unknown"),
+            ("    zed", "    a::apple"),
+            ("0 ignored", "1 ignored"),
+            ("0.00s", "0..00s"),
+            ("0.00s", "NaNs"),
+            ("0.00s\n\n", "0.00s\n"),
+            (
+                "successes:\n",
+                "successes:\n\n---- zed stdout ----\nsuccesses:\n    zed\n",
+            ),
+        ] {
+            let bad = clean.replacen(original, corrupt, 1);
+            assert!(
+                invocation.verify_passed(bad.as_bytes(), 6).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(invocation
+            .verify_passed(clean.repeat(2).as_bytes(), 6)
+            .is_err());
+        let single = concat!(
+            "\nrunning 1 test\ntest zed ... ok\n\nsuccesses:\n\nsuccesses:\n    zed\n",
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.34s\n\n"
+        );
+        assert_eq!(
+            rust_leaf(&["zed"])
+                .verify_passed(single.as_bytes(), 1)
+                .unwrap()
+                .len(),
+            1
         );
     }
 

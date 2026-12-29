@@ -256,7 +256,8 @@ fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Resu
     let policy = f.policy(0)?;
     let dir = p.storage.join("reserved-proof");
     DirBuilder::new().mode(0o700).create(&dir)?;
-    let mut reservation = policy.prepare(&p, "reserved-proof", Scratch(dir.clone()), false)?;
+    let mut reservation =
+        policy.prepare(&p, "reserved-proof", Scratch(dir.clone()), false, None)?;
     assert!(reservation.start(&available())?);
     reservation.before_spawn();
     assert!(reservation.settle().is_err());

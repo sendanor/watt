@@ -506,6 +506,24 @@ any public command or grant a remote worker access to local paths.
 
 ## Compiler project adapter
 
+The internal Linux broker accepts a reserved Rust job for one prebuilt,
+operator-reviewed libtest target. Register the source and build manifest as
+a private read-only `compiler.snapshot` under the project root (0400).
+Pin its SHA-256, the sealed target (0500), CLI, adapter version, full case
+inventory and selected profile. The operator must verify the manifest's
+source, toolchain and build inputs before registration. Only self-contained
+quiet tests without child processes qualify. The broker has no public
+compiler profile request. Ordinary source and saved WATT jobs keep their
+existing syntax.
+
+The worker lists the target again under its reservation. An exact pretty
+listing and an exact successful report must agree with the registration,
+including the selected names and filtered count. Inventory and test outputs
+share the job's byte and time limits. They use separate profile filenames.
+Fetch the report through the ordinary authenticated list and get operations.
+It is not a source build product for installation. Keep the host supervisor
+and shared lease in place for containment of the whole process tree.
+
 Build once for the exact source tree, Cargo.lock, toolchain, ABI,
 features, settings and instrumentation. Bind the CLI, executables,
 verified seed and C2/C3 pair, tools and initial disk bytes to a

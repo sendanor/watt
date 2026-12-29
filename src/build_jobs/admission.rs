@@ -287,6 +287,21 @@ fn control(meta: &fs::Metadata) -> Result<()> {
         "invalid admission control file",
     )
 }
+// Pins are checked through a non-I/O descriptor before a regular file can
+// be opened. Keep that descriptor alive across queueing: dev/ino cannot be
+// recycled while this host still owns the original inode.
+pub(super) fn sealed_input(path: &Path, pin: &str, executable: bool) -> Result<File> {
+    let (fd, meta) = checked_pin(path, None)?;
+    check(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o7777 == if executable { 0o500 } else { 0o400 },
+        "expected private, single-link sealed input",
+    )?;
+    Resource::check_mode(&meta, &Mode::Read(pin.to_owned()))?;
+    Ok(fd)
+}
+
 pub fn checked_sealed_artifact(path: &Path, pin: &str) -> Result<()> {
     let (_file, meta) = checked_pin(path, None)?;
     check(

@@ -463,7 +463,7 @@ impl MaintenanceFixture {
     ) -> Result<std::path::PathBuf> {
         let dir = p.storage.join(name);
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut reservation = policy.prepare(p, name, Scratch(dir.clone()), false)?;
+        let mut reservation = policy.prepare(p, name, Scratch(dir.clone()), false, None)?;
         assert!(reservation.start(&self.available())?);
         // Deliberately withhold the no-process/reap proof for the orphan
         // fixture. No actual child is launched by this helper.
@@ -1292,5 +1292,179 @@ fn compiler_feature_admission_is_operator_pinned_and_project_scoped() -> Result<
         .projects
         .values()
         .all(|project| project.jobs.is_empty()));
+    Ok(())
+}
+
+fn rust_worker_policy(
+    fixture: &MaintenanceFixture,
+) -> Result<(
+    crate::build_jobs::reserved::Policy,
+    crate::build_jobs::admission::Available,
+)> {
+    use crate::build_jobs::{
+        admission::{Available, Budget, Pool},
+        reserved::Policy,
+    };
+    use rustix::thread::{sched_getaffinity, CpuSet};
+
+    // The small synthetic fixture pool has fictitious CPU numbers and byte
+    // budgets. Use a separate ledger with an actual inherited CPU for this job.
+    let mask = sched_getaffinity(None)?;
+    let cpu = (0..CpuSet::MAX_CPU)
+        .find(|&n| mask.is_set(n))
+        .context("no CPU")? as u32;
+    let available = Available {
+        cpus: [cpu].into(),
+        memory: 1 << 30,
+        disk: 1 << 29,
+        tasks: 6,
+    };
+    let ledger = fixture.root.0.join("rust-ledger");
+    let pool = Pool::initialize_new(
+        &ledger,
+        Budget {
+            cpus: available.cpus.clone(),
+            memory: available.memory,
+            disk: available.disk,
+            tasks: available.tasks,
+            jobs: 1,
+        },
+    )?;
+    let policy = Policy::new(
+        pool,
+        [cpu].into(),
+        available.memory,
+        available.disk,
+        fixture.profiles.clone(),
+    )?
+    .tasks(6)
+    .enforce()?;
+    Ok((policy, available))
+}
+
+#[test]
+fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> {
+    use crate::build_jobs::compiler_features as feature;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = MaintenanceFixture::new()?;
+    let root = &fixture.root.0;
+    let mut project = fixture.project("rust")?;
+    // Allow the complete unit-test listing plus the two selected results.
+    project.limits.output_bytes = 1 << 20;
+    project.limits.time = Duration::from_secs(30);
+
+    // List the reviewed unit executable independently of the sealed worker copy.
+    let original = std::env::current_exe()?;
+    let listing = std::process::Command::new(&original)
+        .args(["--list", "--format", "pretty"])
+        .env("LLVM_PROFILE_FILE", root.join("inventory-%p.profraw"))
+        .output()?;
+    assert!(listing.status.success() && listing.stderr.is_empty());
+    let inventory: Vec<_> = std::str::from_utf8(&listing.stdout)?
+        .lines()
+        .filter_map(|s| s.strip_suffix(": test").map(str::to_owned))
+        .collect();
+    let names = [
+        "build_jobs::compiler_features::tests::deterministic_selection_and_all_phases",
+        "build_jobs::compiler_features::tests::invalid_registry_and_unsafe_ids_rejected",
+    ];
+    let count = inventory.len();
+    assert!(count > names.len());
+    let executable = root.join("unit");
+    fs::copy(&original, &executable)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(original)?, &mut hash)?;
+    let build: [u8; 32] = hash.finalize().into();
+    let snapshot = project.root.join("compiler.snapshot");
+    let source = Sha256::digest(include_bytes!("../../src/build_jobs/compiler_features.rs"));
+    fs::write(&snapshot, source)?;
+    fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
+    let candidate = feature::Identity {
+        snapshot: Sha256::digest(source).into(),
+        build,
+        toolchain: Sha256::digest(fs::read(&fixture.compiler)?).into(),
+        adapter: feature::rust_adapter_id(),
+    };
+    let profile = feature::ProfileId {
+        name: "rust-only".into(),
+        version: 1,
+    };
+    let registry = feature::Registry::new(
+        "rust".into(),
+        candidate,
+        vec![feature::Profile {
+            id: profile.clone(),
+            cases: names
+                .map(|name| feature::Case {
+                    phase: feature::Phase::Rust,
+                    target: "watt".into(),
+                    name: name.into(),
+                })
+                .into(),
+            artifacts: vec![feature::ArtifactId {
+                phase: feature::Phase::Rust,
+                kind: feature::ArtifactKind::Report,
+                name: "stdout".into(),
+            }],
+        }],
+    )
+    .unwrap();
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(project)?;
+    broker.register_compiler_features(registry)?;
+    broker.register_rust_target(
+        "rust",
+        feature::RustArtifact {
+            target: "watt".into(),
+            sha256: build,
+            inventory,
+        },
+        executable,
+    )?;
+
+    let (policy, available) = rust_worker_policy(&fixture)?;
+    let ledger = root.join("rust-ledger");
+    let reader = broker.authorize("rust", READER)?;
+    let session = broker.authorize(
+        "rust",
+        Grants {
+            test: true,
+            ..READER
+        },
+    )?;
+    let before = fs::read(ledger.join("ledger"))?;
+    assert!(broker
+        .submit_rust_feature(&reader, &profile, &policy)
+        .is_err());
+    assert_eq!(fs::read(ledger.join("ledger"))?, before);
+    assert!(broker.projects["rust"].jobs.is_empty());
+
+    let job = broker.submit_rust_feature(&session, &profile, &policy)?.job;
+    assert!(broker.has_pending(&session)?);
+    broker.advance_pending(&session, &available)?;
+    let project = broker.projects.get_mut("rust").unwrap();
+    let receipt = project.result(&job)?;
+    assert_eq!(receipt.status, Status::Succeeded, "{receipt:?}");
+    assert_eq!(receipt.exit_code, Some(0));
+    assert!(receipt.queued_for.is_some());
+    let stdout = std::str::from_utf8(project.get(&job, "stdout")?)?;
+    let passed: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
+        .collect();
+    assert_eq!(passed, names);
+    assert!(stdout.contains(&format!(
+        "2 passed; 0 failed; 0 ignored; 0 measured; {} filtered out",
+        count - 2
+    )));
+    assert_eq!(
+        fs::read_to_string(ledger.join("ledger"))?.lines().count(),
+        1
+    );
+    assert!(project.reservations.is_empty());
+    assert!(!project.storage.join(&job).exists());
     Ok(())
 }

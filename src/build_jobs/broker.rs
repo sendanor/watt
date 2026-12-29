@@ -2,6 +2,7 @@
 //! The operator, not a wire request, registers native projects and authorizes
 //! authenticated sessions. CLI and MCP adapters must retain the same Broker
 //! instead of recreating a Project for each request.
+use super::compiler_features as feature;
 use super::{directory, Artifact, Identity, Project, Receipt, Recipe, Status};
 mod mounts;
 use anyhow::{ensure, Context, Result};
@@ -170,7 +171,8 @@ struct MaintenanceFault {
 pub struct Broker {
     identity: Arc<()>,
     projects: BTreeMap<String, Project>,
-    compiler_features: BTreeMap<String, super::compiler_features::Registry>,
+    compiler_features: BTreeMap<String, Arc<feature::Registry>>,
+    rust_targets: BTreeMap<String, Arc<feature::RustTarget>>,
     sessions: BTreeMap<u64, Authorization>,
     next: u64,
     max_projects: usize,
@@ -193,6 +195,7 @@ impl Broker {
             identity: Arc::new(()),
             projects: BTreeMap::new(),
             compiler_features: BTreeMap::new(),
+            rust_targets: BTreeMap::new(),
             sessions: BTreeMap::new(),
             next: 1,
             max_projects,
@@ -384,8 +387,61 @@ impl Broker {
             !self.compiler_features.contains_key(&project),
             "compiler profiles already registered"
         );
-        self.compiler_features.insert(project, registry);
+        self.compiler_features.insert(project, Arc::new(registry));
         Ok(())
+    }
+
+    /// Register a single operator-verified libtest executable. The operator
+    /// vouches for a trusted, immutable build and self-contained leaf tests.
+    /// No client may register binaries, choose a path or supply arguments.
+    pub fn register_rust_target(
+        &mut self,
+        project: &str,
+        artifact: feature::RustArtifact,
+        path: std::path::PathBuf,
+    ) -> Result<()> {
+        self.check_mounts(std::iter::empty())?;
+        let owner = self
+            .projects
+            .get(project)
+            .context("compiler project not registered")?;
+        ensure!(
+            !self.rust_targets.contains_key(project),
+            "compiler target already registered"
+        );
+        let registry = self
+            .compiler_features
+            .get(project)
+            .context("missing operator registry")?;
+        let target = feature::RustTarget::register(owner, registry.clone(), artifact, path)?;
+        self.rust_targets
+            .insert(project.to_owned(), Arc::new(target));
+        Ok(())
+    }
+
+    /// Host-only test submission. Reuse the same authenticated queue, resource
+    /// reservation, cancellation and artifact publication as the WATT worker.
+    pub fn submit_rust_feature(
+        &mut self,
+        session: &Session,
+        profile: &feature::ProfileId,
+        policy: &super::reserved::Policy,
+    ) -> Result<Identity> {
+        let auth = self.authorization(session)?;
+        ensure!(auth.grants.test, "recipe denied");
+        let target = self
+            .rust_targets
+            .get(&auth.project)
+            .context("missing operator target")?
+            .clone();
+        self.submit_input(
+            session,
+            Recipe::Test,
+            super::Input::Rust(target, profile),
+            policy,
+            None,
+            |_| Ok(()),
+        )
     }
 
     /// Admission preflight only. The host supplies independently verified
@@ -493,6 +549,25 @@ impl Broker {
         session: &Session,
         recipe: Recipe,
         entry: &Path,
+        policy: &super::reserved::Policy,
+        available: Option<&super::admission::Available>,
+        check: impl FnOnce(&Identity) -> Result<()>,
+    ) -> Result<Identity> {
+        self.submit_input(
+            session,
+            recipe,
+            super::Input::Source(entry),
+            policy,
+            available,
+            check,
+        )
+    }
+
+    fn submit_input(
+        &mut self,
+        session: &Session,
+        recipe: Recipe,
+        entry: super::Input<'_>,
         policy: &super::reserved::Policy,
         available: Option<&super::admission::Available>,
         check: impl FnOnce(&Identity) -> Result<()>,

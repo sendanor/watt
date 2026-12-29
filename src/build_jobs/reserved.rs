@@ -106,6 +106,7 @@ impl Policy {
         name: &str,
         mut scratch: Scratch,
         saved: bool,
+        rust: Option<&super::compiler_features::BoundRust>,
     ) -> Result<Reservation> {
         self.check(project)?;
         let profiles = self.profile_root.join(name);
@@ -119,6 +120,15 @@ impl Policy {
             let pair = project.saved.as_ref().context("missing saved test grant")?;
             sealed.push((&suite, &pair.pins[0]));
             sealed.push((&target, &pair.pins[1]));
+        }
+        if let Some(program) = rust {
+            // Reserve the launcher, two pipe readers, libtest and its single
+            // test thread. Tasks are accounted alongside the WATT workers.
+            ensure!(
+                self.enforce && self.tasks >= 5 && !saved,
+                "insufficient compiler worker reservation"
+            );
+            sealed.extend(program.claims());
         }
         let claim = admission::Claim::isolated(
             self.cpus.clone(),

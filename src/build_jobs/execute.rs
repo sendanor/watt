@@ -540,7 +540,126 @@ pub(super) fn run(
         command.args(["-o", "../result.wasm"]);
     }
 
-    let reserved = profiles.is_some();
+    let (status, stdout, stderr) = run_monitored(
+        command,
+        &limits,
+        resources.as_ref(),
+        profiles.is_some(),
+        child_safe,
+    )?;
+    let wasm = if status == 0 && matches!(recipe, Recipe::Build) {
+        let path = work.join("result.wasm");
+        let file = if let Some(resources) = &resources {
+            let pin = pin_path(&path)?;
+            let info = pin.metadata()?;
+            ensure!(
+                info.is_file() && info.nlink() == 1 && fd_mount_id(&pin)? == resources.work.mount,
+                "unexpected WATT output file type, link or mount"
+            );
+            File::open(descriptor(&pin))
+        } else {
+            File::open(path)
+        }
+        .context("open WATT build output")?;
+        Some(limits.collect(file)?)
+    } else {
+        None
+    };
+    limits.check()?;
+    Ok(Execution {
+        status,
+        stdout,
+        stderr,
+        wasm,
+    })
+}
+
+/// Run the exact operator-pinned libtest object twice under a single
+/// reservation, deadline and aggregate output budget.
+pub(super) fn run_rust(
+    program: &super::compiler_features::BoundRust,
+    private_dir: &Path,
+    identity: &Identity,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    profiles: (&Path, &Resources),
+    child_safe: &mut bool,
+) -> Result<Execution> {
+    let limits = Limits {
+        used: AtomicU64::new(0),
+        limit: identity.limits.output_bytes,
+        deadline,
+        cancelled,
+    };
+    limits.check()?;
+    ensure!(
+        program.path().is_absolute(),
+        "expected an absolute Rust test executable path"
+    );
+    let work = private_dir
+        .canonicalize()
+        .context("resolve private Rust test directory")?;
+    ensure!(
+        work == private_dir,
+        "noncanonical monitored Rust test directory"
+    );
+    let resources = ResourceMonitor {
+        work: WatchedTree::new(&work)?,
+        profiles: WatchedTree::new(profiles.0)?,
+        budget: profiles.1,
+    };
+    let mut execute = |args: &[String], profile: &str| {
+        resources.disk(&limits)?;
+        program.verify_file()?;
+        let mut command = Command::new(program.path());
+        command
+            .current_dir(&work)
+            .env_clear()
+            .env("TMPDIR", &work)
+            .env("LLVM_PROFILE_FILE", profiles.0.join(profile))
+            .stdin(Stdio::null())
+            .args(args);
+        let outcome = run_monitored(command, &limits, Some(&resources), true, child_safe);
+        // Keep the original error (including typed cancellation or an
+        // unconfirmed reap) if execution failed.
+        let verified = program.verify_file();
+        let result = outcome?;
+        verified?;
+        limits.check()?;
+        Ok::<_, anyhow::Error>(result)
+    };
+    let invocation = program.invocation();
+    let inventory = program.inventory();
+    let listing = ["--list", "--format", "pretty"].map(str::to_owned);
+    let (status, listed, stderr) = execute(&listing, "rust-list-%p.profraw")?;
+    ensure!(
+        status == 0 && stderr.is_empty(),
+        "Rust test inventory process failed"
+    );
+    invocation.verify_inventory(&listed, inventory)?;
+    drop(listed);
+    let (status, stdout, stderr) = execute(&invocation.arguments(), "rust-test-%p.profraw")?;
+    if status == 0 {
+        ensure!(stderr.is_empty(), "unexpected Rust test stderr");
+        let results = invocation.verify_passed(&stdout, inventory.len())?;
+        program.verify_result(&results, &stdout)?;
+    }
+    limits.check()?;
+    Ok(Execution {
+        status,
+        stdout,
+        stderr,
+        wasm: None,
+    })
+}
+
+fn run_monitored(
+    mut command: Command,
+    limits: &Limits<'_>,
+    resources: Option<&ResourceMonitor<'_>>,
+    reserved: bool,
+    child_safe: &mut bool,
+) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut reaped = false;
     let done = AtomicBool::new(false);
     let stdout_eof = AtomicBool::new(false);
@@ -575,9 +694,9 @@ pub(super) fn run(
         };
         drop(command); // Release the parent's write ends before waiting for EOF.
 
-        // These two fixed recipes run entirely inside the WATT child.
+        // A trusted leaf runs entirely inside the owned child.
         // On every error, including polling failures, reap it before joining.
-        let watched = limits.monitor(&mut child, resources.as_ref());
+        let watched = limits.monitor(&mut child, resources);
         if watched.is_err() {
             // The child may have exited since the last poll. Always wait,
             // even if the request to terminate it lost that race.
@@ -604,8 +723,7 @@ pub(super) fn run(
     // thread::scope has stopped all output readers, including on an error.
     // A panic or failed wait leaves proof false; no reservation can retire.
     if reaped
-        && (profiles.is_none()
-            || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)))
+        && (!reserved || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)))
     {
         // This is direct-child/pipe evidence, NOT proof against a process
         // escaping and closing its pipes. Production requires the separate
@@ -615,34 +733,10 @@ pub(super) fn run(
     let (status, stdout, stderr) = completed?;
     // Report a failed wait before checking for late cancellation or timeout.
     limits.check()?;
-    if let Some(resources) = &resources {
-        resources.disk(&limits)?;
+    if let Some(resources) = resources {
+        resources.disk(limits)?;
     }
-    let wasm = if status == 0 && matches!(recipe, Recipe::Build) {
-        let path = work.join("result.wasm");
-        let file = if let Some(resources) = &resources {
-            let pin = pin_path(&path)?;
-            let info = pin.metadata()?;
-            ensure!(
-                info.is_file() && info.nlink() == 1 && fd_mount_id(&pin)? == resources.work.mount,
-                "unexpected WATT output file type, link or mount"
-            );
-            File::open(descriptor(&pin))
-        } else {
-            File::open(path)
-        }
-        .context("open WATT build output")?;
-        Some(limits.collect(file)?)
-    } else {
-        None
-    };
-    limits.check()?;
-    Ok(Execution {
-        status,
-        stdout,
-        stderr,
-        wasm,
-    })
+    Ok((status, stdout, stderr))
 }
 
 #[cfg(test)]

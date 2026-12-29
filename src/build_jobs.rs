@@ -461,7 +461,16 @@ enum AdmissionMode<'a> {
     Queue(u64),
 }
 
+enum Input<'a> {
+    Source(&'a Path),
+    Rust(
+        Arc<compiler_features::RustTarget>,
+        &'a compiler_features::ProfileId,
+    ),
+}
+
 struct PendingAdmission {
+    rust: Option<Box<compiler_features::BoundRust>>,
     session: u64,
     id: String,
     snapshot: snapshot::Snapshot,
@@ -656,7 +665,7 @@ impl Project {
         entry: &Path,
         expected: Option<&str>,
     ) -> Result<Identity> {
-        self.submit_inner(recipe, entry, expected, None, |_| Ok(()))
+        self.submit_inner(recipe, Input::Source(entry), expected, None, |_| Ok(()))
     }
 
     /// Coordinated host-only pilot. The caller owns actual CPU/resource
@@ -671,7 +680,7 @@ impl Project {
     ) -> Result<Identity> {
         self.submit_inner(
             recipe,
-            entry,
+            Input::Source(entry),
             None,
             Some((policy, AdmissionMode::Immediate(available))),
             |_| Ok(()),
@@ -745,7 +754,7 @@ impl Project {
     fn submit_inner(
         &mut self,
         recipe: Recipe,
-        entry: &Path,
+        entry: Input<'_>,
         expected: Option<&str>,
         admit: Option<(&reserved::Policy, AdmissionMode<'_>)>,
         check_reply: impl FnOnce(&Identity) -> Result<()>,
@@ -765,14 +774,33 @@ impl Project {
                 .all(|j| j.worker.as_ref().is_none_or(JoinHandle::is_finished)),
             "project worker busy"
         );
-        let saved = entry.as_os_str() == snapshot::SUITE;
+        let saved = matches!(entry, Input::Source(path) if path.as_os_str() == snapshot::SUITE);
         if saved {
             ensure!(
                 recipe == Recipe::Test && admit.is_some() && self.reserved_compiler,
                 "saved tests require a reserved test worker"
             );
         }
-        let (snapshot, local) = self.observe(entry)?;
+        let (snapshot, local) = match &entry {
+            Input::Source(path) => self.observe(path)?,
+            Input::Rust(target, profile) => {
+                ensure!(
+                    recipe == Recipe::Test
+                        && self.reserved_compiler
+                        && matches!(admit, Some((_, AdmissionMode::Queue(_)))),
+                    "compiler tests require queued admission"
+                );
+                let snapshot = target.snapshot(profile)?;
+                let edit = self
+                    .editor
+                    .as_deref()
+                    .map(|editor| editor.lock().map(|revision| *revision))
+                    .transpose()?
+                    .unwrap_or_default();
+                let generation = self.generation_for(&snapshot, edit)?;
+                (snapshot, generation)
+            }
+        };
         ensure!(
             expected.is_none_or(|value| snapshot.digest == value),
             "source differs from authorized snapshot"
@@ -803,6 +831,10 @@ impl Project {
         };
         // The socket must be able to acknowledge this exact identity before
         // allocating worker scratch, reserving resources or launching a job.
+        let rust = match entry {
+            Input::Source(_) => None,
+            Input::Rust(target, profile) => Some(Box::new(target.bind(profile, &identity)?)),
+        };
         check_reply(&identity)?;
         let dir = self.storage.join(&name);
         DirBuilder::new().mode(0o700).create(&dir)?;
@@ -813,6 +845,7 @@ impl Project {
                 &name,
                 scratch.take().context("missing job scratch")?,
                 saved,
+                rust.as_deref(),
             )?;
             self.reservations.insert(name.clone(), reservation);
             let available = match available {
@@ -821,6 +854,7 @@ impl Project {
                     // Acknowledged jobs keep this exact pending ticket across ticks.
                     // Bounded to one unsettled job per project; no worker exists yet.
                     self.pending = Some(PendingAdmission {
+                        rust,
                         session,
                         id: name.clone(),
                         snapshot,
@@ -864,7 +898,7 @@ impl Project {
                 }
             }
         }
-        let job = self.launch(&identity, snapshot, scratch, None)?;
+        let job = self.launch(&identity, snapshot, scratch, None, None)?;
         self.current = Some(local);
         self.jobs.insert(name, job);
         Ok(identity)
@@ -876,6 +910,7 @@ impl Project {
         snapshot: snapshot::Snapshot,
         mut scratch: Option<Scratch>,
         queued_for: Option<Duration>,
+        rust: Option<Box<compiler_features::BoundRust>>,
     ) -> Result<Job> {
         let name = identity.job.clone();
         let dir = self.storage.join(&name);
@@ -931,17 +966,36 @@ impl Project {
                 } else {
                     None
                 };
-                let execution = execute::run(
-                    &compiler,
-                    &dir,
-                    &request,
-                    deadline,
-                    &flag,
-                    profiles
+                let execution = if let Some(program) = rust {
+                    let profiles = profiles
                         .as_deref()
-                        .map(|dir| (dir, placement.as_ref().map(|p| &p.limit))),
-                    &mut child_safe,
-                )?;
+                        .context("missing reserved Rust profile directory")?;
+                    let limits = &placement
+                        .as_ref()
+                        .context("missing compiler worker placement")?
+                        .limit;
+                    execute::run_rust(
+                        &program,
+                        &dir,
+                        &request,
+                        deadline,
+                        &flag,
+                        (profiles, limits),
+                        &mut child_safe,
+                    )?
+                } else {
+                    execute::run(
+                        &compiler,
+                        &dir,
+                        &request,
+                        deadline,
+                        &flag,
+                        profiles
+                            .as_deref()
+                            .map(|dir| (dir, placement.as_ref().map(|p| &p.limit))),
+                        &mut child_safe,
+                    )?
+                };
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 // Never translate a failed run to success via its text. For
                 // exit zero verify the entire stdout of this reaped child
@@ -1093,7 +1147,13 @@ impl Project {
             .receipt
             .identity
             .clone();
-        match self.launch(&identity, pending.snapshot, None, Some(waited)) {
+        match self.launch(
+            &identity,
+            pending.snapshot,
+            None,
+            Some(waited),
+            pending.rust,
+        ) {
             Ok(job) => {
                 self.jobs.insert(id, job);
             }
