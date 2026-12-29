@@ -2,16 +2,32 @@
 //! custom sections. See https://webassembly.github.io/spec/metadata/code/binary.html.
 use super::Indices;
 use anyhow::{ensure, Result};
-use std::collections::BTreeMap;
 use wasm_encoder::{reencode::Reencode, CustomSection, Encode, Function, Instruction, Module};
-use wasmparser::{BinaryReader, FunctionBody, Operator, OperatorsReader};
+use wasmparser::{BinaryReader, OperatorsReader};
 
-pub(crate) const NAME: &str = "metadata.code.branch_hint";
+pub(crate) mod section;
+pub(crate) use section::{Section, NAME};
 
-#[derive(Default)]
-pub(crate) struct Section {
-    start: Option<usize>,
-    rows: BTreeMap<u32, Vec<(u32, u8)>>,
+// Section ranges omit the id and size prefix. The previous section's
+// end includes both, even for padded LEBs and code with multiple bodies.
+// Never re-encode retained bytes or expose an incomplete result.
+pub(crate) fn strip_custom(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut keep = 0;
+    let mut end = 8;
+    section::inspect(bytes, |payload| {
+        if let Some((id, range)) = payload.as_section() {
+            if id == 0 {
+                output.extend_from_slice(&bytes[keep..end]);
+                keep = range.end;
+            }
+            end = range.end;
+        }
+        Ok(())
+    })
+    .map_err(anyhow::Error::from_boxed)?;
+    output.extend_from_slice(&bytes[keep..]);
+    Ok(output)
 }
 
 impl Section {
@@ -21,92 +37,9 @@ impl Section {
         code_started: bool,
         output: &mut Self,
     ) -> Result<()> {
-        self.decode(BinaryReader::new(data, 0), code_started)?;
+        self.decode(BinaryReader::new(data, 0), code_started)
+            .map_err(anyhow::Error::from_boxed)?;
         output.start = self.start;
-        Ok(())
-    }
-
-    // A saved binary supplies absolute positions. Linking instead reports
-    // the original annotation and positions relative to its payload.
-    pub(crate) fn decode(
-        &mut self,
-        mut reader: BinaryReader<'_>,
-        code_started: bool,
-    ) -> Result<()> {
-        let start = reader.original_position();
-        ensure!(
-            !code_started && self.start.is_none(),
-            "expected one branch hint section before code at byte {start}"
-        );
-        // The size in each record is a u32. wasmparser 0.217's typed
-        // reader takes just one byte and rejects legal padded sizes.
-        for _ in 0..reader.read_var_u32()? {
-            let at = reader.original_position();
-            let function = reader.read_var_u32()?;
-            ensure!(
-                self.rows.keys().next_back() < Some(&function),
-                "unordered branch hint function {function} at byte {at}"
-            );
-            let mut sites = Vec::new();
-            for _ in 0..reader.read_var_u32()? {
-                let at = reader.original_position();
-                let offset = reader.read_var_u32()?;
-                ensure!(
-                    sites.last().map(|&(at, _)| at) < Some(offset),
-                    "unordered branch hint offset {offset} in function {function} at byte {at}"
-                );
-                let at = reader.original_position();
-                ensure!(
-                    reader.read_var_u32()? == 1,
-                    "expected one branch hint byte in function {function} offset {offset} at byte {at}"
-                );
-                let at = reader.original_position();
-                let value = reader.read_u8()?;
-                ensure!(
-                    value <= 1,
-                    "invalid branch hint value {value} in function {function} offset {offset} at byte {at}"
-                );
-                sites.push((offset, value));
-            }
-            self.rows.insert(function, sites);
-        }
-        ensure!(
-            reader.eof(),
-            "trailing branch hint bytes at byte {}",
-            reader.original_position()
-        );
-        self.start = Some(start);
-        Ok(())
-    }
-
-    // Check only referenced bodies before the profiling host runs the
-    // original module. A byte that looks like an opcode inside an immediate
-    // is never a valid target. Offsets start at the locals vector.
-    pub(crate) fn check_body(&mut self, function: u32, body: &FunctionBody<'_>) -> Result<()> {
-        let Some(row) = self.rows.remove(&function) else {
-            return Ok(());
-        };
-        let range = body.range();
-        let mut ops = body.get_operators_reader()?;
-        for (offset, _) in row {
-            ensure!(
-                (offset as usize) < range.len(),
-                "branch hint function {function} offset {offset} outside body at byte {}",
-                range.start
-            );
-            let at = range.start + offset as usize;
-            while !ops.eof() && ops.original_position() < at {
-                ops.read()?;
-            }
-            ensure!(
-                !ops.eof() && ops.original_position() == at,
-                "branch hint function {function} offset {offset} at byte {at} is not an instruction boundary"
-            );
-            ensure!(
-                matches!(ops.read()?, Operator::If { .. } | Operator::BrIf { .. }),
-                "branch hint function {function} offset {offset} at byte {at} requires if or br_if"
-            );
-        }
         Ok(())
     }
 
@@ -125,19 +58,8 @@ impl Section {
     }
 
     pub(crate) fn finish(self, code_started: bool) -> Result<()> {
-        let Some(start) = self.start else {
-            return Ok(());
-        };
-        ensure!(
-            code_started,
-            "branch hint section requires code (payload at byte {start})"
-        );
-        if let Some((index, _)) = self.rows.first_key_value() {
-            anyhow::bail!(
-                "branch hint for missing or imported function {index} in section at byte {start}"
-            );
-        }
-        Ok(())
+        self.check_end(code_started)
+            .map_err(anyhow::Error::from_boxed)
     }
 
     pub(crate) fn bytes(&self) -> Vec<u8> {

@@ -219,6 +219,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut verifying = matches!(command.as_str(), "prove" | "verify");
     let mut no_cache = false;
     let mut verify_cache = false;
+    let mut strip_custom = false;
     let mut image = None;
     let mut input = None;
     let mut root = None;
@@ -263,6 +264,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         }
         match arg.as_str() {
             "--require-verified" if command == "build" => proof.require = true,
+            "--strip-custom" if command == "build" => strip_custom = true,
             "--no-cache" if matches!(command.as_str(), "build" | "test") => no_cache = true,
             "--verify-cache" if matches!(command.as_str(), "build" | "test") => verify_cache = true,
             "--claims" if can_verify && proof.claims.is_none() => {
@@ -331,6 +333,10 @@ fn cli(args: Vec<String>) -> Result<u8> {
     ensure!(
         !verifying || !verify_cache,
         "--verify-cache is for ordinary builds"
+    );
+    ensure!(
+        !verifying || !strip_custom,
+        "--strip-custom cannot change the final Wasm covered by a certificate"
     );
     ensure!(
         !verify_cache || image.is_none(),
@@ -454,7 +460,13 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "build" => {
             let output = output.context("build requires -o")?;
             let cache = build_cache::Options::from_host(no_cache, verify_cache)?;
-            write(&output, &compiler::build_artifact(&path, workspace, cache)?)?;
+            // Cache and compare the complete artifact, even for stripped output.
+            let mut bytes = compiler::build_artifact(&path, workspace, cache)?;
+            if strip_custom {
+                compiler::validate_for_build(&bytes)?;
+                bytes = compiler::hints::strip_custom(&bytes)?;
+            }
+            write(&output, &bytes)?;
         }
         "run" => println!(
             "{}",

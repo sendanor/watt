@@ -78,7 +78,7 @@
   (data (i32.const 6870) "Coverage requires a source implementation.\0a\00")
   (global $coverage (mut i32) (i32.const 0))
   ;; Keep NUL-terminated help at 27800 below argv strings at 32768.
-  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  lint [FILE] [--root DIR] [--external FILE] [--style | --simd-hints] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--type NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--unfused] [--json]\0a  patch SOURCE PATCH.json [--write] [--json]\0a  tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]\0a  lsp\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--arg VALUE]... [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
+  (data (i32.const 27800) "WATT shell  /home\0a  [watt] [--compiler FILE.wasm] COMMAND  |  help [COMMAND]  |  --version  |  exit\0a  pwd | ls [DIR] | cd [DIR] | mkdir DIR | rmdir DIR\0a  cat PATH | cp SRC DST\0a  fmt [FILE] [--root DIR] [--check|--write]\0a  doc [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  lint [FILE] [--root DIR] [--external FILE] [--style | --simd-hints] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a  query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--type NAME] [--select EXPR] [--format json|source]\0a  expand [FILE] [--root DIR] [--unfused] [--json]\0a  patch SOURCE PATCH.json [--write] [--json]\0a  tool PROGRAM.wasm SOURCE [--disk DISK] [--write] [--json]\0a  lsp\0a  review [FILE]\0a  index [FILE[@SHA256]...] [--root DIR] [--json]\0a  build SRC [-o] OUT.wasm [--strip-custom] | check SRC\0a  run SRC|MODULE.wasm [--invoke] [EXPORT] [ARGS...]\0a  profile SOURCE [--invoke NAME] [--arg VALUE]... [--iterations N] [--no-sampling] [--json] [--root DIR] [--report FILE.json] [--pprof FILE.pb]\0a  bench SOURCE [--suite FILE] [--iterations N] [--samples N] [--json]\0a  bench HARNESS.wasm --target MODULE | bench SOURCE --emit-wasm -o HARNESS.wasm\0a  bench --recheck REPORT.json --max-ns N | bench SOURCE --baseline REPORT.json\0a  test SRC [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  test --emit-wasm SRC [--suite FILE] -o SUITE.wasm [--report JSON]\0a  test SUITE --target MODULE | test SUITE --impl SOURCE\0a  check SUITE.wasm TARGET.wasm\0a  run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...] | exec COMMAND.wasm ...\0a  library orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export\0a  library install PATH [--disk /home]\0a  repl [[:check] [i32|i64|f32|f64] EXPR]  |  :quit to leave\0a  Host features when available\0a  open FILE | new FILE | mv FROM TO | rm FILE | clear | disk list [/home] [--json] | disk cat FILE | disk snapshot | disk put DEST SOURCE\0a  library\0a  explain [FILE] [--lines N|N-M] [--question TEXT] [--json] [--mcp-port PORT]\0a  generate TASK --output NEW.watt [--use FILE] [--suite FILE]\0a  optimize [FILE] [--use FILE] [--suite FILE] | ask TEXT | models | model [ID]\0aUse single or double quotes for spaces. A failed command discards disk changes.\0a\00")
   (data (i32.const 4520) "watt\00")
   (data (i32.const 6050) "main.watt\00")
   (data (i32.const 6060) "out.wasm\00")
@@ -112,6 +112,7 @@
   (global $compiler (mut i32) (i32.const 4200))
   (global $extra (mut i32) (i32.const 0))
   (global $source-root (mut i32) (i32.const 0))
+  (global $strip-custom (mut i32) (i32.const 0))
   (global $compile-mode (mut i32) (i32.const 0))
   (global $current (mut i32) (i32.const 6050))
   (global $scratch (mut i32) (i32.const 0))
@@ -158,9 +159,16 @@
 
   ;; Bytes 6000..6047 hold twelve child pointers. Keep the shell's argv live
   ;; until the last child returns. A merged test with a report uses all twelve slots.
-  (func $build (param $src i32) (param $out i32)
+  (func $build (param $src i32) (param $out i32) (local $n i32)
     (call $require-operand (local.get $out))
-    (call $compile (i32.const 4240) (local.get $src) (local.get $out)))
+    (local.set $n (call $compile_arguments (i32.const 4240) (local.get $src) (local.get $out)))
+    ;; Only explicit production builds can authorize the host to remove
+    ;; custom sections. The compiler always sees the ordinary build vector.
+    (if (global.get $strip-custom)
+      (then
+        (i32.store offset=6000 (i32.mul (local.get $n) (i32.const 4)) (global.get $strip-custom))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+    (call $invoke (global.get $compile-mode) (local.get $n) (i32.const 6000)))
 
   ;; Abort the command on a failed production or temporary target build.
   (func $compile (param $verb i32) (param $src i32) (param $out i32)
@@ -633,7 +641,7 @@
   (data (i32.const 45056)
     "library\00 orgs | projects [ORG] | list [FILTER] | search TEXT | show PATH | export | install PATH [--disk /home]\0a\0aInstall a file or tree under /home. Existing files are never replaced.\0a\0aExample\0a  watt library install watt/examples/link\0a\00"
     "check\00 [SOURCE] [--root DIR] | SUITE.wasm TARGET.wasm\0a\0aCheck source on a temporary disk or run a suite against a module.\0a\0aExample\0a  watt check main.watt\0a\00"
-    "build\00 [SOURCE] [--root DIR] [-o OUT.wasm]\0a\0aCompile without test cases. The default output is out.wasm.\0a\0aExample\0a  watt build main.watt -o app.wasm\0a\00"
+    "build\00 [SOURCE] [--root DIR] [-o OUT.wasm] [--strip-custom]\0a\0aCompile without test cases. The default output is out.wasm.\0a--strip-custom removes all custom sections, including branch hints, after validation.\0a\0aExample\0a  watt build main.watt -o app.wasm\0a\00"
     "run\00 [SOURCE|MODULE.wasm] [--root DIR] [--invoke] [EXPORT] [ARGS...]\0a  watt run --disk DISK MODULE.wasm [--invoke EXPORT] [ARGS...]\0a  watt run --wasi [--root DIR | --disk DISK] COMMAND.wasm [-- ARGS...]\0a\0aRun a scalar export (default main) or a WASI command. Use --root for a folder or --disk for a disk with the command on it. Source builds are temporary.\0a\0aExample\0a  watt run main.watt --invoke square 9\0a\00"
     "test\00 [SOURCE] [--coverage] [--suite FILE] [OUT.wasm SUITE.wasm [REPORT.json]]\0a  watt test --emit-wasm SOURCE [--suite FILE] -o SUITE.wasm [--report JSON]\0a  watt test SUITE --target MODULE | test SUITE --impl SOURCE\0a  watt test --disk DISK SUITE.wasm --target MODULE.wasm\0a\0aUse --coverage to measure the source implementation. Add --suite to combine inline and external cases. Supply both output paths to keep the compiled modules.\0a\0aExample\0a  watt test main.watt app.wasm tests.wasm report.json\0a\00"
     "doc\00 [FILE] [--root DIR] [--external FILE] [--json | --format markdown|tasks|json] [--strict] [--source-only]\0a\0aRead documentation or list source tasks. Use --format tasks --source-only to skip linking. Use --strict to fail on warnings.\0a\0aExample\0a  watt doc main.watt --format tasks\0a\00"
@@ -906,6 +914,7 @@
 
   (data (i32.const 19450) "disk-run\00")
   (data (i32.const 19460) "disk-test\00")
+  (data (i32.const 19480) "--strip-custom\00")
 
   ;; @returns {i32} Stop at -- so a child argument cannot select WASI.
   (func $uses-wasi (param $count i32) (param $args i32) (result i32)
@@ -1019,9 +1028,9 @@
     (call $require-operand (local.get $path))
     (global.set $source-root (local.get $path)))
 
-  ;; @returns {i32} Operand count after removing the source grant.
+  ;; @returns {i32} Operand count after removing the source grant and build option.
   ;; Compact pointers in place, keeping the string storage alive until launch.
-  (func $source-options (param $count i32) (param $args i32) (param $required i32) (result i32)
+  (func $source-options (param $count i32) (param $args i32) (param $required i32) (param $building i32) (result i32)
     (local $read i32) (local $kept i32) (local $arg i32)
     (local.set $read (local.get $args))
     (loop $more
@@ -1035,10 +1044,23 @@
           (local.set $read (i32.add (local.get $read) (i32.const 4)))
           (local.set $count (i32.sub (local.get $count) (i32.const 1))))
         (else
-          (i32.store (local.get $args) (local.get $arg))
-          (local.set $args (i32.add (local.get $args) (i32.const 4)))
-          (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))
+          (if (i32.and (local.get $building) (call $same (local.get $arg) (i32.const 19480)))
+            (then
+              (if (global.get $strip-custom) (then (call $usage)))
+              (global.set $strip-custom (local.get $arg)))
+            (else
+              (if (i32.and (local.get $building) (call $same (local.get $arg) (i32.const 4250)))
+                (then
+                  (if (i32.eqz (local.get $count)) (then (call $usage)))
+                  (call $require-operand (i32.load (local.get $read)))))
+              (i32.store (local.get $args) (local.get $arg))
+              (local.set $args (i32.add (local.get $args) (i32.const 4)))
+              (local.set $kept (i32.add (local.get $kept) (i32.const 1)))))))
       (br_if $more (local.get $count)))
+    (if (i32.and (i32.ne (global.get $strip-custom) (i32.const 0)) (i32.eqz (local.get $kept)))
+      (then
+        (i32.store (local.get $args) (global.get $current))
+        (return (i32.const 1))))
     (if (i32.and (local.get $required) (i32.eqz (local.get $kept))) (then (call $usage)))
     local.get $kept)
 
@@ -1046,7 +1068,7 @@
   (func $run (param $count i32) (param $args i32)
     (if (call $uses-wasi (local.get $count) (local.get $args))
       (then (call $wasi (local.get $count) (local.get $args)))
-      (else (call $scalar-run (call $source-options (local.get $count) (local.get $args) (i32.const 1)) (local.get $args)))))
+      (else (call $scalar-run (call $source-options (local.get $count) (local.get $args) (i32.const 1) (i32.const 0)) (local.get $args)))))
 
   (data (i32.const 18370) "expand\00")
   (data (i32.const 18380) "staged\00")
@@ -1108,7 +1130,7 @@
   (func $expand_command (param $count i32) (param $args i32)
     (local $file i32) (local $json i32) (local $arg i32) (local $staged i32)
     (if (local.get $count)
-      (then (local.set $count (call $source-options (local.get $count) (local.get $args) (i32.const 0)))))
+      (then (local.set $count (call $source-options (local.get $count) (local.get $args) (i32.const 0) (i32.const 0)))))
     (loop $more
       (if (local.get $count)
         (then
@@ -1910,6 +1932,7 @@
   (func $dispatch (param $argc i32) (param $argv i32)
     (local $command i32) (local $operands i32) (local $src i32)
     (global.set $source-root (i32.const 0))
+    (global.set $strip-custom (i32.const 0))
     (global.set $scratch (i32.const 0))
     (if (i32.eqz (local.get $argc)) (then (return)))
     (if (global.get $session)
@@ -1998,7 +2021,8 @@
         (call $same (local.get $command) (i32.const 4240)))
       (then
         (local.set $argc (i32.add (i32.const 1)
-            (call $source-options (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands) (i32.const 1))))))
+            (call $source-options (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)
+              (i32.const 1) (call $same (local.get $command) (i32.const 4240)))))))
     (local.set $src (i32.load (local.get $operands)))
     (if (call $same (local.get $command) (i32.const 4290))
       (then (call $run (i32.sub (local.get $argc) (i32.const 1)) (local.get $operands)) (return)))

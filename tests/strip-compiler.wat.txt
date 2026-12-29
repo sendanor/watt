@@ -1,0 +1,24 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+;; An external compiler returns a valid core module with a bogus hint.
+;; Offset 2 names the immediate 04 of i32.const, one byte before the if.
+(module
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "out.wasm")
+  (data (i32.const 128)
+    "\00asm\01\00\00\00\01\04\01\60\00\00\03\02\01\00"
+    "\00\20\19metadata.code.branch_hint\01\00\01\02\01\01"
+    "\0a\09\01\07\00\41\04\04\40\0b\0b")
+  (func (export "_start")
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 8)
+          (i32.const 9) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 0))
+      (then unreachable))
+    (i32.store (i32.const 8) (i32.const 128))
+    (i32.store (i32.const 12) (i32.const 63))
+    (if (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16))
+      (then unreachable))
+    (if (call $close (i32.load (i32.const 0))) (then unreachable))))

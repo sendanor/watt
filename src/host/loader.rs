@@ -295,6 +295,7 @@ fn candidate(
     mut args: Vec<String>,
     temporary: bool,
     builtin: bool,
+    strip: bool,
     previous: Option<origin::Product>,
     pending: &mut Option<origin::Product>,
 ) -> Result<u32> {
@@ -392,8 +393,20 @@ fn candidate(
     let product = origin::Product::after(previous, &args, temporary, disk, &outputs);
     for path in binaries {
         let bytes = outputs.get(path)?;
-        super::validate(bytes)?;
-        save_output(disk, path, bytes.to_vec())?;
+        // An unrooted built-in build can produce an exception-handling
+        // module for another runtime. Rooted and candidate compilers
+        // retain their ordinary, narrower output checks.
+        if strip && builtin && scoped.is_none() {
+            crate::compiler::validate_for_build(bytes)?;
+        } else {
+            super::validate(bytes)?;
+        }
+        let output = if strip {
+            crate::compiler::hints::strip_custom(bytes).map_err(Rejection::input)?
+        } else {
+            bytes.to_vec()
+        };
+        save_output(disk, path, output)?;
     }
     if let Some(name) = report {
         save_output(disk, name, outputs.get(name)?.to_vec())?;
@@ -1121,16 +1134,27 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
             result => result,
         };
     }
+    // The final marker belongs to the host. Even an older or explicitly
+    // selected compiler must first supply a complete, validated module.
+    let strip = matches!(mode, 0 | 8)
+        && matches!(args.len(), 6 | 8)
+        && args[1] == "build"
+        && args[3] == "-o"
+        && args[args.len() - 1] == "--strip-custom";
     let builtin = matches!(mode, 0 | 4)
-        && args.len() == 7
+        && (args.len() == 7 || strip)
         && args[0] == "compiler.wasm"
         && (args[1] == "build" || mode == 4 && args[1] == "check");
     if builtin || matches!(mode, 8 | 12) {
+        if strip {
+            args.pop();
+        }
         return candidate(
             mount,
             args,
             mode & 4 != 0,
             builtin,
+            strip,
             previous,
             &mut launches.pending,
         );

@@ -126,7 +126,7 @@ target/debug/watt run --shell --disk my-disk watt.wasm -- cp src/main.watt "back
 | `query [FILE] [--stdin] [--root DIR] [--symbol NAME] [--select EXPR] [--format json\|source]` | Inspect [source fields](source-tools.md#preview-a-precise-change) without running the module. |
 | `doc [FILE] [--root DIR] [--external FILE] [--json\|--format markdown\|tasks\|json] [--strict]` | Check the file on a disposable disk and render [function comments](source-tools.md#read-a-function) or list tasks with source locations. |
 | `lint [FILE] [--root DIR] [--external FILE] [--style] [--json\|--format markdown\|tasks\|json] [--strict]` | Check documentation tags, unused named locals and redundant additions. With `--style`, replace tag checks with checks for missing descriptions and inline tests. |
-| `build SRC [--root DIR] [-o] OUT.wasm` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. |
+| `build SRC [--root DIR] [-o] OUT.wasm [--strip-custom]` | Run `compiler.wasm build SRC -o OUT.wasm`. The default output is `out.wasm`. [Omit all custom sections](../docs/cli.md#omit-custom-sections-from-one-build) only on explicit request. |
 | `test SRC`, `check SRC [--root DIR]` | Build and test or compile a source on a disposable disk snapshot. |
 | `test SRC --coverage` | Measure [executable lines](compatibility.md#line-coverage) in a temporary copy. Works with `--suite` and source targets. |
 | `test SRC --suite CHECKS.watt` | [Combine inline and external tests](compatibility.md#combined-tests) on the current disk. Add `--suite` to the artifact forms below to keep the combined suite. |
@@ -161,6 +161,8 @@ The selector reads the question and saved file through a 64 KiB window. It retai
 The source tool exports the mutable i32 global `watt_lint_diagnostics`. Set it before `_start` to supply the [lint display budget](source-tools.md#limit-lint-output). Older custom binaries retain their own behavior. The shell can combine `--style`, `--strict` and `--json`.
 
 For source builds the shell appends `--root DIR` to the five launch arguments in modes 0, 4, 8 and 12. The host consumes the grant before invoking the compiler. It preserves workspace-relative paths in the filtered source snapshot and publishes only the requested output. Modes 4 and 12 keep it temporary. The grant expires at the end of the command.
+
+For an explicit production build only, modes 0 and 8 may append `--strip-custom` after the optional root grant. The host consumes the marker. It grants the compiler the same source snapshot as a rooted build, checks the complete output including branch hint locations and strips custom sections before publishing the one named module. Older compilers receive their ordinary five arguments. Temporary builds and test extraction never carry this marker.
 
 ## Run a WASI command
 

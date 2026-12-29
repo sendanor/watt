@@ -360,44 +360,13 @@ fn driver_store(engine: &Engine) -> Result<(wasmtime::Store<host::StoreLimits>, 
 // guest for counters. Reject malformed hints here to retain the offending
 // byte and to prevent a target trap from hiding the input error.
 fn preflight(bytes: &[u8]) -> Result<()> {
-    use crate::compiler::hints;
-    use wasmparser::{BinaryReader, Parser, Payload, TypeRef};
-
-    let mut hints = hints::Section::default();
-    let mut code = false;
-    let mut function = 0;
-    for payload in Parser::new(0).parse_all(bytes) {
-        match payload? {
-            Payload::StartSection { .. } => bail!("profile disallows start functions"),
-            Payload::ImportSection(imports) => {
-                for import in imports {
-                    if matches!(import?.ty, TypeRef::Func(_)) {
-                        function += 1;
-                    }
-                }
-            }
-            Payload::CustomSection(section) if section.name() == hints::NAME => {
-                let reader = BinaryReader::new(section.data(), section.data_offset());
-                hints.decode(reader, code).map_err(|error| {
-                    if let Some(reason) = error.downcast_ref::<wasmparser::BinaryReaderError>() {
-                        return anyhow::anyhow!(
-                            "invalid branch hint at byte {}: {}",
-                            reason.offset(),
-                            reason.message()
-                        );
-                    }
-                    error
-                })?;
-            }
-            Payload::CodeSectionStart { .. } => code = true,
-            Payload::CodeSectionEntry(body) => {
-                hints.check_body(function, &body)?;
-                function += 1;
-            }
-            _ => {}
+    crate::compiler::hints::section::inspect(bytes, |payload| {
+        if matches!(payload, wasmparser::Payload::StartSection { .. }) {
+            return Err("profile disallows start functions".into());
         }
-    }
-    hints.finish(code)
+        Ok(())
+    })
+    .map_err(anyhow::Error::from_boxed)
 }
 
 // Run the trusted rewriter in its own store. Only original offsets are

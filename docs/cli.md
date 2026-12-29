@@ -12,6 +12,27 @@ watt disk put --help
 
 Help and version work without a project, credentials or a running server. Use `watt help COMMAND` or `watt COMMAND -h`. The virtual shell accepts `help`. For the MCP server run `node scripts/mcp/server.cjs --help`.
 
+## Omit custom sections from one build
+
+The native CLI, WATTLE and the Studio shell keep custom sections by default.
+To omit them from one production module, add `--strip-custom` to `build`.
+
+```sh
+watt build examples/hello.wat -o hello.wasm --strip-custom
+```
+
+The compiler first builds and checks the full module. The host then omits
+every custom section, including `name`, `metadata.code.branch_hint` and
+opaque user sections. All other section bytes stay intact. A malformed
+branch hint still fails the build and leaves an existing output untouched.
+The option applies only to that output. It does not change tests, coverage
+artifacts or subsequent builds.
+
+The native cache stores complete modules. `--verify-cache` compares the
+complete bytes before filtering. The native CLI rejects `--strip-custom`
+with proof options such as `--require-verified` because certificates bind
+the exact final bytes.
+
 ## Reuse a typed build
 
 Create a private local cache directory outside the source workspace. On

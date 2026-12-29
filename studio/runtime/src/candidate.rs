@@ -3,6 +3,9 @@
 use super::{interpreter, Linker, Module, Store, StoreLimitsBuilder, INPUT, OUTPUT};
 use wasmi::{Caller, Error, StoreLimits};
 
+#[path = "../../../src/compiler/hints/section.rs"]
+pub(super) mod section;
+
 const WASI: &str = "wasi_snapshot_preview1";
 const LIMIT: usize = 1 << 20;
 type Result<T> = std::result::Result<T, Error>;
@@ -463,6 +466,10 @@ pub(super) fn execute(
     }
     // A compiler may produce two Wasm modules and a JSON report. A
     // library install may create one file per virtual disk slot.
+    // Role 10 narrows the ordinary compiler grant to a single build.
+    // It adds metadata validation without changing the compiler's argv.
+    let inspect = role == 10;
+    let role = if inspect { 0 } else { role };
     let isolated = role == 5;
     let mounted = role == 6;
     let report = role == 9;
@@ -515,6 +522,17 @@ pub(super) fn execute(
     }
     for _ in 0..count {
         state.outputs.push((take(&mut frame)?, vec![]));
+    }
+    if inspect {
+        require(
+            argc == 5
+                && count == 1
+                && names == 0
+                && state.stdin.is_empty()
+                && state.args[1] == b"build\0"
+                && state.args[3] == b"-o\0"
+                && state.args[4].strip_suffix(&[0]) == Some(state.outputs[0].0.as_slice()),
+        )?;
     }
     for _ in 0..names {
         state.names.push(take(&mut frame)?);
@@ -632,6 +650,9 @@ pub(super) fn execute(
         for (index, (name, data)) in state.outputs.iter().enumerate() {
             if index == 0 || !name.ends_with(b".json") {
                 Module::new(&engine, &data[..])?;
+                if inspect {
+                    section::inspect(data, |_| Ok(())).map_err(|e| Error::new(e.to_string()))?;
+                }
             }
         }
     }
