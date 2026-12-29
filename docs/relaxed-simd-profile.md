@@ -33,6 +33,19 @@ A pure run invokes a zero-argument i32 export
 (`main` by default) without host imports. There is no fallback, test
 verdict reuse, proof, replay, coverage or benchmark transport.
 
+## WebAssembly GC operator profile (WATT-067)
+
+```sh
+watt-native-profile run FILE.watt --wasm-profile gc
+watt-native-profile run FILE.wasm --wasm-profile gc --invoke main
+```
+
+On Linux with procfs, the [GC operator](gc-native-operator.md) compiles
+`.wat` and `.watt` sources in memory for one run. Start in the workspace
+that contains the entry and every `import-source` dependency. The operator
+can also run a saved binary. Both paths require an import-free module.
+No test, profile or build output is available under this grant.
+
 ## Relaxed SIMD operator profile (WATT-068)
 
 ```sh
