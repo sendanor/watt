@@ -2658,3 +2658,44 @@ fn benchmark_result_budget_counts_all_fixed_rows_before_start() {
     assert_eq!(p.read("kept.json"), saved);
     assert!(run("square.watt", "0", &[], 0).contains("small result=1764"));
 }
+
+#[test]
+fn benchmark_vector_lanes_ignore_only_source_trivia() {
+    let p = Project::new("bench-vector-trivia");
+    let emit = ["bench", "case.watt", "--emit-wasm", "-o", "case.wasm"];
+    let signature = "(param v128) (result v128)";
+    let inline = format!("(module (func (export \"echo\") {signature} (benchmark \"bits\" ");
+    let suite = format!(
+        "(interface $Api (func $echo {signature}))\n\
+         (benchmark-suite $B (target $Api) (benchmark $echo \"bits\" "
+    );
+    for (open, close) in [(inline, ") local.get 0))"), (suite, "))")] {
+        let write = |arg: &str, expected: &str| {
+            p.put("case.watt", &format!(
+                "{open}(args (v128.const i64x2 1{arg}2)) (expect (v128.const i64x2 1{expected}2)){close}"
+            ));
+        };
+        write(" ", " ");
+        p.cli(&emit, 0);
+        let plain = p.read("case.wasm");
+        assert!(plain.starts_with(b"\0asm"));
+        for (arg, expected) in [
+            ("(@note)", "(; lane ;)"),
+            ("(; lane ;)", "(@note (i32.const 99))"),
+        ] {
+            write(arg, expected);
+            p.put("case.wasm", "prior");
+            p.cli(&emit, 0);
+            assert_eq!(p.read("case.wasm"), plain);
+        }
+        for arg in [
+            "(@custom)",
+            r#"(@metadata.code.branch_hint "\01")"#,
+            "(@note) 999 ",
+        ] {
+            write(arg, " ");
+            p.cli(&emit, 2);
+            assert_eq!(p.read("case.wasm"), plain);
+        }
+    }
+}

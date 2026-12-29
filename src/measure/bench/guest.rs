@@ -239,7 +239,10 @@ impl Policy {
 }
 
 fn saved(bytes: &[u8]) -> Result<(Report, Policy)> {
-    let mut report = Report::validated(bytes)?;
+    // Only the saved observations are input. Keep any later driver trap
+    // and its execution context distinct from a rejected report.
+    let mut report =
+        Report::validated(bytes).map_err(|error| host::Rejection(error.to_string()))?;
     let mut policy = Policy::new(&report.workload)?;
     policy
         .evaluate(&mut report)
