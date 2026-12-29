@@ -1,7 +1,7 @@
 //! Host-only reservation lifecycle for the fixed local build/test worker.
-//! No wire request constructs this policy. The current adapter has no OS
-//! affinity/cgroup enforcement; production admission and legacy-lock migration
-//! remain deliberately disabled. This route is for coordinated isolated pilots.
+//! No wire request constructs this policy. The service narrows the launcher
+//! thread's affinity before it starts readers or the CLI. Keep independent
+//! operator containment and the legacy host lock during migration.
 use super::{admission, digest, directory, Project, Scratch};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeSet;
@@ -19,6 +19,7 @@ pub struct Policy {
     cpus: BTreeSet<u32>,
     memory: u64,
     tasks: u64,
+    enforce: bool,
     disk: u64,
     profile_root: PathBuf,
     profile_identity: (u64, u64),
@@ -41,11 +42,29 @@ impl Policy {
             cpus,
             memory,
             tasks: 1,
+            enforce: false,
             disk,
             profile_root,
             profile_identity,
         })
     }
+    pub(super) fn enforce(mut self) -> Result<Self> {
+        ensure!(
+            self.tasks >= 4,
+            "a reserved job requires a launcher, two readers and a child"
+        );
+        let allowed = rustix::thread::sched_getaffinity(None)?;
+        ensure!(
+            self.cpus
+                .iter()
+                .all(|&cpu| (cpu as usize) < rustix::thread::CpuSet::MAX_CPU
+                    && allowed.is_set(cpu as usize)),
+            "worker CPU unavailable to this host"
+        );
+        self.enforce = true;
+        Ok(self)
+    }
+
     pub(super) fn tasks(mut self, count: u64) -> Self {
         self.tasks = count;
         self
@@ -127,11 +146,49 @@ impl Policy {
                 ticket,
             },
             scratch,
+            resources: self.enforce.then(|| Placement {
+                cpus: self.cpus.clone(),
+                limit: super::execute::Resources {
+                    memory: self.memory,
+                    disk: self.disk,
+                    // Account for the launcher and both pipe reader threads.
+                    tasks: self.tasks - 3,
+                },
+            }),
             profiles,
             safe: Arc::new(AtomicBool::new(true)),
             launched: false,
             released: false,
         })
+    }
+}
+
+pub(super) struct Placement {
+    cpus: BTreeSet<u32>,
+    pub(super) limit: super::execute::Resources,
+}
+impl Placement {
+    // Set the affinity of this disposable worker thread only. Linux
+    // inherits its mask on thread creation and across exec. Intersect
+    // with the current grant again in case the service lost CPUs.
+    pub(super) fn bind(&self) -> Result<()> {
+        use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+        let inherited = sched_getaffinity(None)?;
+        let mut mask = CpuSet::new();
+        for &cpu in &self.cpus {
+            let index = cpu as usize;
+            ensure!(
+                index < CpuSet::MAX_CPU && inherited.is_set(index),
+                "worker CPU grant changed"
+            );
+            mask.set(index);
+        }
+        sched_setaffinity(None, &mask)?;
+        ensure!(
+            sched_getaffinity(None)? == mask,
+            "worker CPU affinity differs from reservation"
+        );
+        Ok(())
     }
 }
 
@@ -145,6 +202,7 @@ enum State {
 /// Retained in the Project, not moved into the spawn closure. A lost or
 /// failed worker cannot lose its token or allow cleanup of live private files.
 pub(super) struct Reservation {
+    pub(super) resources: Option<Placement>,
     state: State,
     scratch: Scratch,
     pub(super) profiles: PathBuf,

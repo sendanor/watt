@@ -1,9 +1,10 @@
 //! One local recipe on a sealed input tree. The caller owns the private
 //! directory until both the WATT process and its output readers have stopped.
+use super::admission::{descriptor, fd_mount_id, pin_path};
 use super::{Identity, Recipe};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -67,6 +68,171 @@ impl HostLimits {
     }
 }
 
+/// Operator reservations sampled for a single trusted, non-spawning
+/// process. Polling can miss transient peaks. It is not a cgroup limit.
+pub(super) struct Resources {
+    pub(super) memory: u64,
+    pub(super) disk: u64,
+    pub(super) tasks: u64,
+}
+
+struct WatchedTree<'a> {
+    root: &'a Path,
+    pin: File,
+    mount: u64,
+}
+
+impl<'a> WatchedTree<'a> {
+    fn new(root: &'a Path) -> Result<Self> {
+        let pin = pin_path(root)?;
+        ensure!(
+            pin.metadata()?.is_dir(),
+            "expected a private WATT job directory"
+        );
+        let mount = fd_mount_id(&pin)?;
+        Ok(Self { root, pin, mount })
+    }
+}
+
+struct ResourceMonitor<'a> {
+    work: WatchedTree<'a>,
+    profiles: WatchedTree<'a>,
+    budget: &'a Resources,
+}
+
+fn process_usage(status: &str) -> Result<Option<(u64, u64)>> {
+    let field = |key| status.lines().find_map(|line| line.strip_prefix(key));
+    let state = field("State:")
+        .and_then(|value| value.split_ascii_whitespace().next())
+        .context("missing WATT process state")?;
+    // The kernel can omit VmRSS for a zombie. The next try_wait/wait,
+    // rather than this sample, owns the child's completion proof.
+    if matches!(state, "Z" | "X" | "x") {
+        return Ok(None);
+    }
+    let mut rss = field("VmRSS:")
+        .context("missing WATT process resident memory")?
+        .split_ascii_whitespace();
+    let kib = rss
+        .next()
+        .context("missing WATT process RSS value")?
+        .parse::<u64>()?;
+    ensure!(
+        rss.next() == Some("kB") && rss.next().is_none(),
+        "invalid WATT process RSS unit"
+    );
+    let memory = kib.checked_mul(1024).context("WATT process RSS overflow")?;
+    let tasks = field("Threads:")
+        .context("missing WATT process thread count")?
+        .trim()
+        .parse::<u64>()?;
+    ensure!(tasks > 0, "invalid WATT process thread count");
+    Ok(Some((memory, tasks)))
+}
+
+fn add_blocks(bytes: &mut u64, meta: &Metadata, maximum: u64) -> Result<()> {
+    // Linux st_blocks counts allocated 512-byte blocks, including
+    // allocations made by sparse files and directory metadata.
+    let used = meta
+        .blocks()
+        .checked_mul(512)
+        .context("WATT job disk accounting overflow")?;
+    *bytes = bytes
+        .checked_add(used)
+        .context("WATT job disk accounting overflow")?;
+    ensure!(
+        *bytes <= maximum,
+        "WATT job allocated disk exceeds {maximum} bytes"
+    );
+    Ok(())
+}
+
+fn tree_blocks(
+    tree: &WatchedTree<'_>,
+    used: &mut u64,
+    maximum: u64,
+    limits: &Limits<'_>,
+) -> Result<()> {
+    let top = tree.pin.metadata()?;
+    let mut directories = vec![(tree.root.to_owned(), top.ino())];
+    while let Some((path, inode)) = directories.pop() {
+        limits.check()?;
+        let dir = pin_path(&path)?;
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.is_dir()
+                && meta.dev() == top.dev()
+                && meta.ino() == inode
+                && fd_mount_id(&dir)? == tree.mount,
+            "WATT job directory changed during sampling"
+        );
+        add_blocks(used, &meta, maximum)?;
+        for entry in fs::read_dir(descriptor(&dir))? {
+            limits.check()?;
+            let entry = entry?;
+            // DirEntry::metadata does not follow symlinks. The descriptor
+            // also keeps this enumeration bound to the checked directory.
+            let entry_meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                entry_meta.dev() == top.dev(),
+                "WATT job storage crossed devices"
+            );
+            if entry_meta.is_dir() {
+                directories.push((path.join(entry.file_name()), entry_meta.ino()));
+            } else {
+                ensure!(
+                    entry_meta.is_file() && entry_meta.nlink() == 1,
+                    "unexpected WATT job file type or link"
+                );
+                add_blocks(used, &entry_meta, maximum)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ResourceMonitor<'_> {
+    fn disk(&self, limits: &Limits<'_>) -> Result<()> {
+        let mut used = 0;
+        tree_blocks(&self.work, &mut used, self.budget.disk, limits)?;
+        tree_blocks(&self.profiles, &mut used, self.budget.disk, limits)
+    }
+
+    fn process(&self, child: &mut Child) -> Result<()> {
+        let status = fs::read(format!("/proc/{}/status", child.id()));
+        let usage = status
+            .map_err(anyhow::Error::from)
+            .and_then(|status| process_usage(&String::from_utf8_lossy(&status)));
+        match usage {
+            Ok(Some((memory, tasks))) => {
+                ensure!(
+                    memory <= self.budget.memory,
+                    "WATT job resident memory exceeds {} bytes",
+                    self.budget.memory
+                );
+                ensure!(
+                    tasks <= self.budget.tasks,
+                    "WATT job thread count exceeds {}",
+                    self.budget.tasks
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // A process can exit while procfs is rendering its fields.
+                // Only an actual reap excuses an absent or incomplete sample.
+                if child.try_wait()?.is_none() {
+                    return Err(error).context("sample WATT child resources");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Charge both pipes as they drain, then the artifact against the same
 // allowance. A limit violation never returns a truncated success.
 const PIPE_GRACE: Duration = Duration::from_millis(250);
@@ -90,11 +256,19 @@ impl Limits<'_> {
         Ok(())
     }
 
-    fn monitor(&self, child: &mut Child) -> Result<()> {
+    fn monitor(&self, child: &mut Child, resources: Option<&ResourceMonitor<'_>>) -> Result<()> {
+        let mut next_disk = Instant::now();
         loop {
             self.check()?;
             if child.try_wait()?.is_some() {
                 return Ok(());
+            }
+            if let Some(resources) = resources {
+                resources.process(child)?;
+                if Instant::now() >= next_disk {
+                    resources.disk(self)?;
+                    next_disk = Instant::now() + Duration::from_millis(50);
+                }
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             thread::sleep(Duration::from_millis(10).min(remaining));
@@ -197,7 +371,7 @@ pub(super) fn run(
     identity: &Identity,
     deadline: Instant,
     cancelled: &AtomicBool,
-    profiles: Option<&Path>,
+    profiles: Option<(&Path, Option<&Resources>)>,
     child_safe: &mut bool,
 ) -> Result<Execution> {
     let recipe = identity.recipe;
@@ -215,6 +389,21 @@ pub(super) fn run(
     let work = private_dir
         .canonicalize()
         .context("resolve private WATT job directory")?;
+    let resources = if let Some((profiles, Some(budget))) = profiles {
+        ensure!(
+            work == private_dir,
+            "noncanonical monitored WATT job directory"
+        );
+        let monitor = ResourceMonitor {
+            work: WatchedTree::new(&work)?,
+            profiles: WatchedTree::new(profiles)?,
+            budget,
+        };
+        monitor.disk(&limits)?;
+        Some(monitor)
+    } else {
+        None
+    };
 
     let mut command = Command::new(watt);
     command
@@ -227,7 +416,7 @@ pub(super) fn run(
         .env(
             "LLVM_PROFILE_FILE",
             profiles
-                .map(|root| root.join("worker-%p.profraw"))
+                .map(|(root, _)| root.join("worker-%p.profraw"))
                 .unwrap_or_else(|| "../worker-%p.profraw".into()),
         )
         .stdin(Stdio::null())
@@ -284,7 +473,7 @@ pub(super) fn run(
 
         // These two fixed recipes run entirely inside the WATT child.
         // On every error, including polling failures, reap it before joining.
-        let watched = limits.monitor(&mut child);
+        let watched = limits.monitor(&mut child, resources.as_ref());
         if watched.is_err() {
             // The child may have exited since the last poll. Always wait,
             // even if the request to terminate it lost that race.
@@ -322,8 +511,23 @@ pub(super) fn run(
     let (status, stdout, stderr) = completed?;
     // Report a failed wait before checking for late cancellation or timeout.
     limits.check()?;
+    if let Some(resources) = &resources {
+        resources.disk(&limits)?;
+    }
     let wasm = if status == 0 && matches!(recipe, Recipe::Build) {
-        let file = File::open(work.join("result.wasm")).context("open WATT build output")?;
+        let path = work.join("result.wasm");
+        let file = if let Some(resources) = &resources {
+            let pin = pin_path(&path)?;
+            let info = pin.metadata()?;
+            ensure!(
+                info.is_file() && info.nlink() == 1 && fd_mount_id(&pin)? == resources.work.mount,
+                "unexpected WATT output file type, link or mount"
+            );
+            File::open(descriptor(&pin))
+        } else {
+            File::open(path)
+        }
+        .context("open WATT build output")?;
         Some(limits.collect(file)?)
     } else {
         None
@@ -340,6 +544,93 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn samples_rss_and_threads_without_treating_zombies_as_running() -> Result<()> {
+        assert_eq!(
+            process_usage("State:\tS (sleeping)\nVmRSS:\t21 kB\nThreads:\t3\n")?,
+            Some((21 * 1024, 3))
+        );
+        assert_eq!(process_usage("State:\tZ (zombie)\nThreads:\t1\n")?, None);
+        for invalid in [
+            "Threads:\t1\n",
+            "State: R\nThreads: 1\n",
+            "State: R\nVmRSS: 21 MB\nThreads: 1\n",
+            "State: R\nVmRSS: 18446744073709551615 kB\nThreads: 1\n",
+            "State: R\nVmRSS: 21 kB\nThreads: 0\n",
+        ] {
+            assert!(process_usage(invalid).is_err(), "{invalid:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn charges_allocated_blocks_in_both_private_trees_without_following_links() -> Result<()> {
+        let temp = std::env::temp_dir().canonicalize()?;
+        let path = temp.join(format!(
+            "watt-worker-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let root = super::super::Scratch(path);
+        let work = root.0.join("work");
+        let profiles = root.0.join("profiles");
+        fs::create_dir_all(work.join("input"))?;
+        fs::create_dir(&profiles)?;
+        fs::write(work.join("input/source.watt"), "(module)\n")?;
+        fs::write(work.join("result.wasm"), b"\0asm")?;
+        fs::write(profiles.join("worker.profraw"), [7; 8192])?;
+        let expected = [
+            "work",
+            "work/input",
+            "work/input/source.watt",
+            "work/result.wasm",
+            "profiles",
+            "profiles/worker.profraw",
+        ]
+        .into_iter()
+        .try_fold(0, |sum, path| {
+            Ok::<_, io::Error>(sum + fs::metadata(root.0.join(path))?.blocks() * 512)
+        })?;
+        assert!(expected > 0);
+        let cancelled = AtomicBool::new(false);
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: &cancelled,
+        };
+        let mut budget = Resources {
+            memory: 1,
+            disk: expected,
+            tasks: 1,
+        };
+        let sample = |budget: &Resources| {
+            ResourceMonitor {
+                work: WatchedTree::new(&work).expect("fixture work"),
+                profiles: WatchedTree::new(&profiles).expect("fixture profiles"),
+                budget,
+            }
+            .disk(&limits)
+        };
+        sample(&budget)?;
+        budget.disk -= 1;
+        assert!(sample(&budget)
+            .unwrap_err()
+            .to_string()
+            .contains("allocated disk"));
+        budget.disk = u64::MAX;
+        std::os::unix::fs::symlink(&profiles, work.join("link"))?;
+        assert!(sample(&budget)
+            .unwrap_err()
+            .to_string()
+            .contains("file type or link"));
+        Ok(())
+    }
 
     #[test]
     fn inherited_writer_cannot_turn_a_drain_deadline_into_reap_evidence() -> Result<()> {

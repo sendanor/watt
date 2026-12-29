@@ -15,7 +15,7 @@ can inspect status, cancel a job and retrieve results. When a job has
 produced an artifact, the client explicitly asks to list or get it.
 Builds do not automatically copy files back into the editing workspace.
 
-The following operations share one native implementation.
+The first seven operations use the local broker. Queue position, detailed progress and worker enrollment are planned extensions.
 
 | Operation | Purpose |
 | --- | --- |
@@ -111,8 +111,22 @@ directories. Access to a socket conveys its entire grant set.
 | `limits` | Set positive `files`, `input_bytes`, `output_bytes`, `time_ms` and `jobs`. The latter bounds retained jobs for this session. |
 | `transport` | Set `message_bytes`, `clients` and `timeout_ms` for the private socket. |
 | `admission.ledger`, `admission.epoch` | Supply the existing canonical ledger directory and exact 32-digit hexadecimal epoch. The server never initializes a replacement. |
-| `admission.budget`, `admission.worker` | Set explicit `cpus` arrays of CPU IDs, `memory_bytes` and `disk_bytes` in both. The shared budget also requires `jobs`. |
+| `admission.budget`, `admission.worker` | Set explicit `cpus` arrays of CPU IDs, `memory_bytes` and `disk_bytes` in both. The shared budget also requires `jobs` (ledger capacity, including waiting tickets) and `tasks` (concurrent threads across all workers). |
 | `admission.host` | Set `cgroup_root`, `memory_floor` in bytes, `pid_floor`, `pid_headroom`, `scratch_available_bytes`, `tasks` and `pressure`. The latter has `cpu`, `memory` and `io` ceilings in hundredths of a percent for the 10-second pressure average. |
+
+The version 3 host ledger counts concurrent tasks in addition to memory,
+disk and disjoint CPU sets. The service refuses an earlier ledger. Drain
+the previous host and preserve its ledger before provisioning a fresh
+epoch. For each job, `admission.host.tasks` includes a launcher, two
+pipe readers and at least one child thread. Reserve the service itself
+and other host users separately when setting headroom.
+
+The launcher narrows its own affinity to the granted CPU set and checks
+the result before starting the CLI. Admission uses the smaller of the
+operator allowance and live free space on the scratch filesystem. Worker
+checks sample child RSS, thread count and allocated scratch and profile
+blocks. A sampled excess stops the job. Short peaks between samples
+require independent kernel limits.
 
 The supervisor must verify the full cgroup v2 hierarchy, reserve the
 reported headroom, enforce resource limits and arrange recovery outside
@@ -461,7 +475,7 @@ worktrees and workers on a physical host. Explicit `Pool::initialize_new`
 creates a previously nonexistent directory; reopening never initializes
 missing controls. Tickets bind a kernel-generated persisted epoch and gate
 inode, so a stale ticket cannot address a replacement pool. It binds a durable FIFO ticket to
-explicit CPU IDs, RAM/disk maxima, verified read-only artifact roots with
+explicit CPU IDs, task and RAM/disk maxima, verified read-only artifact roots with
 manifest digests, declared mutable directories, and independent private
 scratch and raw-profile directories. The aggregate budget and live available
 capacity are host inputs, not public job parameters. Resource overlap includes

@@ -198,7 +198,7 @@ impl Admission {
         let worker = cpus(&self.worker.cpus)?;
         ensure!(
             worker.is_subset(&budget.cpus)
-                && self.host.tasks > 0
+                && self.host.tasks >= 4
                 && self.host.tasks <= budget.tasks
                 && self.worker.memory_bytes <= budget.memory
                 && self.worker.disk_bytes <= budget.disk,
@@ -346,14 +346,19 @@ struct Thresholds {
 }
 
 impl Host {
-    fn available(&self, budget: &Budget) -> Result<Available> {
+    fn available(&self, budget: &Budget, scratch: &Path) -> Result<Available> {
+        let volume = rustix::fs::fstatvfs(File::open(descriptor(&pin_path(scratch)?))?)?;
+        let free = volume
+            .f_bavail
+            .checked_mul(volume.f_frsize)
+            .context("scratch free space overflow")?;
         let observation = HostView {
             budget,
             cgroup_root: &self.cgroup_root,
             memory_floor: self.memory_floor,
             pid_floor: self.pid_floor,
             pid_headroom: self.pid_headroom,
-            scratch_available_bytes: self.scratch_available_bytes,
+            scratch_available_bytes: self.scratch_available_bytes.min(free),
         }
         .observe()?;
         let pressure = Pressure {
@@ -509,19 +514,20 @@ pub fn serve(path: &Path) -> Result<()> {
     config.paths(path, &compiler)?;
     let project = config.project(compiler)?;
     let (policy, budget) = config.admission.policy(&config.profiles)?;
+    let policy = policy.enforce()?;
     let mut pipe = supervisor(io::stdin())?;
     ensure!(
         connected(&mut pipe)?,
         "build supervisor disconnected at startup"
     );
     let host = &config.admission.host;
-    host.available(&budget)
+    host.available(&budget, &config.scratch)
         .context("check build host admission")?;
     run(
         &config,
         project,
         &policy,
-        || host.available(&budget),
+        || host.available(&budget, &config.scratch),
         || connected(&mut pipe),
     )
 }

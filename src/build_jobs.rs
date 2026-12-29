@@ -835,19 +835,24 @@ impl Project {
         let deadline = start
             .checked_add(self.limits.time)
             .context("invalid job deadline")?;
-        let (profiles, proof) = if let Some(reservation) = self.reservations.get_mut(&name) {
-            reservation.before_spawn();
-            (
-                Some(reservation.profiles.clone()),
-                Some(reservation.safe.clone()),
-            )
-        } else {
-            (None, None)
-        };
+        let (profiles, proof, placement) =
+            if let Some(reservation) = self.reservations.get_mut(&name) {
+                reservation.before_spawn();
+                (
+                    Some(reservation.profiles.clone()),
+                    Some(reservation.safe.clone()),
+                    reservation.resources.take(),
+                )
+            } else {
+                (None, None, None)
+            };
         let request = identity.clone();
         let worker = thread::Builder::new().spawn(move || {
             let mut child_safe = true;
             let outcome = (|| {
+                if let Some(policy) = &placement {
+                    policy.bind()?;
+                }
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 materialize(&dir, &snapshot)?;
                 let execution = execute::run(
@@ -856,7 +861,9 @@ impl Project {
                     &request,
                     deadline,
                     &flag,
-                    profiles.as_deref(),
+                    profiles
+                        .as_deref()
+                        .map(|dir| (dir, placement.as_ref().map(|p| &p.limit))),
                     &mut child_safe,
                 )?;
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
