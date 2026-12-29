@@ -139,7 +139,7 @@ can amortize compilation differently from one built for a single call.
 
 | Input | Reordered | Bytes | CLI build | Slower builds | V8 call | Wasmtime call |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Xorshift | yes | 744 | +3.10% | 27/40 | +0.06% | +0.31% |
+| Xorshift | yes | 744 | +3.10% | 27/40 | +0.05% | +0.31% |
 | Rotate | yes | 852 | +4.52% | 27/40 | −1.12% | −0.38% |
 | Horner | yes | 780 | +2.42% | 26/40 | −0.04% | +0.08% |
 | BLAKE3 | yes | 9,549 | +7.57% | 39/40 | −7.84% | +0.05% |
