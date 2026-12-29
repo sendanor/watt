@@ -1018,6 +1018,20 @@ fn record_queries_use_the_open_document_and_reject_incomplete_tool_output() {
 }
 
 #[test]
+fn language_server_rejects_an_editor_start_before_replay() {
+    let editor = include_str!("../../../bootstrap/editor.watt");
+    // A no-op start would otherwise produce the same successful transcript.
+    let changed = editor.replacen("(module", "(module (func $init) (start $init)", 1);
+    let forbidden = wat::parse_str(changed).unwrap();
+    let driver = wat::parse_str(editor).unwrap();
+    let wire = frame(&serde_json::json!({"id":1,"method":"shutdown"}))
+        + &frame(&serde_json::json!({"method":"exit"}));
+    assert!(replay_editor(&forbidden, &[], &[], &wire) < 0);
+    OUTPUT.with_borrow(|error| assert!(error.contains("unexpected start function"), "{error}"));
+    assert!(replay_editor(&driver, &[], &[], &wire) > 8);
+}
+
+#[test]
 fn language_server_replays_an_isolated_transcript() {
     let editor = include_str!("../../../bootstrap/editor.watt");
     let driver = wat::parse_str(editor).unwrap();
