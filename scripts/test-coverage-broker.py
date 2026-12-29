@@ -37,10 +37,37 @@ class BrokerEvidence(unittest.TestCase):
         save(root / "approved.json", self.plan)
         pins = broker["validate"](self.plan, "reviewed")
         pins.update(BROKER_PROOF=self.unit["binary"], BROKER_PROOF_SHA256=self.unit["binary_sha256"])
-        save(root / "request.json", dict(coverage=True, cpu=1, floor=12345, pins=pins))
-        save(root / "launch.json", ["run", broker["digest"](root / "request.json")])
+        unit = proof["CGROUP"] / "watt-broker-control.service"
+        floor = self.plan["free_floor_bytes"]
+        free = floor + proof["DISK"]
+        save(root / "request.json", dict(coverage=True, cpu=1, floor=floor, pins=pins, unit=unit.name))
+        save(root / "launch.json", [pins["WATT_SYSTEMD_RUN"], "--unit=" + unit.name, "--controller",
+                                     str(root), broker["digest"](root / "request.json")])
         save(root / "launch-status.json", 0)
-        save(root / "service.json", {})
+        config = proof["configuration"](root, pins, 1, unit, floor)
+        save(root / "plan.json", config)
+        epoch = "ff" * 16
+        config["admission"]["epoch"] = epoch
+        save(root / "service.json", config)
+        save(root / "controller.json", dict(unit=str(unit), invocation="1" * 32,
+             values={"cpu.max": "50000 100000", "memory.max": "1073741824",
+                     "memory.swap.max": "0", "pids.max": "48"}, free=free, cpu=1,
+             identity=[1, 2], namespace=[7, 8], mount=9))
+        budget = f"1\t2\t{epoch}\t7\t8\t9\t1\t1610612736\t67108864\t60\t3"
+        save(root / "ledger-1.tsv", f"watt-admission-v3\t{budget}\t1\n".encode())
+        binding = b"x" * 32
+        products = str(root / "products").encode().hex()
+        final = (f"watt-admission-v4\t{budget}\t4\n"
+                 f"store\t{products}\t3\t4\t{binding.hex()}\t300\n").encode()
+        (root / "ledger").mkdir()
+        save(root / "ledger-4.tsv", final)
+        save(root / "ledger/ledger", final)
+        (root / "journal").mkdir()
+        states = [dict(state="Terminal", status="Cancelled"),
+                  dict(state="WorkerTerminal", status="Succeeded", retained_bytes=100),
+                  dict(state="WorkerTerminal", status="Failed", retained_bytes=200)]
+        journal = json.dumps(dict(binding=list(binding), records=[dict(state=s) for s in states])).encode()
+        save(root / "journal/journal", b"WATT build journal v2\n" + hashlib.sha256(journal).digest() + journal)
         module = b"module"
         (root / "reference").mkdir()
         save(root / "reference/reference.wasm", module)
@@ -66,9 +93,10 @@ class BrokerEvidence(unittest.TestCase):
                 out += data
             out += "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n" * count
             save(root / (label + ".stdout"), out.encode())
-        save(root / "verified.json", dict(output_sha256=broker["digest"](root / "restart.stdout")))
-        save(root / "controller.json", dict(unit=str(root), invocation="1" * 32))
-        request = proof["gate_request"](root, "1" * 32, 44, root, root, pins["WATT_BUILD_CLI_SHA256"])
+        save(root / "verified.json", dict(event="verified", free=free, module=sha(module),
+             output_sha256=broker["digest"](root / "restart.stdout")))
+        with patch.dict(proof["gate_request"].__globals__, identity=lambda _: [1, 2], mount=lambda _: 9):
+            request = proof["gate_request"](unit, "1" * 32, 44, root, root, pins["WATT_BUILD_CLI_SHA256"])
         save(root / "gate-request.bin", request)
         streams = [b"", proof["DIAGNOSTIC"], module]
         header = dict(request=list(hashlib.sha256(b"watt-gated-build-v1\0" + request).digest()),
@@ -85,6 +113,34 @@ class BrokerEvidence(unittest.TestCase):
 
     def verify(self):
         return broker["verify"](self.root, self.unit, "reviewed")
+
+    def test_wrong_event_module_headroom_or_output(self):
+        path = self.root / "verified.json"
+        receipt = json.loads(path.read_bytes())
+        self.verify()
+        for key, value in (("event", "failed"), ("module", "0" * 64), ("output_sha256", "0" * 64),
+                           ("free", receipt["free"] - 1), ("free", float(receipt["free"]))):
+            path.write_text(json.dumps(receipt | {key: value}))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "broker final"):
+                self.verify()
+        for key in receipt:
+            path.write_text(json.dumps({k: v for k, v in receipt.items() if k != key}))
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "broker final"):
+                self.verify()
+
+    def test_missing_or_changed_controller_ledger_and_journal(self):
+        for name, old, bad in [("ledger-1.tsv", b"v3", b"v4"), ("ledger-4.tsv", b"300", b"301"),
+                               ("ledger/ledger", b"v4", b"v3"), ("controller.json", b"50000", b"50001"),
+                               ("journal/journal", b"Succeeded", b"Cancelled")]:
+            path = self.root / name
+            data = path.read_bytes()
+            path.unlink()
+            with self.subTest(missing=name), self.assertRaises(FileNotFoundError):
+                self.verify()
+            path.write_bytes(data.replace(old, bad))
+            with self.subTest(changed=name), self.assertRaises(ValueError):
+                self.verify()
+            path.write_bytes(data)
 
     def test_strict_operator_policy(self):
         for changed in (dict(tree="other"), dict(trust="implicit"), dict(storage="auto"),
@@ -140,7 +196,8 @@ class BrokerEvidence(unittest.TestCase):
             changed = output.replace(original, bad, 1)
             self.assertNotEqual(changed, output)
             path.write_bytes(changed)
-            (self.root / "verified.json").write_text(json.dumps(dict(output_sha256=sha(changed))))
+            receipt = self.root / "verified.json"
+            receipt.write_text(json.dumps(dict(json.loads(receipt.read_bytes()), output_sha256=sha(changed))))
             with self.assertRaises(ValueError):
                 self.verify()
 
