@@ -7,8 +7,10 @@ use wast::lexer::{Lexer, Token, TokenKind};
 
 pub mod contract;
 pub mod coverage;
+pub(crate) mod custom;
 pub mod effects;
 pub mod expand;
+mod hints;
 mod positions;
 pub(crate) use positions::Positions;
 pub mod spec;
@@ -45,6 +47,8 @@ pub struct TypeImport {
 }
 
 pub struct Source {
+    pub(crate) customs: Vec<custom::Declaration>,
+    pub hint_site: Option<usize>,
     pub benchmarks: Vec<(u32, Span, crate::measure::Case)>,
     pub rules: BTreeMap<u32, contract::Rule>,
     pub type_imports: Vec<TypeImport>,
@@ -230,7 +234,7 @@ impl<'a> Form<'a> {
                 }
             },
             TokenKind::RParen => bail!("unexpected closing parenthesis at byte {start}"),
-            TokenKind::Annotation => bail!("unsupported annotation at byte {start}"),
+            TokenKind::Annotation => hints::annotation(first, source, depth)?,
             _ => first.src(source),
         };
         Ok(Self {
@@ -409,10 +413,14 @@ fn render_wast_error(error: wast::Error, source: &str, restore_text: bool) -> wa
 // Keep every token in source order. The compiler and source tools share
 // the same form parser. Tools can also inspect the gaps between forms.
 fn lex(source: &str) -> Result<Vec<Token>> {
-    Ok(Lexer::new(source)
+    let mut tokens = Lexer::new(source)
         .iter(0)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| render_wast_error(error, source, false))?)
+        .map_err(|error| render_wast_error(error, source, false))?;
+    if source.contains("(@") {
+        hints::trivia(source, &mut tokens)?;
+    }
+    Ok(tokens)
 }
 
 // Compare the binding without losing the source spelling used for field IDs
@@ -751,14 +759,15 @@ pub(crate) fn parse_with_location(
     input: Input<'_>,
     origin: Option<(&str, &expand::Expansion)>,
 ) -> Result<Source> {
-    input.with_module(|root| parse_module(input.text, root, origin))
+    input.with_module(|root| parse_module(input, root, origin))
 }
 
 fn parse_module(
-    source: &str,
+    input: Input<'_>,
     module: &Form<'_>,
     origin: Option<(&str, &expand::Expansion)>,
 ) -> Result<Source> {
+    let source = input.text;
     let display = |span: &Span| display_span(span, origin);
     if module.children.iter().any(|field| {
         field.semantic_declaration()
@@ -772,6 +781,18 @@ fn parse_module(
         return Err(anyhow::anyhow!(Typed));
     }
     let mut wat = source.as_bytes().to_vec();
+    // Exclude the same trivia from wast's private input. In particular,
+    // wast has its own registered annotations that can emit debug sections.
+    // Keep byte positions and physical line endings for source diagnostics.
+    let mut ignored = false;
+    if source.contains("(@") {
+        for token in input.tokens()?.iter() {
+            if token.kind == TokenKind::Whitespace && token.src(source).starts_with("(@") {
+                blank(&mut wat[token.offset..token.offset + token.len as usize]);
+                ignored = true;
+            }
+        }
+    }
     let assertion_sites = if source.contains("assert") {
         check_assertions(module, &mut wat)?
     } else {
@@ -863,6 +884,9 @@ fn parse_module(
             _ => {}
         }
     }
+    let mut hints =
+        hints::Annotations::collect(module, &mut wat, origin.map(|(_, expansion)| expansion))?;
+    let mut customs = std::mem::take(&mut hints.customs);
     let mut normalized = false;
     for field in &module.children {
         if field.head() == "func"
@@ -889,8 +913,33 @@ fn parse_module(
     if !assertion_sites.is_empty() {
         check_assertion_sites(&wat, &assertion_sites).map_err(|error| wat_error(error, true))?;
     }
-    let wasm = encode(&wat).map_err(|error| wat_error(error, normalized || !imports.is_empty()))?;
+    let mut hint_site = hints.site();
+    let wasm = encode(&wat, hints).map_err(|error| {
+        wat_error(
+            error,
+            normalized
+                || ignored
+                || !imports.is_empty()
+                || hint_site.is_some()
+                || !customs.is_empty(),
+        )
+    })?;
+    let wasm = if let Some(binary) = module.children.iter().find(|f| f.text == "binary") {
+        ensure!(
+            customs.is_empty(),
+            "a binary module cannot declare text custom sections"
+        );
+        customs = custom::binary(&wasm, binary.start)?;
+        if custom::declares_hints(&customs) {
+            hint_site = Some(binary.start);
+        }
+        wasm
+    } else {
+        custom::insert(wasm, &mut customs, None)?
+    };
     Ok(Source {
+        customs,
+        hint_site,
         benchmarks,
         rules,
         wat,
@@ -902,9 +951,11 @@ fn parse_module(
 }
 
 // TODO WATT-069 Parse standard annotations and enforce the approved custom section retention rules.
-fn encode(text: &str) -> std::result::Result<Vec<u8>, wast::Error> {
-    let buf = wast::parser::ParseBuffer::new(text)?;
+fn encode(text: &str, hints: hints::Annotations) -> std::result::Result<Vec<u8>, wast::Error> {
+    let mut buf = wast::parser::ParseBuffer::new(text)?;
+    buf.track_instr_spans(hints.has_targets());
     let mut module = wast::parser::parse::<wast::Wat>(&buf)?;
+    hints.attach(&mut module)?;
     module.encode()
 }
 

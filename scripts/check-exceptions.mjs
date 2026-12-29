@@ -8,6 +8,7 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { defaultHostEnv } from "./default-host-env.mjs"
+import { inspectHints, sections } from "../tests/branch-hint-offsets.mjs"
 
 const local = readFileSync(new URL("../tests/exceptions.wat.txt", import.meta.url), "utf8")
 const imported = `(module ;; λ🌊
@@ -129,10 +130,45 @@ function checkUnsupported(cli, file) {
   assert.doesNotMatch(stderr, /trap|backtrace|invalid WebAssembly|not enabled/i)
 }
 
+// A raw hint uses the unlinked body's own offset. The guests reserve five
+// bytes for the handler count, while C0 writes the shortest encoding.
+function checkMetadata(build, offset) {
+  const text = readFileSync(new URL("../tests/exceptions-metadata.wat.txt", import.meta.url), "utf8")
+  const hint = "metadata.code.branch_hint"
+  const args = ["build", "metadata.wat", "-o", "metadata.wasm"]
+  const output = join(dir, "metadata.wasm")
+  function compile(source) {
+    writeFileSync(join(dir, "metadata.wat"), source)
+    build(args, 0)
+    run("wasm-validate", ["--enable-exceptions", "metadata.wasm"])
+    const bytes = readFileSync(output)
+    assert.equal(new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.caught(), 42)
+    return bytes
+  }
+  const annotated = compile(text)
+  const { rows, stripped } = inspectHints(annotated, dir)
+  assert.deepEqual(rows, [[0, offset, "if", 1]])
+  const describe = ({ id, name, payload }) => id || [name, payload.toString("hex")]
+  const layout = [1, 3, 5, ["m", "4d"], ["t", "41"], ["t", "42"], 13, ["t", "ff"], ["g", "47"], 6, 7, 10]
+  assert.deepEqual([...sections(stripped)].map(describe), layout)
+  const payload = Buffer.from([1, 0, 1, offset, 1, 1]).toString("hex")
+  const raw = payload.replace(/../g, "\\$&")
+  const explicit = compile(text.replace(/\(@metadata\.code\.branch_hint .*?\)/, "")
+    .replace("(memory 1)", `(@custom "${hint}" (after tag) "${raw}") (memory 1)`))
+  const expected = layout.toSpliced(8, 0, [hint, payload])
+  assert.deepEqual([...sections(explicit)].map(describe), expected)
+  assert.deepEqual(inspectHints(explicit, dir), { rows, stripped })
+
+  writeFileSync(join(dir, "metadata.wat"), '(module (import "x" "e" (tag)) (@custom "x" (before tag)))')
+  assert.match(build(args, 2), /missing (?:tag section for custom section|custom section anchor)/)
+  assert.deepEqual(readFileSync(output), explicit)
+}
+
 // Target contract for C0 after reference types. Build and validate standard
 // binaries independently of execution. A rejected launch must name the missing
 // runtime capability before resolving imports, running start or invoking code.
 function checkNativeCompile(cli) {
+  checkMetadata((args, status) => run(cli, args, status).stderr, 11)
   const modules = {}
   const output = join(dir, "saved.wasm")
   for (const name of Object.keys(valid)) {
@@ -188,6 +224,7 @@ async function checkGuests(cli, files) {
   for (const file of files) {
     const bytes = readFileSync(file)
     const compiler = new WebAssembly.Module(bytes)
+    checkMetadata((args, status) => guest(WASI, compiler, args, status), 15)
     const build = name => ["build", name + ".wat", "-o", "saved.wasm"]
     const modules = {}
     for (const name of [...Object.keys(valid), "indices", "scalar"]) {

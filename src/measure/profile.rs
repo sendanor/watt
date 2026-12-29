@@ -352,6 +352,50 @@ fn driver_store(engine: &Engine) -> Result<(wasmtime::Store<host::StoreLimits>, 
     host::store_with_fuel(engine, "WATT_PROFILE_DRIVER_FUEL", 100_000_000)
 }
 
+// Both disk and native profiles run the original binary before asking the
+// guest for counters. Reject malformed hints here to retain the offending
+// byte and to prevent a target trap from hiding the input error.
+fn preflight(bytes: &[u8]) -> Result<()> {
+    use crate::compiler::hints;
+    use wasmparser::{BinaryReader, Parser, Payload, TypeRef};
+
+    let mut hints = hints::Section::default();
+    let mut code = false;
+    let mut function = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::StartSection { .. } => bail!("profile disallows start functions"),
+            Payload::ImportSection(imports) => {
+                for import in imports {
+                    if matches!(import?.ty, TypeRef::Func(_)) {
+                        function += 1;
+                    }
+                }
+            }
+            Payload::CustomSection(section) if section.name() == hints::NAME => {
+                let reader = BinaryReader::new(section.data(), section.data_offset());
+                hints.decode(reader, code).map_err(|error| {
+                    if let Some(reason) = error.downcast_ref::<wasmparser::BinaryReaderError>() {
+                        return anyhow::anyhow!(
+                            "invalid branch hint at byte {}: {}",
+                            reason.offset(),
+                            reason.message()
+                        );
+                    }
+                    error
+                })?;
+            }
+            Payload::CodeSectionStart { .. } => code = true,
+            Payload::CodeSectionEntry(body) => {
+                hints.check_body(function, &body)?;
+                function += 1;
+            }
+            _ => {}
+        }
+    }
+    hints.finish(code)
+}
+
 // Run the trusted rewriter in its own store. Only original offsets are
 // available for a binary, so never synthesize source positions.
 pub(crate) fn profile_guest(
@@ -406,12 +450,8 @@ pub(crate) fn profile_guest(
     // Prebuilt profiles bypass the normal module cache. Apply the same
     // execution profile before any target can be instantiated.
     compiler::validate(bytes)?;
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        ensure!(
-            !matches!(payload?, wasmparser::Payload::StartSection { .. }),
-            host::Rejection("profile disallows start functions".into())
-        );
-    }
+    preflight(bytes)
+        .map_err(|error| host::Rejection(single_line(&error.to_string()).into_owned()))?;
     let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
     let (mut store, fuel) = driver_store(&engine)?;
     let meter = module.instantiate(&mut store)?;
@@ -634,6 +674,43 @@ fn encode_counters(
         .context("encode WATT counter profile")
         .map_err(fuel.on_error())?;
     Ok(memory.data(&store)[2097152..2097152 + size as usize].to_vec())
+}
+
+#[test]
+fn profile_checks_affected_bodies_and_section_boundaries() -> Result<()> {
+    let target = r#"(module
+        (import "source" "f" (func))
+        (@custom "metadata.code.branch_hint" (before code) "HINTS")
+        (func i32.const 1 if end))"#;
+    // The host rejects unresolved imports later. Metadata uses the index
+    // space of the original binary, including imports and empty rows.
+    let check = |data: &str| preflight(&wat::parse_str(target.replace("HINTS", data))?);
+    check(r"\01\01\01\03\01\00")?;
+    check(r"\01\01\00")?;
+    for (data, reason) in [
+        (r"\01\00\00", "missing or imported function 0"),
+        (r"\01\02\00", "missing or imported function 2"),
+        (r"\01\01\01\01\01\01", "requires if or br_if"),
+        (r"\01\01\01\ff\ff\ff\ff\0f\01\00", "outside body"),
+        (r"\01\01\01\03\01", "invalid branch hint at byte"),
+        (
+            r"\01\01\01\03\80\80\80\80\10\00",
+            "invalid branch hint at byte",
+        ),
+        (r"\00\00", "trailing branch hint bytes"),
+    ] {
+        let error = check(data).unwrap_err().to_string();
+        assert!(error.contains(reason) && error.contains("byte "), "{error}");
+    }
+    let late = target
+        .replace("HINTS", r"\00")
+        .replace("before code", "after code");
+    let error = preflight(&wat::parse_str(late)?).unwrap_err().to_string();
+    assert!(
+        error.contains("expected one branch hint section before code"),
+        "{error}"
+    );
+    Ok(())
 }
 
 #[test]

@@ -9,6 +9,7 @@ mod editor;
 mod explain;
 mod git;
 mod index;
+mod origin;
 
 const ABI: &str = "watt_host_v1";
 
@@ -92,6 +93,22 @@ fn resolve(disk: &Disk, cwd: &str, path: &str) -> Result<String> {
     }
     ensure!(base.is_empty() || disk.accepts(&base), "invalid disk path");
     Ok(base)
+}
+
+// The native linter validates and renders the real file. The shared
+// detector receives only the checked bytes, with no workspace access.
+pub(crate) fn simd_hint_record(text: &str) -> Result<Vec<u8>> {
+    let mut disk = Disk::new(std::path::Path::new(""))?;
+    disk.insert("input.watt", text.as_bytes().to_vec())?;
+    let (status, record) = source_record(
+        Workspace::Scoped(disk, super::bundled_source(), None),
+        &["simd-hints".into(), "input.watt".into()],
+    )?;
+    ensure!(
+        status == 0,
+        "source tool failed to analyze SIMD opportunities"
+    );
+    Ok(record)
 }
 
 // A record is uncommitted output from a disposable source tool.
@@ -278,6 +295,8 @@ fn candidate(
     mut args: Vec<String>,
     temporary: bool,
     builtin: bool,
+    previous: Option<origin::Product>,
+    pending: &mut Option<origin::Product>,
 ) -> Result<u32> {
     let scoped = if let [_, verb, file, _, _, flag, root] = args.as_slice() {
         ensure!(
@@ -370,6 +389,7 @@ fn candidate(
         &mut mount.disk
     };
     let outputs = compile_under(disk, &args, scoped.as_deref().unwrap_or(""))?;
+    let product = origin::Product::after(previous, &args, temporary, disk, &outputs);
     for path in binaries {
         let bytes = outputs.get(path)?;
         super::validate(bytes)?;
@@ -378,6 +398,7 @@ fn candidate(
     if let Some(name) = report {
         save_output(disk, name, outputs.get(name)?.to_vec())?;
     }
+    *pending = product;
     Ok(0)
 }
 
@@ -418,6 +439,7 @@ const SHELL_LAUNCH_SETTING: &str = "WATT_SHELL_LAUNCHES";
 pub(super) struct LaunchBudget {
     used: u32,
     limit: u32,
+    pending: Option<origin::Product>,
 }
 
 impl LaunchBudget {
@@ -426,7 +448,11 @@ impl LaunchBudget {
             u32::try_from(super::allowance(SHELL_LAUNCH_SETTING, 32)?).with_context(|| {
                 format!("{SHELL_LAUNCH_SETTING} exceeds the unsigned 32-bit launch count")
             })?;
-        Ok(Self { used: 0, limit })
+        Ok(Self {
+            used: 0,
+            limit,
+            pending: None,
+        })
     }
 
     fn charge(&mut self) -> Result<()> {
@@ -964,15 +990,19 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
     let mut args = arguments(memory.data(&caller), argc, argv)?;
     let state = caller.data_mut();
     let mount = state.mount.as_mut().context("missing disk")?;
-    state
+    let launches = state
         .launches
         .as_mut()
-        .context("missing shell launch budget")?
-        .charge()?;
+        .context("missing shell launch budget")?;
+    launches.charge()?;
+    // Consume on every launch, including unrelated or rejected requests.
+    // Only successful compiler steps may pass evidence to the next call.
+    let mut previous = launches.pending.take();
     // A standalone source suite may be the first temporary command.
     // Always use the current disk, even after another command's check.
     let mode = if matches!(mode, 20 | 28) {
         mount.scratch = Some(mount.disk.clone());
+        previous = previous.and_then(origin::Product::into_scratch);
         mode & !16
     } else {
         mode
@@ -1096,7 +1126,14 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         && args[0] == "compiler.wasm"
         && (args[1] == "build" || mode == 4 && args[1] == "check");
     if builtin || matches!(mode, 8 | 12) {
-        return candidate(mount, args, mode & 4 != 0, builtin);
+        return candidate(
+            mount,
+            args,
+            mode & 4 != 0,
+            builtin,
+            previous,
+            &mut launches.pending,
+        );
     }
     if mode == 3 {
         if args[0] == "git" {
@@ -1296,6 +1333,8 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
                         disk.insert(target, bytes.to_vec())?;
                     }
                 } else {
+                    launches.pending =
+                        origin::Product::after(previous, &args, temporary, disk, &staged);
                     *disk = staged;
                 }
             }
@@ -1307,28 +1346,32 @@ fn launch(mut caller: Caller<'_, Command>, mode: u32, argc: u32, argv: u32) -> R
         }
         (2, [target, request @ ..]) => {
             let suite = disk.get(path)?;
-            let target = disk.get(crate::module_name(target.as_ref())?)?;
-            let minimum = super::metadata(target)?.minimum;
+            let implementation = crate::module_name(target.as_ref())?;
+            let target = disk.get(implementation)?;
             let snapshot;
-            let copy = match request {
-                [] => None,
-                [copy] if temporary => Some(disk.get(crate::module_name(copy.as_ref())?)?),
+            // A cover request alone proves nothing about the implementation.
+            let minimum =
+                || origin::minimum(previous, disk, temporary, path, implementation, request);
+            let (minimum, copy) = match request {
+                [] => return Ok(u32::from(!super::test(suite, target)?)),
+                [copy] if temporary => (minimum()?, disk.get(crate::module_name(copy.as_ref())?)?),
                 [compiler, verb, _, option, out]
                     if verb == "cover" && option == "-o" && compiler != out =>
                 {
+                    let minimum = minimum()?;
                     if minimum.is_none() && super::metadata(suite)?.minimum.is_none() {
-                        return Ok(u32::from(!super::test(suite, target)?));
+                        return Ok(u32::from(
+                            !super::measure(suite, target, None, None, &[])?.passed,
+                        ));
                     }
                     crate::module_name(compiler.as_ref())?;
                     snapshot = compile_private(disk, request)?;
-                    Some(snapshot.get(crate::module_name(out.as_ref())?)?)
+                    (minimum, snapshot.get(crate::module_name(out.as_ref())?)?)
                 }
                 _ => bail!("invalid loader request"),
             };
-            let probes = copy
-                .map(|bytes| crate::source::coverage::Instrumented::guest(target, bytes))
-                .transpose()?;
-            let run = super::measure(suite, target, probes.as_ref(), minimum, &[])?;
+            let probes = crate::source::coverage::Instrumented::guest(target, copy)?;
+            let run = super::measure(suite, target, Some(&probes), minimum, &[])?;
             Ok(u32::from(!run.passed))
         }
         _ => bail!("invalid loader request"),

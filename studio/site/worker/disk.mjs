@@ -1,6 +1,6 @@
 import { digest } from "./access.mjs";
 import { compile, executeWasi, invoke } from "./wasm.mjs";
-import { build, buildTools, cover } from "./toolset.mjs";
+import { buildWithOrigin, buildTools, cover } from "./toolset.mjs";
 import { parent, resolvePath } from "./paths.mjs";
 
 const initial = {
@@ -558,7 +558,7 @@ export async function operate(env, owner, name, args, modules) {
     const external = name === "test" && args.suite !== undefined ? pathOf(args.suite) : undefined;
     if (!program) await loadTools(disk, ["compiler"]);
     const inputs = await projectSources(disk, modules, [path, external].filter(Boolean));
-    const { binary, suite } = build(modules, disk.toolset, inputs, path, name === "test", override, external);
+    const { binary, suite, origin } = buildWithOrigin(modules, disk.toolset, inputs, path, name === "test", override, external);
     if (name === "check") return { output: "OK · " + binary.length + " bytes", passed: true };
     if (name === "build")
       return {
@@ -568,7 +568,7 @@ export async function operate(env, owner, name, args, modules) {
         wasm: btoa(Array.from(binary, (v) => String.fromCharCode(v)).join("")),
       };
     const measure = () => cover(modules, disk.toolset, inputs, path, override);
-    const output = invoke(modules.runtime, binary, suite, command, args.coverage ? measure() : undefined, measure);
+    const output = invoke(modules.runtime, binary, suite, command, args.coverage ? measure() : undefined, measure, origin);
     return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
   } catch (e) {
     const message = e.message.startsWith("compiler:") ? e.message.slice(0, 600) : "Wasm execution failed.";

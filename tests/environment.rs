@@ -1851,6 +1851,66 @@ fn guest_coverage_matches_native_and_only_publishes_clean_artifacts() {
 }
 
 #[test]
+fn guest_source_pairs_keep_user_sections_out_of_coverage_policy() {
+    let p = workspace("policy-origin", true);
+    let source = r#"(module
+  FIELD
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 42)
+  (func (export "unused") (result i32)
+    i32.const 13))
+"#;
+    let json = r#"{"effects":{},"traps":{},"samples":{},"minimum":100}"#;
+    let field = |bytes: &str| format!(r#"(@custom "watt.tests.v1" "{bytes}")"#);
+    let named = source.replace("FIELD", &field(&json.replace('"', r"\22")));
+    let opaque = source.replace("FIELD", &field(r"\ff"));
+    put(&p, "plain.watt", &source.replace("FIELD", ""));
+    put(&p, "named.watt", &named);
+    put(&p, "opaque.watt", &opaque);
+    put(
+        &p,
+        "strict.watt",
+        &format!("{opaque};; @coverage lines >= 100%\n"),
+    );
+    let pass = "PASS test_main (1)\n";
+    for path in ["plain.watt", "named.watt", "opaque.watt"] {
+        assert_eq!(shell(&p, &["test", path], 0), pass);
+    }
+
+    // An explicit compiler and cover step move a published pair into
+    // scratch. The real suite still owns the only applicable threshold.
+    let log = script(
+        &p,
+        "--compiler /home/compiler.wasm test named.watt --coverage app.wasm cases.wasm\nrun app.wasm\n",
+        0,
+    );
+    assert_eq!(
+        log,
+        format!("PASS coverage 1/2 lines, missing [7]\n{pass}42\n")
+    );
+    let app = p.read("dev/files/app.wasm");
+    let cases = p.read("dev/files/cases.wasm");
+    assert!(app
+        .windows(json.len())
+        .any(|bytes| bytes == json.as_bytes()));
+
+    // Once saved, this exact binary no longer carries an origin proof.
+    let replay = shell(&p, &["test", "cases.wasm", "--target", "app.wasm"], 2);
+    assert!(
+        replay.contains("ambiguous watt.tests.v1 in saved target"),
+        "{replay}"
+    );
+    let strict = shell(&p, &["test", "strict.watt", "app.wasm", "cases.wasm"], 1);
+    assert_eq!(
+        strict,
+        format!("FAIL coverage 1/2 lines, missing [7]\n{pass}")
+    );
+    assert_eq!(p.read("dev/files/app.wasm"), app);
+    assert_eq!(p.read("dev/files/cases.wasm"), cases);
+}
+
+#[test]
 fn guest_preserves_the_strictest_coverage_policy_through_replay() {
     let p = workspace("policy", true);
     let source = include_str!("../examples/contracts/clamp.watt");
@@ -6798,4 +6858,38 @@ fn vectors_keep_scalar_suite_bindings_and_disk_results() {
         assert!(error.contains("near byte"), "{error}");
         assert_eq!(snapshot(), saved);
     }
+}
+
+#[test]
+fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
+    let p = workspace("simd-lint-session", false);
+    let source = include_str!("simd-writes.wat.txt");
+    put(&p, "fits.wat", source);
+    put(&p, "tail.wat", &source.replace("65520", "65521"));
+    p.put("fits.wat", source);
+    let before = p.read("dev");
+    let native: serde_json::Value = serde_json::from_str(&p.cli(
+        &["lint", "fits.wat", "--simd-hints", "--json", "--strict"],
+        0,
+    ))
+    .unwrap();
+    let log = script(
+        &p,
+        "lint fits.wat --strict --simd-hints --json\n\
+         lint fits.wat --strict --json\n\
+         lint tail.wat --strict --simd-hints --json\n",
+        0,
+    );
+    let reports: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports[0], native);
+    let mut plain = native;
+    let hints = plain.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(hints[0]["code"], "SIMD_I32_STORE_QUAD");
+    assert_eq!(reports[1], plain);
+    assert_eq!(reports[2]["hints"], serde_json::json!([]));
+    assert_eq!(p.read("dev"), before);
 }

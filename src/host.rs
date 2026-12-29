@@ -23,7 +23,9 @@ pub(crate) mod expression;
 pub(crate) mod type_query;
 use cache::load;
 mod loader;
-pub(crate) use loader::Rejection;
+mod policy;
+pub(crate) use loader::{simd_hint_record, Rejection};
+pub(crate) use policy::{metadata, saved_target};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -189,6 +191,7 @@ pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
 }
 
 pub fn test(suite: &[u8], implementation: &[u8]) -> Result<bool> {
+    saved_target(implementation)?;
     Ok(measure(suite, implementation, None, None, &[])?.passed)
 }
 
@@ -206,43 +209,6 @@ pub(crate) fn print_test_result(name: &str, result: i32) {
         "{} {name} ({result})",
         if result == 1 { "PASS" } else { "FAIL" }
     );
-}
-
-pub fn metadata(bytes: &[u8]) -> Result<Metadata> {
-    use wasmparser::{ExternalKind, Parser, Payload};
-
-    let mut meta = None;
-    let mut exports = None;
-    for payload in Parser::new(0).parse_all(bytes) {
-        match payload? {
-            Payload::CustomSection(section) if section.name() == suite::META => {
-                ensure!(meta.is_none(), "duplicate suite metadata");
-                meta = Some(serde_json::from_slice(section.data())?);
-            }
-            Payload::ExportSection(section) => exports = Some(section),
-            _ => {}
-        }
-    }
-    let meta: Metadata = meta.unwrap_or_default();
-    ensure!(meta.minimum <= Some(100), "invalid coverage minimum");
-    if !meta.traps.is_empty() {
-        let mut tests = std::collections::BTreeSet::new();
-        for export in exports.into_iter().flatten() {
-            let export = export?;
-            if export.kind == ExternalKind::Func && export.name.starts_with("test_") {
-                tests.insert(export.name);
-            }
-        }
-        for (name, trap) in &meta.traps {
-            suite::expected_trap(trap)?;
-            ensure!(
-                tests.contains(name.as_str()),
-                "unknown trap test {}",
-                crate::output::single_line(name)
-            );
-        }
-    }
-    Ok(meta)
 }
 
 // The portable suite returns a boolean. Reproduce the actual value in a
@@ -268,9 +234,9 @@ pub fn measure(
     let engine = cache::test_engine()?;
     let suite = load(&engine, bytes)?;
     let meta = metadata(bytes)?;
-    let minimum = minimum
-        .max(meta.minimum)
-        .max(metadata(implementation)?.minimum);
+    // The caller supplies source policy or has already checked a saved
+    // target. Never interpret production custom bytes as policy here.
+    let minimum = minimum.max(meta.minimum);
     ensure!(
         minimum.is_none() || instrumented.is_some(),
         "required coverage unavailable: provide source"

@@ -14,7 +14,7 @@ import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, candidate, compile, executeWasi, invoke } from "./site/worker/wasm.mjs";
-import { build, dispatch, encode } from "./site/worker/toolset.mjs";
+import { build, buildWithOrigin, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
@@ -1924,6 +1924,48 @@ test("the bundled WATT driver counts a private copy and only successful growth",
   assert.throws(() => driver.instrument(1048577), WebAssembly.RuntimeError);
 });
 
+test("saved profiles check known branch hints before calling the export", async () => {
+  const owner = "profile-hint-errors";
+  const moduleWith = body => compile(modules.compiler, {
+    "main.watt": `(module (func (export "main") (result i32) ${body}))`,
+  }, "main.watt");
+  const code = moduleWith("i32.const 42");
+  const trap = moduleWith("unreachable");
+  const tag = Buffer.from("metadata.code.branch_hint");
+  const section = payload => Buffer.from([0, 1 + tag.length + payload.length, tag.length, ...tag, ...payload]);
+  const prepend = (binary, ...records) => Buffer.concat([binary.subarray(0, 8), ...records, binary.subarray(8)]);
+  const prior = section([0]);
+  const invalid = prepend(code, section([1, 0, 1, 1, 1, 0])); // i32.const cannot take a hint.
+  const payload = 8 + 3 + tag.length;
+  assert.deepEqual(collectCounters(modules, prepend(code, prior), "main", 1, true).results, [42]);
+  for (const [module, offset] of [
+    [invalid, payload],
+    [prepend(trap, section([])), payload],
+    [prepend(trap, prior, prior), payload + prior.length],
+    [Buffer.concat([trap, prior]), payload + trap.length - 8],
+  ]) {
+    assert.throws(() => collectCounters(modules, module, "main", 1),
+      { message: `Invalid metadata.code.branch_hint payload at byte ${offset}.` });
+  }
+  // An unrelated rewriter trap must retain its own diagnostic.
+  const unusable = new WebAssembly.Module(compile(modules.compiler, {
+    "bad.watt": '(module (memory (export "memory") 64) (func (export "instrument") (param i32) (result i32) unreachable))',
+  }, "bad.watt"));
+  assert.throws(() => collectCounters({ ...modules, measure: unusable }, code, "main", 1), WebAssembly.RuntimeError);
+
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {},
+    artifacts: { "bad.wasm": encode(invalid), "good.wasm": encode(code) } });
+  const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+  assert.equal((await cmd("run bad.wasm", 1)).output, "42");
+  const outputs = "--iterations 1 --report kept.json --pprof kept.pb";
+  const saved = await cmd("profile good.wasm " + outputs, 1);
+  assert.equal(saved.revision, 2, saved.error);
+  const before = await snapshot(env.DB, owner);
+  const failed = await cmd("profile bad.wasm " + outputs, 2);
+  assert.ok(failed.error.includes(`Invalid metadata.code.branch_hint payload at byte ${payload}.`), failed.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("the bundled WATT driver counts recursive, missing and empty stack frames", () => {
   const meter = new WebAssembly.Instance(modules.measure).exports;
   const frames = new Uint32Array([3, 1, 1, 0, 0, 2, 0xffffffff, 0, 1, 1]);
@@ -2878,6 +2920,53 @@ test("profile agents explain unfinished excerpts, test drafts, preserve files an
     assert((await rpc("tools/call", { name, arguments: {} }, user)).error);
 });
 
+test("SIMD suggestions retain checked file positions and leave strict lint read-only", async () => {
+  const owner = "simd-advice";
+  const source = read("tests/simd-reads.wat.txt", "utf8");
+  const path = "reads.wat";
+  const result = await post({ action: "write_source", path, revision: 0, source }, owner);
+  assert.equal(result.revision, 1);
+  const before = await snapshot(env.DB, owner);
+  const lint = async flags => {
+    const raw = `lint ${path} --strict --json ${flags}`;
+    const response = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.ok(response.output, response.error);
+    return JSON.parse(response.output);
+  };
+  const ordinary = await lint("");
+  const { hints, ...same } = await lint("--simd-hints");
+  assert.ok(!Object.hasOwn(ordinary, "hints"));
+  assert.deepEqual(same, ordinary);
+  const bytes = Buffer.from(source);
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].code, "SIMD_I32_LOAD_QUAD");
+  assert.equal(hints[0].op, "i32.load");
+  assert.equal(hints[0].lanes, 4);
+  assert.deepEqual(hints[0].span, {
+    line: 5, column: 13,
+    start: bytes.indexOf("(local.set $a"),
+    end: bytes.indexOf("\n    local.get $a"),
+  });
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
+test("SIMD write advice excludes even a single byte outside the initial memory", async () => {
+  const owner = "simd-writes";
+  const source = read("tests/simd-writes.wat.txt", "utf8");
+  const entries = [["fits.wat", source], ["partial.wat", source.replaceAll("65520", "65521")]];
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const before = await snapshot(env.DB, owner);
+  const codes = async file => {
+    const raw = `lint ${file} --strict --simd-hints --json`;
+    const reply = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.ok(reply.output, reply.error);
+    return JSON.parse(reply.output).hints.map(item => item.code);
+  };
+  assert.deepEqual(await codes("fits.wat"), ["SIMD_I32_STORE_QUAD"]);
+  assert.deepEqual(await codes("partial.wat"), []);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("source-only review needs no implementation or publication", async () => {
   const user = "unlinked";
   const source = '(module\n  ;; TODO Finish integration\n  (func (export "probe") (result i32) call $missing))\n';
@@ -3373,6 +3462,44 @@ test("Studio trap diagnostics keep the failed test name on one line", async () =
     assert.equal(result.passed, false);
     assert.equal(result.revision, saved.revision);
     assert.match(result.output, /^Error: Unexpected trap in test_id@first\\nPASS forged: .*unreachable.*$/);
+  }
+});
+
+test("saved target metadata stays opaque and cannot request coverage", async () => {
+  const owner = "test-policy-origin";
+  const binary = text => compile(modules.compiler, { "main.wat": text }, "main.wat");
+  const program = binary('(module (func (export "main") (result i32) i32.const 42))');
+  const suite = binary('(module (func (export "test_main") (result i32) i32.const 1))');
+  const tagged = (bytes, data) => {
+    const body = new TextEncoder().encode("watt.tests.v1" + data);
+    assert(body.length + 1 < 128);
+    return Uint8Array.from([...bytes, 0, body.length + 1, 13, ...body]);
+  };
+  const lookalike = tagged(program, '{"effects":{},"traps":{},"samples":{},"minimum":100}');
+  const artifacts = { "cases.wasm": encode(suite) };
+  const targets = {
+    valid: lookalike,
+    opaque: tagged(program, "\0not json"),
+    repeated: tagged(lookalike, "other"),
+  };
+  for (const [name, bytes] of Object.entries(targets)) {
+    artifacts[name + ".wasm"] = encode(bytes);
+    assert.equal(invoke(modules.runtime, bytes), "42");
+    // A copy must lose the temporary object's identity on replay.
+    const noCover = () => assert.fail("unexpected coverage request");
+    const result = invoke(modules.runtime, bytes, suite, "", undefined, noCover, { target: bytes.slice() });
+    assert.match(result, /^Error: Ambiguous watt\.tests\.v1 in target/);
+  }
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {}, artifacts });
+  const before = await snapshot(env.DB, owner);
+  for (const name of Object.keys(targets)) {
+    for (const mount of ["", "--disk /home "]) {
+      const raw = "test " + mount + "cases.wasm --target " + name + ".wasm";
+      const result = await post({ action: "shell", raw, revision: 1 }, owner);
+      assert.equal(result.passed, false, raw);
+      assert.match(result.output, /^Error: Ambiguous watt\.tests\.v1 in target/);
+      assert.deepEqual(await snapshot(env.DB, owner), before);
+    }
   }
 });
 
@@ -6053,4 +6180,52 @@ test("Studio resolves table 1 for tail transfers and restricts external referenc
   assert.ok(rejected.error);
   assert.deepEqual(await snapshot(env.DB, owner), before);
   assert.equal((await cmd("run saved.wasm")).output, "42");
+});
+
+test("paired source tests keep user policy sections opaque and bind both outputs", async () => {
+  const owner = "custom-test-pair";
+  const policy = String.raw`(@custom "watt.tests.v1" "{\22effects\22:{},\22traps\22:{},\22samples\22:{},\22minimum\22:100}")`;
+  const source = field => [
+    "(module",
+    "  " + field,
+    '  (func (export "main") (result i32)',
+    "    (test (args) (expect 42))",
+    "    i32.const 42)",
+    '  (func (export "unused") (result i32)',
+    "    i32.const 13))",
+  ].join("\n");
+  const opaque = String.raw`(@custom "watt.tests.v1" "\ff")`;
+  const files = {
+    "lookalike.watt": source(policy),
+    "unknown.watt": source(opaque + opaque),
+    "strict.watt": source(opaque + "\n  ;; @coverage lines >= 100%"),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  for (const path of Object.keys(files)) {
+    const expected = path === "strict.watt" ? "FAIL coverage 1/2 lines, missing [8]\nPASS test_main" : "PASS test_main";
+    for (const coverage of [false, true]) {
+      const raw = "test " + path + (coverage ? " --coverage" : "");
+      const shell = await post({ action: "shell", raw, revision: 1 }, owner);
+      const direct = await operate(env, owner, "test", { path, revision: 1, coverage }, modules);
+      const measured = "PASS coverage 1/2 lines, missing [7]\nPASS test_main";
+      for (const result of [shell, direct]) {
+        assert.equal(result.output, coverage && path !== "strict.watt" ? measured : expected, raw);
+        assert.equal(result.passed, path !== "strict.watt");
+      }
+    }
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+  }
+  const path = "lookalike.watt";
+  const pinned = { paired: true, compiler: encode(modules.compilerBytes) };
+  const { binary, suite, origin } = buildWithOrigin(modules, pinned, files, path, true);
+  const run = (target, cases) => invoke(modules.runtime, target, cases, "", undefined,
+    () => assert.fail("production metadata requested coverage"), origin);
+  assert.equal(run(binary, suite), "PASS test_main");
+  for (const [target, cases] of [[binary.slice(), suite], [binary, suite.slice()]])
+    assert.match(run(target, cases), /^Error: Ambiguous watt\.tests\.v1 in target/);
+  const next = Uint8Array.from([...modules.compilerBytes, 0, 2, 1, 120]);
+  const different = buildWithOrigin(modules, null, files, path, true, next);
+  assert.equal(different.origin, undefined);
+  assert.match(invoke(modules.runtime, different.binary, different.suite), /^Error: Ambiguous watt\.tests\.v1 in target/);
 });

@@ -1,0 +1,27 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  ;; Binary order is memory, tag, global, regardless of section numbers.
+  (@custom "g" (before global) "G")
+  (@custom "t" (after tag) "\ff")
+  (@custom "t" (before tag) "A")
+  (@custom "m" (after memory) "M")
+  (@custom "t" (before tag) "B")
+
+  (memory 1)
+  (tag $value (param i32))
+  (global i32 (i32.const 0))
+
+  (func (export "caught") (result i32)
+    block $out (result i32)
+      try_table (catch $value $out)
+        i32.const 1
+        (@metadata.code.branch_hint "\01")
+        if
+          i32.const 42
+          throw $value
+        end
+      end
+      unreachable
+    end))

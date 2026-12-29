@@ -25,6 +25,7 @@ export function collectCounters(modules, binary, name, iterations, requested = f
   const vm = runtimeExports(modules.runtime);
   const label = new TextEncoder().encode(name);
   const stacks = [];
+  let meter, instrumented;
   function run(code, prefix, sampler) {
     const size = code.length + label.length;
     if (size > 1048576) throw Error("Profile input exceeds 1 MiB.");
@@ -35,6 +36,21 @@ export function collectCounters(modules, binary, name, iterations, requested = f
     let length = vm.profile(code.length, iterations, prefix);
     let elapsed = null;
     if (!length) {
+      // Wasmi has validated the original module and prepared its export.
+      // Check known metadata before the first call, outside the timer.
+      if (prefix === 0) {
+        meter = new WebAssembly.Instance(modules.measure).exports;
+        const bytes = new Uint8Array(meter.memory.buffer);
+        bytes.set(binary);
+        try {
+          const count = meter.instrument(binary.length);
+          instrumented = bytes.subarray(2097152, 2097152 + count);
+        } catch (error) {
+          const offset = new DataView(bytes.buffer).getUint32(4001212, true);
+          if (offset) throw Error(`Invalid metadata.code.branch_hint payload at byte ${offset}.`);
+          throw error;
+        }
+      }
       const before = performance.now();
       let next = before + 0.2;
       do {
@@ -63,13 +79,8 @@ export function collectCounters(modules, binary, name, iterations, requested = f
     return { ...result, elapsed };
   }
   const { results, elapsed: plain_ns } = run(binary, 0);
-  const meter = new WebAssembly.Instance(modules.measure).exports;
-  const bytes = new Uint8Array(meter.memory.buffer);
-  bytes.set(binary);
-  const size = meter.instrument(binary.length);
-  const view = new DataView(bytes.buffer);
+  const view = new DataView(meter.memory.buffer);
   const word = at => view.getUint32(at, true);
-  const instrumented = bytes.subarray(2097152, 2097152 + size);
   const measured = run(instrumented, word(4001204));
   if (results.some((n, i) => measured.results[i] !== n)) throw Error("Instrumented results differ.");
   const sites = Array.from({ length: word(4001200) }, (_, i) => {

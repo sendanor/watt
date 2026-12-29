@@ -51,6 +51,7 @@ export async function shell(env, owner, body, modules) {
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
+  let testOrigin;
   const result = { revision, output: "", passed: true };
   let changed = false,
     compute = false;
@@ -305,7 +306,13 @@ export async function shell(env, owner, body, modules) {
     }
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
-    const { writes } = compileWith(modules, toolset, args, sources, outputs, override);
+    const { writes, origin } = compileWith(modules, toolset, args, sources, outputs, override);
+    // The shell can request a probe or a separate suite between the
+    // implementation build and the test. Neither replaces that object.
+    // The final launch must still present the exact pending outputs.
+    const probes = temporary && args[1] === "cover";
+    const suiteOnly = temporary && testOrigin?.target && args[1] === "test" && !args.includes("--module");
+    if (!probes && !suiteOnly) testOrigin = temporary || origin?.suite ? origin : undefined;
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
       pending.set(path, bytes);
@@ -786,7 +793,9 @@ export async function shell(env, owner, body, modules) {
             modules.runtime, binary(resolve(args[1])), binary(path), "",
             args.length === 3 ? binary(resolve(args[2])) : undefined,
             args.length === 7 ? measure : undefined,
+            testOrigin,
           );
+          testOrigin = undefined;
         } else {
           result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1));
         }
