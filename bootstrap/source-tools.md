@@ -132,6 +132,14 @@ before changing the program. The detector skips dependencies between
 lanes, numeric or quoted operands, calls, memory accesses and reductions.
 It neither rewrites the source nor predicts a speedup.
 
+`SIMD_I64_PAIR`, `SIMD_F32_QUAD` and `SIMD_F64_PAIR` recognize two i64, four
+f32 or two f64 additions with the same independent bindings. The function
+must return each lane directly in assignment order. A reduction, reorder or
+an intervening operation stays scalar. `i64x2.add` keeps each lane's wrapping
+arithmetic. Consider `f32x4.add` or `f64x2.add` only if NaN payload bits are
+unobservable, including at the caller. Preserve the lane mapping, operand
+order and signed zero. Keep operations separate to avoid reassociation.
+
 `SIMD_I32_LOAD_QUAD` identifies four adjacent folded `i32.load` operations
 at function entry, each reading into a different local. All use the same
 base parameter and consecutive four-byte offsets in a single unshared
