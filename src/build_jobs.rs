@@ -1,0 +1,1076 @@
+//! Project-scoped local WATT builds. The host supplies the authorized roots,
+//! resource policy and compiler. Requests select a source and a typed recipe.
+//! No request can choose an executable, environment, argument vector or grant.
+//!
+//! The first adapter keeps receipts for the lifetime of one local session.
+//! The caller serializes project writes with submission and publication.
+
+pub mod admission;
+pub mod broker;
+pub mod client;
+mod commands;
+mod execute;
+pub mod frontend;
+pub mod local;
+mod product;
+pub mod reserved;
+mod rpc;
+mod snapshot;
+mod tools;
+pub mod wire;
+
+use anyhow::{ensure, Context, Result};
+pub use execute::HostLimits;
+use product::Product;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub enum Recipe {
+    Build,
+    Test,
+}
+
+/// Limits are host policy. The per-job limits and the number of retained
+/// jobs bound both the live input closure and the session's output storage.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Limits {
+    pub files: usize,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub time: Duration,
+    pub jobs: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Identity {
+    pub version: u8,
+    pub project: String,
+    pub job: String,
+    pub generation: u64,
+    pub recipe: Recipe,
+    pub entry: String,
+    pub snapshot: String,
+    pub compiler_sha256: String,
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub limits: Limits,
+    pub host_limits: HostLimits,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct Artifact {
+    pub name: &'static str,
+    pub media_type: &'static str,
+    pub length: u64,
+    pub sha256: String,
+}
+
+impl Artifact {
+    // Match the fixed products of Job::finish. Keep received names out of
+    // file paths and avoid interning arbitrary worker strings.
+    fn checked(name: &str, media_type: &str, length: u64, sha256: String) -> Result<Self> {
+        let (name, media_type) = Self::shape(name, media_type, length, &sha256)?;
+        Ok(Self {
+            name,
+            media_type,
+            length,
+            sha256,
+        })
+    }
+
+    fn shape(
+        name: &str,
+        media_type: &str,
+        length: u64,
+        sha256: &str,
+    ) -> Result<(&'static str, &'static str)> {
+        let shape = match name {
+            "module.wasm" => ("module.wasm", "application/wasm"),
+            "stdout" => ("stdout", "application/octet-stream"),
+            "stderr" => ("stderr", "application/octet-stream"),
+            _ => anyhow::bail!("unknown build artifact"),
+        };
+        ensure!(
+            media_type == shape.1
+                && length > 0
+                && (name != "module.wasm" || length >= 8)
+                && sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
+            "invalid artifact metadata"
+        );
+        Ok(shape)
+    }
+
+    fn check_listing(&self, name: &str, manifest: &[Artifact]) -> Result<()> {
+        let item = manifest
+            .iter()
+            .find(|item| item.name == name)
+            .context("missing build artifact")?;
+        ensure!(item == self, "artifact differs from manifest");
+        Ok(())
+    }
+
+    fn verify_bytes(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.length == bytes.len() as u64
+                && self.sha256 == format!("{:x}", Sha256::digest(bytes)),
+            "artifact length or digest mismatch"
+        );
+        if self.name == "module.wasm" {
+            // Validate the entire build product before exposing or installing
+            // it. A correct digest can still describe a malformed module.
+            // Use the build profile so a compile-only feature stays portable.
+            ensure!(
+                bytes.starts_with(b"\0asm\x01\0\0\0"),
+                "expected a WebAssembly module"
+            );
+            crate::compiler::validate_for_build(bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_manifest(receipt: &Receipt, manifest: &[Artifact], max_bytes: u64) -> Result<()> {
+    match (receipt.status, receipt.exit_code) {
+        (Status::Succeeded, Some(0)) => {}
+        (Status::Failed, Some(code)) if code != 0 => {}
+        (Status::Failed | Status::Cancelled, None) => {
+            ensure!(
+                manifest.is_empty(),
+                "unexpected products without a completed command"
+            );
+            return Ok(());
+        }
+        _ => anyhow::bail!("invalid artifact receipt"),
+    }
+    let mut remaining = max_bytes.min(receipt.identity.limits.output_bytes);
+    let mut names = std::collections::BTreeSet::new();
+    for item in manifest {
+        Artifact::shape(item.name, item.media_type, item.length, &item.sha256)?;
+        ensure!(names.insert(item.name), "duplicate build artifact");
+        remaining = remaining
+            .checked_sub(item.length)
+            .context("artifact manifest exceeds output limit")?;
+    }
+    let built = receipt.identity.recipe == Recipe::Build && receipt.status == Status::Succeeded;
+    ensure!(
+        names.contains("module.wasm") == built,
+        "unexpected build artifact manifest"
+    );
+    // The test recipe emits at least one result line on success. A
+    // diagnostic stream alone cannot stand in for the test report.
+    if receipt.identity.recipe == Recipe::Test && receipt.status == Status::Succeeded {
+        ensure!(names.contains("stdout"), "missing test output");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
+pub enum Status {
+    Running,
+    Cancelled,
+    Failed,
+    Succeeded,
+}
+
+// This marker crosses the local transport without exposing the underlying
+// host error. An operation may have taken effect before settlement failed.
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Unconfirmed {
+    Cancel,
+}
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancel => f.write_str(
+                "Cancellation outcome uncertain. Host reservation release unconfirmed. Check job status.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Receipt {
+    pub identity: Identity,
+    pub status: Status,
+    pub exit_code: Option<i32>,
+    pub elapsed: Duration,
+    pub error: Option<String>,
+}
+
+type Completion = (Duration, Result<execute::Execution>);
+
+struct Job {
+    receipt: Receipt,
+    cancel: Arc<AtomicBool>,
+    worker: Option<JoinHandle<Completion>>,
+    products: Vec<Product>,
+}
+
+impl Job {
+    // A terminal receipt always includes reaping the child and closing its pipes.
+    fn finish(&mut self, cancel: bool) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let cancelled = cancel && !worker.is_finished();
+        if cancelled {
+            self.cancel.store(true, Ordering::Release);
+        }
+        let receipt = &mut self.receipt;
+        let (elapsed, outcome) = worker.join().unwrap_or_else(|_| {
+            (
+                Duration::ZERO,
+                Err(anyhow::anyhow!("local build worker stopped unexpectedly")),
+            )
+        });
+        receipt.elapsed = elapsed;
+        if cancelled
+            && outcome
+                .as_ref()
+                .err()
+                .is_none_or(|e| e.is::<execute::Cancelled>())
+        {
+            receipt.status = Status::Cancelled;
+            return;
+        }
+        let execution = match outcome {
+            Ok(value) => value,
+            Err(err) => {
+                receipt.status = Status::Failed;
+                receipt.error = Some(err.to_string());
+                return;
+            }
+        };
+        receipt.exit_code = Some(execution.status);
+        receipt.status = if execution.status == 0 {
+            Status::Succeeded
+        } else {
+            Status::Failed
+        };
+        for (name, bytes) in [("stdout", execution.stdout), ("stderr", execution.stderr)] {
+            if !bytes.is_empty() {
+                self.products
+                    .push(Product::new(name, "application/octet-stream", bytes));
+            }
+        }
+        if let Some(wasm) = execution.wasm {
+            self.products
+                .push(Product::new("module.wasm", "application/wasm", wasm));
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.finish(true);
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn digest(file: &Path) -> Result<String> {
+    let mut sha = Sha256::new();
+    io::copy(&mut File::open(file)?, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+fn materialize(work: &Path, snapshot: &snapshot::Snapshot) -> Result<()> {
+    let input = work.join("input");
+    fs::create_dir(&input)?;
+    for (name, bytes) in &snapshot.files {
+        let destination = input.join(name);
+        fs::create_dir_all(destination.parent().context("missing input parent")?)?;
+        let mut f = File::create_new(destination)?;
+        f.write_all(bytes)?;
+    }
+    Ok(())
+}
+
+// A generation belongs to one local project session. Equal numbers on
+// different workers or a later return to identical bytes grant no access.
+struct Generation {
+    number: u64,
+    edit: u64,
+    entry: String,
+    snapshot: String,
+}
+
+struct RemoteJob {
+    connection: Arc<()>,
+    job: String,
+    generation: u64,
+}
+
+/// Created before submission and bound once by the authenticated client.
+/// A peer cannot supply or reconstruct the local generation handle.
+pub struct RemoteSubmission {
+    project: String,
+    recipe: Recipe,
+    local: Arc<Generation>,
+    bound: Option<RemoteJob>,
+}
+
+impl RemoteSubmission {
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.local.entry
+    }
+
+    pub fn recipe(&self) -> Recipe {
+        self.recipe
+    }
+
+    pub fn snapshot(&self) -> &str {
+        &self.local.snapshot
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.bound.is_some()
+    }
+
+    fn check_input(&self, identity: &Identity) -> Result<()> {
+        ensure!(
+            identity.version == 1
+                && identity.project == self.project
+                && identity.recipe == self.recipe
+                && identity.entry == self.local.entry
+                && identity.snapshot == self.local.snapshot,
+            "remote submission input mismatch"
+        );
+        Ok(())
+    }
+
+    fn bind(&mut self, identity: &Identity, connection: &Arc<()>) -> Result<()> {
+        ensure!(!self.is_bound(), "remote submission already bound");
+        self.check_input(identity)?;
+        ensure!(
+            !identity.job.is_empty() && identity.generation > 0,
+            "missing remote job identity"
+        );
+        self.bound = Some(RemoteJob {
+            connection: connection.clone(),
+            job: identity.job.clone(),
+            generation: identity.generation,
+        });
+        Ok(())
+    }
+
+    fn check_job(&self, identity: &Identity, connection: &Arc<()>) -> Result<()> {
+        let submitted = self.bound.as_ref().context("missing remote submission")?;
+        self.check_input(identity)?;
+        ensure!(
+            Arc::ptr_eq(&submitted.connection, connection)
+                && identity.job == submitted.job
+                && identity.generation == submitted.generation,
+            "remote artifact belongs to another job"
+        );
+        Ok(())
+    }
+}
+
+/// Each authenticated host session owns its project handle and its job table.
+/// Looking up a job ID can never switch projects or select another session.
+pub struct Project {
+    id: String,
+    root: PathBuf,
+    root_id: (u64, u64),
+    storage: PathBuf,
+    storage_id: (u64, u64),
+    output: PathBuf,
+    output_id: (u64, u64),
+    compiler: PathBuf,
+    pin: String,
+    reserved_compiler: bool,
+    limits: Limits,
+    host_limits: HostLimits,
+    editor: Option<Arc<broker::WorkspaceState>>,
+    current: Option<Arc<Generation>>,
+    jobs: BTreeMap<String, Job>,
+    reservations: BTreeMap<String, reserved::Reservation>,
+    reservation_cursor: Option<String>,
+}
+
+fn directory(path: &Path) -> Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir() && path.canonicalize()? == path && path.is_absolute(),
+        "expected a canonical directory"
+    );
+    Ok((meta.dev(), meta.ino()))
+}
+
+impl Project {
+    /// The two private, operator-owned directories must live outside the
+    /// source tree. Output paths are single new names under the second one.
+    pub fn open(
+        id: String,
+        root: PathBuf,
+        storage: PathBuf,
+        output: PathBuf,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::with_compiler(id, root, storage, output, limits, std::env::current_exe()?)
+    }
+
+    /// Host-only constructor for an explicitly reviewed, sealed native CLI.
+    /// A reserved submission separately verifies the immutable artifact claim.
+    pub fn open_reserved(
+        id: String,
+        root: PathBuf,
+        storage: PathBuf,
+        output: PathBuf,
+        limits: Limits,
+        compiler: PathBuf,
+        expected_sha256: &str,
+    ) -> Result<Self> {
+        admission::checked_sealed_artifact(&compiler, expected_sha256)?;
+        let mut project = Self::with_compiler(id, root, storage, output, limits, compiler)?;
+        ensure!(
+            project.pin == expected_sha256,
+            "compiler does not match reviewed artifact digest"
+        );
+        project.reserved_compiler = true;
+        Ok(project)
+    }
+
+    fn with_compiler(
+        id: String,
+        root: PathBuf,
+        storage: PathBuf,
+        output: PathBuf,
+        limits: Limits,
+        compiler: PathBuf,
+    ) -> Result<Self> {
+        ensure!(!id.is_empty(), "missing project ID");
+        let root_id = directory(&root)?;
+        let storage_id = directory(&storage)?;
+        let output_id = directory(&output)?;
+        let uid = fs::metadata("/proc/self")?.uid();
+        for path in [&storage, &output] {
+            let meta = fs::metadata(path)?;
+            ensure!(
+                meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+                "expected private host directory"
+            );
+            ensure!(
+                !path.starts_with(&root) && !root.starts_with(path),
+                "project overlaps host storage"
+            );
+        }
+        ensure!(
+            !storage.starts_with(&output) && !output.starts_with(&storage),
+            "overlapping host directories"
+        );
+        let pin = digest(&compiler)?;
+        Ok(Self {
+            id,
+            root,
+            root_id,
+            storage,
+            storage_id,
+            output,
+            output_id,
+            compiler,
+            pin,
+            reserved_compiler: false,
+            limits,
+            host_limits: HostLimits::read()?,
+            editor: None,
+            current: None,
+            jobs: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            reservation_cursor: None,
+        })
+    }
+
+    fn capture(&self, entry: &Path) -> Result<snapshot::Snapshot> {
+        ensure!(
+            directory(&self.root)? == self.root_id,
+            "project root changed"
+        );
+        let captured = snapshot::capture(
+            &self.root,
+            entry,
+            self.limits.files,
+            self.limits.input_bytes,
+        )?;
+        ensure!(
+            directory(&self.root)? == self.root_id,
+            "project root changed"
+        );
+        Ok(captured)
+    }
+
+    // Local and remote observations advance the same sequence. A test of
+    // the just-built source can precede pull, but A -> B -> A cannot
+    // reauthorize an earlier receipt, even with an identical digest.
+    fn observe(&self, entry: &Path) -> Result<(snapshot::Snapshot, Arc<Generation>)> {
+        // The editor and the installer acquire the same nonblocking guard.
+        // Never hold it while waiting for a worker or a host reservation.
+        let guard = self
+            .editor
+            .as_deref()
+            .map(broker::WorkspaceState::lock)
+            .transpose()?;
+        let edit = guard.as_deref().copied().unwrap_or(0);
+        let snapshot = self.capture(entry)?;
+        let local = self.generation_for(&snapshot, edit)?;
+        Ok((snapshot, local))
+    }
+
+    fn generation_for(&self, snapshot: &snapshot::Snapshot, edit: u64) -> Result<Arc<Generation>> {
+        let mut number = 1;
+        if let Some(current) = &self.current {
+            if current.edit == edit
+                && current.entry == snapshot.entry
+                && current.snapshot == snapshot.digest
+            {
+                return Ok(current.clone());
+            }
+            number = current
+                .number
+                .checked_add(1)
+                .context("generation exhausted")?;
+        }
+        Ok(Arc::new(Generation {
+            number,
+            edit,
+            entry: snapshot.entry.clone(),
+            snapshot: snapshot.digest.clone(),
+        }))
+    }
+
+    /// Observe the authorized local sources before asking the remote worker
+    /// to submit a job. This neither starts work nor materializes an output.
+    pub fn prepare_remote(&mut self, recipe: Recipe, entry: &Path) -> Result<RemoteSubmission> {
+        let (_, local) = self.observe(entry)?;
+        self.current = Some(local.clone());
+        Ok(RemoteSubmission {
+            project: self.id.clone(),
+            recipe,
+            local,
+            bound: None,
+        })
+    }
+
+    /// The local adapter admits one active worker per project. The external
+    /// host also applies its aggregate admission limit before submission.
+    pub fn submit(&mut self, recipe: Recipe, entry: &Path) -> Result<Identity> {
+        self.submit_expected(recipe, entry, None)
+    }
+
+    fn submit_expected(
+        &mut self,
+        recipe: Recipe,
+        entry: &Path,
+        expected: Option<&str>,
+    ) -> Result<Identity> {
+        self.submit_inner(recipe, entry, expected, None, |_| Ok(()))
+    }
+
+    /// Coordinated host-only pilot. The caller owns actual CPU/resource
+    /// enforcement and the shared legacy exclusion policy. This is not a wire
+    /// command or a production-admission enable switch.
+    pub fn submit_reserved(
+        &mut self,
+        recipe: Recipe,
+        entry: &Path,
+        policy: &reserved::Policy,
+        available: &admission::Available,
+    ) -> Result<Identity> {
+        self.submit_inner(recipe, entry, None, Some((policy, available)), |_| Ok(()))
+    }
+
+    fn settle_reservation(&mut self, id: &str) -> Result<()> {
+        self.settle_reservation_with(id, true)
+    }
+    fn settle_reservation_with(&mut self, id: &str, wait: bool) -> Result<()> {
+        if let Some(reservation) = self.reservations.get_mut(id) {
+            if wait {
+                reservation.settle()?;
+            } else {
+                reservation.settle_now()?;
+            }
+            self.reservations.remove(id);
+        }
+        Ok(())
+    }
+    // Advance a fair cursor before attempting exactly one reservation. Do not
+    // join a running worker, and do not release without separate reap proof.
+    // Even an orphan or repeated ledger error cannot monopolize later ticks.
+    fn retry_one_settled_reservation(&mut self, wait: bool) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let next = self
+            .reservation_cursor
+            .as_ref()
+            .and_then(|cursor| {
+                self.reservations
+                    .range((Excluded(cursor.clone()), Unbounded))
+                    .next()
+                    .map(|(id, _)| id.clone())
+            })
+            .or_else(|| self.reservations.keys().next().cloned());
+        let Some(id) = next else {
+            self.reservation_cursor = None;
+            return Ok(());
+        };
+        self.reservation_cursor = Some(id.clone());
+        if let Some(job) = self.jobs.get_mut(&id) {
+            if job
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+            {
+                return Ok(());
+            }
+            job.finish(false);
+        }
+        let result = self.settle_reservation_with(&id, wait);
+        if wait {
+            result
+        } else {
+            result.with_context(|| format!("release reservation {id}"))
+        }
+    }
+    // The host maintenance path is nonblocking on the shared ledger. An
+    // explicit local submission keeps the original bounded wait for its own
+    // previously completed job; actual status/result/cancel are unchanged.
+    fn retry_settled_reservations(&mut self) -> Result<()> {
+        self.retry_one_settled_reservation(true)
+    }
+    fn reap_finished_now(&mut self) -> Result<()> {
+        self.retry_one_settled_reservation(false)
+    }
+
+    fn submit_inner(
+        &mut self,
+        recipe: Recipe,
+        entry: &Path,
+        expected: Option<&str>,
+        admit: Option<(&reserved::Policy, &admission::Available)>,
+        check_reply: impl FnOnce(&Identity) -> Result<()>,
+    ) -> Result<Identity> {
+        self.retry_settled_reservations()?;
+        ensure!(
+            self.reservations.is_empty(),
+            "project has an unsettled reserved job"
+        );
+        ensure!(
+            self.jobs.len() < self.limits.jobs,
+            "project job budget exhausted"
+        );
+        ensure!(
+            self.jobs
+                .values()
+                .all(|j| j.worker.as_ref().is_none_or(JoinHandle::is_finished)),
+            "project worker busy"
+        );
+        let (snapshot, local) = self.observe(entry)?;
+        ensure!(
+            expected.is_none_or(|value| snapshot.digest == value),
+            "source differs from authorized snapshot"
+        );
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let name = format!("{}-{now}-{}", std::process::id(), self.jobs.len());
+        ensure!(
+            directory(&self.storage)? == self.storage_id
+                && fs::metadata(&self.storage)?.mode() & 0o777 == 0o700,
+            "private storage changed"
+        );
+        if let Some((policy, _)) = admit {
+            policy.check(self)?;
+        }
+        let identity = Identity {
+            version: 1,
+            project: self.id.clone(),
+            job: name.clone(),
+            generation: local.number,
+            recipe,
+            entry: snapshot.entry.clone(),
+            snapshot: snapshot.digest.clone(),
+            compiler_sha256: self.pin.clone(),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            limits: self.limits,
+            host_limits: self.host_limits.clone(),
+        };
+        // The socket must be able to acknowledge this exact identity before
+        // allocating worker scratch, reserving resources or launching a job.
+        check_reply(&identity)?;
+        let dir = self.storage.join(&name);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut scratch = Some(Scratch(dir.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let compiler = self.compiler.clone();
+        let pin = self.pin.clone();
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(self.limits.time)
+            .context("invalid job deadline")?;
+        let (profiles, proof) = if let Some((policy, available)) = admit {
+            let reservation =
+                policy.prepare(self, &name, scratch.take().context("missing job scratch")?)?;
+            self.reservations.insert(name.clone(), reservation);
+            let start_result = self.reservations.get_mut(&name).unwrap().start(available);
+            match start_result {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.settle_reservation(&name)?;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "host admission busy; retry submission",
+                    )
+                    .into());
+                }
+                Err(error) => {
+                    self.settle_reservation(&name)
+                        .context("retain unsettled host admission")?;
+                    return Err(error);
+                }
+            }
+            let reservation = self.reservations.get_mut(&name).unwrap();
+            reservation.before_spawn();
+            (
+                Some(reservation.profiles.clone()),
+                Some(reservation.safe.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        let request = identity.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            let mut child_safe = true;
+            let outcome = (|| {
+                ensure!(digest(&compiler)? == pin, "compiler identity changed");
+                materialize(&dir, &snapshot)?;
+                let execution = execute::run(
+                    &compiler,
+                    &dir,
+                    &request,
+                    deadline,
+                    &flag,
+                    profiles.as_deref(),
+                    &mut child_safe,
+                )?;
+                ensure!(digest(&compiler)? == pin, "compiler identity changed");
+                ensure!(Instant::now() < deadline, "WATT job timed out");
+                Ok(execution)
+            })();
+            let cleaned = if let Some(mut legacy) = scratch.take() {
+                let cleaned = fs::remove_dir_all(&legacy.0).context("remove private job inputs");
+                if cleaned.is_ok() {
+                    legacy.0.clear();
+                }
+                cleaned
+            } else {
+                Ok(())
+            };
+            // Publish only after all worker operations; panic or failed wait
+            // cannot make the owner release a potentially live reservation.
+            if let Some(proof) = proof {
+                proof.store(child_safe, Ordering::Release);
+            }
+            (start.elapsed(), cleaned.and(outcome))
+        });
+        let worker = match worker {
+            Ok(worker) => {
+                if let Some(r) = self.reservations.get_mut(&name) {
+                    r.spawned();
+                }
+                worker
+            }
+            Err(error) => {
+                if let Some(r) = self.reservations.get_mut(&name) {
+                    r.spawn_failed();
+                    self.settle_reservation(&name)
+                        .context("retain unsettled host admission after spawn failure")?;
+                }
+                return Err(error.into());
+            }
+        };
+        let job = Job {
+            receipt: Receipt {
+                identity: identity.clone(),
+                status: Status::Running,
+                exit_code: None,
+                elapsed: Duration::ZERO,
+                error: None,
+            },
+            cancel,
+            worker: Some(worker),
+            products: Vec::new(),
+        };
+        self.current = Some(local);
+        self.jobs.insert(name, job);
+        Ok(identity)
+    }
+
+    pub fn status(&mut self, id: &str) -> Result<Status> {
+        let job = self.jobs.get_mut(id).context("unknown build job")?;
+        if job.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            job.finish(false);
+        }
+        let status = job.receipt.status;
+        if job.worker.is_none() {
+            self.settle_reservation(id)?;
+        }
+        Ok(status)
+    }
+
+    pub fn cancel(&mut self, id: &str) -> Result<Status> {
+        let job = self.jobs.get_mut(id).context("unknown build job")?;
+        job.finish(true);
+        let status = job.receipt.status;
+        // Only a failure after addressing a real job can be ambiguous.
+        // Leave the exact lease and the original cause for host maintenance.
+        self.settle_reservation(id).context(Unconfirmed::Cancel)?;
+        Ok(status)
+    }
+
+    pub fn result(&mut self, id: &str) -> Result<&Receipt> {
+        let job = self.jobs.get_mut(id).context("unknown build job")?;
+        job.finish(false);
+        self.settle_reservation(id)?;
+        Ok(&self.completed(id)?.receipt)
+    }
+
+    fn completed(&self, id: &str) -> Result<&Job> {
+        let job = self.jobs.get(id).context("unknown build job")?;
+        ensure!(job.worker.is_none(), "read the completed job result first");
+        ensure!(
+            job.receipt.identity.project == self.id && job.receipt.identity.job == id,
+            "job identity mismatch"
+        );
+        ensure!(
+            !self.reservations.contains_key(id),
+            "host admission not confirmed released"
+        );
+        // Apply the same manifest contract as the worker client before a
+        // local reader sees a receipt, list or product. Only copy metadata.
+        let manifest: Vec<_> = job.products.iter().map(|p| p.info().clone()).collect();
+        check_manifest(&job.receipt, &manifest, self.limits.output_bytes)?;
+        Ok(job)
+    }
+
+    pub fn list(&self, id: &str) -> Result<Vec<&Artifact>> {
+        Ok(self
+            .completed(id)?
+            .products
+            .iter()
+            .map(Product::info)
+            .collect())
+    }
+
+    fn product(&self, id: &str, name: &str) -> Result<&Product> {
+        self.completed(id)?
+            .products
+            .iter()
+            .find(|p| p.info().name == name)
+            .context("unknown build artifact")
+    }
+
+    pub fn get(&self, id: &str, name: &str) -> Result<&[u8]> {
+        self.product(id, name)?.verified()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        for job in self.jobs.values_mut() {
+            job.finish(true);
+        }
+        let ids = self.reservations.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let _ = self.settle_reservation(&id);
+        }
+    }
+}
+
+// Keep the opened inode pinned through cleanup. Only the broker writes
+// this private directory. Never unlink a replacement observed on failure.
+struct Staged {
+    path: PathBuf,
+    file: File,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let (Ok(path), Ok(open)) = (fs::symlink_metadata(&self.path), self.file.metadata()) {
+            if (path.dev(), path.ino()) == (open.dev(), open.ino()) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+impl Project {
+    pub fn pull(&mut self, id: &str, name: &str, destination: &str) -> Result<()> {
+        self.pull_info(id, name, destination).map(|_| ())
+    }
+
+    fn pull_info(&self, id: &str, name: &str, destination: &str) -> Result<Artifact> {
+        let job = self.completed(id)?;
+        let identity = &job.receipt.identity;
+        let local = self
+            .current
+            .as_ref()
+            .filter(|input| {
+                input.number == identity.generation
+                    && input.entry == identity.entry
+                    && input.snapshot == identity.snapshot
+            })
+            .context("stale build generation")?;
+        let product = job
+            .products
+            .iter()
+            .find(|p| p.info().name == name)
+            .context("unknown build artifact")?;
+        self.install(id, local, product.info(), product.verified()?, destination)?;
+        Ok(product.info().clone())
+    }
+
+    /// Install one explicitly requested artifact. Listing or retrieving it
+    /// does not grant the worker a destination on this host.
+    pub fn pull_remote(
+        &mut self,
+        submission: &RemoteSubmission,
+        name: &str,
+        returned: &client::VerifiedArtifact,
+        destination: &str,
+    ) -> Result<()> {
+        let receipt = returned.receipt();
+        submission.check_job(&receipt.identity, returned.connection())?;
+        let manifest = returned.manifest();
+        check_manifest(receipt, manifest, self.limits.output_bytes)?;
+        let item = returned.info();
+        item.check_listing(name, manifest)?;
+        // Even a verified peer's job ID is never part of a local path.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let id = format!("remote-{}-{now}", std::process::id());
+        self.install(&id, &submission.local, item, returned.bytes(), destination)
+    }
+
+    // The operator owns this private output directory and serializes
+    // project edits through the same host lock. Pin the directory handle
+    // even during staging. Link installs a fresh, verified file atomically
+    // and fails if anything, including a symlink, already occupies the name.
+    fn install(
+        &self,
+        id: &str,
+        local: &Arc<Generation>,
+        info: &Artifact,
+        bytes: &[u8],
+        destination: &str,
+    ) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        ensure!(
+            !destination.is_empty()
+                && !destination.starts_with('.')
+                && !destination.contains(['/', '\\', ':'])
+                && !destination.contains(char::is_control),
+            "expected one output file name"
+        );
+        ensure!(
+            self.current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, local)),
+            "stale build generation"
+        );
+        info.verify_bytes(bytes)?;
+        ensure!(
+            directory(&self.output)? == self.output_id,
+            "project output directory changed"
+        );
+        let parent = File::open(&self.output)?;
+        let meta = parent.metadata()?;
+        ensure!(
+            (meta.dev(), meta.ino()) == self.output_id && meta.mode() & 0o777 == 0o700,
+            "untrusted output directory"
+        );
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
+        let tmp = pinned.join(format!(".watt-{id}.part"));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let mut staged = Staged { path: tmp, file };
+        staged.file.write_all(bytes)?;
+        staged.file.sync_all()?;
+        ensure!(
+            staged.file.metadata()?.len() == info.length && digest(&staged.path)? == info.sha256,
+            "staged artifact mismatch"
+        );
+        // A registered editor can save while the artifact is staging.
+        // Hold the final guard until no-replace publication has completed.
+        let guard = self
+            .editor
+            .as_deref()
+            .map(broker::WorkspaceState::lock)
+            .transpose()?;
+        ensure!(
+            guard.as_deref().is_none_or(|edit| *edit == local.edit),
+            "project edited since submission"
+        );
+        let live = self.capture(Path::new(&local.entry))?;
+        ensure!(
+            live.digest == local.snapshot,
+            "project changed since submission"
+        );
+        ensure!(
+            directory(&self.output)? == self.output_id,
+            "project output directory changed"
+        );
+        let current = fs::symlink_metadata(&staged.path)?;
+        let created = staged.file.metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && current.mode() & 0o777 == 0o600
+                && current.len() == info.length
+                && (current.dev(), current.ino()) == (created.dev(), created.ino())
+                && parent.metadata()?.mode() & 0o777 == 0o700,
+            "artifact staging or output directory changed"
+        );
+        fs::hard_link(&staged.path, pinned.join(destination))
+            .context("install new artifact without replacing an existing path")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/build_jobs.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/build_pull.rs"]
+mod pull_tests;

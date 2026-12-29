@@ -1,6 +1,9 @@
 # WATT build tools and distributed test workers
 
-**WATT-076 design.** The CLI and MCP operations here are proposed.
+**WATT-076 design and component tests.** The CLI parser and stdio MCP session
+share one broker through a private Linux socket in the component tests.
+The examples below describe the approved interface and require the
+local broker. A stock CLI without that adapter cannot run them.
 The local Rust test worker experiment exercises the compiler project's
 test adapter. Other WATT projects use the native WATT adapter by default.
 
@@ -26,11 +29,54 @@ The following operations share one native implementation.
 | Artifact pull | Stage and verify a chosen artifact at an authorized destination on explicit request |
 | Worker add | Owner-authorized setup of a compatible local or SSH worker |
 
-Names and argument spelling need review. Commands such as
-`watt build submit`, `watt build status`, `watt build artifact get`
-and `watt build worker add` illustrate the intended namespace only.
-The existing `watt build FILE -o OUTPUT` and `watt test FILE` remain
-valid, including literal paths that resemble proposed command words.
+### Local job requests
+
+The operator starts a private service explicitly and authorizes a
+project and its permissions. The Linux transport binds one approved session
+to a socket in an owner-only directory. The host checks the session on
+every turn and advances worker cleanup even without a polling client.
+A tool request cannot choose that endpoint, a project root, a compiler
+or an SSH host. This requires no network port or background installation.
+
+| Command after `watt build` | MCP tool | Tool arguments |
+| --- | --- | --- |
+| `submit --source FILE --recipe build` | `build_submit` | `source`, `recipe` (`build` or `test`) |
+| `status --job ID` | `build_status` | `job` |
+| `cancel --job ID` | `build_cancel` | `job` |
+| `result --job ID` | `build_result` | `job` |
+| `artifact list --job ID` | `build_artifact_list` | `job` |
+| `artifact get --job ID --artifact NAME` | `build_artifact_get` | `job`, `artifact`, optional `offset` and `length` |
+| `artifact pull --job ID --artifact NAME --destination FILE` | `build_artifact_pull` | `job`, `artifact`, `destination` |
+
+For a test job, use `submit --source FILE --recipe test`. A read
+starts at byte zero unless `--offset N` is present. Use `--length N`
+to request 1 through 65,536 bytes, with 65,536 as the default. The
+destination is one new file name under the approved output directory.
+Use an attached value such as `--destination=--result.wasm` for names
+that may look like options. Read access by itself does not allow installation.
+
+Each connection carries one bounded JSON request followed by a write
+half-close and one reply. The service uses the lower of the client's
+reply allowance and the host's frame limit. It checks that an acknowledgement
+will fit before starting a job, cancelling one or installing a product.
+A full connection queue fails before transmission. After sending a request,
+a lost reply leaves the outcome uncertain. Check the job and destination
+before deciding how to recover. Clients never replay the request automatically.
+
+A cancellation can stop a worker before the host can retire its reservation.
+In that case the local reply has a null result and `"unconfirmed":"cancel"`.
+The CLI adapter returns an error and MCP reports a tool error. Check the
+same job's status with read permission. Host ticks continue settling the
+original reservation after session revocation, without accepting requests
+or delivering buffered replies for the revoked session.
+
+The component tests use an isolated worker fixture. Service startup,
+durable restart recovery and enforcement of host-wide resource budgets
+remain separate acceptance work.
+
+An explicit job selector distinguishes these operations from
+`watt build FILE -o OUTPUT`. For example, `watt build submit -o result.wasm`
+still names a source file. WATTLE keeps the existing file grammar.
 There is no required CI script, Git repository, GitHub workflow or
 NixOS knowledge.
 
@@ -156,6 +202,21 @@ removes only this operation's temporary file. The worker cannot choose
 the client's destination. An authorized client can list and read an
 older immutable result by its exact ID and original snapshot. A stale
 result cannot be installed into the active workspace.
+
+The in-process broker keeps installation disabled for an ordinary
+registration. A host that exclusively owns the source writers and
+private output directory can register a fresh coordinated project.
+Every save must run through its editor handle, including writes that
+may fail after changing files. Drain in-flight saves before transferring
+ownership. The handle expires with its project. Do not enable this
+mode for a directory also edited by independent processes.
+
+An authenticated session needs explicit installation permission in
+addition to artifact read access. Snapshot capture and the final
+check and link share the editor guard. A busy editor causes a retryable
+refusal. A save invalidates older installs even if later edits restore
+the same bytes without submitting a job. This contract does not enable
+any public command or grant a remote worker access to local paths.
 
 ## Compiler project adapter
 
@@ -297,6 +358,135 @@ admission by itself; that service must reserve resources first.
    original tests. Record source, toolchain, worker, artifacts, test
    inventory, receipts, results and elapsed times.
 
-No MCP server, generic adapter, distributed worker, project manifest
-format or artifact retrieval service is implemented by this design.
-The existing local libtest proof is intentionally separate.
+The component tests exercise the local job lifecycle, typed client
+requests and explicit retrieval. End-to-end startup, durable receipts,
+physical resource enforcement and cross-host acceptance remain separate
+requirements. The compiler project has its own libtest adapter checks.
+
+### Host resource admission component (candidate)
+
+`src/build_jobs/admission.rs` provides the native coordinator's host-local
+reservation core, separately from the project/wire broker. The operator must
+provision one canonical, owner-private ledger for **all** cooperating
+worktrees and workers on a physical host. Explicit `Pool::initialize_new`
+creates a previously nonexistent directory; reopening never initializes
+missing controls. Tickets bind a kernel-generated persisted epoch and gate
+inode, so a stale ticket cannot address a replacement pool. It binds a durable FIFO ticket to
+explicit CPU IDs, RAM/disk maxima, verified read-only artifact roots with
+manifest digests, declared mutable directories, and independent private
+scratch and raw-profile directories. The aggregate budget and live available
+capacity are host inputs, not public job parameters. Resource overlap includes
+canonical ancestry and inode identity; incompatible seals cannot share a root.
+The local primitive requires the same actual kernel mount ID and mount namespace
+for ledger and resource roots, rejects nested mounts and untrusted ancestors,
+and revalidates every active root before further admission. Ancestor trust is
+checked before and after each probe; the mount ID and mode are obtained from
+an inode-checked, no-follow O_PATH descriptor, never by opening a resource
+for I/O. Cross-mount and
+cross-namespace resources require a future physical-host coordinator, not a
+lexical alias exception. The short ledger lock serializes only state transactions;
+contention retries are bounded at 250 ms, then the caller may reschedule. A compatible light
+job may start while an earlier heavy job holds independent resources. A blocked
+older request may be passed only when the newcomer will not consume the older
+request's future capacity or resources. The scheduler ranks older requests
+against earlier reservations, then reserves aggregate currently eligible older
+capacity, including eligible jobs compatible with each blocked older future
+reservation. A nominally runnable middle ticket blocked by an older reservation
+cannot become a global barrier for a disjoint light job.
+There is no fixed two-job cap in the component.
+
+The controller must enforce actual CPU affinity, resource ceilings, verified
+immutable snapshots and recipe restrictions, feed current host capacity after
+safety floors, and retain every output/profile/test result. It must release a
+reservation explicitly after its complete process tree is reaped and output
+flushes finish. A transient busy lock returns an error without consuming the
+lease; retry the same exact token. A completed exact-token release is idempotent.
+Cancel a pending reservation without launching it. Lost active
+reservations are durable and fail closed; this candidate does not automatically
+reclaim them, and recovery requires an independently verified process-tree
+reconciler before operational use. The coordinator is cooperative, not a
+sandbox against same-UID mutation. One machine-local ledger does not coordinate
+other VMs on the same physical host; the owning admission service must include
+those reservations in its capacity policy. Existing global locks and gates
+continue to apply until all overlapping actions are migrated to the shared
+admission service. This component is not yet attached to the public broker,
+remote worker, or developer acceptance runs.
+
+The focused std-only unit fixture can be checked without rebuilding WATT:
+compile `src/build_jobs/admission.rs` as a Rust test executable, then run that
+executable. The tests cover admission while an active heavy reservation remains,
+a distinct worker process using the same ledger, same mutable path/CPU denial,
+RAM and disk admission, queue fairness, cancellation/release, private resource
+identity changes, active-root drift, epoch replacement, bounded contention,
+and fail-closed orphan/corruption handling. The full native
+acceptance and coverage gates still apply when integrated.
+
+#### Coordinated local worker lifecycle pilot (candidate)
+
+The host-only `Project::open_reserved` requires an owner-reviewed SHA-256
+identity for an executable read-only compiler artifact. `reserved::Policy`
+binds one host ledger, explicit CPU IDs and RAM/disk reservation estimates,
+and an owner-private profile parent. `Broker::submit_reserved` accepts this
+policy only from the trusted in-process operator, binds the broker to one
+ledger epoch and checks every registered project's paths against the profile
+parent. Public wire/CLI/MCP submission still uses the original conservative
+local-worker gate; it cannot select this route or mix with unsettled reserved
+jobs. Older noncooperating jobs still require the existing global exclusion.
+
+The pilot makes an independent private scratch and profile directory, captures
+an immutable source snapshot, checks compiler seal/digest, and acquires the
+physical-host ledger lease before spawning the fixed build/test recipe. The
+Project retains the lease instead of moving it into the worker closure. The
+actual fixed child must be reaped, scoped output readers joined, and worker
+operations complete before this proof permits release. A failed wait or panic
+leaves a durable reservation and preserves scratch evidence. A transient
+release error retains the same token for retry. The host can call
+`Broker::reap_finished` on a maintenance tick, including after a session
+expires. A fair cursor visits at most one registered project and one reservation
+per tick, advancing even on an error and never waiting for a contended ledger
+gate. This bounds the number of lock/reap attempts independently of the queue;
+storage sync and OS calls are not strict real-time guarantees. Both submission
+paths also perform one such step. The broker keeps one pending failure and
+a saturating count for the host. The next host tick reports these failures
+even if its own step succeeds. Clients receive no other project's details.
+A retained unrelated orphan does not turn a
+reserved submission into a global broker error: its claims remain durable and
+are checked by the actual ledger, while the legacy unreserved path still
+requires all reservations retired. They join only finished workers and retry
+durable release without a client poll or extra read/cancellation grants. A
+standalone project performs a bounded retry for its own reservation before its
+next submission. The host still needs to schedule maintenance ticks.
+Terminal receipts, artifact reads and publication remain blocked until the
+lease is durably retired. Profiles are kept separately for the trusted operator;
+this pilot does not yet turn them into authenticated coverage receipts. A denied
+one-shot submission cancels its pending ticket and reports retryable contention;
+failed cancellation or uncertain ledger commit retains evidence and fails closed.
+A persistent pending queue with recovery and authenticated identity is still an
+integration requirement, not a cached or fabricated test verdict.
+
+Source-only regressions exercise an actual sealed test fixture subprocess held
+at a FIFO rendezvous, a separate short fixture worker admitted while the long
+worker remains live, a conflicting request denied before launch, wrong compiler
+identity and ledger epoch denial, terminal read blocked on a held ledger gate,
+exact release retry and absent-reap proof. These fixture profiles are synthetic
+and not counted as production coverage. The owning service must still implement
+and verify actual CPU affinity, physical-host/VM capacity accounting, native
+memory/disk enforcement, verified process-tree containment/recovery, queue
+persistence and real profile collection. Do not expose the pilot as a public
+operation or bypass current run locks until those gates and all cooperating
+controllers are migrated.
+
+### Immutable in-process artifact reads (candidate)
+
+A completed product owns the fixed manifest row and immutable boxed bytes
+inside a private module. The first authorized read verifies the exact digest,
+length and, for Wasm, the complete build-profile module validation; the result
+is cached only for that object, including a failure. A new or replaced product
+cannot inherit another product's validation even when names or digests match.
+Every bounded broker chunk still checks the current authenticated session,
+project, read grant, completed receipt/manifest and offset/length before
+copying at most 64 KiB. No full-size rehash or payload copy is needed per chunk.
+Local and remote installation continue to revalidate before publishing; the
+wire protocol and remote client verification are unchanged. This scope is
+in-process immutable lifetime only, not durable artifact storage or a remote
+streaming protocol; persistence across service restart remains separate.

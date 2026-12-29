@@ -1,0 +1,819 @@
+use super::*;
+use crate::build_jobs::{
+    broker::{Broker, Grants, Request, Response},
+    Limits, Recipe, Status,
+};
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn cpus(values: &[u32]) -> BTreeSet<u32> {
+    values.iter().copied().collect()
+}
+fn available() -> admission::Available {
+    admission::Available {
+        cpus: cpus(&[0, 1]),
+        memory: 100,
+        disk: 100,
+    }
+}
+struct Fixture {
+    root: Scratch,
+    compiler: PathBuf,
+    profiles: PathBuf,
+    pool: admission::Pool,
+}
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
+            .canonicalize()?
+            .join(format!(
+                "watt-reserved-worker-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let cleanup = Scratch(root.clone());
+        let profiles = root.join("profiles");
+        DirBuilder::new().mode(0o700).create(&profiles)?;
+        let pool = admission::Pool::initialize_new(
+            &root.join("ledger"),
+            admission::Budget {
+                cpus: cpus(&[0, 1]),
+                memory: 100,
+                disk: 100,
+                jobs: 32,
+            },
+        )?;
+        // Test-only compiler stand-in. This is a fixed, sealed local fixture,
+        // not an arbitrary production recipe. A FIFO barrier holds one actual
+        // worker process until the test releases it; no sleep-based ordering.
+        let compiler = root.join("compiler");
+        // Find the installed test helper before the worker clears PATH.
+        let mkfifo = std::env::split_paths(&std::env::var_os("PATH").context("test PATH")?)
+            .map(|root| root.join("mkfifo"))
+            .find(|path| path.is_file())
+            .context("test mkfifo")?;
+        // Preserve the executable name for multicall coreutils installations.
+        let mkfifo = std::path::absolute(mkfifo)?;
+        let helper = mkfifo
+            .to_str()
+            .context("test helper path")?
+            .replace('\'', "'\\''");
+        fs::write(&compiler,format!("#!/bin/sh\nset -eu\ncase \"$2\" in ./long.watt) '{helper}' ../ready; IFS= read -r line < ../ready;; esac\nprintf 'synthetic profile only' > \"$LLVM_PROFILE_FILE\"\nprintf 'PASS fixture\\n'\n"))?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+        Ok(Self {
+            root: cleanup,
+            compiler,
+            profiles,
+            pool,
+        })
+    }
+    fn project(&self, id: &str) -> Result<Project> {
+        let dir = self.root.0.join(id);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let root = dir.join("source");
+        let storage = dir.join("jobs");
+        let output = dir.join("output");
+        for path in [&root, &storage, &output] {
+            DirBuilder::new().mode(0o700).create(path)?;
+        }
+        fs::write(root.join("short.watt"), "(module)")?;
+        fs::write(root.join("long.watt"), "(module)")?;
+        Project::open_reserved(
+            id.into(),
+            root,
+            storage,
+            output,
+            Limits {
+                files: 2,
+                input_bytes: 4096,
+                output_bytes: 4096,
+                time: Duration::from_secs(8),
+                jobs: 8,
+            },
+            self.compiler.clone(),
+            &digest(&self.compiler)?,
+        )
+    }
+    fn policy(&self, cpu: u32) -> Result<Policy> {
+        Policy::new(
+            self.pool.clone(),
+            cpus(&[cpu]),
+            40,
+            40,
+            self.profiles.clone(),
+        )
+    }
+}
+const PILOT: Grants = Grants {
+    build: false,
+    test: true,
+    read: true,
+    cancel: true,
+};
+fn wait_until(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if condition()? {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "reserved fixture deadline exceeded"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn broker_status(
+    b: &mut Broker,
+    s: &crate::build_jobs::broker::Session,
+    job: &str,
+) -> Result<Status> {
+    match b.dispatch(s, Request::Status { job: job.into() })? {
+        Response::Status { status, .. } => Ok(status),
+        _ => anyhow::bail!("unexpected status response"),
+    }
+}
+
+#[test]
+fn actual_short_reserved_worker_finishes_while_independent_long_worker_is_live() -> Result<()> {
+    let f = Fixture::new()?;
+    let long = f.project("long")?;
+    let storage = long.storage.clone();
+    let short = f.project("short")?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(long)?;
+    b.register(short)?;
+    let a = b.authorize("long", PILOT)?;
+    let c = b.authorize("short", PILOT)?;
+    let policy0 = f.policy(0)?;
+    let policy1 = f.policy(1)?;
+    let h = b.submit_reserved(
+        &a,
+        Recipe::Test,
+        Path::new("long.watt"),
+        &policy0,
+        &available(),
+    )?;
+    let barrier = storage.join(&h.job).join("ready");
+    wait_until(|| Ok(barrier.exists()))?;
+    let conflict = b
+        .submit_reserved(
+            &c,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy0,
+            &available(),
+        )
+        .unwrap_err();
+    ensure!(
+        conflict.to_string().contains("host admission busy"),
+        "unexpected conflict: {conflict:#}"
+    );
+    // Legacy dispatch cannot jump the shared admission barrier.
+    assert!(b
+        .dispatch(
+            &c,
+            Request::Submit {
+                recipe: Recipe::Test,
+                entry: "short.watt".into()
+            }
+        )
+        .is_err());
+    let s = b.submit_reserved(
+        &c,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy1,
+        &available(),
+    )?;
+    wait_until(|| Ok(broker_status(&mut b, &c, &s.job)? == Status::Succeeded))?;
+    assert_eq!(broker_status(&mut b, &a, &h.job)?, Status::Running);
+    assert!(f.profiles.join(&s.job).join("worker-%p.profraw").is_file());
+    // Only the test's own nonblocking FIFO writer; no signal to another job.
+    wait_until(|| {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(0x800)
+            .open(&barrier)
+        {
+            Ok(mut file) => {
+                file.write_all(b"release\n")?;
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(6) => Ok(false), // ENXIO: reader not open yet
+            Err(e) => Err(e.into()),
+        }
+    })?;
+    wait_until(|| Ok(broker_status(&mut b, &a, &h.job)? == Status::Succeeded))?;
+    assert!(f.profiles.join(&h.job).join("worker-%p.profraw").is_file());
+    assert!(!storage.join(&h.job).exists());
+    Ok(())
+}
+
+#[test]
+fn completed_reserved_receipt_waits_for_durable_release_and_retries_same_lease() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.project("short")?;
+    let policy = f.policy(0)?;
+    let job = p.submit_reserved(Recipe::Test, Path::new("short.watt"), &policy, &available())?;
+    wait_until(|| {
+        Ok(p.jobs[&job.job]
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished()))
+    })?;
+    let root = f.root.0.join("ledger");
+    let gate = File::open(root.join("gate"))?;
+    gate.lock()?;
+    assert!(p.result(&job.job).is_err());
+    assert!(p.reservations.contains_key(&job.job));
+    assert!(p.list(&job.job).is_err());
+    assert!(p.storage.join(&job.job).is_dir());
+    drop(gate);
+    assert_eq!(p.result(&job.job)?.status, Status::Succeeded);
+    assert!(!p.reservations.contains_key(&job.job));
+    assert!(!p.storage.join(&job.job).exists());
+    assert_eq!(p.get(&job.job, "stdout")?, b"PASS fixture\n");
+    assert!(f
+        .profiles
+        .join(&job.job)
+        .join("worker-%p.profraw")
+        .is_file());
+    Ok(())
+}
+
+#[test]
+fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Result<()> {
+    let f = Fixture::new()?;
+    let p = f.project("short")?;
+    let policy = f.policy(0)?;
+    let dir = p.storage.join("reserved-proof");
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut reservation = policy.prepare(&p, "reserved-proof", Scratch(dir.clone()))?;
+    assert!(reservation.start(&available())?);
+    reservation.before_spawn();
+    assert!(reservation.settle().is_err());
+    assert!(dir.is_dir());
+    assert!(reservation.profiles.is_dir());
+    // Simulate a verified spawn failure, not a process which may still exist.
+    reservation.spawn_failed();
+    reservation.settle()?;
+    drop(reservation);
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[test]
+fn host_only_broker_pilot_binds_one_pool_and_requires_reviewed_compiler() -> Result<()> {
+    let f = Fixture::new()?;
+    let a = f.project("a")?;
+    let b = f.project("b")?;
+    let invalid = Project::open_reserved(
+        "bad".into(),
+        b.root.clone(),
+        b.storage.clone(),
+        b.output.clone(),
+        b.limits,
+        f.compiler.clone(),
+        &"0".repeat(64),
+    );
+    assert!(invalid.is_err());
+    let mut broker = Broker::new(2, 2)?;
+    broker.register(a)?;
+    broker.register(b)?;
+    let first = broker.authorize("a", PILOT)?;
+    let second = broker.authorize("b", PILOT)?;
+    let policy = f.policy(0)?;
+    let one = broker.submit_reserved(
+        &first,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        &available(),
+    )?;
+    wait_until(|| Ok(broker_status(&mut broker, &first, &one.job)? == Status::Succeeded))?;
+    let another = admission::Pool::initialize_new(
+        &f.root.0.join("foreign-ledger"),
+        admission::Budget {
+            cpus: cpus(&[0, 1]),
+            memory: 100,
+            disk: 100,
+            jobs: 32,
+        },
+    )?;
+    let foreign = Policy::new(another, cpus(&[1]), 40, 40, f.profiles.clone())?;
+    assert!(broker
+        .submit_reserved(
+            &second,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &foreign,
+            &available()
+        )
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_finish_without_result_read_does_not_strand_project() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.project("quiet")?;
+    let policy = f.policy(0)?;
+    let submit = |p: &mut Project| {
+        p.submit_reserved(Recipe::Test, Path::new("short.watt"), &policy, &available())
+    };
+    let first = submit(&mut p)?;
+    wait_until(|| {
+        Ok(p.jobs[&first.job]
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished()))
+    })?;
+    // Nobody has requested Status or Result. A finished worker must not
+    // retain a host reservation just because its client is no longer polling.
+    let second = submit(&mut p)?;
+    assert_ne!(first.job, second.job);
+    assert_eq!(p.result(&first.job)?.status, Status::Succeeded);
+    assert_eq!(p.result(&second.job)?.status, Status::Succeeded);
+    assert_eq!(p.get(&first.job, "stdout")?, b"PASS fixture\n");
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_revocation_cannot_hold_another_project() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(f.project("first")?)?;
+    b.register(f.project("next")?)?;
+    let sender = b.authorize(
+        "first",
+        Grants {
+            read: false,
+            cancel: false,
+            ..PILOT
+        },
+    )?;
+    let reader = b.authorize("next", PILOT)?;
+    let policy = f.policy(0)?;
+    let job = b.submit_reserved(
+        &sender,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        &available(),
+    )?;
+    b.revoke(&sender)?;
+    // The marker follows all fixture work. Allow for the final exit, pipe
+    // drain and reap. No other session has access to the first project.
+    wait_until(|| Ok(f.profiles.join(&job.job).join("worker-%p.profraw").exists()))?;
+    let mut next = None;
+    wait_until(|| {
+        match b.submit_reserved(
+            &reader,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            &available(),
+        ) {
+            Ok(id) => {
+                next = Some(id);
+                Ok(true)
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    })?;
+    let next = next.context("second project did not start")?;
+    wait_until(|| Ok(broker_status(&mut b, &reader, &next.job)? == Status::Succeeded))?;
+    assert!(broker_status(&mut b, &sender, &job.job).is_err());
+    let owner = b.authorize("first", PILOT)?;
+    assert_eq!(broker_status(&mut b, &owner, &job.job)?, Status::Succeeded);
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_cancel_retries_publication_after_reap() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.project("held")?;
+    let policy = f.policy(0)?;
+    let job = p.submit_reserved(Recipe::Test, Path::new("long.watt"), &policy, &available())?;
+    let dir = p.storage.join(&job.job);
+    wait_until(|| Ok(dir.join("ready").exists()))?;
+    let gate = File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let error = p.cancel(&job.job).unwrap_err();
+    assert!(error.is::<crate::build_jobs::Unconfirmed>());
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert!(p.jobs[&job.job].worker.is_none());
+    assert!(p.reservations.contains_key(&job.job));
+    assert!(dir.is_dir());
+    assert!(p.list(&job.job).is_err());
+    assert!(p.get(&job.job, "stdout").is_err());
+    drop(gate);
+    assert_eq!(p.cancel(&job.job)?, Status::Cancelled);
+    assert_eq!(p.result(&job.job)?.status, Status::Cancelled);
+    assert!(p.list(&job.job)?.is_empty());
+    assert!(p.get(&job.job, "stdout").is_err());
+    assert!(!p.reservations.contains_key(&job.job));
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[test]
+fn submit_only_client_does_not_block_legacy_admission_after_exit() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(f.project("quiet")?)?;
+    b.register(f.project("next")?)?;
+    let sender = b.authorize(
+        "quiet",
+        Grants {
+            read: false,
+            cancel: false,
+            ..PILOT
+        },
+    )?;
+    let next = b.authorize("next", PILOT)?;
+    let policy = f.policy(0)?;
+    let job = b.submit_reserved(
+        &sender,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        &available(),
+    )?;
+    let mut accepted = None;
+    wait_until(|| {
+        match b.dispatch(
+            &next,
+            Request::Submit {
+                recipe: Recipe::Test,
+                entry: "short.watt".into(),
+            },
+        ) {
+            Ok(Response::Submit { identity }) => {
+                accepted = Some(identity);
+                Ok(true)
+            }
+            Err(error) if error.to_string() == "local broker worker busy" => Ok(false),
+            Err(error) => Err(error),
+            _ => anyhow::bail!("unexpected admission response"),
+        }
+    })?;
+    let id = accepted.context("legacy submission did not start")?;
+    wait_until(|| Ok(broker_status(&mut b, &next, &id.job)? == Status::Succeeded))?;
+    assert!(broker_status(&mut b, &sender, &job.job).is_err());
+    assert!(b
+        .dispatch(&sender, Request::Cancel { job: job.job })
+        .is_err());
+    b.reap_finished()?;
+    Ok(())
+}
+
+// A real reserved worker finishes while its lease cannot be released.
+// Installing an artifact must also honor a completed A -> B -> A edit.
+fn exercise_reserved_pull(restore: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new()?;
+    let p = f.project("guarded")?;
+    let storage = p.storage.clone();
+    let out = p.output.clone();
+    let mut b = Broker::new(1, 1)?;
+    let editor = b.register_coordinated(p)?;
+    let s = b.authorize_pull(&editor, PILOT)?;
+    let job = b
+        .submit_reserved(
+            &s,
+            Recipe::Test,
+            Path::new("long.watt"),
+            &f.policy(0)?,
+            &available(),
+        )?
+        .job;
+    let barrier = storage.join(&job).join("ready");
+    wait_until(|| Ok(barrier.exists()))?;
+    assert_eq!(broker_status(&mut b, &s, &job)?, Status::Running);
+    if restore {
+        for contents in ["(module $b)", "(module)"] {
+            editor.edit(|root| {
+                fs::write(root.join("long.watt"), contents)?;
+                Ok(())
+            })?;
+        }
+    }
+    let pull = || Request::Pull {
+        job: job.clone(),
+        artifact: "stdout".into(),
+        destination: "output.txt".into(),
+    };
+    let gate = File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    wait_until(|| {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(0x800)
+            .open(&barrier)
+        {
+            Ok(mut file) => {
+                file.write_all(b"release\n")?;
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(6) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })?;
+    wait_until(|| {
+        let Err(error) = b.dispatch(&s, pull()) else {
+            anyhow::bail!("early pull")
+        };
+        if error.to_string() == "job still running" {
+            return Ok(false);
+        }
+        ensure!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind())
+                == Some(std::io::ErrorKind::WouldBlock),
+            "unexpected pull error: {error:#}"
+        );
+        Ok(true)
+    })?;
+    assert!(storage.join(&job).is_dir());
+    assert!(fs::read_dir(&out)?.next().is_none());
+    drop(gate);
+    if restore {
+        let Err(error) = b.dispatch(&s, pull()) else {
+            anyhow::bail!("stale install")
+        };
+        assert_eq!(error.to_string(), "project edited since submission");
+        assert!(fs::read_dir(&out)?.next().is_none());
+    } else {
+        assert!(
+            matches!(b.dispatch(&s,pull())?, Response::Pull {job:id, artifact, destination}
+            if id == job && artifact.length == 13 && destination == "output.txt")
+        );
+        let path = out.join("output.txt");
+        let before = fs::symlink_metadata(&path)?;
+        assert_eq!(before.nlink(), 1);
+        assert!(b.dispatch(&s, pull()).is_err());
+        assert_eq!(before.ino(), fs::symlink_metadata(&path)?.ino());
+        assert_eq!(fs::read(path)?, b"PASS fixture\n");
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
+    }
+    assert!(
+        matches!(b.dispatch(&s,Request::Get {job:job.clone(),artifact:"stdout".into(),offset:0,length:4})?,Response::Get{bytes,..} if bytes==b"PASS")
+    );
+    assert!(!storage.join(&job).exists());
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_pull_retries_after_durable_release() -> Result<()> {
+    exercise_reserved_pull(false)
+}
+
+#[test]
+fn independent_reserved_pull_refuses_reverted_edit_but_get_still_reads() -> Result<()> {
+    exercise_reserved_pull(true)
+}
+
+// A CLI submits a typed request. A separate MCP session can read it, but
+// only an explicit installation grant permits writing into the output root.
+#[test]
+fn build_frontends_share_a_reserved_job_and_keep_installation_authority_separate() -> Result<()> {
+    use crate::build_jobs::{broker::Session, frontend};
+    use serde_json::{json, Value};
+    use std::io::Cursor;
+    fn words(parts: &[&str]) -> Result<Request> {
+        frontend::command(&parts.iter().map(|s| s.to_string()).collect::<Vec<_>>())?
+            .context("missing typed command")
+    }
+    fn exchange(
+        broker: &mut Broker,
+        session: &Session,
+        job: &str,
+        destination: &str,
+    ) -> Result<Vec<Value>> {
+        let mut lines = String::new();
+        for msg in [
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"build_artifact_list","arguments":{"job":job}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"build_artifact_get","arguments":{"job":job,"artifact":"stdout","offset":5,"length":8}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"build_artifact_pull","arguments":{"job":job,"artifact":"stdout","destination":destination},"_meta":{"install":true}}}),
+        ] {
+            lines.push_str(&msg.to_string());
+            lines.push('\n');
+        }
+        let mut output = Vec::new();
+        frontend::stdio(Cursor::new(lines), &mut output, 4096, |request| {
+            Ok(serde_json::to_value(broker.dispatch(session, request)?)?)
+        })?;
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(replies.len(), 4);
+        for (i, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["id"], i);
+            assert!(reply.get("error").is_none());
+        }
+        Ok(replies)
+    }
+    let f = Fixture::new()?;
+    let p = f.project("shared")?;
+    let out = p.output.clone();
+    let mut b = Broker::new(1, 3)?;
+    let editor = b.register_coordinated(p)?;
+    let submitter = b.authorize("shared", PILOT)?;
+    let read = Grants {
+        test: false,
+        cancel: false,
+        ..PILOT
+    };
+    let reader = b.authorize("shared", read)?;
+    let installer = b.authorize_pull(&editor, read)?;
+    let source = "my app/main.watt";
+    editor.edit(|root| {
+        fs::create_dir(root.join("my app"))?;
+        fs::write(root.join(source), "(module)")?;
+        Ok(())
+    })?;
+    let Request::Submit { recipe, entry } =
+        words(&["submit", "--source", source, "--recipe", "test"])?
+    else {
+        anyhow::bail!("expected a submission")
+    };
+    assert_eq!(entry, source);
+    let id = b.submit_reserved(
+        &submitter,
+        recipe,
+        Path::new(&entry),
+        &f.policy(0)?,
+        &available(),
+    )?;
+    let job = &id.job;
+    wait_until(|| Ok(broker_status(&mut b, &submitter, job)? == Status::Succeeded))?;
+    let list =
+        serde_json::to_value(b.dispatch(&submitter, words(&["artifact", "list", "--job", job])?)?)?;
+    let get = serde_json::to_value(b.dispatch(
+        &submitter,
+        words(&[
+            "artifact",
+            "get",
+            "--job",
+            job,
+            "--artifact",
+            "stdout",
+            "--offset",
+            "5",
+            "--length",
+            "8",
+        ])?,
+    )?)?;
+    assert_eq!(get["bytes"], json!(b"fixture\n"));
+    let name = "saved result.txt";
+    assert!(fs::read_dir(&out)?.next().is_none());
+    let refused = exchange(&mut b, &reader, job, name)?;
+    assert_eq!(refused[1]["result"]["structuredContent"], list);
+    assert_eq!(refused[2]["result"]["structuredContent"], get);
+    assert_eq!(refused[3]["result"]["isError"], true);
+    assert!(fs::read_dir(&out)?.next().is_none());
+    b.revoke(&submitter)?;
+    let saved = exchange(&mut b, &installer, job, name)?;
+    assert_eq!(saved[1]["result"]["structuredContent"], list);
+    assert_eq!(saved[2]["result"]["structuredContent"], get);
+    let receipt = &saved[3]["result"]["structuredContent"];
+    assert_eq!(receipt["job"], id.job);
+    assert_eq!(receipt["destination"], name);
+    assert_eq!(receipt["artifact"], get["artifact"]);
+    assert_eq!(fs::read(out.join(name))?, b"PASS fixture\n");
+    let retry = words(&[
+        "artifact",
+        "pull",
+        "--job",
+        job,
+        "--artifact",
+        "stdout",
+        "--destination",
+        name,
+    ])?;
+    assert!(b.dispatch(&installer, retry).is_err());
+    assert_eq!(fs::read_dir(&out)?.count(), 1);
+    assert_eq!(fs::read(out.join(name))?, b"PASS fixture\n");
+    Ok(())
+}
+
+#[test]
+fn socket_cancel_preserves_uncertainty_until_an_owner_tick_retires_the_lease() -> Result<()> {
+    use crate::build_jobs::{
+        local::{Connection, Endpoint, Settings},
+        Unconfirmed,
+    };
+    use std::io::{Error, ErrorKind};
+    let f = Fixture::new()?;
+    let policy = f.policy(0)?;
+    let mut broker = Broker::new(1, 2)?;
+    let project = f.project("held")?;
+    let storage = project.storage.clone();
+    broker.register(project)?;
+    let session = broker.authorize("held", PILOT)?;
+    let reader = broker.authorize(
+        "held",
+        Grants {
+            cancel: false,
+            ..PILOT
+        },
+    )?;
+    let settings = Settings {
+        message_bytes: 4096,
+        clients: 1,
+        timeout: Duration::from_secs(3),
+    };
+    let socket = f.root.0.join("owner.sock");
+    let mut host = Endpoint::bind(&socket, settings)?;
+    let mut foreign = Endpoint::bind(&f.root.0.join("foreign.sock"), settings)?;
+    let mut other = Broker::new(1, 1)?;
+    other.register(f.project("other")?)?;
+    let first = other.authorize("other", PILOT)?;
+    let no_submit = || -> Result<admission::Available> { panic!("unexpected submission") };
+    foreign.tick(&mut other, &first, &policy, no_submit)?;
+    host.tick(&mut broker, &session, &policy, no_submit)?;
+    let id = broker
+        .submit_reserved(
+            &session,
+            Recipe::Test,
+            Path::new("long.watt"),
+            &policy,
+            &available(),
+        )?
+        .job;
+    let scratch = storage.join(&id);
+    wait_until(|| Ok(scratch.join("ready").exists()))?;
+    assert_eq!(broker_status(&mut broker, &session, &id)?, Status::Running);
+
+    // Cancel a real FIFO-blocked child while the ledger cannot commit.
+    let gate = File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let conn = Connection::open(&socket, settings)?;
+    let job = id.clone();
+    let client = std::thread::spawn(move || {
+        let missing = conn
+            .send(Request::Cancel {
+                job: "missing".into(),
+            })
+            .unwrap_err();
+        assert_eq!(missing.to_string(), "build operation declined");
+        conn.send(Request::Cancel { job }).unwrap_err()
+    });
+    let busy = |e: &anyhow::Error| {
+        assert_eq!(
+            e.downcast_ref::<Error>().map(Error::kind),
+            Some(ErrorKind::WouldBlock)
+        );
+    };
+    wait_until(|| {
+        if let Err(error) = host.tick(&mut broker, &session, &policy, no_submit) {
+            busy(&error);
+        }
+        Ok(client.is_finished())
+    })?;
+    let error = client.join().expect("cancel client panicked");
+    assert!(error.is::<Unconfirmed>());
+    assert_eq!(error.to_string(), Unconfirmed::Cancel.to_string());
+    assert!(error.downcast_ref::<Error>().is_none());
+
+    broker.revoke(&session)?;
+    busy(
+        &host
+            .tick(&mut broker, &session, &policy, no_submit)
+            .unwrap_err(),
+    );
+    assert!(scratch.is_dir());
+    drop(gate);
+
+    // The other listener has the same numeric session ID but a different
+    // broker. Neither it nor a substitute session may settle this lease.
+    assert!(foreign
+        .tick(&mut broker, &session, &policy, no_submit)
+        .is_err());
+    assert!(host.tick(&mut broker, &reader, &policy, no_submit).is_err());
+    assert!(scratch.is_dir());
+    let denied = host
+        .tick(&mut broker, &session, &policy, no_submit)
+        .unwrap_err();
+    assert_eq!(denied.to_string(), "session denied");
+    assert!(!scratch.exists());
+    assert_eq!(broker_status(&mut broker, &reader, &id)?, Status::Cancelled);
+    Ok(())
+}

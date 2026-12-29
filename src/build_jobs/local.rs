@@ -1,0 +1,412 @@
+//! Owner-private Linux transport for one authorized broker session.
+//! The operator owns the socket directory. The trusted local principal
+//! controls every client with access to that directory. A request never
+//! supplies an endpoint, a project, a worker, grants or admission policy.
+//!
+//! Each connection sends exactly one JSON document and half-closes.
+//! Requests are never automatically retried after an ambiguous disconnect.
+use super::admission::{checked_private_root, descriptor, pin_path, Available};
+use super::broker::{Broker, Request, Response, Session};
+use super::reserved::Policy;
+use super::Unconfirmed;
+use anyhow::{ensure, Context, Result};
+use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub message_bytes: usize,
+    pub clients: usize,
+    pub timeout: Duration,
+}
+
+impl Settings {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.message_bytes > 0
+                && self.clients > 0
+                && !self.timeout.is_zero()
+                && Instant::now().checked_add(self.timeout).is_some(),
+            "invalid local transport limits"
+        );
+        Ok(())
+    }
+}
+
+type Id = (u64, u64);
+fn parent(path: &Path) -> Result<Id> {
+    let dir = path.parent().context("missing socket directory")?;
+    let name = path.file_name().context("missing socket name")?;
+    ensure!(
+        dir.join(name).as_os_str() == path.as_os_str(),
+        "expected canonical socket path"
+    );
+    Ok(checked_private_root(dir)?)
+}
+
+fn socket_id(path: &Path) -> Result<Id> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.file_type().is_socket()
+            && metadata.nlink() == 1
+            && metadata.uid() == fs::metadata("/proc/self")?.uid()
+            && metadata.mode() & 0o777 == 0o600,
+        "expected a private build socket"
+    );
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    version: u8,
+    reply_bytes: usize,
+    request: Request,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    version: u8,
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unconfirmed: Option<Unconfirmed>,
+}
+
+/// Recheck the authorized socket on every connection. A long-lived MCP
+/// client must reconnect explicitly if the service has been replaced.
+pub struct Connection {
+    path: PathBuf,
+    parent: Id,
+    socket: Id,
+    inode: fs::File,
+    settings: Settings,
+}
+
+impl Connection {
+    pub fn open(path: &Path, settings: Settings) -> Result<Self> {
+        settings.check()?;
+        let root = parent(path)?;
+        let socket = socket_id(path)?;
+        let inode = pin_path(path)?;
+        let meta = inode.metadata()?;
+        ensure!(
+            (meta.dev(), meta.ino()) == socket,
+            "build socket changed during open"
+        );
+        let client = Self {
+            path: path.to_owned(),
+            parent: root,
+            socket,
+            inode,
+            settings,
+        };
+        client.check()?;
+        Ok(client)
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            parent(&self.path)? == self.parent && socket_id(&self.path)? == self.socket,
+            "build endpoint changed"
+        );
+        Ok(())
+    }
+
+    fn connect(&self) -> Result<UnixStream> {
+        // A blocking AF_UNIX connect can wait indefinitely when the queue
+        // is full. Fail a busy connection before sending any request.
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        connect(&fd, &SocketAddrUnix::new(descriptor(&self.inode))?)?;
+        let stream = UnixStream::from(fd);
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+
+    pub fn send(&self, request: Request) -> Result<Value> {
+        let cancelling = matches!(request, Request::Cancel { .. });
+        let bytes = serde_json::to_vec(&Call {
+            version: 1,
+            reply_bytes: self.settings.message_bytes,
+            request,
+        })?;
+        ensure!(
+            bytes.len() <= self.settings.message_bytes,
+            "build request too large"
+        );
+        self.check()?;
+        let start = Instant::now();
+        // Connect through the pinned socket even if the directory entry moves.
+        let mut stream = self.connect()?;
+        self.check()?;
+        let time_left = || {
+            self.settings
+                .timeout
+                .checked_sub(start.elapsed())
+                .filter(|t| !t.is_zero())
+                .context("build connection timed out")
+        };
+        let mut pending = &bytes[..];
+        while !pending.is_empty() {
+            stream.set_write_timeout(Some(time_left()?))?;
+            let n = stream.write(pending)?;
+            ensure!(n > 0, "build connection closed");
+            pending = &pending[n..];
+        }
+        stream.shutdown(Shutdown::Write)?;
+        let mut answer = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            stream.set_read_timeout(Some(time_left()?))?;
+            let n = stream.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            ensure!(
+                n <= self.settings.message_bytes - answer.len(),
+                "oversized build response"
+            );
+            answer.extend_from_slice(&buffer[..n]);
+        }
+        let reply: Reply = serde_json::from_slice(&answer).context("invalid build response")?;
+        ensure!(reply.version == 1, "unsupported build protocol");
+        if let Some(error) = reply.unconfirmed {
+            ensure!(
+                cancelling && reply.result.is_none(),
+                "invalid build response"
+            );
+            return Err(error.into());
+        }
+        reply
+            .result
+            .filter(Value::is_object)
+            .context("build operation declined")
+    }
+}
+
+fn encode(
+    response: Option<&Response>,
+    unconfirmed: Option<Unconfirmed>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let result = response.map(serde_json::to_value).transpose()?;
+    let bytes = serde_json::to_vec(&Reply {
+        version: 1,
+        result,
+        unconfirmed,
+    })?;
+    ensure!(bytes.len() <= limit, "oversized build reply");
+    Ok(bytes)
+}
+
+struct Pending {
+    stream: UnixStream,
+    accepted: Instant,
+    bytes: Vec<u8>,
+    written: Option<usize>,
+}
+
+impl Pending {
+    // At most one read or write per tick per client. A slowly written
+    // request cannot prevent polling, cancellation or maintenance.
+    fn advance(
+        &mut self,
+        settings: Settings,
+        dispatch: impl FnOnce(Request, usize) -> Result<Response>,
+    ) -> Result<bool> {
+        if self.accepted.elapsed() >= settings.timeout {
+            return Ok(false);
+        }
+        if let Some(sent) = self.written {
+            let n = match self.stream.write(&self.bytes[sent..]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                result => result?,
+            };
+            self.written = Some(sent + n);
+            return Ok(n != 0 && sent + n < self.bytes.len());
+        }
+        let mut buffer = [0; 8192];
+        let n = match self.stream.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            result => result?,
+        };
+        if n != 0 {
+            ensure!(
+                n <= settings.message_bytes - self.bytes.len(),
+                "oversized build request"
+            );
+            self.bytes.extend_from_slice(&buffer[..n]);
+            return Ok(true);
+        }
+        let call: Call = serde_json::from_slice(&self.bytes)?;
+        ensure!(call.version == 1, "unsupported build protocol");
+        let limit = settings.message_bytes.min(call.reply_bytes);
+        let (result, unconfirmed) = match dispatch(call.request, limit) {
+            Ok(mut response) => {
+                // Rust's error chain can mention host paths. Only the
+                // declared artifacts carry diagnostics for a client.
+                if let Response::Result { receipt } = &mut response {
+                    if receipt.error.is_some() {
+                        receipt.error = Some("build worker failure".into());
+                    }
+                }
+                (Some(response), None)
+            }
+            Err(error) => (None, error.downcast::<Unconfirmed>().ok()),
+        };
+        self.bytes = encode(result.as_ref(), unconfirmed, limit)?;
+        self.written = Some(0);
+        Ok(true)
+    }
+}
+
+/// Host-only worker pilot. A verified external resource controller
+/// supplies fresh observations and owns the server's lifetime.
+pub struct Endpoint {
+    listener: UnixListener,
+    connection: Connection,
+    clients: Vec<Pending>,
+    binding: Option<(std::sync::Arc<()>, u64)>,
+}
+
+impl Endpoint {
+    pub fn bind(path: &Path, settings: Settings) -> Result<Self> {
+        settings.check()?;
+        let root = parent(path)?;
+        // Pin the owner directory for bind. The kernel socket address
+        // stays short even in long, nested worktree ticket directories.
+        let dir = pin_path(path.parent().context("missing socket directory")?)?;
+        let meta = dir.metadata()?;
+        ensure!(
+            (meta.dev(), meta.ino()) == root,
+            "build socket parent changed"
+        );
+        let target = descriptor(&dir).join(path.file_name().context("missing socket name")?);
+        // bind never unlinks a live endpoint or a stale file.
+        let listener = UnixListener::bind(target)?;
+        let inode = pin_path(path)?;
+        let bound = inode.metadata()?;
+        ensure!(bound.file_type().is_socket(), "invalid build listener");
+        fs::set_permissions(descriptor(&inode), fs::Permissions::from_mode(0o600))?;
+        let connection = Connection::open(path, settings)?;
+        ensure!(
+            connection.parent == root && connection.socket == (bound.dev(), bound.ino()),
+            "build socket changed during bind"
+        );
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            connection,
+            clients: Vec::new(),
+            binding: None,
+        })
+    }
+
+    pub fn tick(
+        &mut self,
+        broker: &mut Broker,
+        session: &Session,
+        policy: &Policy,
+        mut observer: impl FnMut() -> Result<Available>,
+    ) -> Result<()> {
+        if let Some(bound) = &self.binding {
+            if !broker.live_binding(session, bound)? {
+                // Withhold even replies buffered under the old authorization.
+                // Maintenance errors still reach the host on a denied tick.
+                self.clients.clear();
+                broker.reap_finished()?;
+                anyhow::bail!("session denied");
+            }
+        }
+        self.connection.check()?;
+        if self.binding.is_none() {
+            self.binding = Some(broker.binding(session)?);
+        }
+        let settings = self.connection.settings;
+        if self.clients.len() < settings.clients {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true)?;
+                    self.clients.push(Pending {
+                        stream,
+                        accepted: Instant::now(),
+                        bytes: Vec::new(),
+                        written: None,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Failures in authentication and accept must never discard a
+        // pending maintenance error. Advance one turn even on idle ticks.
+        let maintenance = broker.reap_finished();
+        // Never dispatch Submit through the legacy unreserved path.
+        // Each operation, including chunk reads, checks the live session.
+        self.clients.retain_mut(|client| {
+            client
+                .advance(settings, |request, limit| match request {
+                    Request::Submit { recipe, entry } => {
+                        let free = observer()?;
+                        let identity = broker.submit_checked(
+                            session,
+                            recipe,
+                            Path::new(&entry),
+                            policy,
+                            &free,
+                            |identity| {
+                                encode(
+                                    Some(&Response::Submit {
+                                        identity: identity.clone(),
+                                    }),
+                                    None,
+                                    limit,
+                                )
+                                .map(drop)
+                            },
+                        )?;
+                        Ok(Response::Submit { identity })
+                    }
+                    request => {
+                        // The uncertain reply must also fit before cancellation.
+                        if matches!(request, Request::Cancel { .. }) {
+                            encode(None, Some(Unconfirmed::Cancel), limit)?;
+                        }
+                        broker.dispatch_checked(session, request, |reply| {
+                            encode(Some(reply), None, limit).map(drop)
+                        })
+                    }
+                })
+                .unwrap_or(false)
+        });
+        maintenance
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if self.connection.check().is_ok() {
+            let _ = fs::remove_file(&self.connection.path);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/build_endpoint_jobs.rs"]
+mod jobs;
+#[cfg(test)]
+#[path = "../../tests/unit/build_endpoint.rs"]
+mod tests;

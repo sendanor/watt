@@ -1,0 +1,796 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+fn cpu(ids: &[u32]) -> BTreeSet<u32> {
+    ids.iter().copied().collect()
+}
+fn budget() -> Budget {
+    Budget {
+        cpus: cpu(&[0, 1, 2, 3]),
+        memory: 100,
+        disk: 100,
+        jobs: 32,
+    }
+}
+fn free() -> Available {
+    Available {
+        cpus: cpu(&[0, 1, 2, 3]),
+        memory: 100,
+        disk: 100,
+    }
+}
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let p = PathBuf::from(std::env::var_os("HOME").unwrap())
+                .canonicalize()
+                .unwrap()
+                .join(format!(
+                    "watt-admission-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+            let mut mkdir = fs::DirBuilder::new();
+            use std::os::unix::fs::DirBuilderExt;
+            mkdir.mode(0o700);
+            match mkdir.create(&p) {
+                Ok(()) => return Self(p),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    fn dir(&self, name: &str) -> PathBuf {
+        let p = self.0.join(name);
+        fs::create_dir(&p).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+    fn artifact(&self, name: &str) -> PathBuf {
+        let p = self.dir(name);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o500)).unwrap();
+        p
+    }
+    fn pool(&self) -> Pool {
+        Pool::initialize_new(&self.0.join("ledger"), budget()).unwrap()
+    }
+    fn light(&self, name: &str, artifact: &Path, cpus: &[u32], memory: u64, disk: u64) -> Claim {
+        Claim::isolated(
+            cpu(cpus),
+            memory,
+            disk,
+            &[(artifact, PIN)],
+            &self.dir(&format!("{name}-scratch")),
+            &self.dir(&format!("{name}-profiles")),
+        )
+        .unwrap()
+    }
+    fn heavy(&self, name: &str, write: &Path, cpus: &[u32], memory: u64, disk: u64) -> Claim {
+        Claim::mutating(
+            cpu(cpus),
+            memory,
+            disk,
+            &[],
+            &[write],
+            &self.dir(&format!("{name}-scratch")),
+            &self.dir(&format!("{name}-profiles")),
+        )
+        .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn independent_short_test_starts_while_heavy_lease_is_still_active() {
+    let f = Fixture::new();
+    let a = f.pool();
+    let b = Pool::open(&f.0.join("ledger"), budget()).unwrap();
+    let cache = f.dir("build-cache");
+    let artifact = f.artifact("sealed");
+    let heavy = a.submit(f.heavy("heavy", &cache, &[0, 1], 60, 50)).unwrap();
+    let mut lease = a.try_start(heavy, &free()).unwrap().unwrap();
+    let short = b.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
+    let mut short_lease = b
+        .try_start(short, &free())
+        .unwrap()
+        .expect("compatible short job must not wait for heavy");
+    assert!(a.try_start(heavy, &free()).is_err()); // no duplicate execution
+    short_lease.release().unwrap();
+    lease.release().unwrap();
+}
+
+#[test]
+fn mutable_cpu_memory_and_disk_conflicts_are_independent() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let h = p.submit(f.heavy("heavy", &cache, &[0], 60, 60)).unwrap();
+    let mut active = p.try_start(h, &free()).unwrap().unwrap();
+    for (name, claim) in [
+        ("same-cache", f.heavy("writer", &cache, &[1], 5, 5)),
+        ("same-cpu", f.light("cpu", &artifact, &[0], 5, 5)),
+        ("ram", f.light("mem", &artifact, &[1], 41, 5)),
+        ("disk", f.light("disk", &artifact, &[1], 5, 41)),
+    ] {
+        let t = p.submit(claim).unwrap();
+        assert!(p.try_start(t, &free()).unwrap().is_none(), "{name}");
+        p.cancel(t).unwrap();
+    }
+    let t = p
+        .submit(f.light("observed", &artifact, &[2], 5, 5))
+        .unwrap();
+    for available in [
+        Available {
+            memory: 64,
+            ..free()
+        },
+        Available { disk: 64, ..free() },
+        Available {
+            cpus: cpu(&[0, 1, 3]),
+            ..free()
+        },
+    ] {
+        assert!(p.try_start(t, &available).unwrap().is_none());
+    }
+    p.try_start(t, &free()).unwrap().unwrap().release().unwrap();
+    active.release().unwrap();
+}
+
+#[test]
+fn blocked_older_request_keeps_its_resources_without_blocking_a_disjoint_light_job() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let h = p.submit(f.heavy("active", &cache, &[0], 40, 40)).unwrap();
+    let mut active = p.try_start(h, &free()).unwrap().unwrap();
+    let older = p.submit(f.heavy("older", &cache, &[1], 60, 60)).unwrap();
+    assert!(p.try_start(older, &free()).unwrap().is_none());
+    let light = p.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
+    let mut short = p.try_start(light, &free()).unwrap().unwrap();
+    let competing = p.submit(f.light("unfair", &artifact, &[1], 5, 5)).unwrap();
+    assert!(p.try_start(competing, &free()).unwrap().is_none());
+    active.release().unwrap();
+    assert!(p.try_start(competing, &free()).unwrap().is_none()); // older now runnable
+    let mut old = p.try_start(older, &free()).unwrap().unwrap();
+    assert!(p.cancel(older).is_err());
+    old.release().unwrap();
+    p.try_start(competing, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+    short.release().unwrap();
+}
+
+#[test]
+fn durable_active_record_is_not_erased_by_a_lost_controller_and_corruption_fails_closed() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let h = p.submit(f.heavy("lost", &cache, &[0], 20, 20)).unwrap();
+    drop(p.try_start(h, &free()).unwrap().unwrap());
+    let q = Pool::open(&f.0.join("ledger"), budget()).unwrap();
+    let t = q.submit(f.heavy("next", &cache, &[1], 20, 20)).unwrap();
+    assert!(q.try_start(t, &free()).unwrap().is_none());
+    q.cancel(t).unwrap();
+    assert!(q.cancel(h).is_err());
+    assert!(Pool::open(
+        &f.0.join("ledger"),
+        Budget {
+            memory: 101,
+            ..budget()
+        }
+    )
+    .is_err());
+    fs::write(f.0.join("ledger/ledger"), "invalid").unwrap();
+    assert!(q.submit(f.heavy("invalid", &cache, &[2], 20, 20)).is_err());
+}
+
+#[test]
+fn sealed_root_and_resource_identity_are_enforced() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let artifact = f.artifact("sealed");
+    let claim = f.light("candidate", &artifact, &[1], 5, 5);
+    let t = p.submit(claim).unwrap();
+    fs::rename(&artifact, f.0.join("previous")).unwrap();
+    let replacement = f.artifact("sealed");
+    assert!(p.try_start(t, &free()).is_err());
+    p.cancel(t).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(Claim::isolated(
+        cpu(&[1]),
+        5,
+        5,
+        &[(&replacement, PIN)],
+        &f.dir("scratch"),
+        &f.dir("profiles")
+    )
+    .is_err());
+}
+
+#[test]
+fn cross_process_worker() {
+    let Some(root) = std::env::var_os("WATT_ADMISSION_TEST_CHILD") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let p = Pool::open(&root.join("ledger"), budget()).unwrap();
+    let short = Claim::isolated(
+        cpu(&[2]),
+        5,
+        5,
+        &[(&root.join("sealed"), PIN)],
+        &root.join("child-scratch"),
+        &root.join("child-profiles"),
+    )
+    .unwrap();
+    p.try_start(p.submit(short).unwrap(), &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+    let conflict = Claim::mutating(
+        cpu(&[3]),
+        5,
+        5,
+        &[],
+        &[&root.join("cache")],
+        &root.join("child-scratch"),
+        &root.join("child-profiles"),
+    )
+    .unwrap();
+    let ticket = p.submit(conflict).unwrap();
+    assert!(p.try_start(ticket, &free()).unwrap().is_none());
+    p.cancel(ticket).unwrap();
+}
+
+#[test]
+fn separate_worker_process_shares_the_host_ledger() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    f.artifact("sealed");
+    f.dir("child-scratch");
+    f.dir("child-profiles");
+    let ticket = p
+        .submit(f.heavy("parent", &cache, &[0, 1], 60, 60))
+        .unwrap();
+    let mut active = p.try_start(ticket, &free()).unwrap().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    let name = format!(
+        "{}::cross_process_worker",
+        module_path!().split_once("::").unwrap().1
+    );
+    command
+        .env_clear()
+        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("WATT_ADMISSION_TEST_CHILD", &f.0)
+        .args([name.as_str(), "--exact"]);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    // Bound a regression that accidentally retains the ledger lock across
+    // the heavy lease. Kill/reap only our direct, test-owned child on timeout.
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("admission worker did not finish: {result:?}");
+            }
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    assert!(p.try_start(ticket, &free()).is_err());
+    active.release().unwrap();
+}
+
+#[test]
+fn external_cpu_pressure_does_not_make_an_older_disjoint_request_global() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let old = p.submit(f.heavy("old", &cache, &[0, 1], 70, 70)).unwrap();
+    let light = p.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
+    let pressure = Available {
+        cpus: cpu(&[2, 3]),
+        memory: 20,
+        disk: 20,
+    };
+    assert!(p.try_start(old, &pressure).unwrap().is_none());
+    p.try_start(light, &pressure)
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+    p.try_start(old, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn simultaneous_worktrees_cannot_admit_the_same_mutable_cache_or_cpu() {
+    let f = Fixture::new();
+    let a = f.pool();
+    let b = Pool::open(&f.0.join("ledger"), budget()).unwrap();
+    let cache = f.dir("cache");
+    let ta = a.submit(f.heavy("a", &cache, &[0], 5, 5)).unwrap();
+    let tb = b.submit(f.heavy("b", &cache, &[1], 5, 5)).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let one = s.spawn(|| {
+            barrier.wait();
+            a.try_start(ta, &free()).unwrap()
+        });
+        let two = s.spawn(|| {
+            barrier.wait();
+            b.try_start(tb, &free()).unwrap()
+        });
+        let one = one.join().unwrap();
+        let two = two.join().unwrap();
+        assert!(
+            one.is_some() && two.is_none(),
+            "only older mutable claimant may start"
+        );
+        one.unwrap().release().unwrap();
+    });
+    b.try_start(tb, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn dangling_ledger_symlink_is_not_a_new_pool() {
+    let f = Fixture::new();
+    let root = f.dir("ledger");
+    std::os::unix::fs::symlink("missing", root.join("ledger")).unwrap();
+    assert!(Pool::open(&root, budget()).is_err());
+    assert_eq!(
+        fs::read_link(root.join("ledger")).unwrap(),
+        Path::new("missing")
+    );
+}
+
+#[test]
+fn private_profile_directory_must_stay_private_until_admission() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let artifact = f.artifact("sealed");
+    let t = p.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
+    fs::set_permissions(
+        f.0.join("short-profiles"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(p.try_start(t, &free()).is_err());
+    p.cancel(t).unwrap();
+}
+
+#[test]
+fn missing_ledger_or_replaced_gate_cannot_reset_durable_reservations() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let t = p.submit(f.heavy("active", &cache, &[0], 5, 5)).unwrap();
+    drop(p.try_start(t, &free()).unwrap().unwrap());
+    let root = f.0.join("ledger");
+    fs::rename(root.join("gate"), root.join("old-gate")).unwrap();
+    assert!(Pool::open(&root, budget()).is_err());
+    assert!(!root.join("gate").exists());
+    let gate = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join("gate"))
+        .unwrap();
+    drop(gate);
+    assert!(Pool::open(&root, budget()).is_err());
+    assert!(p.cancel(t).is_err());
+    fs::remove_file(root.join("gate")).unwrap();
+    fs::rename(root.join("old-gate"), root.join("gate")).unwrap();
+    fs::rename(root.join("ledger"), root.join("old-ledger")).unwrap();
+    assert!(Pool::open(&root, budget()).is_err());
+    assert!(!root.join("ledger").exists());
+}
+
+#[test]
+fn removing_both_controls_does_not_reset_epoch_or_reauthorize_old_ticket() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let old = p.submit(f.heavy("old", &cache, &[0], 5, 5)).unwrap();
+    let mut stale_lease = p.try_start(old, &free()).unwrap().unwrap();
+    let root = f.0.join("ledger");
+    fs::remove_file(root.join("ledger")).unwrap();
+    fs::remove_file(root.join("gate")).unwrap();
+    assert!(Pool::open(&root, budget()).is_err());
+    assert!(Pool::initialize_new(&root, budget()).is_err());
+    assert!(!root.join("ledger").exists() && !root.join("gate").exists());
+    // Explicit replacement simulates an operator who independently reconciled
+    // the old process tree. The old ticket cannot address a new ticket 1.
+    fs::rename(&root, f.0.join("retired-ledger")).unwrap();
+    let q = Pool::initialize_new(&root, budget()).unwrap();
+    let new = q.submit(f.heavy("new", &cache, &[0], 5, 5)).unwrap();
+    assert_eq!(old.number, new.number);
+    assert_ne!(old.epoch, new.epoch);
+    assert!(q.try_start(old, &free()).is_err());
+    assert!(q.cancel(old).is_err());
+    let mut new_lease = q.try_start(new, &free()).unwrap().unwrap();
+    assert!(stale_lease.release().is_err());
+    assert!(!stale_lease.released);
+    assert!(q.try_start(new, &free()).is_err());
+    new_lease.release().unwrap();
+}
+
+#[test]
+fn moved_active_root_blocks_new_admission_until_explicit_reap_release() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let old = p.submit(f.heavy("old", &cache, &[0], 5, 5)).unwrap();
+    let mut active = p.try_start(old, &free()).unwrap().unwrap();
+    let moved = f.0.join("moved");
+    fs::rename(&cache, &moved).unwrap();
+    let nested = moved.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let candidate = p.submit(f.heavy("nested", &nested, &[1], 5, 5)).unwrap();
+    assert!(p.try_start(candidate, &free()).is_err());
+    // Explicit post-reap release is still allowed even when the active path drifted.
+    active.release().unwrap();
+    p.try_start(candidate, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn ledger_ancestor_and_mount_alias_checks_fail_closed() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let root = f.0.join("ledger");
+    assert!(p.submit(f.heavy("root", &root, &[0], 5, 5)).is_err());
+    let outside = f.dir("sibling");
+    let mountpoints = vec![outside.join("nested-bind")];
+    assert!(no_nested_mount(&outside, &mountpoints).is_err());
+    assert!(no_nested_mount(&root, &mountpoints).is_ok());
+    assert_eq!(mount_path("/a\\040b\\134c").unwrap(), Path::new("/a b\\c"));
+    assert!(mount_path("/bad\\999").is_err());
+    // A real different mount, when present, cannot be declared as an
+    // independent resource even if its owner/permissions are otherwise safe.
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    if fd_mount_id(&pin_path(&temp).unwrap()).unwrap() != p.mount {
+        let external = temp.join(format!("watt-admission-external-{}", std::process::id()));
+        let mut dir = fs::DirBuilder::new();
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+        dir.create(&external).unwrap();
+        let result = Claim::mutating(
+            cpu(&[1]),
+            5,
+            5,
+            &[],
+            &[&external],
+            &f.dir("other-scratch"),
+            &f.dir("other-profiles"),
+        )
+        .and_then(|claim| p.submit(claim));
+        fs::remove_dir(&external).unwrap();
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn busy_short_ledger_lock_has_bounded_wait_and_no_mutation() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.lock().unwrap();
+    let claim = f.heavy("queued", &cache, &[0], 5, 5);
+    let start = std::time::Instant::now();
+    let err = p.submit(claim.clone()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    drop(gate);
+    let t = p.submit(claim).unwrap();
+    assert_eq!(t.number, 1);
+    p.cancel(t).unwrap();
+}
+
+#[test]
+fn untrusted_ancestor_and_replaced_resource_fail_before_mount_admission() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let parent = f.dir("resource-parent");
+    let artifact = parent.join("artifact");
+    fs::write(&artifact, b"sealed").unwrap();
+    fs::set_permissions(&artifact, fs::Permissions::from_mode(0o400)).unwrap();
+    let t = p.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let err = p
+        .try_start(t, &free())
+        .err()
+        .expect("untrusted ancestor must fail");
+    assert!(err.to_string().contains("untrusted admission ancestor"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let old = parent.join("prior");
+    let prior_id = id(&fs::metadata(&artifact).unwrap());
+    fs::rename(&artifact, &old).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&artifact)
+        .status()
+        .unwrap()
+        .success());
+    assert!(p.try_start(t, &free()).is_err());
+    assert!(mount_probe(&artifact, prior_id).is_err());
+    p.cancel(t).unwrap();
+    fs::remove_file(&artifact).unwrap();
+    fs::write(&artifact, b"new").unwrap();
+    fs::set_permissions(&artifact, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(mount_probe(&artifact, prior_id).is_err());
+}
+
+#[test]
+fn fifo_pin_worker() {
+    let Some(path) = std::env::var_os("WATT_ADMISSION_FIFO_CHILD") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    use std::os::unix::fs::FileTypeExt;
+    // O_PATH must pin even a FIFO for metadata only without a writer. Actual
+    // admission rejects its kind, and no-follow pins a symlink as a link.
+    let pinned = pin_path(&path).unwrap();
+    assert!(pinned.metadata().unwrap().file_type().is_fifo());
+    assert!(checked_pin(&path, None).is_err());
+    let link = path.with_file_name("fifo-link");
+    let pinned = pin_path(&link).unwrap();
+    assert!(pinned.metadata().unwrap().file_type().is_symlink());
+    assert!(checked_pin(&link, None).is_err());
+}
+
+#[test]
+fn pinned_fifo_and_symlink_probe_is_bounded_without_io() {
+    let f = Fixture::new();
+    let fifo = f.0.join("fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::os::unix::fs::symlink(&fifo, f.0.join("fifo-link")).unwrap();
+    let name = format!(
+        "{}::fifo_pin_worker",
+        module_path!().split_once("::").unwrap().1
+    );
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.env_clear()
+        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("WATT_ADMISSION_FIFO_CHILD", &fifo)
+        .args([name.as_str(), "--exact"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("FIFO mount probe blocked: {result:?}");
+            }
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+}
+
+#[test]
+fn release_busy_keeps_the_same_token_and_is_idempotent_after_commit() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let ticket = p.submit(f.heavy("active", &cache, &[0], 5, 5)).unwrap();
+    let mut lease = p.try_start(ticket, &free()).unwrap().unwrap();
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.lock().unwrap();
+    let error = lease.release().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(!lease.released);
+    drop(gate);
+    assert!(p.try_start(ticket, &free()).is_err());
+    lease.release().unwrap();
+    assert!(lease.released);
+    lease.release().unwrap();
+    assert!(p.try_start(ticket, &free()).is_err());
+    let next = p.submit(f.heavy("next", &cache, &[0], 5, 5)).unwrap();
+    p.try_start(next, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn blocked_middle_ticket_cannot_globally_block_disjoint_light_job() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let running = p.submit(f.heavy("running", &cache, &[0], 30, 30)).unwrap();
+    let mut active = p.try_start(running, &free()).unwrap().unwrap();
+    let a = p.submit(f.heavy("older-a", &cache, &[1], 40, 40)).unwrap();
+    let b = p
+        .submit(f.light("middle-b", &artifact, &[1], 10, 10))
+        .unwrap();
+    let c = p.submit(f.light("light-c", &artifact, &[2], 5, 5)).unwrap();
+    assert!(p.try_start(a, &free()).unwrap().is_none());
+    assert!(p.try_start(b, &free()).unwrap().is_none());
+    let mut light = p
+        .try_start(c, &free())
+        .unwrap()
+        .expect("disjoint light job must not wait behind nominally ready but blocked B");
+    assert!(p.try_start(running, &free()).is_err());
+    active.release().unwrap();
+    assert!(p.try_start(b, &free()).unwrap().is_none());
+    let mut older = p.try_start(a, &free()).unwrap().unwrap();
+    assert!(p.try_start(b, &free()).unwrap().is_none());
+    older.release().unwrap();
+    p.try_start(b, &free()).unwrap().unwrap().release().unwrap();
+    light.release().unwrap();
+}
+
+#[test]
+fn eligible_older_jobs_reserve_aggregate_observed_capacity_not_just_pairs() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let artifact = f.artifact("sealed");
+    let a = p.submit(f.light("a", &artifact, &[0], 40, 40)).unwrap();
+    let b = p.submit(f.light("b", &artifact, &[1], 40, 40)).unwrap();
+    let c = p.submit(f.light("c", &artifact, &[2], 40, 40)).unwrap();
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    // B may start first since A still fits alongside it. Both older tickets
+    // have capacity protected, so C cannot consume their aggregate reservation.
+    let mut second = p.try_start(b, &free()).unwrap().unwrap();
+    let mut first = p.try_start(a, &free()).unwrap().unwrap();
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    first.release().unwrap();
+    p.try_start(c, &free()).unwrap().unwrap().release().unwrap();
+    second.release().unwrap();
+}
+
+#[test]
+fn exact_release_retry_after_committed_retirement_does_not_remove_later_ticket() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let ticket = p.submit(f.heavy("retired", &cache, &[0], 5, 5)).unwrap();
+    let mut lease = p.try_start(ticket, &free()).unwrap().unwrap();
+    // Simulate the durable ledger result of an interrupted release after
+    // rename but before the controller receives a successful result.
+    p.transaction(|ledger| {
+        assert!(ledger.entries.remove(&ticket.number).unwrap().active);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!lease.released);
+    let later = p.submit(f.heavy("later", &cache, &[0], 5, 5)).unwrap();
+    let mut active = p.try_start(later, &free()).unwrap().unwrap();
+    lease.release().unwrap();
+    assert!(lease.released);
+    assert!(p.try_start(later, &free()).is_err());
+    active.release().unwrap();
+}
+
+#[test]
+fn blocked_older_and_ranked_eligible_jobs_reserve_joint_future_capacity() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let h = p
+        .submit(f.heavy("running-h", &cache, &[0], 10, 10))
+        .unwrap();
+    let mut running = p.try_start(h, &free()).unwrap().unwrap();
+    let a = p.submit(f.heavy("older-a", &cache, &[1], 70, 10)).unwrap();
+    let b = p
+        .submit(f.light("eligible-b", &artifact, &[2], 20, 10))
+        .unwrap();
+    let c = p
+        .submit(f.light("later-c", &artifact, &[3], 20, 10))
+        .unwrap();
+    assert!(p.try_start(a, &free()).unwrap().is_none());
+    // H+A conflicts, A+B fits after H exits (90), and pairwise A+C fits
+    // (90). C must still wait because A+B+C would exceed 100 and starve B.
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    let mut second = p
+        .try_start(b, &free())
+        .unwrap()
+        .expect("B is eligible while H blocks A");
+    running.release().unwrap();
+    let mut older = p
+        .try_start(a, &free())
+        .unwrap()
+        .expect("A's 70 reserved with active B's 20");
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    second.release().unwrap();
+    p.try_start(c, &free()).unwrap().unwrap().release().unwrap();
+    older.release().unwrap();
+}
+
+#[cfg(test)]
+#[path = "admission_processes.rs"]
+mod processes;
+
+#[test]
+fn nonblocking_maintenance_retains_active_and_pending_tokens_on_busy_gate() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let active = p.submit(f.heavy("active", &cache, &[0], 5, 5)).unwrap();
+    let mut lease = p.try_start(active, &free()).unwrap().unwrap();
+    let pending = p.submit(f.light("pending", &artifact, &[1], 5, 5)).unwrap();
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.lock().unwrap();
+    assert_eq!(
+        lease.release_now().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!lease.released);
+    assert_eq!(
+        p.cancel_now(pending).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(gate);
+    assert!(p.try_start(active, &free()).is_err());
+    lease.release_now().unwrap();
+    assert!(lease.released);
+    p.cancel_now(pending).unwrap();
+    assert!(p.try_start(pending, &free()).is_err());
+}
