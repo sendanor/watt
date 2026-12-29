@@ -620,6 +620,23 @@ fn dispatch(
     Ok(active)
 }
 
+// Inspection rehashes the inputs and asks the manager twice. Authority
+// can expire during that work or while the final approval is pending.
+fn recovery_pin(
+    mut approve: impl FnMut() -> Result<()>,
+    inspect: impl FnOnce() -> Result<File>,
+    check: impl Fn() -> Result<()>,
+) -> Result<File> {
+    check()?;
+    approve()?;
+    check()?;
+    let pin = inspect()?;
+    check()?;
+    approve()?;
+    check()?;
+    Ok(pin)
+}
+
 fn check_peer(stream: &UnixStream, expected: u32) -> Result<()> {
     let peer = rustix::net::sockopt::socket_peercred(stream)?;
     require(
@@ -1193,7 +1210,8 @@ impl Supervisor {
     /// Retire an observed, still-live cooperative generation after a
     /// controller crash. The trusted caller holds the exclusive journal
     /// and original reservation throughout. It must re-read the authenticated
-    /// Bound phase and authorize this exact seal and leaf under that lock.
+    /// Bound phase and authorize this exact seal and leaf under that lock
+    /// both before inspection and immediately before requesting the stop.
     /// Starting, missing, already stopped, or unverifiable work remains
     /// unresolved. There is deliberately no resume or launch operation.
     pub fn retire_recovered(
@@ -1202,10 +1220,27 @@ impl Supervisor {
         bound: &LeafIdentity,
         gate: &Tool,
         build: &BuildCapture<'_>,
-        approve: impl FnOnce(&PreparedSeal, &LeafIdentity) -> Result<()>,
+        mut approve: impl FnMut(&PreparedSeal, &LeafIdentity) -> Result<()>,
     ) -> Result<Retired> {
         seal.check_binding(bound)?;
-        approve(seal, bound)?;
+        let until = deadline(self.control_timeout)?;
+        let check = || require(Instant::now() < until, "recovery preflight timed out");
+        let pin = recovery_pin(
+            || approve(seal, bound),
+            || self.inspect_recovered(seal, bound, gate, build, &check),
+            check,
+        )?;
+        self.stop_verified(bound, &pin, seal.limits)
+    }
+
+    fn inspect_recovered(
+        &self,
+        seal: &PreparedSeal,
+        bound: &LeafIdentity,
+        gate: &Tool,
+        build: &BuildCapture<'_>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<File> {
         // Local verification context only. Do not generate a nonce, create
         // a service, mint an Active channel, or issue another dispatch.
         let prepared = Prepared {
@@ -1217,13 +1252,11 @@ impl Supervisor {
             plan: Some(seal.plan),
             seal: None,
         };
-        let until = deadline(self.control_timeout)?;
-        let check = || require(Instant::now() < until, "recovery preflight timed out");
         require(
             self.seal_build(&prepared, gate, build)? == *seal,
             "recovery manager or toolchain changed",
         )?;
-        build.verify_recovery(seal.plan, &check)?;
+        build.verify_recovery(seal.plan, check)?;
         gate.check_with(check)?;
         let pin = pin_path(&bound.cgroup)?;
         self.verify_leaf(&prepared, bound, &pin)?;
@@ -1238,8 +1271,7 @@ impl Supervisor {
             "recovered gate or root differs",
         )?;
         self.verify_leaf(&prepared, bound, &pin)?;
-        check()?;
-        self.stop_verified(bound, &pin, seal.limits)
+        Ok(pin)
     }
 
     /// Exact bounded manager stop and positive retirement observation. A

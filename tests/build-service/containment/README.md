@@ -224,8 +224,10 @@ directory, controller tools, gate and compiler pins, job directory,
 resource limits, affinity, unit and full build plan digest. A controller
 recovering after a crash must hold the exclusive journal and original
 admission lease. Its authorization callback must authenticate the **Bound**
-record and match both the prepared seal and observed leaf. Starting alone
-never authorizes recovery.
+record and match both the prepared seal and observed leaf twice, before
+inspection and again immediately before requesting a stop. The same
+preflight deadline covers both approvals and the intervening inspection.
+Starting alone never authorizes recovery.
 
 `Supervisor::retire_recovered` checks the same materialized plan against
 independently approved local inputs and makes two live observations of
