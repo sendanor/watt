@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "projects": {
+    "long": {
+      "entry": "main.watt",
+      "snapshot": "65bbb897716dd2bd78da3c57b70f3b466d947b6a1cb6dc2fcfc40a41783a95f2",
+      "files": [
+        {
+          "name": "lib/work.watt",
+          "bytes": 95358,
+          "sha256": "163331d8492c784ab47c34967eff43fea3b187763f3521c7fecc1c639829918a"
+        },
+        {
+          "name": "main.watt",
+          "bytes": 404,
+          "sha256": "e3f4772a30f818840850a285751cbae234291b33a3754278f3b7b2f05d5ffcaa"
+        }
+      ],
+      "expected_export": "main",
+      "expected_result": 4096,
+      "stages": 128,
+      "increments_per_stage": 32
+    },
+    "short": {
+      "entry": "main.watt",
+      "snapshot": "77a3013ade91bf074f50f75a51828dd4becd2fcdb664ee14e25195d628bb609f",
+      "files": [
+        {
+          "name": "main.watt",
+          "bytes": 367,
+          "sha256": "981f52f53d12b2c8ad394c02d048cafcefa48f55200dfb795f5c882f98126e0f"
+        }
+      ],
+      "expected_cases": [
+        "test_main",
+        "test_add"
+      ],
+      "expected_stdout": "PASS test_main (1)\nPASS test_add (1)\n"
+    }
+  }
+}
