@@ -183,3 +183,51 @@ The hint source repeats `i32.const 0 if end` in a single function with no locals
 | C3 | `fb3dbcd030653f37f224cda0055c5c9eef2cc1ee3ac4aad1080efeb2fff0d009` |
 
 Initial and final page counts do not measure host allocations, copying or resident memory.
+
+## Independent sealed staged compiler arena checks
+
+The [small diagnostic](../tests/studio-io/compiler-arena-capacity.mjs)
+was run against the reviewed Studio staged guest compiler at
+`c34a1a6` (SHA-256
+`6fe1077e193fa1dcf81cc852eea7616a3dfac944ae870eb5d8d7b7630cb9ee22`).
+The stage builds this compiler using the native seed. At `83336e8` the relevant
+signature, frame, operand stack, source and module guards remained
+unchanged. The compiler source differed by a name-lookup optimization.
+The separate native raw-WAT control used the reviewed CLI at
+`bcc78c9` (SHA-256
+`117c9b675c1dc4d732da5965dd7758dfa3b40ff42ef0d17359e1d00e60074899`).
+
+| Guest demand | Accepted | First rejected |
+| --- | --- | --- |
+| Parameter count / combined parameter and result vector / declared type | 125, 126 | 127 |
+| Structured control frames in flat syntax | 127, 128 | 129 |
+| Distinct live linked modules, including root | 63, 64 | 65 |
+| Linked source bytes across root and dependency | 983,038; 983,039 | 983,040 |
+| Linked tokens across root and dependency | 131,068; 131,069 | 131,070 |
+| Operand stack words with a 126-result signature | 65,535; 65,536 | 65,537 |
+
+The signature, frame, module and two linked cases used an earlier
+revision of the probe (SHA-256
+`0212f54f32c796ea3dc22ad6ba728ec641736643289731dda2d3b61e8027ea8e`).
+The guest operand-stack run used
+`791ae2866e0543efef08f3c281e116cddbd922192f0e64d648fd2613f4b77f96`.
+Only the separate native stack control used the combined script
+`5d426bc0fa8b04da2206595f997480443b25945578f7827674067765cf1211e8`.
+These runs share the same staged compiler digest.
+
+All six guest scopes matched the expected results, including seven
+capacity rejections with exact prior output preserved in the first
+five scopes and one further operand-stack rejection. The source and
+token rejections retained the dependency-specific diagnostics.
+The small accepted artifacts independently validated and executed;
+the large operand-stack outputs were independently validated.
+The operand-stack sources used only 67,006–67,012 tokens, ruling out
+the earlier token guard. Native raw WAT accepted the guest's
+127-type combined signature and 65,537-word stack control, with
+reference V8 validation. The fixed guest arenas account for both limits.
+
+This evidence does not establish a fresh latest C1/C3 equality run,
+repeated type-only import lifetimes, specialization capacity, encoded
+section/label boundaries, or the remaining allocation and copying
+audit. Review typed-reference representation changes separately
+before carrying these exact signature/stack assumptions forward.
