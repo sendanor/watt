@@ -39,6 +39,7 @@ struct Frame {
     protocol: u8,
     permit: String,
     sequence: u32,
+    #[serde(deserialize_with = "super::server::object")]
     request: Request,
 }
 
@@ -400,7 +401,11 @@ fn frames(
             line.len() <= 4096 && line.ends_with(b"\n"),
             "invalid worker frame"
         );
-        let frame: Frame = serde_json::from_slice(&line).context("invalid worker request")?;
+        // Both levels require named fields. Stream them through the typed
+        // visitors so duplicate keys cannot disappear in an intermediate map.
+        let mut json = serde_json::Deserializer::from_slice(&line);
+        let frame: Frame = super::server::object(&mut json).context("invalid worker request")?;
+        json.end().context("invalid worker request")?;
         ensure!(
             frame.sequence == sequence && frame.protocol == 1 && frame.permit == permit,
             "worker binding mismatch"
