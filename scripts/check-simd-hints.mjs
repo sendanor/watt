@@ -93,7 +93,8 @@ try {
     assert.equal(lint(source, "--strict").out, "")
     assert.deepEqual(lint(source, "--simd-hints", "--strict"), {
       status: 0, err: "",
-      out: spans(source).map(({ line, column }) => `fixture.watt:${line}:${column} ${code} ${message}\n`).join(""),
+      out: spans(source).map(({ line, column, start, end }) =>
+        `fixture.watt:${line}:${column} ${code} ${message} [${start},${end})\n`).join(""),
     })
   }
 
@@ -182,7 +183,8 @@ try {
   assert.deepEqual(withoutLoadHints, loadDefault)
   assert.deepEqual(loadHints, [expectedLoad])
   assert.deepEqual(lint(loadSource, "--simd-hints", "--strict"), {
-    status: 0, err: "", out: `fixture.watt:${loadSpan.line}:${loadSpan.column} ${loadCode} ${loadMessage}\n`,
+    status: 0, err: "",
+    out: `fixture.watt:${loadSpan.line}:${loadSpan.column} ${loadCode} ${loadMessage} [${firstLoad},${lastLoadEnd})\n`,
   })
   const zeroOffset = loadFixture(memory, [null, 4, 8, 12].map((offset, n) => loadLane(n, offset)))
   assert.deepEqual(report(zeroOffset, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [loadCode])
@@ -264,7 +266,7 @@ try {
     span: { line: 3, column: 5, start: storeStart, end: storeEnd },
   }])
   assert.deepEqual(lint(storeSource, "--simd-hints", "--strict"), {
-    status: 0, err: "", out: `fixture.watt:3:5 ${storeCode} ${storeMessage}\n`,
+    status: 0, err: "", out: `fixture.watt:3:5 ${storeCode} ${storeMessage} [${storeStart},${storeEnd})\n`,
   })
   const unaligned = storeFixture(stores(3, 2))
   assert.deepEqual(report(unaligned, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [storeCode])

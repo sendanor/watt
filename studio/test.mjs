@@ -3172,7 +3172,7 @@ test("SIMD lane advice keeps types and resets between Studio shell commands", as
   ]);
   assert.deepEqual(JSON.parse(await lint(path, "--json")), ordinary);
   assert.deepEqual(JSON.parse(await lint(dependent, "--simd-hints --json")).hints, []);
-  const lines = hints.map(({ span, code, message }) => `${path}:${span.line}:${span.column} ${code} ${message}`);
+  const lines = hints.map(({ span, code, message }) => `${path}:${span.line}:${span.column} ${code} ${message} [${span.start},${span.end})`);
   assert.equal((await lint(path, "--simd-hints")).trimEnd(), lines.join("\n"));
   const { hints: loops, ...plain } = JSON.parse(await lint("array.wat", "--simd-hints --json"));
   assert.deepEqual(JSON.parse(await lint("array.wat", "--json")), plain);

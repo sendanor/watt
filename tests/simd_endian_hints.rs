@@ -198,7 +198,10 @@ fn endian_hint_checks_exact_bindings_control_effects_and_destination() {
                 );
                 assert_eq!(
                     project.cli(&["lint", file, "--simd-hints"], 0),
-                    format!("{file}:10:13 SIMD_ENDIAN32_BLOCK {message}\n")
+                    format!(
+                        "{file}:10:13 SIMD_ENDIAN32_BLOCK {message} [{},{})\n",
+                        hint["span"]["start"], hint["span"]["end"]
+                    )
                 );
                 assert_eq!(project.read(file), positive.as_bytes());
             } else {

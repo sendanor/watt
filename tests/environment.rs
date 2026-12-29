@@ -7092,10 +7092,12 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
         assert_eq!(
             lines.next().unwrap(),
             format!(
-                "lane-groups.wat:{}:{} {code} {}",
+                "lane-groups.wat:{}:{} {code} {} [{},{})",
                 hint["span"]["line"],
                 hint["span"]["column"],
-                hint["message"].as_str().unwrap()
+                hint["message"].as_str().unwrap(),
+                hint["span"]["start"],
+                hint["span"]["end"]
             )
         );
     }

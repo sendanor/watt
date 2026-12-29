@@ -2184,11 +2184,10 @@
         (i32.eq (local.get $kind) (i32.const 3)))
       (i32.eq (local.get $kind) (i32.const 4))))
 
-  ;; The same native operation count is used for active and suppressed ranges.
-  ;; The two reviewed block/loop matchers cover exactly one source node.
-  (func $simd_finding_span (param $site i32) (param $kind i32)
-    (local $start i32) (local $last i32) (local $endp i32) (local $lanes i32)
-    (local.set $start (i32.load (local.get $site)))
+  ;; Return the exclusive input pointer for both text and JSON. Loop
+  ;; findings cover one source node even when they describe many lanes.
+  (func $simd_finding_end (param $site i32) (param $kind i32) (result i32)
+    (local $last i32) (local $lanes i32)
     (local.set $last (local.get $site))
     (local.set $lanes (if (result i32) (i32.or (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (local.get $kind) (i32.const 4))) (then (i32.const 1)) (else (call $simd_hint_lanes (local.get $kind)))))
     (loop $span_lane
@@ -2196,8 +2195,13 @@
         (then (local.set $last (call $after (local.get $last)))
           (local.set $lanes (i32.sub (local.get $lanes) (i32.const 1)))
           (br $span_lane))))
-    (local.set $endp (i32.add (i32.load (local.get $last)) (call $width (local.get $last))))
-    (call $span (i32.load offset=8 (local.get $site)) (local.get $start) (i32.sub (local.get $endp) (local.get $start))))
+    (i32.add (i32.load (local.get $last)) (call $width (local.get $last))))
+
+  ;; Use the same original range for active and suppressed JSON findings.
+  (func $simd_finding_span (param $site i32) (param $kind i32) (local $start i32)
+    (local.set $start (i32.load (local.get $site)))
+    (call $span (i32.load offset=8 (local.get $site)) (local.get $start)
+      (i32.sub (call $simd_finding_end (local.get $site) (local.get $kind)) (local.get $start))))
   ;; Write the active rule, its message and the same span used by the audit.
   (func $simd_hint_json (param $site i32) (param $kind i32) (local $row i32) (local $suffix i32)
     (call $put (i32.const 55315))
@@ -2233,7 +2237,12 @@
         (call $literal (call $simd_label (local.get $kind) (i32.const 65140) (i32.const 65360) (i32.const 64840) (i32.const 59650) (i32.const 56500)))
         (call $literal (i32.const 5280))
         (call $literal (call $simd_label (local.get $kind) (i32.const 65210) (i32.const 65430) (i32.const 64905) (i32.const 59720) (i32.const 56600)))))
-    (call $literal (i32.const 4902)))
+    ;; Append [start,end) in original UTF-8 bytes.
+    (call $literal (i32.const 63228))
+    (call $decimal (i32.sub (i32.load (local.get $site)) (global.get $input)))
+    (call $literal (i32.const 55069))
+    (call $decimal (i32.sub (call $simd_finding_end (local.get $site) (local.get $kind)) (global.get $input)))
+    (call $literal (i32.const 63730)))
 
   ;; Visit functions in source order. The checked renderer may retain
   ;; diagnostics for an invalid module, but cannot make SIMD suggestions.

@@ -21,11 +21,26 @@ function execute(input, args, expected = 0, module = tool) {
 }
 const review = input => JSON.parse(execute(input, ["simd-review", source]))
 const annotate = text => original.replace("    (i32.store (", `    ${text}\n    (i32.store (`)
+// Historical tools printed each active hint without its byte range. Derive
+// only that suffix from their own JSON and compare every other byte as before.
+function baselineOutput(input, args, baseline) {
+  let text = execute(input, args, 0, baseline)
+  if (args.includes("--simd-hints") && !args.includes("--json")) {
+    const { hints } = JSON.parse(execute(input, [...args, "--json"], 0, baseline))
+    for (const { file, span, code, message } of hints) {
+      const line = `${file}:${span.line}:${span.column} ${code} ${message}`
+      const ranged = `${line} [${span.start},${span.end})\n`
+      text = text.replace(`${line}\n`, () => ranged)
+      assert.ok(text.includes(ranged), line)
+    }
+  }
+  return text
+}
 try {
   if (process.argv[3]) {
     const baseline = new WebAssembly.Module(readFileSync(process.argv[3]))
     for (const args of [["lint", source, "--json", "--strict"], ["lint", source, "--simd-hints", "--json", "--strict"], ["lint", source, "--simd-hints", "--strict"], ["simd-hints", source], ["fmt", source]]) {
-      assert.equal(execute(original, args), execute(original, args, 0, baseline), args.join(" "))
+      assert.equal(execute(original, args), baselineOutput(original, args, baseline), args.join(" "))
     }
   }
   const base = review(original)
@@ -241,7 +256,7 @@ try {
     local.get $p))`
   const nativeCases = [[wides,["SIMD_I64_PAIR","SIMD_F32_QUAD","SIMD_F64_PAIR"]], [narrow(8,16,1),["SIMD_I8_STORE_GROUP"]], [narrow(16,8,2),["SIMD_I16_STORE_GROUP"]], [array,["SIMD_I32_ARRAY_ADD"]]]
   for(const [input,codes] of nativeCases) {
-    if (nativeBaseline) for (const args of [["lint",source,"--json","--strict"],["lint",source,"--simd-hints","--json","--strict"],["lint",source,"--simd-hints","--strict"],["simd-hints",source]]) assert.equal(execute(input,args),execute(input,args,0,nativeBaseline),codes.join(",")+args.join(" "))
+    if (nativeBaseline) for (const args of [["lint",source,"--json","--strict"],["lint",source,"--simd-hints","--json","--strict"],["lint",source,"--simd-hints","--strict"],["simd-hints",source]]) assert.equal(execute(input,args),baselineOutput(input,args,nativeBaseline),codes.join(",")+args.join(" "))
     const active=review(input)
     assert.deepEqual(active.hints.map(x=>x.code),codes)
     for(const hint of active.hints) {

@@ -116,13 +116,13 @@ The linter checks the program before reporting unused named locals and redundant
 
 ### Review SIMD opportunities
 
-Run `watt lint FILE --simd-hints` on a checked source. Add `--json` to
-include an ordered `hints` array alongside the usual snapshot. The file,
-line, column and half-open byte range refer to the original input. Without
-the option, the JSON has no `hints` field. Suggestions leave the source,
-warning budget and `--strict` exit status unchanged. A compiler rejection
-gives an empty array. Use this option separately from style, external
-documentation and source-only checks.
+Run `watt lint FILE --simd-hints` on a checked source. Each hint starts
+with the file, line and column and ends with `[start,end)` in zero-based
+UTF-8 bytes of the original file. The end is exclusive. Add `--json` for
+an ordered `hints` array with the same ranges in `span`. Ordinary lint
+omits `hints`. Suggestions leave the source, warning budget and `--strict`
+status unchanged. Compiler rejection gives an empty array. Use this option
+separately from style, external documentation and source-only checks.
 
 `SIMD_I32_QUAD` identifies four adjacent folded `local.set` expressions at
 function entry. Each adds two named i32 parameters and writes a different

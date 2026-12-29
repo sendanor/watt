@@ -70,7 +70,7 @@ fn opt_in_simd_hints_preserve_lint_verdicts_and_original_spans() {
     assert!(message.contains("i32x4.add") && message.contains("packing"));
     assert_eq!(
         p.cli(&["lint", file, "--simd-hints"], 0),
-        format!("{file}:4:13 SIMD_I32_QUAD {message}\n")
+        format!("{file}:4:13 SIMD_I32_QUAD {message} [{start},{end})\n")
     );
     assert_eq!(p.read(file), source.as_bytes());
 
@@ -149,9 +149,10 @@ fn arithmetic_hints_keep_wider_lane_results_separate_and_in_order() {
         assert_eq!(hint["op"], op);
         assert_eq!(hint["lanes"], count);
         let start = source.find(&body).unwrap();
+        let end = start + body.len();
         assert_eq!(
             hint["span"],
-            json!({"line":3,"column":13,"start":start,"end":start+body.len()})
+            json!({"line":3,"column":13,"start":start,"end":end})
         );
         let message = hint["message"].as_str().unwrap();
         assert!(message.contains(vector) && message.contains("lane mapping"));
@@ -169,7 +170,7 @@ fn arithmetic_hints_keep_wider_lane_results_separate_and_in_order() {
         }
         assert_eq!(
             p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
-            format!("{file}:3:13 {code} {message}\n")
+            format!("{file}:3:13 {code} {message} [{start},{end})\n")
         );
         assert_eq!(p.read(file), source.as_bytes());
 
@@ -374,13 +375,14 @@ fn narrow_store_advice_requires_exact_ranges_and_modular_lanes() {
         assert_eq!(hints.as_array().unwrap().len(), 1);
         let hint = &hints[0];
         let start = source.find(&stores[0]).unwrap();
+        let end = start + body.len();
         assert_eq!(hint["file"], file);
         assert_eq!(hint["code"], code);
         assert_eq!(hint["op"], op);
         assert_eq!(hint["lanes"], count);
         assert_eq!(
             hint["span"],
-            json!({"line":3,"column":13,"start":start,"end":start+body.len()})
+            json!({"line":3,"column":13,"start":start,"end":end})
         );
         let message = hint["message"].as_str().unwrap();
         for term in [
@@ -398,7 +400,7 @@ fn narrow_store_advice_requires_exact_ranges_and_modular_lanes() {
         }
         assert_eq!(
             p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
-            format!("{file}:3:13 {code} {message}\n")
+            format!("{file}:3:13 {code} {message} [{start},{end})\n")
         );
         assert_eq!(p.read(file), source.as_bytes());
         assert_eq!(reports[0]["hints"].as_array().unwrap().len(), 1);
@@ -522,7 +524,10 @@ fn array_update_advice_requires_an_exact_in_bounds_loop() {
     }
     assert_eq!(
         p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
-        format!("{file}:4:13 SIMD_I32_ARRAY_ADD {message}\n")
+        format!(
+            "{file}:4:13 SIMD_I32_ARRAY_ADD {message} [{},{})\n",
+            hint["span"]["start"], hint["span"]["end"]
+        )
     );
     assert_eq!(p.read(file), source.as_bytes());
     for item in &reports[..2] {
@@ -4867,7 +4872,10 @@ fn byte_equality_advice_requires_exact_control_and_scalar_fallback() {
     assert_eq!(p.read(file), source.as_bytes());
     assert_eq!(
         p.cli(&["lint", file, "--simd-hints"], 0),
-        format!("{file}:4:13 SIMD_BYTE_EQUAL {message}\n")
+        format!(
+            "{file}:4:13 SIMD_BYTE_EQUAL {message} [{},{})\n",
+            hint["span"]["start"], hint["span"]["end"]
+        )
     );
     let annotated = source.replace(
         "    (; θ ;) (loop $more",

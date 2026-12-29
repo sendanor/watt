@@ -132,6 +132,8 @@ Run `index` in either shell to list saved sources and their SHA-256 digests. For
 
 Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests. Add `--json` for source locations and the number of omitted warnings. [Adjust the display limit](bootstrap/source-tools.md#limit-lint-output) to see more than 100 warnings.
 
+Run [`watt lint FILE --simd-hints`](bootstrap/source-tools.md#review-simd-opportunities) to review vectorization opportunities. Each suggestion ends with the original UTF-8 byte range `[start,end)`. Add `--json` to read those offsets in `span.start` and `span.end`.
+
 ## Copy a working example
 
 In Studio, open **Library** and select **watt/examples/link/**. Copy the folder and run `main.watt`. It imports a function from a sibling directory and returns 8.
