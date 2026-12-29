@@ -14,6 +14,9 @@ pub struct BuildCapture<'a> {
     pub entry: &'a Path,
     pub work: &'a Path,
     pub profiles: &'a Path,
+    pub snapshot: &'a str,
+    pub files: usize,
+    pub input_limit: u64,
     pub output_limit: u64,
     pub deadline: Instant,
     pub host_limits: &'a BTreeMap<&'static str, u64>,
@@ -39,7 +42,16 @@ impl Captured {
 #[serde(deny_unknown_fields)]
 struct Request {
     leaf: LeafIdentity,
+    plan: Plan,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
     compiler: [u8; 32],
+    snapshot: String,
+    files: usize,
+    input_limit: u64,
     entry: String,
     work: PathBuf,
     profiles: PathBuf,
@@ -58,7 +70,13 @@ fn validate_entry(entry: &str) -> Result<()> {
     )
 }
 
-impl Request {
+impl Plan {
+    fn digest(&self) -> Result<[u8; 32]> {
+        Ok(Sha256::new_with_prefix(b"watt-gated-build-plan-v1\0")
+            .chain_update(serde_json::to_vec(self)?)
+            .finalize()
+            .into())
+    }
     fn check(&self) -> Result<()> {
         validate_entry(&self.entry)?;
         require(
@@ -152,6 +170,7 @@ fn send(channel: &mut UnixStream, request: &[u8], output: Captured) -> Result<()
         bytes.len() as u64 <= CONTROL_OUTPUT,
         "build receipt too large",
     )?;
+    channel.write_all(&[GATE_RESULT])?;
     channel.write_all(&(bytes.len() as u32).to_le_bytes())?;
     channel.write_all(&bytes)?;
     for bytes in streams {
@@ -186,12 +205,46 @@ fn exact(channel: &mut UnixStream, mut length: u64, check: Check<'_>) -> Result<
     }
     Ok(result)
 }
+// A failure is an independent bounded private diagnostic, never a partial
+// successful receipt. No job output is included in this error channel.
+const GATE_ERROR: u8 = 0;
+const GATE_READY: u8 = 1;
+const GATE_RESULT: u8 = 2;
+const BUILD_STAGE: u8 = 3;
+const ERROR_BYTES: usize = 512;
+fn fail_gate(channel: &mut UnixStream, stage: &str, error: &io::Error) -> Result<()> {
+    let description = format!("gated build {stage}: {error}");
+    let bytes = description.as_bytes();
+    let n = bytes.len().min(ERROR_BYTES);
+    channel.write_all(&[GATE_ERROR])?;
+    channel.write_all(&(n as u16).to_le_bytes())?;
+    channel.write_all(&bytes[..n])
+}
+fn expect_frame(channel: &mut UnixStream, kind: u8, check: Check<'_>) -> Result<()> {
+    let tag = exact(channel, 1, check)?[0];
+    if tag == GATE_ERROR {
+        let n = u16::from_le_bytes(
+            exact(channel, 2, check)?
+                .try_into()
+                .map_err(|_| invalid("missing gate error size"))?,
+        );
+        require(
+            usize::from(n) <= ERROR_BYTES,
+            "gate diagnostic exceeds limit",
+        )?;
+        let detail = exact(channel, u64::from(n), check)?;
+        return Err(invalid(&String::from_utf8_lossy(&detail)));
+    }
+    require(tag == kind, "out of order build frame")
+}
+
 fn receive(
     channel: &mut UnixStream,
     request: &[u8],
     expected: &Request,
     check: Check<'_>,
 ) -> Result<Captured> {
+    expect_frame(channel, GATE_RESULT, check)?;
     let length = u32::from_le_bytes(
         exact(channel, 4, check)?
             .try_into()
@@ -214,7 +267,7 @@ fn receive(
             && (header.exit_code == 0) == (header.streams[2] > 0),
         "wrong request, exit or result in build receipt",
     )?;
-    let mut remaining = expected.output_limit;
+    let mut remaining = expected.plan.output_limit;
     let mut streams = [Vec::new(), Vec::new(), Vec::new()];
     for ((bytes, length), digest) in streams.iter_mut().zip(header.streams).zip(header.hashes) {
         remaining = remaining
@@ -241,20 +294,190 @@ fn receive(
     })
 }
 
-impl BuildCapture<'_> {
-    /// Caller retains the Active handle even on error. Retire only that
-    /// handle through the supervisor and keep uncertain work unresolved.
-    pub fn capture(&self, active: &mut Active, cancelled: &AtomicBool) -> Result<Captured> {
-        let check = || {
-            require(!cancelled.load(Ordering::Acquire), "gated build cancelled")?;
+// Recompute snapshot::seal's v1 digest over the *materialized* tree. The
+// operator excludes other writers. Pin before I/O, reject aliases and hidden
+// extra inputs, and never rely on length alone for the original bytes.
+impl Plan {
+    fn verify_sources(&self, check: Check<'_>) -> Result<()> {
+        let root = self.work.join("input");
+        let mount = fd_mount_id(&pin_path(&self.work)?)?;
+        let mut pending = vec![PathBuf::new()];
+        let mut files = BTreeMap::new();
+        let mut remaining = self.input_limit;
+        while let Some(dir) = pending.pop() {
+            check()?;
+            let parent = pin_path(&root.join(&dir))?;
             require(
-                Instant::now() < self.deadline,
-                "gated build deadline exceeded",
-            )
-        };
+                parent.metadata()?.is_dir() && fd_mount_id(&parent)? == mount,
+                "invalid build source directory",
+            )?;
+            let mut empty = true;
+            for row in fs::read_dir(descriptor(&parent))? {
+                check()?;
+                empty = false;
+                let path = dir.join(row?.file_name());
+                let pin = pin_path(&root.join(&path))?;
+                let before = pin.metadata()?;
+                require(fd_mount_id(&pin)? == mount, "cross-mount build input")?;
+                if before.is_dir() {
+                    pending.push(path);
+                } else {
+                    let name = path
+                        .to_str()
+                        .ok_or_else(|| invalid("non-UTF8 build input"))?;
+                    validate_entry(name)?;
+                    require(
+                        before.is_file() && before.nlink() == 1,
+                        "unexpected build source type",
+                    )?;
+                    remaining = remaining
+                        .checked_sub(before.len())
+                        .ok_or_else(|| invalid("build input exceeds grant"))?;
+                    let mut file = File::open(descriptor(&pin))?;
+                    let mut bytes = before.len();
+                    let mut digest = Sha256::new();
+                    let mut data = [0; 8192];
+                    while bytes != 0 {
+                        check()?;
+                        let n = file.read(&mut data)?;
+                        require(n > 0 && n as u64 <= bytes, "source size changed")?;
+                        bytes -= n as u64;
+                        digest.update(&data[..n]);
+                    }
+                    let after = pin_path(&root.join(&path))?.metadata()?;
+                    require(
+                        id(&before) == id(&after)
+                            && before.len() == after.len()
+                            && before.ctime() == after.ctime()
+                            && before.ctime_nsec() == after.ctime_nsec()
+                            && after.nlink() == 1,
+                        "source changed while hashing",
+                    )?;
+                    require(
+                        files
+                            .insert(name.to_owned(), (before.len(), digest.finalize()))
+                            .is_none(),
+                        "duplicate build input",
+                    )?;
+                }
+                require(
+                    files.len() + pending.len() <= self.files,
+                    "too many build inputs",
+                )?;
+            }
+            require(!empty, "unexpected empty input directory")?;
+        }
+        let mut hash = Sha256::new_with_prefix(b"watt-source-snapshot-v1\0");
+        hash.update((self.entry.len() as u64).to_le_bytes());
+        hash.update(&self.entry);
+        hash.update((files.len() as u64).to_le_bytes());
+        for (name, (size, digest)) in files {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name);
+            hash.update(size.to_le_bytes());
+            hash.update(digest);
+        }
+        require(
+            format!("{:x}", hash.finalize()) == self.snapshot,
+            "materialized source snapshot differs",
+        )
+    }
+}
+
+// Build gates receive a length-delimited plan before permission to run.
+// A lost connection after even the last JSON byte is never permission.
+pub(super) struct Pending<'a> {
+    spec: &'a BuildCapture<'a>,
+    cancelled: &'a AtomicBool,
+    plan: Plan,
+}
+impl Pending<'_> {
+    pub(super) fn stage(&self, active: &mut Active) -> Result<()> {
+        let check = || self.spec.check(self.cancelled);
+        self.recheck()?;
+        let bytes = self.plan.request(active.identity())?;
+        let channel = active.channel();
+        channel.set_nonblocking(true)?;
+        for part in [
+            &[BUILD_STAGE][..],
+            &(bytes.len() as u32).to_le_bytes()[..],
+            &bytes[..],
+        ] {
+            let mut rest = part;
+            while !rest.is_empty() {
+                let size = transfer(|| channel.write(rest), &check)?;
+                require(size != 0, "gate closed during build preflight")?;
+                rest = &rest[size..];
+            }
+        }
+        expect_frame(channel, GATE_READY, &check)?;
+        let ready = exact(channel, 32, &check)?;
+        require(ready == seal(&bytes), "wrong gate readiness digest")?;
+        self.recheck()
+    }
+    pub(super) fn recheck(&self) -> Result<()> {
+        let check = || self.spec.check(self.cancelled);
         check()?;
-        let request = Request {
-            leaf: active.identity().clone(),
+        self.plan.check_start()?;
+        self.plan.verify_sources(&check)?;
+        check()
+    }
+}
+
+impl Plan {
+    fn request(&self, leaf: &LeafIdentity) -> Result<Vec<u8>> {
+        require(
+            leaf.plan == Some(self.digest()?),
+            "different build plan for generation",
+        )?;
+        let bytes = serde_json::to_vec(&Request {
+            leaf: leaf.clone(),
+            plan: self.clone(),
+        })?;
+        require(
+            bytes.len() as u64 <= CONTROL_OUTPUT,
+            "build dispatch exceeds allowance",
+        )?;
+        Ok(bytes)
+    }
+}
+
+impl Supervisor {
+    /// Bind the whole plan before recording Running. The gate must return
+    /// the digest of its verified request before the final authorization.
+    pub fn start_build(
+        &self,
+        mut prepared: Prepared,
+        gate: &Tool,
+        spec: &BuildCapture<'_>,
+        approval: &mut impl Authorization,
+        cancelled: &AtomicBool,
+    ) -> Result<Active> {
+        let check = || spec.check(cancelled);
+        check()?;
+        let plan = spec.plan()?;
+        let pending = Pending {
+            spec,
+            cancelled,
+            plan,
+        };
+        pending.recheck()?;
+        spec.worker.check_with(check)?;
+        prepared.plan = Some(pending.plan.digest()?);
+        self.launch(prepared, gate, spec.work, approval, Some(&pending))
+    }
+}
+
+impl BuildCapture<'_> {
+    fn check(&self, cancelled: &AtomicBool) -> Result<()> {
+        require(!cancelled.load(Ordering::Acquire), "gated build cancelled")?;
+        require(
+            Instant::now() < self.deadline,
+            "gated build deadline exceeded",
+        )
+    }
+    fn plan(&self) -> Result<Plan> {
+        Ok(Plan {
             compiler: self.worker.digest(),
             entry: self
                 .entry
@@ -266,36 +489,35 @@ impl BuildCapture<'_> {
             work_id: checked_private_root(self.work)?,
             profile_id: checked_private_root(self.profiles)?,
             output_limit: self.output_limit,
+            snapshot: self.snapshot.into(),
+            files: self.files,
+            input_limit: self.input_limit,
             host_limits: self
                 .host_limits
                 .iter()
                 .map(|(&k, &v)| (k.to_owned(), v))
                 .collect(),
+        })
+    }
+    /// Receive only the result for the exact authorized plan. There is no
+    /// dispatch path here. Keep the Active handle for retirement on error.
+    pub fn capture(&self, active: &mut Active, cancelled: &AtomicBool) -> Result<Captured> {
+        let check = || self.check(cancelled);
+        check()?;
+        let plan = self.plan()?;
+        let bytes = plan.request(active.identity())?;
+        let expected = Request {
+            leaf: active.identity().clone(),
+            plan,
         };
-        request.check_start()?;
+        let output = receive(active.channel(), &bytes, &expected, &check)?;
         self.worker.check_with(check)?;
-        let bytes = serde_json::to_vec(&request)?;
-        require(
-            bytes.len() as u64 <= CONTROL_OUTPUT,
-            "build dispatch exceeds allowance",
-        )?;
-        let channel = active.channel();
-        channel.set_nonblocking(true)?;
-        let mut rest = &bytes[..];
-        while !rest.is_empty() {
-            let size = transfer(|| channel.write(rest), &check)?;
-            require(size != 0, "build gate closed during dispatch")?;
-            rest = &rest[size..];
-        }
-        channel.shutdown(Shutdown::Write)?;
-        let output = receive(channel, &bytes, &request, &check)?;
-        self.worker.check_with(check)?;
-        request.check()?;
+        expected.plan.check()?;
+        expected.plan.verify_sources(&check)?;
         check()?;
         Ok(output)
     }
 }
-
 fn append(buffer: &mut Vec<u8>, bytes: &[u8], remaining: &mut u64) -> Result<()> {
     *remaining = remaining
         .checked_sub(bytes.len() as u64)
@@ -371,50 +593,57 @@ fn collect(
 }
 
 fn run(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Captured> {
+    let plan = &request.plan;
     require(
-        worker.digest() == request.compiler
+        worker.digest() == plan.compiler
             && request.leaf.main_pid == std::process::id()
             && std::env::var("INVOCATION_ID").ok().as_ref() == Some(&request.leaf.invocation)
             && std::env::var("WATT_GENERATION_UNIT").ok().as_ref() == Some(&request.leaf.unit)
-            && std::env::current_dir()? == request.work,
+            && std::env::current_dir()? == plan.work,
         "build gate identity differs",
     )?;
     let leaf = pin_path(&request.leaf.cgroup)?;
     require(
         id(&leaf.metadata()?) == (request.leaf.device, request.leaf.inode)
-            && fd_mount_id(&leaf)? == request.leaf.mount,
+            && fd_mount_id(&leaf)? == request.leaf.gate_mount,
         "worker cgroup changed before build",
     )?;
     verify_membership(&request.leaf)?;
     let mut command = Command::new(worker.path());
     command
-        .current_dir(request.work.join("input"))
+        .current_dir(plan.work.join("input"))
         .env_clear()
         .env("RAYON_NUM_THREADS", "1")
-        .env("TMPDIR", &request.work)
-        .env(
-            "LLVM_PROFILE_FILE",
-            request.profiles.join("worker-%p.profraw"),
-        )
+        .env("TMPDIR", &plan.work)
+        .env("LLVM_PROFILE_FILE", plan.profiles.join("worker-%p.profraw"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .arg("build")
-        .arg(format!("./{}", request.entry))
+        .arg(format!("./{}", plan.entry))
         .args(["--root", ".", "--no-cache", "-o", "../result.wasm"]);
-    for (name, value) in &request.host_limits {
+    for (name, value) in &plan.host_limits {
         command.env(name, value.to_string());
     }
-    request.check_start()?;
+    plan.check_start()?;
     check()?;
-    let mut child = command.spawn()?;
+    worker.check_with(check)?;
+    plan.verify_sources(check)?;
+    require(
+        id(&pin_path(&worker.path)?.metadata()?) == id(&worker.pin.metadata()?),
+        "changed build executable",
+    )?;
+    check()?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("worker spawn failed: {e}")))?;
     let child_pid = child.id();
-    let mut remaining = request.output_limit;
+    let mut remaining = plan.output_limit;
     let (exit_code, stdout, stderr) = collect(&mut child, &mut remaining, check)
         .inspect_err(|_| reap_helper(&mut child, Duration::from_secs(1)))?;
-    request.check()?;
+    plan.check()?;
     let module = if exit_code == 0 {
-        let path = request.work.join("result.wasm");
+        let path = plan.work.join("result.wasm");
         let pin = pin_path(&path)?;
         let meta = pin.metadata()?;
         require(
@@ -423,7 +652,7 @@ fn run(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Captured> {
                 && meta.uid() == uid()?
                 && meta.len() >= 8
                 && meta.len() <= remaining
-                && fd_mount_id(&pin)? == fd_mount_id(&pin_path(&request.work)?)?,
+                && fd_mount_id(&pin)? == fd_mount_id(&pin_path(&plan.work)?)?,
             "invalid gated build result",
         )?;
         let mut file = File::open(descriptor(&pin))?;
@@ -443,10 +672,11 @@ fn run(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Captured> {
         )?;
         Some(bytes)
     } else {
-        request.check_start()?;
+        plan.check_start()?;
         None
     };
     worker.check_with(check)?;
+    plan.verify_sources(check)?;
     Ok(Captured {
         identity: request.leaf.clone(),
         child_pid,
@@ -457,41 +687,71 @@ fn run(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Captured> {
     })
 }
 
+fn read_plan(channel: &mut UnixStream) -> Result<Vec<u8>> {
+    let mut tag = [0; 1];
+    channel.read_exact(&mut tag)?;
+    require(tag == [BUILD_STAGE], "missing build plan")?;
+    let mut len = [0; 4];
+    channel.read_exact(&mut len)?;
+    let size = u32::from_le_bytes(len);
+    require(
+        u64::from(size) <= CONTROL_OUTPUT,
+        "excessive build dispatch",
+    )?;
+    let mut bytes = vec![0; size as usize];
+    channel.read_exact(&mut bytes)?;
+
+    Ok(bytes)
+}
+
 /// Called only by the separately pinned cooperative gate binary. The
 /// operator supplies the independently provisioned compiler and digest.
 /// The protocol never contains an executable path. The manager's finite
 /// service runtime is the outer bound, including controller loss.
 pub fn serve_build(compiler: &Path, digest: [u8; 32], timeout: Duration) -> Result<()> {
     let end = deadline(timeout)?;
-    let mut channel = operator_gate(timeout)?;
+    let mut channel = connect_gate(timeout)?;
     let check = || require(Instant::now() < end, "build gate deadline exceeded");
+    let mut stage = "read plan";
+    let mut dispatched = false;
     let result = (|| -> Result<()> {
-        let mut bytes = Vec::new();
-        (&channel)
-            .take(CONTROL_OUTPUT + 1)
-            .read_to_end(&mut bytes)?;
-        require(
-            bytes.len() as u64 <= CONTROL_OUTPUT,
-            "excessive build dispatch",
-        )?;
+        let bytes = read_plan(&mut channel)?;
+        stage = "validate plan";
         let request: Request = serde_json::from_slice(&bytes)?;
         require(
-            serde_json::to_vec(&request)? == bytes,
-            "noncanonical build dispatch",
+            serde_json::to_vec(&request)? == bytes
+                && request.leaf.plan == Some(request.plan.digest()?)
+                && request.plan.compiler == digest
+                && request.plan.work == std::env::current_dir()?,
+            "unbound build dispatch",
         )?;
-        request.check_start()?;
+        request.plan.check_start()?;
         check()?;
+        stage = "verify pinned compiler";
         let worker = Tool::open(compiler, digest)?;
+        stage = "verify materialized sources";
+        request.plan.verify_sources(&check)?;
+        check()?;
+        stage = "wait for authorization";
+        channel.write_all(&[GATE_READY])?;
+        channel.write_all(&seal(&bytes))?;
+        wait_for_go(&mut channel)?;
+        dispatched = true;
+        stage = "capture worker";
         let captured = run(&request, &worker, &check)?;
+        stage = "send receipt";
         check()?;
         send(&mut channel, &bytes, captured)
     })();
-    if result.is_err() {
+    if let Err(error) = &result {
+        let _ = fail_gate(&mut channel, stage, error);
         let _ = channel.shutdown(Shutdown::Write);
     }
     // Preserve the original live MainPID even on capture failure. Only
     // the external manager can retire the entire generation.
-    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    if dispatched {
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    }
     result
 }
 
@@ -512,16 +772,23 @@ mod tests {
                 device: 1,
                 inode: 2,
                 mount: 3,
+                gate_mount: 3,
                 main_pid: 4,
+                plan: None,
             },
-            compiler: [5; 32],
-            work: "/work".into(),
-            profiles: "/profiles".into(),
-            entry: "main.watt".into(),
-            work_id: (1, 1),
-            profile_id: (1, 2),
-            output_limit: 16,
-            host_limits: BTreeMap::new(),
+            plan: Plan {
+                files: 2,
+                input_limit: 128,
+                snapshot: String::new(),
+                compiler: [5; 32],
+                work: "/work".into(),
+                profiles: "/profiles".into(),
+                entry: "main.watt".into(),
+                work_id: (1, 1),
+                profile_id: (1, 2),
+                output_limit: 16,
+                host_limits: BTreeMap::new(),
+            },
         }
     }
 
@@ -581,10 +848,10 @@ mod tests {
         let failure = parse(&plan, &envelope(&plan, 2)?)?;
         assert_eq!(failure.exit_code, 2);
         assert!(failure.module.is_none());
-        plan.output_limit = 6;
+        plan.plan.output_limit = 6;
         assert!(parse(&plan, &envelope(&plan, 2)?).is_ok());
         assert!(parse(&plan, &envelope(&plan, 0)?).is_err());
-        plan.output_limit = 5;
+        plan.plan.output_limit = 5;
         assert!(parse(&plan, &envelope(&plan, 2)?).is_err());
         assert!(parse(&plan, &envelope(&plan, -1)?).is_err());
         Ok(())
@@ -609,12 +876,145 @@ mod tests {
             ("WATT_BUILD_SOCKET", 1),
         ] {
             let mut plan = request();
-            plan.host_limits.insert(key.into(), n);
+            plan.plan.host_limits.insert(key.into(), n);
             assert!(plan
+                .plan
                 .check()
                 .unwrap_err()
                 .to_string()
                 .contains("host allowance"));
         }
+    }
+    #[test]
+    fn gate_rejects_complete_plan_followed_by_disconnect_and_bounds_errors() -> Result<()> {
+        for permission in [None, Some(0), Some(1)] {
+            let (mut client, mut worker) = UnixStream::pair()?;
+            let payload = serde_json::to_vec(&request())?;
+            client.write_all(&[BUILD_STAGE])?;
+            client.write_all(&(payload.len() as u32).to_le_bytes())?;
+            client.write_all(&payload)?;
+            if let Some(byte) = permission {
+                client.write_all(&[byte])?;
+            }
+            client.shutdown(Shutdown::Write)?;
+            assert_eq!(read_plan(&mut worker)?, payload);
+            assert_eq!(wait_for_go(&mut worker).is_ok(), permission == Some(1));
+        }
+        let (mut client, mut worker) = UnixStream::pair()?;
+        fail_gate(&mut worker, "verify compiler", &invalid(&"x".repeat(8192)))?;
+        let error = expect_frame(&mut client, GATE_READY, &|| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.len(), ERROR_BYTES);
+        assert!(error.starts_with("gated build verify compiler:"));
+        Ok(())
+    }
+
+    #[test]
+    fn changing_source_by_one_byte_or_cancelling_after_readiness_withholds_go() -> Result<()> {
+        use super::super::tests::Scratch;
+        use std::os::unix::fs::DirBuilderExt;
+        struct Change<'a> {
+            path: &'a Path,
+            action: &'static str,
+            cancelled: &'a AtomicBool,
+        }
+        impl Authorization for Change<'_> {
+            fn record_running(&mut self, _: &Prepared) -> Result<()> {
+                unreachable!()
+            }
+            fn bind_leaf(&mut self, _: &LeafIdentity) -> Result<()> {
+                Ok(())
+            }
+            fn authorize_dispatch(&mut self, _: &LeafIdentity) -> Result<()> {
+                match self.action {
+                    "change" => fs::write(self.path, b"(module (func (result i32) i32.const 43))")?,
+                    "cancel" => self.cancelled.store(true, Ordering::Release),
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let scratch = Scratch::new()?;
+        let worker = scratch.tool("compiler", "exit 1")?;
+        let work = scratch.0.join("work");
+        let profiles = scratch.0.join("profiles");
+        let input = work.join("input");
+        for path in [&work, &input, &profiles] {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        let path = input.join("main.watt");
+        let spec = BuildCapture {
+            worker: &worker,
+            entry: Path::new("main.watt"),
+            work: &work,
+            profiles: &profiles,
+            files: 1,
+            input_limit: 128,
+            output_limit: 65536,
+            deadline: Instant::now() + Duration::from_secs(5),
+            host_limits: &BTreeMap::new(),
+            snapshot: "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794",
+        };
+        for action in ["change", "cancel", "accept"] {
+            fs::write(&path, b"(module (func (result i32) i32.const 42))")?;
+            let cancelled = AtomicBool::new(false);
+            let pending = Pending {
+                spec: &spec,
+                cancelled: &cancelled,
+                plan: spec.plan()?,
+            };
+            let mut identity = request().leaf;
+            identity.plan = Some(pending.plan.digest()?);
+            let bytes = pending.plan.request(&identity)?;
+            let (channel, mut gate) = UnixStream::pair()?;
+            gate.write_all(&[GATE_READY])?;
+            gate.write_all(&seal(&bytes))?;
+            let mut prepared = super::super::tests::prepared();
+            prepared.plan = identity.plan;
+            let active = Active {
+                prepared,
+                identity,
+                pin: pin_path(&work)?,
+                channel,
+            };
+            let mut approval = Change {
+                path: &path,
+                action,
+                cancelled: &cancelled,
+            };
+            let outcome = dispatch(active, &mut approval, |_| Ok(()), Some(&pending));
+            assert_eq!(outcome.is_ok(), action == "accept");
+            drop(outcome);
+            assert_eq!(read_plan(&mut gate)?, bytes);
+            assert_eq!(wait_for_go(&mut gate).is_ok(), action == "accept");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn durable_plan_changes_with_worker_source_root_entry_and_limits() -> Result<()> {
+        let mut fixture = request();
+        let initial = fixture.plan.digest()?;
+        fixture.leaf.plan = Some(initial);
+        fixture.plan.request(&fixture.leaf)?;
+        for field in 0..7 {
+            let mut changed = fixture.plan.clone();
+            match field {
+                0 => changed.compiler[0] ^= 1,
+                1 => changed.entry = "extra.watt".into(),
+                2 => changed.work_id.0 += 1,
+                3 => changed.output_limit += 1,
+                4 => changed.snapshot = "changed".into(),
+                5 => {
+                    changed
+                        .host_limits
+                        .insert("WATT_MEMORY_BYTES".into(), 65536);
+                }
+                _ => changed.input_limit += 1,
+            }
+            assert!(changed.request(&fixture.leaf).is_err());
+        }
+        Ok(())
     }
 }

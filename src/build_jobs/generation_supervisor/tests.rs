@@ -13,16 +13,16 @@ const BINDING: JobBinding = JobBinding {
     submission: [4; 32],
     ticket: [5; 32],
 };
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 impl Scratch {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let name = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
         let root = PathBuf::from(std::env::var_os("HOME").unwrap())
             .join(format!("watt-supervisor-{}", name.trim()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         Ok(Self(root))
     }
-    fn tool(&self, name: &str, body: &str) -> Result<Tool> {
+    pub(super) fn tool(&self, name: &str, body: &str) -> Result<Tool> {
         let path = self.0.join(name);
         let script = format!("#!/bin/sh\n{body}\n");
         fs::write(&path, &script)?;
@@ -50,13 +50,14 @@ impl Drop for Scratch {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn prepared() -> Prepared {
+pub(super) fn prepared() -> Prepared {
     Prepared {
         unit: "watt-generation-3-example.service".into(),
         binding: BINDING,
         manager: Arc::new(()),
         limits: LIMITS,
         affinity: "1,3".into(),
+        plan: None,
     }
 }
 
@@ -212,9 +213,11 @@ fn one_go_only_after_two_observations_and_exact_durable_binding() -> Result<()> 
             invocation: "1".repeat(32),
             cgroup: scratch.0.clone(),
             mount: 1,
+            gate_mount: 1,
             device: 2,
             inode: 3,
             main_pid: std::process::id(),
+            plan: None,
         };
         let active = Active {
             prepared: plan,
@@ -227,13 +230,18 @@ fn one_go_only_after_two_observations_and_exact_durable_binding() -> Result<()> 
             fail_at,
         };
         let mut observations = 0;
-        let result = dispatch(active, &mut approval, |_| {
-            observations += 1;
-            require(
-                fail_at != if observations == 1 { "first" } else { "second" },
-                "observed drift",
-            )
-        });
+        let result = dispatch(
+            active,
+            &mut approval,
+            |_| {
+                observations += 1;
+                require(
+                    fail_at != if observations == 1 { "first" } else { "second" },
+                    "observed drift",
+                )
+            },
+            None,
+        );
         let success = fail_at == "success";
         assert_eq!(result.is_ok(), success);
         assert_eq!(

@@ -139,8 +139,9 @@ impl Authorization for Approval {
         self.check()?;
         assert_eq!(prepared.binding(), self.binding);
         assert!(self.unit.is_none());
-        self.journal.running("probe", self.binding)?;
         save(&self.root, "unit", prepared.unit().as_bytes())?;
+        save(&self.root, "plan", &serde_json::to_vec(&prepared.plan())?)?;
+        self.journal.running("probe", self.binding)?;
         self.unit = Some(prepared.unit().to_owned());
         Ok(())
     }
@@ -148,6 +149,10 @@ impl Authorization for Approval {
         self.check()?;
         assert_eq!(self.unit.as_deref(), Some(identity.unit.as_str()));
         assert_eq!(self.binding, identity.binding);
+        assert_eq!(
+            fs::read(self.root.join("plan"))?,
+            serde_json::to_vec(&identity.plan)?
+        );
         assert_eq!(
             self.journal.record("probe", self.binding)?.state,
             journal::State::Running
@@ -295,10 +300,23 @@ fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> i
             stop: Duration::from_millis(1500),
         };
         let prepared = supervisor.prepare(binding, limits)?;
-        let mut active = supervisor.start(prepared, gate, &work, &mut approval)?;
-        let leaf: LeafIdentity = serde_json::from_slice(&fs::read(dir.join("leaf.json"))?)?;
         let now = Instant::now();
-        let captured = generation_supervisor::BuildCapture {
+        let snapshot = format!(
+            "{:x}",
+            Sha256::new_with_prefix(b"watt-source-snapshot-v1\0")
+                .chain_update(9u64.to_le_bytes())
+                .chain_update("main.watt")
+                .chain_update(1u64.to_le_bytes())
+                .chain_update(9u64.to_le_bytes())
+                .chain_update("main.watt")
+                .chain_update((source.len() as u64).to_le_bytes())
+                .chain_update(Sha256::digest(source))
+                .finalize()
+        );
+        let build = generation_supervisor::BuildCapture {
+            files: 1,
+            input_limit: 128,
+            snapshot: &snapshot,
             worker,
             entry: Path::new("main.watt"),
             work: &work,
@@ -306,11 +324,19 @@ fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> i
             output_limit: 65536,
             deadline: now + Duration::from_secs(50),
             host_limits: &BTreeMap::new(),
-        }
-        .capture(&mut active, &AtomicBool::new(false));
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut active =
+            supervisor.start_build(prepared, gate, &build, &mut approval, &cancelled)?;
+        // This is the verified identity held across the durable binding,
+        // never a fresh disk read that can fail before the stop request.
+        let leaf = active.identity().clone();
+        let captured = build.capture(&mut active, &cancelled);
         // Even a capture error is never a substitute for exact retirement.
         let retired = supervisor.retire(&active, &leaf)?;
         let captured = captured?;
+        let persisted: LeafIdentity = serde_json::from_slice(&fs::read(dir.join("leaf.json"))?)?;
+        assert_eq!(persisted, leaf);
         assert_eq!(captured.identity(), retired.identity());
         assert_eq!(captured.exit_code, exit);
         assert!(captured.stdout.is_empty());

@@ -151,8 +151,12 @@ pub struct Prepared {
     unit: String,
     limits: Limits,
     affinity: String,
+    plan: Option<[u8; 32]>,
 }
 impl Prepared {
+    pub fn plan(&self) -> Option<[u8; 32]> {
+        self.plan
+    }
     pub fn unit(&self) -> &str {
         &self.unit
     }
@@ -208,7 +212,9 @@ pub struct LeafIdentity {
     pub device: u64,
     pub inode: u64,
     pub mount: u64,
+    pub gate_mount: u64,
     pub main_pid: u32,
+    pub plan: Option<[u8; 32]>,
 }
 /// Keep the old exact inode pinned through stop. Only an observed live leaf
 /// yields this capability; a newly appearing path is never substituted.
@@ -478,11 +484,18 @@ fn dispatch(
     mut active: Active,
     approval: &mut impl Authorization,
     mut verify: impl FnMut(&Active) -> Result<()>,
+    build: Option<&build::Pending<'_>>,
 ) -> Result<Active> {
     verify(&active)?;
+    if let Some(build) = build {
+        build.stage(&mut active)?;
+    }
     approval.bind_leaf(active.identity())?;
     verify(&active)?;
     approval.authorize_dispatch(active.identity())?;
+    if let Some(build) = build {
+        build.recheck()?;
+    }
     active.channel.write_all(&[1])?;
     Ok(active)
 }
@@ -514,6 +527,23 @@ fn affinity(process: &str) -> Result<String> {
     Ok(cpus.into())
 }
 
+// A user manager may see a different mount namespace than the SSH
+// session holding the controller. Confirm the *same* cgroup inode via the
+// authenticated gate's root and seal that mount ID as well. Never substitute
+// an unverified peer-supplied path or compare only the pathname.
+fn gate_mount(pid: u32, path: &Path, expected: Id) -> Result<u64> {
+    let relative = path.strip_prefix("/").map_err(io::Error::other)?;
+    let root = PathBuf::from(format!("/proc/{pid}/root"));
+    let leaf = File::open(root.join(relative))?;
+    let mount = fd_mount_id(&leaf)?;
+    require(
+        id(&leaf.metadata()?) == expected
+            && mount == fd_mount_id(&File::open(root.join("sys/fs/cgroup"))?)?,
+        "gate cgroup identity or mount differs",
+    )?;
+    Ok(mount)
+}
+
 fn verify_membership(identity: &LeafIdentity) -> Result<()> {
     let path = identity
         .cgroup
@@ -532,6 +562,18 @@ fn verify_membership(identity: &LeafIdentity) -> Result<()> {
 // and the gate stay open through result collection until systemd retirement,
 // even after a very short job. EOF or timeout never authorizes dispatch.
 pub fn operator_gate(timeout: Duration) -> Result<UnixStream> {
+    let mut channel = connect_gate(timeout)?;
+    wait_for_go(&mut channel)?;
+    Ok(channel)
+}
+
+fn wait_for_go(channel: &mut UnixStream) -> Result<()> {
+    let mut permit = [0; 1];
+    channel.read_exact(&mut permit)?;
+    require(permit == [1], "no permission to dispatch worker")
+}
+
+fn connect_gate(timeout: Duration) -> Result<UnixStream> {
     use rustix::net::{
         connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
     };
@@ -561,9 +603,6 @@ pub fn operator_gate(timeout: Duration) -> Result<UnixStream> {
     channel.set_read_timeout(Some(timeout))?;
     channel.set_write_timeout(Some(timeout))?;
     channel.write_all(invocation.as_bytes())?;
-    let mut permit = [0; 1];
-    channel.read_exact(&mut permit)?;
-    require(permit == [1], "no permission to dispatch worker")?;
     Ok(channel)
 }
 
@@ -703,6 +742,7 @@ impl Supervisor {
             unit: format!("watt-generation-{}-{nonce}.service", binding.generation),
             limits,
             affinity: affinity("thread-self")?,
+            plan: None,
         })
     }
     fn show(&self, unit: &str) -> Result<BTreeMap<String, String>> {
@@ -772,6 +812,17 @@ impl Supervisor {
         cwd: &Path,
         approval: &mut impl Authorization,
     ) -> Result<Active> {
+        self.launch(prepared, gate, cwd, approval, None)
+    }
+
+    fn launch(
+        &self,
+        prepared: Prepared,
+        gate: &Tool,
+        cwd: &Path,
+        approval: &mut impl Authorization,
+        build: Option<&build::Pending<'_>>,
+    ) -> Result<Active> {
         require(
             Arc::ptr_eq(&self.manager, &prepared.manager),
             "different supervisor generation",
@@ -818,17 +869,22 @@ impl Supervisor {
             active.identity.invocation.as_bytes() == invocation,
             "gate invocation differs",
         )?;
-        dispatch(active, approval, |active| {
-            let process = PathBuf::from(format!("/proc/{}", active.identity.main_pid));
-            gate.check()?;
-            require(
-                id(&fs::metadata(process.join("exe"))?) == id(&gate.pin.metadata()?)
-                    && id(&fs::metadata(process.join("cwd"))?) == expected
-                    && checked_private_root(cwd)? == expected,
-                "worker gate executable or root changed",
-            )?;
-            self.verify_active(active)
-        })
+        dispatch(
+            active,
+            approval,
+            |active| {
+                let process = PathBuf::from(format!("/proc/{}", active.identity.main_pid));
+                gate.check()?;
+                require(
+                    id(&fs::metadata(process.join("exe"))?) == id(&gate.pin.metadata()?)
+                        && id(&fs::metadata(process.join("cwd"))?) == expected
+                        && checked_private_root(cwd)? == expected,
+                    "worker gate executable or root changed",
+                )?;
+                self.verify_active(active)
+            },
+            build,
+        )
     }
     fn properties(
         &self,
@@ -927,8 +983,10 @@ impl Supervisor {
         let identity = LeafIdentity {
             main_pid,
             binding: prepared.binding,
+            plan: prepared.plan,
             unit: prepared.unit.clone(),
             invocation,
+            gate_mount: gate_mount(main_pid, &path, id(&meta))?,
             cgroup: path,
             device: meta.dev(),
             inode: meta.ino(),
@@ -945,6 +1003,7 @@ impl Supervisor {
         require(
             Arc::ptr_eq(&self.manager, &active.prepared.manager)
                 && active.identity.binding == active.prepared.binding
+                && active.identity.plan == active.prepared.plan
                 && active.identity.unit == active.prepared.unit,
             "wrong supervisor generation",
         )?;
@@ -959,6 +1018,8 @@ impl Supervisor {
                 && id(&active.pin.metadata()?) == (active.identity.device, active.identity.inode)
                 && fd_mount_id(&pin)? == active.identity.mount
                 && active.identity.mount == self.mount
+                && gate_mount(active.identity.main_pid, &path, id(&pin.metadata()?))?
+                    == active.identity.gate_mount
                 && number(field(&state, "MainPID")?)? == u64::from(active.identity.main_pid)
                 && populated(&pin, self.mount)?,
             "stale worker invocation or leaf",
