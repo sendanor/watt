@@ -144,6 +144,8 @@ pub enum State {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<Box<StopEvidence>>,
         products: (u64, u64, u64),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<(u64, u64, u64)>>,
         child_pid: u32,
         status: TerminalStatus,
         envelope: Vec<u8>,
@@ -152,6 +154,11 @@ pub enum State {
         status: TerminalStatus,
         envelope: Vec<u8>,
     },
+}
+
+pub(super) struct ProductSeal {
+    pub(super) directory: (u64, u64, u64),
+    pub(super) files: Vec<(u64, u64, u64)>,
 }
 
 impl State {
@@ -759,7 +766,7 @@ impl Journal {
         &self,
         job: &str,
         retired: &Retired,
-        products: (u64, u64, u64),
+        products: ProductSeal,
         child_pid: u32,
         status: TerminalStatus,
         envelope: Vec<u8>,
@@ -779,7 +786,8 @@ impl Journal {
         record.state = State::WorkerTerminal {
             leaf: Box::new(leaf.clone()),
             evidence: Some(Box::new(evidence.clone())),
-            products,
+            products: products.directory,
+            files: Some(products.files),
             child_pid,
             status,
             envelope,

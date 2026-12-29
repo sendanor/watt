@@ -111,6 +111,7 @@ impl DurableQueue {
                 journal::State::Terminal { .. }
                     | journal::State::WorkerTerminal {
                         evidence: Some(_),
+                        files: Some(_),
                         ..
                     }
             )),

@@ -12,13 +12,38 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
+type FileIdentity = (u64, u64, u64);
+
 /// Owns the exact bytes that passed validation. A later change on disk
 /// cannot affect an existing result or be served through that result.
 pub struct Verified {
     products: Vec<Product>,
+    files: Vec<FileIdentity>,
 }
 
 impl Verified {
+    /// Identities follow canonical manifest order. A byte-identical copy
+    /// elsewhere is not the file created by this generation.
+    pub(super) fn files(&self) -> &[FileIdentity] {
+        &self.files
+    }
+
+    pub(super) fn recheck_files(&self, root: &Path) -> Result<()> {
+        for (product, expected) in self.products.iter().zip(&self.files) {
+            let pin = pin_path(&root.join(product.info().name))?;
+            let meta = pin.metadata()?;
+            ensure!(
+                meta.is_file()
+                    && meta.nlink() == 1
+                    && meta.mode() & 0o7777 == 0o400
+                    && meta.len() == product.info().length
+                    && (meta.dev(), meta.ino(), fd_mount_id(&pin)?) == *expected,
+                "retained product file replaced"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn into_products(self) -> Vec<Product> {
         self.products
     }
@@ -62,6 +87,7 @@ pub fn seal(
             && fs::read_dir(descriptor(&directory))?.next().is_none(),
         "expected a fresh private product directory"
     );
+    let mut created = Vec::with_capacity(products.len());
     for (item, bytes) in products {
         let mut file = File::from(openat(
             &directory,
@@ -72,10 +98,16 @@ pub fn seal(
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o400))?;
         file.sync_all()?;
+        let meta = file.metadata()?;
+        created.push((meta.dev(), meta.ino(), fd_mount_id(&file)?));
     }
     directory.sync_all()?;
     parent_fd.sync_all()?;
     let result = verify(root, receipt, &manifest, output_bytes)?;
+    ensure!(
+        result.files == created,
+        "retained artifact replaced during sealing"
+    );
     ensure!(
         checked_private_root(parent)? == parent_id && checked_private_root(root)? == identity,
         "retained product root changed during sealing"
@@ -114,12 +146,17 @@ pub fn verify(
         Ok(())
     };
     check_inventory()?;
-    let products = manifest
-        .iter()
-        .map(|item| read_product(&directory, owner, mount, item))
-        .collect::<Result<_>>()?;
+    let mut products = Vec::with_capacity(manifest.len());
+    let mut files = Vec::with_capacity(manifest.len());
+    for item in manifest {
+        let (product, identity) = read_product(&directory, owner, mount, item)?;
+        products.push(product);
+        files.push(identity);
+    }
     check_inventory()?;
-    Ok(Verified { products })
+    let result = Verified { products, files };
+    result.recheck_files(root)?;
+    Ok(result)
 }
 
 fn file_id(meta: &Metadata) -> (u64, u64) {
@@ -138,7 +175,12 @@ fn same_file(before: &Metadata, after: &Metadata) -> bool {
         && before.ctime_nsec() == after.ctime_nsec()
 }
 
-fn read_product(directory: &File, owner: u32, mount: u64, item: &Artifact) -> Result<Product> {
+fn read_product(
+    directory: &File,
+    owner: u32,
+    mount: u64,
+    item: &Artifact,
+) -> Result<(Product, FileIdentity)> {
     let pin = || -> Result<File> {
         Ok(File::from(openat(
             directory,
@@ -182,7 +224,7 @@ fn read_product(directory: &File, owner: u32, mount: u64, item: &Artifact) -> Re
     );
     let product = Product::from_manifest(item.clone(), bytes);
     product.verified()?;
-    Ok(product)
+    Ok((product, (before.dev(), before.ino(), mount)))
 }
 
 #[cfg(test)]
