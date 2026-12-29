@@ -292,7 +292,7 @@ target/debug/watt bench examples/measure/square.watt --report target/bench.json
 target/debug/watt profile examples/measure/profile.watt --report target/profile.json --pprof target/profile.pb
 ```
 
-The native CLI and local WATTLE accept [one argument per parameter](docs/measurement-values.md). Try `target/debug/watt profile tests/measurement-args.wat.txt --invoke sum --arg 42 --arg -1 --json`. Its signed i64 result is 41, reported as `0x0000000000000029`.
+The native CLI, local WATTLE and Studio built from this checkout accept [one profile argument per parameter](docs/measurement-values.md). Try `target/debug/watt profile tests/measurement-args.wat.txt --invoke sum --arg 42 --arg -1 --json` in the checkout. Its signed i64 result is 41, reported as `0x0000000000000029`.
 
 Use `watt profile app.wasm --json` to inspect a compiled binary by instruction offset. For source lines, profile the original WATT file. See [profiling budgets](bootstrap/measure.md#profile-typed-source-and-binaries).
 

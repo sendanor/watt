@@ -213,6 +213,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         disk::cli(&args.collect::<Vec<_>>())?;
         return Ok(0);
     }
+    // TODO WATT-076 Dispatch typed build jobs through the shared CLI and MCP service.
     let mut proof = proof::Options::default();
     let can_verify = matches!(command.as_str(), "prove" | "verify" | "build");
     let mut verifying = matches!(command.as_str(), "prove" | "verify");

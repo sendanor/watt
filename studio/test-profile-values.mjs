@@ -88,6 +88,22 @@ export function checkProfileValues(modules) {
     format: "watt.profile.v2", signature: { params: ["i32", "i32"], results: ["i64"] },
     args: ["0x0000002a", "0xffffffff"], results: [["0x0000000000000029"]], counters: {},
   };
+  const actual = run(modules.runtime, true);
+  for (const key of ["format", "signature", "args", "results"]) assert.deepEqual(actual[key], value[key]);
+  assert.equal(actual.cpu.enabled, true);
+  // Bad arguments must take precedence over the start restriction and any
+  // trap in the selected export.
+  const init = build('(module (func $init unreachable) (start $init) (func (export "Δ") (param i64) unreachable))');
+  const invoke = (...args) => collectCounters(modules, init, "Δ", 1, false, args);
+  assert.throws(() => invoke("1", "2"), /expected 1 --arg values, got 2/);
+  assert.throws(() => invoke("18446744073709551616"), /invalid --arg 1/);
+  assert.throws(() => invoke("1"), /start/i);
+  const trap = build('(module (func (export "v") (param v128) unreachable))');
+  const call = literal => collectCounters(modules, trap, "v", 1, false, [literal]);
+  for (const bad of ["i32x4 1 2 3 4", "(v128.const i32x4 1 2 3)", vector + " (drop)",
+    "(v128.const i64x2 1 (@custom) 2)", "(v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)"])
+    assert.throws(() => call(bad), /invalid --arg 1/);
+  assert.throws(() => call(vector), /unreachable/);
   assert.throws(() => run(runtime(build, { ...value, results: [["0x29"]] })), /Invalid numeric profile results/);
   const changed = { ...value, signature: { ...value.signature, results: ["f64"] } };
   assert.throws(() => run(runtime(build, value, changed)), /Instrumented results differ/);

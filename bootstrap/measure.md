@@ -209,6 +209,8 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
+WATT Studio built from this checkout accepts the same [numeric profile arguments](../docs/measurement-values.md#run-the-workload-in-watt-studio) as local WATTLE. Each interpreter pass has 1 MiB for the module, export name and optional argument array together. All 1 to 100 calls in a pass share two million fuel units.
+
 The native CLI and local WATTLE profile closed modules with [numeric parameters and results](../docs/measurement-values.md). They select `main` by default. Use `--invoke NAME` and supply one `--arg VALUE` for each parameter. The original `() -> i32` signature keeps its scalar report. Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The native host imposes no additional Wasmtime memory-size cap unless `WATT_MEMORY_BYTES` is configured.
 
 ## Portable instruction counters
@@ -245,6 +247,8 @@ A short run or a stationary clock can yield zero samples. Check `cpu.samples` be
 Source profiling needs a guest compiler with the `mapped` command. If your private compiler predates it, rebuild the toolset or profile a saved binary for offset-only results.
 
 ### Export a counter profile
+
+For a native profile with both output paths, the CLI resolves aliases and stages both reports beside their destinations in private `.watt-<digest>.writing` directories named after the SHA-256 of each resolved path. Both parents must permit staging. Existing targets must be writable regular files. On Unix a replacement keeps the same owner, group and read/write bits. The first file system must support a temporary hard link when replacing an existing pprof file. If the second rename fails, the CLI restores the previous pprof or removes the newly created one. Each rename is separate. A concurrent reader can see the first change before the second. A crash or a second filesystem failure during rollback can require manual recovery from `previous` in the pprof staging directory.
 
 Run `profile grow.watt --iterations 2 --report counts.json --pprof counts.pb` in either shell. A successful command saves both files together. Use a `.pb` or `.pprof` suffix. Studio also offers the binary as a download. For a local virtual disk named `dev`, run these commands on the host.
 

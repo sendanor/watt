@@ -418,6 +418,17 @@ fn profile_error(error: impl std::fmt::Display) -> usize {
 // as counters. Each call creates a private instance with one shared budget.
 #[no_mangle]
 pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize {
+    prepare_profile(size, iterations, prefix, None)
+}
+
+// The Worker appends a nonempty JSON array of strings after the export name.
+// All three fields share the input grant. Name lengths are UTF-8 bytes.
+#[no_mangle]
+pub extern "C" fn profile2(size: usize, iterations: u32, prefix: usize, name_size: usize) -> usize {
+    prepare_profile(size, iterations, prefix, Some(name_size))
+}
+
+fn prepare_profile(size: usize, iterations: u32, prefix: usize, name_size: Option<usize>) -> usize {
     PROFILE.take();
     EVENTS.with_borrow_mut(Vec::clear);
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
@@ -427,15 +438,30 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
         {
             return Err("Invalid profile request".into());
         }
-        let (binary, name) = bytes.split_at(size);
+        let (binary, request) = bytes.split_at(size);
+        let (name, words) = if let Some(len) = name_size {
+            let (name, json) = request
+                .split_at_checked(len)
+                .ok_or("Invalid profile name length")?;
+            let words: Vec<String> = serde_json::from_slice(json)?;
+            if words.is_empty() {
+                return Err("Missing profile arguments".into());
+            }
+            (name, words)
+        } else {
+            (request, Vec::new())
+        };
+        let name = std::str::from_utf8(name)?;
         let engine = interpreter();
         let module = Module::new(&engine, binary)?;
+        let Some(wasmi::ExternType::Func(ty)) = module.get_export(name) else {
+            return Err("Missing profile export".into());
+        };
+        let args = profile_values::arguments(&ty, &words)?;
         let (store, instance, _) = instantiate(&engine, &module, 2_000_000, prefix == 2)?;
-        let name = std::str::from_utf8(name)?;
         let function = instance
             .get_func(&store, name)
             .ok_or("Missing profile export")?;
-        let ty = function.ty(&store);
         let iterations = iterations as usize;
         let calls = if ty.params().is_empty() && ty.results() == [wasmi::core::ValType::I32] {
             ProfileCalls::Scalar {
@@ -446,10 +472,10 @@ pub extern "C" fn profile(size: usize, iterations: u32, prefix: usize) -> usize 
         } else {
             ProfileCalls::Numeric(profile_values::Series::new(
                 function,
-                &store,
-                Vec::new(),
+                args,
+                ty.results(),
                 iterations,
-            )?)
+            ))
         };
         Ok(Profile {
             store,

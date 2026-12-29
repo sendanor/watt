@@ -6338,3 +6338,59 @@ test("paired source tests keep user policy sections opaque and bind both outputs
 
 import { checkProfileValues } from "./test-profile-values.mjs";
 test("profile transport keeps typed operands and rejects malformed results", () => checkProfileValues(modules));
+
+test("profile arguments preserve numeric bits and both prior reports", async () => {
+  const owner = "profile-values";
+  const source = read("tests/measurement-args.wat.txt", "utf8");
+  await post({ action: "install", entries: [["values.wat", source]], revision: 0 }, owner);
+  const cmd = (raw, revision = 3) => post({ action: "shell", raw, revision }, owner);
+  const built = await cmd("build values.wat values.wasm", 1);
+  assert.ok(built.download, built.error);
+  const targets = " --report result.json --pprof result.pb";
+  const saved = await cmd("profile values.wat --arg 42 --invoke sum --arg -1 --iterations 2 --json" + targets, 2);
+  assert.equal(saved.revision, 3, saved.error);
+  const sum = JSON.parse(saved.output);
+  assert.equal(sum.format, "watt.profile.v2");
+  assert.deepEqual(sum.signature, { params: ["i32", "i32"], results: ["i64"] });
+  assert.deepEqual(sum.args, ["0x0000002a", "0xffffffff"]);
+  assert.deepEqual(sum.results, [["0x0000000000000029"], ["0x0000000000000029"]]);
+  assert.equal(sum.cpu.enabled, true);
+  assert.equal(sum.sites[0].file, "values.wat");
+  const disk = await snapshot(env.DB, owner);
+  assert.deepEqual(JSON.parse(Buffer.from(disk.artifacts["result.json"], "base64").toString("utf8")), sum);
+  assert.ok(saved.download.wasm.length);
+  assert.equal(disk.artifacts["result.pb"], saved.download.wasm);
+  assert.equal(disk.artifacts["values.wasm"], built.download.wasm);
+
+  const run = async options => {
+    const reply = await cmd("profile values.wasm --json " + options);
+    assert.ok(reply.passed, reply.error);
+    const report = JSON.parse(reply.output);
+    assert.equal(report.wasm_sha256, sum.wasm_sha256);
+    return report;
+  };
+  const echo = await run("--invoke echo --no-sampling --arg 0x2a --arg 18446744073709551615 " +
+    "--arg -0.0 --arg -nan:0x8000000000001 --arg '(v128.const i32x4 1 2 -1 0x03020100)'");
+  const bits = ["0x0000002a", "0xffffffffffffffff", "0x80000000", "0xfff8000000000001",
+    "0x03020100ffffffff0000000200000001"];
+  assert.deepEqual(echo.args, bits);
+  assert.deepEqual(echo.results, [bits]);
+  assert.equal(echo.cpu.enabled, false);
+  const advance = await run("--invoke advance --arg 1 --iterations 2");
+  assert.deepEqual(advance.results, [["0x0000000000000001"], ["0x0000000000000002"]]);
+  assert.deepEqual((await run("--invoke discard --arg 0 --iterations 2")).results, [[], []]);
+  const legacy = await run("--no-sampling");
+  assert.deepEqual(legacy.results, [-1]);
+  for (const key of ["format", "args", "signature"]) assert.equal(key in legacy, false);
+  for (const [options, reason] of [
+    ["--invoke sum --arg 42", /expected 2 --arg values, got 1/],
+    ["--invoke sum", /expected 2 --arg values, got 0/],
+    ["--arg -1", /expected 0 --arg values, got 1/],
+    ["--invoke discard --arg 4294967296", /invalid --arg 1/],
+    ["--invoke sum --arg 42 --arg '1 2'", /invalid --arg 2/],
+  ]) {
+    const failed = await cmd("profile values.wasm " + options + targets);
+    assert.match(failed.error, reason);
+    assert.deepEqual(await snapshot(env.DB, owner), disk);
+  }
+});
