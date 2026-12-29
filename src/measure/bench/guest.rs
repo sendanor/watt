@@ -4,7 +4,7 @@
 use super::*;
 use crate::host::StoreLimits;
 use wasmtime::{Ref, Store, TypedFunc};
-
+// TODO WATT-140 Verify this fixed-result contract in the Studio Wasmi driver.
 pub(super) fn driver(store: &mut Store<StoreLimits>, work: &Workload) -> Result<Instance> {
     let driver = host::MeasurementDriver::new(store.engine())?.instantiate(store)?;
     let allowed = driver.get_typed_func::<(u32, u32, u32), u32>(&mut *store, "allowed")?;

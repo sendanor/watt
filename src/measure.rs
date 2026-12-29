@@ -28,7 +28,7 @@ pub struct Scalar {
     pub range: [i32; 2],
 }
 
-// TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
+// TODO WATT-139 Match the native declaration checks and v2 harness in the guest compiler.
 pub(crate) use declaration::Declaration;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
