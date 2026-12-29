@@ -134,7 +134,7 @@ fn execution_limits_for(instances: usize, wide: bool) -> Result<StoreLimits> {
             .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?;
         limits = limits.table_elements(elements as usize);
     }
-    // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
+    // The separate Linux pair supervisor owns its fixed shared allocation. Ordinary stores have no sharing grant.
     // Module validation already bounds the number of memories. Keep
     // Wasmtime's store count limit and share one optional byte grant across
     // all untrusted allocations, including any submitted test harness.
