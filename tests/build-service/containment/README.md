@@ -236,3 +236,38 @@ an exact stop. If the leaf or manager has disappeared, changed or cannot
 be verified, the original reservation remains unresolved. Recovery cannot
 issue another dispatch, manufacture an output receipt or release a lease.
 The caller still owns job reconciliation and durable publication.
+
+### Opt-in controller loss after dispatch
+
+The [loss probe](loss.rs) uses a separate fresh build of the gated source
+probe above. Keep the same systemd and compiler pins, worker limits and
+physical host lock. Use a single-link, mode-0500 pinned CLI on the same
+mount as the disposable private `HOME`. Reserve the exact launch affinity
+and room for one worker generation plus the coordinator, controller and
+manager helpers. Require at least 20 available task slots, 640 MiB of
+available memory and 16 MiB of free scratch after provisioning the binaries.
+The probe checks pressure and reserves 8 MiB of scratch in a private ledger.
+The physical operator lease must cover the whole experiment. No hard disk
+quota or general service activation is established here.
+
+Run only the outer coordinator, once, without arguments.
+
+```sh
+WATT_SUPERVISOR_PROOF=1 WATT_CONTROLLER_LOSS_PROOF=1 "$PROOF"
+```
+
+The coordinator admits a fixed scalar build. It kills and reaps only its
+own launching controller after the worker has been authorized and a real
+scratch module exists. The controller deliberately never reads the result
+receipt. The manager gate must remain alive in its original cgroup. A fresh
+controller PID reopens the pool and exclusive journal, rejects stale identity,
+wrong task demand and authority withdrawn at the second check, then retires
+the exact original generation. Reopening must show the durable stopped state
+without command evidence. The scratch bytes are unavailable for publication.
+The original ledger must still charge the exact same claim, byte for byte,
+even after the coordinator drops its lease handle.
+
+Keep the private ledger, charged copy, journal, pre-stop bound copy, starting
+seal, dispatch identity, scratch, output and process status for review. Never
+reuse this disposable ledger, infer release from the manager disappearing or
+treat the unverified scratch module as a successful job.

@@ -6,6 +6,7 @@ pub mod admission;
 pub mod generation_supervisor;
 #[path = "../../../src/build_jobs/journal.rs"]
 pub mod journal;
+mod loss;
 
 use generation_supervisor::{
     operator_gate, Authorization, LeafIdentity, Limits, Prepared, Supervisor, Tool, Trust,
@@ -247,6 +248,21 @@ fn build_pin() -> Option<(&'static Path, [u8; 32])> {
     }
 }
 
+fn snapshot(source: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::new_with_prefix(b"watt-source-snapshot-v1\0")
+            .chain_update(9u64.to_le_bytes())
+            .chain_update("main.watt")
+            .chain_update(1u64.to_le_bytes())
+            .chain_update(9u64.to_le_bytes())
+            .chain_update("main.watt")
+            .chain_update((source.len() as u64).to_le_bytes())
+            .chain_update(Sha256::digest(source))
+            .finalize()
+    )
+}
+
 fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> io::Result<()> {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicBool;
@@ -301,18 +317,7 @@ fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> i
         };
         let prepared = supervisor.prepare(binding, limits)?;
         let now = Instant::now();
-        let snapshot = format!(
-            "{:x}",
-            Sha256::new_with_prefix(b"watt-source-snapshot-v1\0")
-                .chain_update(9u64.to_le_bytes())
-                .chain_update("main.watt")
-                .chain_update(1u64.to_le_bytes())
-                .chain_update(9u64.to_le_bytes())
-                .chain_update("main.watt")
-                .chain_update((source.len() as u64).to_le_bytes())
-                .chain_update(Sha256::digest(source))
-                .finalize()
-        );
+        let snapshot = snapshot(source);
         let build = generation_supervisor::BuildCapture {
             files: 1,
             input_limit: 128,
@@ -366,6 +371,25 @@ fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> i
     Ok(())
 }
 
+fn manager() -> io::Result<Supervisor> {
+    Supervisor::connect(
+        Trust::CooperativeUserManager,
+        tool("SYSTEMCTL")?,
+        tool("SYSTEMD_RUN")?,
+        CONTROL,
+    )
+}
+
+fn new_root() -> io::Result<PathBuf> {
+    scratch(
+        Path::new(&std::env::var_os("HOME").unwrap()),
+        &format!(
+            "proof-{}",
+            fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()
+        ),
+    )
+}
+
 fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--watt-generation-gate") {
         if let Some((worker, digest)) = build_pin() {
@@ -375,19 +399,15 @@ fn main() -> io::Result<()> {
     }
     assert_eq!(std::env::var("WATT_SUPERVISOR_PROOF").unwrap(), "1");
     let gate = Tool::open(&std::env::current_exe()?, digest("UNIT"))?;
-    let manager = Supervisor::connect(
-        Trust::CooperativeUserManager,
-        tool("SYSTEMCTL")?,
-        tool("SYSTEMD_RUN")?,
-        CONTROL,
-    )?;
-    let root = scratch(
-        Path::new(&std::env::var_os("HOME").unwrap()),
-        &format!(
-            "proof-{}",
-            fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()
-        ),
-    )?;
+    if std::env::var_os("WATT_CONTROLLER_LOSS_PROOF").is_some() {
+        assert_eq!(std::env::var("WATT_CONTROLLER_LOSS_PROOF").unwrap(), "1");
+        let (worker, digest) =
+            build_pin().expect("controller loss requires a compile-time CLI pin");
+        return loss::run(&gate, &Tool::open(worker, digest)?);
+    }
+    assert!(std::env::args().nth(1).is_none());
+    let manager = manager()?;
+    let root = new_root()?;
     if let Some((worker, digest)) = build_pin() {
         return builds(&root, &manager, &gate, &Tool::open(worker, digest)?);
     }
