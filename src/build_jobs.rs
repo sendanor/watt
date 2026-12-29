@@ -7,6 +7,7 @@
 
 mod execute;
 mod snapshot;
+pub mod wire;
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub enum Recipe {
     Build,
     Test,
@@ -306,6 +307,15 @@ impl Project {
     /// The local adapter admits one active worker per project. The external
     /// host also applies its aggregate admission limit before submission.
     pub fn submit(&mut self, recipe: Recipe, entry: &Path) -> Result<Identity> {
+        self.submit_expected(recipe, entry, None)
+    }
+
+    fn submit_expected(
+        &mut self,
+        recipe: Recipe,
+        entry: &Path,
+        expected: Option<&str>,
+    ) -> Result<Identity> {
         ensure!(
             self.jobs.len() < self.limits.jobs,
             "project job budget exhausted"
@@ -317,6 +327,10 @@ impl Project {
             "project worker busy"
         );
         let snapshot = self.capture(entry)?;
+        ensure!(
+            expected.is_none_or(|value| snapshot.digest == value),
+            "source differs from authorized snapshot"
+        );
         // Generation identifies consecutive observations of an input, not a
         // particular request. A test of the just-built source can precede
         // pull, but A -> B -> A never reauthorizes A's old receipts.
