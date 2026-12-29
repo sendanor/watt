@@ -401,7 +401,7 @@ impl Control {
 }
 
 pub(super) struct Pending<'a> {
-    spec: &'a BuildCapture<'a>,
+    pub(super) spec: &'a BuildCapture<'a>,
     cancelled: &'a Arc<AtomicBool>,
     plan: Plan,
 }
@@ -528,6 +528,16 @@ impl BuildCapture<'_> {
                 .map(|(&k, &v)| (k.to_owned(), v))
                 .collect(),
         })
+    }
+    pub fn plan_digest(&self) -> Result<[u8; 32]> {
+        self.plan()?.digest()
+    }
+    pub(super) fn verify_recovery(&self, expected: [u8; 32], check: Check<'_>) -> Result<()> {
+        let plan = self.plan()?;
+        require(plan.digest()? == expected, "recovered build plan differs")?;
+        plan.check()?;
+        plan.verify_sources(check)?;
+        self.worker.check_with(check)
     }
     /// Receive only the result for the exact authorized plan. There is no
     /// dispatch path here. Keep the Active handle for retirement on error.

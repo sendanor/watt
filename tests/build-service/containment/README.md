@@ -215,3 +215,22 @@ duration and rechecks cancellation and deadline. The gate measures that
 duration from its earlier readiness instant. Handshake latency can shorten
 the allowance but cannot extend it. An expired release starts no child.
 The manager's longer runtime ceiling remains available for retirement.
+
+### Recovery-only retirement
+
+The host can persist `Prepared::seal()` in the operator's private journal
+before launch. This binds the original boot, user manager, runtime
+directory, controller tools, gate and compiler pins, job directory,
+resource limits, affinity, unit and full build plan digest. A controller
+recovering after a crash must hold the exclusive journal and original
+admission lease. Its authorization callback must authenticate the **Bound**
+record and match both the prepared seal and observed leaf. Starting alone
+never authorizes recovery.
+
+`Supervisor::retire_recovered` checks the same materialized plan against
+independently approved local inputs and makes two live observations of
+the original manager invocation, process and pinned leaf before requesting
+an exact stop. If the leaf or manager has disappeared, changed or cannot
+be verified, the original reservation remains unresolved. Recovery cannot
+issue another dispatch, manufacture an output receipt or release a lease.
+The caller still owns job reconciliation and durable publication.
