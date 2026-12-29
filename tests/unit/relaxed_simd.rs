@@ -76,7 +76,7 @@ fn private_relaxed_simd_q15_rounding_and_operand_rejection() -> Result<()> {
     )?;
     let signed = |lanes: [i16; 8]| {
         let mut bytes = [0; 16];
-        for (pair, lane) in bytes.chunks_exact_mut(2).zip(lanes) {
+        for (pair, lane) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(lanes) {
             pair.copy_from_slice(&lane.to_le_bytes());
         }
         bytes
