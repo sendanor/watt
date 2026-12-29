@@ -1,7 +1,7 @@
 # Explicit WebAssembly profile selection (WATT-068)
 
 A requested profile is not permission. The closed request values are
-`deterministic` (default when absent) and `relaxed-simd`. Reject unknown,
+`deterministic` (default when absent), `relaxed-simd` and `exceptions`. Reject unknown,
 duplicate or conflicting selections and incompatible operations before loading
 input or opening a mutable workspace. No request may derive a selection from
 module metadata, source text, the environment or engine defaults.
@@ -22,11 +22,15 @@ benchmark/profile and coverage are not relaxed execution transports.
 The optional `native-operator-profiles` Cargo feature builds
 `watt-native-profile`. Installation and invocation are controlled by the local
 host operator, separately from any ordinary CLI, agent, worker or Studio/MCP
-request. Do not install this executable in a hosted service account or expose
-it to request-driven command launchers. Its executable access is the local OS
-operator trust boundary, not a feature flag granting authority to `watt`. The compiled executable identity, not its filename, argv, environment
-or a module, establishes this trusted entrypoint. A closed request is still
-required:
+request. Install it only for the authorized local operator, in a private
+directory (for example mode 0700 on Unix) with private executable access.
+Do not install it in a hosted service account, share the operator's OS account
+with an untrusted request-driven launcher, or expose the executable to such a
+launcher. Anyone able to execute this binary as the operator could request a
+relaxed run; the compiled identity separates entrypoints but is not OS
+authentication. The identity is not derived from its filename, argv,
+environment or a module, nor does the Cargo feature grant authority to
+`watt`. A closed request is still required:
 
 ```sh
 watt-native-profile run FILE.wasm --wasm-profile relaxed-simd --invoke main
@@ -73,3 +77,37 @@ are independently accepted. No implicit engine swap or fallback is authorized.
 
 The private native engine pilot and actual positive execution gates are
 separate. Parser/denial acceptance alone does not close WATT-068.
+
+
+## Standard exception operator profile (WATT-066)
+
+The same local operator-only companion also has the closed `exceptions`
+profile; it does not authorize relaxed SIMD or any other disabled proposal.
+An ordinary `watt` request cannot establish either capability, even if the
+optional companion feature is built. No new per-feature executable or public
+service is used. Native exception requests accept a pure source or saved
+module, or a separately selected saved WASI Preview 1 command:
+
+```sh
+watt-native-profile run FILE.wat --wasm-profile exceptions --invoke caught
+watt-native-profile run FILE.wasm --wasm-profile exceptions --invoke main
+watt-native-profile run COMMAND.wasm --wasm-profile exceptions --wasi -- arg
+```
+
+Source compilation is the existing deterministic compiler with the current
+workspace as root; only its exact emitted Wasm bytes are authorized for the
+fresh exception engine. The direct WASI route executes the exact bytes read
+once by the companion, uses the pinned ordinary Preview 1 import allowlist,
+fuel, memory and command deadline, but has no filesystem preopens, disk,
+shell, child, Git or AI authority. Guest arguments after `--` remain data, not
+operator flags. Pure results retain the usual scalar output; WASI exit
+status is preserved. Uncaught standard exceptions retain their owning
+store's typed signal, not an ordinary trap or a WASI process exit.
+The feature remains outside Studio/MCP, WATTLE, ordinary test/coverage,
+benchmark/profile and proof/replay until each route is separately reviewed.
+
+Compile-time companion identity is route separation, not OS authentication.
+Keep executable access private to the authorized operator as specified above.
+The exact 066 private raw and semantic probe sources are retained for
+coverage and independent review. This combined delivery needs its own
+coordinated native operator acceptance; it does not claim Studio support.

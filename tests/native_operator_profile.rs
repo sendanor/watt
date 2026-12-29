@@ -106,14 +106,6 @@ fn operator_refuses_bad_requests_invalid_modules_and_other_proposals() {
             "missing.wasm",
             "--wasm-profile",
             "relaxed-simd",
-            "--wasm-profile",
-            "relaxed-simd",
-        ],
-        vec![
-            "run",
-            "missing.wasm",
-            "--wasm-profile",
-            "relaxed-simd",
             "--root",
             "missing",
         ],
@@ -151,6 +143,56 @@ fn operator_refuses_bad_requests_invalid_modules_and_other_proposals() {
         let error = operator(&p, &args, 2, &[]);
         assert!(!error.contains("read missing"), "{args:?}: {error}");
     }
+    // Profile conflicts are rejected before input/authority lookup, in either
+    // order and even when an invocation name separated the selections.
+    for (first, second) in [
+        ("relaxed-simd", "deterministic"),
+        ("deterministic", "relaxed-simd"),
+        ("relaxed-simd", "relaxed-simd"),
+    ] {
+        for tail in [vec![], vec!["--invoke", "selected"]] {
+            let mut args = vec!["run", "missing.wasm", "--wasm-profile", first];
+            args.extend(tail);
+            args.extend(["--wasm-profile", second]);
+            let error = operator(&p, &args, 2, &[]);
+            assert!(
+                error.contains("duplicate argument --wasm-profile"),
+                "{args:?}: {error}"
+            );
+        }
+    }
+    // Exercise the same conflict in ordinary feature-unified watt without
+    // building a second CLI integration-test executable just for this check.
+    put(
+        &p,
+        "(module (func (export \"main\") (result i32) i32.const 42))",
+    );
+    assert!(p
+        .cli(
+            &[
+                "run",
+                "raw.wasm",
+                "--wasm-profile",
+                "relaxed-simd",
+                "--wasm-profile",
+                "deterministic"
+            ],
+            2
+        )
+        .contains("duplicate argument --wasm-profile"));
+    assert!(p
+        .cli(
+            &[
+                "run",
+                "missing.wasm",
+                "--wasm-profile",
+                "relaxed-simd",
+                "--wasm-profile",
+                "relaxed-simd"
+            ],
+            2
+        )
+        .contains("duplicate argument --wasm-profile"));
     let mut invalid_lane = put(&p, SWIZZLE);
     let at = invalid_lane
         .windows(3)
@@ -186,6 +228,157 @@ fn operator_refuses_bad_requests_invalid_modules_and_other_proposals() {
         "42\n"
     );
     assert!(operator(&p, ARGS, 2, &[("WATT_MEMORY_BYTES", "65535")]).contains("memory"));
+    assert!(!p.0.join("missing.disk").exists());
+    assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 0);
+}
+
+#[test]
+fn operator_exceptions_runs_pure_source_and_saved_bytes_without_widening_authority() {
+    let p = Project::new("native-operator-exceptions");
+    fs::create_dir(p.0.join("cache")).unwrap();
+    p.put("cache/sentinel", "unchanged");
+    let handlers = include_str!("exceptions.wat.txt");
+    let before = put(&p, handlers);
+    p.put("source.wat", handlers);
+    const EX: &[&str] = &["run", "raw.wasm", "--wasm-profile", "exceptions"];
+    for (name, value) in [("caught", "42\n"), ("forward", "44\n")] {
+        let mut args = EX.to_vec();
+        args.extend(["--invoke", name]);
+        assert_eq!(operator(&p, &args, 0, &[]), value);
+        assert_eq!(
+            operator(
+                &p,
+                &[
+                    "run",
+                    "source.wat",
+                    "--wasm-profile",
+                    "exceptions",
+                    "--invoke",
+                    name
+                ],
+                0,
+                &[]
+            ),
+            value
+        );
+    }
+    for name in ["uncaught", "forward_all"] {
+        let mut args = EX.to_vec();
+        args.extend(["--invoke", name]);
+        let error = operator(&p, &args, 2, &[]);
+        assert!(error.contains("uncaught WebAssembly exception"), "{error}");
+        assert!(
+            !error.contains("wasm trap") && !error.contains("command trapped"),
+            "{error}"
+        );
+    }
+    for (name, reason) in [("trap", "unreachable"), ("null", "null reference")] {
+        let mut args = EX.to_vec();
+        args.extend(["--invoke", name]);
+        let error = operator(&p, &args, 2, &[]);
+        assert!(
+            error.contains(reason) && error.contains("backtrace"),
+            "{error}"
+        );
+        assert!(!error.contains("uncaught WebAssembly exception"), "{error}");
+    }
+    assert!(p
+        .cli(&["run", "raw.wasm", "--invoke", "caught"], 2)
+        .contains("exception handling is not supported"));
+    assert!(p.cli(EX, 2).contains("exceptions are not authorized"));
+    assert!(p
+        .cli(&["run", "source.wat", "--wasm-profile", "exceptions"], 2)
+        .contains("exceptions are not authorized"));
+    assert_eq!(p.read("raw.wasm"), before);
+    assert_eq!(p.read("source.wat"), handlers.as_bytes());
+    assert_eq!(p.read("cache/sentinel"), b"unchanged");
+    assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 1);
+    // An exception profile never enables relaxed SIMD (or vice versa).
+    put(&p, SWIZZLE);
+    assert!(operator(&p, EX, 2, &[]).contains("unsupported C0 feature"));
+    put(&p, handlers);
+    assert!(operator(&p, ARGS, 2, &[]).contains("exception handling is not supported"));
+}
+
+#[test]
+fn operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_grants() {
+    let p = Project::new("native-operator-exception-wasi");
+    fs::create_dir(p.0.join("cache")).unwrap();
+    const EX: &[&str] = &["run", "raw.wasm", "--wasm-profile", "exceptions", "--wasi"];
+    let command = |body: &str| {
+        put(
+            &p,
+            &format!(
+                r#"(module
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (tag $value (param i32))
+          (func (export "_start") {body}))"#
+            ),
+        )
+    };
+    let grants = [
+        ("WATT_COMMAND_FUEL", "1000000"),
+        ("WATT_COMMAND_TIMEOUT_MS", "5000"),
+    ];
+    let before = command("(block $caught (result i32) (try_table (catch $value $caught) (throw $value (i32.const 42))) unreachable) call $exit");
+    let mut args = EX.to_vec();
+    args.extend(["--", "--wasm-profile", "guest-data"]);
+    assert_eq!(operator(&p, &args, 42, &grants), "");
+    assert_eq!(p.read("raw.wasm"), before);
+    command("(throw $value (i32.const 43))");
+    let error = operator(&p, EX, 2, &grants);
+    assert!(
+        error.contains("uncaught WebAssembly exception") && !error.contains("command trapped"),
+        "{error}"
+    );
+    command("(block $out (try_table (catch_all $out) i32.const 65536 i32.load drop))");
+    let error = operator(&p, EX, 2, &grants);
+    assert!(
+        error.contains("command trapped") && error.contains("out of bounds"),
+        "{error}"
+    );
+    assert!(!error.contains("uncaught WebAssembly exception"), "{error}");
+    command("(block $out (try_table (catch_all $out) (loop $forever br $forever)))");
+    let error = operator(&p, EX, 2, &[("WATT_COMMAND_FUEL", "100")]);
+    assert!(
+        error.contains("WATT_COMMAND_FUEL") && error.contains("fuel limit 100"),
+        "{error}"
+    );
+    assert!(!error.contains("uncaught WebAssembly exception"), "{error}");
+    // All non-guest grants and profile conflicts are rejected before read.
+    for tail in [
+        vec!["--root", "missing"],
+        vec!["--disk", "missing.disk"],
+        vec!["--shell"],
+        vec!["--allow-git"],
+        vec!["--allow-ai", "echo"],
+        vec!["--wasm-profile", "relaxed-simd"],
+        vec!["--wasi", "--wasm-profile", "exceptions"],
+    ] {
+        let mut args = vec!["run", "missing.wasm", "--wasm-profile", "exceptions"];
+        args.extend(tail);
+        let error = operator(&p, &args, 2, &[]);
+        assert!(!error.contains("read missing"), "{args:?} {error}");
+    }
+    let error = operator(
+        &p,
+        &[
+            "run",
+            "missing.wat",
+            "--wasm-profile",
+            "exceptions",
+            "--wasi",
+        ],
+        2,
+        &[],
+    );
+    assert!(!error.contains("read missing"), "{error}");
+    assert!(p
+        .cli(
+            &["run", "--wasi", "raw.wasm", "--wasm-profile", "exceptions"],
+            2
+        )
+        .contains("exceptions are not authorized"));
     assert!(!p.0.join("missing.disk").exists());
     assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 0);
 }
