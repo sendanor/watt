@@ -242,6 +242,17 @@ The bundled WATT compiler, command sources, starter programs and library entries
 
 The Worker calls the bundled interpreter's `execute(moduleBytes, suiteBytes, mode)` with three i32 values. The shared input buffer holds the module and optional suite followed by a payload. Mode 0 retains the whitespace-delimited MCP call or ordinary suite execution. Mode 1 supplies the coverage module. Mode 2 carries the trusted shell's scalar argument vector as UTF-8 words separated by NUL, starting with the export name. The shell excludes embedded NUL. The Worker supplies `main` only when the vector is empty. Stage the Worker and interpreter together.
 
+Only a temporary `target` build may pass a line minimum with its implementation.
+For that exact result the Worker sets mask `0x04` on mode 0 or 1. It recognizes
+the bundled compiler and byte-identical copies. For a single `test --module`
+extraction it sets mask `0x08` instead, only while both the suite and the
+production module are the exact objects from that extraction. In this case
+the suite carries the minimum and production custom sections stay opaque.
+Coverage retries retain both identities. A saved target carrying a section named `watt.tests.v1` runs normally,
+but a test pair using it fails before interpreting the section. Supply source
+for an independent implementation. Only a selected suite with the expected
+test interface can declare traps.
+
 ## Test suite budget
 
 Set the Worker environment variable `WATT_TEST_CASES` to a positive unsigned 32-bit decimal integer. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.

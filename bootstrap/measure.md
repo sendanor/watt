@@ -274,10 +274,16 @@ The WATT driver's `attribute(size, sites, stacks)` consumes a buffer at offset z
 
 ### Driver ABI
 
-1. Validate the original module in the host using the supported scalar Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
+1. Validate the original module in the host using the supported Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
 2. Call `instrument(size)`. Read the returned number of bytes at 2097152. Validate and run this copy with the normal sandbox limits. Keep the original bytes for publication and digests.
 3. Read three little-endian u32 values starting at 4001200 for site count, export prefix length and counter count. Site records start at 1048576. Each contains four little-endian u32 values for function index, original instruction byte offset, absolute hit global index and a memory growth flag.
 4. Start the prefix with `__watt` and append `x` to the reported length to avoid existing exports. Read the exported i64 global `<prefix>_hits_<offset>` for each site. A flagged site also exports `<prefix>_pages_<offset>` at the next global index. It counts pages actually added, including zero on failed growth.
+
+Before calling the profiled function, check that the counter pass can rewrite any
+`metadata.code.branch_hint` section. If a counter or trace rewrite traps,
+the little-endian u32 at 4001212 gives the start of the offending hint payload
+in the original binary. Zero means no hint error was reported. Each rewrite
+clears the word. Never publish a report or consume a copy after a trap.
 
 Offsets are decimal positions in the original binary. Counters include generated instructions without source locations and exclude `else` and `end`. Match locations against the original source map before comparing mapped counts with a native report. Counter totals alone cannot reconstruct sampled stacks.
 

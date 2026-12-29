@@ -1851,6 +1851,66 @@ fn guest_coverage_matches_native_and_only_publishes_clean_artifacts() {
 }
 
 #[test]
+fn guest_source_pairs_keep_user_sections_out_of_coverage_policy() {
+    let p = workspace("policy-origin", true);
+    let source = r#"(module
+  FIELD
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 42)
+  (func (export "unused") (result i32)
+    i32.const 13))
+"#;
+    let json = r#"{"effects":{},"traps":{},"samples":{},"minimum":100}"#;
+    let field = |bytes: &str| format!(r#"(@custom "watt.tests.v1" "{bytes}")"#);
+    let named = source.replace("FIELD", &field(&json.replace('"', r"\22")));
+    let opaque = source.replace("FIELD", &field(r"\ff"));
+    put(&p, "plain.watt", &source.replace("FIELD", ""));
+    put(&p, "named.watt", &named);
+    put(&p, "opaque.watt", &opaque);
+    put(
+        &p,
+        "strict.watt",
+        &format!("{opaque};; @coverage lines >= 100%\n"),
+    );
+    let pass = "PASS test_main (1)\n";
+    for path in ["plain.watt", "named.watt", "opaque.watt"] {
+        assert_eq!(shell(&p, &["test", path], 0), pass);
+    }
+
+    // An explicit compiler and cover step move a published pair into
+    // scratch. The real suite still owns the only applicable threshold.
+    let log = script(
+        &p,
+        "--compiler /home/compiler.wasm test named.watt --coverage app.wasm cases.wasm\nrun app.wasm\n",
+        0,
+    );
+    assert_eq!(
+        log,
+        format!("PASS coverage 1/2 lines, missing [7]\n{pass}42\n")
+    );
+    let app = p.read("dev/files/app.wasm");
+    let cases = p.read("dev/files/cases.wasm");
+    assert!(app
+        .windows(json.len())
+        .any(|bytes| bytes == json.as_bytes()));
+
+    // Once saved, this exact binary no longer carries an origin proof.
+    let replay = shell(&p, &["test", "cases.wasm", "--target", "app.wasm"], 2);
+    assert!(
+        replay.contains("ambiguous watt.tests.v1 in saved target"),
+        "{replay}"
+    );
+    let strict = shell(&p, &["test", "strict.watt", "app.wasm", "cases.wasm"], 1);
+    assert_eq!(
+        strict,
+        format!("FAIL coverage 1/2 lines, missing [7]\n{pass}")
+    );
+    assert_eq!(p.read("dev/files/app.wasm"), app);
+    assert_eq!(p.read("dev/files/cases.wasm"), cases);
+}
+
+#[test]
 fn guest_preserves_the_strictest_coverage_policy_through_replay() {
     let p = workspace("policy", true);
     let source = include_str!("../examples/contracts/clamp.watt");

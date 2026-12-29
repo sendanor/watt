@@ -109,6 +109,7 @@ impl Probes {
         map: &mut super::super::compiler::Indices,
         code: &mut enc::CodeSection,
         body: wasmparser::FunctionBody<'_>,
+        sites: &mut crate::compiler::hints::Sites<'_>,
     ) -> Result<()> {
         let lines = self
             .functions
@@ -122,10 +123,10 @@ impl Probes {
                     .instruction(&Instruction::I32Const(1))
                     .instruction(&Instruction::GlobalSet(self.indices[&line]));
             }
-            function.instruction(&map.parse_instruction(&mut reader)?);
+            sites.instruction(map, &mut reader, &mut function)?;
         }
         // WAT omits the final function end.
-        function.instruction(&map.parse_instruction(&mut reader)?);
+        sites.instruction(map, &mut reader, &mut function)?;
         ensure!(reader.eof(), "invalid coverage source map");
         code.function(&function);
         Ok(())

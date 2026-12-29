@@ -95,24 +95,63 @@ fn read_traps<'de, D: serde::Deserializer<'de>>(
     input.deserialize_map(Traps)
 }
 
-// Only the suite sets expectations. An independent target can raise the
-// coverage minimum, but cannot turn a failing call into a passing trap.
-fn policy(module: &Module, suite: bool) -> Result<Policy, Box<dyn std::error::Error>> {
+#[derive(Clone, Copy, PartialEq)]
+enum PolicyRole {
+    Suite,
+    CompilerTarget,
+    SavedTarget,
+}
+
+// Only an explicit test suite can set expectations. Check its ABI before
+// interpreting any data in a user-supplied custom section.
+fn suite_interface(module: &Module) -> bool {
+    use wasmi::core::ValType;
+    module
+        .imports()
+        .all(|import| import.module() == "target" && import.ty().func().is_some())
+        && module.exports().next().is_some()
+        && module.exports().all(|export| {
+            export.name().starts_with("test_")
+                && export.name().len() <= 512
+                && export
+                    .ty()
+                    .func()
+                    .is_some_and(|ty| ty.params().is_empty() && ty.results() == [ValType::I32])
+        })
+}
+
+fn policy(module: &Module, role: PolicyRole) -> Result<Policy, Box<dyn std::error::Error>> {
     let mut sections = module
         .custom_sections()
         .filter(|section| section.name() == "watt.tests.v1");
     let Some(section) = sections.next() else {
         return Ok(Policy::default());
     };
+    if role == PolicyRole::SavedTarget {
+        return Err(
+            "Ambiguous watt.tests.v1 in target, required coverage unavailable: provide source"
+                .into(),
+        );
+    }
     if sections.next().is_some() {
-        return Err("Duplicate suite metadata".into());
+        return Err("Duplicate suite metadata (watt.tests.v1)".into());
+    }
+    if role == PolicyRole::Suite && !suite_interface(module) {
+        return Err("Ambiguous watt.tests.v1: expected a test suite interface".into());
+    }
+    if section.data().iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("Invalid watt.tests.v1 policy object".into());
     }
     let policy: Policy = serde_json::from_slice(section.data())?;
     if !policy.effects.is_empty() || !policy.samples.is_empty() || policy.minimum > Some(100) {
         return Err("Unsupported suite metadata".into());
     }
+    if role == PolicyRole::CompilerTarget && (policy.minimum.is_none() || !policy.traps.is_empty())
+    {
+        return Err("Ambiguous watt.tests.v1: expected only a target coverage minimum".into());
+    }
     for name in policy.traps.keys() {
-        if !suite || module.get_export(name).is_none() {
+        if module.get_export(name).is_none() {
             return Err("Unknown trap test".into());
         }
     }
@@ -124,11 +163,24 @@ fn policy(module: &Module, suite: bool) -> Result<Policy, Box<dyn std::error::Er
 // the shell's NUL-separated scalar arguments (including the export).
 const COVERAGE: u32 = 1;
 const SHELL_ARGS: u32 = 2;
+// Only the Worker can identify the object returned by a temporary target
+// build. The bit is independent of whether probes have been requested.
+const COMPILER_TARGET: u32 = 4;
+// In a trusted paired extraction the suite carries the whole minimum.
+// The implementation is production Wasm and all its sections are user data.
+const SOURCE_PAIR: u32 = 8;
 
 // The -1 status asks the host for an instrumented build before any case runs.
 // Only the interpreter can return this status. Guest output is never a request.
 #[no_mangle]
 pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
+    let target_role = if mode == COMPILER_TARGET || mode == (COMPILER_TARGET | COVERAGE) {
+        PolicyRole::CompilerTarget
+    } else {
+        PolicyRole::SavedTarget
+    };
+    let paired = mode == SOURCE_PAIR || mode == (SOURCE_PAIR | COVERAGE);
+    let mode = mode & !(COMPILER_TARGET | SOURCE_PAIR);
     let coverage = mode == COVERAGE;
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let (source, rest) = bytes.split_at(module);
@@ -142,8 +194,10 @@ pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
         };
         let mut rules = Policy::default();
         if let Some(tests) = &suite {
-            rules = policy(tests, true)?;
-            rules.minimum = rules.minimum.max(policy(&module, false)?.minimum);
+            rules = policy(tests, PolicyRole::Suite)?;
+            if !paired {
+                rules.minimum = rules.minimum.max(policy(&module, target_role)?.minimum);
+            }
         }
         let required = rules.minimum;
         if !coverage && required.is_some() {
