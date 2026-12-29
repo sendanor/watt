@@ -563,3 +563,29 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
     }
     Ok(())
 }
+
+#[test]
+fn table64_rejection_preserves_message_and_binary_location() -> Result<()> {
+    for input in [
+        "(module (table i64 1 funcref))",
+        r#"(module (import "env" "wide" (table i64 1 funcref)))"#,
+    ] {
+        let bytes = wat::parse_str(input)?;
+        let (_, expected) = memory_widths(&bytes)?;
+        let expected = expected.context("expected table64 declaration offset")?;
+        let error = validate_for_build(&bytes).unwrap_err();
+        let validator = error
+            .downcast_ref::<ValidationError>()
+            .context("expected validator error")?;
+        assert_eq!(
+            validator.message,
+            "WebAssembly table64 remains unsupported by the C0 profile"
+        );
+        assert_eq!(validator.offset, expected);
+        assert_eq!(
+            validator.to_string(),
+            format!("{} (at offset 0x{expected:x})", validator.message)
+        );
+    }
+    Ok(())
+}
