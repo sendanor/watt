@@ -3362,6 +3362,11 @@
           (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more))))
     (call $canonical-vector-end (local.get $out)))
 
+  ;; Check the final cursor against the reserved record end before publishing.
+  (func $canonical-write-results (param $v i32) (param $out i32) (param $endp i32)
+    (if (i32.ne (call $canonical-write-vector (local.get $v) (local.get $out)) (local.get $endp))
+      (then unreachable)))
+
   ;; The 16384-entry pointer directory is followed by 4096 bucket heads,
   ;; the emitted-index map and a bounded nonrecursive emission worklist.
   ;; The directory accommodates every representable reference pair;
@@ -3420,8 +3425,7 @@
     (i32.store (local.get $record) (i32.load (local.get $bucket)))
     (i32.store offset=4 (local.get $record) (local.get $hash))
     (local.set $params (call $canonical-write-vector (local.get $sig) (i32.add (local.get $record) (i32.const 8))))
-    (if (i32.ne (call $canonical-write-vector (call $results (local.get $sig)) (local.get $params)) (local.get $endp))
-      (then unreachable))
+    (call $canonical-write-results (call $results (local.get $sig)) (local.get $params) (local.get $endp))
     ;; Publish only a complete immutable record.
     (i32.store (i32.add (global.get $canonical-base) (i32.shl (local.get $id) (i32.const 2))) (local.get $record))
     (global.set $canonical-next (local.get $endp))
