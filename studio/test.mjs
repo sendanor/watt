@@ -2954,6 +2954,13 @@ test("SIMD write advice excludes even a single byte outside the initial memory",
   const owner = "simd-writes";
   const source = read("tests/simd-writes.wat.txt", "utf8");
   const entries = [["fits.wat", source], ["partial.wat", source.replaceAll("65520", "65521")]];
+  const narrow = width => {
+    const body = Array.from({ length: 16 / width }, (_, i) =>
+      `(i32.store${8 * width} offset=${width * i} (i32.const 65520) (local.get $v))`);
+    return `(func (param $v i32)\n${body.join("\n")})`;
+  };
+  const groups = `(module (memory 1)\n${narrow(1)}\n${narrow(2)})`;
+  entries.push(["narrow.wat", groups], ["tail.wat", groups.replaceAll("65520", "65521")]);
   assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
   const before = await snapshot(env.DB, owner);
   const codes = async file => {
@@ -2964,6 +2971,8 @@ test("SIMD write advice excludes even a single byte outside the initial memory",
   };
   assert.deepEqual(await codes("fits.wat"), ["SIMD_I32_STORE_QUAD"]);
   assert.deepEqual(await codes("partial.wat"), []);
+  assert.deepEqual(await codes("narrow.wat"), ["SIMD_I8_STORE_GROUP", "SIMD_I16_STORE_GROUP"]);
+  assert.deepEqual(await codes("tail.wat"), []);
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
