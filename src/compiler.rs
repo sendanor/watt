@@ -1818,6 +1818,32 @@ impl RawTypeLayout {
     }
 }
 
+// The private GC linker fixture accepts immutable, preselected source
+// buffers only. No path is opened, no typed guest fallback is attempted,
+// and only the complete revalidated module may cross the operator boundary.
+#[cfg(test)]
+pub(crate) fn selected_gc_source(entry: &str, files: &BTreeMap<PathBuf, &str>) -> Result<Vec<u8>> {
+    let path = snapshot_import(Path::new(""), entry)
+        .filter(|path| !path.as_os_str().is_empty())
+        .context("invalid GC source entry")?;
+    let raw = *files
+        .get(&path)
+        .context("GC source entry outside selection")?;
+    let expansion = checked_expansion(raw.into())?;
+    let features = runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC;
+    let mut linker = Linker {
+        stack: vec![path.clone()],
+        buffers: Some(files),
+        selected_only: true,
+        entry_expansion: Some((raw, &expansion)),
+        validator: Some(Box::new(Validator::new_with_features(features))),
+        ..Default::default()
+    };
+    let (_, bytes) = linker.compile_entry(&path, expansion.text.as_str().into())?;
+    Validator::new_with_features(features).validate_all(&bytes)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/compiler.rs"]
 mod tests;

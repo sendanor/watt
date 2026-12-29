@@ -612,23 +612,12 @@ fn raw_type_members_distinguish_functions_from_heap_types() -> Result<()> {
     bail!("missing type section")
 }
 
-// Only this test injects a different validator. Use the actual source loader,
-// type-only graph, local import checks, linker and metadata pipeline.
 fn link_gc_fixture(entry: &str, library: &str) -> Result<Vec<u8>> {
-    let root = std::env::current_dir()?;
-    let path = root.join("main.watt");
-    let buffers = BTreeMap::from([(root.join("lib.watt"), library)]);
-    let features = runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC;
-    let mut linker = Linker {
-        root,
-        stack: vec![path.clone()],
-        buffers: Some(&buffers),
-        selected_only: true,
-        validator: Some(Box::new(Validator::new_with_features(features))),
-        ..Default::default()
-    };
-    let (_, bytes) = linker.compile_entry(&path, entry.into())?;
-    Validator::new_with_features(features).validate_all(&bytes)?;
+    let files = BTreeMap::from([
+        (PathBuf::from("main.watt"), entry),
+        (PathBuf::from("lib.watt"), library),
+    ]);
+    let bytes = selected_gc_source("main.watt", &files)?;
     assert!(validate_for_build(&bytes).is_err());
     assert!(validate(&bytes).is_err());
     Ok(bytes)
