@@ -1875,3 +1875,135 @@ fn durable_queue_never_publishes_or_recovers_after_terminal_write_budget_failure
     assert!(reopened.attach_durable_queue(&policy, journal).is_err());
     Ok(())
 }
+
+#[test]
+fn durable_queue_capacity_refusal_retires_only_the_unpublished_ticket() -> Result<()> {
+    use crate::build_jobs::journal::{Budget, JobBinding, Journal, TerminalStatus};
+    for full in ["records", "bytes"] {
+        let fixture = MaintenanceFixture::new()?;
+        let mut project = fixture.project("full-journal")?;
+        let policy = fixture.policy(0)?;
+        let root = fixture.root.0.join("journal");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let binding = policy.journal_binding(&project)?;
+        let mut budget = Budget {
+            bytes: 16384,
+            jobs: 1,
+        };
+        let mut journal = Journal::initialize(&root, binding, budget)?;
+        if full == "records" {
+            let generation = journal.allocate_generation()?;
+            let old = JobBinding {
+                generation,
+                submission: [3; 32],
+                ticket: [4; 32],
+            };
+            journal.queue("older", old)?;
+            journal.publish_terminal("older", old, TerminalStatus::Cancelled, vec![1])?;
+        } else {
+            // Reserve enough for the first generation, but not a job row.
+            budget.bytes = fs::metadata(root.join("journal"))?.len() + 1;
+            drop(journal);
+            journal = Journal::open(&root, binding, budget)?;
+        }
+        let records = journal.records()?.to_vec();
+        project.attach_durable_queue(&policy, journal)?;
+        let mut broker = Broker::new(1, 1)?;
+        broker.register(project)?;
+        let session = broker.authorize(
+            "full-journal",
+            Grants {
+                test: true,
+                ..READER
+            },
+        )?;
+        let ledger = fixture.root.0.join("ledger/ledger");
+        let before = fs::read_to_string(&ledger)?;
+        let expected = if full == "records" {
+            "journal job budget exceeded"
+        } else {
+            "journal metadata byte budget exceeded"
+        };
+        let error = broker
+            .submit_checked(
+                &session,
+                Recipe::Test,
+                Path::new("short.watt"),
+                &policy,
+                None,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let after = fs::read_to_string(&ledger)?;
+        let sequence = |data: &str| data.trim_end().rsplit('\t').next().unwrap().parse::<u64>();
+        assert_eq!(after.lines().count(), 1);
+        assert_eq!(sequence(&after)?, sequence(&before)? + 1);
+        let project = &broker.projects["full-journal"];
+        assert!(project.reservations.is_empty() && project.jobs.is_empty());
+        assert_eq!(fs::read_dir(&project.storage)?.count(), 0);
+        assert_eq!(fs::read_dir(&fixture.profiles)?.count(), 0);
+        assert!(!broker.has_pending(&session)?);
+        drop(broker);
+        assert_eq!(Journal::open(&root, binding, budget)?.records()?, records);
+    }
+    Ok(())
+}
+
+#[test]
+fn durable_queue_unsettled_state_retains_ticket_and_scratch_across_drop() -> Result<()> {
+    use crate::build_jobs::journal::{Budget, Journal};
+    let fixture = MaintenanceFixture::new()?;
+    let mut project = fixture.project("uncertain")?;
+    let policy = fixture.policy(0)?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let binding = policy.journal_binding(&project)?;
+    let budget = Budget {
+        bytes: 16384,
+        jobs: 1,
+    };
+    project.attach_durable_queue(&policy, Journal::initialize(&root, binding, budget)?)?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(project)?;
+    let session = broker.authorize(
+        "uncertain",
+        Grants {
+            test: true,
+            ..READER
+        },
+    )?;
+    let staging = root.join("journal.next");
+    let error = broker
+        .submit_checked(
+            &session,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            None,
+            |_| {
+                // The generation is durable, but a competing staging file now
+                // prevents the queue writer from proving its prior state.
+                fs::write(&staging, b"unresolved")?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "journal files are missing or unsettled");
+    assert!(!broker.has_pending(&session)?);
+    let project = &broker.projects["uncertain"];
+    assert_eq!(project.reservations.len(), 1);
+    assert!(project.jobs.is_empty());
+    let name = project.reservations.keys().next().unwrap().clone();
+    let scratch = project.storage.join(&name);
+    let ledger = fixture.root.0.join("ledger/ledger");
+    let retained = fs::read_to_string(&ledger)?;
+    assert_eq!(retained.lines().count(), 2);
+    assert!(broker.reap_finished().is_err());
+    drop(broker);
+    assert_eq!(fs::read_to_string(ledger)?, retained);
+    assert!(scratch.is_dir() && fixture.profiles.join(name).is_dir());
+    assert_eq!(fs::read(staging)?, b"unresolved");
+    assert!(Journal::open(&root, binding, budget).is_err());
+    Ok(())
+}

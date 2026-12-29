@@ -249,3 +249,114 @@ fn single_symlink_and_replaced_root_are_denied() -> Result<()> {
     assert!(moved.join(STATE).is_file());
     Ok(())
 }
+
+#[test]
+fn restrictive_umask_does_not_publish_an_unusable_journal() -> Result<()> {
+    const CHILD: &str = "WATT_JOURNAL_UMASK_TEST_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let mut journal = Journal::initialize(&path, B, LIMIT)?;
+        let generation = journal.allocate_generation()?;
+        journal.queue("one", binding("one", generation))?;
+        drop(journal);
+        assert_eq!(fs::metadata(path.join(STATE))?.mode() & 0o7777, 0o600);
+        assert_eq!(Journal::open(&path, B, LIMIT)?.records()?.len(), 1);
+        return Ok(());
+    }
+
+    let scratch = Scratch::new()?;
+    // The test runner's umask must not change under other tests.
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 777; exec \"$@\"", "watt-journal-umask"])
+        .arg(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "build_jobs::journal::tests::restrictive_umask_does_not_publish_an_unusable_journal",
+        ])
+        .env(CHILD, &scratch.0)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        scratch.0.join(STATE).is_file(),
+        "child did not exercise the journal"
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_directory_sync_after_rename_is_not_a_prewrite_refusal() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let generation = journal.allocate_generation()?;
+    let before = fs::read(scratch.0.join(STATE))?;
+    let mut next = journal.contents.clone();
+    next.records.push(Record {
+        job: "one".into(),
+        binding: binding("one", generation),
+        state: State::Queued,
+    });
+
+    let error = journal
+        .commit_with_sync(next, |file| {
+            if file.metadata()?.is_dir() {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            file.sync_all()
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "injected directory sync failure");
+    assert!(!rejected_before_write(&error));
+    assert_ne!(before, fs::read(scratch.0.join(STATE))?);
+    assert!(!scratch.0.join(STAGED).try_exists()?);
+    assert!(
+        journal.records().is_err(),
+        "uncertain handle must remain poisoned"
+    );
+    drop(journal);
+    assert_eq!(
+        Journal::open(&scratch.0, B, LIMIT)?.records()?[0].state,
+        State::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
+    for fault in ["bytes", "length", "mode", "inode"] {
+        let scratch = Scratch::new()?;
+        let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+        let prior = fs::read(scratch.0.join(STATE))?;
+        let staged = scratch.0.join(STAGED);
+        let mut next = journal.contents.clone();
+        next.generation += 1;
+        let error = journal
+            .commit_with_sync(next, |file| {
+                file.sync_all()?;
+                assert!(file.metadata()?.is_file());
+                match fault {
+                    "bytes" => {
+                        let mut data = fs::read(&staged)?;
+                        data[0] ^= 1;
+                        fs::write(&staged, data)?;
+                    }
+                    "length" => file.set_len(1)?,
+                    "mode" => file.set_permissions(fs::Permissions::from_mode(0o400))?,
+                    "inode" => {
+                        let substitute = scratch.0.join("substitute");
+                        fs::copy(&staged, &substitute)?;
+                        fs::rename(substitute, &staged)?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(!rejected_before_write(&error));
+        assert!(journal.records().is_err());
+        assert_eq!(fs::read(scratch.0.join(STATE))?, prior);
+        assert!(staged.is_file());
+        drop(journal);
+        assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    }
+    Ok(())
+}

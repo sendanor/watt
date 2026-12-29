@@ -871,14 +871,31 @@ impl Project {
             )?;
             self.reservations.insert(name.clone(), reservation);
             if let Some(durable) = &self.durable {
-                // A failed/uncertain journal write retains the untouched
-                // pending ledger ticket and scratch for operator recovery.
-                durable.queue(
-                    &identity,
-                    self.reservations
-                        .get(&name)
-                        .context("missing durable reservation")?,
-                )?;
+                let reservation = self
+                    .reservations
+                    .get_mut(&name)
+                    .context("missing durable reservation")?;
+                if let Err(error) = durable.queue(&identity, reservation) {
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(journal::rejected_before_write)
+                    {
+                        // This exact ticket has no published journal record
+                        // and cannot have started. Keep it if ledger
+                        // cancellation itself has an uncertain outcome.
+                        ensure!(
+                            reservation.never_started(),
+                            "durable reservation may have started"
+                        );
+                        reservation
+                            .settle()
+                            .context("retain unsettled rejected durable reservation")?;
+                        self.reservations.remove(&name);
+                    }
+                    // An uncertain or inconsistent journal retains the
+                    // untouched ticket and scratch for operator recovery.
+                    return Err(error);
+                }
             }
             let available = match available {
                 AdmissionMode::Immediate(free) => free,

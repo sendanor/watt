@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8] = b"WATT build journal v2\n";
@@ -29,6 +29,25 @@ fn require(condition: bool, message: &str) -> Result<()> {
 }
 fn id(meta: &fs::Metadata) -> Identity {
     (meta.dev(), meta.ino())
+}
+
+// Only a refusal after confirming the prior journal and before creating
+// staging proves this attempted record cannot have been published.
+#[derive(Debug)]
+struct RefusedBeforeWrite(io::Error);
+impl std::fmt::Display for RefusedBeforeWrite {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, out)
+    }
+}
+impl std::error::Error for RefusedBeforeWrite {}
+fn refused_before_write(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), RefusedBeforeWrite(error))
+}
+pub(super) fn rejected_before_write(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|e| e.is::<RefusedBeforeWrite>())
 }
 
 /// The host computes this from the exact project, immutable configuration,
@@ -227,11 +246,11 @@ impl Journal {
         )
     }
 
-    fn pin_state(&self) -> Result<File> {
+    fn pin_file(&self, name: &str) -> Result<File> {
         use rustix::fs::{openat, Mode, OFlags};
         Ok(File::from(openat(
             &self.directory,
-            STATE,
+            name,
             OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?))
@@ -248,13 +267,17 @@ impl Journal {
                 && entries.next().is_none(),
             "journal files are missing or unsettled",
         )?;
-        let pinned = self.pin_state()?;
+        self.read_file(STATE)
+    }
+
+    fn read_file(&self, name: &str) -> Result<(Identity, Vec<u8>)> {
+        let pinned = self.pin_file(name)?;
         let meta = pinned.metadata()?;
         let owner = self.directory.metadata()?.uid();
         require(
             meta.is_file()
                 && meta.uid() == owner
-                && meta.mode() & 0o777 == 0o600
+                && meta.mode() & 0o7777 == 0o600
                 && meta.nlink() == 1
                 && meta.len() <= self.budget.bytes,
             "invalid journal state file",
@@ -268,8 +291,14 @@ impl Journal {
         (&file)
             .take(self.budget.bytes.saturating_add(1))
             .read_to_end(&mut data)?;
+        let current = self.pin_file(name)?.metadata()?;
         require(
-            data.len() as u64 == meta.len() && id(&self.pin_state()?.metadata()?) == id(&meta),
+            data.len() as u64 == meta.len()
+                && current.len() == meta.len()
+                && id(&current) == id(&meta)
+                && current.mode() == meta.mode()
+                && current.uid() == owner
+                && current.nlink() == 1,
             "journal state changed while reading",
         )?;
         self.verify_root()?;
@@ -293,7 +322,20 @@ impl Journal {
     }
 
     fn commit(&mut self, next: Contents) -> Result<()> {
+        self.commit_with_sync(next, File::sync_all)
+    }
+
+    fn commit_with_sync(
+        &mut self,
+        next: Contents,
+        sync: impl Fn(&File) -> Result<()>,
+    ) -> Result<()> {
         self.usable()?;
+        // A budget refusal is deterministic. Other inconsistencies (for
+        // example a repeated ticket) must keep the original evidence.
+        if next.records.len() > self.budget.jobs {
+            return Err(refused_before_write(invalid("journal job budget exceeded")));
+        }
         next.validate(self.binding, self.budget)?;
         let json = serde_json::to_vec(&next).map_err(io::Error::other)?;
         let length = MAGIC
@@ -301,10 +343,11 @@ impl Journal {
             .checked_add(32)
             .and_then(|n| n.checked_add(json.len()))
             .ok_or_else(|| invalid("journal size overflow"))?;
-        require(
-            length as u64 <= self.budget.bytes,
-            "journal metadata byte budget exceeded",
-        )?;
+        if length as u64 > self.budget.bytes {
+            return Err(refused_before_write(invalid(
+                "journal metadata byte budget exceeded",
+            )));
+        }
         let directory = descriptor(&self.directory);
         // From here even a failed sync or rename may have visible effects.
         // Keep the staging file and fail closed instead of retrying blindly.
@@ -314,18 +357,35 @@ impl Journal {
             .create_new(true)
             .mode(0o600)
             .open(directory.join(STAGED))?;
-        file.write_all(MAGIC)?;
-        file.write_all(&Sha256::digest(&json))?;
-        file.write_all(&json)?;
-        file.sync_all()?;
+        // A restrictive umask can narrow the create mode. Correct it on the
+        // owned descriptor before writing or replacing the durable state.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let before = file.metadata()?;
+        require(
+            before.is_file()
+                && before.mode() & 0o7777 == 0o600
+                && before.uid() == self.directory.metadata()?.uid()
+                && before.nlink() == 1,
+            "invalid staged journal file",
+        )?;
+        let expected = [MAGIC, &Sha256::digest(&json)[..], &json].concat();
+        file.write_all(&expected)?;
+        sync(&file)?;
         self.verify_root()?;
+        // Read through the pinned directory entry to catch substitution,
+        // truncation and same-size edits before replacing a usable state.
+        let (staged, bytes) = self.read_file(STAGED)?;
+        require(
+            staged == id(&before) && bytes == expected,
+            "staged journal file changed",
+        )?;
+        drop(bytes);
         fs::rename(directory.join(STAGED), directory.join(STATE))?;
-        self.directory.sync_all()?;
+        sync(&self.directory)?;
         self.verify_root()?;
         let (identity, bytes) = self.read_state()?;
-        let expected = [MAGIC, &Sha256::digest(&json)[..], &json].concat();
         require(
-            bytes == expected,
+            identity == staged && bytes == expected,
             "published journal differs from committed state",
         )?;
         self.state_seal = Some((identity, Sha256::digest(&bytes).into()));

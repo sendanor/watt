@@ -981,7 +981,13 @@ admission/configuration binding; `Project::attach_durable_queue` accepts
 only a freshly registered sealed project with a separately provisioned
 journal and no unresolved historical records. A generation is allocated
 durably before submission, and the precise pending ticket and submission
-are recorded before acknowledging the queued job. No old session or
+are recorded before acknowledging the queued job. A confirmed job or byte
+budget refusal before staging retires only that never-started ticket. The
+writer sets mode 0600 on the open staging file even under a restrictive
+umask and verifies its owner, mode, link count, identity, length and
+contents before replacement. Uncertain writes or failed cancellations
+retain the reservation and private evidence for operator reconciliation.
+No old session or
 in-memory job is imported on reopening. Durable historical result/artifact
 retrieval remains a separate integration task.
 
