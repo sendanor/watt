@@ -225,8 +225,31 @@ test("session MCP checks the live head after native exit and shares the UI compu
         assert.equal(child.signalCode, null);
         assert.deepEqual(snapshot(), initial);
         if (disconnect) {
-          controller.abort();
-          await assert.rejects(response, { name: "AbortError" });
+          // The client can observe only its own AbortError. Observe the real
+          // reply before the listener discards it on a closed connection.
+          // An unrelated timeout also kills the leaf but must fail this test.
+          const replies = [];
+          const json = Response.json;
+          const observer = t.mock.method(Response, "json", function(body, init) {
+            const reply = json.call(this, body, init);
+            if (body?.id === 1 && body?.jsonrpc === "2.0")
+              replies.push({ events: [...events], result: body.result });
+            return reply;
+          });
+          try {
+            controller.abort();
+            await assert.rejects(response, { name: "AbortError" });
+            await closed;
+            await setImmediate();
+          } finally { observer.mock.restore(); }
+          assert.equal(replies.length, 1);
+          assert.deepEqual(replies[0].events, stopped);
+          const { result } = replies[0];
+          assert.equal(result.isError, true);
+          assert.deepEqual(result.structuredContent, {
+            revision: 1, path, executionProfile, passed: false,
+            errorCode: "cancelled", output: "Error: Execution cancelled",
+          });
         } else {
           const reply = await response;
           assert.equal(reply.status, 200);
