@@ -295,8 +295,13 @@ physical-host ledger lease before spawning the fixed build/test recipe. The
 Project retains the lease instead of moving it into the worker closure. The
 actual fixed child must be reaped, scoped output readers joined, and worker
 operations complete before this proof permits release. A failed wait or panic
-leaves a durable reservation and preserves scratch evidence; a transient
-release error retains the same token for the next status/result attempt.
+leaves a durable reservation and preserves scratch evidence. A transient
+release error retains the same token for retry. The host can call
+`Broker::reap_finished` on a maintenance tick, including after a session
+expires. Both submission paths also perform this check across projects.
+They join only finished workers and retry durable release without a client
+poll or any extra read or cancellation grants. A standalone project performs
+the same check before its next submission.
 Terminal receipts, artifact reads and publication remain blocked until the
 lease is durably retired. Profiles are kept separately for the trusted operator;
 this pilot does not yet turn them into authenticated coverage receipts. A denied

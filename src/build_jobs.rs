@@ -588,17 +588,28 @@ impl Project {
         }
         Ok(())
     }
+
+    // A submitter need not have read or cancel permission. Join completed
+    // workers here as well as on a status read. The reservation still checks
+    // its separate child and pipe teardown proof before releasing anything.
     fn retry_settled_reservations(&mut self) -> Result<()> {
-        let pending: Vec<_> = self
-            .reservations
-            .keys()
-            .filter(|id| self.jobs.get(*id).is_none_or(|job| job.worker.is_none()))
-            .cloned()
-            .collect();
+        let pending: Vec<_> = self.reservations.keys().cloned().collect();
+        let mut outcome = Ok(());
         for id in pending {
-            self.settle_reservation(&id)?;
+            if let Some(job) = self.jobs.get_mut(&id) {
+                if job
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished())
+                {
+                    continue;
+                }
+                job.finish(false);
+            }
+            // Keep the first error but attempt every independent release.
+            outcome = outcome.and(self.settle_reservation(&id));
         }
-        Ok(())
+        outcome
     }
 
     fn submit_inner(

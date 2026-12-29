@@ -238,6 +238,17 @@ impl Broker {
         self.sessions.get(&session.id).context("session denied")
     }
 
+    /// The host calls this on its maintenance tick even without a client.
+    /// No session, result read or live worker cancellation is involved.
+    /// A busy ledger leaves the proof and lease available for a later tick.
+    pub fn reap_finished(&mut self) -> Result<()> {
+        let mut outcome = Ok(());
+        for project in self.projects.values_mut() {
+            outcome = outcome.and(project.retry_settled_reservations());
+        }
+        outcome
+    }
+
     /// Host-only coordinated pilot. Never called by the wire/CLI/MCP
     /// dispatcher: actual affinity/resource enforcement and legacy exclusion
     /// must be supplied by the owning service before operational enablement.
@@ -259,6 +270,7 @@ impl Broker {
         );
         let project_id = auth.project.clone();
         self.check_mounts(std::iter::empty())?;
+        self.reap_finished()?;
         // Never mix a pilot reservation with a legacy unreserved running job.
         ensure!(
             self.projects
@@ -304,6 +316,7 @@ impl Broker {
                 },
                 "recipe denied"
             );
+            self.reap_finished()?;
             ensure!(
                 self.projects.values().all(|p| p.reservations.is_empty()
                     && p.jobs

@@ -55,8 +55,9 @@ impl Fixture {
         let mkfifo = std::env::split_paths(&std::env::var_os("PATH").context("test PATH")?)
             .map(|root| root.join("mkfifo"))
             .find(|path| path.is_file())
-            .context("test mkfifo")?
-            .canonicalize()?;
+            .context("test mkfifo")?;
+        // Preserve the executable name for multicall coreutils installations.
+        let mkfifo = std::path::absolute(mkfifo)?;
         let helper = mkfifo
             .to_str()
             .context("test helper path")?
@@ -314,5 +315,169 @@ fn host_only_broker_pilot_binds_one_pool_and_requires_reviewed_compiler() -> Res
             &available()
         )
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_finish_without_result_read_does_not_strand_project() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.project("quiet")?;
+    let policy = f.policy(0)?;
+    let submit = |p: &mut Project| {
+        p.submit_reserved(Recipe::Test, Path::new("short.watt"), &policy, &available())
+    };
+    let first = submit(&mut p)?;
+    wait_until(|| {
+        Ok(p.jobs[&first.job]
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished()))
+    })?;
+    // Nobody has requested Status or Result. A finished worker must not
+    // retain a host reservation just because its client is no longer polling.
+    let second = submit(&mut p)?;
+    assert_ne!(first.job, second.job);
+    assert_eq!(p.result(&first.job)?.status, Status::Succeeded);
+    assert_eq!(p.result(&second.job)?.status, Status::Succeeded);
+    assert_eq!(p.get(&first.job, "stdout")?, b"PASS fixture\n");
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_revocation_cannot_hold_another_project() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(f.project("first")?)?;
+    b.register(f.project("next")?)?;
+    let sender = b.authorize(
+        "first",
+        Grants {
+            read: false,
+            cancel: false,
+            ..PILOT
+        },
+    )?;
+    let reader = b.authorize("next", PILOT)?;
+    let policy = f.policy(0)?;
+    let job = b.submit_reserved(
+        &sender,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        &available(),
+    )?;
+    b.revoke(&sender)?;
+    // The marker follows all fixture work. Allow for the final exit, pipe
+    // drain and reap. No other session has access to the first project.
+    wait_until(|| Ok(f.profiles.join(&job.job).join("worker-%p.profraw").exists()))?;
+    let mut next = None;
+    wait_until(|| {
+        match b.submit_reserved(
+            &reader,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            &available(),
+        ) {
+            Ok(id) => {
+                next = Some(id);
+                Ok(true)
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    })?;
+    let next = next.context("second project did not start")?;
+    wait_until(|| Ok(broker_status(&mut b, &reader, &next.job)? == Status::Succeeded))?;
+    assert!(broker_status(&mut b, &sender, &job.job).is_err());
+    let owner = b.authorize("first", PILOT)?;
+    assert_eq!(broker_status(&mut b, &owner, &job.job)?, Status::Succeeded);
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_cancel_retries_publication_after_reap() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.project("held")?;
+    let policy = f.policy(0)?;
+    let job = p.submit_reserved(Recipe::Test, Path::new("long.watt"), &policy, &available())?;
+    let dir = p.storage.join(&job.job);
+    wait_until(|| Ok(dir.join("ready").exists()))?;
+    let gate = File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let error = p.cancel(&job.job).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert!(p.jobs[&job.job].worker.is_none());
+    assert!(p.reservations.contains_key(&job.job));
+    assert!(dir.is_dir());
+    assert!(p.list(&job.job).is_err());
+    assert!(p.get(&job.job, "stdout").is_err());
+    drop(gate);
+    assert_eq!(p.cancel(&job.job)?, Status::Cancelled);
+    assert_eq!(p.result(&job.job)?.status, Status::Cancelled);
+    assert!(p.list(&job.job)?.is_empty());
+    assert!(p.get(&job.job, "stdout").is_err());
+    assert!(!p.reservations.contains_key(&job.job));
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[test]
+fn submit_only_client_does_not_block_legacy_admission_after_exit() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(f.project("quiet")?)?;
+    b.register(f.project("next")?)?;
+    let sender = b.authorize(
+        "quiet",
+        Grants {
+            read: false,
+            cancel: false,
+            ..PILOT
+        },
+    )?;
+    let next = b.authorize("next", PILOT)?;
+    let policy = f.policy(0)?;
+    let job = b.submit_reserved(
+        &sender,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        &available(),
+    )?;
+    let mut accepted = None;
+    wait_until(|| {
+        match b.dispatch(
+            &next,
+            Request::Submit {
+                recipe: Recipe::Test,
+                entry: "short.watt".into(),
+            },
+        ) {
+            Ok(Response::Submit { identity }) => {
+                accepted = Some(identity);
+                Ok(true)
+            }
+            Err(error) if error.to_string() == "local broker worker busy" => Ok(false),
+            Err(error) => Err(error),
+            _ => anyhow::bail!("unexpected admission response"),
+        }
+    })?;
+    let id = accepted.context("legacy submission did not start")?;
+    wait_until(|| Ok(broker_status(&mut b, &next, &id.job)? == Status::Succeeded))?;
+    assert!(broker_status(&mut b, &sender, &job.job).is_err());
+    assert!(b
+        .dispatch(&sender, Request::Cancel { job: job.job })
+        .is_err());
+    b.reap_finished()?;
     Ok(())
 }
