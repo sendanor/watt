@@ -1,8 +1,8 @@
 //! Shared Wasmtime/Wasmi capability adapter. The editor and the user's
 //! module live in separate stores. No guest receives the other's memory.
 use super::{
-    fault, instantiate, new_store, Caller, Engine, Instance, Linker, Memory, Result, Store,
-    StoreLimits,
+    fault, host_error, instantiate, new_store, Caller, Engine, Instance, Linker, Memory, Result,
+    Store, StoreLimits,
 };
 use serde::Deserialize;
 
@@ -107,7 +107,7 @@ fn find(mut caller: Caller<'_, Session>, ptr: u32, n: u32) -> Result<u32> {
     let find = s
         .instance
         .get_typed_func::<u32, u32>(&mut s.store, "find")?;
-    find.call(&mut s.store, n).map_err(anyhow::Error::from)
+    Ok(find.call(&mut s.store, n)?)
 }
 
 fn read(mut caller: Caller<'_, Session>, handle: u32, ptr: u32, capacity: u32) -> Result<u32> {
@@ -245,16 +245,16 @@ pub(super) fn run(
     tool.set_fuel(1_000_000)?;
     let mut linker = Linker::new(engine);
     linker.func_wrap(ABI, "find", |caller, ptr, n| {
-        find(caller, ptr, n).map_err(wasmtime::Error::from_anyhow)
+        find(caller, ptr, n).map_err(host_error)
     })?;
     linker.func_wrap(ABI, "read", |caller, handle, ptr, capacity| {
-        read(caller, handle, ptr, capacity).map_err(wasmtime::Error::from_anyhow)
+        read(caller, handle, ptr, capacity).map_err(host_error)
     })?;
     linker.func_wrap(ABI, "replace", |caller, handle, ptr, n| {
-        replace(caller, handle, ptr, n).map_err(wasmtime::Error::from_anyhow)
+        replace(caller, handle, ptr, n).map_err(host_error)
     })?;
     linker.func_wrap(ABI, "release", |caller, handle| {
-        release(caller, handle).map_err(wasmtime::Error::from_anyhow)
+        release(caller, handle).map_err(host_error)
     })?;
     let instance = instantiate(&linker, &mut tool, code)?;
     let edit = instance.get_typed_func::<(), ()>(&mut tool, "edit")?;

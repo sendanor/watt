@@ -10,6 +10,10 @@ fn fault(message: &'static str) -> anyhow::Error {
     anyhow::Error::msg(message)
 }
 
+fn host_error(error: anyhow::Error) -> wasmtime::Error {
+    wasmtime::Error::from_anyhow(error)
+}
+
 fn new_store(engine: &Engine) -> Result<Store<StoreLimits>> {
     let mut store = crate::host::store(engine)?;
     store.set_fuel(200_000_000)?;

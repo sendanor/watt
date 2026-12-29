@@ -12,6 +12,9 @@ type Result<T> = std::result::Result<T, Error>;
 fn fault(message: &'static str) -> Error {
     Error::new(message)
 }
+fn host_error(error: Error) -> Error {
+    error
+}
 fn limits() -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(16 << 20)
