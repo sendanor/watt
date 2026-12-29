@@ -4,9 +4,10 @@ The [operator test](broker-proof.rs) sits outside ordinary Cargo discovery.
 All three operator tests are ignored by default. Running the proof
 requires explicit opt-in. The [fixture](broker_fixture.rs) uses the real
 local broker, shared ledger, private journal, cooperative gate and sealed
-products. It covers graceful producer exit and a fresh reader. It does
-not authorize hostile native programs, recover a crashed process or
-expose a new command.
+products. It covers graceful producer exit and a fresh reader. The independent
+[loss control](#independent-instrumented-service-controls) also exercises
+recovery after a deliberately interrupted owner. All trials require a
+trusted cooperative environment.
 
 ## Standalone and joint receipts
 
@@ -195,3 +196,67 @@ the actual blocks change within these bounds after sync. The operator provisions
 empty parent directory separately. A job that cannot fit alongside retained
 products must wait. A cache or other job may not claim the store, a parent
 directory or any descendant. This proof provides no store reclamation API.
+
+## Independent instrumented service controls
+
+These Linux pilots are separate from the four roles in the joint gate.
+Each requires explicit operator approval, one exclusive reservation on CPU 4,
+a fresh private directory and the cooperative storage grant above. Keep the
+physical host lock across setup, execution and verification. The wrapper must
+also hold a private regular file named `lease` in the new directory's parent
+with an exclusive write flock on descriptor 9. Use a fresh parent per trial.
+Keep at least 1 GiB free in addition to the 64 MiB reservation, space for
+profiles and at least 8 MiB for the private recovery archive. The controller
+receives 100% of one CPU for these controls. Each separate worker still gets
+50% of that CPU. The withdrawal and loss trial uses its original 60 s
+generation limit. Live dispatch keeps the service history limit of 120 s
+per job. Both retain 6 s for manager commands and 1.5 s for stopping.
+Keep the memory and task limits above.
+
+Use one reviewed source tree. Build the ordinary CLI and standalone test
+as above with identical locked dependencies. To match the measured setup
+use Cargo's `--config profile.dev.package.sha2.opt-level=3` for both
+dependency builds. Instrument only the requested Rust crate with
+`-C instrument-coverage`. Verify its raw counter schema with a separate
+discovery invocation. Pin all five tools and their digests as above.
+Use a mode-0500 CLI for both `WATT_BUILD_CLI` and `WATT_GATE`. Export
+`WATT_BROKER_PROOF=1`, `WATT_BROKER_STORAGE=trusted-cooperative` and
+`WATT_BROKER_FREE_FLOOR_BYTES=1073741824` in the private wrapper.
+
+Choose exactly one script and grant per trial from this directory.
+
+- [Controller startup](controller-proof.py) uses the **instrumented CLI**.
+  The separate instrumented test binary only lists tests and provisions
+  the ledger. Set `WATT_CONTROLLER_PROOF=1` and run
+  `taskset -c 4 python3 -IB controller-proof.py "$NEW_ROOT"`.
+  Both service processes must exit successfully after supervisor EOF.
+  Refused CLI and MCP requests must leave the journal empty at generation zero.
+  This trial deliberately admits no compiler worker.
+- [Job withdrawal and loss](broker-run.py) uses an **ordinary CLI** and
+  an instrumented standalone unit. Set
+  `WATT_BROKER_SERVICE_CASES=withdraw-loss-recover` and run
+  `taskset -c 4 python3 -IB broker-run.py --service-cases "$NEW_ROOT"`.
+  The first cancellation follows an observed module write in the original
+  generation. It does not show interruption before output. The second owner
+  must exit 76 after its own observation. A fresh reader must stop that exact
+  generation, verify and archive its inputs, reject an invalid archive digest
+  and refuse a second settlement. Expect Cancelled and Failed without products
+  or command exit codes. Keep the Bound and Stopped journals, charged ledger,
+  archive and two witnesses. Only provision, withdraw and recover can supply
+  profiles. Exclude the interrupted owner's files from any counts.
+- [Live dispatch](dispatch-proof.py) uses the same ordinary CLI for clients,
+  gates and workers, and a separate instrumented test controller. Set
+  `WATT_BROKER_DISPATCH=operator-sealed-cli` and run
+  `taskset -c 4 python3 -IB dispatch-proof.py "$NEW_ROOT"`.
+  The test drives the normal endpoint loop using the pinned executable.
+  Verify both the accepted and rejected builds, their CLI and MCP reads
+  and identical history in a fresh read-only process. This separate test
+  entry does not grant compiler selection to the production service.
+
+For each trial retain the command, host and unit identities, live limits,
+source and tool hashes, exit and EOF observations, journal, ledger and
+all individual profile hashes. Require the exact intended producer PIDs,
+the expected schema for each raw file and a reaped process tree before
+analysis. Keep client, listing and other auxiliary profiles separate.
+Never combine results across test objects or use these pilots as a
+replacement for an acceptance run.
