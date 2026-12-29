@@ -184,7 +184,14 @@ watt test ./suite.wasm --target ./target.wasm --no-cache
 ```
 
 The runner checks the target bindings and runs the suite afresh, with
-a separate instance per test. A digest match alone gives no test result.
+a separate instance per test. The reserved worker derives the full list of
+`test_` exports from the pinned suite and checks their signatures and the
+case budget before starting the CLI. It binds that list to this job,
+project generation, snapshot, compiler and limits. A successful child must
+produce exactly one passing result per export in module order. Missing,
+extra or ambiguous lines prevent publication of a successful result.
+The operator can inspect the private cause of a failed check. The client
+cannot select a command, phase or case subset.
 
 ### Submit and retrieve a job
 

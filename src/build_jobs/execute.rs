@@ -40,6 +40,13 @@ pub(super) struct Execution {
 pub struct HostLimits(BTreeMap<&'static str, u64>);
 
 impl HostLimits {
+    pub(super) fn case_limit(&self) -> u64 {
+        self.0
+            .get("WATT_TEST_CASES")
+            .copied()
+            .unwrap_or(crate::suite::DEFAULT_CASE_LIMIT)
+    }
+
     pub(super) fn read() -> Result<Self> {
         let mut settings = BTreeMap::new();
         for key in [

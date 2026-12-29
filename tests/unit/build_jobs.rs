@@ -154,6 +154,39 @@ fn build_test_and_pull_use_saved_dependency_and_test_bytes() -> Result<()> {
 }
 
 #[test]
+fn materialization_checks_input_grant_and_stop_before_writing() -> Result<()> {
+    let (_cleanup, p) = project()?;
+    let snapshot = p.capture(Path::new("main.watt"))?;
+    assert_eq!(snapshot.files.len(), 2);
+    let bytes: u64 = snapshot.files.values().map(|file| file.len() as u64).sum();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancelled = AtomicBool::new(false);
+
+    let error = materialize(&p.storage, &snapshot, bytes - 1, deadline, &cancelled).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("WATT job input exceeds {} bytes", bytes - 1)
+    );
+    assert_eq!(fs::read_dir(&p.storage)?.count(), 0);
+
+    let error = materialize(&p.storage, &snapshot, bytes, Instant::now(), &cancelled).unwrap_err();
+    assert_eq!(error.to_string(), "WATT job timed out");
+    assert_eq!(fs::read_dir(&p.storage)?.count(), 0);
+
+    cancelled.store(true, Ordering::Release);
+    let error = materialize(&p.storage, &snapshot, bytes, deadline, &cancelled).unwrap_err();
+    assert!(error.is::<execute::Cancelled>());
+    assert_eq!(fs::read_dir(&p.storage)?.count(), 0);
+
+    cancelled.store(false, Ordering::Release);
+    materialize(&p.storage, &snapshot, bytes, deadline, &cancelled)?;
+    for (name, expected) in &snapshot.files {
+        assert_eq!(&fs::read(p.storage.join("input").join(name))?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn cancellation_timeout_and_failed_build_leave_no_publishable_module() -> Result<()> {
     let (_cleanup, mut p) = project()?;
     let entry = Path::new("main.watt");

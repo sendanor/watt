@@ -565,3 +565,67 @@ fn queued_saved_pair_replacement_retires_the_original_ticket_without_launch() ->
     }
     Ok(())
 }
+
+#[test]
+fn saved_worker_exit_zero_cannot_publish_an_incomplete_inventory() -> Result<()> {
+    use crate::build_jobs::Status;
+    let (root, path, mut cfg) = saved_test_fixture()?;
+    let suite = root.0.join("source/suite.wasm");
+    fs::remove_file(&suite)?;
+    fs::write(
+        &suite,
+        wat::parse_str(
+            r#"(module
+      (func (export "test_x") (result i32) i32.const 1)
+      (func (export "test_y") (result i32) i32.const 1))"#,
+        )?,
+    )?;
+    fs::set_permissions(&suite, fs::Permissions::from_mode(0o400))?;
+    cfg["limits"]["input_bytes"] = json!(4096);
+    cfg["saved_test"]["suite_sha256"] = json!(digest(&suite)?);
+    fs::write(&path, serde_json::to_vec(&cfg)?)?;
+    let c = config(&path)?;
+    // The operator's test double exits successfully but omits the second case.
+    let compiler = root.0.join("compiler");
+    fs::write(&compiler, "#!/bin/sh\nprintf 'PASS test_x (1)\\n'\n")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let mut project = Project::open_reserved(
+        c.project.clone(),
+        c.source.clone(),
+        c.scratch.clone(),
+        c.output.clone(),
+        c.limits()?,
+        compiler.clone(),
+        &digest(&compiler)?,
+    )?;
+    project.saved = c.saved_pair()?.map(std::sync::Arc::new);
+    let pool = Pool::initialize_new(
+        &c.admission.ledger,
+        Budget {
+            tasks: 1,
+            cpus: [0].into(),
+            memory: 40,
+            disk: 40,
+            jobs: 1,
+        },
+    )?;
+    let policy = Policy::new(pool, [0].into(), 40, 40, c.profiles.clone())?;
+    let free = Available {
+        tasks: 1,
+        cpus: [0].into(),
+        memory: 40,
+        disk: 40,
+    };
+    let identity =
+        project.submit_reserved(Recipe::Test, Path::new(snapshot::SUITE), &policy, &free)?;
+    let receipt = project.result(&identity.job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("saved suite result mismatch")
+    );
+    assert_eq!(receipt.exit_code, None);
+    assert!(project.list(&identity.job)?.is_empty());
+    assert!(fs::read_dir(&c.scratch)?.next().is_none());
+    Ok(())
+}

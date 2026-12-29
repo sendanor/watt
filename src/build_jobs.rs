@@ -307,16 +307,43 @@ fn digest(file: &Path) -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
-fn materialize(work: &Path, snapshot: &snapshot::Snapshot) -> Result<()> {
+fn materialize(
+    work: &Path,
+    snapshot: &snapshot::Snapshot,
+    input_bytes: u64,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let check = || -> Result<()> {
+        ensure!(!cancelled.load(Ordering::Acquire), execute::Cancelled);
+        ensure!(Instant::now() < deadline, "WATT job timed out");
+        Ok(())
+    };
+    check()?;
+    // Check the whole sealed snapshot before creating even the first path.
+    // Preparation must stay within the same byte grant as capture.
+    let mut remaining = input_bytes;
+    for bytes in snapshot.files.values() {
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .with_context(|| format!("WATT job input exceeds {input_bytes} bytes"))?;
+    }
+    check()?;
     let input = work.join("input");
     fs::create_dir(&input)?;
     for (name, bytes) in &snapshot.files {
+        check()?;
         let destination = input.join(name);
         fs::create_dir_all(destination.parent().context("missing input parent")?)?;
         let mut f = File::create_new(destination)?;
-        f.write_all(bytes)?;
+        // Limit the work between cancellation and deadline checks without
+        // allocating an additional copy or changing the input byte grant.
+        for chunk in bytes.chunks(8192) {
+            check()?;
+            f.write_all(chunk)?;
+        }
     }
-    Ok(())
+    check()
 }
 
 // A generation belongs to one local project session. Equal numbers on
@@ -884,13 +911,26 @@ impl Project {
                     policy.bind()?;
                 }
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
-                materialize(&dir, &snapshot)?;
-                if let Some(pair) = &saved {
+                // The logical input must fit the worker's allocation even
+                // before creating files. The disk monitor also checks the
+                // actual allocated blocks, including directory overhead.
+                let input_budget = placement
+                    .as_ref()
+                    .map_or(request.limits.input_bytes, |policy| {
+                        request.limits.input_bytes.min(policy.limit.disk)
+                    });
+                materialize(&dir, &snapshot, input_budget, deadline, &flag)?;
+                let feature = if let Some(pair) = &saved {
                     // The queued bytes, original pinned sources and private
                     // files must still describe the identical test pair.
                     ensure!(pair.capture()? == snapshot, "stale saved test");
                     pair.check_copy(&dir.join("input"))?;
-                }
+                    Some(compiler_features::SavedFeature::prepare(
+                        &request, &snapshot,
+                    )?)
+                } else {
+                    None
+                };
                 let execution = execute::run(
                     &compiler,
                     &dir,
@@ -903,6 +943,14 @@ impl Project {
                     &mut child_safe,
                 )?;
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
+                // Never translate a failed run to success via its text. For
+                // exit zero verify the entire stdout of this reaped child
+                // before exposing a successful receipt or any products.
+                if let Some(bound) = feature {
+                    if execution.status == 0 {
+                        bound.verify(&request, &execution.stdout)?;
+                    }
+                }
                 ensure!(Instant::now() < deadline, "WATT job timed out");
                 Ok(execution)
             })();

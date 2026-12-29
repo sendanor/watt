@@ -3,7 +3,9 @@
 //! The trusted operator registers these typed profiles; a client selects only
 //! the name/version. Runtime inventories and result receipts must come from
 //! independently authenticated, sealed adapter objects, not from the client.
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Phase {
@@ -420,6 +422,295 @@ impl Selection {
     }
 }
 
+// This adapter covers one operator-sealed suite, never a request-selected
+// command, a test subset or an arbitrary compiler project profile.
+pub(super) struct SavedFeature {
+    registry: Registry,
+    order: std::sync::Arc<[(Case, String)]>,
+}
+
+pub(super) struct BoundSavedFeature {
+    selection: Selection,
+    order: std::sync::Arc<[(Case, String)]>,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn saved_id() -> ProfileId {
+    ProfileId {
+        name: "saved-suite".into(),
+        version: 1,
+    }
+}
+
+fn saved_stdout() -> ArtifactId {
+    ArtifactId {
+        phase: Phase::Watt,
+        kind: ArtifactKind::Report,
+        name: "stdout".into(),
+    }
+}
+
+// Match snapshot::seal for exactly these two files in UTF-8 path order.
+// A pin supplied for a different suite or target cannot authenticate this run.
+fn saved_digest(suite: &[u8], target: &[u8]) -> [u8; 32] {
+    use super::snapshot::{SUITE, TARGET};
+    let mut hash = Sha256::new_with_prefix(b"watt-source-snapshot-v1\0");
+    crate::local_cache::field(&mut hash, SUITE.as_bytes());
+    hash.update(2u64.to_le_bytes());
+    for (name, bytes) in [(SUITE, suite), (TARGET, target)] {
+        crate::local_cache::field(&mut hash, name.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(Sha256::digest(bytes));
+    }
+    hash.finalize().into()
+}
+
+// Only internal v1 receipts. Include the service-issued job, generation,
+// project, ABI, entry, byte pins, platform and both sets of operator limits.
+// Bind the expected report digest at admission and recompute it from
+// the actual bytes at completion. Generic registry IDs alone do not pin data.
+fn saved_job(identity: &super::Identity, report: [u8; 32]) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new_with_prefix(b"watt-saved-suite-job-v1\0");
+    hash.update(report);
+    hash.update(serde_json::to_vec(identity)?);
+    Ok(hash.finalize().into())
+}
+
+fn saved_inventory(bytes: &[u8], limit: u64) -> io::Result<Vec<(Case, String)>> {
+    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType};
+    if limit == 0 || limit > u64::from(u32::MAX) {
+        return Err(invalid("invalid saved suite test case limit"));
+    }
+    let malformed = |_| invalid("invalid saved suite inventory");
+    let mut signatures = Vec::new();
+    let mut functions = Vec::new();
+    let mut order = Vec::new();
+    let mut printed = BTreeSet::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.map_err(malformed)? {
+            Payload::TypeSection(types) => {
+                for ty in types.into_iter_err_on_gc_types() {
+                    let ty = ty.map_err(malformed)?;
+                    signatures.push(ty.params().is_empty() && ty.results() == [ValType::I32]);
+                }
+            }
+            Payload::ImportSection(imports) => {
+                for import in imports {
+                    let import = import.map_err(malformed)?;
+                    match import.ty {
+                        TypeRef::Func(ty) if import.module == "target" => functions.push(ty),
+                        _ => return Err(invalid("invalid saved suite import")),
+                    }
+                }
+            }
+            Payload::FunctionSection(types) => {
+                for ty in types {
+                    functions.push(ty.map_err(malformed)?);
+                }
+            }
+            Payload::ExportSection(exports) => {
+                if u64::from(exports.count()) > limit {
+                    return Err(invalid("saved suite exceeds test case limit"));
+                }
+                for export in exports {
+                    let export = export.map_err(malformed)?;
+                    let name = export.name;
+                    let signature = functions
+                        .get(export.index as usize)
+                        .and_then(|ty| signatures.get(*ty as usize));
+                    if export.kind != ExternalKind::Func
+                        || signature != Some(&true)
+                        || !name.starts_with("test_")
+                        || name.len() > crate::suite::MAX_NAME
+                    {
+                        return Err(invalid("invalid saved suite test export"));
+                    }
+                    // host::print_test_result renders controls before printing.
+                    // Distinct exports with the same spelling cannot be audited.
+                    let rendered = crate::output::single_line(name);
+                    if !printed.insert(rendered.clone()) {
+                        return Err(invalid("ambiguous saved suite test output"));
+                    }
+                    // Registry labels exclude controls. Keep the original key
+                    // for ordinary names and a disjoint byte pin for controls.
+                    let key = if label(name) {
+                        name.to_owned()
+                    } else {
+                        format!("escaped-{:x}", Sha256::digest(name.as_bytes()))
+                    };
+                    let case = Case {
+                        phase: Phase::Watt,
+                        target: super::snapshot::SUITE.into(),
+                        name: key,
+                    };
+                    order.push((case, format!("PASS {rendered} (1)\n")));
+                }
+            }
+            _ => {}
+        }
+    }
+    if order.is_empty() {
+        return Err(invalid("empty saved suite inventory"));
+    }
+    Ok(order)
+}
+
+impl SavedFeature {
+    /// Called only on the reserved worker, after rechecking the operator's
+    /// original pair and both private copies. The service supplied the job
+    /// and limits. Neither the inventory nor a profile is a client field.
+    pub(super) fn prepare(
+        identity: &super::Identity,
+        snapshot: &super::snapshot::Snapshot,
+    ) -> io::Result<BoundSavedFeature> {
+        fn pin(hex: &str) -> io::Result<[u8; 32]> {
+            if hex.len() != 64 || !hex.is_ascii() {
+                return Err(invalid("invalid saved suite pin"));
+            }
+            let mut out = [0; 32];
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                    .map_err(|_| invalid("invalid saved suite pin"))?;
+            }
+            Ok(out)
+        }
+        use super::snapshot::{SUITE, TARGET};
+        if snapshot.files.len() != 2 || snapshot.entry != SUITE {
+            return Err(invalid("expected only the registered suite and target"));
+        }
+        let input = |name: &str| {
+            snapshot
+                .files
+                .get(name)
+                .ok_or_else(|| invalid("missing saved suite input"))
+        };
+        Self::discover(
+            &identity.project,
+            pin(&identity.compiler_sha256)?,
+            pin(&snapshot.digest)?,
+            input(SUITE)?,
+            input(TARGET)?,
+            identity.host_limits.case_limit(),
+        )?
+        .bind(identity)
+    }
+
+    // SavedPair has already validated both Wasm modules and their file seals.
+    pub(super) fn discover(
+        project: &str,
+        compiler: [u8; 32],
+        snapshot: [u8; 32],
+        suite: &[u8],
+        target: &[u8],
+        case_limit: u64,
+    ) -> io::Result<Self> {
+        if saved_digest(suite, target) != snapshot {
+            return Err(invalid("saved pair snapshot mismatch"));
+        }
+        let order = saved_inventory(suite, case_limit)?;
+        let adapter: [u8; 32] = Sha256::digest(b"watt-saved-suite-v1\0").into();
+        let mut build = Sha256::new_with_prefix(b"watt-saved-suite-build-v1\0");
+        build.update(snapshot);
+        build.update(compiler);
+        build.update(adapter);
+        let identity = Identity {
+            snapshot,
+            toolchain: compiler,
+            adapter,
+            build: build.finalize().into(),
+        };
+        let profile = Profile {
+            id: saved_id(),
+            cases: order.iter().map(|(case, _)| case.clone()).collect(),
+            artifacts: vec![saved_stdout()],
+        };
+        let registry = Registry::new(project.into(), identity, vec![profile])
+            .map_err(|_| invalid("invalid saved suite profile"))?;
+        Ok(Self {
+            registry,
+            order: order.into(),
+        })
+    }
+
+    pub(super) fn bind(&self, identity: &super::Identity) -> io::Result<BoundSavedFeature> {
+        let candidate = &self.registry.candidate;
+        let hex = |bytes: [u8; 32]| format!("{:x}", sha2::digest::Output::<Sha256>::from(bytes));
+        if identity.version != 1
+            || identity.project != self.registry.project()
+            || identity.recipe != super::Recipe::Test
+            || identity.entry != super::snapshot::SUITE
+            || identity.job.is_empty()
+            || identity.generation == 0
+            || identity.snapshot != hex(candidate.snapshot)
+            || identity.compiler_sha256 != hex(candidate.toolchain)
+        {
+            return Err(invalid("saved suite job identity mismatch"));
+        }
+        let mut report = Sha256::new();
+        let mut inventory = Vec::with_capacity(self.order.len());
+        for (case, line) in self.order.iter() {
+            report.update(line.as_bytes());
+            inventory.push(case.clone());
+        }
+        let selection = self
+            .registry
+            .select(
+                &saved_id(),
+                candidate,
+                candidate,
+                &inventory,
+                saved_job(identity, report.finalize().into())?,
+            )
+            .map_err(|_| invalid("saved suite selection mismatch"))?;
+        Ok(BoundSavedFeature {
+            selection,
+            order: self.order.clone(),
+        })
+    }
+}
+
+impl BoundSavedFeature {
+    // Call only for the reaped, successful child and its own bounded stdout.
+    // Wasm export order, unlike the registry's sorted order, is significant.
+    pub(super) fn verify(&self, identity: &super::Identity, stdout: &[u8]) -> io::Result<()> {
+        if stdout.len() as u64 > identity.limits.output_bytes {
+            return Err(invalid("saved suite report exceeds output limit"));
+        }
+        let mut remaining = stdout;
+        let mut results = Vec::with_capacity(self.order.len());
+        for (case, line) in self.order.iter() {
+            remaining = remaining
+                .strip_prefix(line.as_bytes())
+                .ok_or_else(|| invalid("saved suite result mismatch"))?;
+            results.push(CaseResult {
+                case: case.clone(),
+                status: CaseStatus::Passed,
+            });
+        }
+        if !remaining.is_empty() {
+            return Err(invalid("unexpected saved suite result"));
+        }
+        let report = ArtifactResult {
+            id: saved_stdout(),
+            bytes: stdout.len() as u64,
+            sha256: Sha256::digest(stdout).into(),
+        };
+        self.selection
+            .verify_result(
+                &identity.project,
+                &saved_id(),
+                self.selection.identity(),
+                &saved_job(identity, report.sha256)?,
+                &results,
+                &[report],
+            )
+            .map_err(|_| invalid("saved suite result identity mismatch"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +1058,133 @@ mod tests {
             s.verify_result("compiler-project", &p.id, &id, &[0; 32], &cases, &artifacts),
             Err(Error::IdentityMismatch)
         );
+    }
+
+    fn saved_request(suite: &[u8], target: &[u8]) -> super::super::Identity {
+        use crate::build_jobs::{HostLimits, Limits, Recipe};
+        use std::time::Duration;
+        super::super::Identity {
+            version: 1,
+            project: "demo".into(),
+            job: "first".into(),
+            generation: 1,
+            recipe: Recipe::Test,
+            entry: "suite.wasm".into(),
+            snapshot: format!(
+                "{:x}",
+                sha2::digest::Output::<Sha256>::from(saved_digest(suite, target))
+            ),
+            compiler_sha256: "ab".repeat(32),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            limits: Limits {
+                files: 2,
+                input_bytes: 4096,
+                output_bytes: 1024,
+                time: Duration::from_secs(2),
+                jobs: 2,
+            },
+            host_limits: HostLimits::read().unwrap(),
+        }
+    }
+
+    #[test]
+    fn saved_suite_binds_the_actual_job_and_exact_export_order() {
+        let suite = wat::parse_str(
+            r#"(module
+            (import "target" "probe" (func $probe (result i32)))
+            (func (export "test_zλ") (result i32) call $probe)
+            (export "test_a\0a" (func $probe)))"#,
+        )
+        .unwrap();
+        let target =
+            wat::parse_str(r#"(module (func (export "probe") (result i32) i32.const 1))"#).unwrap();
+        let snapshot = saved_digest(&suite, &target);
+        let discover = |suite: &[u8], target: &[u8], limit| {
+            SavedFeature::discover("demo", [0xab; 32], snapshot, suite, target, limit)
+        };
+        assert!(discover(&suite, &target, 1).is_err());
+        assert!(discover(&suite, &suite, 2).is_err());
+        assert!(discover(&target, &target, 2).is_err());
+        assert!(SavedFeature::discover("", [0xab; 32], snapshot, &suite, &target, 2).is_err());
+        let feature = discover(&suite, &target, 2).unwrap();
+        let request = saved_request(&suite, &target);
+        let bound = feature.bind(&request).unwrap();
+        let pass = "PASS test_zλ (1)\nPASS test_a\\n (1)\n".as_bytes();
+        bound.verify(&request, pass).unwrap();
+        let mut captured = super::super::snapshot::Snapshot {
+            entry: request.entry.clone(),
+            digest: request.snapshot.clone(),
+            files: BTreeMap::from([
+                ("suite.wasm".into(), suite.clone()),
+                ("target.wasm".into(), target.clone()),
+            ]),
+        };
+        SavedFeature::prepare(&request, &captured)
+            .unwrap()
+            .verify(&request, pass)
+            .unwrap();
+        let original = captured.files.remove("target.wasm").unwrap();
+        captured.files.insert("other.wasm".into(), original);
+        assert!(SavedFeature::prepare(&request, &captured).is_err());
+        let mut changed = captured.files.remove("other.wasm").unwrap();
+        let i = changed.len() - 2;
+        changed[i] ^= 1;
+        captured.files.insert("target.wasm".into(), changed);
+        assert!(SavedFeature::prepare(&request, &captured).is_err());
+        for bad in [
+            "",
+            "PASS test_zλ (1)\n",
+            "PASS test_zλ (1)\nPASS test_a\\n (1)\nPASS test_x (1)\n",
+            "PASS test_zλ (1)\nPASS test_zλ (1)\n",
+            "PASS test_a\\n (1)\nPASS test_zλ (1)\n",
+            "PASS test_zλ (1)\nPASS test_b\\n (1)\n",
+            "PASS test_zλ (1)\nFAIL test_a\\n (0)\n",
+            "PASS test_zλ (1)\nPASS test_a\\n (1)",
+        ] {
+            assert!(bound.verify(&request, bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        let mut next = request.clone();
+        next.job = "second".into();
+        assert!(bound.verify(&next, pass).is_err());
+        feature.bind(&next).unwrap().verify(&next, pass).unwrap();
+        next = request.clone();
+        next.generation += 1;
+        assert!(bound.verify(&next, pass).is_err());
+        let mut tight = request.clone();
+        tight.limits.output_bytes = pass.len() as u64 - 1;
+        assert!(feature.bind(&tight).unwrap().verify(&tight, pass).is_err());
+        next = request.clone();
+        next.recipe = crate::build_jobs::Recipe::Build;
+        assert!(feature.bind(&next).is_err());
+        for field in ["project", "compiler", "snapshot", "entry"] {
+            let mut changed = request.clone();
+            match field {
+                "project" => changed.project = "other".into(),
+                "compiler" => changed.compiler_sha256 = "ef".repeat(32),
+                "snapshot" => changed.snapshot = "ef".repeat(32),
+                _ => changed.entry = "target.wasm".into(),
+            }
+            assert!(feature.bind(&changed).is_err(), "{field}");
+            assert!(bound.verify(&changed, pass).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn saved_suite_discovery_requires_auditable_entry_points() {
+        assert!(saved_inventory(b"bad wasm", 1).is_err());
+        assert!(saved_inventory(b"", u64::MAX).is_err());
+        for source in [
+            "(module)",
+            r#"(module (memory (export "test_data") 1))"#,
+            r#"(module (func (export "x") (result i32) i32.const 1))"#,
+            r#"(module (func (export "test_x") (result i64) i64.const 1))"#,
+            r#"(module (func (export "test_x") (param i32) (result i32) local.get 0))"#,
+            r#"(module (import "other" "f" (func (result i32))) (export "test_x" (func 0)))"#,
+            r#"(module (func (export "test_x\0a") (export "test_x\\n") (result i32) i32.const 1))"#,
+        ] {
+            let bytes = wat::parse_str(source).unwrap();
+            assert!(saved_inventory(&bytes, 10).is_err(), "{source}");
+        }
     }
 }
