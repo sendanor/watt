@@ -132,6 +132,14 @@ before changing the program. The detector skips dependencies between
 lanes, numeric or quoted operands, calls, memory accesses and reductions.
 It neither rewrites the source nor predicts a speedup.
 
+`SIMD_I32_LOAD_QUAD` identifies four adjacent folded `i32.load` operations
+at function entry, each reading into a different local. All use the same
+base parameter and consecutive four-byte offsets in a single unshared
+memory32. Consider `v128.load` only with the original base and first offset.
+A wrapping `i32.add` to compute the address could change which accesses
+trap. Check [the scalar example](../tests/simd-reads.wat.txt) with aligned,
+unaligned and end-of-memory addresses.
+
 The native linter checks its source snapshot first and passes the same
 bytes to the bundled source tool. Its private `simd-hints` record contains
 only the suggestions. WATTLE and Studio use the same detector when rendering

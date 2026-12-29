@@ -2878,6 +2878,36 @@ test("profile agents explain unfinished excerpts, test drafts, preserve files an
     assert((await rpc("tools/call", { name, arguments: {} }, user)).error);
 });
 
+test("SIMD suggestions retain checked file positions and leave strict lint read-only", async () => {
+  const owner = "simd-advice";
+  const source = read("tests/simd-reads.wat.txt", "utf8");
+  const path = "reads.wat";
+  const result = await post({ action: "write_source", path, revision: 0, source }, owner);
+  assert.equal(result.revision, 1);
+  const before = await snapshot(env.DB, owner);
+  const lint = async flags => {
+    const raw = `lint ${path} --strict --json ${flags}`;
+    const response = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.ok(response.output, response.error);
+    return JSON.parse(response.output);
+  };
+  const ordinary = await lint("");
+  const { hints, ...same } = await lint("--simd-hints");
+  assert.ok(!Object.hasOwn(ordinary, "hints"));
+  assert.deepEqual(same, ordinary);
+  const bytes = Buffer.from(source);
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].code, "SIMD_I32_LOAD_QUAD");
+  assert.equal(hints[0].op, "i32.load");
+  assert.equal(hints[0].lanes, 4);
+  assert.deepEqual(hints[0].span, {
+    line: 5, column: 13,
+    start: bytes.indexOf("(local.set $a"),
+    end: bytes.indexOf("\n    local.get $a"),
+  });
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("source-only review needs no implementation or publication", async () => {
   const user = "unlinked";
   const source = '(module\n  ;; TODO Finish integration\n  (func (export "probe") (result i32) call $missing))\n';

@@ -82,6 +82,35 @@ fn opt_in_simd_hints_preserve_lint_verdicts_and_original_spans() {
     }
 }
 
+#[test]
+fn contiguous_load_hints_require_the_exact_address_sequence() {
+    let p = Project::new("simd-loads");
+    let file = "reads.wat";
+    let source = include_str!("simd-reads.wat.txt");
+    p.put(file, source);
+    let args = ["lint", file, "--strict", "--simd-hints", "--json"];
+    let report = parse(&p.cli(&args, 0));
+    let hints = report["hints"].as_array().unwrap();
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0]["code"], "SIMD_I32_LOAD_QUAD");
+    assert_eq!(hints[0]["op"], "i32.load");
+    assert_eq!(hints[0]["lanes"], 4);
+    assert_eq!(hints[0]["file"], file);
+    assert_eq!(
+        hints[0]["span"],
+        json!({
+            "line":5,"column":13,
+            "start":source.find("(local.set $a").unwrap(),
+            "end":source.find("\n    local.get $a").unwrap()
+        })
+    );
+    assert_eq!(p.read(file), source.as_bytes());
+    for changed in ["offset=4", "offset=9"] {
+        p.put(file, &source.replace("offset=8", changed));
+        assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
+    }
+}
+
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
     json!({"revision":revision,"edits":[{"id":id,"old":old,"value":value}]})
 }
