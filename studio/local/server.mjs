@@ -11,6 +11,7 @@ import evidence from "../../scripts/mcp/evidence.cjs";
 import { d1, openDatabase } from "./database.mjs";
 import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
+import { localJobService } from "./job-service.mjs";
 import { privateDirectory, privateFile, readPrivateFile, secureAncestors } from "./ui/paths.mjs";
 import { checkInputs, inventory, sameInventory, sha, stageFile } from "./ui/integrity.mjs";
 // TODO WATT-133 Gate native local execution on host controls and the fixed-memory worker proof.
@@ -104,6 +105,10 @@ export function loadStage(path, revision = cleanCheckout(root)) {
 // Bridge Node HTTP streams to Fetch Request/Response without reading an
 // unbounded body. The shared service already enforces encoded byte limits.
 export function listener(context) {
+  const { jobAdapter } = context;
+  if (jobAdapter && (typeof jobAdapter.select !== "function" || typeof jobAdapter.start !== "function"))
+    throw Error("Invalid local job fixture adapter");
+  let jobOrigin, jobService;
   const server = createServer({ maxHeaderSize: 16384, requestTimeout: 30_000 }, async (incoming, outgoing) => {
     try {
       const host = "127.0.0.1:" + incoming.socket.localPort;
@@ -129,7 +134,12 @@ export function listener(context) {
         ...context.env,
         DB: { ...DB, batch: statements => DB.batch(statements, request.signal) },
       };
-      const response = await localHandler({ ...context, env, origin })(request);
+      if (jobAdapter && jobOrigin !== origin) {
+        jobService = localJobService({ ...context, origin });
+        jobOrigin = origin;
+      }
+      const response = await localHandler({ ...context, env, origin,
+        service: jobService ?? context.service })(request);
       if (outgoing.destroyed) {
         await response.body?.cancel();
         return;

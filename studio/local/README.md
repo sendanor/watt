@@ -152,7 +152,40 @@ Wasmi 0.46.0 executes synchronously. A guest may finish before Node observes
 the disconnect. The listener cannot stop a running guest. WATT-133 requires
 a supervised native process with cancellation during execution, a deadline,
 reaping and recovery without publishing a cancelled job's results. The
-Sites request path uses its existing D1 transaction handling.
+local [native job commit guard](job.mjs) records one terminal receipt per
+job. A cancellation waits for the supervisor to confirm teardown. SQLite
+publication and the success receipt occur in one synchronous turn. The
+guard expects a supervised worker whose successful exit and output have
+already been verified before publication. The normal listener still uses Wasmi.
+
+The [local native job registry](jobs.mjs) binds a server-generated random
+ID to the initiating owner, credential and workspace. Status, cancellation
+and publication checks require the original owner and starting session or
+bearer grant to remain authorized. Publication also requires the pinned
+workspace head. An authorized client may still cancel a stale job. The
+registry is process-local. Only the [loopback test adapter](job-service.mjs)
+uses it on the existing local UI and MCP paths. No public method is enabled.
+
+The local [supervisor proof](supervisor.mjs) accepts a trusted leaf that
+cannot spawn other processes. The host fixes the executable, arguments,
+one-byte fixture ticket, output checker and limits before admission.
+The child has only its private pipes and a bounded set of numeric settings.
+Closing a request, stopping a job or reaching a deadline blocks publication.
+The supervisor targets its own child handle and requires observed exit and
+pipe closure before confirming teardown. A failed launch has no child.
+Success also requires checked output and the original workspace guard at
+commit. The [blocking fixture](fixtures/native-wait.mjs) tests supervision
+without opening a listener. The proof does not provide a sandbox for
+arbitrary executables, support orphaned descendants or enable native
+execution in the service.
+
+The [native fixture](native.mjs) also exercises an operator-pinned WATT
+executable with a closed, memoryless module and a single `main` export.
+Only verified result text leaves its private directory. The request cannot
+choose executable paths, arguments or module bytes. The operator must keep
+the installation immutable. This tests a direct child and a bounded result.
+It does not establish process-tree supervision or OS-level isolation.
+The Sites request path uses its existing D1 transaction handling.
 
 ### Check saved source from a local MCP client
 
@@ -180,7 +213,15 @@ staged UI:
 
 ```sh
 node --test --test-concurrency=1 studio/local/test.mjs
+node --test --test-concurrency=1 studio/local/supervisor.test.mjs
+node --test --test-concurrency=1 studio/local/job-service.test.mjs
 ```
+
+To include the real native fixtures, set `WATT_NATIVE_TEST_EXECUTABLE` to
+the absolute path of a reviewed local WATT binary and set
+`WATT_NATIVE_TEST_SHA256` to its independently verified digest. Run
+`node --test --test-concurrency=1 studio/local/native.test.mjs studio/local/job-service.test.mjs`.
+Unset both variables to skip only the real binary cases.
 
 The test exercises the actual shared service for persistent authenticated
 workspace reads/writes, stale revision denial, explicit MCP read scope and
