@@ -214,7 +214,7 @@ fn validate_source(
         Ok(checked) => return Ok(checked),
         Err(error) => error,
     };
-    // Do not compose the test-only recursive source validator with memory64.
+    // Do not compose recursive GC source validation with memory64.
     let error = if profile == ExecutionProfile::Deterministic && !validator.features().gc() {
         // Only C0 build validation can add memory64 here. The selected
         // exception and relaxed profiles never acquire this capability.
@@ -1301,7 +1301,7 @@ impl Linker<'_> {
         for item in Parser::new(0).parse_all(&source.wasm) {
             match item? {
                 Payload::TypeSection(reader) => {
-                    // TODO WATT-067 Keep recursive source validation private until the GC profile is approved.
+                    // TODO WATT-067 Confine recursive source validation to the explicit GC profile.
                     types = RawTypeLayout::decode(reader)?;
                 }
                 Payload::ImportSection(reader) => {
@@ -1818,11 +1818,63 @@ impl RawTypeLayout {
     }
 }
 
-// The private GC linker fixture accepts immutable, preselected source
-// buffers only. No path is opened, no typed guest fallback is attempted,
-// and only the complete revalidated module may cross the operator boundary.
+#[cfg(any(test, feature = "native-operator-profiles"))]
+pub(crate) fn gc_operator_features() -> WasmFeatures {
+    runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC
+}
+
+// The operator grants this path before the first read. Keep source input
+// separate from raw Wasm and never fall back to another compiler or profile.
+#[cfg(any(test, feature = "native-operator-profiles"))]
+pub(crate) fn build_gc_source(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        build_gc_source_in(&std::env::current_dir()?, path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        bail!("local GC source snapshots require Linux with procfs")
+    }
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "native-operator-profiles")))]
+fn build_gc_source_in(root: &Path, path: &Path) -> Result<Vec<u8>> {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root)
+            .context("GC source entry outside workspace")?
+    } else {
+        path.strip_prefix(".").unwrap_or(path)
+    };
+    let entry = relative.to_str().context("invalid UTF-8 source entry")?;
+    let snapshot = crate::build_jobs::operator_source_files(root, relative)?;
+    let mut files = BTreeMap::new();
+    for (name, bytes) in &snapshot {
+        let text = std::str::from_utf8(bytes)?;
+        source::check_gc_operator_source(text).with_context(|| name.clone())?;
+        files.insert(PathBuf::from(name), text);
+    }
+    let bytes = link_gc_sources(entry, &files).with_context(|| entry.to_owned())?;
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::ImportSection(imports) = payload? {
+            ensure!(
+                imports.count() == 0,
+                "GC operator requires an import-free raw module"
+            );
+        }
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 pub(crate) fn selected_gc_source(entry: &str, files: &BTreeMap<PathBuf, &str>) -> Result<Vec<u8>> {
+    link_gc_sources(entry, files)
+}
+
+// The linker accepts immutable, preselected source buffers only. No path
+// is opened and only the complete revalidated module may cross the boundary.
+#[cfg(any(test, all(target_os = "linux", feature = "native-operator-profiles")))]
+fn link_gc_sources(entry: &str, files: &BTreeMap<PathBuf, &str>) -> Result<Vec<u8>> {
     let path = snapshot_import(Path::new(""), entry)
         .filter(|path| !path.as_os_str().is_empty())
         .context("invalid GC source entry")?;
@@ -1830,7 +1882,7 @@ pub(crate) fn selected_gc_source(entry: &str, files: &BTreeMap<PathBuf, &str>) -
         .get(&path)
         .context("GC source entry outside selection")?;
     let expansion = checked_expansion(raw.into())?;
-    let features = runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC;
+    let features = gc_operator_features();
     let mut linker = Linker {
         stack: vec![path.clone()],
         buffers: Some(files),

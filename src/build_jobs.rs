@@ -1459,6 +1459,16 @@ impl Project {
     }
 }
 
+// Reuse the pinned reads and second graph check for a local operator.
+// No queued job, artifact, cache or worker policy is involved here.
+#[cfg(any(test, feature = "native-operator-profiles"))]
+pub(crate) fn operator_source_files(
+    root: &Path,
+    entry: &Path,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    Ok(snapshot::capture(root, entry, usize::MAX, isize::MAX as u64)?.files)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/build_jobs.rs"]
 mod tests;
