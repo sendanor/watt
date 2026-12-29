@@ -109,6 +109,7 @@ impl DurableQueue {
             self.journal()?.records()?.iter().all(|record| matches!(
                 record.state,
                 journal::State::Terminal { .. }
+                    | journal::State::WorkerCancelled { .. }
                     | journal::State::WorkerTerminal {
                         evidence: Some(_),
                         files: Some(_),
@@ -230,6 +231,20 @@ impl DurableQueue {
             .find(|r| r.job == receipt.identity.job)
             .context("unknown durable job")?;
         let binding = Self::binding(&receipt.identity, prior.binding.ticket)?;
+        if let journal::State::WorkerCancelled {
+            leaf,
+            evidence,
+            envelope,
+        } = &prior.state
+        {
+            ensure!(
+                job.products.is_empty()
+                    && binding == prior.binding
+                    && worker::cancelled_envelope(receipt, leaf, evidence)? == *envelope,
+                "cancelled generation publication unconfirmed"
+            );
+            return Ok(());
+        }
         if let journal::State::WorkerTerminal {
             leaf,
             child_pid,
@@ -299,10 +314,12 @@ impl Project {
         {
             let journal = durable.journal()?;
             let records = journal.records()?;
-            if records
-                .iter()
-                .any(|r| matches!(r.state, journal::State::WorkerTerminal { .. }))
-            {
+            if records.iter().any(|r| {
+                matches!(
+                    r.state,
+                    journal::State::WorkerTerminal { .. } | journal::State::WorkerCancelled { .. }
+                )
+            }) {
                 policy.require_enforced()?;
                 policy.retained_root()?;
                 let tickets = records.iter().map(|r| r.binding.ticket).collect();
@@ -340,7 +357,10 @@ impl Project {
         );
         let mut jobs = BTreeMap::new();
         for record in records {
-            if matches!(record.state, journal::State::WorkerTerminal { .. }) {
+            if matches!(
+                record.state,
+                journal::State::WorkerTerminal { .. } | journal::State::WorkerCancelled { .. }
+            ) {
                 policy.require_enforced()?;
                 let restored = worker::restore(self, policy, record)?;
                 jobs.insert(record.job.clone(), restored);

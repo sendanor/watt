@@ -701,9 +701,31 @@ impl Supervisor {
     }
 }
 
+// Keep cancellation distinguishable from a truncated receipt, a monitor
+// failure or a gate diagnostic with the same text.
+#[derive(Debug)]
+struct CaptureCancelled;
+impl std::fmt::Display for CaptureCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gated build cancelled")
+    }
+}
+impl std::error::Error for CaptureCancelled {}
+
 impl BuildCapture<'_> {
+    pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, CaptureCancelled));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancelled_capture(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<CaptureCancelled>())
+    }
+
     fn check(&self, cancelled: &AtomicBool) -> Result<()> {
-        require(!cancelled.load(Ordering::Acquire), "gated build cancelled")?;
+        Self::check_cancelled(cancelled)?;
         require(
             Instant::now() < self.deadline,
             "gated build deadline exceeded",

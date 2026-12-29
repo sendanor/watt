@@ -6,7 +6,7 @@ use crate::build_jobs::{
     SupervisedBuild,
 };
 use sha2::{Digest, Sha256};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 #[derive(Deserialize, serde::Serialize)]
@@ -268,7 +268,12 @@ impl Controller<'_> {
         self.observe()?;
         self.authority.check()?;
         self.socket.check()?;
-        ensure!(connected(pipe)?, "service supervisor disconnected");
+        // This thread may see EOF before the endpoint loop does. Signal
+        // withdrawal before declining the grant, never authorize a new GO.
+        if !connected(pipe)? {
+            flight.interrupt();
+            anyhow::bail!("service supervisor disconnected");
+        }
         Ok(())
     }
 
@@ -340,20 +345,28 @@ impl Controller<'_> {
                 let queued = worker.pending.is_some();
                 broker.finish_flight(&flight, worker)?;
                 let (serving, outcome) = pending?;
-                if !serving {
+                if !continue_serving(serving, queued, &flight.cancelled, outcome)? {
                     break;
-                }
-                match outcome {
-                    Ok(_) => {}
-                    Err(error)
-                        if queued && (busy(&error) || flight.cancelled.load(Ordering::Acquire)) => {
-                    }
-                    Err(error) => return Err(error),
                 }
             }
             pause();
         }
         Ok(())
+    }
+}
+
+// EOF is a request to stop, never evidence of a retired worker. Only
+// a still-queued attempt can defer to the broker's ticket settlement.
+fn continue_serving(
+    serving: bool,
+    queued: bool,
+    cancelled: &AtomicBool,
+    outcome: Result<bool>,
+) -> Result<bool> {
+    match outcome {
+        Ok(_) => Ok(serving),
+        Err(error) if queued && (busy(&error) || cancelled.load(Ordering::Acquire)) => Ok(serving),
+        Err(error) => Err(error),
     }
 }
 
@@ -447,9 +460,13 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let result = controller.poll(&mut pipe, &mut endpoint, &mut broker, &session);
     drop(endpoint);
     let revoked = broker.revoke(&session);
+    // This adapter owns one project and at most one reservation. Surface
+    // any pending release failure before the best-effort Drop fallback.
+    let settled = broker.reap_finished();
     drop(broker);
     result?;
     revoked?;
+    settled?;
     check_empty(&scratch, &config.scratch)?;
     check_empty(&profiles, &config.profiles)?;
     ensure!(

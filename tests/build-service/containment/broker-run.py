@@ -128,7 +128,7 @@ def ledger(root, plan, ticket):
         total = 0
         for record in journal["records"]:
             state = record["state"]
-            if state["state"] == "Terminal":
+            if state["state"] in ("Terminal", "WorkerCancelled"):
                 continue
             require(state["state"] == "WorkerTerminal", "uncertain retirement")
             directory = store / ("receipt-" + record["job"])

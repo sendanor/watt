@@ -25,6 +25,11 @@ fn product_root(policy: &reserved::Policy, job: &str) -> Result<PathBuf> {
     Ok(policy.retained_root()?.join(format!("receipt-{job}")))
 }
 
+fn missing_products(policy: &reserved::Policy, job: &str) -> Result<bool> {
+    Ok(matches!(fs::symlink_metadata(product_root(policy, job)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound))
+}
+
 fn root_identity(path: &Path) -> Result<Directory> {
     let (device, inode) = admission::checked_private_root(path)?;
     Ok((
@@ -32,6 +37,43 @@ fn root_identity(path: &Path) -> Result<Directory> {
         inode,
         admission::fd_mount_id(&admission::pin_path(path)?)?,
     ))
+}
+
+fn valid_leaf(leaf: &LeafIdentity) -> bool {
+    leaf.plan.is_some()
+        && leaf.main_pid > 0
+        && leaf.invocation.len() == 32
+        && leaf.invocation.bytes().all(|c| c.is_ascii_hexdigit())
+        && leaf.invocation.bytes().any(|c| c != b'0')
+        && leaf.cgroup.starts_with("/sys/fs/cgroup")
+        && leaf.cgroup.file_name() == Some(std::ffi::OsStr::new(&leaf.unit))
+}
+
+pub(super) fn cancelled_envelope(
+    receipt: &Receipt,
+    leaf: &LeafIdentity,
+    stopped: &journal::StopEvidence,
+) -> Result<Vec<u8>> {
+    ensure!(
+        valid_leaf(leaf)
+            && stopped.cancelled
+            && receipt.status == Status::Cancelled
+            && receipt.exit_code.is_none()
+            && receipt.error.is_none()
+            && receipt.identity.recipe == Recipe::Build
+            && receipt
+                .queued_for
+                .is_some_and(|wait| wait < receipt.identity.limits.time)
+            && receipt.elapsed >= stopped.elapsed
+            && serde_json::to_vec(&receipt.identity)? == stopped.worker.identity
+            && DurableQueue::binding(&receipt.identity, leaf.binding.ticket)? == leaf.binding,
+        "invalid cancelled generation"
+    );
+    Ok(serde_json::to_vec(&(
+        receipt,
+        "supervised-cancel-v1",
+        leaf,
+    ))?)
 }
 
 pub(super) fn envelope(
@@ -42,15 +84,9 @@ pub(super) fn envelope(
 ) -> Result<(TerminalStatus, Vec<u8>)> {
     let input = &receipt.identity;
     ensure!(
-        leaf.plan.is_some()
+        valid_leaf(leaf)
             && child_pid > 0
             && child_pid != leaf.main_pid
-            && leaf.main_pid > 0
-            && leaf.invocation.len() == 32
-            && leaf.invocation.bytes().all(|c| c.is_ascii_hexdigit())
-            && leaf.invocation.bytes().any(|c| c != b'0')
-            && leaf.cgroup.starts_with("/sys/fs/cgroup")
-            && leaf.cgroup.file_name() == Some(std::ffi::OsStr::new(&leaf.unit))
             && input.recipe == Recipe::Build
             && receipt
                 .exit_code
@@ -80,6 +116,28 @@ pub(super) fn restore(
     policy: &reserved::Policy,
     record: &journal::Record,
 ) -> Result<Job> {
+    if let journal::State::WorkerCancelled {
+        leaf,
+        evidence,
+        envelope,
+    } = &record.state
+    {
+        let (saved, _, _): (SavedReceipt, IgnoredAny, IgnoredAny) =
+            serde_json::from_slice(envelope).context("invalid cancelled worker receipt")?;
+        let receipt = saved.restore(project, record)?;
+        ensure!(
+            leaf.binding == record.binding
+                && cancelled_envelope(&receipt, leaf, evidence)? == *envelope
+                && missing_products(policy, &record.job)?,
+            "cancelled generation or product inventory changed"
+        );
+        return Ok(Job {
+            receipt,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            products: Vec::new(),
+        });
+    }
     let journal::State::WorkerTerminal {
         leaf,
         evidence: Some(evidence),
@@ -223,6 +281,62 @@ impl Approval<'_, '_> {
             "supervised build cancelled or expired"
         );
         Ok(())
+    }
+
+    // Withdrawal authorizes no new work or products. An execution grant
+    // may already have expired or its supervisor pipe may be closed.
+    fn publish_cancelled(
+        &self,
+        retired: &manager::Retired,
+        waited: std::time::Duration,
+        elapsed: std::time::Duration,
+    ) -> Result<Receipt> {
+        let id = &self.identity.job;
+        let policy = self.owner.policy;
+        self.queue.check_policy(self.project, policy)?;
+        let reservation = self
+            .project
+            .reservations
+            .get(id)
+            .context("missing cancelled worker claim")?;
+        let check = || -> Result<()> {
+            ensure!(
+                self.owner.cancelled.load(Ordering::Acquire)
+                    && retired.identity().binding == self.binding
+                    && missing_products(policy, id)?
+                    && fs::read_dir(&reservation.profiles)?.next().is_none(),
+                "cancelled worker authority or product inventory changed"
+            );
+            policy.check(self.project)?;
+            manager::VolumeWatch::verify_products(self.work, policy.disk_bytes())?;
+            Ok(())
+        };
+        check()?;
+        let receipt = Receipt {
+            identity: self.identity.clone(),
+            status: Status::Cancelled,
+            exit_code: None,
+            error: None,
+            queued_for: Some(waited),
+            elapsed,
+        };
+        let mut journal = self.queue.journal()?;
+        let bytes = cancelled_envelope(
+            &receipt,
+            retired.identity(),
+            journal.stopped_worker(id, retired)?,
+        )?;
+        let publication = journal.prepare_cancelled_stop(id, retired, bytes)?;
+        let retention = admission::Retention {
+            root: policy.retained_root()?,
+            owner: journal.binding(),
+            previous: journal.retained_bytes()?,
+            additional: 0,
+        };
+        reservation.publish_worker(retired, retention, || {
+            journal.publish_retired(publication, || check().map_err(io::Error::other))
+        })?;
+        Ok(receipt)
     }
 
     fn verify_leaf(&mut self, leaf: &LeafIdentity) -> Result<()> {
@@ -534,9 +648,13 @@ impl Project {
         let retired = supervisor.retire(&active, &recorded)?;
         // Record a positive stop even if the capture failed or a late
         // cancellation prevents publication. Never turn it into a release.
-        queue
+        let withdrawn = queue
             .journal()?
-            .mark_retired(id, &retired, captured.as_ref().ok())?;
+            .mark_after_capture(id, &retired, &captured, cancelled)?;
+        if withdrawn {
+            let receipt = approval.publish_cancelled(&retired, waited, start.elapsed())?;
+            return self.finish_supervised(id, receipt, Vec::new());
+        }
         let captured = captured?;
         ensure!(
             retired.identity() == captured.identity(),
@@ -629,6 +747,15 @@ impl Project {
                     approval.check_control().map_err(io::Error::other)
                 })
             })?;
+        self.finish_supervised(id, receipt, sealed.into_products())
+    }
+
+    fn finish_supervised(
+        &mut self,
+        id: &str,
+        receipt: Receipt,
+        products: Vec<Product>,
+    ) -> Result<bool> {
         self.reservations
             .get_mut(id)
             .context("missing generation lease")?
@@ -636,7 +763,7 @@ impl Project {
         self.reservations.remove(id);
         let job = self.jobs.get_mut(id).context("missing completed build")?;
         job.receipt = receipt;
-        job.products = sealed.into_products();
+        job.products = products;
         Ok(true)
     }
 }
