@@ -1103,8 +1103,9 @@ The broker records `Admitting` under the ledger lock before activating
 the reservation. A crash during preparation leaves the original submission
 and ticket available for reconciliation. `Starting` records the prepared
 seal before the manager starts. `Bound` adds the observed live generation.
-The metadata budget must leave room for every bound worker's largest
-stop record before dispatch and again before a recovery stop.
+Before dispatch, reserve metadata for the larger of the stopped record
+and the failed receipt with its archive digest. At recovery, a reduced
+metadata grant that still fits the stop record must allow an exact stop.
 After a verified stop, `Stopped` preserves both records and the retirement
 evidence even when capture fails or a late cancellation prevents publication.
 All four states block queue activation on restart. After dispatch, a
@@ -1135,8 +1136,28 @@ still-live gate. Earlier records without the seal, a planned name alone,
 a missing gate or a different reservation remain unresolved. A verified
 recovery stop records `Stopped` without a command receipt. It does not
 publish a result, replay work, issue a new lease or remove a ledger entry.
-Keep all private evidence for explicit owner reconciliation. There is no
-client command for this operation.
+Keep all private evidence for explicit owner reconciliation.
+
+Only that recovery process can call `Project::settle_retired_build`.
+Keep the original exclusive journal, product lock, private 0500 compiler
+and live retirement proof. Archive the bound and stopped journals, ledger,
+source, launch identity and provisional bytes under a separate reservation.
+Sync the archived files and directories and verify the complete inventory.
+Leave the original work and profile directories empty with their original
+identities. The approval callback must independently verify the archive
+digest again at commit. A changed claim, digest, source, product set or
+authority prevents settlement. A successful `WorkerLost` publication
+records failure with no exit code or products and retires only that
+ticket. A new journal handle cannot replay the approval. Unresolved
+claims stay charged. Neither operation has a client command.
+
+The [operator loss probe](../tests/build-service/containment/loss.rs)
+at `5024df7` killed its own controller after dispatch, with a provisional
+module already present. A replacement verified and stopped the exact live
+gate. Wrong archive, unexpected file and replay checks failed as required.
+The fresh reader found a failed job with no product. The probe exercises
+the journal and pool directly. Separate project tests cover the delivery
+of the failed receipt and changes of authority or archive during commit.
 
 The focused journal tests cover exact terminal and unresolved state across
 reopen, generation high-water after an unused allocation, exclusive lock,
@@ -1203,6 +1224,14 @@ mount identities even at the same path. A launched job retains its own
 profile directory even when the ordinary binary emitted no profiles.
 These checks cover the remote MCP route. The version 1 worker stream
 has separate loopback tests for framing, authorization and retrieval.
+Its [SSH check](../tests/build-service/containment/wire-run.py) at
+`d63206c` refused an incorrect version and a different permit digest
+before accepting an approved session. It observed each live compiler
+before cancelling the first job and closing the stream during the second.
+The worker reaped both processes, retained only private diagnostics and
+left no active claims. Each attempt used the same approved ledger and
+mount namespace. The relay belongs to the acceptance harness only.
+
 The [second fixture](../tests/build-service/scheduler/short/main.watt)
 uses an immutable private project and a separate installation grant on
 the ordinary route. The client checks both original test cases and the
