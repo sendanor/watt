@@ -68,3 +68,30 @@ fn legacy_benchmark_defaults_keep_the_saved_case_layout() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn benchmark_binding_preserves_signed_ranges_and_rejects_narrowing() -> Result<()> {
+    let signature = "(param i32) (result i32)";
+    let (case, ty) = declaration(signature, "(args -1) (expect 0xffff_ffff) (range -4 3)")?;
+    let bound = case.bind("f", &ty)?;
+    assert_eq!(bound.input, -1);
+    assert_eq!(bound.expected, Some(-1));
+    assert_eq!(bound.range, [-4, 3]);
+
+    // Each endpoint must be a WAT i32 before the range can be bound.
+    for range in ["-2147483649 0", "0 4294967296"] {
+        assert!(declaration(signature, &format!("(args 0) (range {range})")).is_err());
+    }
+    let (case, ty) = declaration(signature, "(args 0) (expect 4294967296)")?;
+    let error = case.bind("f", &ty).err().unwrap();
+    assert!(error.to_string().contains("(expect ...)"), "{error}");
+
+    // Wide inputs or results must not enter the scalar harness even when
+    // the particular fixture would fit in a signed 32-bit integer.
+    for signature in ["(param i64) (result i32)", "(param i32) (result i64)"] {
+        let (case, ty) = declaration(signature, "(args 1) (expect 1)")?;
+        let error = case.bind("f", &ty).err().unwrap();
+        assert_eq!(error.to_string(), "benchmark requires (i32) -> i32");
+    }
+    Ok(())
+}

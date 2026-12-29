@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn compiler_target_metadata_only_carries_a_minimum() -> Result<()> {
+    // At the compiler handoff, suite-only fields must not acquire target
+    // authority even when the JSON object and the module are well formed.
+    let target = |data: &serde_json::Value| {
+        let mut module = wasm_encoder::Module::new();
+        module.section(&wasm_encoder::CustomSection {
+            name: crate::suite::META.into(),
+            data: data.to_string().into_bytes().into(),
+        });
+        policy::compiled_minimum(&module.finish())
+    };
+    let base = serde_json::json!({"minimum": 100, "traps": {}, "effects": {}, "samples": {}});
+    assert_eq!(target(&base)?, Some(100));
+    for (field, value) in [
+        ("minimum", serde_json::Value::Null),
+        ("traps", serde_json::json!({"test_x": "unreachable"})),
+        ("effects", serde_json::json!({"x": ["memory"]})),
+        (
+            "samples",
+            serde_json::json!({"test_x": [
+                {"seed": 1, "index": 0, "version": 1, "property": "x"}, [0]
+            ]}),
+        ),
+    ] {
+        let mut data = base.clone();
+        data[field] = value;
+        assert_eq!(
+            target(&data).unwrap_err().to_string(),
+            "ambiguous watt.tests.v1 in compiler target",
+            "{field}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn failure_replay_reports_the_value_or_propagates_the_target_trap() -> Result<()> {
     let engine = cache::test_engine()?;
     let bytes = wat::parse_str(
