@@ -471,7 +471,10 @@ pub(super) fn render(
     }
     if let Some(review) = review {
         for hint in &review.hints {
-            println!("{}:{} {} {}", hint.file, hint.span, hint.code, hint.message);
+            println!(
+                "{}:{} {} {} [{},{})",
+                hint.file, hint.span, hint.code, hint.message, hint.span.start, hint.span.end
+            );
         }
         for ignored in &review.lint_ignores {
             print!(
