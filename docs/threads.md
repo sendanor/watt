@@ -6,7 +6,7 @@ Only an explicitly launched, separately supervised native process with
 fixed shared memory is in scope. This leaves ordinary commands, the
 public service and its permissions unchanged. [WATT-153](../CHANGELOG.md)
 records the first Linux delivery. It covers the pair and its supervision.
-The [WATT-064 criteria](../PLAN.md) also require checks of invalid modules,
+The [WATT-064 delivery](../CHANGELOG.md) also verifies invalid modules,
 denied host operations and unchanged single-threaded behavior.
 The [earlier atomic probe](wasm-features.md#reproduce-the-starting-point)
 ran on one thread. It cannot demonstrate communication.
