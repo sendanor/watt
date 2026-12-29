@@ -1074,3 +1074,45 @@ fn stable_simd_runs_but_relaxed_instructions_fail_before_execution() {
         );
     }
 }
+
+#[test]
+fn program_grant_covers_all_memories_and_grows_without_losing_remaining_space() {
+    let source = r#"(module
+        (memory $a 64)
+        (memory $b 63 63)
+        (memory $c 0 65536)
+        (func (export "grow") (result i32 i32 i32 i32 i32 i32)
+            i32.const 2 memory.grow $a
+            i32.const 1 memory.grow $b
+            i32.const 1 memory.grow $c
+            i32.const 1 memory.grow $a
+            memory.size $a
+            memory.size $c))"#;
+    assert_eq!(invoke(source, "", "grow"), "-1 -1 0 -1 64 1");
+    assert_eq!(
+        invoke(&source.replace("$a 64", "$a 65"), "", "grow"),
+        "-1 -1 -1 -1 65 0"
+    );
+    assert!(invoke(&source.replace("$a 64", "$a 66"), "", "grow").starts_with("Error:"));
+}
+
+#[test]
+fn submitted_test_memories_share_the_grant_but_cases_have_fresh_state() {
+    let module = r#"(module
+        (memory 126)
+        (func (export "add") (result i32) i32.const 1 memory.grow))"#;
+    let suite = r#"(module
+        (import "target" "add" (func $add (result i32)))
+        (memory 1)
+        (func (export "test_target") (result i32)
+            call $add i32.const 126 i32.eq
+            i32.const 1 memory.grow i32.const -1 i32.eq i32.and)
+        (func (export "test_suite") (result i32)
+            i32.const 1 memory.grow i32.const 1 i32.eq
+            call $add i32.const -1 i32.eq i32.and))"#;
+    assert_eq!(
+        invoke(module, suite, ""),
+        "PASS test_target\nPASS test_suite"
+    );
+    assert!(invoke(module, &suite.replace("(memory 1)", "(memory 3)"), "").starts_with("Error:"));
+}

@@ -3427,6 +3427,24 @@ test("Studio link diagnostics keep missing bindings on one line", () => {
   }
 });
 
+test("the public program grant counts target and submitted suite bytes once per case", () => {
+  const assemble = text => compile(modules.compiler, { "memory.wat": text }, "memory.wat");
+  const target = assemble(`(module (memory 126 65536)
+    (func (export "grow") (result i32) i32.const 1 memory.grow))`);
+  const suite = pages => assemble(`(module
+    (import "target" "grow" (func $grow (result i32)))
+    (memory ${pages})
+    (func (export "test_first") (result i32)
+      call $grow i32.const 126 i32.eq
+      i32.const 1 memory.grow i32.const -1 i32.eq i32.and)
+    (func (export "test_second") (result i32)
+      i32.const 1 memory.grow i32.const 1 i32.eq
+      call $grow i32.const -1 i32.eq i32.and))`);
+  assert.equal(invoke(modules.runtime, target, suite(1)), "PASS test_first\nPASS test_second");
+  assert.match(invoke(modules.runtime, target, suite(3)), /^Error: .*memor/i);
+  assert.equal(invoke(modules.runtime, target, undefined, "grow"), "126");
+});
+
 test("external tests run against source or saved binaries on the current user's disk", async () => {
   const owner = "external";
   const checks = read("examples/agent/checks.watt", "utf8");
