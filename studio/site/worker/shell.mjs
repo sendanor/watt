@@ -455,6 +455,8 @@ export async function shell(env, owner, body, modules) {
             requireInput(op === "profile2" ? args.length > 10 : [6, 8, 9, 10].includes(args.length),
               "Invalid profile request.");
             const [, program, source, entry, count, format, root, destination, profile, sampling, ...literals] = args;
+            requireInput(sampling === undefined || sampling === "" || sampling === "--no-sampling",
+              "Invalid profile sampling option.");
             const path = destination ? pathOf(resolve(destination), true) : "";
             requireInput(!destination || path.endsWith(".json"), "Choose a JSON report.");
             const pb = profile ? pathOf(resolve(profile), true) : "";

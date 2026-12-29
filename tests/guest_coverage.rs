@@ -4832,6 +4832,64 @@ fn measurement_driver_source_lines() -> Result<()> {
         0,
         wasmtime::Ref::Func(Some(identity)),
     )?;
+    let begin = driver.get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "profile_begin")?;
+    let step =
+        driver.get_typed_func::<(u32, u32, u32, u32, u32), u32>(&mut store, "profile_step")?;
+    let plain = (1, 100, 1, 0, 0);
+    let counted = (2, 100, 1, 16384, 0);
+    assert_eq!(step.call(&mut store, plain)?, 0);
+    for invalid in [
+        (2, 1, 1, 1),
+        (1, 3, 1, 1),
+        (0, 4, 1, 0),
+        (1, 0, 1, 1),
+        (0, 1, 0, 0),
+        (0, 2, 101, 0),
+        (1, 1, 1, 4097),
+        (0, 1, 1, 1),
+        (1, 2, 1, 0),
+    ] {
+        assert_eq!(begin.call(&mut store, invalid)?, 0);
+        assert_eq!(step.call(&mut store, plain)?, 0);
+    }
+    // A sampler may be available but disabled. A short enabled run can
+    // also return no stacks without losing its distinct third pass.
+    for capability in [0, 1, 2] {
+        assert_eq!(begin.call(&mut store, (0, capability, 100, 0))?, 1);
+        assert_eq!(step.call(&mut store, plain)?, 2);
+        assert_eq!(step.call(&mut store, counted)?, 5);
+        assert_eq!(step.call(&mut store, (5, 100, 1, 16384, 0))?, 0);
+    }
+    for (capability, pass, stacks) in [(1, 3, 4096), (2, 4, 0)] {
+        assert_eq!(begin.call(&mut store, (1, capability, 100, 4096))?, 1);
+        assert_eq!(step.call(&mut store, plain)?, 2);
+        assert_eq!(step.call(&mut store, counted)?, pass);
+        assert_eq!(step.call(&mut store, (pass, 100, 1, 16384, stacks))?, 5);
+        assert_eq!(step.call(&mut store, counted)?, 0);
+    }
+    // A wrong pass, truncated row set, tuple mismatch, changed site set
+    // or over-budget stack count consumes the ticket even on rejection.
+    for (completed, invalid) in [
+        (0, counted),
+        (0, (1, 100, 1, 1, 0)),
+        (0, (1, 99, 1, 0, 0)),
+        (1, plain),
+        (1, (2, 100, 0, 0, 0)),
+        (1, (2, 100, 1, 16385, 0)),
+        (1, (2, 100, 1, 16384, 1)),
+        (2, (4, 100, 1, 16384, 0)),
+        (2, (3, 100, 0, 16384, 0)),
+        (2, (3, 100, 1, 16383, 0)),
+        (2, (3, 100, 1, 16384, 2)),
+    ] {
+        assert_eq!(begin.call(&mut store, (1, 1, 100, 1))?, 1);
+        let passes = [plain, counted, (3, 100, 1, 16384, 1)];
+        for &pass in &passes[..completed] {
+            assert_eq!(step.call(&mut store, pass)?, pass.0 + 1);
+        }
+        assert_eq!(step.call(&mut store, invalid)?, 0);
+        assert_eq!(step.call(&mut store, passes[completed])?, 0);
+    }
     let allowed = driver.get_typed_func::<(u32, u32, u32), u32>(&mut store, "allowed")?;
     for (dims, expected) in [
         ((1, 1, 1), 1),

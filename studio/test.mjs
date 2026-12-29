@@ -1,3 +1,5 @@
+import { checkGrowth } from "../tests/profile-growth.mjs";
+import { shell as runShell } from "./site/worker/shell.mjs";
 import { collectCounters, encodeProfile } from "./site/worker/pprof.mjs";
 import { createHash } from "node:crypto";
 import { benchmark } from "./site/worker/benchmark.mjs";
@@ -1898,7 +1900,13 @@ test("the bundled WATT driver counts a private copy and only successful growth",
       (func (export "instrument") (param i32) (result i32)
         (memory.copy (i32.const 2097152) (i32.const 0) (local.get 0))
         (i32.store8 (i32.const ${2097152 + grow - 1}) (i32.const 0))
-        (local.get 0)))`
+        (local.get 0))
+      (func (export "profile_begin") (param i32 i32 i32 i32) (result i32) (i32.const 1))
+      (func (export "profile_step") (param $pass i32) (param $iterations i32)
+        (param $matched i32) (param $sites i32) (param $stacks i32) (result i32)
+        (if (i32.eq (local.get $pass) (i32.const 1)) (then (return (i32.const 2))))
+        (if (local.get $matched) (then unreachable))
+        (i32.const 0)))`
   }, "fake.watt")) };
   assert.throws(() => collectCounters(fake, code, "main", 2), /results differ/);
   const driver = new WebAssembly.Instance(modules.measure).exports;
@@ -1922,6 +1930,111 @@ test("the bundled WATT driver counts a private copy and only successful growth",
   assert.equal(vm["__wattxx_hits_" + offsets[0]].value, 2n);
   assert.equal(vm["__wattxx_pages_" + offsets[0]].value, 1n);
   assert.throws(() => driver.instrument(1048577), WebAssembly.RuntimeError);
+});
+
+test("typed profile passes start fresh and publish counters and stacks together", async () => {
+  const owner = "profile-growth-bits";
+  const source = read("tests/profile-growth.wat.txt", "utf8");
+  await post({ action: "install", entries: [["grow.wat", source]], revision: 0 }, owner);
+  const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+  const built = await cmd("build grow.wat grow.wasm", 1);
+  assert.equal(built.revision, 2, built.error);
+  const original = Buffer.from(built.download.wasm, "base64");
+  const args = "profile grow.wasm --invoke grow --iterations 2 --json --report grow.json --pprof grow.pb";
+  for (const [enabled, revision] of [[false, 2], [true, 3]]) {
+    const run = await cmd(args + " --arg 1 --arg 41" + (enabled ? "" : " --no-sampling"), revision);
+    assert.equal(run.revision, revision + 1, run.error);
+    const { artifacts } = await snapshot(env.DB, owner);
+    assert.equal(artifacts["grow.wasm"], built.download.wasm);
+    assert.equal(artifacts["grow.pb"], run.download.wasm);
+    assert.equal(Buffer.from(artifacts["grow.json"], "base64").toString(), run.output);
+    checkGrowth(Buffer.from(run.download.wasm, "base64"), JSON.parse(run.output), original, enabled);
+  }
+  const before = storedDisk(owner);
+  assert.ok((await cmd(args + " --arg 1", 4)).error);
+  assert.deepEqual(storedDisk(owner), before);
+  assert.equal((await snapshot(env.DB, owner)).revision, 4);
+});
+
+test("a malformed profile sampling override cannot silently disable sampling", async () => {
+  const owner = "profile-bad-sampler";
+  const entry = '(module (func (export "main") (result i32) i32.const 42))';
+  await post({ action: "install", entries: [["demo.wat", entry]], revision: 0 }, owner);
+  const source = String.raw`(module
+    (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 0) "\40\00\00\00\47\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00")
+    (data (i32.const 20) "\47\00\00\00\47\00\00\00\70\00\00\00\80\00\00\00\90")
+    (data (i32.const 64) "profile") (data (i32.const 80) "demo.wat")
+    (data (i32.const 96) "main\001")
+    (data (i32.const 112) "result.json") (data (i32.const 128) "result.pb")
+    (data (i32.const 144) "--no-samplin")
+    (func (export "_start") i32.const 3 i32.const 10 i32.const 0 call $launch drop))`;
+  const watt = new WebAssembly.Module(compile(modules.compiler, { "bad.wat": source }, "bad.wat"));
+  const before = storedDisk(owner);
+  await assert.rejects(runShell(env, owner, { raw: "profile demo.wat", revision: 1 }, { ...modules, watt }),
+    /Invalid profile sampling option/);
+  assert.deepEqual(storedDisk(owner), before);
+  assert.equal((await snapshot(env.DB, owner)).revision, 1);
+});
+
+test("Studio profile publication requires the expected driver transitions", t => {
+  let ticks = 0;
+  t.mock.method(performance, "now", () => ++ticks);
+  const code = compile(modules.compiler, {
+    "program.wat": '(module (func (export "main") (result i32) i32.const 42))',
+  }, "program.wat");
+  const driver = (begin, plain, counted, sampled) => new WebAssembly.Module(compile(modules.compiler, {
+    "driver.wat": `(module (memory (export "memory") 62)
+      (global $state (mut i32) (i32.const 0))
+      (func $copy (param $size i32) (result i32)
+        (memory.copy (i32.const 2097152) (i32.const 0) (local.get $size))
+        (local.get $size))
+      (export "instrument" (func $copy))
+      (export "trace" (func $copy))
+      (func (export "attribute") (param i32 i32 i32) (result i32) (i32.const 0))
+      (func (export "profile_begin") (param $requested i32) (param $capabilities i32)
+        (param $iterations i32) (param $ticks i32) (result i32)
+        (if (global.get $state) (then unreachable))
+        (if (i32.ne (local.get $capabilities) (i32.const 2)) (then unreachable))
+        (if (i32.ne (local.get $iterations) (i32.const 1)) (then unreachable))
+        (if (i32.ne (local.get $ticks) (i32.mul (local.get $requested) (i32.const 4096))) (then unreachable))
+        (global.set $state (i32.const ${begin}))
+        (global.get $state))
+      (func (export "profile_step") (param $pass i32) (param $iterations i32)
+        (param $matched i32) (param $sites i32) (param $stacks i32) (result i32)
+        (if (i32.ne (local.get $iterations) (i32.const 1)) (then unreachable))
+        (if (i32.ne (local.get $matched) (i32.const 1)) (then unreachable))
+        (if (local.get $sites) (then unreachable))
+        (if (local.get $stacks) (then unreachable))
+        (if (i32.ne (local.get $pass) (global.get $state)) (then unreachable))
+        (global.set $state
+          (if (result i32) (i32.eq (local.get $pass) (i32.const 1))
+            (then (i32.const ${plain}))
+            (else
+              (if (result i32) (i32.eq (local.get $pass) (i32.const 2))
+                (then (i32.const ${counted}))
+                (else (i32.const ${sampled}))))))
+        (global.get $state)))`,
+  }, "driver.wat"));
+  const run = (requested, begin, plain, counted, sampled = 5) =>
+    collectCounters({ ...modules, measure: driver(begin, plain, counted, sampled) }, code, "main", 1, requested);
+
+  assert.throws(() => run(false, 0, 2, 5), /driver rejected the request/);
+  assert.equal(ticks, 0);
+  assert.throws(() => run(false, 1, 5, 5), /driver rejected the pass sequence/);
+  assert.equal(ticks, 2);
+  assert.throws(() => run(false, 1, 2, 0), /driver rejected the pass sequence/);
+  assert.equal(ticks, 6);
+  assert.throws(() => run(true, 1, 2, 3), /driver rejected the pass sequence/);
+  assert.equal(ticks, 10);
+  assert.throws(() => run(true, 1, 2, 4, 0), /driver rejected the pass sequence/);
+  assert.equal(ticks, 16);
+  assert.deepEqual(run(false, 1, 2, 5).results, [42]);
+  const sampled = run(true, 1, 2, 4);
+  assert.deepEqual(sampled.results, [42]);
+  assert.equal(sampled.cpu.enabled, true);
+  assert.equal(sampled.cpu.samples, 0);
 });
 
 test("saved profiles check known branch hints before calling the export", async () => {

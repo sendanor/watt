@@ -52,6 +52,19 @@ function sameValues(a, b) {
     same(a.args, b.args) && a.results.every((row, i) => same(row, b.results[i]));
 }
 
+// The driver uses i32 status codes. Studio can only run cooperative
+// sampling; a Wasmtime epoch pass is never available to this host.
+const cooperativeCapability = 2;
+const plainPass = 1;
+const countedPass = 2;
+const cooperativePass = 4;
+const ready = 5;
+const sampleLimit = 4096;
+
+function requirePass(next, expected) {
+  if (next !== expected) throw Error("Profile driver rejected the pass sequence.");
+}
+
 // Instantiate only the bundled driver and interpreter in the Worker.
 // The interpreter validates and executes both binaries without capabilities.
 export function collectCounters(modules, binary, name, iterations, requested = false, literals = []) {
@@ -79,7 +92,7 @@ export function collectCounters(modules, binary, name, iterations, requested = f
     if (!length) {
       // Wasmi has validated the original module and prepared its export.
       // Check known metadata before the first call, outside the timer.
-      if (prefix === 0) {
+      if (meter === undefined) {
         meter = new WebAssembly.Instance(modules.measure).exports;
         const bytes = new Uint8Array(meter.memory.buffer);
         bytes.set(binary);
@@ -91,6 +104,10 @@ export function collectCounters(modules, binary, name, iterations, requested = f
           if (offset) throw Error(`Invalid metadata.code.branch_hint payload at byte ${offset}.`);
           throw error;
         }
+        // Keep the pass state in this one driver instance. No request or
+        // result data enters its linear memory to advance the protocol.
+        const first = meter.profile_begin(Number(requested), cooperativeCapability, iterations, requested ? sampleLimit : 0);
+        if (first !== plainPass) throw Error("Profile driver rejected the request.");
       }
       const before = performance.now();
       let next = before + 0.2;
@@ -102,7 +119,7 @@ export function collectCounters(modules, binary, name, iterations, requested = f
           const now = performance.now();
           const events = new Int32Array(vm.memory.buffer, vm.trace_events(), vm.trace_length());
           for (let i = 0; i < events.length; ++i) {
-            const due = i === events.length - 1 && now >= next && stacks.length < 4096;
+            const due = i === events.length - 1 && now >= next && stacks.length < sampleLimit;
             const depth = sampler.capture(events[i], Number(due));
             if (depth) {
               stacks.push(Array.from(new Uint32Array(sampler.memory.buffer, 0, depth)));
@@ -120,11 +137,16 @@ export function collectCounters(modules, binary, name, iterations, requested = f
     return { values: profileValues(result, iterations, literals.length), counters: result.counters, elapsed };
   }
   const { values, elapsed: plain_ns } = run(binary, 0);
+  requirePass(meter.profile_step(plainPass, values.results.length, 1, 0, 0), countedPass);
   const view = new DataView(meter.memory.buffer);
   const word = at => view.getUint32(at, true);
   const measured = run(instrumented, word(4001204));
-  if (!sameValues(values, measured.values)) throw Error("Instrumented results differ.");
-  const sites = Array.from({ length: word(4001200) }, (_, i) => {
+  const matched = sameValues(values, measured.values);
+  const siteCount = word(4001200);
+  const next = meter.profile_step(countedPass, measured.values.results.length, Number(matched), siteCount, 0);
+  if (!matched) throw Error("Instrumented results differ.");
+  requirePass(next, requested ? cooperativePass : ready);
+  const sites = Array.from({ length: siteCount }, (_, i) => {
     const at = 1048576 + 16 * i;
     const offset = word(at + 4);
     return { function: word(at), name: `wasm-function[${word(at)}]`, exclusive: 0, inclusive: 0,
@@ -137,16 +159,21 @@ export function collectCounters(modules, binary, name, iterations, requested = f
     unattributed: 0, sample_limit_reached: false };
   const timing = { plain_ns, instrumented_ns, instrumented_ratio, sampled_ns: null, sampled_ratio: null };
   const report = { ...values, sites, instrumented, timing, cpu };
-  if (!requested) return report;
+  if (next === ready) return report;
+  // Trace rewriting shares the instrumenter's output offsets. A separate
+  // instance keeps the counted binary and its metadata intact.
   const sampler = new WebAssembly.Instance(modules.measure).exports;
   const memory = new Uint8Array(sampler.memory.buffer);
   memory.set(binary);
   const length = sampler.trace(binary.length);
   const sampled = run(memory.subarray(2097152, 2097152 + length), 2, sampler);
-  if (!sameValues(values, sampled.values)) throw Error("Sampled results differ.");
+  const sampledMatch = sameValues(values, sampled.values);
+  const completed = meter.profile_step(cooperativePass, sampled.values.results.length, Number(sampledMatch), sites.length, stacks.length);
+  if (!sampledMatch) throw Error("Sampled results differ.");
+  requirePass(completed, ready);
   cpu.enabled = true;
   cpu.samples = stacks.length;
-  cpu.sample_limit_reached = stacks.length === 4096;
+  cpu.sample_limit_reached = stacks.length === sampleLimit;
   timing.sampled_ns = sampled.elapsed;
   timing.sampled_ratio = plain_ns && sampled.elapsed ? sampled.elapsed / plain_ns : null;
   const words = new Uint32Array(memory.buffer);

@@ -197,6 +197,10 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
     else {
         bail!("invalid profile request")
     };
+    ensure!(
+        matches!(sampling.as_str(), "" | "--no-sampling"),
+        Rejection("invalid profile sampling option".into())
+    );
     let local = |s: &str| resolve(&mount.disk, &mount.cwd, s);
     let destination =
         |name: &str, suffixes: &[&str], description: &str| -> Result<Option<String>> {

@@ -3495,20 +3495,26 @@ fn profile_counts_on_the_virtual_disk() {
         shell(&p, &line.split_whitespace().collect::<Vec<_>>(), 2);
     }
     shell(&p, &["profile", "count.watt", "--invoke", "absent"], 2);
+    // Legacy headers default to counters only. All three invocations
+    // get a fresh target and start with the same memory size.
     command(
         &p,
         "oldprofile",
         r#"(module
         (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
-        (data (i32.const 0) "\40\00\00\00\47\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00\47")
+        (data (i32.const 0) "\40\00\00\00\47\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00")
+        (data (i32.const 20) "\47\00\00\00\47\00\00\00\47\00\00\00\47")
         (data (i32.const 64) "profile") (data (i32.const 80) "count.wasm")
         (data (i32.const 96) "main\001")
-        (func (export "_start") i32.const 3 i32.const 6 i32.const 0 call $launch drop))"#,
+        (func (export "_start")
+          i32.const 3 i32.const 6 i32.const 0 call $launch drop
+          i32.const 3 i32.const 8 i32.const 0 call $launch drop
+          i32.const 3 i32.const 9 i32.const 0 call $launch drop))"#,
     );
-    assert!(p
-        .cli(&["run", "--shell", "--disk", "dev", "oldprofile.wasm"], 0)
-        .contains("instructions=2"));
+    let old = p.cli(&["run", "--shell", "--disk", "dev", "oldprofile.wasm"], 0);
+    assert_eq!(old.matches("instructions=2").count(), 3, "{old}");
+    assert_eq!(old.matches("results=[1]").count(), 3, "{old}");
     command(
         &p,
         "shortprofile",
@@ -7179,7 +7185,25 @@ fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
         (data (i32.const 96) "main\001\00")
         (func (export "_start") i32.const 3 i32.const 10 i32.const 0 call $launch drop))"#,
     );
+    command(
+        &p,
+        "bad-sampler",
+        r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\40\00\00\00\47\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00")
+        (data (i32.const 20) "\47\00\00\00\47\00\00\00\70\00\00\00\80\00\00\00\90")
+        (data (i32.const 64) "profile") (data (i32.const 80) "values.wasm")
+        (data (i32.const 96) "main\001")
+        (data (i32.const 112) "result.json") (data (i32.const 128) "result.pb")
+        (data (i32.const 144) "--no-samplin")
+        (func (export "_start") i32.const 3 i32.const 10 i32.const 0 call $launch drop))"#,
+    );
     let before = p.read("dev");
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "bad-sampler.wasm"], 2);
+    assert!(error.contains("invalid profile sampling option"), "{error}");
+    assert!(!error.contains("command trapped"), "{error}");
+    assert_eq!(p.read("dev"), before);
     let error = p.cli(&["run", "--shell", "--disk", "dev", "empty-args.wasm"], 2);
     assert!(error.contains("invalid profile2 request"), "{error}");
     for (name, value, reason) in [

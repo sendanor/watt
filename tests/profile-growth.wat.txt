@@ -1,0 +1,8 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  (memory 1 2)
+  ;; First add the previous size, then add -1 on failed growth.
+  (func $grow (export "grow") (param $pages i32) (param $value i32) (result i64)
+    (i64.extend_i32_s (i32.add (memory.grow (local.get $pages)) (local.get $value)))))
