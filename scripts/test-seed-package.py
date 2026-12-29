@@ -34,6 +34,24 @@ checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
 class ManifestTests(unittest.TestCase):
+    def test_explicit_cargo_targets_match_the_reviewed_feature_and_path(self):
+        operator = {"name": "native-operator-profile", "path": "tests/native_operator_profile.rs",
+                    "required-features": ["native-operator-profiles"]}
+        threads = {"name": "native-thread-pair", "path": "tests/native-thread-pair/verify.rs",
+                   "required-features": ["native-threads"]}
+        features = {"native-threads": [], "native-operator-profiles": [], "test-jit-cache": []}
+        seed.check_test_targets({"features": features, "test": [threads, operator]})
+        seed.check_test_targets({"features": {"native-operator-profiles": []}, "test": [operator]})
+        for targets in ([operator], [threads, threads], [operator, threads, operator | {"name": "extra"}],
+                        [threads, operator | {"path": threads["path"]}],
+                        [operator, threads | {"name": "different"}],
+                        [threads, operator | {"harness": False}],
+                        [threads, operator | {"required-features": []}],
+                        [threads, operator | {"required-features": ["native-threads"]}],
+                        [operator, threads | {"required-features": ["native-threads", "test-jit-cache"]}]):
+            with self.assertRaisesRegex(ValueError, "Cargo test target"):
+                seed.check_test_targets({"features": features, "test": targets})
+
     def test_optional_profiles_run_in_separate_frozen_invocations(self):
         base = ["cargo", "--config", "scripts/vendor.toml"]
         ordinary = {"build": [*base, "build", "--frozen"],
@@ -48,6 +66,27 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(seed.frozen_commands(["native-threads"]), {**ordinary, "threads": threads})
         self.assertEqual(seed.frozen_commands(["test-jit-cache", "native-threads", "native-operator-profiles"]),
                          {**ordinary, "operator": operator, "threads": threads})
+
+    def test_operator_requires_the_exact_platform_results(self):
+        source = (here.parent / "tests/native_operator_profile.rs").read_bytes()
+        tests = re.findall(rb'^(?:#\[cfg\((.+)\)\]\r?\n)?#\[test\]\r?\nfn (\w+)\(', source, re.MULTILINE)
+        for platform, condition, count in (("linux", b'target_os = "linux"', 11),
+                                           ("darwin", b'not(target_os = "linux")', 10)):
+            names = [name for guard, name in tests if not guard or guard == condition]
+            self.assertEqual(len(names), count)
+            rows = [b"test " + name + b" ... ok\n" for name in reversed(names)]
+            summary = (f"test result: ok. {count} passed; 0 failed; 0 ignored; "
+                       "0 measured; 0 filtered out; finished in 0.02s\n").encode()
+            result = b"".join(rows) + summary
+            with patch.object(sys, "platform", platform):
+                seed.check_operator_tests(result)
+                for bad in (b"", summary, result + summary, result.replace(rows[0], b""),
+                            result.replace(rows[0], rows[1]), result.replace(rows[0], b"test other ... ok\n"),
+                            result.replace(b" ... ok", b" ... FAILED", 1),
+                            result.replace(b"0 filtered", b"1 filtered"),
+                            result.replace(b"0 ignored", b"1 ignored")):
+                    with self.assertRaisesRegex(ValueError, "missing native operator profile tests"):
+                        seed.check_operator_tests(bad)
 
     def test_thread_pair_requires_unfiltered_linux_results(self):
         source = (here.parent / "tests/native-thread-pair/verify.rs").read_bytes()

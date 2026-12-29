@@ -30,6 +30,28 @@ CHECKOUT_FILES = {"PLAN.md", "BACKLOG.md", "CHANGELOG.md", "CONTRIBUTING.md"}
 CHECKOUT_DIRS = {"studio", ".github"}
 MANIFEST = "SEED-MANIFEST.json"
 SCOPE = "OFFLINE-SCOPE.md"
+OPTIONAL_SUITES = (
+    ("operator", "native-operator-profiles", "native-operator-profile", "tests/native_operator_profile.rs"),
+    ("threads", "native-threads", "native-thread-pair", "tests/native-thread-pair/verify.rs"),
+)
+OPERATOR_TESTS = {
+    b"operator_runs_allowed_sets_without_widening_ordinary_authority_or_caches",
+    b"operator_refuses_bad_requests_invalid_modules_and_other_proposals",
+    b"operator_exceptions_runs_pure_source_and_saved_bytes_without_widening_authority",
+    b"operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_grants",
+    b"operator_memory64_runs_exact_saved_bytes_and_preserves_ordinary_authority",
+    b"operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_execution",
+    b"operator_exceptions_keep_original_source_sites_before_dispatch",
+    b"operator_exceptions_keep_throw_trap_and_caller_frames_on_pure_and_wasi_paths",
+    b"gc_is_not_selectable_or_inherited_by_other_operator_profiles",
+}
+LINUX_OPERATOR_TESTS = {
+    b"operator_memory64_profile_reports_exact_mixed_growth_and_numeric_results",
+    b"operator_memory64_profile_refuses_ungranted_routes_and_withholds_reports_on_traps",
+}
+OTHER_OPERATOR_TESTS = {
+    b"operator_memory64_measurement_fails_closed_without_a_safe_file_input_adapter",
+}
 THREAD_TESTS = {
     b"explicit_fixed_shared_pair_preserves_default_denial_and_checks_real_atomic_operations",
     b"after_actual_wake_deadline_or_cancellation_reaps_the_pair_without_publishing",
@@ -157,6 +179,17 @@ def literal_includes(sources):
     return checked
 
 
+def check_test_targets(manifest):
+    # Cargo can skip an explicit test when its feature is disabled. Each
+    # declaration must correspond to a separate frozen command below.
+    expected = [{"name": suite, "path": path, "required-features": [feature]}
+                for _, feature, suite, path in OPTIONAL_SUITES
+                if feature in manifest.get("features", {})]
+    tests = manifest.get("test", [])
+    require(len(tests) == len(expected) and all(t in tests for t in expected),
+            "unexpected or missing Cargo test target or required features")
+
+
 def collect(repo, rev):
     all_files = tracked(repo, rev)
     selected, info = {}, {}
@@ -169,6 +202,7 @@ def collect(repo, rev):
         selected[name] = content
         info[name] = {"sha256": sha(content), "git_blob": oid, "mode": int(mode[-3:], 8)}
     manifest, pins, registry = check_pins(selected["Cargo.toml"], selected["Cargo.lock"])
+    check_test_targets(manifest)
     for kind in ("bin", "test"):
         for target in manifest.get(kind, []):
             require(target.get("path") in selected, f"unbundled Cargo {kind}: {target}")
@@ -314,24 +348,29 @@ def frozen_commands(features):
     base = ["cargo", "--config", "scripts/vendor.toml"]
     commands = {"build": [*base, "build", "--frozen"],
                 "ordinary": [*base, "test", "--frozen"]}
-    for name, feature, suite in (
-        ("operator", "native-operator-profiles", "native-operator-profile"),
-        ("threads", "native-threads", "native-thread-pair"),
-    ):
+    for name, feature, suite, _ in OPTIONAL_SUITES:
         if feature in features:
             commands[name] = [*base, "test", "--frozen", "--features", feature, "--test", suite]
     return commands
 
 
-def check_thread_tests(log):
-    # Cargo can return success for an empty Linux-only target. Match each
-    # process control exactly once regardless of the order it completed in.
-    expected = {b"test " + name + b" ... ok" for name in THREAD_TESTS}
+def check_test_results(log, names, error):
+    # Match each process control exactly once regardless of completion order.
+    expected = {b"test " + name + b" ... ok" for name in names}
     summary = (f"test result: ok. {len(expected)} passed; 0 failed; 0 ignored; "
                "0 measured; 0 filtered out;").encode()
     results = [line for line in log.splitlines() if line.startswith(b"test ")]
     require(len(results) == len(expected) + 1 and results[-1].startswith(summary)
-            and set(results[:-1]) == expected, "missing native thread process tests")
+            and set(results[:-1]) == expected, error)
+
+
+def check_operator_tests(log):
+    platform = LINUX_OPERATOR_TESTS if sys.platform == "linux" else OTHER_OPERATOR_TESTS
+    check_test_results(log, OPERATOR_TESTS | platform, "missing native operator profile tests")
+
+
+def check_thread_tests(log):
+    check_test_results(log, THREAD_TESTS, "missing native thread process tests")
 
 
 def package(repo, revision, selected, info, pins, registry, features, links, includes):
@@ -394,7 +433,9 @@ def package(repo, revision, selected, info, pins, registry, features, links, inc
             with (work / f"{name}.log").open("xb") as log:
                 subprocess.run(command, cwd=extracted, env=env, stdout=log,
                                stderr=subprocess.STDOUT, check=True)
-            if name == "threads":
+            if name == "operator":
+                check_operator_tests((work / "operator.log").read_bytes())
+            elif name == "threads":
                 check_thread_tests((work / "threads.log").read_bytes())
         require(git(repo, "rev-parse", "HEAD").decode().strip() == revision
                 and not git(repo, "status", "--porcelain", "--untracked-files=no"),
