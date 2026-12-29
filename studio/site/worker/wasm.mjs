@@ -194,7 +194,7 @@ export function evaluate(modules, operation, source) {
     return JSON.stringify({ kind: "diagnostic", message: e.message.slice(0, 600) });
   }
 }
-
+// TODO WATT-075 Review the proposed execution boundary and test provenance before enabling any new host.
 export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure, origin) {
   const vm = runtimeExports(runtime);
   // The trusted shell already parsed the arguments. WASI words cannot
