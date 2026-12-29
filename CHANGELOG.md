@@ -2,7 +2,7 @@
 
 ## 29 December 2026 · Local verification
 
-- [x] **WATT-057 · Fixed-width SIMD in standard WAT** (Integrated) · `afc29ac` · [Source](src/compiler.rs#L37) · **DoD** Accept all stable vector opcodes, flat and folded, including v128 signatures, globals, locals, blocks, constants, lanes, shuffles and memory arguments. Reject invalid types, lane bounds, alignment, unknown subopcodes and relaxed operations. Check typed source, lint, emit, linking, execution, test suites, effects and profiling against the [SIMD acceptance procedure](docs/wasm-features.md). Replay all 36 probes and all 59,092 CSV cases with the candidate. Keep scalar artifacts reproducible. Allow the trusted Studio library catalog up to the existing 4 MiB reader limit. Verify pinned and bundled search, export, installation and rollback with other limits unchanged. Charge trusted input once only for a complete in-place comparison of the catalog plus one LF. Require a successful isolated interpreter result and reject mismatches, false completion and writes outside the exact installation grant.
+- [x] **WATT-057 · Fixed-width SIMD in standard WAT** (Integrated) · `afc29ac` · [Source](src/compiler.rs#L42) · **DoD** Accept all stable vector opcodes, flat and folded, including v128 signatures, globals, locals, blocks, constants, lanes, shuffles and memory arguments. Reject invalid types, lane bounds, alignment, unknown subopcodes and relaxed operations. Check typed source, lint, emit, linking, execution, test suites, effects and profiling against the [SIMD acceptance procedure](docs/wasm-features.md). Replay all 36 probes and all 59,092 CSV cases with the candidate. Keep scalar artifacts reproducible. Allow the trusted Studio library catalog up to the existing 4 MiB reader limit. Verify pinned and bundled search, export, installation and rollback with other limits unchanged. Charge trusted input once only for a complete in-place comparison of the catalog plus one LF. Require a successful isolated interpreter result and reject mismatches, false completion and writes outside the exact installation grant.
 
 Independent QA verified the local tree `8929b449` before integration. The
 [opcode check](scripts/check-simd.mjs) covered all 236 fixed-width operations
@@ -17,6 +17,37 @@ after a failed build and isolated the second workspace.
 programs reached all 11,485 executable lines. See the [verification procedure](docs/wasm-features.md#simd-acceptance-procedure)
 for the commands, profiles and fixture hashes. This record covers local
 integration only. Deployment requires separate approval.
+
+Independent QA accepted these three items on local `develop` at `e313383`.
+
+- [x] **WATT-060 · Reference types and tables** (Integrated) · `87407e5` · [Source](src/compiler.rs#L1417) · **DoD** Allow the pinned engine's reference representation without enabling guest GC or typed calls. Prove external object identity. Cover funcref, externref, ref.null, ref.func, typed select, multiple tables and get, set, grow and fill. Reject type mismatches and invalid indices. Check null calls, bounds, grants, table effects and existing bulk table operations without creating host capabilities.
+- [x] **WATT-062 · Extended constant expressions** (Integrated) · `1a59799` · [Source](src/compiler.rs#L1424) · **DoD** Evaluate allowed integer expressions in global initializers and segment offsets with valid imported constants. Reject mutable reads, disallowed operators and wrong result types. Verify wrapping arithmetic, bounds traps and unchanged scalar initializers.
+- [x] **WATT-072 · Standard WAT conformance** (Integrated) · `e313383` · [Source](scripts/compat.sh#L2) · **DoD** Maintain a [feature matrix](docs/wasm-features.md) separating standard gaps, proposals and host policy across C0, C1/C3, validation, tools, execution and Studio. Preserve shared-profile regression checks. Independently validate a scalar module, standard SIMD and an invalid lane with WABT and an independent engine. Require acceptance and execution on the intended compilers and hosts. Demonstrate that disabling standard SIMD breaks the positive control. Record exact versions, commands, diagnostics and independent QA.
+
+The [reference check](scripts/check-references.mjs) covered external object
+identity, null and bounds traps and 25 rejections. Independent QA also
+compared aliased and distinct tables. The [Studio test](studio/test.mjs#L6016)
+verified rollback. The 101st table import in the regression at `1d65ddd`
+points to the original descriptor. Typed calls and Wasm GC stayed disabled.
+The [constant expression check](scripts/check-extended-const.mjs) exercised
+imported i32 and i64 constants, wrapping arithmetic, both segment kinds,
+bounds traps, unchanged scalar bytes and 16 rejected inputs.
+
+The [dated matrix](docs/wat-conformance.md) records the 36 original inputs
+at `87407e5`. At `0ea9001`, `scripts/compat.sh` used WABT 1.0.41, V8 and
+Wasmtime with C0, C1 and C3. The scalar and vector controls returned 42.
+Lane 4 failed and `--disable-simd` rejected the valid vector module.
+The full comparison retained 236 positive and 20 negative SIMD cases.
+Independent checks confirmed the three invalid lane locations at original
+bytes 73, 180 and 133. The C2, C3 and independent WASI rebuilds agreed.
+
+At `e984570`, `scripts/coverage.sh` passed 518 tests and exited 1 with
+five uncovered Rust lines. Independent QA verified a separate supplement
+at `3384572`. It retained all counters from the identical instrumented CLI,
+ran one additional CLI test and replaced the unit results with a complete
+52-test run including the original 50. Across 521 distinct tests, all
+16,185 Rust lines, 1,524 functions and 11,675 executable WATT lines were
+covered. This records the supplement separately from the original failure.
 
 ## 27 December 2026 · Local verification
 

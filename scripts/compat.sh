@@ -1,5 +1,5 @@
 #!/bin/sh
-# TODO WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
+# WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
 set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
@@ -7,40 +7,62 @@ mkdir -p target
 . ./scripts/scratch.sh
 watt_testdir target/compat.XXXXXXXX
 work=$watt_tmp
+# Timing is optional; the uninstrumented path launches the original commands.
+# Require a new evidence file so runs cannot overwrite or mingle observations.
+if [ -n "${WATT_COMPAT_TIMING_FILE:-}" ]; then
+    compat_python=$(command -v python3)
+    "$compat_python" scripts/compat-time.py --init "$WATT_COMPAT_TIMING_FILE"
+fi
+timed() {
+    phase=$1
+    shift
+    if [ -n "${WATT_COMPAT_TIMING_FILE:-}" ]; then
+        "$compat_python" scripts/compat-time.py "$WATT_COMPAT_TIMING_FILE" "$phase" "$@"
+    else
+        "$@"
+    fi
+}
 cp examples/compat/* examples/types/* bootstrap/compiler.watt "$work/"
-WATT="$watt" node tests/duplicates-qa.cjs
-WATT="$watt" node tests/review-qa.cjs
-node scripts/scalars.cjs > "$work/scalars.wat"
-echo "Reference assembler: WABT $(wat2wasm --version)"
+if [ "${WATT_COMPAT_REUSE:-}" = 1 ]; then
+    WATT="$watt" timed node node scripts/compat-bootstrap.mjs --pin "$work"
+fi
+WATT="$watt" timed node node tests/duplicates-qa.cjs
+WATT="$watt" timed node node tests/review-qa.cjs
+timed node node scripts/scalars.cjs > "$work/scalars.wat"
+echo "Reference assembler: WABT $(timed wabt wat2wasm --version)"
 guest() {
     module=$1
     shift
-    PATH=/nonexistent "$watt" run --wasi --root "$work" "$work/$module.wasm" -- "$@"
+    PATH=/nonexistent timed guest "$watt" run --wasi --root "$work" "$work/$module.wasm" -- "$@"
 }
-"$watt" build "$work/compiler.watt" -o "$work/c1.wasm"
+timed native "$watt" build "$work/compiler.watt" -o "$work/c1.wasm"
 guest c1 build compiler.watt -o c2.wasm
 guest c2 build compiler.watt -o c3.wasm
 cmp "$work/c2.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-simd.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-tail-calls.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-extended-const.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-references.mjs "$work/c1.wasm" "$work/c3.wasm"
-node scripts/check-library-bindings.mjs "$work/c3.wasm"
-WATT="$watt" node scripts/check-field-memargs.mjs "$work/c3.wasm"
-node tests/field-offset-qa.mjs "$work/c3.wasm"
-node tests/external-layout-qa.mjs "$work/c3.wasm"
+if [ -f "$work/bootstrap-inputs.json" ]; then
+    WATT="$watt" timed node node scripts/compat-bootstrap.mjs --seal "$work"
+fi
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-simd.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-tail-calls.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-extended-const.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-references.mjs "$work/c1.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-multi-memory.mjs --candidate "$work/c1.wasm" "$work/c3.wasm"
+timed node node scripts/check-library-bindings.mjs "$work/c3.wasm"
+WATT="$watt" timed node node scripts/check-field-memargs.mjs "$work/c3.wasm"
+timed node node tests/field-offset-qa.mjs "$work/c3.wasm"
+timed node node tests/external-layout-qa.mjs "$work/c3.wasm"
 for src in "$work"/*.wat "$work"/*.watt; do
     file=${src##*/}
     name=${file%.*}
     if [ "$name" = compiler ]; then continue; fi
     case "$file" in
-        *.wat) wat2wasm "$src" -o "$work/ref-$name.wasm" ;;
+        *.wat) timed wabt wat2wasm "$src" -o "$work/ref-$name.wasm" ;;
     esac
-    "$watt" build "$src" -o "$work/c0-$name.wasm"
+    timed native "$watt" build "$src" -o "$work/c0-$name.wasm"
     guest c3 build "$file" -o "c3-$name.wasm"
 done
 for name in aliases bindings linked-pair report type-only branches identity records generics immutable interfaces points link; do
-    "$watt" test --emit-wasm "$work/$name.watt" -o "$work/c0-$name-tests.wasm" --report "$work/c0-$name.json"
+    timed native "$watt" test --emit-wasm "$work/$name.watt" -o "$work/c0-$name-tests.wasm" --report "$work/c0-$name.json"
     guest c3 test --emit-wasm "$name.watt" -o "c3-$name-tests.wasm" --report "c3-$name.json"
     guest c3 test --emit-wasm "$name.watt" -o paired-tests.wasm --module paired.wasm --report paired.json
     guest c3 cover "$name.watt" -o "covered-$name.wasm"
@@ -49,52 +71,52 @@ for name in aliases bindings linked-pair report type-only branches identity reco
     cmp "$work/c3-$name.json" "$work/paired.json"
 done
 validate() {
-    wasm-validate --disable-reference-types "$1"
+    timed wabt wasm-validate --disable-reference-types "$1"
 }
 for file in "$work"/*.wasm; do validate "$file"; done
 # Some inputs assemble under a newer proposal but fail profile validation.
 while IFS= read -r source; do
     printf '%s\n' "$source" > "$work/invalid.wat"
-    if wat2wasm "$work/invalid.wat" -o "$work/reference.wasm" 2>"$work/diagnostic" &&
+    if timed wabt wat2wasm "$work/invalid.wat" -o "$work/reference.wasm" 2>"$work/diagnostic" &&
         validate "$work/reference.wasm" 2>"$work/diagnostic"; then
         echo "Reference accepted invalid module $source" >&2
         exit 1
     fi
     test -s "$work/diagnostic"
 done < tests/compat-invalid.txt
-node scripts/compat.cjs "$work"
+timed node node scripts/compat.cjs "$work"
 
 # Expand once on the host. Assemble the same code independently with
 # the fixed point and WABT, then compare observable behavior.
 for example in macro pipeline unfused; do
     case "$example" in
-        unfused) "$watt" expand examples/source/pipeline.watt --unfused > "$work/$example.watt" ;;
-        *) "$watt" expand "examples/source/$example.watt" > "$work/$example.watt" ;;
+        unfused) timed native "$watt" expand examples/source/pipeline.watt --unfused > "$work/$example.watt" ;;
+        *) timed native "$watt" expand "examples/source/$example.watt" > "$work/$example.watt" ;;
     esac
     guest c3 build "$example.watt" -o "$example.wasm"
     sed '/^[[:space:]]*(test /d' "$work/$example.watt" > "$work/$example.wat"
-    wat2wasm "$work/$example.wat" -o "$work/reference.wasm"
+    timed wabt wat2wasm "$work/$example.wat" -o "$work/reference.wasm"
     validate "$work/$example.wasm"
-    expected=$("$watt" run "$work/reference.wasm")
-    test "$expected" = "$("$watt" run "$work/$example.wasm")"
-    test "$expected" = "$("$watt" run "$work/$example.watt")"
+    expected=$(timed native "$watt" run "$work/reference.wasm")
+    test "$expected" = "$(timed native "$watt" run "$work/$example.wasm")"
+    test "$expected" = "$(timed native "$watt" run "$work/$example.watt")"
 done
 cp examples/source/edit.watt examples/source/main.wat "$work/"
 guest c3 build edit.watt -o edit.wasm
-"$watt" tool "$work/edit.wasm" "$work/main.wat" --write
-wat2wasm "$work/main.wat" -o "$work/edited.wasm"
-test "$("$watt" run "$work/edited.wasm")" = 4
+timed native "$watt" tool "$work/edit.wasm" "$work/main.wat" --write
+timed wabt wat2wasm "$work/main.wat" -o "$work/edited.wasm"
+test "$(timed native "$watt" run "$work/edited.wasm")" = 4
 echo "Source tools passed with C0, C3 and WABT."
 
 # One generated suite must discriminate between independently built C3 targets.
 cp examples/contracts/percentage.watt examples/contracts/faulty.watt "$work/"
 guest c3 build percentage.watt -o percentage.wasm
 guest c3 build faulty.watt -o faulty.wasm
-"$watt" test examples/contracts/percentage-tests.watt --emit-wasm -o "$work/property.wasm"
+timed native "$watt" test examples/contracts/percentage-tests.watt --emit-wasm -o "$work/property.wasm"
 validate "$work/property.wasm"
-"$watt" test "$work/property.wasm" --target "$work/percentage.wasm"
+timed native "$watt" test "$work/property.wasm" --target "$work/percentage.wasm"
 status=0
-"$watt" test "$work/property.wasm" --target "$work/faulty.wasm" > "$work/failure" 2>&1 || status=$?
+timed native "$watt" test "$work/property.wasm" --target "$work/faulty.wasm" > "$work/failure" 2>&1 || status=$?
 test "$status" = 1
 grep 'FAIL test_' "$work/failure"
 echo "Shared property suite caught the faulty C3 implementation."
@@ -102,19 +124,19 @@ echo "Shared property suite caught the faulty C3 implementation."
 # Check final modules directly. Each certificate names one exact artifact.
 cp examples/proof/identity.wat "$work/"
 guest c3 build identity.wat -o guest-identity.wasm
-wat2wasm "$work/identity.wat" -o "$work/reference-identity.wasm"
+timed wabt wat2wasm "$work/identity.wat" -o "$work/reference-identity.wasm"
 for target in guest-identity reference-identity; do
     validate "$work/$target.wasm"
-    "$watt" prove "$work/$target.wasm" --claims examples/proof/identity-spec.watt -o "$work/$target.cert"
-    "$watt" verify "$work/$target.wasm" --claims examples/proof/identity-spec.watt --certificate "$work/$target.cert"
+    timed native "$watt" prove "$work/$target.wasm" --claims examples/proof/identity-spec.watt -o "$work/$target.cert"
+    timed native "$watt" verify "$work/$target.wasm" --claims examples/proof/identity-spec.watt --certificate "$work/$target.cert"
 done
 echo "Checked the identity contract on both C3 and WABT outputs."
 
 # A fresh host supplies arguments that never appear in the benchmark cases.
 cp examples/square/a.wat "$work/bench-target.wat"
 guest c3 build bench-target.wat -o bench-target.wasm
-"$watt" bench examples/measure/square.watt --emit-wasm -o "$work/bench.wasm"
-"$watt" bench examples/measure/square-bench.watt --emit-wasm -o "$work/external.wasm"
+timed native "$watt" bench examples/measure/square.watt --emit-wasm -o "$work/bench.wasm"
+timed native "$watt" bench examples/measure/square-bench.watt --emit-wasm -o "$work/external.wasm"
 cmp "$work/bench.wasm" "$work/external.wasm"
 for spec in square square-bench; do
     cp "examples/measure/$spec.watt" "$work/"
@@ -122,12 +144,12 @@ for spec in square square-bench; do
     cmp "$work/bench.wasm" "$work/workload-$spec.wasm"
     validate "$work/workload-$spec.wasm"
 done
-"$watt" bench "$work/workload-square.wasm" --target "$work/bench-target.wasm"
-"$watt" build examples/measure/profile.watt -o "$work/before.wasm"
-"$watt" profile examples/measure/profile.watt --report "$work/profile.json" --pprof "$work/profile.pb" >/dev/null
-"$watt" build examples/measure/profile.watt -o "$work/after.wasm"
+timed native "$watt" bench "$work/workload-square.wasm" --target "$work/bench-target.wasm"
+timed native "$watt" build examples/measure/profile.watt -o "$work/before.wasm"
+timed native "$watt" profile examples/measure/profile.watt --report "$work/profile.json" --pprof "$work/profile.pb" >/dev/null
+timed native "$watt" build examples/measure/profile.watt -o "$work/after.wasm"
 cmp "$work/before.wasm" "$work/after.wasm"
-node - "$work" <<'JS'
+timed node node - "$work" <<'JS'
 const assert = require("node:assert/strict");
 const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
 const load = (file, imports) => new WebAssembly.Instance(new WebAssembly.Module(read(file)), imports).exports;
@@ -145,9 +167,9 @@ echo "Checked the benchmark ABI with C3 and Node and verified unchanged producti
 # Once accepted, the source must rebuild with neither Node nor an agent on PATH.
 mkdir "$work/author"
 cp examples/agent/math.watt examples/agent/checks.watt examples/agent/reuse.json "$work/author/"
-"$watt" generate 'Reuse add' --root "$work/author" --use math.watt --suite checks.watt \
+timed native "$watt" generate 'Reuse add' --root "$work/author" --use math.watt --suite checks.watt \
     --output answer.watt --mock reuse.json --write
-PATH=/nonexistent "$watt" build "$work/author/answer.watt" -o "$work/author/c0.wasm"
+PATH=/nonexistent timed native "$watt" build "$work/author/answer.watt" -o "$work/author/c0.wasm"
 guest c3 build author/answer.watt -o author/c3.wasm
 guest c3 test --emit-wasm author/answer.watt -o author/combined.wasm --module author/paired.wasm \
     --report author/suite.json --suite author/checks.watt
@@ -155,10 +177,10 @@ cmp "$work/author/c3.wasm" "$work/author/paired.wasm"
 validate "$work/author/combined.wasm"
 for compiler in c0 c3; do
     validate "$work/author/$compiler.wasm"
-    "$watt" test "$work/author/combined.wasm" --target "$work/author/$compiler.wasm"
-    "$watt" test "$work/author/checks.watt" --target "$work/author/$compiler.wasm"
+    timed native "$watt" test "$work/author/combined.wasm" --target "$work/author/$compiler.wasm"
+    timed native "$watt" test "$work/author/checks.watt" --target "$work/author/$compiler.wasm"
 done
-node - "$work/author" <<'JS'
+timed node node - "$work/author" <<'JS'
 const assert = require("node:assert/strict");
 for (const name of ["c0", "c3"]) {
     const bytes = require("node:fs").readFileSync(process.argv[2] + "/" + name + ".wasm");
@@ -179,13 +201,13 @@ guest c3 test --emit-wasm clamp.watt -o partial.wasm --module clean.wasm
 guest c3 build relaxed.watt -o plain.wasm
 cmp "$work/clean.wasm" "$work/plain.wasm"
 status=0
-"$watt" test "$work/partial.wasm" --target "$work/relaxed.watt" >"$work/partial.log" 2>&1 || status=$?
+timed native "$watt" test "$work/partial.wasm" --target "$work/relaxed.watt" >"$work/partial.log" 2>&1 || status=$?
 test "$status" = 1
 grep -F 'FAIL coverage 2/3 lines' "$work/partial.log"
 guest c3 test --emit-wasm clamp.watt -o all.wasm --report all.json --suite clamp-tests.watt
-"$watt" test "$work/all.wasm" --target "$work/relaxed.watt" >"$work/all.log" 2>&1
+timed native "$watt" test "$work/all.wasm" --target "$work/relaxed.watt" >"$work/all.log" 2>&1
 grep -F 'PASS coverage 3/3 lines' "$work/all.log"
-node - "$work" <<'JS'
+timed node node - "$work" <<'JS'
 const assert = require("node:assert/strict");
 const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
 const report = JSON.parse(read("all.json"));
@@ -196,14 +218,14 @@ echo "Verified C3 coverage metadata and replay with C0."
 
 # Compare numeric reports without rounding f64 payloads through JavaScript.
 cp examples/contracts/numbers.watt "$work/"
-"$watt" test --emit-wasm "$work/numbers.watt" -o "$work/native-numbers.wasm" --report "$work/native-numbers.json"
+timed native "$watt" test --emit-wasm "$work/numbers.watt" -o "$work/native-numbers.wasm" --report "$work/native-numbers.json"
 guest c3 test --emit-wasm numbers.watt -o cases.wasm --module numbers.wasm --report numbers.json
 validate "$work/cases.wasm"
 for suite in native-numbers cases; do
-    "$watt" test "$work/$suite.wasm" --target "$work/numbers.wasm" > "$work/$suite.log"
+    timed native "$watt" test "$work/$suite.wasm" --target "$work/numbers.wasm" > "$work/$suite.log"
 done
 cmp "$work/native-numbers.log" "$work/cases.log"
-node - "$work" <<'JS'
+timed node node - "$work" <<'JS'
 const assert = require("node:assert/strict");
 const read = file => require("node:fs").readFileSync(process.argv[2] + "/" + file);
 const tests = name => JSON.parse(read(name), (_, value, ctx) =>
@@ -220,37 +242,44 @@ const mod = new WebAssembly.Module(read("numbers.wasm"));
 assert.deepEqual(WebAssembly.Module.customSections(mod, "watt.tests.v1"), []);
 JS
 echo "Verified C3 test labels, float bits and trap expectations against C0."
-WATT="$watt" node scripts/check-capacity.mjs
-WATT="$watt" node scripts/check-name-resolution.mjs
-WATT="$watt" node scripts/check-resource-settings.mjs
+shared_bootstrap=
+if [ -f "$work/bootstrap-fixedpoint.json" ]; then
+    shared_bootstrap=$(WATT="$watt" timed node node scripts/compat-bootstrap.mjs "$work")
+fi
+WATT="$watt" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-capacity.mjs
+WATT="$watt" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-name-resolution.mjs
+if [ -n "$shared_bootstrap" ]; then
+    WATT="$watt" timed node node scripts/compat-bootstrap.mjs --verify "$shared_bootstrap"
+fi
+WATT="$watt" timed node node scripts/check-resource-settings.mjs
 cp bootstrap/shell.watt bootstrap/source.watt "$work/"
 guest c3 build shell.watt -o query-shell.wasm
 guest c3 build source.watt -o query-source.wasm
-WATT="$watt" TMPDIR="$work" node scripts/check-profile-output.mjs "$work/query-shell.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-query-quoted-exports.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-query-option-names.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-selector-sequences.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-nul-comments.mjs "$work/query-source.wasm" "$work/c3.wasm"
-node --disable-warning=ExperimentalWarning scripts/check-explain-lines.mjs "$work/query-source.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node --disable-warning=ExperimentalWarning scripts/check-wat-whitespace.mjs "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-cr-comments.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-cr-macro.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-private-helper-indices.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-nested-macro-origins.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-shell-suite.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-profile-output.mjs "$work/query-shell.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-query-quoted-exports.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-query-option-names.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-selector-sequences.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-nul-comments.mjs "$work/query-source.wasm" "$work/c3.wasm"
+timed node node --disable-warning=ExperimentalWarning scripts/check-explain-lines.mjs "$work/query-source.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-wat-whitespace.mjs "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-comments.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-macro.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-private-helper-indices.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-nested-macro-origins.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-shell-suite.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
 cp bootstrap/editor.watt "$work/"
 # WATT-001 Run the CR transcript against the same editor build as the other query checks.
 guest c3 build editor.watt -o query-editor.wasm
-WATT="$watt" TMPDIR="$work" node scripts/check-cr-positions.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-TMPDIR="$work" node scripts/check-hover-positions.mjs "$watt"
-WATT="$watt" TMPDIR="$work" node scripts/check-record-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-query-layout-boundary.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-assert.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-assert-layout.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-assert-evaluation.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" node scripts/check-assert-policy.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-positions.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+TMPDIR="$work" timed node node scripts/check-hover-positions.mjs "$watt"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-record-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-query-layout-boundary.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert-layout.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert-evaluation.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert-policy.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"

@@ -36,6 +36,7 @@ impl Policy {
         let engine = Engine::new(
             Config::new()
                 // Precompiled inputs run once before the counter pass.
+                .wasm_multi_memory(true)
                 .wasm_reference_types(true)
                 .wasm_function_references(false)
                 .wasm_gc(false)
@@ -347,9 +348,7 @@ impl GuestProfile {
 
 // Rewriting, attribution and counter serialization use the driver grant.
 // Each fresh instance has its own scratch space and full allowance.
-fn driver_store(
-    engine: &Engine,
-) -> Result<(wasmtime::Store<wasmtime::StoreLimits>, host::FuelBudget)> {
+fn driver_store(engine: &Engine) -> Result<(wasmtime::Store<host::StoreLimits>, host::FuelBudget)> {
     host::store_with_fuel(engine, "WATT_PROFILE_DRIVER_FUEL", 100_000_000)
 }
 
@@ -371,14 +370,13 @@ pub(crate) fn profile_guest(
         "WATT_PROFILE_TICKS exceeds the WATT stack ABI maximum of 4096"
     );
     let engine = host::engine()?;
-    let code = wat::parse_str(include_str!("../../bootstrap/measure.watt"))?;
-    let module = Module::from_binary(&engine, &code)?;
+    let module = host::MeasurementDriver::new(&engine)?;
     let mut locations = BTreeMap::new();
     let mut bytes = bytes;
     if let Some(sources) = sources {
         ensure!(bytes.len() <= 2097152, "mapped module too large");
         let (mut store, fuel) = driver_store(&engine)?;
-        let decoder = Instance::new(&mut store, &module, &[])?;
+        let decoder = module.instantiate(&mut store)?;
         let memory = decoder
             .get_memory(&mut store, "memory")
             .context("missing map memory")?;
@@ -416,7 +414,7 @@ pub(crate) fn profile_guest(
     }
     let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
     let (mut store, fuel) = driver_store(&engine)?;
-    let meter = Instance::new(&mut store, &module, &[])?;
+    let meter = module.instantiate(&mut store)?;
     let memory = meter
         .get_memory(&mut store, "memory")
         .context("missing driver memory")?;
@@ -576,7 +574,7 @@ fn reject_truncated_site_counter_abi() -> Result<()> {
 // Reuse the compiled driver. The encoder needs its own store and instance
 // because it has a separate fuel grant and reuses the rewriter's scratch offsets.
 fn encode_counters(
-    module: &Module,
+    module: &host::MeasurementDriver,
     sites: &[Site],
     digest: &str,
     unavailable: &[&str],
@@ -619,7 +617,7 @@ fn encode_counters(
         label(file);
     }
     let (mut store, fuel) = driver_store(module.engine())?;
-    let meter = Instance::new(&mut store, module, &[])?;
+    let meter = module.instantiate(&mut store)?;
     let memory = meter
         .get_memory(&mut store, "memory")
         .context("missing encoder memory")?;
@@ -640,9 +638,8 @@ fn encode_counters(
 
 #[test]
 fn oversized_profile_metadata_propagates_the_encoder_trap() {
-    let code = wat::parse_str(include_str!("../../bootstrap/measure.watt")).unwrap();
     let engine = host::engine().unwrap();
-    let module = Module::from_binary(&engine, &code).unwrap();
+    let module = host::MeasurementDriver::new(&engine).unwrap();
     let oversized = "x".repeat(2 << 20);
     let error = encode_counters(&module, &[], "test", &[&oversized], &[], 0).unwrap_err();
     assert_eq!(

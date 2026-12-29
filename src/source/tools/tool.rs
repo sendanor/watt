@@ -4,7 +4,8 @@ use super::{
     edit::{Edit, Patch},
     *,
 };
-use wasmtime::{Caller, Linker, Memory, Module, Store, StoreLimits};
+use crate::host::StoreLimits;
+use wasmtime::{Caller, Linker, Memory, Module, Store};
 
 const ABI: &str = "watt_source_v1";
 

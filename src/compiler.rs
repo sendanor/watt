@@ -39,7 +39,13 @@ impl std::error::Error for ValidationError {}
 // retry with only standard exceptions added. This recognizes exception types
 // and instructions even without tags, and keeps malformed module diagnostics.
 fn runtime_profile() -> WasmFeatures {
-    WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST
+    // WASM2 includes fixed-width SIMD and nullable function and external
+    // references. Extended constants add integer add/sub/mul. Reading a
+    // defined global would require GC, which remains outside this profile.
+    WasmFeatures::WASM2
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::MULTI_MEMORY
 }
 
 pub fn validate(bytes: &[u8]) -> Result<()> {
@@ -1408,14 +1414,14 @@ impl Linker<'_> {
                     })
                 }
                 Payload::ElementSection(r) => map.parse_element_section(&mut elements, r)?,
-                // TODO WATT-060 Preserve table indices and reference element types through linking and validation.
+                // WATT-060 Preserve table indices and reference element types through linking and validation.
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
                 // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
                 // Only the entry owns tags. Their indices keep imported tags
                 // first, but signatures move after the linked library types.
                 Payload::TagSection(r) => map.parse_tag_section(&mut tags, r)?,
-                // TODO WATT-062 Validate extended initializer operands and remap imported globals.
+                // WATT-062 Validate extended initializer operands and remap imported globals.
                 Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
                 Payload::DataCountSection { count: n, .. } => {
                     count = Some(enc::DataCountSection { count: n })

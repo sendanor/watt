@@ -1255,8 +1255,8 @@ fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
 ) -> Option<usize> {
     let root = module(wat).ok()?;
     // Excess definitions fail at the section count, before any item.
-    // Include imports. The count limits match the pinned validator,
-    // independently of the runtime store grant.
+    // Include imports. The pinned validator allows 100 memories and tables
+    // each and 1,000,000 tags, independently of the runtime store grant.
     if offset < section.original_position() {
         return Some(root.declaration(kind, &["import"], limit)?.start);
     }
@@ -1315,7 +1315,7 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
                 return defined_resource_location(
                     wat,
                     "memory",
-                    1,
+                    100,
                     memories,
                     offset,
                     TypeRef::Memory,
@@ -1394,6 +1394,36 @@ enum CodeSite<'a> {
     },
 }
 
+// Start at the failing instruction's WAST span, even when its operands
+// precede it in the binary. Only a memory lane can have an earlier index.
+// The lane follows that index and any offset= or align= attributes.
+fn invalid_lane_location(
+    wat: &str,
+    opcode: usize,
+    instruction: &wast::core::Instruction<'_>,
+) -> Option<usize> {
+    let lexer = Lexer::new(wat);
+    let mut indices = lexer
+        .iter(opcode)
+        .skip(1)
+        .map_while(Result::ok)
+        .take_while(|t| match t.kind {
+            TokenKind::LParen | TokenKind::RParen => false,
+            TokenKind::Keyword => {
+                t.src(wat).starts_with("offset=") || t.src(wat).starts_with("align=")
+            }
+            _ => true,
+        })
+        .filter(|t| matches!(t.kind, TokenKind::Integer(_)));
+    let lane = match instruction {
+        wast::core::Instruction::I8x16Shuffle(s) => {
+            indices.nth(s.lanes.iter().position(|&n| n >= 32)?)
+        }
+        _ => indices.last(),
+    };
+    lane.map(|t| t.offset)
+}
+
 fn code_location<'a>(
     wat: &str,
     sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
@@ -1437,8 +1467,15 @@ fn code_location<'a>(
             }
         }
         for (i, op) in ops.into_iter_with_offsets().enumerate() {
-            let (op, pos) = op.ok()?;
             let token = || expression.instr_spans.as_ref()?.get(i).map(|s| s.offset());
+            // wasmparser rejects a bad lane while decoding its immediate,
+            // before returning an operator and its usual opcode offset.
+            if let (Err(error), CodeSite::Offset(at)) = (&op, &site) {
+                if error.offset() == *at && error.message() == "invalid lane index" {
+                    return invalid_lane_location(wat, token()?, expression.instrs.get(i)?);
+                }
+            }
+            let (op, pos) = op.ok()?;
             let ty = match op {
                 Operator::Block { blockty }
                 | Operator::Loop { blockty }

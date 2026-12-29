@@ -1,0 +1,6 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory 1)
+  (func (result i32)
+    memory.size 1))

@@ -1,0 +1,10 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; The caller owns memory zero. Inline data belongs to the private memory.
+  (import "host" "bytes" (memory $input 1 2))
+  (memory $local (export "local") (data "\19"))
+  (export "input" (memory 0))
+
+  (func (export "main") (result i32)
+    (i32.add (i32.load8_u $input (i32.const 0)) (i32.load8_u $local (i32.const 0)))))

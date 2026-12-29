@@ -6,6 +6,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { defaultHostEnv } from "./default-host-env.mjs"
+import { copyBootstrap } from "./compat-bootstrap.mjs"
 
 const root = resolve(import.meta.dirname, "..")
 const watt = resolve(process.env.WATT || join(root, "target/debug/watt"))
@@ -32,16 +33,18 @@ function run(...args) {
 }
 
 function prepare() {
-  for (const [name, output] of [["compiler", "seed"], ["shell", "watt"]]) {
-    const file = name + ".watt"
-    copyFileSync(join(root, "bootstrap", file), join(work, file))
-    run("build", file, "-o", output + ".wasm")
+  if (!copyBootstrap(root, watt, work)) {
+    for (const [name, output] of [["compiler", "seed"], ["shell", "watt"]]) {
+      const file = name + ".watt"
+      copyFileSync(join(root, "bootstrap", file), join(work, file))
+      run("build", file, "-o", output + ".wasm")
+    }
+    for (const [seed, output] of [["seed", "c2"], ["c2", "compiler"]]) {
+      run("run", "--wasi", "--root", ".", seed + ".wasm", "--",
+          "build", "compiler.watt", "-o", output + ".wasm")
+    }
+    assert.deepEqual(readFileSync(join(work, "c2.wasm")), readFileSync(join(work, "compiler.wasm")))
   }
-  for (const [seed, output] of [["seed", "c2"], ["c2", "compiler"]]) {
-    run("run", "--wasi", "--root", ".", seed + ".wasm", "--",
-        "build", "compiler.watt", "-o", output + ".wasm")
-  }
-  assert.deepEqual(readFileSync(join(work, "c2.wasm")), readFileSync(join(work, "compiler.wasm")))
   run("disk", "create", "qa.disk", "compiler.wasm", "watt.wasm")
 }
 

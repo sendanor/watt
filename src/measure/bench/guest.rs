@@ -2,12 +2,11 @@
 //! The caller owns a single fresh store per workload. Only the canonical
 //! harness can populate the driver's private dispatch slot.
 use super::*;
-use wasmtime::{Ref, Store, StoreLimits, TypedFunc};
+use crate::host::StoreLimits;
+use wasmtime::{Ref, Store, TypedFunc};
 
 pub(super) fn driver(store: &mut Store<StoreLimits>, work: &Workload) -> Result<Instance> {
-    let code = wat::parse_str(include_str!("../../../bootstrap/measure.watt"))?;
-    let module = Module::from_binary(store.engine(), &code)?;
-    let driver = Instance::new(&mut *store, &module, &[])?;
+    let driver = host::MeasurementDriver::new(store.engine())?.instantiate(store)?;
     let allowed = driver.get_typed_func::<(u32, u32, u32), u32>(&mut *store, "allowed")?;
     let dimensions = (work.cases.len() as u32, work.iterations, work.samples);
     ensure!(

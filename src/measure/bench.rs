@@ -271,7 +271,7 @@ impl Workload {
 
     fn native_sample(
         &self,
-        store: &mut wasmtime::Store<wasmtime::StoreLimits>,
+        store: &mut wasmtime::Store<host::StoreLimits>,
         func: wasmtime::TypedFunc<i32, i32>,
         case: &Case,
         result: i32,

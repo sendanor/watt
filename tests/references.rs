@@ -108,6 +108,36 @@ fn invalid_references_preserve_outputs_and_point_to_the_operation() {
 }
 
 #[test]
+fn imported_table_limit_marks_the_inner_descriptor_and_preserves_output() {
+    let p = Project::new("reference-import-count");
+    let build = ["build", "tables.wat", "-o", "saved.wasm"];
+    // The pinned validator counts tables across individual imports. Include
+    // a different import kind so the table index is not the import ordinal.
+    let mut prefix = String::from("(module\r\n  (import \"env\" \"f\" (func))\r\n");
+    for i in 0..100 {
+        prefix.push_str(&format!(
+            "  (import \"env\" \"t{i}\" (table 0 funcref))\r\n"
+        ));
+    }
+    p.put("tables.wat", &format!("{prefix})"));
+    p.cli(&build, 0);
+    let saved = p.read("saved.wasm");
+
+    prefix.push_str("  (import \"env\" \"λ\" ");
+    p.put("tables.wat", &format!("{prefix}(table 0 externref)))"));
+    let error = p.cli(&build, 2);
+    assert!(
+        error.contains("tables count exceeds limit of 100"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("near byte {}:", prefix.len())),
+        "{error}"
+    );
+    assert_eq!(p.read("saved.wasm"), saved);
+}
+
+#[test]
 fn reference_storage_keeps_other_proposals_disabled() {
     let p = Project::new("reference-profile");
     p.put("input.wat", include_str!("references/extern.wat"));
