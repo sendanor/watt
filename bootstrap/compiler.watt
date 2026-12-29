@@ -750,14 +750,17 @@
 
   ;; A line uses one flag, even across functions. The unused 4 MiB binary
   ;; arena holds index + 1 per possible line until assembly replaces it.
-  (func $probe (param $t i32) (local $line i32) (local $slot i32)
+  (func $probe (param $t i32) (local $line i32) (local $slot i32) (local $start i32)
     (if (i32.or (i32.eqz (global.get $coverage)) (global.get $owner)) (then (return)))
     (local.set $line (i32.load (call $row-slot (local.get $t))))
     (local.set $slot (i32.add (i32.const 8388608) (i32.mul (local.get $line) (i32.const 4))))
     (if (i32.eqz (i32.load (local.get $slot)))
       (then (i32.store (local.get $slot) (i32.add (call $new-probe (local.get $line)) (i32.const 1)))))
+    (if (global.get $hint-sites) (then (local.set $start (call $pos))))
     (call $byte (i32.const 65)) (call $byte (i32.const 1))
-    (call $byte (i32.const 36)) (call $uleb (i32.sub (i32.load (local.get $slot)) (i32.const 1))))
+    (call $byte (i32.const 36)) (call $uleb (i32.sub (i32.load (local.get $slot)) (i32.const 1)))
+    (if (global.get $hint-sites)
+      (then (global.set $hint-delta (i32.add (global.get $hint-delta) (i32.sub (call $pos) (local.get $start)))))))
 
   ;; Inline the range for ( and ) to keep large suites within fuel.
   ;; The next skip rejects invalid whitespace.
@@ -1599,8 +1602,8 @@
       (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 255))
         (then
           (if (local.get $quiet) (then (return (i32.const 255))))
-          (if (call $is (local.get $t) (i32.const 38720))
-            (then (call $reject (local.get $t) (i32.const 38752))))
+          ;; A prefix is consumed by instruction parsing, never emitted as an opcode.
+          (if (call $is (local.get $t) (i32.const 38720)) (then (return (i32.const 255))))
           (local.set $descriptor (call $vector-opcode (local.get $t)))
           (if (local.get $descriptor) (then (return (local.get $descriptor))))
           ;; Preserve the location trailer understood by older source tools.
@@ -1735,6 +1738,8 @@
           (call $patch (local.get $p))
           (call $custom-output (i32.const 25))))
       (call $custom-output (i32.mul (local.get $id) (i32.const 2)))
+      (if (i32.eq (local.get $id) (i32.const 10))
+        (then (if (global.get $hint-rows) (then (call $emit-hints)))))
       (if (call $count (local.get $id))
         (then
           (call $byte (local.get $id))
@@ -3313,11 +3318,13 @@
       (else
         ;; A block type index is signed LEB33 even for positive indices.
         (call $types (local.get $sig)) (call $select (i32.const 10))
+        (if (global.get $hint-sites) (then (call $hint-type (i32.const 1))))
         (call $sleb (i64.extend_i32_u (i32.sub (call $count (i32.const 1)) (i32.const 1)))))))
 
   ;; Lower flat and folded control flow through the same scopes.
   (func $control (param $t i32) (param $op i32) (param $p i32) (param $folded i32) (result i32)
     (local $label i32) (local $sig i32) (local $out i32) (local $if i32) (local $has-else i32)
+    (local $hint i32)
     (local.set $label (local.get $p))
     (local.set $sig (call $frame))
     (local.set $p (call $use-signature (call $after-name (local.get $p)) (local.get $sig)))
@@ -3325,6 +3332,7 @@
     (local.set $if (i32.eq (local.get $op) (i32.const 4)))
     (if (local.get $if)
       (then
+        (if (global.get $hint-target) (then (local.set $hint (call $take-hint (local.get $t)))))
         (if (local.get $folded)
           (then
             (block $then
@@ -3335,6 +3343,7 @@
                 (local.set $p (call $next (local.get $p)))
                 (br $condition)))))
         (call $probe (i32.sub (local.get $label) (i32.const 16)))
+        (if (i32.or (local.get $hint) (global.get $hint-sites)) (then (call $hint-site (local.get $hint))))
         (call $pop (i32.const 127) (local.get $p))))
     (call $consume (i32.const 0) (local.get $sig) (local.get $p))
     (global.set $depth (call $bind (i32.const 3244032) (global.get $depth) (local.get $label)
@@ -3416,6 +3425,7 @@
   ;; dependency must not add any runtime declaration, even transitively.
   (func $reference-index (param $arg i32) (param $declare i32) (result i32) (local $i i32)
     (local.set $i (call $declared-target (local.get $arg) (local.get $declare)))
+    (if (global.get $hint-sites) (then (call $hint-call (local.get $arg) (local.get $i))))
     (call $table-signature (call $signature (local.get $i)) (local.get $arg))
     (if (global.get $owner)
       (then
@@ -3554,10 +3564,12 @@
   (func $instruction (param $t i32) (param $folded i32) (result i32)
     (local $dst i32) (local $src i32)
     (local $op i32) (local $p i32) (local $arg i32) (local $i i32) (local $imm i32) (local $align i32) (local $value i32)
-    (local $indirect i32)
+    (local $indirect i32) (local $hint i32)
     (local.set $op (call $opcode (local.get $t) (i32.const 0)))
     (if (i32.ge_u (local.get $op) (i32.const 212))
       (then
+        (if (i32.eq (local.get $op) (i32.const 255))
+          (then (return (call $hint-annotation (local.get $t) (local.get $folded)))))
         (if (i32.ge_u (local.get $op) (i32.const 48064))
           (then (return (call $simd (local.get $t) (local.get $op) (local.get $folded)))))
         (if (i32.ge_u (local.get $op) (i32.const 229))
@@ -3587,6 +3599,7 @@
     (local.set $arg (local.get $p))
     (if (call $range (local.get $op) (i32.const 12) (i32.const 13))
       (then (local.set $imm (i32.const 1))
+        (if (global.get $hint-target) (then (local.set $hint (call $take-hint (local.get $t)))))
         (local.set $i (call $resolve (i32.const 3244032) (global.get $depth) (local.get $p)))))
     (if (i32.or (i32.eq (local.get $op) (i32.const 16)) (i32.eq (local.get $op) (i32.const 18)))
       (then (local.set $imm (i32.const 1))
@@ -3673,7 +3686,14 @@
           (then (call $uleb (local.get $dst))))
         (return (local.get $p))))
     (if (local.get $indirect)
-      (then (call $types (local.get $i)) (call $unframe) (call $select (i32.const 10))))
+      (then
+        (call $types (local.get $i)) (call $unframe) (call $select (i32.const 10))
+        (if (global.get $hint-sites) (then (call $hint-type (i32.const 0))))))
+    (if (i32.or (local.get $hint) (global.get $hint-sites))
+      (then
+        (if (i32.eq (local.get $op) (i32.const 13)) (then (call $hint-site (local.get $hint))))
+        (if (i32.or (i32.eq (local.get $op) (i32.const 16)) (i32.eq (local.get $op) (i32.const 18)))
+          (then (call $hint-call (local.get $arg) (local.get $i))))))
     (call $byte (local.get $op))
     (if (local.get $indirect)
       (then (call $uleb (i32.sub (call $count (i32.const 1)) (i32.const 1))) (call $uleb (local.get $dst))))
@@ -4281,9 +4301,12 @@
     (call $require (i32.eq (local.get $argc) (i32.load8_u (call $signature (local.get $i)))) (local.get $t))
     (call $item (i32.const 10))
     (local.set $mark (call $reserve (i32.const 5)))
+    (call $hint-body (local.get $i) (i32.add (local.get $mark) (i32.const 5)))
     (local.set $p (call $bindings (local.get $p) (local.get $argc)
         (call $borrow-scratch (local.get $p))))
     (call $seq (local.get $p))
+    (if (global.get $hint-sites) (then (call $hint-check (i32.const 0))))
+    (if (global.get $hint-target) (then (call $reject (global.get $hint-target) (i32.const 38752))))
     (call $consume (i32.const 0) (global.get $result) (local.get $t))
     (call $require (i32.eqz (global.get $sp)) (local.get $t))
     (call $byte (i32.const 11))
@@ -4506,6 +4529,7 @@
   ;; Clear module state before another compilation pass.
   (func $reset (local $id i32)
     (global.set $needs-count (i32.const 0))
+    (global.set $hint-rows (i32.const 0))
     (memory.fill (i32.const 39200) (i32.const 0) (i32.const 208))
     (loop $more
       (i32.store (call $descriptor (local.get $id)) (call $base (local.get $id)))
@@ -5608,6 +5632,7 @@
             (else
               (if (call $form (local.get $t) (i32.const 38656))
                 (then
+                  (call $hint-section (local.get $t))
                   (if (i32.eqz (local.get $custom)) (then (local.set $custom (local.get $t))))
                   (br $next-field)))
               (call $require (i32.eqz (local.get $via)) (local.get $t))))
@@ -5638,6 +5663,10 @@
       (br_if $interfaces (call $kind (local.get $t))))
     (if (local.get $custom)
       (then (local.set $anchors (call $custom-anchors (i32.sub (global.get $functions) (local.get $start))))))
+    (if (global.get $raw-hints)
+      (then
+        (call $hint-check (i32.lt_u (local.get $start) (global.get $functions)))
+        (global.set $hint-type-base (i32.sub (call $count (i32.const 1)) (global.get $names)))))
     (if (i32.and (global.get $coverage) (i32.eqz (local.get $via))) (then (call $probe-prefix)))
     (global.set $benchmarks (i32.const 0))
     (local.set $i (local.get $start))
@@ -5647,7 +5676,12 @@
         (call $body (local.get $i))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $more)))
-    (if (local.get $custom) (then (call $custom-fields (local.get $custom) (local.get $anchors))))
+    (if (global.get $raw-hints)
+      (then
+        (call $hint-check (i32.eqz (global.get $hint-functions)))
+        (call $hint-check (i32.eqz (call $hint-more)))))
+    (if (local.get $custom)
+      (then (call $custom-fields (local.get $custom) (local.get $anchors)) (global.set $raw-hints (i32.const 0))))
     (i32.store (local.get $m) (i32.const 1))
     local.get $m)
 
@@ -5994,7 +6028,7 @@
   (data (i32.const 38680) "first\00")
   (data (i32.const 38688) "last\00")
   (data (i32.const 38720) "@metadata.code.branch_hint\00")
-  (data (i32.const 38752) "compiler: unsupported branch hint near byte \00")
+  (data (i32.const 38752) "compiler: invalid branch hint near byte \00")
   (data (i32.const 38800) "compiler: ambiguous watt.tests.v1 in test target near byte \00")
   (data (i32.const 38864) "compiler: missing custom section anchor near byte \00")
   (data (i32.const 38928) "type\00import\00func\00table\00memory\00global\00export\00start\00elem\00code\00data\00datacount\00")
@@ -6060,15 +6094,17 @@
     (local.set $name (call $first (local.get $t)))
     (call $require (i32.eq (call $kind (local.get $name)) (i32.const 3)) (local.get $t))
     (call $utf8 (i32.load (local.get $name)) (call $size (local.get $name)) (local.get $name))
-    ;; Known instruction offsets cannot safely survive a rewrite as bytes.
-    (if (call $custom-name (local.get $name) (i32.const 38721) (i32.const 25))
-      (then (call $reject (local.get $t) (i32.const 38752))))
     (local.set $slot (i32.const 1))
     (local.set $p (call $next (local.get $name)))
     (if (call $list (local.get $p))
       (then
         (local.set $slot (call $custom-place (local.get $p) (local.get $mask)))
         (local.set $p (call $next (local.get $p)))))
+    ;; Before code includes both sides of the data count section.
+    (if (i32.eq (local.get $t) (global.get $raw-hints))
+      (then
+        (call $hint-check (i32.and (i32.ne (local.get $slot) (i32.const 1))
+            (i32.or (i32.le_u (local.get $slot) (i32.const 20)) (i32.ge_u (local.get $slot) (i32.const 24)))))))
     (block $done
       (loop $chunks
         (br_if $done (i32.eqz (call $kind (local.get $p))))
@@ -6103,6 +6139,12 @@
     (local.set $t (i32.load (call $slot (i32.const 39200) (local.get $slot))))
     (if (i32.eqz (local.get $t)) (then (return)))
     (loop $more
+      (if (call $custom-name (call $first (local.get $t)) (i32.const 38721) (i32.const 25))
+        (then
+          (call $emit-hints)
+          (local.set $t (call $size (local.get $t)))
+          (br_if $more (local.get $t))
+          (return)))
       (call $byte (i32.const 0))
       (local.set $mark (call $reserve (i32.const 5)))
       (call $string (call $first (local.get $t)))
@@ -6117,6 +6159,227 @@
       (call $patch (local.get $mark))
       (local.set $t (call $size (local.get $t)))
       (br_if $more (local.get $t))))
+
+  ;; The raw section uses local function indices and offsets from the start
+  ;; of each locals vector. Walk its chunks in order, even across a split
+  ;; LEB. Never interpret other metadata.code.* sections as branch hints.
+  (global $raw-hints (mut i32) (i32.const 0))
+  (global $hint-chunk (mut i32) (i32.const 0))
+  (global $hint-byte (mut i32) (i32.const 0))
+  (global $hint-functions (mut i32) (i32.const 0))
+  (global $hint-function (mut i32) (i32.const 0))
+  (global $hint-sites (mut i32) (i32.const 0))
+  (global $hint-offset (mut i32) (i32.const 0))
+  (global $hint-type-base (mut i32) (i32.const 0))
+
+  ;; Report malformed bytes at the original declaration, including imports.
+  (func $hint-check (param $ok i32)
+    (call $assert-check (local.get $ok) (i32.const 38752) (global.get $raw-hints)))
+
+  ;; Advance over consumed and empty strings without concatenating payloads.
+  (func $hint-more (result i32)
+    (loop $more
+      (if (i32.eqz (call $kind (global.get $hint-chunk))) (then (return (i32.const 0))))
+      (call $hint-check (i32.eq (call $kind (global.get $hint-chunk)) (i32.const 3)))
+      (if (i32.lt_u (global.get $hint-byte) (call $size (global.get $hint-chunk)))
+        (then (return (i32.const 1))))
+      (global.set $hint-chunk (call $next (global.get $hint-chunk)))
+      (global.set $hint-byte (i32.const 0))
+      (br $more)) unreachable)
+
+  ;; Consume exactly one payload byte.
+  (func $hint-read (result i32) (local $p i32)
+    (call $hint-check (call $hint-more))
+    (local.set $p (i32.add (i32.load (global.get $hint-chunk)) (global.get $hint-byte)))
+    (global.set $hint-byte (i32.add (global.get $hint-byte) (i32.const 1)))
+    (i32.load8_u (local.get $p)))
+
+  ;; The fifth byte of a padded u32 must terminate with at most four bits.
+  (func $hint-u32 (result i32) (local $n i32) (local $b i32) (local $shift i32)
+    (loop $more
+      (local.set $b (call $hint-read))
+      (if (i32.eq (local.get $shift) (i32.const 28))
+        (then (call $hint-check (i32.lt_u (local.get $b) (i32.const 16)))))
+      (local.set $n (i32.or (local.get $n) (i32.shl (i32.and (local.get $b) (i32.const 127)) (local.get $shift))))
+      (local.set $shift (i32.add (local.get $shift) (i32.const 7)))
+      (br_if $more (i32.ge_u (local.get $b) (i32.const 128))))
+    local.get $n)
+
+  ;; Remember the raw stream during the declaration pass. Layout and
+  ;; placement checks still apply to this ordinary custom declaration.
+  (func $hint-section (param $t i32) (local $p i32)
+    (local.set $p (call $first (local.get $t)))
+    (if (i32.ne (call $kind (local.get $p)) (i32.const 3)) (then (return)))
+    (if (i32.eqz (call $custom-name (local.get $p) (i32.const 38721) (i32.const 25))) (then (return)))
+    (call $assert-check (i32.eqz (global.get $raw-hints)) (i32.const 38752) (local.get $t))
+    (global.set $raw-hints (local.get $t))
+    (local.set $p (call $next (local.get $p)))
+    (if (call $list (local.get $p)) (then (local.set $p (call $next (local.get $p)))))
+    (global.set $hint-chunk (local.get $p))
+    (global.set $hint-byte (i32.const 0))
+    (global.set $hint-functions (call $hint-u32))
+    (if (global.get $hint-functions) (then (global.set $hint-function (call $hint-u32)))))
+
+  ;; A hint annotation prefixes the next if or br_if. Resolve its operand
+  ;; now, but save the value on that instruction's stack before lowering
+  ;; nested folded operands. Zero means absent, 1 and 2 mean false and true.
+  (global $hint-target (mut i32) (i32.const 0))
+  (global $hint-value (mut i32) (i32.const 0))
+
+  ;; Require one byte string and the exact adjacent annotation opener.
+  (func $hint-annotation (param $t i32) (param $folded i32) (result i32)
+    (local $form i32) (local $p i32) (local $op i32)
+    (local.set $form (i32.sub (local.get $t) (i32.const 16)))
+    (call $assert-check (i32.and (local.get $folded) (i32.eqz (global.get $raw-hints)))
+      (i32.const 38752) (local.get $form))
+    (call $assert-check (i32.eq (i32.load (local.get $t)) (i32.add (i32.load (local.get $form)) (i32.const 1)))
+      (i32.const 38752) (local.get $form))
+    (local.set $p (call $next (local.get $t)))
+    (call $assert-check (i32.and (i32.eq (call $kind (local.get $p)) (i32.const 3))
+        (i32.eq (call $size (local.get $p)) (i32.const 1))) (i32.const 38752) (local.get $form))
+    (global.set $hint-value (i32.add (i32.load8_u (i32.load (local.get $p))) (i32.const 1)))
+    (call $assert-check (i32.and (i32.le_u (global.get $hint-value) (i32.const 2))
+        (i32.eqz (call $kind (call $next (local.get $p))))) (i32.const 38752) (local.get $form))
+    (local.set $p (call $next (local.get $form)))
+    (if (call $list (local.get $p)) (then (local.set $p (call $head (local.get $p)))))
+    (local.set $op (call $opcode (local.get $p) (i32.const 1)))
+    (call $assert-check (i32.or (i32.eq (local.get $op) (i32.const 4)) (i32.eq (local.get $op) (i32.const 13)))
+      (i32.const 38752) (local.get $form))
+    (global.set $hint-target (local.get $p))
+    i32.const 0)
+
+  ;; Transfer one prefix to the matching instruction.
+  (func $take-hint (param $t i32) (result i32)
+    (if (i32.ne (global.get $hint-target) (local.get $t)) (then (return (i32.const 0))))
+    (global.set $hint-target (i32.const 0))
+    global.get $hint-value)
+
+  ;; Record the difference between emitted and original instruction sizes.
+  ;; A positive block type needs one extra sign bit in signed LEB33.
+  (global $hint-base (mut i32) (i32.const 0))
+  (global $hint-delta (mut i32) (i32.const 0))
+  (global $hint-index (mut i32) (i32.const 0))
+  (global $hint-row (mut i32) (i32.const 0))
+
+  ;; Count additional LEB bytes above the first, including index zero.
+  (func $hint-width (param $n i32) (param $signed i32) (result i32)
+    (i32.div_u (i32.sub (i32.add (i32.const 31) (local.get $signed))
+        (i32.clz (i32.or (local.get $n) (i32.const 1)))) (i32.const 7)))
+
+  ;; Type entries for indirect calls and blocks follow the function types.
+  (func $hint-type (param $signed i32) (local $index i32)
+    (local.set $index (i32.sub (call $count (i32.const 1)) (i32.const 1)))
+    (global.set $hint-delta (i32.add (global.get $hint-delta)
+        (i32.sub (call $hint-width (local.get $index) (local.get $signed))
+          (call $hint-width (i32.sub (local.get $index) (global.get $hint-type-base)) (local.get $signed))))))
+
+  ;; Distinct local aliases can resolve to the same linked function.
+  (func $hint-call (param $t i32) (param $index i32) (local $alias i32)
+    (local.set $alias (call $resolve (i32.const 7550000) (global.get $names) (local.get $t)))
+    (global.set $hint-delta (i32.add (global.get $hint-delta)
+        (i32.sub (call $hint-width (local.get $index) (i32.const 0))
+          (call $hint-width (local.get $alias) (i32.const 0))))))
+
+  ;; Append a function index and count, then packed offset/value words.
+  ;; Allocate pages only for actual records, after the fixed arenas. The
+  ;; suite's case table and any report growth use memory.size afterwards.
+  (global $hint-buffer (mut i32) (i32.const 0))
+  (global $hint-end (mut i32) (i32.const 0))
+  (global $hint-rows (mut i32) (i32.const 0))
+  (global $hints-emitted (mut i32) (i32.const 0))
+
+  ;; Check every page boundary before storing a complete aligned word.
+  (func $hint-push (param $word i32)
+    (if (i32.eqz (global.get $hint-end))
+      (then
+        (global.set $hint-buffer (i32.shl (memory.size) (i32.const 16)))
+        (global.set $hint-end (global.get $hint-buffer))))
+    (if (i32.eq (global.get $hint-end) (i32.shl (memory.size) (i32.const 16)))
+      (then
+        (if (i32.eq (memory.grow (i32.const 1)) (i32.const -1)) (then (call $fail (i32.const 4544))))))
+    (i32.store (global.get $hint-end) (local.get $word))
+    (global.set $hint-end (i32.add (global.get $hint-end) (i32.const 4))))
+
+  ;; Type-only bodies validate their inputs without adding runtime records.
+  (func $hint-open
+    (if (global.get $type-only-depth) (then (return)))
+    (call $hint-push (global.get $hint-index))
+    (global.set $hint-row (global.get $hint-end))
+    (call $hint-push (i32.const 0))
+    (global.set $hint-rows (i32.add (global.get $hint-rows) (i32.const 1))))
+
+  ;; A row with no sites still has a successor function if the outer
+  ;; vector is nonempty. Advance exactly one field at either boundary.
+  (func $hint-advance
+    (if (global.get $hint-sites)
+      (then (global.set $hint-offset (call $hint-u32)))
+      (else (if (global.get $hint-functions) (then (global.set $hint-function (call $hint-u32)))))))
+
+  ;; Source functions are the final definitions in the module's alias
+  ;; table. Match each row once, in order, so imports cannot be targets.
+  (func $hint-body (param $i i32) (param $base i32)
+    (global.set $hint-index (local.get $i))
+    (global.set $hint-base (local.get $base))
+    (global.set $hint-delta (i32.const 0))
+    (global.set $hint-row (i32.const 0))
+    (if (i32.eqz (global.get $hint-functions)) (then (return)))
+    (if (i32.ne (global.get $hint-function)
+        (i32.sub (global.get $names) (i32.sub (global.get $functions) (local.get $i)))) (then (return)))
+    (call $hint-open)
+    (global.set $hint-functions (i32.sub (global.get $hint-functions) (i32.const 1)))
+    (global.set $hint-sites (call $hint-u32))
+    (call $hint-advance))
+
+  ;; Called only at the actual opcode after probes and folded operands.
+  ;; An immediate, non-branch, duplicate or unordered offset will never
+  ;; match and is rejected before the next body can consume the record.
+  (func $hint-site (param $value i32) (local $offset i32)
+    (local.set $offset (i32.sub (call $pos) (global.get $hint-base)))
+    (if (global.get $raw-hints)
+      (then
+        (if (i32.eqz (global.get $hint-sites)) (then (return)))
+        (if (i32.ne (global.get $hint-offset) (i32.sub (local.get $offset) (global.get $hint-delta)))
+          (then (return)))
+        (call $hint-check (i32.eq (call $hint-u32) (i32.const 1)))
+        (local.set $value (i32.add (call $hint-read) (i32.const 1)))
+        (call $hint-check (i32.le_u (local.get $value) (i32.const 2)))
+        (global.set $hint-sites (i32.sub (global.get $hint-sites) (i32.const 1)))
+        (call $hint-advance)))
+    (if (i32.or (i32.eqz (local.get $value)) (global.get $type-only-depth)) (then (return)))
+    (if (i32.eqz (global.get $hint-row)) (then (call $hint-open)))
+    (i32.store (global.get $hint-row) (i32.add (i32.load (global.get $hint-row)) (i32.const 1)))
+    (call $hint-push (i32.or (i32.shl (local.get $offset) (i32.const 1)) (i32.sub (local.get $value) (i32.const 1)))))
+
+  ;; Coalesce linked modules at the earliest explicit hint anchor, or
+  ;; immediately before code for instruction annotations alone.
+  (func $emit-hints (local $p i32) (local $mark i32) (local $n i32) (local $word i32)
+    (if (global.get $hints-emitted) (then (return)))
+    (global.set $hints-emitted (i32.const 1))
+    (call $byte (i32.const 0))
+    (local.set $mark (call $reserve (i32.const 5)))
+    (call $uleb (i32.const 25))
+    (call $copy (i32.const 38721) (i32.const 25))
+    (call $uleb (global.get $hint-rows))
+    (local.set $p (global.get $hint-buffer))
+    (block $done
+      (loop $rows
+        (br_if $done (i32.eq (local.get $p) (global.get $hint-end)))
+        (call $uleb (i32.load (local.get $p)))
+        (local.set $n (i32.load offset=4 (local.get $p)))
+        (call $uleb (local.get $n))
+        (local.set $p (i32.add (local.get $p) (i32.const 8)))
+        (block $next
+          (loop $sites
+            (br_if $next (i32.eqz (local.get $n)))
+            (local.set $word (i32.load (local.get $p)))
+            (call $uleb (i32.shr_u (local.get $word) (i32.const 1)))
+            (call $byte (i32.const 1))
+            (call $byte (i32.and (local.get $word) (i32.const 1)))
+            (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+            (local.set $p (i32.add (local.get $p) (i32.const 4)))
+            (br $sites)))
+        (br $rows)))
+    (call $patch (local.get $mark)))
 
   ;; Link and assemble the entry, optionally extracting a test suite.
   (func $compile (param $src i32) (result i32) (local $size i32)

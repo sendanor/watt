@@ -13,13 +13,16 @@ cargo test --locked --bin watt branch_hints_follow
 For explicit guest custom sections, use Node.js 24 and the compiler under
 test. The C3 path is optional. This check covers both extraction outputs,
 the final map and binding trailers, source library anchors, name collisions
-and rejection of known offsets pending guest remapping.
+and malformed records. The second command adds WABT disassembly checks for
+branch offsets, widened indices, nested conditions and coverage probes.
+Use either command according to whether `wasm-objdump` is available.
 
 ```sh
 node tests/branch-hints.mjs --custom target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+node tests/branch-hints.mjs --guest target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 ```
 
-The full suite also specifies pending guest hint and unknown-annotation behavior.
+The full suite also specifies pending unknown-annotation behavior.
 It needs Node.js 24 and WABT
 1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
 fixtures alone. The second runs them and checks C0, C1 and C3 from a matching
@@ -66,7 +69,8 @@ The [source adapter](../src/source/hints.rs) and [binary remapper](../src/compil
 cover native hints. The [custom section adapter](../src/source/custom.rs)
 retains declarations in the native ordinary WAT path. The guest collects
 explicit sections at their original placement, then emits them into the
-module buffer. Guest branch hints and unknown annotations still need support.
+module buffer. The guest also resolves instruction hints as each branch is
+emitted. Unknown annotations still need separate support.
 
 * [Source parsing](../src/source.rs#L235) rejects other annotations. Check the
   [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
@@ -82,22 +86,25 @@ module buffer. Guest branch hints and unknown annotations still need support.
   to a different index. In ordinary and [coverage](../src/source/coverage.rs#L107)
   paths, pair `reader.original_position() - body.range().start` before decoding
   with `function.byte_len()` after probes and before emitting the opcode.
-* [Guest scanning](../bootstrap/compiler.watt#L801) and
-  [linking](../bootstrap/compiler.watt#L5468) preserve the original tokens.
-  Track unlinked operand widths for raw hints before resolving aliases.
-  In [each body](../bootstrap/compiler.watt#L4202), the locals vector starts
-  at `mark + 5`. Capture the output position after folded operands and
-  probes, before emitting the [instruction](../bootstrap/compiler.watt#L3554).
+* [Guest scanning](../bootstrap/compiler.watt#L804) and
+  [linking](../bootstrap/compiler.watt#L5492) preserve the original tokens.
+  The guest tracks call and type operand widths relative to the unlinked
+  guest encoding and excludes inserted probes when checking raw offsets.
+  In [each body](../bootstrap/compiler.watt#L4222), the locals vector starts
+  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L6336)
+  captures each output position after folded operands and probes, before
+  the actual instruction. Pages for rows are allocated on demand.
+  Type-only dependencies validate their hints without emitting records.
 * [Native emission](../src/compiler.rs#L1470) and
-  [guest assembly](../bootstrap/compiler.watt#L1722) must order records
+  [guest assembly](../bootstrap/compiler.watt#L1725) must order records
   around actual section anchors. A named anchor must be present and
   nonempty. Data count precedes code. Emit validated, ordered branch
   records before code. Reject invalid known hints at the source declaration
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
-  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5093).
+  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5117).
 * [Native profiling](../src/measure/probes.rs) remaps hints after counters
-  and retains original report positions. [Guest measurement](../bootstrap/measure.watt#L707)
+  and retains original report positions. [Guest measurement](../bootstrap/measure.watt#L712)
   still needs remapping for each private copy after counter or trace
   insertion, accounting for the new trace import.
 * [Native tests](../src/host/policy.rs) distinguish source policy, disposable

@@ -16,8 +16,10 @@ const env = { ...defaultHostEnv, WATT_BUILD_CACHE_DIR: "", WATT_TEST_CACHE_DIR: 
 const args = process.argv.slice(2)
 const referenceOnly = args.length === 1 && args[0] === "--reference"
 const customOnly = args[0] === "--custom"
-assert.ok(referenceOnly || (customOnly ? args.length === 2 || args.length === 3 : args.length === 2),
-  "Supply --reference, --custom C1 [C3] or C1 C3")
+const guestOnly = args[0] === "--guest"
+const isolated = customOnly || guestOnly
+assert.ok(referenceOnly || (isolated ? args.length === 2 || args.length === 3 : args.length === 2),
+  "Supply --reference, --custom C1 [C3], --guest C1 [C3] or C1 C3")
 const work = mkdtempSync(join(tmpdir(), "watt-branch-hints-"))
 const cleanup = () => rmSync(work, { recursive: true, force: true })
 after(cleanup)
@@ -93,7 +95,7 @@ function assemble(source, flags = ["--enable-code-metadata"]) {
   return read("reference.wasm")
 }
 
-if (!customOnly) test("custom section payloads and ordering controls", () => {
+if (!isolated) test("custom section payloads and ordering controls", () => {
   const bytes = customReference(text => assemble(text, []))
   const vendor = [...sections(bytes)].find(s => s.name === "metadata.code.vendor")
   const withVendor = source => {
@@ -109,7 +111,7 @@ if (!customOnly) test("custom section payloads and ordering controls", () => {
   }
 })
 
-if (!customOnly) test("custom hint payloads match unlinked instruction annotations", () => {
+if (!isolated) test("custom hint payloads match unlinked instruction annotations", () => {
   const records = bytes => WebAssembly.Module.customSections(new WebAssembly.Module(bytes), "metadata.code.branch_hint")
   for (const source of [padded, entry]) {
     const expected = records(assemble(source))
@@ -124,7 +126,7 @@ function mainModule(source) {
   (func (export "nonzero") (result i32) (call $classify (i32.const 1))))`
 }
 
-if (!customOnly) test("WABT control across a one-byte to two-byte function index", () => {
+if (!isolated) test("WABT control across a one-byte to two-byte function index", () => {
   // WABT has no source linker. Assemble the same definitions in link order.
   const definitions = padded.slice(padded.indexOf("(module") + "(module".length, padded.lastIndexOf(")"))
   const combined = entry.replace(provider, definitions.replace('(export "classify")', ""))
@@ -133,7 +135,7 @@ if (!customOnly) test("WABT control across a one-byte to two-byte function index
   assert.deepEqual(checkGraph(graph.map(text => assemble(text)), true), control)
 })
 
-if (!customOnly) test("the metadata reader rejects invalid records even when the code is valid", () => {
+if (!isolated) test("the metadata reader rejects invalid records even when the code is valid", () => {
   // Only test the reader here. Execution of prebuilt modules has a
   // separate policy for malformed or unknown custom sections.
   const binary = assemble(fixture)
@@ -285,23 +287,45 @@ function guestCustomCases(stage, guest, build, reject) {
     assert.deepEqual(item.payload, Buffer.from(payload))
   })
 
-  test(stage + " guest rejects known offset data pending remapping", () => {
-    const raw = '(module (@custom "metadata.code.branch_hint" (before code) "\\00") (func))'
-    for (const input of [raw, fixture]) assert.match(reject(input), /unsupported branch hint near byte/)
+  test(stage + " raw chunks and padded lengths produce the same hint payload as instructions", () => {
+    const raw = String.raw`(@custom "metadata.code.branch_hint" (before code)
+      "\01\00" "" "\02\0b\81" "\00\00\14\01\01" "")`
+    const binary = build("direct.wat", fixture)
+    assert.deepEqual(opaque(binary), [["metadata.code.branch_hint", "0100020b0100140101"]])
+    assert.deepEqual(build("raw.wat", plain(fixture).replace("(module", "(module " + raw)), binary)
+    const mixed = '(module (@custom "edge" (before first) "a") ' +
+      raw.replace("before code", "before first") + ' (@custom "edge" (before first) "b")'
+    const head = build("edges.wat", plain(fixture).replace("(module", mixed))
+    assert.deepEqual(opaque(head), [["edge", "61"], ...opaque(binary), ["edge", "62"]])
+    assert.deepEqual([...sections(head)].slice(0, 4).map(s => s.id), [0, 0, 0, 1])
+  })
+
+  test(stage + " invalid sequences fail before either output changes", () => {
+    const raw = data => '(@custom "metadata.code.branch_hint" (before code) "' + data + '")'
+    for (const data of [
+      "\\01\\00\\01\\02\\01\\00", "\\01\\00\\01\\01\\01\\00",
+      "\\01\\00\\01\\03\\02\\01", "\\01\\00\\02\\03\\01\\01\\03\\01\\00",
+      "\\02\\00\\00\\00\\00", "\\01\\01\\00", "\\00\\00", "\\80\\80\\80\\80\\10",
+      "\\80\\80\\80\\80\\80\\00",
+    ]) assert.match(reject("(module " + raw(data) + " (func i32.const 4 if end))"), /invalid branch hint/)
+    const empty = raw("\\00")
+    const simple = "(module " + empty + " (func))"
+    assert.deepEqual(opaque(build("empty-row.wat", simple)), [["metadata.code.branch_hint", "00"]])
+    const rows = raw("\\02\\00\\00\\01\\01\\03\\01\\01")
+    assert.deepEqual(opaque(build("rows.wat", "(module " + rows + " (func) (func i32.const 1 if end))")),
+      [["metadata.code.branch_hint", "0200000101030101"]])
+    for (const text of [
+      "(module " + empty + ")", simple.replace("before code", "after code"),
+      simple.replace(empty, empty + " " + empty), fixture.replace("(module", "(module " + empty),
+      '(module ' + raw("\\01\\00\\00") + ' (import "h" "f" (func)) (func))',
+    ]) assert.match(reject(text), /invalid branch hint/)
+    assert.match(run("test", source.replace("(module", "(module " + raw("\\01\\00\\01\\03\\01\\00")), 2),
+      /invalid branch hint/)
   })
 }
 
-if (customOnly) {
-  for (const [i, path] of args.slice(1).entries()) {
-    const stage = i ? "C3" : "C1"
-    const guest = new WebAssembly.Module(readFileSync(path))
-    const build = (file, text) => compile(guest, file, text)
-    const reject = text => compile(guest, "bad.wat", text, 2)
-    customCases(stage, build, reject)
-    guestCustomCases(stage, guest, build, reject)
-  }
-} else if (!referenceOnly) {
-  test("native CLI runs both branches of a prebuilt WABT module", () => {
+if (!referenceOnly) {
+  if (!isolated) test("native CLI runs both branches of a prebuilt WABT module", () => {
     const binary = assemble(mainModule(fixture))
     const { rows, stripped } = inspect(binary)
     assert.deepEqual(rows, classify(0))
@@ -316,11 +340,15 @@ if (customOnly) {
     }
   })
 
-  for (const [stage, guest] of [["C0", null], ["C1", new WebAssembly.Module(readFileSync(args[0]))],
-    ["C3", new WebAssembly.Module(readFileSync(args[1]))]]) {
+  const stages = (isolated ? args.slice(1) : args)
+    .map((path, i) => [i ? "C3" : "C1", new WebAssembly.Module(readFileSync(path))])
+  if (!isolated) stages.unshift(["C0", null])
+  for (const [stage, guest] of stages) {
     const build = (file, text) => compile(guest, file, text)
     const reject = text => compile(guest, "bad.wat", text, 2)
     customCases(stage, build, reject)
+    if (guest) guestCustomCases(stage, guest, build, reject)
+    if (customOnly) continue
     const graph = (transform = text => text) => [
       build("classify.wat", transform(padded)),
       build("entry.wat", transform(entry)),
@@ -379,6 +407,8 @@ if (customOnly) {
       const bytes = covered(fixture)
       const { rows, stripped } = inspect(bytes)
       assert.deepEqual(stripped, covered(plain(fixture)))
+      const raw = '(@custom "metadata.code.branch_hint" (before code) "\\01\\00\\02\\0b\\01\\00\\14\\01\\01")'
+      assert.deepEqual(covered(plain(fixture).replace("(module", "(module " + raw)), bytes)
       assert.equal(rows.length, 2)
       for (const [i, [index, offset, opcode, value]] of rows.entries()) {
         const original = classify(0)[i]
@@ -389,7 +419,51 @@ if (customOnly) {
       assert.deepEqual([api.classify(0), api.classify(1)], [42, 4])
     })
 
-    test(stage + " balanced unknown annotations act as whitespace", () => {
+    if (guest) test(stage + " folded prefixes belong to the operator after its nested condition", () => {
+      const source = String.raw`(module
+        (func (export "main") (result i32) (test (args) (expect 42))
+          (@metadata.code.branch_hint "\01")
+          (if (result i32)
+            (@metadata.code.branch_hint "\00")
+            (if (result i32) (i32.const 1) (then (i32.const 1)) (else (i32.const 0)))
+            (then (i32.const 42)) (else (i32.const 13)))))`
+      const suite = compile(guest, "nested.watt", source, 0, "test")
+      const binary = read("production.wasm")
+      assert.deepEqual(inspect(suite).rows, [])
+      const { rows, stripped } = inspect(binary)
+      assert.deepEqual(rows, [[0, 3, "if", 0], [0, 11, "if", 1]])
+      assert.deepEqual(stripped, build("plain.watt", plain(source)))
+      assert.equal(instance(binary).main(), 42)
+      assert.equal(instance(suite, { target: instance(binary) }).test_main(), 1)
+      const mapped = compile(guest, "nested.watt", source, 0, "mapped")
+      assert.deepEqual(mapped.subarray(0, binary.length), binary)
+      build("leaf.watt", source)
+      const signature = '(module (import-source "leaf.watt" "main" (type $T (func (result i32)))) (func (type $T) i32.const 0))'
+      const checked = build("type-only.watt", signature)
+      assert.equal([...sections(checked)].some(s => s.name === "metadata.code.branch_hint"), false)
+    })
+
+    if (guest) test(stage + " raw hints follow widened type and reference indices", () => {
+      build("leaf.wat", "(module " + "(func)".repeat(128) + ' (func (export "f")))')
+      const raw = String.raw`(@custom "metadata.code.branch_hint" (before code) "\01\01\01\0b\01\01")`
+      const text = `(module
+        (import-source "leaf.wat" "f" (func $f))
+        (export "f" (func $f))
+        ${raw}
+        (func (export "main")
+          ref.func $f drop
+          block (result i32 i32) i32.const 0 i32.const 1 end
+          if end drop))`
+      const binary = build("indices.watt", text)
+      const { rows, stripped } = inspect(binary)
+      // Local offset 11 = locals 1 + ref.func/drop 3 + block 2 + two
+      // constants 4 + end 1. Both index encodings grow by one byte.
+      assert.deepEqual(rows, [[129, 13, "if", 1]])
+      assert.deepEqual(stripped, build("plain.watt", text.replace(raw, "")))
+      instance(binary).main()
+    })
+
+    if (!guestOnly) test(stage + " balanced unknown annotations act as whitespace", () => {
       const control = plain(fixture)
       const unknown = String.raw`(@unknown (import-source "absent.watt") (@nested "x)") (; ) ;))`
       assert.deepEqual(build("notes.wat", control.replace("br_if $done", unknown + " br_if $done")),
