@@ -281,6 +281,14 @@ def reviewed_mapping(spec, status, output, reviewed):
         "classifier failed for a reason other than pending exact mapping review")
 
 
+def check_supervisor_traces(directory, kept):
+    # Keep the actual supervisor stop and reap evidence after finalization
+    # collects the original trace directory.
+    original = {p.name: digest(p) for p in directory.glob("trace.*")}
+    require(original and original == {p.name: digest(p) for p in kept.glob("trace.*")},
+            "retained thread supervisor traces differ")
+
+
 def check_harness(attempt, processes, objects, kind, names):
     # The tracer and the actual libtest harness must both succeed. Child
     # CLIs may legitimately fail while exercising rejection paths.
@@ -359,6 +367,8 @@ def finalize(root, work, receipt, reviewed):
             require(SHARDS["group_pass"]((kept / "output.log").read_text(),
                     selection["run"], len(selection["all"]) - len(selection["run"])),
                     "scope exact test result differs")
+            if mode == "threads" and kind == "integration":
+                check_supervisor_traces(directory, kept)
             processes = EXTRA.trace_processes(directory, objects)
             check_harness(json.loads((kept / "attempt.json").read_text()), processes,
                           objects, kind, selection["run"])

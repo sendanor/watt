@@ -190,9 +190,13 @@ clears. The ordinary shipping pair and uninstrumented tests do not compile
 this adapter. A separate watchdog owns the tracer; runner death or expiry
 terminates its process group, and strace kills tracees on tracer death.
 Each normal process must have one matching module/PID raw profile opened
-by that actual traced PID or its own CLONE_THREAD descendant. A genuinely
-SIGKILLed hidden worker has no admissible raw profile; the actual integration
-test must still prove cancellation/reaping and successful subsequent run.
+by that actual traced PID or its own CLONE_THREAD descendant. Only a
+supervised stop in the park/send or busy/observe tests may omit the
+hidden worker's profile. The matching supervisor must create that child,
+successfully send SIGKILL to its PID, reap it with that signal and exit 2.
+Check the exact inputs, entry names, cancellation flags and retained traces.
+The integration tests still have to prove cancellation or deadline expiry
+and a successful subsequent run.
 Do not count discovery, build-script, test harness or killed-worker counters.
 Merge only verified raw files per exact executable using failure-mode=any.
 Retain all producer, profile, artifact and test receipts.
