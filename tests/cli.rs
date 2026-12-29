@@ -29,6 +29,127 @@ fn hello_and_byte_buffers() {
 }
 
 #[test]
+fn explicit_wasm_profile_is_a_request_not_host_authority() {
+    let p = Project::new("wasm-profile-request");
+    p.put("hello.wat", include_str!("../examples/hello.wat"));
+    assert_eq!(
+        p.cli(&["run", "hello.wat", "--wasm-profile", "deterministic"], 0),
+        "42\n"
+    );
+    let raw =
+        wat::parse_str("(module (func (export \"main\") (result i32) i32.const 42))").unwrap();
+    fs::write(p.0.join("plain.wasm"), &raw).unwrap();
+    assert_eq!(p.cli(&["run", "plain.wasm"], 0), "42\n");
+    assert_eq!(
+        p.cli(&["run", "--wasm-profile", "deterministic", "plain.wasm"], 0),
+        "42\n"
+    );
+    // Even stable input needs a separate operator grant when explicitly
+    // selecting the relaxed profile. Missing input must not be read first.
+    for source in ["plain.wasm", "missing.wasm"] {
+        let log = p.cli(&["run", source, "--wasm-profile", "relaxed-simd"], 2);
+        assert!(
+            log.contains("not authorized by the native host operator"),
+            "{log}"
+        );
+    }
+    for args in [
+        vec!["run", "missing.watt", "--wasm-profile", "relaxed-simd"],
+        vec![
+            "run",
+            "missing.wasm",
+            "--disk",
+            "missing.disk",
+            "--wasm-profile",
+            "relaxed-simd",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasi",
+            "--wasm-profile",
+            "relaxed-simd",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--root",
+            "missing",
+            "--wasm-profile",
+            "relaxed-simd",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--allow-git",
+            "--wasm-profile",
+            "relaxed-simd",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--allow-ai",
+            "echo",
+            "--wasm-profile",
+            "relaxed-simd",
+        ],
+    ] {
+        let log = p.cli(&args, 2);
+        assert!(
+            log.contains("requires a pure native .wasm run"),
+            "{args:?}: {log}"
+        );
+    }
+    for (args, expected) in [
+        (
+            vec!["run", "missing.wasm", "--wasm-profile"],
+            "missing value for --wasm-profile",
+        ),
+        (
+            vec!["run", "missing.wasm", "--wasm-profile", "RELAXED-SIMD"],
+            "expected --wasm-profile",
+        ),
+        (
+            vec![
+                "run",
+                "missing.wasm",
+                "--wasm-profile",
+                "deterministic",
+                "--wasm-profile",
+                "relaxed-simd",
+            ],
+            "duplicate argument --wasm-profile",
+        ),
+        (
+            vec!["test", "missing.wasm", "--wasm-profile", "relaxed-simd"],
+            "unexpected argument",
+        ),
+        (
+            vec![
+                "build",
+                "missing.wasm",
+                "--wasm-profile",
+                "relaxed-simd",
+                "-o",
+                "untouched.wasm",
+            ],
+            "unexpected argument",
+        ),
+        (
+            vec!["prove", "missing.wasm", "--wasm-profile", "relaxed-simd"],
+            "unexpected argument",
+        ),
+    ] {
+        let log = p.cli(&args, 2);
+        assert!(log.contains(expected), "{args:?}: {log}");
+    }
+    assert_eq!(p.read("plain.wasm"), raw);
+    assert!(!p.0.join("untouched.wasm").exists());
+    assert!(!p.0.join("missing.disk").exists());
+    assert_eq!(p.cli(&["run", "plain.wasm"], 0), "42\n");
+}
+
+#[test]
 fn reusable_suite_and_independent_changes() {
     let p = Project::new("suite");
     p.put("square.watt", SQUARE);

@@ -159,6 +159,24 @@ fn module_name(path: &Path) -> Result<&str> {
     ensure!(binary(path), "disk execution requires a .wasm module");
     path.to_str().context("invalid module path")
 }
+// Selecting a profile is a request, never host authorization. This closed
+// transport type is intentionally separate from the trusted execution profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestedWasmProfile {
+    Deterministic,
+    RelaxedSimd,
+}
+
+impl RequestedWasmProfile {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "deterministic" => Ok(Self::Deterministic),
+            "relaxed-simd" => Ok(Self::RelaxedSimd),
+            _ => bail!("expected --wasm-profile deterministic or relaxed-simd"),
+        }
+    }
+}
+
 // TODO WATT-143 Admit build jobs against shared resource reservations before launch.
 fn cli(args: Vec<String>) -> Result<u8> {
     #[cfg(target_os = "linux")]
@@ -227,6 +245,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut image = None;
     let mut input = None;
     let mut root = None;
+    let mut wasm_profile = RequestedWasmProfile::Deterministic;
     let mut wasi = false;
     let mut shell = false;
     let mut git = false;
@@ -289,6 +308,9 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 image = Some(PathBuf::from(value()?))
             }
             "--root" => root = Some(PathBuf::from(value()?)),
+            "--wasm-profile" if command == "run" => {
+                wasm_profile = RequestedWasmProfile::parse(&value()?)?;
+            }
             "--wasi" if command == "run" && !wasi => wasi = true,
             "--allow-git" if command == "run" => git = true,
             "--allow-ai" if command == "run" && ai.is_none() => ai = Some(value()?),
@@ -347,6 +369,25 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "--verify-cache requires native files"
     );
     let path = input.context("missing input file")?;
+    // TODO WATT-068 Bind this request to an independently authorized native
+    // operator capability before enabling the private relaxed engine.
+    // Reject incompatible routes and missing authority before reading input,
+    // creating a disk, compiling, or entering any deterministic cache.
+    if wasm_profile == RequestedWasmProfile::RelaxedSimd {
+        ensure!(
+            binary(&path)
+                && image.is_none()
+                && root.is_none()
+                && !wasi
+                && !shell
+                && !git
+                && ai.is_none()
+                && ai_command.is_none()
+                && requests.is_none(),
+            "relaxed-simd requires a pure native .wasm run without host or disk grants"
+        );
+        bail!("relaxed-simd is not authorized by the native host operator");
+    }
     ensure!(
         requests.is_none() || matches!(ai_command.as_deref(), Some("generate" | "optimize")),
         "--ai-requests requires --ai-command generate or optimize"
