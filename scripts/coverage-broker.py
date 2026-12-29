@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import stat
@@ -62,7 +63,7 @@ def producer_records(root, unit, proof_binary):
     cases = unit["names"]
     require(cases.count(CASE) == 1, "operator case missing from ordinary discovery")
     results = {}
-    for step, count in (("provision", 1), ("restart", 2)):
+    for step, count in (("provision", 1), ("restart", 2), ("gate", 1)):
         record = decode((root / (step + ".json")).read_bytes())
         out = (root / (step + ".stdout")).read_bytes()
         summary = (f"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
@@ -76,7 +77,18 @@ def producer_records(root, unit, proof_binary):
     output = (root / "restart.stdout").read_bytes()
     module = (root / "reference/reference.wasm").read_bytes()
     results["producer"] = PROOF["witnesses"](output, root / "service.json", module, results["restart"])
-    require(len(set(results.values())) == 3 and all(type(pid) is int and pid > 0 for pid in results.values()),
+    gate = (root / "gate-request.bin").read_bytes()
+    leaf = decode(gate)["leaf"]
+    controller = decode((root / "controller.json").read_bytes())
+    require(leaf["main_pid"] == results["gate"] and leaf["cgroup"] == controller["unit"]
+            and [leaf["device"], leaf["inode"]] == controller["identity"]
+            and leaf["invocation"] == controller["invocation"]
+            and bytes(decode(gate)["plan"]["compiler"]).hex() ==
+            decode((root / "request.json").read_bytes())["pins"]["WATT_BUILD_CLI_SHA256"],
+            "gate identity differs")
+    child = PROOF["gate_frame"]((root / "gate-result.bin").read_bytes(), gate, module)
+    require(child not in results.values(), "reused gate worker identity")
+    require(len(set(results.values())) == 4 and all(type(pid) is int and pid > 0 for pid in results.values()),
             "reused or invalid operator PID")
     return results
 
@@ -98,6 +110,80 @@ def profiles(root, discovery, producers):
     return result
 
 
+def verify_ledger(root, original, config, controller):
+    # The retained copy gets new inodes. Replay the header against the
+    # controller's namespace and the original identities, not this checkout.
+    initial = (root / "ledger-1.tsv").read_bytes()
+    final = (root / "ledger-4.tsv").read_bytes()
+    service = decode((root / "service.json").read_bytes())
+    epoch = service["admission"]["epoch"]
+    config["admission"]["epoch"] = epoch
+    require(re.fullmatch("[0-9a-f]{32}", epoch) and service == config,
+            "broker epoch or policy differs")
+    values = initial.decode().strip().split("\t")
+    require(len(values) == 13 and all(v.isdecimal() and int(v) > 0 for v in values[1:3]),
+            "invalid ledger gate")
+    budget = config["admission"]["budget"]
+    same = [*values[1:3], epoch, *controller["namespace"], controller["mount"],
+            *budget["cpus"], budget["memory_bytes"], budget["disk_bytes"], budget["tasks"], budget["jobs"]]
+
+    def row(*fields):
+        return ("\t".join(map(str, fields)) + "\n").encode()
+
+    require(initial == row("watt-admission-v3", *same, 1)
+            and final == (root / "ledger/ledger").read_bytes(),
+            "broker ledger snapshot differs")
+    magic, payload = (root / "journal/journal").read_bytes().split(b"\n", 1)
+    require(magic == b"WATT build journal v2" and payload[:32] == hashlib.sha256(payload[32:]).digest(),
+            "invalid broker journal digest")
+    journal = decode(payload[32:])
+    binding = bytes(journal["binding"])
+    states = [record["state"] for record in journal["records"]]
+    require(len(binding) == 32 and [(s["state"], s["status"]) for s in states] ==
+            [("Terminal", "Cancelled"), ("WorkerTerminal", "Succeeded"), ("WorkerTerminal", "Failed")],
+            "incomplete broker retirement")
+    charges = [s["retained_bytes"] for s in states[1:]]
+    require(all(type(charge) is int and 0 < charge <= config["admission"]["worker"]["disk_bytes"]
+                for charge in charges), "invalid retained storage charge")
+    rows = final.decode().splitlines()
+    require(len(rows) == 2, "unexpected surviving ticket")
+    store = rows[1].split("\t")
+    require(len(store) == 6 and all(v.isdecimal() and int(v) > 0 for v in store[2:4])
+            and final == row("watt-admission-v4", *same, 4)
+            + row("store", os.fsencode(original / "products").hex(), *store[2:4], binding.hex(), sum(charges)),
+            "broker retained ledger differs")
+
+
+def verify_receipts(root, request):
+    result = decode((root / "verified.json").read_bytes())
+    need = request["floor"] + PROOF["DISK"]
+    require(result.get("event") == "verified" and type(result.get("free")) is int
+            and result["free"] >= need and result.get("module") == digest(root / "reference/reference.wasm")
+            and result.get("output_sha256") == digest(root / "restart.stdout"),
+            "broker final event, headroom, module or output differs")
+    launch = decode((root / "launch.json").read_bytes())
+    require((root / "launch-status.json").read_bytes() == b"0\n"
+            and launch[0] == request["pins"]["WATT_SYSTEMD_RUN"] and launch[-3] == "--controller"
+            and launch[-1] == digest(root / "request.json")
+            and f'--unit={request["unit"]}' in launch, "broker launcher did not confirm these results")
+    original = Path(launch[-2])
+    controller = decode((root / "controller.json").read_bytes())
+    unit = Path(controller["unit"])
+    require(original.is_absolute() and unit.is_relative_to(PROOF["CGROUP"])
+            and unit.name == request["unit"] and controller["cpu"] == request["cpu"]
+            and re.fullmatch("[0-9a-f]{32}", controller["invocation"])
+            and controller["invocation"] != "0" * 32
+            and type(controller["free"]) is int and controller["free"] >= need
+            and len(controller["namespace"]) == 2
+            and all(type(v) is int and v > 0 for v in [*controller["namespace"], controller["mount"]])
+            and controller["values"] == {"cpu.max": "50000 100000", "memory.max": str(PROOF["MEMORY"]),
+                                         "memory.swap.max": "0", "pids.max": str(PROOF["TASKS"])},
+            "broker controller identity, headroom or limits differ")
+    config = PROOF["configuration"](original, request["pins"], request["cpu"], unit, request["floor"])
+    require(config == decode((root / "plan.json").read_bytes()), "broker initial policy differs")
+    verify_ledger(root, original, config, controller)
+
+
 def verify(root, unit, tree):
     plan = decode((root / "approved.json").read_bytes())
     pins = validate(plan, tree)
@@ -108,10 +194,7 @@ def verify(root, unit, tree):
             and actual == dict(pins, BROKER_PROOF=unit["binary"], BROKER_PROOF_SHA256=unit["binary_sha256"])
             and actual["WATT_BUILD_CLI_SHA256"] not in (unit["binary_sha256"], unit["cli_sha256"]),
             "broker request not bound to approved normal CLI and ordinary unit")
-    require((root / "launch-status.json").read_bytes() == b"0\n"
-            and decode((root / "verified.json").read_bytes())["output_sha256"] == digest(root / "restart.stdout")
-            and digest(root / "request.json") == decode((root / "launch.json").read_bytes())[-1],
-            "broker launcher did not confirm these results")
+    verify_receipts(root, request)
     pids = producer_records(root, unit, actual["BROKER_PROOF"])
     return profiles(root, unit["discovery"], pids)
 
@@ -161,7 +244,7 @@ def run(work, receipt):
     require(profiles(kept, unit["discovery"], producer_records(kept, unit, str(binary))) == records,
             "changed broker profiles during merge")
 
-    print("Verified operator broker restart on three ordinary unit producers.")
+    print("Verified operator broker restart on four ordinary unit producers.")
 
 
 if __name__ == "__main__":

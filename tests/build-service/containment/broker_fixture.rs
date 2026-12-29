@@ -210,11 +210,33 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
                 "provision" => provision(),
                 "restart" => restart(true),
                 "producer" => produce(),
+                "gate" => exercise_gate(),
                 _ => anyhow::bail!("unknown broker coverage role"),
             }
         }
         Err(error) => Err(error.into()),
     }
+}
+
+// A stopped transient gate cannot flush counters at normal exit. Exercise
+// this side of the protocol independently inside the approved controller.
+// No service job is published or retired by this isolated wire check.
+fn exercise_gate() -> Result<()> {
+    let compiler = tool("WATT_BUILD_CLI")?;
+    let timeout = Duration::from_secs(10);
+    drop(manager::operator_gate(timeout)?);
+    let rejected = manager::operator_gate(timeout).unwrap_err();
+    ensure!(
+        rejected.to_string() == "no permission to dispatch worker",
+        "wrong gate denial"
+    );
+    let refused = manager::serve_build(compiler.path(), compiler.digest(), timeout).unwrap_err();
+    ensure!(
+        refused.to_string() == "missing build plan",
+        "wrong plan denial"
+    );
+    manager::serve_build(compiler.path(), compiler.digest(), timeout)?;
+    Ok(())
 }
 
 pub fn run() -> Result<()> {
