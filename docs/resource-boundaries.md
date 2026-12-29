@@ -1,6 +1,6 @@
 # Resource boundaries and measurement
 
-This is the audit and acceptance procedure for [WATT-070](../PLAN.md).
+This is the audit and acceptance procedure for [WATT-070](../CHANGELOG.md).
 The baseline below is revision `960459f`. The catalog comparison is a separate
 change at `b5db8d3`. Neither the table nor a proposed setting grants a guest
 additional resources.
@@ -252,13 +252,13 @@ recorded phase totals.
 | `65d7214`, native Wasmi jemalloc exit counts | `57453b4d549f3acf69841bbab436eae3cecd70566dc9ec21ddc7a42b01e264ec` |
 | `65d7214`, native Wasmi System API phase counts | `055e9f678e07ee39aa1d3103114ee122ceb2eb4e0794455193ee3da43617325b` |
 
-WATT-070 remains open. The [Worker measurements](../tests/studio-io/README.md#offline-worker-allocator-observations)
+The [Worker measurements](../tests/studio-io/README.md#offline-worker-allocator-observations)
 cover a separate wasm32 runtime. Its runtime and Worker source trees
 matched `5c88722` at `a9ca74e`. The compiler changed, including its
 memory64 encoding and effect checks. The [C1 and C3 comparison](guest-capacity-audit.md#compiler-capacity-after-the-typed-reference-changes)
 covers scalar signatures, stack depth and an active memory32 data segment.
-Keep the remaining tool limits, recovery checks and physical copy costs
-in the audit. Public grants and deployment policy remain unchanged.
+See the [canonical growth checks](guest-capacity-audit.md#canonical-record-growth)
+for the separate typed cases. Public grants and deployment policy remain unchanged.
 
 ## Compiler capacity receipts
 
@@ -312,5 +312,23 @@ scoped to the measured stage.
 [Sixteen additional calls](../tests/studio-io/README.md#source-tool-buffer-boundaries)
 measured formatter output, names, helpers and escaped expansion reports
 in the same staged source tool. Its source file remained unchanged from
-`07fa0d1` through `d23aa64`. The wider WATT-070 audit, including other
-source buffers and in-flight cancellation, remains open.
+`07fa0d1` through `d23aa64`. These calls check recovery in fresh instances.
+The synchronous editor measurements establish no in-flight cancellation
+guarantee.
+
+## Audit decision
+
+Keep optional local limits under host control. The historical 16 MiB
+native limit does not apply as a general default. The separate Studio
+program and tool policies retain their 8 MiB and 16 MiB boundaries.
+The local startup grant changes only the program allowance. Requests
+cannot raise it. Each distinct linear memory consumes the aggregate
+budget once, including successful growth. A rejected request leaves
+the available balance unchanged.
+
+The paired results above give no basis for removing accounting.
+Compare CPU, elapsed time, call counts and peak RSS only within each
+documented experiment. The allocator probes and logical byte counts
+describe different operations. Physical memory traffic was unavailable.
+No throughput improvement, public quota change, deployment approval
+or new language limit follows from these results.

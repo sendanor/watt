@@ -1,6 +1,6 @@
 # Guest memory and capacity audit
 
-[WATT-070](../PLAN.md) · Source snapshot `390fb86` · WATT bootstrap guests, including the WATTLE shell
+[WATT-070](../CHANGELOG.md) · Source snapshot `390fb86` · WATT bootstrap guests, including the WATTLE shell
 
 A larger host memory grant alone cannot fit a larger source in the compiler. The compiler reserves adjacent regions at fixed addresses. At `390fb86`, only its case table and report could allocate more pages. See the [later measurements](#compiler-additions-after-the-original-inventory) for branch hints and exception tags. Among the other six guests, only the source tool grows memory, and only for an explanation request. A program compiled by these tools has its own memory declaration and its own host checks.
 
