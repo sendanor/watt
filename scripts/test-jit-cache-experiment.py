@@ -35,9 +35,14 @@ def cache_entries(path):
 
 
 def main():
-    if len(sys.argv) != 4:
+    # The ordinary timing launcher cannot inherit profiles. Only the separate
+    # instrumented gate supplies a fresh directory and its own unit object.
+    coverage = len(sys.argv) == 7 and sys.argv[4] == "--coverage"
+    if coverage:
+        profiles, unit = (Path(arg).resolve(strict=True) for arg in sys.argv[5:])
+    elif len(sys.argv) != 4:
         raise SystemExit("usage: scripts/test-jit-cache-experiment.sh BASELINE_WATT CACHE_WATT")
-    run_root, baseline, candidate = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
+    run_root, baseline, candidate = [Path(arg).resolve(strict=True) for arg in sys.argv[1:4]]
     root = Path(__file__).resolve().parents[1]
     assert sys.platform == "linux"
     assert run_root.stat().st_mode & 0o777 == 0o700
@@ -64,13 +69,25 @@ def main():
         pressure = float(re.search(r"avg10=([0-9.]+)",
                                    Path("/proc/pressure/memory").read_text())[1])
         disk = shutil.disk_usage(root).free
+        if coverage:
+            disk = min(disk, shutil.disk_usage(profiles).free)
         if available < 2300 * 1024 or pressure > 5 or disk < 12 * 1024**3:
             raise RuntimeError(f"shared-host resource guard: {available / 1024:.1f} MiB, PSI {pressure}, disk {disk / 1024**3:.2f} GiB")
         if time.monotonic() >= deadline:
             raise TimeoutError("bounded single-fixture experiment")
 
+    sequence = 0
+
     def run(binary, cwd, args, settings, code, prefix=()):
+        nonlocal sequence
         resource_guard()
+        raw = None
+        if coverage and binary in (candidate, unit):
+            sequence += 1
+            lane = "cli" if binary == candidate else "unit"
+            raw = profiles / f"{lane}-{sequence}.profraw"
+            assert not raw.exists() and not raw.is_symlink()
+            settings = dict(settings, LLVM_PROFILE_FILE=str(raw))
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         start = time.monotonic()
         child = subprocess.Popen([*prefix, binary, *args], cwd=cwd, env=settings,
@@ -94,6 +111,8 @@ def main():
                 child.kill()
                 child.wait()
             raise
+        if raw is not None:
+            assert raw.is_file() and not raw.is_symlink() and raw.stat().st_size
         elapsed = time.monotonic() - start
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         assert child.returncode == code, (args, child.returncode, stdout[-300:], stderr[-300:])
@@ -194,7 +213,8 @@ def main():
     # buffers (including the private marker), or timing the tracer.
     tracer = shutil.which("strace")
     assert tracer, "strace required for cache-read evidence"
-    trace = root / "target" / f"cache-warm-read-{time.time_ns()}.trace"
+    trace = (profiles / "warm.trace" if coverage else
+             root / "target" / f"cache-warm-read-{time.time_ns()}.trace")
     write_private(trace, b"")
     project = run_root / "traced-warm"
     project.mkdir(mode=0o700)
@@ -290,6 +310,11 @@ def main():
         assert digest(project / "dev") == original_disk
     assert cache_entries(modules) == changed_entries
     print("PASS cache opt-in with Git/AI grant rejected before guest execution")
+    if coverage:
+        test = "host::cache::tests::image_engine_slots_respect_the_grant_before_and_after_reuse"
+        _, stdout, stderr = run(unit, reference, ["--exact", test], cache_env, 0)
+        assert f"test {test} ... ok".encode() in stdout and b"1 passed;" in stdout
+        print("PASS both image engines with private opt-in")
 
 
 if __name__ == "__main__":

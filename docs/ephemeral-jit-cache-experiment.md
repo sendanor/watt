@@ -1,7 +1,7 @@
 # Ephemeral native JIT cache experiment
 
 This is an isolated development experiment, not the default or an
-acceptance change. A release build cannot activate it. No persistent
+acceptance change. Release profiles without debug assertions cannot activate it. No persistent
 compiled-code cache, guest verdict cache, user-selected Wasmtime
 configuration, or unsafe Wasm deserialization interface is provided.
 
@@ -18,8 +18,9 @@ Partial/invalid opt-in in the eligible image route is rejected.
 
 Wasmtime's built-in cache hashes the exact Wasm bytes and debug data,
 compiler target and flags, ISA flags, engine features/tunables, memory
-checking and module version. In debug builds its namespace additionally
-includes the executable's modification time. The cache implementation
+checking and module version. When the cache crate's build script can
+resolve a Git revision it also uses the executable modification time.
+Otherwise it uses its package version. The cache implementation
 uses a SHA-256 filename key and creates a file exclusively before
 renaming it into place. A hit decompresses previously generated native
 code and loads it through Wasmtime's supported compilation API.
@@ -66,34 +67,20 @@ directory, never reuse it.
 
 ## Measure one original fixture
 
-This diagnostic branch ports the previously reviewed experiment to
-develop b779b4306f1e7fac77ecb574b6fa3f24dbe8112f36d322dffe75ac12f5dc5527.
-The prior 11476b2 diagnostic port applies without a conflict. The five
-bootstrap source files, host cache/engine, fixture, validator and lock
-are identical between those two bases. Preserve the newer editor
-single-compile and compatibility fixture reuse changes, and current
-MULTI_MEMORY engine and validator settings. The
-current compiler, shell and source modules changed since the old
-compile-only proof; regenerate their bytes, never reuse those older
-hashes as current.
+Pin the current revision, its Wasmtime 48.0.12 lockfile, toolchain,
+ordinary debug executable and build receipt. Use a separate target for
+the feature executable. Keep those inputs private and verify the
+ordinary and feature binary hashes before the run. Rebuild the five
+current guest tools from the same sources. Earlier engine versions
+have different compilation and cache identities.
 
-At the next naturally required native build, first identify the exact
-ordinary baseline (the clean base revision, toolchain, locked
-dependencies, successful build receipt and binary SHA-256). Reuse it
-rather than redundantly compiling another baseline. Build this isolated
-candidate feature with the existing verified dependency target only
-when it is exclusively owned by this build and prior linked evidence
-is preserved. Cargo must rebuild any mismatched input normally.
-Coordinate the resource window and run the external build watchdog.
-No new public software release is implied:
-
+    cargo build --locked --offline --bin watt
+    export CARGO_TARGET_DIR="$PWD/target/jit-experiment"
     cargo build --locked --offline --features test-jit-cache --bin watt
 
-Use a separately verified normal baseline executable from the same
-source revision before the cache experiment and the new feature
-executable. Run:
+Pass both executable paths to the launcher from a clean checkout.
 
-    scripts/test-jit-cache-experiment.sh /absolute/baseline/watt /absolute/candidate/watt
+    scripts/test-jit-cache-experiment.sh "$PWD/target/debug/watt" "$CARGO_TARGET_DIR/debug/watt"
 
 The launcher builds the five current bootstrap tools through both
 executables and compares their exact bytes and current source hashes.
@@ -127,40 +114,39 @@ It never runs the full 36-launch original integration test.
 
 ## Coverage and adoption boundary
 
-Do not merge this diagnostic branch or turn it on for an ordinary
-coverage gate. The production coverage script inventories every
-source file under src. The new feature-only helper in src would
-be missing from default lcov if the feature were absent. This is
-a real coverage-inventory blocker, not a reason to relocate or
-hide the module, lower coverage or skip any previous assertion.
+The integration gate requires two independently compiled scopes for one
+clean revision. Run the synthetic admission tests with
+`python3 -IB scripts/test-coverage-jit.py` before allocating a worker.
+The supplementary driver is designed to run inside the coverage
+launcher with its private scratch lock, ordinary receipt and fresh
+feature target. Integration requires the launcher to call both the
+preflight and the supplemental checks.
 
-Before any permanent adoption, require two explicitly recorded coverage
-scopes at the integration boundary:
+1. Run the full ordinary suite with the feature disabled. Require every
+   executable WATT line and every Rust line and function in its 69
+   production files. Keep the compatibility and independent WASI checks.
+2. Build the instrumented Linux debug CLI, unit tests and environment
+   harness with `test-jit-cache`. Check the embedded CLI path and the
+   actual Cargo artifacts before execution. Require full line and
+   function coverage of the private guard and the shared engine file.
+   Check the specific cache configuration and engine calls in the
+   instrumented CLI. Keep the two original grant-free environment cases
+   in one libtest process, on a fresh disk with a separate empty cache.
+   Their profiles must account for the runner and all 107 CLI children.
+3. Require the exact 70-file inventory. Only the guard can extend the
+   ordinary inventory. Keep each object's raw counters and exports
+   separate and retain their identities. Missing evidence fails the
+   gate. Instrumented timings are unsuitable for speed comparisons.
 
-- Production: the unchanged ordinary full test and compatibility gates,
-  cache feature disabled, all prior production source files, exact
-  100% Rust lines/functions and WATT executable lines; include every
-  new production-executable line. The production binary remains
-  feature-off. A planned inventory change must identify only
-  independently proven feature-gated code unavailable in this scope,
-  not exclude potentially executable production code.
-- Feature-only: a separate exact instrumented build with
-  `--features test-jit-cache`, run the existing reviewed ownership
-  guard unit tests plus the actual CLI negative and strict report
-  controls using fresh private directories. Add any missing guard
-  branches as focused tests; verify all optional guard/engine lines
-  and functions, report file inventory and exact hit/total counts.
-  Keep these numbers separate, require 100%, and preserve instrumented
-  objects, raw/merged coverage and source/compiler/artifact hashes.
-  The timing launcher strips LLVM_PROFILE_FILE, so use a separately
-  reviewed coverage-only invocation to retain that variable, never
-  mix instrumented timing with performance results.
+The worker needs a private evidence directory outside scratch, Linux
+`flock`, `strace`, matching LLVM tools and a real single-user mapping
+with a distinct kernel overflow UID. On a regular host the guard tests
+use `unshare --user --map-current-user` for two short processes. On an
+already mapped host, scratch must be below the verified private home.
+The preflight verifies this environment before the long run. It also
+checks the existing experiment's memory, pressure and disk requirements.
+It changes no host policy. Cache contents stay in disposable private
+scratch. The retained trace omits data buffers.
 
-The production and optional gates must explicitly account for all
-compiled source files together and report separately. Neither may
-claim missing scope was accepted, and no existing coverage threshold
-or original test may change. The normal coverage/release build
-must remain cache-off; require a distinct production artifact.
-Independent security and QA review, owner approval and exact
-coverage receipts are required before default or persistent use.
-Initial development timing is not a gate verdict.
+Ordinary builds, releases and benchmarks keep the cache disabled.
+Persistent use would require a separate design, approval and review.
