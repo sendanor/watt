@@ -177,6 +177,36 @@ def run(command, env, timeout):
             os.close(write)
 
 
+
+def group_pass(output, names, filtered):
+    # With --show-output libtest prints a terminal list of successful tests.
+    # Some unit tests write directly to stdout/stderr after the start line,
+    # and expected-panic tests insert " - should panic" before the ellipsis.
+    # Verify both the start inventory and the authoritative terminal list,
+    # not a fragile requirement that every "ok" appears on the start line.
+    expected = len(names)
+    started = re.findall(r"^test (\S+)(?: - should panic)? \.\.\.", output, re.MULTILINE)
+    if len(started) != expected or set(started) != set(names):
+        return False
+    if not re.match(rf"^\s*running {expected} tests?\n", output):
+        return False
+    _, separator, tail = output.rpartition("\nsuccesses:\n")
+    if not separator:
+        return False
+    successes, separator, summary = tail.partition("\ntest result: ")
+    if not separator:
+        return False
+    if len(re.findall(r"^test result: (?:ok|FAILED)\. [0-9]+ passed;", output, re.MULTILINE)) != 1:
+        return False
+    lines = [line for line in successes.splitlines() if line]
+    if any(not re.fullmatch(r"    [A-Za-z0-9_:]+", line) for line in lines):
+        return False
+    passed = [line[4:] for line in lines]
+    return (len(passed) == expected and set(passed) == set(names)
+            and re.fullmatch(rf"ok\. {expected} passed; 0 failed; 0 ignored; 0 measured; "
+                             rf"{filtered} filtered out; finished in [0-9.]+s\n*", summary) is not None)
+
+
 def write_json(path, value):
     with path.open("x") as out:
         json.dump(value, out, sort_keys=True)
@@ -257,16 +287,16 @@ def test_target(work):
         prefix = f"group-{kind}-{index}"
         env = os.environ | {"TMPDIR": scratch, "WATT_TEST_SCRATCH": scratch,
                             "LLVM_PROFILE_FILE": str(work / (prefix + "-%m-%p.profraw"))}
-        command = [binary, "--show-output"]
+        command = [binary, "--show-output", "--format", "pretty"]
         if kind in SHARDED:
-            command += ["--exact", *selected, "--format", "pretty", "--test-threads=1", "--color", "never"]
+            command += ["--exact", *selected, "--test-threads=1", "--color", "never"]
         try:
             status, output = run(command, env, 600 * len(selected))
         except OSError as error:
             STOP.set()
             return False, f"Could not start test group: {error}\n", []
         profiles = sorted(work.glob(prefix + "-*.profraw"))
-        valid = (status == 0 and EXACT["exact_pass"](output, selected)
+        valid = (status == 0 and group_pass(output, selected, len(names) - len(selected))
                  and profiles and all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in profiles))
         if not valid:
             STOP.set()

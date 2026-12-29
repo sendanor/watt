@@ -47,8 +47,14 @@ time.sleep(0.1)
 if mode != "missing-profile": profile.write_bytes(",".join(selected).encode())
 print(f"running {len(selected)} tests")
 for name in selected:
-    if mode != "omitted" or name != selected[0]: print(f"test {name} ... ok")
-print(f"test result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")
+    if mode == "omitted" and name == selected[0]: continue
+    if name == "alpha": print(f"test {name} ... native output\nok")
+    elif name == "beta": print(f"test {name} - should panic ... ok")
+    else: print(f"test {name} ... ok")
+print("\nsuccesses:\n\nsuccesses:")
+for name in selected:
+    if mode != "terminal-omitted" or name != selected[0]: print(f"    {name}")
+print(f"\ntest result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measured; {len(names)-len(selected)} filtered out; finished in 0.01s\n")
 """
 
 
@@ -188,6 +194,9 @@ class ShardTests(unittest.TestCase):
 
     def test_omitted_case(self):
         self.assertEqual(self.run_case("omitted").returncode, 2)
+
+    def test_omitted_terminal_success(self):
+        self.assertEqual(self.run_case("terminal-omitted").returncode, 2)
 
 
 if __name__ == "__main__":
