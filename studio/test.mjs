@@ -6973,3 +6973,40 @@ test("Studio's fixed benchmark report allowance counts UTF-8 bytes", () => {
 
 import { indexTransferTests } from "./test-index-transfer.mjs";
 indexTransferTests({ modules, env, post, dir });
+
+test("only the local host selects a run and a refusal cannot retry on Wasmi", async () => {
+  const owner = "local-run-host";
+  const path = "answer.watt";
+  const files = { [path]: '(module (func (export "main") (result i32) i32.const 42))' };
+  const bytes = compile(modules.compiler, files, path);
+  await commit(env.DB, owner, {
+    revision: 0, directories: [], files, artifacts: { "answer.wasm": encode(bytes) },
+  });
+  const before = storedDisk(owner);
+  const seen = [];
+  const denial = { passed: false, errorCode: "host_error", output: "Error: Native execution failed" };
+  const local = {
+    owner,
+    async run(actor, revision, stamp, module) {
+      seen.push({ actor, revision, stamp, bytes: encode(module) });
+      return denial;
+    },
+  };
+  const action = { action: "shell", raw: "run answer.wasm", revision: 1 };
+  const forged = { ...action, run: true, nativeConfig: { enabled: true } };
+  assert.deepEqual(await post(forged, owner, "/api/studio", { "X-Watt-Native": "1" }),
+    { revision: 1, passed: true, output: "42" });
+  assert.deepEqual(await post(action, owner, "/api/studio", {}, local), { revision: 1, ...denial });
+  const call = (args) => post({
+    method: "tools/call", id: 1, jsonrpc: "2.0", params: { name: "run", arguments: args },
+  }, owner, "/mcp", {}, local);
+  assert.equal((await call({ path, call: null })).error.code, -32602);
+  const { result } = await call({ path });
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent, { revision: 1, path, ...denial });
+  assert.equal(seen.length, 2);
+  assert.ok(seen[0].stamp);
+  for (const selection of seen)
+    assert.deepEqual(selection, { actor: owner, revision: 1, stamp: seen[0].stamp, bytes: encode(bytes) });
+  assert.deepEqual(storedDisk(owner), before);
+});

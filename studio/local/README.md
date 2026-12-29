@@ -268,9 +268,21 @@ node --test --test-concurrency=1 studio/local/job-service.test.mjs
 
 To include the real native fixtures, set `WATT_NATIVE_TEST_EXECUTABLE` to
 the absolute path of a reviewed local WATT binary and set
-`WATT_NATIVE_TEST_SHA256` to its independently verified digest. Run
-`node --test --test-concurrency=1 studio/local/native.test.mjs studio/local/job-service.test.mjs`.
-Unset both variables to skip only the real binary cases.
+`WATT_NATIVE_TEST_SHA256` to its independently verified digest. For the
+listener checks, also export `WATT_NATIVE_TEST_STAGE` with the absolute
+path of the sealed local stage and `WATT_NATIVE_TEST_STAGE_SHA256` with
+the SHA-256 of its `local-stage.json`. Use a matching clean checkout
+and keep these variables out of the server startup configuration.
+
+```sh
+node --test --test-concurrency=1 studio/local/native*.test.mjs studio/local/job-service.test.mjs
+node --test --test-concurrency=1 studio/local/check-engine-fuel.mjs
+```
+
+The startup check boots the actual server on loopback with the interpreter,
+then restarts it with the same disk and an explicit native configuration.
+The other checks cover stale results, shared UI and MCP quotas, disconnects,
+deadline expiry and confirmed shutdown during execution.
 
 The test exercises the actual shared service for persistent authenticated
 workspace reads/writes, stale revision denial, explicit MCP read scope and
