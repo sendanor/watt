@@ -1,15 +1,68 @@
 # Supervised build and broker restart proof
 
 The [operator test](broker-proof.rs) sits outside ordinary Cargo discovery.
-Both the entry point and its child test are ignored by default. Running
-the proof requires explicit opt-in. The
-[fixture](broker_fixture.rs) uses the real local broker, shared ledger,
-private journal, cooperative gate and sealed products. This proof targets a
-cooperative build host with an enforced **dedicated service volume**. It
-does not establish smaller per-job quotas on a shared filesystem, allow
-untrusted native programs, recover a crashed process or expose a new command.
+All three operator tests are ignored by default. Running the proof
+requires explicit opt-in. The [fixture](broker_fixture.rs) uses the real
+local broker, shared ledger, private journal, cooperative gate and sealed
+products. It covers graceful producer exit and a fresh reader. It does
+not authorize hostile native programs, recover a crashed process or
+expose a new command.
 
-## Provision the proof
+## Run on a trusted cooperative worker
+
+Reserve one CPU under the existing physical host lock, with enough capacity
+for the controller, one simultaneous worker and the launcher. Keep the
+lock until the transient units exit. A fresh proof ledger only coordinates
+these jobs inside that reservation. Never substitute it for the host lock.
+Require the [Linux supervisor prerequisites](README.md), Python 3.11 or
+newer, and a user manager with CPU, memory and PID accounting. Exclude all
+other writers to the proof roots and tools. Use the same reviewed checkout
+for both Rust programs and the launcher.
+
+Prepare the [gate](proof.rs) with the compile-time canonical
+`WATT_BUILD_CLI` and `WATT_BUILD_CLI_SHA256` of the sealed ordinary CLI.
+Compile [broker-proof.rs](broker-proof.rs) separately using the matching
+native unit test compiler and retained locked dependencies as described
+below. Export the following absolute canonical paths. For each, also
+export the reviewed lowercase hex digest in the variable with suffix
+`_SHA256`, including `BROKER_PROOF_SHA256`.
+
+- `WATT_BUILD_CLI`, `WATT_GATE` and `BROKER_PROOF` on the same mount as the
+  fresh proof root. Use mode 0500 for the CLI.
+- `WATT_SYSTEMCTL` and `WATT_SYSTEMD_RUN` for the user manager.
+
+Set `NEW_ROOT` to an absent absolute path directly under a private,
+canonical directory. Supply the approved positive free space floor in
+bytes as `FLOOR`. Run this command only with explicit permission for
+**trusted cooperative** storage. The helper also reserves 64 MiB above
+the floor, with 16 MiB per worker. The floor and allocated-block checks
+are cooperative observations and do not enforce a physical quota.
+
+```sh
+WATT_BROKER_PROOF=1 WATT_BROKER_STORAGE=trusted-cooperative \
+  WATT_BROKER_FREE_FLOOR_BYTES="$FLOOR" \
+  taskset -c "$CPU" python3 -IB tests/build-service/containment/broker-run.py "$NEW_ROOT"
+```
+
+The [launcher](broker-run.py) uses a fresh, nonpersistent user service
+with 50% CPU, 1 GiB memory, no swap, 48 tasks and a 360 s runtime limit.
+The gate and compiler share a separate transient service on the same CPU
+with 50%, 512 MiB, no swap, 12 tasks and a 60 s runtime limit. The launcher
+keeps stdout and stderr separate and records the actual command, timings,
+exit status, control values and mount identity. It checks all three exact
+test names. Only `supervised_build_provision_new_ledger` can create the new
+epoch. This runs inside the controller mount namespace before the live and
+restart processes. A separate reference build must return 42.
+
+Require launcher status 0 and the final verified record. Retain the private
+directory, including `restart.stdout`, both ledger snapshots, tool pins,
+configuration, raw result data and diagnostics. Verify ticket progression
+from 1 to 4, no pending records, and byte-identical `WATT_BROKER_WITNESS`
+and `WATT_BROKER_RESTART` payloads separated by `WATT_BROKER_REAP`.
+A timeout or failure leaves the evidence for investigation. Do not retry
+in place or reset an unsettled ledger.
+
+## Manual provisioning with a dedicated volume
 
 Obtain explicit approval for this worker, its storage and the physical host
 reservation. Keep the existing host lock and the same mount namespace.
@@ -31,7 +84,7 @@ settings and retain the original configuration for the whole run.
   memory and host task request, a 60 s runtime and 1.5 s stop limit.
 - Configure `admission.host.service_unit`. The proof verifies live controls
   and checks the volume's **total** capacity against `volume_bytes`, bounded
-  by the approved host budget. Free space alone never qualifies. Allow space
+  by the approved host budget. Free space alone never qualifies for quota mode. Allow space
   for the sealed CLI, source, ledger, journal and retained products as well
   as the active worker. Keep the scratch and profile roots empty.
 - Set `WATT_BROKER_JOURNAL` and `WATT_BROKER_PRODUCTS` to separate fresh
@@ -57,13 +110,15 @@ printf '%s' '(module (func (result i32) f32.const 0))' > reject.watt
 sha256sum reference.wasm
 ```
 
-## Explicit operator run
+## Standalone test and manual run
 
 Build the standalone test with the matching locked native unit build's
 Rust compiler, edition 2021, `--test`, dependency search path, exact
 `--extern` artifacts, build-script output and Cargo environment. Use
 `tests/build-service/containment/broker-proof.rs` in place of the ordinary
-unit root. Give the output its own path in `BROKER_PROOF`. Check that the
+unit root. Retain `CARGO_BIN_NAME=watt`, the matching
+`CARGO_PKG_VERSION`, `CARGO_MANIFEST_DIR` and `OUT_DIR` containing the matching
+`source.wasm` and `compiler.wasm`. Give the output its own path in `BROKER_PROOF`. Check that the
 exact name below occurs once in its test inventory. Clear cache overrides
 and run only that name on the approved host.
 
