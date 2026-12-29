@@ -1,0 +1,1296 @@
+use super::*;
+use crate::build_jobs::{execute, Job, Limits, Product, Scratch};
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn fixture(id: &str) -> Result<(Scratch, Project)> {
+    let dir = std::env::var_os("WATT_TEST_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .canonicalize()?
+        .join(format!(
+            "watt-broker-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    let cleanup = Scratch(dir.clone());
+    let root = dir.join("source");
+    let storage = dir.join("jobs");
+    let output = dir.join("output");
+    for path in [&root, &storage, &output] {
+        DirBuilder::new().mode(0o700).create(path)?;
+    }
+    // The routing tests never launch a real compiler. A small immutable
+    // identity fixture avoids hashing or building a second toolchain.
+    let compiler = dir.join("compiler");
+    fs::write(&compiler, b"broker fixture")?;
+    let project = Project::with_compiler(
+        id.into(),
+        root,
+        storage,
+        output,
+        Limits {
+            files: 2,
+            input_bytes: 4096,
+            output_bytes: 8192,
+            time: Duration::from_secs(30),
+            jobs: 4,
+        },
+        compiler,
+    )?;
+    Ok((cleanup, project))
+}
+const READER: Grants = Grants {
+    build: false,
+    test: false,
+    read: true,
+    cancel: false,
+};
+const EMPTY: Grants = Grants {
+    build: false,
+    test: false,
+    read: false,
+    cancel: false,
+};
+
+fn receipt(project: &Project, job: &str, status: Status) -> Receipt {
+    Receipt {
+        identity: Identity {
+            version: 1,
+            project: project.id.clone(),
+            job: job.into(),
+            generation: 1,
+            recipe: Recipe::Build,
+            entry: "example.watt".into(),
+            snapshot: "a".repeat(64),
+            compiler_sha256: project.pin.clone(),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            limits: project.limits,
+            host_limits: project.host_limits.clone(),
+        },
+        status,
+        exit_code: (status == Status::Succeeded).then_some(0),
+        elapsed: Duration::ZERO,
+        queued_for: None,
+        error: None,
+    }
+}
+
+#[test]
+fn broker_limits_registration_and_keeps_project_authorization_across_clients() -> Result<()> {
+    let (_a, mut a) = fixture("a")?;
+    let (_b, b) = fixture("b")?;
+    let (_duplicate, duplicate) = fixture("a")?;
+    let job = "completed";
+    let saved = receipt(&a, job, Status::Succeeded);
+    let overlapping = Project::with_compiler(
+        "alias".into(),
+        a.root.clone(),
+        a.storage.clone(),
+        a.output.clone(),
+        a.limits,
+        a.compiler.clone(),
+    )?;
+    a.jobs.insert(
+        job.into(),
+        Job {
+            receipt: saved,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            products: vec![Product::new(
+                "module.wasm",
+                "application/wasm",
+                b"\0asm\x01\0\0\0".to_vec(),
+            )],
+        },
+    );
+    let mut broker = Broker::new(2, 4)?;
+    broker.register(a)?;
+    assert!(broker.register(duplicate).is_err());
+    assert!(broker.register(overlapping).is_err());
+    broker.register(b)?;
+    let cli = broker.authorize("a", READER)?;
+    let mcp = broker.authorize("a", READER)?;
+    let other = broker.authorize("b", READER)?;
+    let denied = broker.authorize("a", EMPTY)?;
+    assert!(broker.authorize("unknown", READER).is_err());
+    assert!(broker.authorize("a", READER).is_err());
+
+    let result = broker.dispatch(&cli, Request::Result { job: job.into() })?;
+    assert!(matches!(result, Response::Result { receipt } if receipt.identity.job == job));
+    let list = broker.dispatch(&mcp, Request::List { job: job.into() })?;
+    assert!(matches!(list, Response::List { artifacts, .. } if artifacts.len() == 1));
+    let get = |offset, length| Request::Get {
+        job: job.into(),
+        artifact: "module.wasm".into(),
+        offset,
+        length,
+    };
+    let first = broker.dispatch(&cli, get(0, 4))?;
+    assert!(
+        matches!(first, Response::Get { bytes, offset: 0, artifact, .. }
+        if bytes.as_slice() == b"\0asm" && artifact.length == 8)
+    );
+    let second = broker.dispatch(&mcp, get(4, CHUNK_BYTES))?;
+    assert!(
+        matches!(second, Response::Get { bytes, offset: 4, .. } if bytes.as_slice() == b"\x01\0\0\0")
+    );
+    for request in [get(8, 1), get(0, 0), get(0, CHUNK_BYTES + 1)] {
+        assert!(broker.dispatch(&cli, request).is_err());
+    }
+    assert!(broker.dispatch(&other, get(0, 4)).is_err());
+    assert!(broker.dispatch(&denied, get(0, 4)).is_err());
+    assert!(broker
+        .dispatch(&cli, Request::Cancel { job: job.into() })
+        .is_err());
+    assert!(broker
+        .dispatch(
+            &cli,
+            Request::Submit {
+                recipe: Recipe::Build,
+                entry: "example.watt".into()
+            }
+        )
+        .is_err());
+    assert!(broker
+        .dispatch(
+            &cli,
+            Request::Pull {
+                job: job.into(),
+                artifact: "module.wasm".into(),
+                destination: "output.wasm".into()
+            }
+        )
+        .is_err());
+    assert!(fs::read_dir(&broker.projects["a"].output)?.next().is_none());
+
+    broker.revoke(&cli)?;
+    assert!(broker.dispatch(&cli, get(0, 4)).is_err());
+    assert!(broker.dispatch(&mcp, get(0, 4)).is_ok());
+    let writer = broker.authorize(
+        "a",
+        Grants {
+            build: true,
+            cancel: true,
+            ..EMPTY
+        },
+    )?;
+    assert!(matches!(
+        broker.dispatch(&writer, Request::Cancel { job: job.into() })?,
+        Response::Cancel {
+            status: Status::Succeeded,
+            ..
+        }
+    ));
+    // This grant does not allow test, and an authorized build must still
+    // use the registered source closure (no escaping absolute path).
+    assert!(broker
+        .dispatch(
+            &writer,
+            Request::Submit {
+                recipe: Recipe::Test,
+                entry: "example.watt".into(),
+            }
+        )
+        .is_err());
+    assert!(broker
+        .dispatch(
+            &writer,
+            Request::Submit {
+                recipe: Recipe::Build,
+                entry: "../outside.watt".into(),
+            }
+        )
+        .is_err());
+    assert!(broker.dispatch(&writer, get(0, 4)).is_err());
+    let mut foreign = Broker::new(1, 1)?;
+    assert!(foreign.dispatch(&mcp, get(0, 4)).is_err());
+    assert!(serde_json::from_str::<Request>(r#"{"op":"status","job":"x","project":"b"}"#).is_err());
+    assert!(serde_json::from_str::<Request>(
+        r#"{"op":"submit","recipe":"Build","entry":"x","root":"/"}"#
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn broker_polls_without_joining_running_job() -> Result<()> {
+    let (_cleanup, p) = fixture("project")?;
+    let id = "running";
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(p)?;
+    // Inject only after clean registration, modeling a broker-owned worker.
+    // The sender is declared after the broker to unblock a worker on unwind.
+    let (release, wait) = mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let result = wait
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(anyhow::Error::from)
+            .map(|()| execute::Execution {
+                status: 0,
+                stdout: vec![],
+                stderr: vec![],
+                wasm: Some(b"\0asm\x01\0\0\0".to_vec()),
+            });
+        (Duration::ZERO, result)
+    });
+    let p = broker.projects.get_mut("project").unwrap();
+    let running = receipt(p, id, Status::Running);
+    p.jobs.insert(
+        id.into(),
+        Job {
+            receipt: running,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: Some(worker),
+            products: vec![],
+        },
+    );
+    let cli = broker.authorize("project", READER)?;
+    let mcp = broker.authorize(
+        "project",
+        Grants {
+            build: true,
+            ..READER
+        },
+    )?;
+    assert!(matches!(
+        broker.dispatch(&cli, Request::Status { job: id.into() })?,
+        Response::Status {
+            status: Status::Running,
+            ..
+        }
+    ));
+    assert!(broker
+        .dispatch(&mcp, Request::Result { job: id.into() })
+        .is_err());
+    assert!(broker
+        .dispatch(&mcp, Request::List { job: id.into() })
+        .is_err());
+    assert!(broker
+        .dispatch(
+            &mcp,
+            Request::Get {
+                job: id.into(),
+                artifact: "stdout".into(),
+                offset: 0,
+                length: 1
+            }
+        )
+        .is_err());
+    let busy = broker.dispatch(
+        &mcp,
+        Request::Submit {
+            recipe: Recipe::Build,
+            entry: "example.watt".into(),
+        },
+    );
+    assert!(matches!(busy, Err(err) if err.to_string() == "local broker worker busy"));
+    release.send(())?;
+    // The test owns this synthetic worker and may join it directly.
+    broker.projects.get_mut("project").unwrap().result(id)?;
+    assert!(
+        matches!(broker.dispatch(&mcp, Request::Result { job: id.into() })?,
+        Response::Result { receipt } if receipt.status == Status::Succeeded)
+    );
+    Ok(())
+}
+
+#[test]
+fn broker_rejects_directory_identity_aliases_and_nested_paths() -> Result<()> {
+    let (_cleanup, p) = fixture("project")?;
+    let child = p.root.join("nested");
+    fs::create_dir(&child)?;
+    let parent_id = directory(&p.root)?;
+    let child_id = directory(&child)?;
+    assert_ne!(parent_id, child_id);
+    // Same directory, distinct lexical alias with the same stored identity,
+    // and nested directories with different inode IDs must all be denied.
+    // The alias is a synthetic identity check; no bind mount is performed.
+    assert!(disjoint((&p.root, parent_id), (&p.root, parent_id)).is_err());
+    assert!(disjoint((&p.root, parent_id), (&p.output, parent_id)).is_err());
+    assert!(disjoint((&p.root, parent_id), (&child, child_id)).is_err());
+    assert!(disjoint((&child, child_id), (&p.root, parent_id)).is_err());
+    assert!(disjoint((&p.root, parent_id), (&p.output, p.output_id)).is_ok());
+    let mut invalid = p;
+    invalid.storage_id = invalid.root_id;
+    let mut broker = Broker::new(1, 1)?;
+    assert!(matches!(broker.register(invalid), Err(err)
+        if err.to_string() == "project directory identity changed"));
+    assert!(broker.projects.is_empty());
+    Ok(())
+}
+
+#[test]
+fn broker_rejects_and_reaps_preexisting_active_worker() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (_cleanup, mut p) = fixture("active")?;
+    let (_clean, clean) = fixture("clean")?;
+    let id = "held";
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        // Hold the worker until Project's own drop cancels and reaps it.
+        // A bounded deadline prevents a regression from hanging the suite.
+        let start = std::time::Instant::now();
+        while !flag.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let result = if flag.load(Ordering::Acquire) {
+            Err(anyhow::Error::new(execute::Cancelled))
+        } else {
+            Err(anyhow::anyhow!("synthetic worker timed out"))
+        };
+        (start.elapsed(), result)
+    });
+    let saved = receipt(&p, id, Status::Running);
+    p.jobs.insert(
+        id.into(),
+        Job {
+            receipt: saved,
+            cancel: cancel.clone(),
+            worker: Some(worker),
+            products: vec![],
+        },
+    );
+    let mut broker = Broker::new(2, 1)?;
+    broker.register(clean)?;
+    assert!(matches!(broker.register(p), Err(err)
+        if err.to_string() == "project owns an unsettled worker"));
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(broker.projects.len(), 1);
+    assert!(!broker.projects.contains_key("active"));
+    Ok(())
+}
+
+struct MaintenanceFixture {
+    root: Scratch,
+    compiler: std::path::PathBuf,
+    profiles: std::path::PathBuf,
+    pool: crate::build_jobs::admission::Pool,
+}
+impl MaintenanceFixture {
+    fn new() -> Result<Self> {
+        Self::with_capacity(32)
+    }
+    fn with_capacity(jobs: usize) -> Result<Self> {
+        use crate::build_jobs::admission::{Budget, Pool};
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
+            .canonicalize()?
+            .join(format!(
+                "watt-broker-reap-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let cleanup = Scratch(root.clone());
+        let profiles = root.join("profiles");
+        DirBuilder::new().mode(0o700).create(&profiles)?;
+        let compiler = root.join("compiler");
+        fs::write(&compiler, b"#!/bin/sh\nprintf 'PASS fixture\\n'\n")?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+        let pool = Pool::initialize_new(
+            &root.join("ledger"),
+            Budget {
+                tasks: 16,
+                cpus: [0, 1].into_iter().collect(),
+                memory: 100,
+                disk: 100,
+                jobs,
+            },
+        )?;
+        Ok(Self {
+            root: cleanup,
+            compiler,
+            profiles,
+            pool,
+        })
+    }
+    fn project(&self, id: &str) -> Result<Project> {
+        let base = self.root.0.join(id);
+        DirBuilder::new().mode(0o700).create(&base)?;
+        let root = base.join("source");
+        let storage = base.join("jobs");
+        let output = base.join("output");
+        for path in [&root, &storage, &output] {
+            DirBuilder::new().mode(0o700).create(path)?;
+        }
+        fs::write(root.join("short.watt"), "(module)")?;
+        Project::open_reserved(
+            id.into(),
+            root,
+            storage,
+            output,
+            Limits {
+                files: 2,
+                input_bytes: 4096,
+                output_bytes: 4096,
+                time: Duration::from_secs(8),
+                jobs: 8,
+            },
+            self.compiler.clone(),
+            &crate::build_jobs::digest(&self.compiler)?,
+        )
+    }
+    fn policy(&self, cpu: u32) -> Result<crate::build_jobs::reserved::Policy> {
+        crate::build_jobs::reserved::Policy::new(
+            self.pool.clone(),
+            [cpu].into_iter().collect(),
+            40,
+            40,
+            self.profiles.clone(),
+        )
+    }
+    fn available(&self) -> crate::build_jobs::admission::Available {
+        crate::build_jobs::admission::Available {
+            tasks: 16,
+            cpus: [0, 1].into_iter().collect(),
+            memory: 100,
+            disk: 100,
+        }
+    }
+    fn held(
+        &self,
+        p: &mut Project,
+        policy: &crate::build_jobs::reserved::Policy,
+        name: &str,
+        safe: bool,
+    ) -> Result<std::path::PathBuf> {
+        let dir = p.storage.join(name);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut reservation = policy.prepare(p, name, Scratch(dir.clone()), false)?;
+        assert!(reservation.start(&self.available())?);
+        // Deliberately withhold the no-process/reap proof for the orphan
+        // fixture. No actual child is launched by this helper.
+        if !safe {
+            reservation.before_spawn();
+        }
+        p.reservations.insert(name.into(), reservation);
+        Ok(dir)
+    }
+}
+
+#[test]
+fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() -> Result<()> {
+    let f = MaintenanceFixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(f.project("a")?)?;
+    b.register(f.project("b")?)?;
+    let p0 = f.policy(0)?;
+    let p1 = f.policy(1)?;
+    let a = f.held(b.projects.get_mut("a").unwrap(), &p0, "a-held", true)?;
+    let c = f.held(b.projects.get_mut("b").unwrap(), &p1, "b-held", true)?;
+    let gate = std::fs::File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let err = b.reap_finished().unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert!(a.is_dir() && c.is_dir());
+    drop(gate);
+    // Cursor advances after failed A, so B releases on the second tick only.
+    b.reap_finished()?;
+    assert!(a.is_dir() && !c.exists());
+    assert!(b.projects["a"].reservations.contains_key("a-held"));
+    b.reap_finished()?;
+    assert!(!a.exists());
+    assert!(b.projects["a"].reservations.is_empty());
+    Ok(())
+}
+
+#[test]
+fn retained_orphan_blocks_conflicts_and_legacy_but_not_disjoint_reserved_worker() -> Result<()> {
+    let f = MaintenanceFixture::new()?;
+    let mut b = Broker::new(2, 1)?;
+    b.register(f.project("a-orphan")?)?;
+    b.register(f.project("b-light")?)?;
+    let p0 = f.policy(0)?;
+    let p1 = f.policy(1)?;
+    let orphan = f.held(
+        b.projects.get_mut("a-orphan").unwrap(),
+        &p0,
+        "orphan",
+        false,
+    )?;
+    b.reservation_pool = Some(f.pool.clone());
+    let session = b.authorize(
+        "b-light",
+        Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        },
+    )?;
+    // First maintenance visits the older orphan and refuses release. Independent
+    // CPU1, same verified pool, must still be admitted by the real ledger.
+    let short = b.submit_reserved(
+        &session,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &p1,
+        &f.available(),
+    )?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if matches!(
+            b.dispatch(
+                &session,
+                Request::Status {
+                    job: short.job.clone()
+                }
+            )?,
+            Response::Status {
+                status: Status::Succeeded,
+                ..
+            }
+        ) {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "short reserved fixture timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(orphan.is_dir() && b.projects["a-orphan"].reservations.contains_key("orphan"));
+    let conflict = b
+        .submit_reserved(
+            &session,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &p0,
+            &f.available(),
+        )
+        .unwrap_err();
+    assert!(conflict.to_string().contains("host admission busy"));
+    assert!(
+        matches!(b.dispatch(&session,Request::Submit{recipe:Recipe::Test,entry:"short.watt".into()}),Err(err) if err.to_string()=="local broker worker busy")
+    );
+    assert!(orphan.is_dir());
+    // Both failed attempts on A fell on submissions. Host ticks must see
+    // the fault even when their own turn always lands on healthy B.
+    for expected in [2, 1] {
+        if expected == 1 {
+            let denied = b.dispatch(
+                &session,
+                Request::Submit {
+                    recipe: Recipe::Test,
+                    entry: "short.watt".into(),
+                },
+            );
+            let Err(error) = denied else {
+                panic!("legacy job admitted")
+            };
+            assert_eq!(error.to_string(), "local broker worker busy");
+        }
+        let error = b.reap_finished().unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains(&format!("submission maintenance failures: {expected}")));
+        assert!(detail.contains("a-orphan") && detail.contains("not confirmed stopped and reaped"));
+        assert!(orphan.is_dir());
+    }
+    // The test created this reservation without any child; now explicitly
+    // provide that no-launch proof and permit its own durable release.
+    b.projects
+        .get_mut("a-orphan")
+        .unwrap()
+        .reservations
+        .get_mut("orphan")
+        .unwrap()
+        .spawn_failed();
+    for _ in 0..2 {
+        b.reap_finished()?;
+    }
+    assert!(!orphan.exists());
+    Ok(())
+}
+
+#[test]
+fn broker_withholds_sealed_chunks_until_the_reservation_is_released() -> Result<()> {
+    let f = MaintenanceFixture::new()?;
+    let mut b = Broker::new(1, 1)?;
+    b.register(f.project("read")?)?;
+    let session = b.authorize(
+        "read",
+        Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: false,
+        },
+    )?;
+    let job = b
+        .submit_reserved(
+            &session,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &f.policy(0)?,
+            &f.available(),
+        )?
+        .job;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !b.projects["read"].jobs[&job]
+        .worker
+        .as_ref()
+        .unwrap()
+        .is_finished()
+    {
+        ensure!(Instant::now() < deadline, "reserved fixture timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let get = || Request::Get {
+        job: job.clone(),
+        artifact: "stdout".into(),
+        offset: 0,
+        length: 4,
+    };
+    let gate = std::fs::File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    for request in [
+        Request::Status { job: job.clone() },
+        Request::Result { job: job.clone() },
+        Request::List { job: job.clone() },
+        get(),
+    ] {
+        let started = Instant::now();
+        let Err(error) = b.dispatch(&session, request) else {
+            panic!("published before durable reservation retirement");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::WouldBlock)
+        );
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(b.projects["read"].reservations.contains_key(&job));
+    }
+    drop(gate);
+    let Response::Get { bytes, .. } = b.dispatch(&session, get())? else {
+        panic!("missing product")
+    };
+    assert_eq!(bytes, b"PASS");
+    assert!(b.projects["read"].reservations.is_empty());
+    assert!(matches!(
+        b.dispatch(&session, Request::Status { job: job.clone() })?,
+        Response::Status {
+            status: Status::Succeeded,
+            ..
+        }
+    ));
+    assert!(
+        matches!(b.dispatch(&session, Request::Result { job: job.clone() })?,
+        Response::Result { receipt } if receipt.status == Status::Succeeded)
+    );
+    assert!(matches!(b.dispatch(&session, Request::List { job })?,
+        Response::List { artifacts, .. } if artifacts.iter().any(|a| a.name == "stdout")));
+    Ok(())
+}
+
+#[test]
+fn broker_checks_successful_recipe_outputs_before_returning_a_result_or_list() -> Result<()> {
+    for (recipe, missing) in [
+        (Recipe::Build, "unexpected build artifact manifest"),
+        (Recipe::Test, "missing test output"),
+    ] {
+        let (_cleanup, mut p) = fixture("project")?;
+        let diagnostic =
+            || Product::new("stderr", "application/octet-stream", b"detail\n".to_vec());
+        let output = match recipe {
+            Recipe::Build => Product::new(
+                "module.wasm",
+                "application/wasm",
+                b"\0asm\x01\0\0\0".to_vec(),
+            ),
+            Recipe::Test => Product::new(
+                "stdout",
+                "application/octet-stream",
+                b"PASS test_main (1)\n".to_vec(),
+            ),
+        };
+        let expected = output.info().clone();
+        for (id, status, products) in [
+            ("empty", Status::Succeeded, vec![]),
+            ("diagnostic", Status::Succeeded, vec![diagnostic()]),
+            ("complete", Status::Succeeded, vec![output]),
+            ("failed", Status::Failed, vec![diagnostic()]),
+        ] {
+            let mut receipt = receipt(&p, id, status);
+            receipt.identity.recipe = recipe;
+            if status == Status::Failed {
+                receipt.exit_code = Some(2);
+            }
+            p.jobs.insert(
+                id.into(),
+                Job {
+                    receipt,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    worker: None,
+                    products,
+                },
+            );
+        }
+        let mut broker = Broker::new(1, 1)?;
+        broker.register(p)?;
+        let reader = broker.authorize("project", READER)?;
+        for id in ["empty", "diagnostic"] {
+            for request in [
+                Request::List { job: id.into() },
+                Request::Result { job: id.into() },
+            ] {
+                assert!(
+                    matches!(broker.dispatch(&reader, request), Err(err) if err.to_string() == missing)
+                );
+            }
+        }
+        for (id, status, item) in [
+            ("complete", Status::Succeeded, expected),
+            ("failed", Status::Failed, diagnostic().info().clone()),
+        ] {
+            assert!(
+                matches!(broker.dispatch(&reader, Request::Result { job: id.into() })?,
+                Response::Result { receipt } if receipt.status == status)
+            );
+            assert!(
+                matches!(broker.dispatch(&reader, Request::List { job: id.into() })?,
+                Response::List { artifacts, .. } if artifacts.as_slice() == std::slice::from_ref(&item))
+            );
+        }
+        assert!(fs::read_dir(&broker.projects["project"].output)?
+            .next()
+            .is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn broker_checks_each_chunk_grant_but_validates_each_immutable_product_only_once() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (_cleanup, mut p) = fixture("project")?;
+    let (_other_cleanup, other) = fixture("other")?;
+    let size = 2 * CHUNK_BYTES as usize + 17;
+    let source = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    p.limits.output_bytes = size as u64;
+    let good = Product::new("stdout", "application/octet-stream", source.clone());
+    let bad = good.corrupted_for_test();
+    assert_eq!(good.info(), bad.info());
+    for (id, product) in [("good", good), ("bad", bad)] {
+        let mut saved = receipt(&p, id, Status::Succeeded);
+        saved.identity.recipe = Recipe::Test;
+        p.jobs.insert(
+            id.into(),
+            Job {
+                receipt: saved,
+                cancel: Arc::new(AtomicBool::new(false)),
+                worker: None,
+                products: vec![product],
+            },
+        );
+    }
+    let mut broker = Broker::new(2, 4)?;
+    broker.register(p)?;
+    broker.register(other)?;
+    let cli = broker.authorize("project", READER)?;
+    let mcp = broker.authorize("project", READER)?;
+    let outsider = broker.authorize("other", READER)?;
+    let denied = broker.authorize("project", EMPTY)?;
+    let chunk = |job: &str, offset: u64, length: u32| Request::Get {
+        job: job.into(),
+        artifact: "stdout".into(),
+        offset,
+        length,
+    };
+    let checks = |broker: &Broker, id: &str| {
+        broker.projects["project"]
+            .product(id, "stdout")
+            .unwrap()
+            .validation_count()
+    };
+    // Unauthorized and invalid-bound requests do not validate or expose bytes.
+    for session in [&outsider, &denied] {
+        assert!(broker
+            .dispatch(session, chunk("good", 0, CHUNK_BYTES))
+            .is_err());
+    }
+    for (offset, length) in [
+        (size as u64, 1),
+        (u64::MAX, 1),
+        (0, 0),
+        (0, CHUNK_BYTES + 1),
+    ] {
+        assert!(broker
+            .dispatch(&cli, chunk("good", offset, length))
+            .is_err());
+    }
+    assert_eq!(checks(&broker, "good"), 0);
+    let mut received = Vec::new();
+    for (index, session) in [(0, &cli), (1, &mcp), (2, &cli)] {
+        let offset = index * CHUNK_BYTES as u64;
+        let Response::Get {
+            artifact,
+            offset: actual,
+            bytes,
+            ..
+        } = broker.dispatch(session, chunk("good", offset, CHUNK_BYTES))?
+        else {
+            panic!("unexpected artifact chunk")
+        };
+        assert_eq!(actual, offset);
+        assert_eq!(artifact.length, size as u64);
+        assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(&source)));
+        assert_eq!(
+            bytes.len(),
+            (size - offset as usize).min(CHUNK_BYTES as usize)
+        );
+        received.extend(bytes);
+        assert_eq!(checks(&broker, "good"), 1);
+    }
+    assert_eq!(received, source);
+    broker.revoke(&cli)?;
+    assert!(broker.dispatch(&cli, chunk("good", 0, 1)).is_err());
+    assert!(
+        matches!(broker.dispatch(&mcp,chunk("good",0,1))?,Response::Get{bytes,..} if bytes==source[..1])
+    );
+    assert_eq!(checks(&broker, "good"), 1);
+    // Same manifest digest, different sealed payload: no validation state
+    // is shared across products, and repeated failed requests never return bytes.
+    for offset in [0, CHUNK_BYTES as u64] {
+        assert!(broker.dispatch(&mcp, chunk("bad", offset, 1)).is_err());
+        assert_eq!(checks(&broker, "bad"), 1);
+    }
+    assert_eq!(checks(&broker, "good"), 1);
+    Ok(())
+}
+
+fn complete_example(broker: &mut Broker, id: &str) -> Result<u64> {
+    let project = broker.projects.get_mut("guarded").unwrap();
+    let (_, input) = project.observe(Path::new("example.watt"))?;
+    let mut saved = receipt(project, id, Status::Succeeded);
+    saved.identity.generation = input.number;
+    saved.identity.snapshot.clone_from(&input.snapshot);
+    project.current = Some(input.clone());
+    project.jobs.insert(
+        id.into(),
+        Job {
+            receipt: saved,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            products: vec![Product::new(
+                "module.wasm",
+                "application/wasm",
+                b"\0asm\x01\0\0\0".to_vec(),
+            )],
+        },
+    );
+    Ok(input.number)
+}
+
+fn pull(id: &str, name: &str) -> Request {
+    Request::Pull {
+        job: id.into(),
+        artifact: "module.wasm".into(),
+        destination: name.into(),
+    }
+}
+
+#[test]
+fn broker_requires_a_separate_install_grant_and_never_replaces_output() -> Result<()> {
+    use std::os::unix::fs::{symlink, MetadataExt};
+    let (_keep, p) = fixture("guarded")?;
+    fs::write(p.root.join("example.watt"), "(module)")?;
+    let out = p.output.clone();
+    let mut broker = Broker::new(1, 2)?;
+    let editor = broker.register_coordinated(p)?;
+    let (_other, other) = fixture("guarded")?;
+    let mut foreign = Broker::new(1, 1)?;
+    let foreign_editor = foreign.register_coordinated(other)?;
+    assert!(broker.authorize_pull(&foreign_editor, READER).is_err());
+    assert!(broker.authorize_pull(&editor, EMPTY).is_err());
+    let reader = broker.authorize("guarded", READER)?;
+    let writer = broker.authorize_pull(&editor, READER)?;
+    assert_eq!(complete_example(&mut broker, "first")?, 1);
+    let request = || pull("first", "out.wasm");
+    assert!(broker.dispatch(&reader, request()).is_err());
+    assert!(broker
+        .dispatch(&writer, pull("first", "../escaped"))
+        .is_err());
+    assert!(fs::read_dir(&out)?.next().is_none());
+    let result = broker.dispatch(&writer, request())?;
+    assert!(matches!(result, Response::Pull {job,artifact,destination}
+        if job=="first" && artifact.length==8 && destination=="out.wasm"));
+    let file = out.join("out.wasm");
+    let meta = fs::symlink_metadata(&file)?;
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&file)?, b"\0asm\x01\0\0\0");
+    fs::write(&file, b"local edit")?;
+    symlink("out.wasm", out.join("link"))?;
+    symlink("missing", out.join("dangling"))?;
+    for name in ["out.wasm", "link", "dangling"] {
+        assert!(broker.dispatch(&writer, pull("first", name)).is_err());
+    }
+    assert_eq!(fs::read(&file)?, b"local edit");
+    assert_eq!(fs::metadata(&file)?.ino(), meta.ino());
+    assert_eq!(fs::read_link(out.join("link"))?, Path::new("out.wasm"));
+    assert_eq!(fs::read_link(out.join("dangling"))?, Path::new("missing"));
+    broker.revoke(&writer)?;
+    assert!(broker.dispatch(&writer, pull("first", "fresh")).is_err());
+    assert_eq!(fs::read_dir(out)?.count(), 3);
+    drop(broker);
+    assert_eq!(
+        editor.edit(|_| Ok(())).unwrap_err().to_string(),
+        "workspace closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn broker_observes_editor_revisions_even_when_the_bytes_return_to_the_original() -> Result<()> {
+    let (_keep, p) = fixture("guarded")?;
+    let source = p.root.join("example.watt");
+    fs::write(&source, "(module $a)")?;
+    let out = p.output.clone();
+    let mut broker = Broker::new(1, 1)?;
+    let editor = broker.register_coordinated(p)?;
+    let writer = broker.authorize_pull(&editor, READER)?;
+    assert_eq!(complete_example(&mut broker, "before")?, 1);
+    assert_eq!(complete_example(&mut broker, "same")?, 1);
+    let request = || pull("before", "out.wasm");
+    editor.edit(|root| {
+        let busy = broker.dispatch(&writer, request()).err().unwrap();
+        assert_eq!(busy.to_string(), "workspace busy");
+        assert!(fs::read_dir(&out)?.next().is_none());
+        assert!(complete_example(&mut broker, "during").is_err());
+        fs::write(root.join("example.watt"), "(module $b)")?;
+        Ok(())
+    })?;
+    editor.edit(|root| {
+        fs::write(root.join("example.watt"), "(module $a)")?;
+        Ok(())
+    })?;
+    // Neither edit submitted a job. A content-only check would accept this.
+    let stale = broker.dispatch(&writer, request()).err().unwrap();
+    assert_eq!(stale.to_string(), "project edited since submission");
+    assert_eq!(complete_example(&mut broker, "after")?, 2);
+    assert!(broker.dispatch(&writer, request()).is_err());
+    assert!(matches!(broker.dispatch(&writer, Request::Get {
+        job:"before".into(),artifact:"module.wasm".into(),offset:0,length:8,
+    })?,Response::Get{bytes,..} if bytes==b"\0asm\x01\0\0\0"));
+    let failed: Result<()> = editor.edit(|_| anyhow::bail!("interrupted save"));
+    assert!(failed.is_err());
+    assert!(broker.dispatch(&writer, pull("after", "old")).is_err());
+    assert_eq!(complete_example(&mut broker, "last")?, 3);
+    // A changed file also fails the final live snapshot check.
+    fs::write(&source, "(module $b)")?;
+    assert!(broker.dispatch(&writer, pull("last", "invalid")).is_err());
+    assert!(fs::read_dir(out)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn abandoned_install_leaves_a_replacement_file_alone() -> Result<()> {
+    let (_keep, p) = fixture("staged")?;
+    let path = p.output.join(".private.part");
+    let staged = crate::build_jobs::Staged {
+        file: fs::File::create_new(&path)?,
+        path: path.clone(),
+    };
+    fs::rename(&path, p.output.join("moved"))?;
+    fs::write(&path, b"replacement")?;
+    drop(staged);
+    assert_eq!(fs::read(path)?, b"replacement");
+    Ok(())
+}
+
+#[test]
+fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
+    let fixture = MaintenanceFixture::new()?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(fixture.project("queued")?)?;
+    let session = broker.authorize(
+        "queued",
+        Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        },
+    )?;
+    let policy = fixture.policy(0)?;
+    let identity = broker.submit_checked(
+        &session,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        None,
+        |_| Ok(()),
+    )?;
+    let job = &identity.job;
+    let project = broker.projects.get_mut("queued").unwrap();
+    let scratch = project.storage.join(job);
+    assert!(scratch.is_dir());
+    assert_eq!(project.status(job)?, Status::Queued);
+    // Deterministically age the captured monotonic admission instant. Never
+    // sleep for the configured deadline or run even the sealed fixture.
+    let expired = project.limits.time + Duration::from_secs(1);
+    project.pending.as_mut().unwrap().since = std::time::Instant::now() - expired;
+    broker.maintain_pending(|| anyhow::bail!("expired queue must not observe"))?;
+    let project = broker.projects.get_mut("queued").unwrap();
+    let receipt = project.result(job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(receipt.identity.job, *job);
+    assert_eq!(receipt.elapsed, Duration::ZERO);
+    assert!(receipt.queued_for.unwrap() >= expired);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("host admission wait deadline exceeded")
+    );
+    assert!(!scratch.exists());
+    assert!(!fixture.profiles.join(job).exists());
+    assert!(project.reservations.is_empty());
+    assert!(project.pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn queued_owner_revocation_or_cancellation_removes_start_authority_before_release() -> Result<()> {
+    for revoke in [true, false] {
+        let f = MaintenanceFixture::new()?;
+        let mut b = Broker::new(1, 2)?;
+        b.register(f.project("work")?)?;
+        let grants = Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        };
+        let owner = b.authorize("work", grants)?;
+        let other = b.authorize("work", grants)?;
+        let id = b
+            .submit_checked(
+                &owner,
+                Recipe::Test,
+                Path::new("short.watt"),
+                &f.policy(0)?,
+                None,
+                |_| Ok(()),
+            )?
+            .job;
+        let scratch = b.projects["work"].storage.join(&id);
+        assert!(b.has_pending(&owner)?);
+        assert!(!b.has_pending(&other)?);
+        assert!(b.advance_pending(&other, &f.available()).is_err());
+        let gate = fs::File::open(f.root.0.join("ledger/gate"))?;
+        gate.lock()?;
+        let parked = fs::read(f.root.0.join("ledger/ledger"))?;
+        let error = b
+            .maintain_pending(|| anyhow::bail!("malformed host sample"))
+            .unwrap_err();
+        assert!(error.is::<PendingObservationFailure>());
+        assert!(matches!(
+            b.dispatch(&other, Request::Status { job: id.clone() })?,
+            Response::Status {
+                status: Status::Queued,
+                ..
+            }
+        ));
+        assert_eq!(fs::read(f.root.0.join("ledger/ledger"))?, parked);
+        assert!(b
+            .dispatch(&other, Request::Result { job: id.clone() })
+            .is_err());
+        if revoke {
+            b.revoke(&owner)?;
+        } else {
+            let Err(error) = b.dispatch(&owner, Request::Cancel { job: id.clone() }) else {
+                anyhow::bail!("published cancellation before durable retirement");
+            };
+            assert!(error.is::<crate::build_jobs::Unconfirmed>());
+        }
+        let project = &b.projects["work"];
+        assert!(project.pending.is_none());
+        assert_eq!(project.jobs[&id].receipt.status, Status::Cancelled);
+        assert!(project.jobs[&id].worker.is_none());
+        assert!(project.completed(&id).is_err());
+        assert!(!scratch.join("input").exists());
+        assert!(scratch.is_dir());
+        b.maintain_pending(|| anyhow::bail!("retired queue must not observe"))?;
+        drop(gate);
+        b.reap_finished()?;
+        assert!(!scratch.exists());
+        assert!(!f.profiles.join(&id).exists());
+        let receipt = &b.projects["work"].completed(&id)?.receipt;
+        assert_eq!(receipt.status, Status::Cancelled);
+        assert!(receipt.queued_for.is_some());
+        assert_eq!(receipt.elapsed, Duration::ZERO);
+        assert_eq!(
+            fs::read_to_string(f.root.0.join("ledger/ledger"))?
+                .lines()
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_ticket_leaves_no_private_paths_or_blocked_service() -> Result<()> {
+    let f = MaintenanceFixture::with_capacity(1)?;
+    let policy = f.policy(0)?;
+    let service = |name| -> Result<_> {
+        let mut b = Broker::new(1, 1)?;
+        b.register(f.project(name)?)?;
+        let session = b.authorize(
+            name,
+            Grants {
+                build: false,
+                test: true,
+                read: true,
+                cancel: true,
+            },
+        )?;
+        Ok((b, session))
+    };
+    let (mut a, sa) = service("first")?;
+    let (mut b, sb) = service("second")?;
+    let submit = |b: &mut Broker, s: &Session| {
+        b.submit_checked(
+            s,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            None,
+            |_| Ok(()),
+        )
+    };
+    let one = submit(&mut a, &sa)?;
+    let before = fs::read(f.root.0.join("ledger/ledger"))?;
+    assert!(submit(&mut b, &sb).is_err());
+    assert_eq!(fs::read(f.root.0.join("ledger/ledger"))?, before);
+    assert_eq!(fs::read_dir(f.profiles.clone())?.count(), 1);
+    assert!(fs::read_dir(&b.projects["second"].storage)?
+        .next()
+        .is_none());
+    a.dispatch(&sa, Request::Cancel { job: one.job })?;
+    let two = submit(&mut b, &sb)?;
+    b.dispatch(&sb, Request::Cancel { job: two.job })?;
+    assert_eq!(fs::read_dir(&f.profiles)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn compiler_feature_admission_is_operator_pinned_and_project_scoped() -> Result<()> {
+    use crate::build_jobs::compiler_features as feature;
+    let (_a, a) = fixture("compiler-a")?;
+    fs::write(a.root.join("existing.watt"), "(module)")?;
+    let (_b, b) = fixture("compiler-b")?;
+    let mut broker = Broker::new(2, 4)?;
+    broker.register(a)?;
+    broker.register(b)?;
+    let grant = Grants {
+        test: true,
+        ..EMPTY
+    };
+    let session = broker.authorize("compiler-a", grant)?;
+    let other = broker.authorize("compiler-b", grant)?;
+    let reader = broker.authorize("compiler-a", READER)?;
+    let identity = feature::Identity {
+        snapshot: [1; 32],
+        build: [2; 32],
+        toolchain: [3; 32],
+        adapter: [4; 32],
+    };
+    let profile = feature::ProfileId {
+        name: "feature-a".into(),
+        version: 1,
+    };
+    let case = feature::Case {
+        phase: feature::Phase::Rust,
+        target: "cli".into(),
+        name: "exact_case".into(),
+    };
+    let make = |project: &str| {
+        feature::Registry::new(
+            project.into(),
+            identity.clone(),
+            vec![feature::Profile {
+                id: profile.clone(),
+                cases: vec![case.clone()],
+                artifacts: vec![feature::ArtifactId {
+                    phase: feature::Phase::Rust,
+                    kind: feature::ArtifactKind::Report,
+                    name: "report".into(),
+                }],
+            }],
+        )
+        .unwrap()
+    };
+    assert!(broker.register_compiler_features(make("unknown")).is_err());
+    broker.register_compiler_features(make("compiler-a"))?;
+    assert!(broker
+        .register_compiler_features(make("compiler-a"))
+        .is_err());
+    let selected = broker.prepare_compiler_feature(
+        &session,
+        &profile,
+        &identity,
+        &identity,
+        std::slice::from_ref(&case),
+        [9; 32],
+    )?;
+    assert_eq!(selected.project(), "compiler-a");
+    assert_eq!(selected.profile().cases, vec![case.clone()]);
+    assert!(broker
+        .prepare_compiler_feature(
+            &other,
+            &profile,
+            &identity,
+            &identity,
+            std::slice::from_ref(&case),
+            [9; 32]
+        )
+        .is_err());
+    assert!(broker
+        .prepare_compiler_feature(
+            &reader,
+            &profile,
+            &identity,
+            &identity,
+            std::slice::from_ref(&case),
+            [9; 32]
+        )
+        .is_err());
+    let mut changed = identity.clone();
+    changed.snapshot = [8; 32];
+    assert!(broker
+        .prepare_compiler_feature(
+            &session,
+            &profile,
+            &changed,
+            &changed,
+            std::slice::from_ref(&case),
+            [9; 32]
+        )
+        .is_err());
+    assert!(broker
+        .prepare_compiler_feature(&session, &profile, &identity, &identity, &[], [9; 32])
+        .is_err());
+    // Public wire protocol deliberately has no compiler-profile submission.
+    assert!(serde_json::from_str::<Request>(
+        r#"{"op":"submit","recipe":"Test","entry":"existing.watt"}"#
+    )
+    .is_ok());
+    assert!(serde_json::from_str::<Request>(
+        r#"{"op":"submit","recipe":"Test","entry":"existing.watt","profile":"feature-a"}"#
+    )
+    .is_err());
+    assert!(broker
+        .projects
+        .values()
+        .all(|project| project.jobs.is_empty()));
+    Ok(())
+}

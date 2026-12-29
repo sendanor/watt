@@ -1,0 +1,11 @@
+(module
+  (alias $Count i32)
+  (import-source "lib/work.watt" "fold" (func $fold (result i32)))
+  ;; The typed entry selects the real guest compiler and retains its full
+  ;; independently linked workload. The result is a fixed correctness witness.
+  (func (export "main") (result $Count)
+    (test (args) (expect 4096))
+    (call $fold)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

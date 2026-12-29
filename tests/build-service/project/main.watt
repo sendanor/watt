@@ -1,0 +1,12 @@
+(module
+  (import-source "lib/size.watt" "width"
+    (func $width (result i32)))
+
+  ;; Assemble two panels of equal width.
+  ;; @returns {i32} Total width in tiles.
+  (func $main (export "main") (result i32)
+    (test (args) (expect 42))
+    (i32.mul (call $width) (i32.const 2))))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

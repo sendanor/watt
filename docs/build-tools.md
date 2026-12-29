@@ -1,6 +1,8 @@
 # WATT build tools and distributed test workers
 
-**WATT-076 design.** The CLI and MCP operations here are proposed.
+**WATT-076 private Linux candidate.** The CLI and stdio MCP session
+share one operator-started service on a private Unix socket. Production
+resource enforcement, recovery and cross-host acceptance remain open.
 The local Rust test worker experiment exercises the compiler project's
 test adapter. Other WATT projects use the native WATT adapter by default.
 
@@ -13,7 +15,7 @@ can inspect status, cancel a job and retrieve results. When a job has
 produced an artifact, the client explicitly asks to list or get it.
 Builds do not automatically copy files back into the editing workspace.
 
-The following operations share one native implementation.
+The first seven operations use the local broker. Queue position, detailed progress and worker enrollment are planned extensions.
 
 | Operation | Purpose |
 | --- | --- |
@@ -26,13 +28,209 @@ The following operations share one native implementation.
 | Artifact pull | Stage and verify a chosen artifact at an authorized destination on explicit request |
 | Worker add | Owner-authorized setup of a compatible local or SSH worker |
 
-Names and argument spelling need review. Commands such as
-`watt build submit`, `watt build status`, `watt build artifact get`
-and `watt build worker add` illustrate the intended namespace only.
-The existing `watt build FILE -o OUTPUT` and `watt test FILE` remain
-valid, including literal paths that resemble proposed command words.
+### Local job requests
+
+The operator starts a private service explicitly and authorizes a
+project and its permissions. The Linux transport binds one approved session
+to a socket in an owner-only directory. The host checks the session on
+every turn and advances worker cleanup even without a polling client.
+A tool request cannot choose that endpoint, a project root, a compiler
+or an SSH host. This requires no network port or background installation.
+
+| Command after `watt build` | MCP tool | Tool arguments |
+| --- | --- | --- |
+| `submit --source FILE --recipe build` | `build_submit` | `source`, `recipe` (`build` or `test`) |
+| `status --job ID` | `build_status` | `job` |
+| `cancel --job ID` | `build_cancel` | `job` |
+| `result --job ID` | `build_result` | `job` |
+| `artifact list --job ID` | `build_artifact_list` | `job` |
+| `artifact get --job ID --artifact NAME` | `build_artifact_get` | `job`, `artifact`, optional `offset` and `length` |
+| `artifact pull --job ID --artifact NAME --destination FILE` | `build_artifact_pull` | `job`, `artifact`, `destination` |
+
+For a test job, use `submit --source FILE --recipe test`. A read
+starts at byte zero unless `--offset N` is present. Use `--length N`
+to request 1 through 65,536 bytes, with 65,536 as the default. The
+destination is one new file name under the approved output directory.
+Use an attached value such as `--destination=--result.wasm` for names
+that may look like options. Read access by itself does not allow installation.
+
+Each connection carries one bounded JSON request followed by a write
+half-close and one reply. The service uses the lower of the client's
+reply allowance and the host's frame limit. It checks that an acknowledgement
+will fit before starting a job, cancelling one or installing a product.
+A full connection queue fails before transmission. After sending a request,
+a lost reply leaves the outcome uncertain. Check the job and destination
+before deciding how to recover. Clients never replay the request automatically.
+
+A cancellation can stop a worker before the host can retire its reservation.
+In that case the local reply has a null result and `"unconfirmed":"cancel"`.
+The CLI adapter returns an error and MCP reports a tool error. Check the
+same job's status with read permission. Host ticks continue settling the
+original reservation after session revocation, without accepting requests
+or delivering buffered replies for the revoked session.
+
+An explicit job selector distinguishes these operations from
+`watt build FILE -o OUTPUT`. For example, `watt build submit -o result.wasm`
+still names a source file. WATTLE keeps the existing file grammar.
 There is no required CI script, Git repository, GitHub workflow or
 NixOS knowledge.
+
+### Operate the local service on Linux
+
+This candidate uses the *Human-friendly CLI design* recipe, revision
+`5affb20e-b792-446a-9b3d-934b94fb30b4`. Help and version work without
+a workspace, configuration or running service. Check the actual binary
+with `watt --help`, `watt build --help` or `watt build artifact get --help`.
+
+A trusted supervisor starts `watt build serve --config FILE` with the read
+end of a dedicated pipe as standard input. It keeps the write end open
+without sending data. For a foreground session in a shell, the following
+command keeps that pipe open until the operator presses Enter.
+
+```sh
+read -r stop | watt build serve --config "$CONFIG"
+```
+
+On EOF the server stops accepting connections, revokes its session,
+cancels its own unfinished jobs and waits for cleanup. The ledger keeps
+uncertain claims for recovery. A client closing its socket or an MCP
+client exiting leaves the service running. Retrieve outputs before
+stopping the server. Receipts and products live only in this process.
+
+Each service needs one operator-owned regular JSON file with mode 0600,
+one hard link, a private parent directory and no symlink. Use one socket
+per project and grant set. More projects can run on separate sockets
+under the same host ledger. Only trusted processes may access these
+directories. Access to a socket conveys its entire grant set.
+
+| Required configuration | Operator responsibility |
+| --- | --- |
+| `project`, `source`, `scratch`, `output`, `profiles`, `socket` | Give a project name and absolute paths. Use distinct private roots on one mount, empty scratch and a fresh socket name. |
+| `compiler_sha256` | Pin the exact sealed executable running the service. Run it from a protected location outside the project. |
+| `immutable_source`, `grants` | Supply a boolean and explicit booleans for `build`, `test`, `read`, `cancel` and `pull`. |
+| `limits` | Set positive `files`, `input_bytes`, `output_bytes`, `time_ms` and `jobs`. The latter bounds retained jobs for this session. |
+| `transport` | Set `message_bytes`, `clients` and `timeout_ms` for the private socket. |
+| `admission.ledger`, `admission.epoch` | Supply the existing canonical ledger directory and exact 32-digit hexadecimal epoch. The server never initializes a replacement. |
+| `admission.budget`, `admission.worker` | Set explicit `cpus` arrays of CPU IDs, `memory_bytes` and `disk_bytes` in both. The shared budget also requires `jobs` (ledger capacity, including waiting tickets) and `tasks` (concurrent threads across all workers). |
+| `admission.host` | Set `cgroup_root`, `memory_floor` in bytes, `pid_floor`, `pid_headroom`, `scratch_available_bytes`, `tasks` and `pressure`. The latter has `cpu`, `memory` and `io` ceilings in hundredths of a percent for the 10-second pressure average. |
+
+The version 3 host ledger counts concurrent tasks in addition to memory,
+disk and disjoint CPU sets. The service refuses an earlier ledger. Drain
+the previous host and preserve its ledger before provisioning a fresh
+epoch. For each job, `admission.host.tasks` includes a launcher, two
+pipe readers and at least one child thread. Reserve the service itself
+and other host users separately when setting headroom.
+
+The launcher narrows its own affinity to the granted CPU set and checks
+the result before starting the CLI. Admission uses the smaller of the
+operator allowance and live free space on the scratch filesystem. Worker
+checks sample child RSS, thread count and allocated scratch and profile
+blocks. A sampled excess stops the job. Short peaks between samples
+require independent kernel limits.
+
+The supervisor must verify the full cgroup v2 hierarchy, reserve the
+reported headroom, enforce resource limits and arrange recovery outside
+the service. Admission measures availability and coordinates cooperating
+workers. Kernel enforcement, durable recovery and migration of the existing
+build locks remain open. Use the same host ledger for every cooperating
+worktree. SSH worker enrollment requires a separate host authorization.
+
+Set `immutable_source` only when the operator excludes every writer for
+the service lifetime. The socket service requires this guarantee and
+`read` for `pull`. For an editable project, keep both `immutable_source`
+and `grants.pull` false. Authorized clients can still read results,
+list artifacts and get their bytes. The separately tested in-process
+editor can also authorize installation under its shared write lock and
+monotonic revision. A matching digest alone cannot detect an intervening
+edit followed by restoration of the original bytes.
+
+### Test a saved Wasm pair
+
+The operator can authorize one pair on a reserved local worker. Omit
+`saved_test` to disable this option. To enable it, add a top-level
+`saved_test` object to the operator configuration with exactly these
+four string fields. Hash each complete file as stored and use 64 lowercase
+hexadecimal digits per SHA-256 digest.
+
+| Field | Value |
+| --- | --- |
+| `suite` | `suite.wasm` |
+| `suite_sha256` | Digest of `suite.wasm` |
+| `target` | `target.wasm` |
+| `target_sha256` | Digest of `target.wasm` |
+
+Place both regular files directly under `source` with one link each,
+no symlinks and no write bits. Exclude all writers for the service
+lifetime. Set `immutable_source` and `grants.test` to true. Allow at
+least two files and their combined size in `limits.files` and
+`limits.input_bytes`. Reading results still requires `grants.read`.
+
+Submit `watt build submit --source suite.wasm --recipe test` or call
+`build_submit` with `{"source":"suite.wasm","recipe":"test"}`. Only
+this exact binary name works. A prefix such as `./`, a different Wasm
+file or the `build` recipe fails. Clients cannot supply a target,
+digests or a case filter. Ordinary `.wat` and `.watt` entries still
+select source jobs.
+
+At startup the service checks the file identities, limits and pins
+and validates both modules. Submission captures a two-file snapshot.
+The reservation includes read claims for both inputs. Before launch
+the worker checks the original pair against the queued snapshot and
+both private copies against the pins. It runs the following fixed
+command in the private input directory.
+
+```sh
+watt test ./suite.wasm --target ./target.wasm --no-cache
+```
+
+The runner checks the target bindings and runs the suite afresh, with
+a separate instance per test. The reserved worker derives the full list of
+`test_` exports from the pinned suite and checks their signatures and the
+case budget before starting the CLI. It binds that list to this job,
+project generation, snapshot, compiler and limits. A successful child must
+produce exactly one passing result per export in module order. Missing,
+extra or ambiguous lines prevent publication of a successful result.
+The operator can inspect the private cause of a failed check. The client
+cannot select a command, phase or case subset.
+
+### Submit and retrieve a job
+
+In a second terminal use the operator's socket. The following example
+uses the [two-file project](../tests/build-service/project/main.watt).
+Copy the identifier printed by submit into `JOB`. Wait for the status
+to say `succeeded` before retrieving the module.
+
+```sh
+export WATT_BUILD_SOCKET="$SOCKET"
+watt build submit --source main.watt --recipe build
+JOB=replace-with-the-printed-job-id
+watt build status --job "$JOB"
+watt build result --job "$JOB" --format json
+watt build artifact list --job "$JOB"
+watt build artifact get --job "$JOB" --artifact module.wasm --json
+watt build artifact pull --job "$JOB" --artifact module.wasm --destination panels.wasm
+```
+
+Status shows the authorized project and the worker class `local`.
+Use `artifact list` and `get` to inspect a product without installing it.
+Pull revalidates the artifact and source before publication. If the
+destination exists, inspect it and choose a new name. Repeating a
+submission creates another job. After a lost reply check for existing
+effects before attempting another change.
+
+Use `--format text` for readable results. `--json` and `--format json` each
+select a single JSON value on stdout. An empty artifact list yields `[]`.
+Get returns a byte array with offset and artifact metadata. The CLI
+escapes controls in text and emits no color sequences or progress prompts.
+Diagnostics go to stderr. Valid reads exit 0. A failed operation or a
+failed or cancelled terminal result exits 1. Usage errors exit 2.
+The client starts with the existing stdio frame allowance of 5 MiB and
+timeout ceiling of 60 seconds. The launcher can supply positive decimal
+`WATT_MCP_MESSAGE_BYTES` and `WATT_MCP_MAX_TIMEOUT_MS` settings.
+
+Launch `watt build mcp --socket "$SOCKET"` as a separate stdio server.
+The seven tools above share the same service and permissions as the CLI.
+The regular WATTLE MCP server gains no build-service privileges.
 
 ## Small-project defaults and a reusable project description
 
@@ -286,6 +484,21 @@ the client's destination. An authorized client can list and read an
 older immutable result by its exact ID and original snapshot. A stale
 result cannot be installed into the active workspace.
 
+The in-process broker keeps installation disabled for an ordinary
+registration. A host that exclusively owns the source writers and
+private output directory can register a fresh coordinated project.
+Every save must run through its editor handle, including writes that
+may fail after changing files. Drain in-flight saves before transferring
+ownership. The handle expires with its project. Do not enable this
+mode for a directory also edited by independent processes.
+
+An authenticated session needs explicit installation permission in
+addition to artifact read access. Snapshot capture and the final
+check and link share the editor guard. A busy editor causes a retryable
+refusal. A save invalidates older installs even if later edits restore
+the same bytes without submitting a job. This contract does not enable
+any public command or grant a remote worker access to local paths.
+
 ## Compiler project adapter
 
 Build once for the exact source tree, Cargo.lock, toolchain, ABI,
@@ -426,6 +639,175 @@ admission by itself; that service must reserve resources first.
    original tests. Record source, toolchain, worker, artifacts, test
    inventory, receipts, results and elapsed times.
 
-No MCP server, generic adapter, distributed worker, project manifest
-format or artifact retrieval service is implemented by this design.
-The existing local libtest proof is intentionally separate.
+The component tests exercise the local job lifecycle, typed client
+requests and explicit retrieval. End-to-end startup, durable receipts,
+physical resource enforcement and cross-host acceptance remain separate
+requirements. The compiler project has its own libtest adapter checks.
+
+### Host resource admission component (candidate)
+
+`src/build_jobs/admission.rs` provides the native coordinator's host-local
+reservation core, separately from the project/wire broker. The operator must
+provision one canonical, owner-private ledger for **all** cooperating
+worktrees and workers on a physical host. Explicit `Pool::initialize_new`
+creates a previously nonexistent directory; reopening never initializes
+missing controls. Tickets bind a kernel-generated persisted epoch and gate
+inode, so a stale ticket cannot address a replacement pool. It binds a durable FIFO ticket to
+explicit CPU IDs, task and RAM/disk maxima, verified read-only artifact roots with
+manifest digests, declared mutable directories, and independent private
+scratch and raw-profile directories. The aggregate budget and live available
+capacity are host inputs, not public job parameters. Resource overlap includes
+canonical ancestry and inode identity; incompatible seals cannot share a root.
+The local primitive requires the same actual kernel mount ID and mount namespace
+for ledger and resource roots, rejects nested mounts and untrusted ancestors,
+and revalidates every active root before further admission. Ancestor trust is
+checked before and after each probe; the mount ID and mode are obtained from
+an inode-checked, no-follow O_PATH descriptor, never by opening a resource
+for I/O. Cross-mount and
+cross-namespace resources require a future physical-host coordinator, not a
+lexical alias exception. The short ledger lock serializes only state transactions;
+contention retries are bounded at 250 ms, then the caller may reschedule. A compatible light
+job may start while an earlier heavy job holds independent resources. A blocked
+older request may be passed only when the newcomer will not consume the older
+request's future capacity or resources. The scheduler ranks older requests
+against earlier reservations, then reserves aggregate currently eligible older
+capacity, including eligible jobs compatible with each blocked older future
+reservation. A nominally runnable middle ticket blocked by an older reservation
+cannot become a global barrier for a disjoint light job.
+There is no fixed two-job cap in the component.
+
+The controller must enforce actual CPU affinity, resource ceilings, verified
+immutable snapshots and recipe restrictions, feed current host capacity after
+safety floors, and retain every output/profile/test result. It must release a
+reservation explicitly after its complete process tree is reaped and output
+flushes finish. A transient busy lock returns an error without consuming the
+lease; retry the same exact token. A completed exact-token release is idempotent.
+Cancel a pending reservation without launching it. Lost active
+reservations are durable and fail closed; this candidate does not automatically
+reclaim them, and recovery requires an independently verified process-tree
+reconciler before operational use. The coordinator is cooperative, not a
+sandbox against same-UID mutation. One machine-local ledger does not coordinate
+other VMs on the same physical host; the owning admission service must include
+those reservations in its capacity policy. Existing global locks and gates
+continue to apply until all overlapping actions are migrated to the shared
+admission service. This component is not yet attached to the public broker,
+remote worker, or developer acceptance runs.
+
+The focused std-only unit fixture can be checked without rebuilding WATT:
+compile `src/build_jobs/admission.rs` as a Rust test executable, then run that
+executable. The tests cover admission while an active heavy reservation remains,
+a distinct worker process using the same ledger, same mutable path/CPU denial,
+RAM and disk admission, queue fairness, cancellation/release, private resource
+identity changes, active-root drift, epoch replacement, bounded contention,
+and fail-closed orphan/corruption handling. The full native
+acceptance and coverage gates still apply when integrated.
+
+#### Coordinated local worker lifecycle pilot (candidate)
+
+The host-only `Project::open_reserved` requires an owner-reviewed SHA-256
+identity for an executable read-only compiler artifact. `reserved::Policy`
+binds one host ledger, explicit CPU IDs and RAM/disk reservation estimates,
+and an owner-private profile parent. `Broker::submit_reserved` accepts this
+policy only from the trusted in-process operator, binds the broker to one
+ledger epoch and checks every registered project's paths against the profile
+parent. The owner-private socket service selects the reservation route for its
+explicit CLI and MCP jobs. The separate remote wire path still uses the
+original conservative local-worker gate; it cannot select this route or mix
+with unsettled reserved jobs. Older noncooperating jobs still require the existing global exclusion.
+
+The pilot makes an independent private scratch and profile directory, captures
+the source closure or saved pair, checks the compiler seal and digest, and
+acquires the physical-host ledger lease before spawning the fixed build/test recipe. The
+Project retains the lease instead of moving it into the worker closure. The
+actual fixed child must be reaped, scoped output readers joined, and worker
+operations complete before this proof permits release. A failed wait or panic
+leaves a durable reservation and preserves scratch evidence. A transient
+release error retains the same token for retry. The host can call
+`Broker::reap_finished` on a maintenance tick, including after a session
+expires. A fair cursor visits at most one registered project and one reservation
+per tick, advancing even on an error and never waiting for a contended ledger
+gate. This bounds the number of lock/reap attempts independently of the queue;
+storage sync and OS calls are not strict real-time guarantees. Both submission
+paths also perform one such step. The broker keeps one pending failure and
+a saturating count for the host. The next host tick reports these failures
+even if its own step succeeds. Clients receive no other project's details.
+A retained unrelated orphan does not turn a
+reserved submission into a global broker error: its claims remain durable and
+are checked by the actual ledger, while the legacy unreserved path still
+requires all reservations retired. They join only finished workers and retry
+durable release without a client poll or extra read/cancellation grants. A
+standalone project performs a bounded retry for its own reservation before its
+next submission. The private service also advances maintenance while clients are idle.
+Reserved broker cancellation signals the live worker and reports the existing
+unconfirmed outcome without joining it on the socket event loop. The host
+maintenance/status path joins only a finished worker and retries the same
+durable lease. A child exit without actual EOF on both output pipes is not
+reap evidence: bounded nonblocking drains stop after the deadline/grace,
+preserve the reservation and suppress terminal publication. Discarding excess
+or cancelled output is not counted as EOF. The legacy unreserved worker path
+keeps its existing behavior and exclusion.
+
+Terminal receipts, artifact reads and publication remain blocked until the
+lease is durably retired. Profiles are kept separately for the trusted operator;
+this pilot does not yet turn them into authenticated coverage receipts. A denied
+one-shot submission cancels its pending ticket and reports retryable contention;
+failed cancellation or uncertain ledger commit retains evidence and fails closed.
+The private socket accepts one bounded pending job per project, retains its
+original ledger ticket and captured inputs until an idle host tick can admit it,
+and reports Queued with queue time. The configured job time is also a separate
+upper bound on admission waiting; execution time begins after reservation.
+Pending cancellation removes only that exact ticket without launching a child.
+The trusted controller must arrange recovery after process loss; a retained
+ledger entry without a live broker fails closed and cannot be replayed.
+Cross-restart receipt recovery and OS-level enforcement remain open.
+
+Source-only regressions exercise an actual sealed test fixture subprocess held
+at a FIFO rendezvous, a separate short fixture worker admitted while the long
+worker remains live, a conflicting request denied before launch, wrong compiler
+identity and ledger epoch denial, terminal read blocked on a held ledger gate,
+exact release retry and absent-reap proof. These fixture profiles are synthetic
+and not counted as production coverage. The owning service must still implement
+and verify actual CPU affinity, physical-host/VM capacity accounting, native
+memory/disk enforcement, verified process-tree containment/recovery, queue
+persistence and real profile collection. Do not expose the pilot as a public
+operation or bypass current run locks until those gates and all cooperating
+controllers are migrated.
+
+### Immutable in-process artifact reads (candidate)
+
+A completed product owns the fixed manifest row and immutable boxed bytes
+inside a private module. The first authorized read verifies the exact digest,
+length and, for Wasm, the complete build-profile module validation; the result
+is cached only for that object, including a failure. A new or replaced product
+cannot inherit another product's validation even when names or digests match.
+Every bounded broker chunk still checks the current authenticated session,
+project, read grant, completed receipt/manifest and offset/length before
+copying at most 64 KiB. No full-size rehash or payload copy is needed per chunk.
+Local and remote installation continue to revalidate before publishing; the
+wire protocol and remote client verification are unchanged. This scope is
+in-process immutable lifetime only, not durable artifact storage or a remote
+streaming protocol; persistence across service restart remains separate.
+
+
+### Required external worker containment (operator contract; not implemented)
+
+Direct child wait and actual pipe EOF are necessary, not sufficient, for a
+complete process-tree proof. A descendant can close both pipes or escape its
+process group. The private socket pilot must not be used to replace developer
+run locks on the strength of these checks alone. Do not rely on PID reuse-prone
+signals, a process-group broadcast, an apparent empty pipe or a fixed sleep
+as proof of whole-tree retirement.
+
+A supported production launcher needs one independently identified,
+non-delegated cgroup2 worker service leaf with the configured CPU set and
+memory/PID ceilings enforced by its trusted supervisor outside the leaf.
+Scratch/profile storage needs a verified quota or distinct reserved volume.
+Unprivileged work must not be able to migrate processes out of that leaf.
+The supervisor must retain exact ledger epoch/ticket, service/process identity
+and resource roots. On loss or cancellation it must stop the contained tree
+within the configured deadline, verify it is empty and reap owned children,
+verify output closure and profile completion, preserve failure evidence and
+only then permit explicit durable lease retirement. An uncertain or
+unavailable controller keeps the reservation; it does not clean or overwrite
+a potentially live scratch directory. The current service shutdown still
+joins outstanding workers and needs this bounded external reaper.

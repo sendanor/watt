@@ -1,0 +1,1190 @@
+//! Operator-registered compiler feature selection. No command execution.
+//!
+//! The trusted operator registers these typed profiles; a client selects only
+//! the name/version. Runtime inventories and result receipts must come from
+//! independently authenticated, sealed adapter objects, not from the client.
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Phase {
+    Rust,
+    Watt,
+    Wattle,
+    Studio,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Case {
+    pub phase: Phase,
+    pub target: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ArtifactKind {
+    Report,
+    Module,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ArtifactId {
+    pub phase: Phase,
+    pub kind: ArtifactKind,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ProfileId {
+    pub name: String,
+    pub version: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Profile {
+    pub id: ProfileId,
+    pub cases: Vec<Case>,
+    pub artifacts: Vec<ArtifactId>,
+}
+
+/// Digests are supplied by the existing snapshot/build/adapter verifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub snapshot: [u8; 32],
+    pub build: [u8; 32],
+    pub toolchain: [u8; 32],
+    pub adapter: [u8; 32],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidProfile,
+    DuplicateProfile,
+    UnknownProfile,
+    InvalidCase,
+    DuplicateCase,
+    InvalidArtifact,
+    DuplicateArtifact,
+    MissingReport,
+    IdentityMismatch,
+    MissingCase,
+    UnexpectedCase,
+    FailedCase,
+    MissingArtifact,
+    UnexpectedArtifact,
+    UnsupportedPhase,
+    MissingTarget,
+    UnexpectedTarget,
+    DuplicateTarget,
+}
+
+fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn rust_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && (value.as_bytes()[0].is_ascii_alphabetic() || value.as_bytes()[0] == b'_')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+// Adapter IDs are not filesystem paths or command arguments. Native target
+// and case names are Cargo/libtest identifiers. WATT/WATTLE and Studio may
+// use a relative fixture identifier, never traversal or an absolute path.
+fn target(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        })
+}
+
+fn case_valid(case: &Case) -> bool {
+    if case.phase == Phase::Rust {
+        token(&case.target) && label(&case.name) && case.name.split("::").all(rust_name)
+    } else {
+        target(&case.target) && label(&case.name)
+    }
+}
+
+fn artifact_valid(artifact: &ArtifactId) -> bool {
+    // Logical artifact ID only. The existing artifact service owns all paths.
+    token(&artifact.name)
+}
+
+fn exact_set<T: Ord + Clone>(items: &[T], duplicate: Error) -> Result<BTreeSet<T>, Error> {
+    let set = items.iter().cloned().collect::<BTreeSet<_>>();
+    if set.len() != items.len() {
+        return Err(duplicate);
+    }
+    Ok(set)
+}
+
+#[derive(Debug)]
+pub struct Registry {
+    project: String,
+    candidate: Identity,
+    profiles: BTreeMap<ProfileId, Profile>,
+}
+
+impl Registry {
+    /// Call only from the trusted operator's registration path.
+    pub fn new(
+        project: String,
+        candidate: Identity,
+        profiles: Vec<Profile>,
+    ) -> Result<Self, Error> {
+        if project.is_empty() || project.chars().any(char::is_control) || profiles.is_empty() {
+            return Err(Error::InvalidProfile);
+        }
+        let mut registry = BTreeMap::new();
+        for mut profile in profiles {
+            if !token(&profile.id.name) || profile.id.version == 0 || profile.cases.is_empty() {
+                return Err(Error::InvalidProfile);
+            }
+            if !profile.cases.iter().all(case_valid) {
+                return Err(Error::InvalidCase);
+            }
+            if !profile.artifacts.iter().all(artifact_valid) {
+                return Err(Error::InvalidArtifact);
+            }
+            let cases = exact_set(&profile.cases, Error::DuplicateCase)?;
+            let artifacts = exact_set(&profile.artifacts, Error::DuplicateArtifact)?;
+            let phases = cases.iter().map(|case| case.phase).collect::<BTreeSet<_>>();
+            if artifacts.iter().any(|id| !phases.contains(&id.phase)) {
+                return Err(Error::UnexpectedArtifact);
+            }
+            if phases.iter().any(|phase| {
+                !artifacts
+                    .iter()
+                    .any(|a| a.phase == *phase && a.kind == ArtifactKind::Report)
+            }) {
+                return Err(Error::MissingReport);
+            }
+            profile.cases = cases.into_iter().collect();
+            profile.artifacts = artifacts.into_iter().collect();
+            if registry.insert(profile.id.clone(), profile).is_some() {
+                return Err(Error::DuplicateProfile);
+            }
+        }
+        Ok(Self {
+            project,
+            candidate,
+            profiles: registry,
+        })
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// Select against the actual independently verified runtime inventory.
+    /// Unrelated available cases are allowed; zero/missing selected cases are not.
+    pub fn select(
+        &self,
+        id: &ProfileId,
+        expected: &Identity,
+        inventory_identity: &Identity,
+        inventory: &[Case],
+        job: [u8; 32],
+    ) -> Result<Selection, Error> {
+        let profile = self.profiles.get(id).ok_or(Error::UnknownProfile)?;
+        if expected != &self.candidate || expected != inventory_identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if !inventory.iter().all(case_valid) {
+            return Err(Error::InvalidCase);
+        }
+        let available = exact_set(inventory, Error::DuplicateCase)?;
+        if profile.cases.iter().any(|case| !available.contains(case)) {
+            return Err(Error::MissingCase);
+        }
+        Ok(Selection {
+            profile: profile.clone(),
+            identity: expected.clone(),
+            project: self.project.clone(),
+            job,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Selection {
+    profile: Profile,
+    identity: Identity,
+    project: String,
+    job: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaseResult {
+    pub case: Case,
+    pub status: CaseStatus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaseStatus {
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactResult {
+    pub id: ArtifactId,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Operator-verified Cargo/libtest object, never a path or client command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RustArtifact {
+    pub target: String,
+    pub sha256: [u8; 32],
+    pub inventory: Vec<String>,
+}
+
+/// The executor resolves the immutable artifact by digest in its trusted
+/// object store, checks the bytes, and supplies the usual sealed Cargo runtime
+/// environment. It must reserve resources and isolate/reap all descendants.
+/// No path, environment or shell words originate from a request.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RustInvocation {
+    target: String,
+    artifact_sha256: [u8; 32],
+    cases: Vec<String>,
+}
+
+impl RustInvocation {
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn artifact_sha256(&self) -> &[u8; 32] {
+        &self.artifact_sha256
+    }
+    pub fn cases(&self) -> &[String] {
+        &self.cases
+    }
+    pub fn arguments(&self) -> Vec<String> {
+        let mut result = ["--show-output", "--format", "pretty", "--exact"]
+            .map(str::to_owned)
+            .to_vec();
+        result.extend(self.cases.iter().cloned());
+        result.extend(["--test-threads=1", "--color", "never"].map(str::to_owned));
+        result
+    }
+}
+
+impl Selection {
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// Prepare a fixed Rust-only feature dispatch from the exact trusted build
+    /// inventory. Mixed-phase profiles fail closed until their adapters exist;
+    /// the Rust subset is never silently accepted as the complete feature.
+    /// This constructs plans, not a process or a passing result.
+    pub fn rust_dispatch(
+        &self,
+        verified_identity: &Identity,
+        artifacts: &[RustArtifact],
+    ) -> Result<Vec<RustInvocation>, Error> {
+        if verified_identity != &self.identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if self
+            .profile
+            .cases
+            .iter()
+            .any(|case| case.phase != Phase::Rust)
+        {
+            return Err(Error::UnsupportedPhase);
+        }
+        let mut needed = BTreeMap::<String, Vec<String>>::new();
+        for case in &self.profile.cases {
+            needed
+                .entry(case.target.clone())
+                .or_default()
+                .push(case.name.clone());
+        }
+        let mut objects = BTreeMap::new();
+        for artifact in artifacts {
+            if !token(&artifact.target)
+                || artifact
+                    .inventory
+                    .iter()
+                    .any(|name| !label(name) || !name.split("::").all(rust_name))
+            {
+                return Err(Error::InvalidCase);
+            }
+            let available = exact_set(&artifact.inventory, Error::DuplicateCase)?;
+            if objects
+                .insert(artifact.target.clone(), (artifact.sha256, available))
+                .is_some()
+            {
+                return Err(Error::DuplicateTarget);
+            }
+        }
+        if objects.keys().any(|target| !needed.contains_key(target)) {
+            return Err(Error::UnexpectedTarget);
+        }
+        let mut result = Vec::new();
+        for (target, cases) in needed {
+            let (artifact_sha256, available) =
+                objects.remove(&target).ok_or(Error::MissingTarget)?;
+            if cases.iter().any(|name| !available.contains(name)) {
+                return Err(Error::MissingCase);
+            }
+            result.push(RustInvocation {
+                target,
+                artifact_sha256,
+                cases,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Verify the selected feature's *complete* result, not a full coverage gate.
+    /// The caller verifies actual artifact bytes/digests and receipt provenance.
+    pub fn verify_result(
+        &self,
+        project: &str,
+        id: &ProfileId,
+        identity: &Identity,
+        job: &[u8; 32],
+        results: &[CaseResult],
+        artifacts: &[ArtifactResult],
+    ) -> Result<(), Error> {
+        if project != self.project
+            || id != &self.profile.id
+            || identity != &self.identity
+            || job != &self.job
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        let actual = exact_set(
+            &results.iter().map(|r| r.case.clone()).collect::<Vec<_>>(),
+            Error::DuplicateCase,
+        )?;
+        let expected = self.profile.cases.iter().cloned().collect::<BTreeSet<_>>();
+        if !actual.is_subset(&expected) {
+            return Err(Error::UnexpectedCase);
+        }
+        if actual != expected {
+            return Err(Error::MissingCase);
+        }
+        if results.iter().any(|r| r.status != CaseStatus::Passed) {
+            return Err(Error::FailedCase);
+        }
+        let actual = exact_set(
+            &artifacts.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+            Error::DuplicateArtifact,
+        )?;
+        let expected = self
+            .profile
+            .artifacts
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !actual.is_subset(&expected) {
+            return Err(Error::UnexpectedArtifact);
+        }
+        if actual != expected {
+            return Err(Error::MissingArtifact);
+        }
+        if artifacts.iter().any(|a| a.bytes == 0) {
+            return Err(Error::InvalidArtifact);
+        }
+        Ok(())
+    }
+}
+
+// This adapter covers one operator-sealed suite, never a request-selected
+// command, a test subset or an arbitrary compiler project profile.
+pub(super) struct SavedFeature {
+    registry: Registry,
+    order: std::sync::Arc<[(Case, String)]>,
+}
+
+pub(super) struct BoundSavedFeature {
+    selection: Selection,
+    order: std::sync::Arc<[(Case, String)]>,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn saved_id() -> ProfileId {
+    ProfileId {
+        name: "saved-suite".into(),
+        version: 1,
+    }
+}
+
+fn saved_stdout() -> ArtifactId {
+    ArtifactId {
+        phase: Phase::Watt,
+        kind: ArtifactKind::Report,
+        name: "stdout".into(),
+    }
+}
+
+// Match snapshot::seal for exactly these two files in UTF-8 path order.
+// A pin supplied for a different suite or target cannot authenticate this run.
+fn saved_digest(suite: &[u8], target: &[u8]) -> [u8; 32] {
+    use super::snapshot::{SUITE, TARGET};
+    let mut hash = Sha256::new_with_prefix(b"watt-source-snapshot-v1\0");
+    crate::local_cache::field(&mut hash, SUITE.as_bytes());
+    hash.update(2u64.to_le_bytes());
+    for (name, bytes) in [(SUITE, suite), (TARGET, target)] {
+        crate::local_cache::field(&mut hash, name.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(Sha256::digest(bytes));
+    }
+    hash.finalize().into()
+}
+
+// Only internal v1 receipts. Include the service-issued job, generation,
+// project, ABI, entry, byte pins, platform and both sets of operator limits.
+// Bind the expected report digest at admission and recompute it from
+// the actual bytes at completion. Generic registry IDs alone do not pin data.
+fn saved_job(identity: &super::Identity, report: [u8; 32]) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new_with_prefix(b"watt-saved-suite-job-v1\0");
+    hash.update(report);
+    hash.update(serde_json::to_vec(identity)?);
+    Ok(hash.finalize().into())
+}
+
+fn saved_inventory(bytes: &[u8], limit: u64) -> io::Result<Vec<(Case, String)>> {
+    use wasmparser::{ExternalKind, Parser, Payload, TypeRef, ValType};
+    if limit == 0 || limit > u64::from(u32::MAX) {
+        return Err(invalid("invalid saved suite test case limit"));
+    }
+    let malformed = |_| invalid("invalid saved suite inventory");
+    let mut signatures = Vec::new();
+    let mut functions = Vec::new();
+    let mut order = Vec::new();
+    let mut printed = BTreeSet::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.map_err(malformed)? {
+            Payload::TypeSection(types) => {
+                for ty in types.into_iter_err_on_gc_types() {
+                    let ty = ty.map_err(malformed)?;
+                    signatures.push(ty.params().is_empty() && ty.results() == [ValType::I32]);
+                }
+            }
+            Payload::ImportSection(imports) => {
+                for import in imports {
+                    let import = import.map_err(malformed)?;
+                    match import.ty {
+                        TypeRef::Func(ty) if import.module == "target" => functions.push(ty),
+                        _ => return Err(invalid("invalid saved suite import")),
+                    }
+                }
+            }
+            Payload::FunctionSection(types) => {
+                for ty in types {
+                    functions.push(ty.map_err(malformed)?);
+                }
+            }
+            Payload::ExportSection(exports) => {
+                if u64::from(exports.count()) > limit {
+                    return Err(invalid("saved suite exceeds test case limit"));
+                }
+                for export in exports {
+                    let export = export.map_err(malformed)?;
+                    let name = export.name;
+                    let signature = functions
+                        .get(export.index as usize)
+                        .and_then(|ty| signatures.get(*ty as usize));
+                    if export.kind != ExternalKind::Func
+                        || signature != Some(&true)
+                        || !name.starts_with("test_")
+                        || name.len() > crate::suite::MAX_NAME
+                    {
+                        return Err(invalid("invalid saved suite test export"));
+                    }
+                    // host::print_test_result renders controls before printing.
+                    // Distinct exports with the same spelling cannot be audited.
+                    let rendered = crate::output::single_line(name);
+                    if !printed.insert(rendered.clone()) {
+                        return Err(invalid("ambiguous saved suite test output"));
+                    }
+                    // Registry labels exclude controls. Keep the original key
+                    // for ordinary names and a disjoint byte pin for controls.
+                    let key = if label(name) {
+                        name.to_owned()
+                    } else {
+                        format!("escaped-{:x}", Sha256::digest(name.as_bytes()))
+                    };
+                    let case = Case {
+                        phase: Phase::Watt,
+                        target: super::snapshot::SUITE.into(),
+                        name: key,
+                    };
+                    order.push((case, format!("PASS {rendered} (1)\n")));
+                }
+            }
+            _ => {}
+        }
+    }
+    if order.is_empty() {
+        return Err(invalid("empty saved suite inventory"));
+    }
+    Ok(order)
+}
+
+impl SavedFeature {
+    /// Called only on the reserved worker, after rechecking the operator's
+    /// original pair and both private copies. The service supplied the job
+    /// and limits. Neither the inventory nor a profile is a client field.
+    pub(super) fn prepare(
+        identity: &super::Identity,
+        snapshot: &super::snapshot::Snapshot,
+    ) -> io::Result<BoundSavedFeature> {
+        fn pin(hex: &str) -> io::Result<[u8; 32]> {
+            if hex.len() != 64 || !hex.is_ascii() {
+                return Err(invalid("invalid saved suite pin"));
+            }
+            let mut out = [0; 32];
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                    .map_err(|_| invalid("invalid saved suite pin"))?;
+            }
+            Ok(out)
+        }
+        use super::snapshot::{SUITE, TARGET};
+        if snapshot.files.len() != 2 || snapshot.entry != SUITE {
+            return Err(invalid("expected only the registered suite and target"));
+        }
+        let input = |name: &str| {
+            snapshot
+                .files
+                .get(name)
+                .ok_or_else(|| invalid("missing saved suite input"))
+        };
+        Self::discover(
+            &identity.project,
+            pin(&identity.compiler_sha256)?,
+            pin(&snapshot.digest)?,
+            input(SUITE)?,
+            input(TARGET)?,
+            identity.host_limits.case_limit(),
+        )?
+        .bind(identity)
+    }
+
+    // SavedPair has already validated both Wasm modules and their file seals.
+    pub(super) fn discover(
+        project: &str,
+        compiler: [u8; 32],
+        snapshot: [u8; 32],
+        suite: &[u8],
+        target: &[u8],
+        case_limit: u64,
+    ) -> io::Result<Self> {
+        if saved_digest(suite, target) != snapshot {
+            return Err(invalid("saved pair snapshot mismatch"));
+        }
+        let order = saved_inventory(suite, case_limit)?;
+        let adapter: [u8; 32] = Sha256::digest(b"watt-saved-suite-v1\0").into();
+        let mut build = Sha256::new_with_prefix(b"watt-saved-suite-build-v1\0");
+        build.update(snapshot);
+        build.update(compiler);
+        build.update(adapter);
+        let identity = Identity {
+            snapshot,
+            toolchain: compiler,
+            adapter,
+            build: build.finalize().into(),
+        };
+        let profile = Profile {
+            id: saved_id(),
+            cases: order.iter().map(|(case, _)| case.clone()).collect(),
+            artifacts: vec![saved_stdout()],
+        };
+        let registry = Registry::new(project.into(), identity, vec![profile])
+            .map_err(|_| invalid("invalid saved suite profile"))?;
+        Ok(Self {
+            registry,
+            order: order.into(),
+        })
+    }
+
+    pub(super) fn bind(&self, identity: &super::Identity) -> io::Result<BoundSavedFeature> {
+        let candidate = &self.registry.candidate;
+        let hex = |bytes: [u8; 32]| format!("{:x}", sha2::digest::Output::<Sha256>::from(bytes));
+        if identity.version != 1
+            || identity.project != self.registry.project()
+            || identity.recipe != super::Recipe::Test
+            || identity.entry != super::snapshot::SUITE
+            || identity.job.is_empty()
+            || identity.generation == 0
+            || identity.snapshot != hex(candidate.snapshot)
+            || identity.compiler_sha256 != hex(candidate.toolchain)
+        {
+            return Err(invalid("saved suite job identity mismatch"));
+        }
+        let mut report = Sha256::new();
+        let mut inventory = Vec::with_capacity(self.order.len());
+        for (case, line) in self.order.iter() {
+            report.update(line.as_bytes());
+            inventory.push(case.clone());
+        }
+        let selection = self
+            .registry
+            .select(
+                &saved_id(),
+                candidate,
+                candidate,
+                &inventory,
+                saved_job(identity, report.finalize().into())?,
+            )
+            .map_err(|_| invalid("saved suite selection mismatch"))?;
+        Ok(BoundSavedFeature {
+            selection,
+            order: self.order.clone(),
+        })
+    }
+}
+
+impl BoundSavedFeature {
+    // Call only for the reaped, successful child and its own bounded stdout.
+    // Wasm export order, unlike the registry's sorted order, is significant.
+    pub(super) fn verify(&self, identity: &super::Identity, stdout: &[u8]) -> io::Result<()> {
+        if stdout.len() as u64 > identity.limits.output_bytes {
+            return Err(invalid("saved suite report exceeds output limit"));
+        }
+        let mut remaining = stdout;
+        let mut results = Vec::with_capacity(self.order.len());
+        for (case, line) in self.order.iter() {
+            remaining = remaining
+                .strip_prefix(line.as_bytes())
+                .ok_or_else(|| invalid("saved suite result mismatch"))?;
+            results.push(CaseResult {
+                case: case.clone(),
+                status: CaseStatus::Passed,
+            });
+        }
+        if !remaining.is_empty() {
+            return Err(invalid("unexpected saved suite result"));
+        }
+        let report = ArtifactResult {
+            id: saved_stdout(),
+            bytes: stdout.len() as u64,
+            sha256: Sha256::digest(stdout).into(),
+        };
+        self.selection
+            .verify_result(
+                &identity.project,
+                &saved_id(),
+                self.selection.identity(),
+                &saved_job(identity, report.sha256)?,
+                &results,
+                &[report],
+            )
+            .map_err(|_| invalid("saved suite result identity mismatch"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JOB: [u8; 32] = [9; 32];
+    fn registry(profiles: Vec<Profile>) -> Result<Registry, Error> {
+        Registry::new("compiler-project".into(), identity(), profiles)
+    }
+    fn identity() -> Identity {
+        Identity {
+            snapshot: [1; 32],
+            build: [2; 32],
+            toolchain: [3; 32],
+            adapter: [4; 32],
+        }
+    }
+    fn case(phase: Phase, target: &str, name: &str) -> Case {
+        Case {
+            phase,
+            target: target.into(),
+            name: name.into(),
+        }
+    }
+    fn fixture() -> Profile {
+        Profile {
+            id: ProfileId { name: "fixed-v2".into(), version: 1 },
+            cases: vec![
+                case(Phase::Studio, "studio/test.mjs", "Studio binds C0 fixed and mixed benchmark wrappers before invoking any case"),
+                case(Phase::Rust, "measure", "benchmark_v2_roundtrips_typed_inputs_and_observations"),
+                case(Phase::Wattle, "environment", "watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports"),
+                case(Phase::Rust, "watt", "measure::bench::guest::tests::benchmark_guest_v2_checks_every_call_and_counts_empty_tuples"),
+                case(Phase::Watt, "tests/feature.watt", "feature-case"),
+            ],
+            artifacts: [Phase::Rust, Phase::Watt, Phase::Wattle, Phase::Studio].into_iter().map(|phase| ArtifactId { phase, kind: ArtifactKind::Report, name: "report".into() }).collect(),
+        }
+    }
+    fn results(profile: &Profile) -> (Vec<CaseResult>, Vec<ArtifactResult>) {
+        (
+            profile
+                .cases
+                .iter()
+                .cloned()
+                .map(|case| CaseResult {
+                    case,
+                    status: CaseStatus::Passed,
+                })
+                .collect(),
+            profile
+                .artifacts
+                .iter()
+                .cloned()
+                .map(|id| ArtifactResult {
+                    id,
+                    bytes: 42,
+                    sha256: [5; 32],
+                })
+                .collect(),
+        )
+    }
+    #[test]
+    fn deterministic_selection_and_all_phases() {
+        let p = fixture();
+        let id = identity();
+        let mut q = p.clone();
+        q.cases.reverse();
+        q.artifacts.reverse();
+        let mut available = q.cases.clone();
+        available.push(case(Phase::Rust, "cli", "unrelated"));
+        let a = registry(vec![p.clone()])
+            .unwrap()
+            .select(&p.id, &id, &id, &available, JOB)
+            .unwrap();
+        let b = registry(vec![q])
+            .unwrap()
+            .select(&p.id, &id, &id, &available, JOB)
+            .unwrap();
+        assert_eq!(a.profile(), b.profile());
+        assert_eq!(a.identity(), &id);
+        assert_eq!(a.project(), "compiler-project");
+        let (r, a_result) = results(&p);
+        assert_eq!(
+            a.verify_result("compiler-project", &p.id, &id, &JOB, &r, &a_result),
+            Ok(())
+        );
+        assert_eq!(
+            a.verify_result("other", &p.id, &id, &JOB, &r, &a_result),
+            Err(Error::IdentityMismatch)
+        );
+    }
+    #[test]
+    fn fixed_rust_dispatch_rejects_mixed_stale_missing_and_duplicate_objects() {
+        let mut p = fixture();
+        let identity = identity();
+        let mixed = registry(vec![p.clone()])
+            .unwrap()
+            .select(&p.id, &identity, &identity, &p.cases, JOB)
+            .unwrap();
+        assert_eq!(
+            mixed.rust_dispatch(&identity, &[]),
+            Err(Error::UnsupportedPhase)
+        );
+        p.cases.retain(|case| case.phase == Phase::Rust);
+        p.artifacts.retain(|artifact| artifact.phase == Phase::Rust);
+        let selected = registry(vec![p.clone()])
+            .unwrap()
+            .select(&p.id, &identity, &identity, &p.cases, JOB)
+            .unwrap();
+        let objects = p
+            .cases
+            .iter()
+            .map(|case| RustArtifact {
+                target: case.target.clone(),
+                sha256: [7; 32],
+                inventory: vec![case.name.clone(), "unrelated".into()],
+            })
+            .collect::<Vec<_>>();
+        let plan = selected.rust_dispatch(&identity, &objects).unwrap();
+        assert_eq!(
+            plan.iter().map(RustInvocation::target).collect::<Vec<_>>(),
+            vec!["measure", "watt"]
+        );
+        assert_eq!(plan[0].artifact_sha256(), &[7; 32]);
+        assert_eq!(
+            plan[0].arguments(),
+            vec![
+                "--show-output",
+                "--format",
+                "pretty",
+                "--exact",
+                "benchmark_v2_roundtrips_typed_inputs_and_observations",
+                "--test-threads=1",
+                "--color",
+                "never"
+            ]
+        );
+        assert_eq!(
+            selected.rust_dispatch(&identity, &objects[..1]),
+            Err(Error::MissingTarget)
+        );
+        let mut stale = identity.clone();
+        stale.build = [8; 32];
+        assert_eq!(
+            selected.rust_dispatch(&stale, &objects),
+            Err(Error::IdentityMismatch)
+        );
+        let mut bad = objects.clone();
+        bad.push(bad[0].clone());
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::DuplicateTarget)
+        );
+        let mut bad = objects.clone();
+        bad[0].inventory = vec!["other_case".into()];
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::MissingCase)
+        );
+        let mut bad = objects.clone();
+        bad[0].inventory.push("--help".into());
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::InvalidCase)
+        );
+        let mut bad = objects.clone();
+        let duplicate = bad[0].inventory[0].clone();
+        bad[0].inventory.push(duplicate);
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::DuplicateCase)
+        );
+        let mut bad = objects.clone();
+        bad.push(RustArtifact {
+            target: "cli".into(),
+            sha256: [8; 32],
+            inventory: vec!["other".into()],
+        });
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::UnexpectedTarget)
+        );
+    }
+
+    #[test]
+    fn dispatch_fixture_original() {
+        assert_eq!(2 + 2, 4);
+    }
+
+    #[test]
+    fn fixed_dispatch_arguments_run_only_the_exact_real_libtest_case() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::dispatch_fixture_original");
+        let invocation = RustInvocation {
+            target: "watt".into(),
+            artifact_sha256: [7; 32],
+            cases: vec![name.clone()],
+        };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(invocation.arguments())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("running 1 test"), "{stdout}");
+        assert!(stdout.contains(&format!("test {name} ... ok")), "{stdout}");
+        assert!(
+            stdout.contains("1 passed; 0 failed; 0 ignored; 0 measured"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn invalid_registry_and_unsafe_ids_rejected() {
+        let p = fixture();
+        let mut q = p.clone();
+        q.cases.clear();
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::InvalidProfile);
+        let mut q = p.clone();
+        q.cases.push(q.cases[0].clone());
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::DuplicateCase);
+        let mut q = p.clone();
+        q.artifacts.push(q.artifacts[0].clone());
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::DuplicateArtifact);
+        let mut q = p.clone();
+        q.artifacts.pop();
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::MissingReport);
+        let mut q = p.clone();
+        q.cases[0].target = "../evil".into();
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::InvalidCase);
+        let mut q = p.clone();
+        q.cases[1].name = "--help".into();
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::InvalidCase);
+        let mut q = p.clone();
+        q.artifacts[0].name = "/tmp/output".into();
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::InvalidArtifact);
+        assert_eq!(
+            registry(vec![p.clone(), p]).unwrap_err(),
+            Error::DuplicateProfile
+        );
+    }
+    #[test]
+    fn missing_unknown_duplicate_and_wrong_identity_rejected() {
+        let p = fixture();
+        let id = identity();
+        let r = registry(vec![p.clone()]).unwrap();
+        let mut wrong = p.id.clone();
+        wrong.version = 2;
+        assert_eq!(
+            r.select(&wrong, &id, &id, &p.cases, JOB).unwrap_err(),
+            Error::UnknownProfile
+        );
+        assert_eq!(
+            r.select(&p.id, &id, &id, &p.cases[..1], JOB).unwrap_err(),
+            Error::MissingCase
+        );
+        let mut dup = p.cases.clone();
+        dup.push(dup[0].clone());
+        assert_eq!(
+            r.select(&p.id, &id, &id, &dup, JOB).unwrap_err(),
+            Error::DuplicateCase
+        );
+        let mut changed = id.clone();
+        changed.build = [8; 32];
+        assert_eq!(
+            r.select(&p.id, &id, &changed, &p.cases, JOB).unwrap_err(),
+            Error::IdentityMismatch
+        );
+        assert_eq!(
+            r.select(&p.id, &changed, &changed, &p.cases, JOB)
+                .unwrap_err(),
+            Error::IdentityMismatch
+        );
+    }
+    #[test]
+    fn failed_missing_extra_duplicate_and_wrong_result_never_pass() {
+        let p = fixture();
+        let id = identity();
+        let r = registry(vec![p.clone()]).unwrap();
+        let s = r.select(&p.id, &id, &id, &p.cases, JOB).unwrap();
+        let (cases, artifacts) = results(&p);
+        assert_eq!(
+            s.verify_result(
+                "compiler-project",
+                &p.id,
+                &id,
+                &JOB,
+                &cases[..1],
+                &artifacts
+            ),
+            Err(Error::MissingCase)
+        );
+        let mut c = cases.clone();
+        c.push(c[0].clone());
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &JOB, &c, &artifacts),
+            Err(Error::DuplicateCase)
+        );
+        let mut c = cases.clone();
+        c[0].case.name = "unknown".into();
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &JOB, &c, &artifacts),
+            Err(Error::UnexpectedCase)
+        );
+        let mut c = cases.clone();
+        c[0].status = CaseStatus::Cancelled;
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &JOB, &c, &artifacts),
+            Err(Error::FailedCase)
+        );
+        assert_eq!(
+            s.verify_result(
+                "compiler-project",
+                &p.id,
+                &id,
+                &JOB,
+                &cases,
+                &artifacts[..1]
+            ),
+            Err(Error::MissingArtifact)
+        );
+        let mut a = artifacts.clone();
+        a.push(a[0].clone());
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &JOB, &cases, &a),
+            Err(Error::DuplicateArtifact)
+        );
+        let mut a = artifacts.clone();
+        a[0].id.name = "wrong".into();
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &JOB, &cases, &a),
+            Err(Error::UnexpectedArtifact)
+        );
+        let mut a = artifacts.clone();
+        a[0].bytes = 0;
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &JOB, &cases, &a),
+            Err(Error::InvalidArtifact)
+        );
+        let mut wrong = p.id.clone();
+        wrong.version = 2;
+        assert_eq!(
+            s.verify_result("compiler-project", &wrong, &id, &JOB, &cases, &artifacts),
+            Err(Error::IdentityMismatch)
+        );
+        assert_eq!(
+            s.verify_result("compiler-project", &p.id, &id, &[0; 32], &cases, &artifacts),
+            Err(Error::IdentityMismatch)
+        );
+    }
+
+    fn saved_request(suite: &[u8], target: &[u8]) -> super::super::Identity {
+        use crate::build_jobs::{HostLimits, Limits, Recipe};
+        use std::time::Duration;
+        super::super::Identity {
+            version: 1,
+            project: "demo".into(),
+            job: "first".into(),
+            generation: 1,
+            recipe: Recipe::Test,
+            entry: "suite.wasm".into(),
+            snapshot: format!(
+                "{:x}",
+                sha2::digest::Output::<Sha256>::from(saved_digest(suite, target))
+            ),
+            compiler_sha256: "ab".repeat(32),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            limits: Limits {
+                files: 2,
+                input_bytes: 4096,
+                output_bytes: 1024,
+                time: Duration::from_secs(2),
+                jobs: 2,
+            },
+            host_limits: HostLimits::read().unwrap(),
+        }
+    }
+
+    #[test]
+    fn saved_suite_binds_the_actual_job_and_exact_export_order() {
+        let suite = wat::parse_str(
+            r#"(module
+            (import "target" "probe" (func $probe (result i32)))
+            (func (export "test_zλ") (result i32) call $probe)
+            (export "test_a\0a" (func $probe)))"#,
+        )
+        .unwrap();
+        let target =
+            wat::parse_str(r#"(module (func (export "probe") (result i32) i32.const 1))"#).unwrap();
+        let snapshot = saved_digest(&suite, &target);
+        let discover = |suite: &[u8], target: &[u8], limit| {
+            SavedFeature::discover("demo", [0xab; 32], snapshot, suite, target, limit)
+        };
+        assert!(discover(&suite, &target, 1).is_err());
+        assert!(discover(&suite, &suite, 2).is_err());
+        assert!(discover(&target, &target, 2).is_err());
+        assert!(SavedFeature::discover("", [0xab; 32], snapshot, &suite, &target, 2).is_err());
+        let feature = discover(&suite, &target, 2).unwrap();
+        let request = saved_request(&suite, &target);
+        let bound = feature.bind(&request).unwrap();
+        let pass = "PASS test_zλ (1)\nPASS test_a\\n (1)\n".as_bytes();
+        bound.verify(&request, pass).unwrap();
+        let mut captured = super::super::snapshot::Snapshot {
+            entry: request.entry.clone(),
+            digest: request.snapshot.clone(),
+            files: BTreeMap::from([
+                ("suite.wasm".into(), suite.clone()),
+                ("target.wasm".into(), target.clone()),
+            ]),
+        };
+        SavedFeature::prepare(&request, &captured)
+            .unwrap()
+            .verify(&request, pass)
+            .unwrap();
+        let original = captured.files.remove("target.wasm").unwrap();
+        captured.files.insert("other.wasm".into(), original);
+        assert!(SavedFeature::prepare(&request, &captured).is_err());
+        let mut changed = captured.files.remove("other.wasm").unwrap();
+        let i = changed.len() - 2;
+        changed[i] ^= 1;
+        captured.files.insert("target.wasm".into(), changed);
+        assert!(SavedFeature::prepare(&request, &captured).is_err());
+        for bad in [
+            "",
+            "PASS test_zλ (1)\n",
+            "PASS test_zλ (1)\nPASS test_a\\n (1)\nPASS test_x (1)\n",
+            "PASS test_zλ (1)\nPASS test_zλ (1)\n",
+            "PASS test_a\\n (1)\nPASS test_zλ (1)\n",
+            "PASS test_zλ (1)\nPASS test_b\\n (1)\n",
+            "PASS test_zλ (1)\nFAIL test_a\\n (0)\n",
+            "PASS test_zλ (1)\nPASS test_a\\n (1)",
+        ] {
+            assert!(bound.verify(&request, bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        let mut next = request.clone();
+        next.job = "second".into();
+        assert!(bound.verify(&next, pass).is_err());
+        feature.bind(&next).unwrap().verify(&next, pass).unwrap();
+        next = request.clone();
+        next.generation += 1;
+        assert!(bound.verify(&next, pass).is_err());
+        let mut tight = request.clone();
+        tight.limits.output_bytes = pass.len() as u64 - 1;
+        assert!(feature.bind(&tight).unwrap().verify(&tight, pass).is_err());
+        next = request.clone();
+        next.recipe = crate::build_jobs::Recipe::Build;
+        assert!(feature.bind(&next).is_err());
+        for field in ["project", "compiler", "snapshot", "entry"] {
+            let mut changed = request.clone();
+            match field {
+                "project" => changed.project = "other".into(),
+                "compiler" => changed.compiler_sha256 = "ef".repeat(32),
+                "snapshot" => changed.snapshot = "ef".repeat(32),
+                _ => changed.entry = "target.wasm".into(),
+            }
+            assert!(feature.bind(&changed).is_err(), "{field}");
+            assert!(bound.verify(&changed, pass).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn saved_suite_discovery_requires_auditable_entry_points() {
+        assert!(saved_inventory(b"bad wasm", 1).is_err());
+        assert!(saved_inventory(b"", u64::MAX).is_err());
+        for source in [
+            "(module)",
+            r#"(module (memory (export "test_data") 1))"#,
+            r#"(module (func (export "x") (result i32) i32.const 1))"#,
+            r#"(module (func (export "test_x") (result i64) i64.const 1))"#,
+            r#"(module (func (export "test_x") (param i32) (result i32) local.get 0))"#,
+            r#"(module (import "other" "f" (func (result i32))) (export "test_x" (func 0)))"#,
+            r#"(module (func (export "test_x\0a") (export "test_x\\n") (result i32) i32.const 1))"#,
+        ] {
+            let bytes = wat::parse_str(source).unwrap();
+            assert!(saved_inventory(&bytes, 10).is_err(), "{source}");
+        }
+    }
+}

@@ -1,9 +1,11 @@
 pub(crate) mod artifact;
 pub mod command;
 pub mod generate;
+pub(crate) const DEFAULT_CASE_LIMIT: u64 = 1024;
+
 // The compiler grant and the Wasm export vector length are unsigned i32.
 pub fn case_limit() -> Result<usize> {
-    let n = crate::host::allowance("WATT_TEST_CASES", 1024)?;
+    let n = crate::host::allowance("WATT_TEST_CASES", DEFAULT_CASE_LIMIT)?;
     ensure!(
         n <= u32::MAX as u64,
         "WATT_TEST_CASES exceeds the unsigned 32-bit case count"

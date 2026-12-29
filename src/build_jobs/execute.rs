@@ -1,0 +1,889 @@
+//! One local recipe on a sealed input tree. The caller owns the private
+//! directory until both the WATT process and its output readers have stopped.
+use super::admission::{descriptor, fd_mount_id, pin_path};
+use super::{Identity, Recipe};
+use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub(super) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("WATT job cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+#[derive(Debug)]
+pub(super) struct Execution {
+    pub(super) status: i32,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) wasm: Option<Vec<u8>>,
+}
+
+/// Numeric operator settings for the sealed build and test recipes. Omitted
+/// keys keep the pinned CLI's defaults and compiler-to-command fallbacks.
+/// Only this reader can construct the map. A request cannot supply keys.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HostLimits(BTreeMap<&'static str, u64>);
+
+impl HostLimits {
+    pub(super) fn case_limit(&self) -> u64 {
+        self.0
+            .get("WATT_TEST_CASES")
+            .copied()
+            .unwrap_or(crate::suite::DEFAULT_CASE_LIMIT)
+    }
+
+    pub(super) fn read() -> Result<Self> {
+        let mut settings = BTreeMap::new();
+        for key in [
+            "WATT_MEMORY_BYTES",
+            "WATT_TABLE_ELEMENTS",
+            "WATT_TEST_CASES",
+            "WATT_TEST_FUEL",
+            "WATT_RUN_FUEL",
+            "WATT_COMMAND_FUEL",
+            "WATT_COMMAND_TIMEOUT_MS",
+            "WATT_COMPILER_FUEL",
+            "WATT_COMPILER_TIMEOUT_MS",
+            "WATT_DISK_FILES",
+            "WATT_DISK_DIRECTORIES",
+            "WATT_DISK_FILE_BYTES",
+            "WATT_DISK_BYTES",
+        ] {
+            // The CLI rejects explicit zero. A zero default therefore
+            // distinguishes absence without a second environment read.
+            let value = crate::host::allowance(key, 0)?;
+            if value != 0 {
+                settings.insert(key, value);
+            }
+        }
+        Ok(Self(settings))
+    }
+}
+
+/// Operator reservations sampled for a single trusted, non-spawning
+/// process. Polling can miss transient peaks. It is not a cgroup limit.
+pub(super) struct Resources {
+    pub(super) memory: u64,
+    pub(super) disk: u64,
+    pub(super) tasks: u64,
+}
+
+struct WatchedTree<'a> {
+    root: &'a Path,
+    pin: File,
+    mount: u64,
+}
+
+impl<'a> WatchedTree<'a> {
+    fn new(root: &'a Path) -> Result<Self> {
+        let pin = pin_path(root)?;
+        ensure!(
+            pin.metadata()?.is_dir(),
+            "expected a private WATT job directory"
+        );
+        let mount = fd_mount_id(&pin)?;
+        Ok(Self { root, pin, mount })
+    }
+}
+
+struct ResourceMonitor<'a> {
+    work: WatchedTree<'a>,
+    profiles: WatchedTree<'a>,
+    budget: &'a Resources,
+}
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+
+// Linux may drop the address space before the exit becomes waitable.
+// Permit one ordinary sampling interval for completion, never a second
+// live sample in place of a missing one. Only the owned child's actual
+// wait status can excuse the incomplete observation.
+fn reaped_after_sample(
+    deadline: Instant,
+    mut reaped: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if reaped()? {
+        return Ok(true);
+    }
+    thread::sleep(SAMPLE_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    reaped()
+}
+
+fn verified_process_sample(
+    usage: Result<Option<(u64, u64)>>,
+    deadline: Instant,
+    reaped: impl FnMut() -> io::Result<bool>,
+) -> Result<Option<(u64, u64)>> {
+    let reason = match usage {
+        Ok(Some(usage)) => return Ok(Some(usage)),
+        Ok(None) => anyhow::anyhow!("terminal process state without a confirmed reap"),
+        Err(error) => error,
+    };
+    match reaped_after_sample(deadline, reaped) {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(anyhow::anyhow!("sample WATT child resources: {reason}")),
+        Err(wait) => Err(anyhow::anyhow!(
+            "sample WATT child resources: {reason}; could not confirm reap: {wait}"
+        )),
+    }
+}
+
+fn process_usage(status: &str) -> Result<Option<(u64, u64)>> {
+    let field = |key| status.lines().find_map(|line| line.strip_prefix(key));
+    let state = field("State:")
+        .and_then(|value| value.split_ascii_whitespace().next())
+        .context("missing WATT process state")?;
+    // The kernel can omit VmRSS for a zombie. The next try_wait/wait,
+    // rather than this sample, owns the child's completion proof.
+    if matches!(state, "Z" | "X" | "x") {
+        return Ok(None);
+    }
+    let mut rss = field("VmRSS:")
+        .context("missing WATT process resident memory")?
+        .split_ascii_whitespace();
+    let kib = rss
+        .next()
+        .context("missing WATT process RSS value")?
+        .parse::<u64>()?;
+    ensure!(
+        rss.next() == Some("kB") && rss.next().is_none(),
+        "invalid WATT process RSS unit"
+    );
+    let memory = kib.checked_mul(1024).context("WATT process RSS overflow")?;
+    let tasks = field("Threads:")
+        .context("missing WATT process thread count")?
+        .trim()
+        .parse::<u64>()?;
+    ensure!(tasks > 0, "invalid WATT process thread count");
+    Ok(Some((memory, tasks)))
+}
+
+fn add_blocks(bytes: &mut u64, meta: &Metadata, maximum: u64) -> Result<()> {
+    // Linux st_blocks counts allocated 512-byte blocks, including
+    // allocations made by sparse files and directory metadata.
+    let used = meta
+        .blocks()
+        .checked_mul(512)
+        .context("WATT job disk accounting overflow")?;
+    *bytes = bytes
+        .checked_add(used)
+        .context("WATT job disk accounting overflow")?;
+    ensure!(
+        *bytes <= maximum,
+        "WATT job allocated disk exceeds {maximum} bytes"
+    );
+    Ok(())
+}
+
+fn tree_blocks(
+    tree: &WatchedTree<'_>,
+    used: &mut u64,
+    maximum: u64,
+    limits: &Limits<'_>,
+) -> Result<()> {
+    let top = tree.pin.metadata()?;
+    let mut directories = vec![(tree.root.to_owned(), top.ino())];
+    while let Some((path, inode)) = directories.pop() {
+        limits.check()?;
+        let dir = pin_path(&path)?;
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.is_dir()
+                && meta.dev() == top.dev()
+                && meta.ino() == inode
+                && fd_mount_id(&dir)? == tree.mount,
+            "WATT job directory changed during sampling"
+        );
+        add_blocks(used, &meta, maximum)?;
+        for entry in fs::read_dir(descriptor(&dir))? {
+            limits.check()?;
+            let entry = entry?;
+            // DirEntry::metadata does not follow symlinks. The descriptor
+            // also keeps this enumeration bound to the checked directory.
+            let entry_meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                entry_meta.dev() == top.dev(),
+                "WATT job storage crossed devices"
+            );
+            if entry_meta.is_dir() {
+                directories.push((path.join(entry.file_name()), entry_meta.ino()));
+            } else {
+                ensure!(
+                    entry_meta.is_file() && entry_meta.nlink() == 1,
+                    "unexpected WATT job file type or link"
+                );
+                add_blocks(used, &entry_meta, maximum)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ResourceMonitor<'_> {
+    fn disk(&self, limits: &Limits<'_>) -> Result<()> {
+        let mut used = 0;
+        tree_blocks(&self.work, &mut used, self.budget.disk, limits)?;
+        tree_blocks(&self.profiles, &mut used, self.budget.disk, limits)
+    }
+
+    // True means try_wait already obtained this child's exit status.
+    fn process_ended(&self, child: &mut Child, deadline: Instant) -> Result<bool> {
+        let status = fs::read(format!("/proc/{}/status", child.id()));
+        let usage = status
+            .map_err(anyhow::Error::from)
+            .and_then(|status| process_usage(&String::from_utf8_lossy(&status)));
+        let Some((memory, tasks)) =
+            verified_process_sample(usage, deadline, || Ok(child.try_wait()?.is_some()))?
+        else {
+            return Ok(true);
+        };
+        ensure!(
+            memory <= self.budget.memory,
+            "WATT job resident memory exceeds {} bytes",
+            self.budget.memory
+        );
+        ensure!(
+            tasks <= self.budget.tasks,
+            "WATT job thread count exceeds {}",
+            self.budget.tasks
+        );
+        Ok(false)
+    }
+}
+
+// Charge both pipes as they drain, then the artifact against the same
+// allowance. A limit violation never returns a truncated success.
+const PIPE_GRACE: Duration = Duration::from_millis(250);
+
+struct Limits<'a> {
+    used: AtomicU64,
+    limit: u64,
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+}
+
+impl Limits<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled.load(Ordering::Acquire), Cancelled);
+        ensure!(Instant::now() < self.deadline, "WATT job timed out");
+        ensure!(
+            self.used.load(Ordering::Relaxed) <= self.limit,
+            "WATT job output exceeds {} bytes",
+            self.limit
+        );
+        Ok(())
+    }
+
+    fn monitor(&self, child: &mut Child, resources: Option<&ResourceMonitor<'_>>) -> Result<()> {
+        let mut next_disk = Instant::now();
+        loop {
+            self.check()?;
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if let Some(resources) = resources {
+                if resources.process_ended(child, self.deadline)? {
+                    return Ok(());
+                }
+                if Instant::now() >= next_disk {
+                    resources.disk(self)?;
+                    next_disk = Instant::now() + Duration::from_millis(50);
+                }
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            thread::sleep(SAMPLE_INTERVAL.min(remaining));
+        }
+    }
+
+    // Output pipes may remain open in a descendant after the direct child
+    // exits. Bound drain time; do not mistake a closed reader for observed
+    // EOF. A cancelled/over-budget job still drains into a discard buffer so
+    // ordinary cancellation can prove EOF without retaining extra output.
+    fn collect_pipe(
+        &self,
+        mut source: File,
+        child_done: &AtomicBool,
+        eof: &AtomicBool,
+    ) -> Result<Vec<u8>> {
+        let hard = self
+            .deadline
+            .checked_add(PIPE_GRACE)
+            .unwrap_or(self.deadline);
+        let mut after_exit = None;
+        let mut failure = None;
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let now = Instant::now();
+            if child_done.load(Ordering::Acquire) && after_exit.is_none() {
+                after_exit = now.checked_add(PIPE_GRACE);
+            }
+            ensure!(
+                now < hard && after_exit.is_none_or(|end| now < end),
+                "WATT output pipe did not close; process-tree completion unconfirmed"
+            );
+            match source.read(&mut chunk) {
+                Ok(0) => {
+                    eof.store(true, Ordering::Release);
+                    return failure.map_or(Ok(bytes), Err);
+                }
+                Ok(n) => {
+                    if failure.is_none() {
+                        self.used.fetch_add(n as u64, Ordering::Relaxed);
+                        match self
+                            .check()
+                            .and_then(|_| bytes.try_reserve(n).map_err(anyhow::Error::from))
+                        {
+                            Ok(()) => bytes.extend_from_slice(&chunk[..n]),
+                            Err(error) => failure = Some(error),
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn collect(&self, mut source: impl Read) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let n = source.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(bytes);
+            }
+            self.used.fetch_add(n as u64, Ordering::Relaxed);
+            self.check()?;
+            bytes.try_reserve(n)?;
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+// Reopen only our own read end with O_NONBLOCK. The writer has a distinct
+// open description and retains blocking semantics. Never read a substituted
+// descriptor or a pathname supplied by a project.
+fn nonblocking_pipe(source: io::PipeReader) -> Result<File> {
+    let path = format!("/proc/self/fd/{}", source.as_raw_fd());
+    let before = std::fs::metadata(&path)?;
+    const O_NONBLOCK: i32 = 0x800;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(&path)?;
+    let after = file.metadata()?;
+    ensure!(
+        before.file_type().is_fifo()
+            && after.file_type().is_fifo()
+            && (before.dev(), before.ino()) == (after.dev(), after.ino()),
+        "WATT output pipe identity changed"
+    );
+    Ok(file)
+}
+
+// A closed or backlogged diagnostic pipe must never keep a lease alive.
+// Retain a host-only record in the original job directory when its disk
+// grant allows it. This file is neither a result nor an LLVM profile.
+pub(super) fn audit(
+    placement: &super::reserved::Placement,
+    work: &Path,
+    profiles: &Path,
+    record: &[u8],
+) -> Result<()> {
+    use std::io::Write;
+    let pin = &placement.audit_dir;
+    let meta = pin.metadata()?;
+    let current = pin_path(profiles)?.metadata()?;
+    ensure!(
+        meta.is_dir()
+            && meta.mode() & 0o777 == 0o700
+            && (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
+        "job audit directory changed"
+    );
+    let limits = Limits {
+        used: AtomicU64::new(0),
+        limit: placement.limit.disk,
+        deadline: Instant::now() + PIPE_GRACE,
+        cancelled: &AtomicBool::new(false),
+    };
+    let mut used = record.len() as u64;
+    let output = WatchedTree {
+        root: profiles,
+        pin: pin.try_clone()?,
+        mount: fd_mount_id(pin)?,
+    };
+    let input = WatchedTree::new(work)?;
+    tree_blocks(&input, &mut used, placement.limit.disk, &limits)?;
+    tree_blocks(&output, &mut used, placement.limit.disk, &limits)?;
+    let path = descriptor(pin).join("worker-error.json");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let write = || -> Result<()> {
+        file.write_all(record)?;
+        file.sync_data()?;
+        ResourceMonitor {
+            work: input,
+            profiles: output,
+            budget: &placement.limit,
+        }
+        .disk(&limits)
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    watt: &Path,
+    private_dir: &Path,
+    identity: &Identity,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    profiles: Option<(&Path, Option<&Resources>)>,
+    child_safe: &mut bool,
+) -> Result<Execution> {
+    let recipe = identity.recipe;
+    let limits = Limits {
+        used: AtomicU64::new(0),
+        limit: identity.limits.output_bytes,
+        deadline,
+        cancelled,
+    };
+    limits.check()?;
+    ensure!(
+        watt.is_absolute(),
+        "expected an absolute WATT executable path"
+    );
+    let work = private_dir
+        .canonicalize()
+        .context("resolve private WATT job directory")?;
+    let resources = if let Some((profiles, Some(budget))) = profiles {
+        ensure!(
+            work == private_dir,
+            "noncanonical monitored WATT job directory"
+        );
+        let monitor = ResourceMonitor {
+            work: WatchedTree::new(&work)?,
+            profiles: WatchedTree::new(profiles)?,
+            budget,
+        };
+        monitor.disk(&limits)?;
+        Some(monitor)
+    } else {
+        None
+    };
+
+    let mut command = Command::new(watt);
+    command
+        .current_dir(work.join("input"))
+        .env_clear()
+        .env("RAYON_NUM_THREADS", "1")
+        .env("TMPDIR", &work)
+        // Even an instrumented CLI must keep its private profile outside
+        // the sealed sources and separate from any parent acceptance run.
+        .env(
+            "LLVM_PROFILE_FILE",
+            profiles
+                .map(|(root, _)| root.join("worker-%p.profraw"))
+                .unwrap_or_else(|| "../worker-%p.profraw".into()),
+        )
+        .stdin(Stdio::null())
+        .arg(match recipe {
+            Recipe::Build => "build",
+            Recipe::Test => "test",
+        })
+        // The snapshot already checked this relative path. Prefixing it
+        // keeps a leading dash in a file name out of the CLI option parser.
+        .arg(format!("./{}", identity.entry));
+    if identity.entry == super::snapshot::SUITE {
+        ensure!(
+            recipe == Recipe::Test && profiles.is_some(),
+            "unreserved saved test"
+        );
+        command.args(["--target", "./target.wasm", "--no-cache"]);
+    } else {
+        command.args(["--root", ".", "--no-cache"]);
+    }
+    // Use the receipt's snapshot, even if the host environment has changed.
+    for (&key, value) in &identity.host_limits.0 {
+        command.env(key, value.to_string());
+    }
+    if matches!(recipe, Recipe::Build) {
+        command.args(["-o", "../result.wasm"]);
+    }
+
+    let reserved = profiles.is_some();
+    let mut reaped = false;
+    let done = AtomicBool::new(false);
+    let stdout_eof = AtomicBool::new(false);
+    let stderr_eof = AtomicBool::new(false);
+    let completed = thread::scope(|scope| -> Result<_> {
+        // Set up both readers before spawning the child. Failure to create
+        // either thread then closes the pipes without leaving a live job.
+        let (out, to_out) = io::pipe()?;
+        let (err, to_err) = io::pipe()?;
+        let stdout = thread::Builder::new().spawn_scoped(scope, || {
+            if reserved {
+                limits.collect_pipe(nonblocking_pipe(out)?, &done, &stdout_eof)
+            } else {
+                limits.collect(out)
+            }
+        })?;
+        let stderr = thread::Builder::new().spawn_scoped(scope, || {
+            if reserved {
+                limits.collect_pipe(nonblocking_pipe(err)?, &done, &stderr_eof)
+            } else {
+                limits.collect(err)
+            }
+        })?;
+        limits.check()?;
+        *child_safe = false;
+        let mut child = match command.stdout(to_out).stderr(to_err).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                *child_safe = true;
+                return Err(error).context("start WATT job");
+            }
+        };
+        drop(command); // Release the parent's write ends before waiting for EOF.
+
+        // These two fixed recipes run entirely inside the WATT child.
+        // On every error, including polling failures, reap it before joining.
+        let watched = limits.monitor(&mut child, resources.as_ref());
+        if watched.is_err() {
+            // The child may have exited since the last poll. Always wait,
+            // even if the request to terminate it lost that race.
+            let _ = child.kill();
+        }
+        let status = child.wait().context("reap WATT job");
+        reaped = status.is_ok();
+        done.store(true, Ordering::Release);
+        let stdout = stdout.join().ok().context("WATT stdout reader panicked")?;
+        let stderr = stderr.join().ok().context("WATT stderr reader panicked")?;
+        let status = status?;
+        ensure!(
+            !reserved || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)),
+            "WATT output pipe did not close; process-tree completion unconfirmed"
+        );
+        watched?;
+        let stdout = stdout?;
+        let stderr = stderr?;
+        let code = status
+            .code()
+            .context("WATT job terminated without an exit code")?;
+        Ok((code, stdout, stderr))
+    });
+    // thread::scope has stopped all output readers, including on an error.
+    // A panic or failed wait leaves proof false; no reservation can retire.
+    if reaped
+        && (profiles.is_none()
+            || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)))
+    {
+        // This is direct-child/pipe evidence, NOT proof against a process
+        // escaping and closing its pipes. Production requires the separate
+        // trusted supervisor containment contract.
+        *child_safe = true;
+    }
+    let (status, stdout, stderr) = completed?;
+    // Report a failed wait before checking for late cancellation or timeout.
+    limits.check()?;
+    if let Some(resources) = &resources {
+        resources.disk(&limits)?;
+    }
+    let wasm = if status == 0 && matches!(recipe, Recipe::Build) {
+        let path = work.join("result.wasm");
+        let file = if let Some(resources) = &resources {
+            let pin = pin_path(&path)?;
+            let info = pin.metadata()?;
+            ensure!(
+                info.is_file() && info.nlink() == 1 && fd_mount_id(&pin)? == resources.work.mount,
+                "unexpected WATT output file type, link or mount"
+            );
+            File::open(descriptor(&pin))
+        } else {
+            File::open(path)
+        }
+        .context("open WATT build output")?;
+        Some(limits.collect(file)?)
+    } else {
+        None
+    };
+    limits.check()?;
+    Ok(Execution {
+        status,
+        stdout,
+        stderr,
+        wasm,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn incomplete_process_sample_needs_direct_reap_proof() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for (answers, expected) in [
+            (vec![true], true),
+            (vec![false, true], true),
+            (vec![false, false], false),
+        ] {
+            let mut replies = answers.into_iter();
+            let finished = reaped_after_sample(deadline, || {
+                Ok(replies.next().expect("unbounded wait for a missing sample"))
+            })?;
+            assert_eq!(finished, expected);
+            assert_eq!(replies.next(), None);
+        }
+        let mut calls = 0;
+        let failure = reaped_after_sample(Instant::now(), || {
+            calls += 1;
+            if calls == 1 {
+                Ok(false)
+            } else {
+                Err(io::Error::other("no exit proof"))
+            }
+        });
+        assert!(failure.is_err());
+        assert_eq!(calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_sample_needs_a_reap_and_live_sample_errors_keep_their_reason() -> Result<()> {
+        for state in ["Z", "X", "x"] {
+            let status = format!("State: {state}\nThreads: 1\n");
+            let mut replies = [false, true].into_iter();
+            assert_eq!(
+                verified_process_sample(process_usage(&status), Instant::now(), || {
+                    Ok(replies
+                        .next()
+                        .expect("unbounded wait for a terminal sample"))
+                })?,
+                None
+            );
+            assert_eq!(replies.next(), None);
+            let error =
+                verified_process_sample(process_usage(&status), Instant::now(), || Ok(false))
+                    .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("terminal process state without a confirmed reap"));
+        }
+
+        let malformed = "State: R\nThreads: 1\n";
+        let error = verified_process_sample(process_usage(malformed), Instant::now(), || Ok(false))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing WATT process resident memory"));
+        let error = verified_process_sample(process_usage(malformed), Instant::now(), || {
+            Err(io::Error::other("exit unavailable"))
+        })
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing WATT process resident memory"));
+        assert!(error.to_string().contains("exit unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn samples_rss_and_threads_without_treating_zombies_as_running() -> Result<()> {
+        assert_eq!(
+            process_usage("State:\tS (sleeping)\nVmRSS:\t21 kB\nThreads:\t3\n")?,
+            Some((21 * 1024, 3))
+        );
+        assert_eq!(process_usage("State:\tZ (zombie)\nThreads:\t1\n")?, None);
+        for invalid in [
+            "Threads:\t1\n",
+            "State: R\nThreads: 1\n",
+            "State: R\nVmRSS: 21 MB\nThreads: 1\n",
+            "State: R\nVmRSS: 18446744073709551615 kB\nThreads: 1\n",
+            "State: R\nVmRSS: 21 kB\nThreads: 0\n",
+        ] {
+            assert!(process_usage(invalid).is_err(), "{invalid:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn charges_allocated_blocks_in_both_private_trees_without_following_links() -> Result<()> {
+        let temp = std::env::temp_dir().canonicalize()?;
+        let path = temp.join(format!(
+            "watt-worker-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let root = super::super::Scratch(path);
+        let work = root.0.join("work");
+        let profiles = root.0.join("profiles");
+        fs::create_dir_all(work.join("input"))?;
+        fs::create_dir(&profiles)?;
+        fs::write(work.join("input/source.watt"), "(module)\n")?;
+        fs::write(work.join("result.wasm"), b"\0asm")?;
+        fs::write(profiles.join("worker.profraw"), [7; 8192])?;
+        let expected = [
+            "work",
+            "work/input",
+            "work/input/source.watt",
+            "work/result.wasm",
+            "profiles",
+            "profiles/worker.profraw",
+        ]
+        .into_iter()
+        .try_fold(0, |sum, path| {
+            Ok::<_, io::Error>(sum + fs::metadata(root.0.join(path))?.blocks() * 512)
+        })?;
+        assert!(expected > 0);
+        let cancelled = AtomicBool::new(false);
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: &cancelled,
+        };
+        let mut budget = Resources {
+            memory: 1,
+            disk: expected,
+            tasks: 1,
+        };
+        let sample = |budget: &Resources| {
+            ResourceMonitor {
+                work: WatchedTree::new(&work).expect("fixture work"),
+                profiles: WatchedTree::new(&profiles).expect("fixture profiles"),
+                budget,
+            }
+            .disk(&limits)
+        };
+        sample(&budget)?;
+        budget.disk -= 1;
+        assert!(sample(&budget)
+            .unwrap_err()
+            .to_string()
+            .contains("allocated disk"));
+        budget.disk = u64::MAX;
+        std::os::unix::fs::symlink(&profiles, work.join("link"))?;
+        assert!(sample(&budget)
+            .unwrap_err()
+            .to_string()
+            .contains("file type or link"));
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_writer_cannot_turn_a_drain_deadline_into_reap_evidence() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let done = AtomicBool::new(true);
+        let eof = AtomicBool::new(false);
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: &cancelled,
+        };
+        let (reader, writer) = io::pipe()?;
+        // Simulate an inherited descriptor which survives the direct child.
+        // The owned writer is held until the bounded drain returns.
+        let started = Instant::now();
+        let result = limits.collect_pipe(nonblocking_pipe(reader)?, &done, &eof);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("completion unconfirmed"));
+        assert!(!eof.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(writer);
+        // A genuine EOF is distinct even during a cancelled operation.
+        cancelled.store(true, Ordering::Release);
+        let (reader, writer) = io::pipe()?;
+        drop(writer);
+        assert!(limits
+            .collect_pipe(nonblocking_pipe(reader)?, &done, &eof)?
+            .is_empty());
+        assert!(eof.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn owned_child_keeps_pipe_open_until_explicitly_reaped() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let done = AtomicBool::new(true);
+        let eof = AtomicBool::new(false);
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: &cancelled,
+        };
+        let (reader, writer) = io::pipe()?;
+        // A real, test-owned pipe writer waits for the owner's stdin EOF.
+        // No arbitrary PID signal, detached process, or timing-only barrier.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "IFS= read -r line || :"])
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        drop(command);
+        let outcome = (|| -> Result<()> {
+            let error = limits
+                .collect_pipe(nonblocking_pipe(reader)?, &done, &eof)
+                .unwrap_err();
+            assert!(error.to_string().contains("completion unconfirmed"));
+            assert!(!eof.load(Ordering::Acquire));
+            assert!(child.try_wait()?.is_none());
+            Ok(())
+        })();
+        // Always release the owned rendezvous and reap only this Child.
+        drop(child.stdin.take());
+        let end = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("owned fixture did not stop after stdin EOF");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success());
+        outcome
+    }
+}

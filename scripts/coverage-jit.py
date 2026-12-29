@@ -20,6 +20,31 @@ GUARD = "src/host/test_jit_cache.rs"
 SHARED = "src/host/cache.rs"
 HOST = "src/host.rs"
 
+# 5dac3c3's 70 source paths, sorted with one LF per path. This pins the
+# original inventory only. All counters must come from the current run.
+BASE_PATHS_SHA256 = "b6a6f1c1f119908aed6bcc11ef317680ac04f0e943256a8a78d01cb7732b1383"
+JOB_SOURCES = {
+    "src/build_jobs.rs",
+    "src/build_jobs/admission.rs",
+    "src/build_jobs/admission/observations.rs",
+    "src/build_jobs/broker.rs",
+    "src/build_jobs/broker/mounts.rs",
+    "src/build_jobs/cli.rs",
+    "src/build_jobs/client.rs",
+    "src/build_jobs/commands.rs",
+    "src/build_jobs/compiler_features.rs",
+    "src/build_jobs/execute.rs",
+    "src/build_jobs/frontend.rs",
+    "src/build_jobs/local.rs",
+    "src/build_jobs/product.rs",
+    "src/build_jobs/reserved.rs",
+    "src/build_jobs/rpc.rs",
+    "src/build_jobs/server.rs",
+    "src/build_jobs/snapshot.rs",
+    "src/build_jobs/tools.rs",
+    "src/build_jobs/wire.rs",
+}
+
 
 def require(condition, message):
     if not condition:
@@ -35,9 +60,13 @@ def digest(path):
 
 
 def inventory(expected, stock):
-    require(len(expected) == len(set(expected)) == 70 and GUARD in expected,
+    paths = set(expected)
+    require(len(expected) == len(paths) == 89 and GUARD in paths,
             "review changed production inventory")
-    require(sorted(stock + [GUARD]) == sorted(expected), "expected exactly 69 stock paths")
+    require(JOB_SOURCES <= paths, "missing build job sources")
+    base = "".join(f"{path}\n" for path in sorted(paths - JOB_SOURCES))
+    require(sha256(base.encode()).hexdigest() == BASE_PATHS_SHA256, "changed base source paths")
+    require(len(stock) == 88 and set(stock) == paths - {GUARD}, "expected exactly 88 stock paths")
 
 
 def report(text, paths):
