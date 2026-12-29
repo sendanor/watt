@@ -970,6 +970,39 @@ Wire this prerequisite into the service in the following order:
    If a crash occurred between retirement and publication, retain the
    unresolved record until its exact disposition is verified.
 
+The opt-in [durable queue adapter](../src/build_jobs/durable_queue.rs)
+connects this prerequisite to the existing host-only project and broker
+queue without exposing an enable switch to a wire request. Journal format
+v2 binds each record to the exact submitted identity digest, generation and
+domain-separated admission epoch/ticket identity. A former candidate v1
+file is not silently reset or imported. `Policy::journal_binding` derives
+the project, immutable compiler, root identities, limits and exact
+admission/configuration binding; `Project::attach_durable_queue` accepts
+only a freshly registered sealed project with a separately provisioned
+journal and no unresolved historical records. A generation is allocated
+durably before submission, and the precise pending ticket and submission
+are recorded before acknowledging the queued job. No old session or
+in-memory job is imported on reopening. Durable historical result/artifact
+retrieval remains a separate integration task.
+
+This scope intentionally **does not start a journaled active worker**:
+the current service-wide direct-child launcher cannot supply independent
+generation-specific retirement evidence. Immediate, legacy and remote
+launches are refused in this opt-in mode; adequate resources leave the
+original pending ticket queued, with explicit cancellation and the
+existing deadline still available. The future external launcher must
+record the exact binding as `Running` before spawning and supply verified
+whole-tree retirement and durable product/profile evidence before terminal
+publication. In the current adapter, the sole terminal hook verifies the
+exact still-pending ticket, no worker, no captured pending input or
+products, and an actual cancellation/failure without child exit. It
+retires only that pending reservation before publishing the canonical
+empty-product receipt. A failed ledger release or journal publication
+withholds status/results/artifacts; a discrepancy remains unresolved and
+cannot start another job or silently recover on restart. The ordinary
+unjournaled interface and behavior are unchanged. This is a safe admission
+prerequisite, not a fully operational durable worker mode.
+
 The focused journal tests cover exact terminal and unresolved state across
 reopen, generation high-water after an unused allocation, exclusive lock,
 conflicting transitions, different project/epoch binding, malformed and

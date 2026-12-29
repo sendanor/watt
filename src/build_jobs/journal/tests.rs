@@ -17,6 +17,16 @@ impl Drop for Scratch {
     }
 }
 const B: Binding = [7; 32];
+fn binding(job: &str, generation: u64) -> JobBinding {
+    JobBinding {
+        generation,
+        submission: Sha256::digest(job.as_bytes()).into(),
+        ticket: Sha256::new_with_prefix(b"ticket")
+            .chain_update(job.as_bytes())
+            .finalize()
+            .into(),
+    }
+}
 const LIMIT: Budget = Budget {
     bytes: 16384,
     jobs: 8,
@@ -28,17 +38,32 @@ fn exact_terminal_and_unsettled_states_survive_restart() -> Result<()> {
     let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
     let generation = journal.allocate_generation()?;
     assert_eq!(generation, 1);
-    journal.queue("complete", generation)?;
-    journal.running("complete")?;
+    journal.queue("complete", binding("complete", generation))?;
+    journal.running("complete", binding("complete", 1))?;
     let envelope = b"sealed canonical receipt and product digest".to_vec();
-    journal.publish_terminal("complete", TerminalStatus::Succeeded, envelope.clone())?;
-    journal.publish_terminal("complete", TerminalStatus::Succeeded, envelope.clone())?;
+    journal.publish_terminal(
+        "complete",
+        binding("complete", 1),
+        TerminalStatus::Succeeded,
+        envelope.clone(),
+    )?;
+    journal.publish_terminal(
+        "complete",
+        binding("complete", 1),
+        TerminalStatus::Succeeded,
+        envelope.clone(),
+    )?;
     assert!(journal
-        .publish_terminal("complete", TerminalStatus::Failed, envelope.clone())
+        .publish_terminal(
+            "complete",
+            binding("complete", 1),
+            TerminalStatus::Failed,
+            envelope.clone()
+        )
         .is_err());
-    journal.queue("waiting", generation)?;
-    journal.queue("possibly-running", generation)?;
-    journal.running("possibly-running")?;
+    journal.queue("waiting", binding("waiting", generation))?;
+    journal.queue("possibly-running", binding("possibly-running", generation))?;
+    journal.running("possibly-running", binding("possibly-running", 1))?;
     assert_eq!(journal.allocate_generation()?, 2); // reserved but unused
     let observed = journal.records()?.to_vec();
     assert!(Journal::open(&scratch.0, B, LIMIT).is_err()); // exclusive writer
@@ -57,20 +82,49 @@ fn exact_terminal_and_unsettled_states_survive_restart() -> Result<()> {
     assert_eq!(journal.records()?[1].state, State::Queued);
     assert_eq!(journal.records()?[2].state, State::Running);
     assert_eq!(journal.allocate_generation()?, 3);
-    assert!(journal.queue("complete", 3).is_err());
-    assert!(journal.queue("bad", 4).is_err());
-    assert!(journal.queue("../unsafe", 3).is_err());
+    let mut wrong = binding("waiting", 1);
+    wrong.ticket = [99; 32];
+    assert!(journal.running("waiting", wrong).is_err());
     assert!(journal
-        .publish_terminal("waiting", TerminalStatus::Succeeded, vec![1])
+        .publish_terminal("waiting", wrong, TerminalStatus::Cancelled, vec![1])
         .is_err());
-    assert!(journal.running("complete").is_err());
+    let mut wrong = binding("waiting", 1);
+    wrong.submission = [99; 32];
+    assert!(journal.record("waiting", wrong).is_err());
+    assert!(journal.queue("complete", binding("complete", 3)).is_err());
+    assert!(journal.queue("bad", binding("bad", 4)).is_err());
+    assert!(journal.queue("../unsafe", binding("../unsafe", 3)).is_err());
     assert!(journal
-        .publish_terminal("possibly-running", TerminalStatus::Failed, vec![])
+        .publish_terminal(
+            "waiting",
+            binding("waiting", 1),
+            TerminalStatus::Succeeded,
+            vec![1]
+        )
+        .is_err());
+    assert!(journal.running("complete", binding("complete", 1)).is_err());
+    assert!(journal
+        .publish_terminal(
+            "possibly-running",
+            binding("possibly-running", 1),
+            TerminalStatus::Failed,
+            vec![]
+        )
         .is_err());
     assert!(journal
-        .publish_terminal("unknown", TerminalStatus::Failed, vec![1])
+        .publish_terminal(
+            "unknown",
+            binding("unknown", 1),
+            TerminalStatus::Failed,
+            vec![1]
+        )
         .is_err());
-    journal.publish_terminal("waiting", TerminalStatus::Cancelled, vec![1])?;
+    journal.publish_terminal(
+        "waiting",
+        binding("waiting", 1),
+        TerminalStatus::Cancelled,
+        vec![1],
+    )?;
     assert_eq!(
         journal.records()?[1].state,
         State::Terminal {
@@ -123,16 +177,21 @@ fn explicit_metadata_budgets_leave_last_durable_state_intact() -> Result<()> {
     };
     let mut journal = Journal::initialize(&scratch.0, B, limit)?;
     let g = journal.allocate_generation()?;
-    journal.queue("one", g)?;
-    journal.running("one")?;
+    journal.queue("one", binding("one", g))?;
+    journal.running("one", binding("one", g))?;
     let before = fs::read(scratch.0.join(STATE))?;
-    assert!(journal.queue("two", g).is_err());
+    assert!(journal.queue("two", binding("two", g)).is_err());
     assert!(journal
-        .publish_terminal("one", TerminalStatus::Succeeded, vec![0; 1024])
+        .publish_terminal(
+            "one",
+            binding("one", g),
+            TerminalStatus::Succeeded,
+            vec![0; 1024]
+        )
         .is_err());
     assert_eq!(fs::read(scratch.0.join(STATE))?, before);
     assert_eq!(journal.records()?[0].state, State::Running);
-    journal.publish_terminal("one", TerminalStatus::Failed, vec![42])?;
+    journal.publish_terminal("one", binding("one", g), TerminalStatus::Failed, vec![42])?;
     drop(journal);
     assert!(Journal::open(&scratch.0, B, Budget { bytes: 64, jobs: 1 }).is_err());
     assert_eq!(

@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8] = b"WATT build journal v1\n";
+const MAGIC: &[u8] = b"WATT build journal v2\n";
 const STATE: &str = "journal";
 const STAGED: &str = "journal.next";
 type Result<T> = io::Result<T>;
@@ -64,11 +64,19 @@ pub enum State {
 /// A terminal envelope contains the caller's canonical receipt and product
 /// manifest. The same bytes must be decoded and checked again by the broker
 /// before granting a read; this component deliberately knows no wire ACL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobBinding {
+    pub generation: u64,
+    pub submission: Binding,
+    pub ticket: Binding,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub job: String,
-    pub generation: u64,
+    pub binding: JobBinding,
     pub state: State,
 }
 
@@ -99,14 +107,21 @@ impl Contents {
             "journal job budget exceeded",
         )?;
         let mut names = BTreeSet::new();
+        let mut tickets = BTreeSet::new();
+        let mut submissions = BTreeSet::new();
         for record in &self.records {
             require(
                 job_name(&record.job) && names.insert(&record.job),
                 "invalid or duplicate journal job",
             )?;
             require(
-                record.generation > 0 && record.generation <= self.generation,
+                record.binding.generation > 0 && record.binding.generation <= self.generation,
                 "journal generation is outside its durable high-water mark",
+            )?;
+            require(
+                tickets.insert(record.binding.ticket)
+                    && submissions.insert(record.binding.submission),
+                "duplicate journal reservation or submission identity",
             )?;
             if let State::Terminal { envelope, .. } = &record.state {
                 require(!envelope.is_empty(), "empty terminal receipt envelope")?;
@@ -334,11 +349,11 @@ impl Journal {
 
     /// Record the exact job before acknowledging submission. A generation
     /// can own more than one job, just as in the in-memory project.
-    pub fn queue(&mut self, job: &str, generation: u64) -> Result<()> {
+    pub fn queue(&mut self, job: &str, binding: JobBinding) -> Result<()> {
         let mut next = self.contents.clone();
         next.records.push(Record {
             job: job.into(),
-            generation,
+            binding,
             state: State::Queued,
         });
         self.commit(next)
@@ -347,6 +362,7 @@ impl Journal {
     fn transition(
         &mut self,
         job: &str,
+        binding: JobBinding,
         update: impl FnOnce(&State) -> Result<State>,
     ) -> Result<()> {
         self.usable()?;
@@ -356,6 +372,10 @@ impl Journal {
             .iter_mut()
             .find(|record| record.job == job)
             .ok_or_else(|| invalid("unknown journal job"))?;
+        require(
+            record.binding == binding,
+            "journal submission or reservation binding differs",
+        )?;
         let state = update(&record.state)?;
         if state == record.state {
             return Ok(());
@@ -366,8 +386,8 @@ impl Journal {
 
     /// Durably distinguish queued work from work that may have started;
     /// call before spawning the worker. Restart never assumes either is safe.
-    pub fn running(&mut self, job: &str) -> Result<()> {
-        self.transition(job, |state| match state {
+    pub fn running(&mut self, job: &str, binding: JobBinding) -> Result<()> {
+        self.transition(job, binding, |state| match state {
             State::Queued => Ok(State::Running),
             _ => Err(invalid("journal job is not queued")),
         })
@@ -379,10 +399,11 @@ impl Journal {
     pub fn publish_terminal(
         &mut self,
         job: &str,
+        binding: JobBinding,
         status: TerminalStatus,
         envelope: Vec<u8>,
     ) -> Result<()> {
-        self.transition(job, |state| {
+        self.transition(job, binding, |state| {
             let terminal = State::Terminal { status, envelope };
             match state {
                 State::Queued if status != TerminalStatus::Succeeded => Ok(terminal),
@@ -393,6 +414,27 @@ impl Journal {
                 )),
             }
         })
+    }
+
+    pub fn binding(&self) -> Binding {
+        self.binding
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Check exact durable identity before performing a host transition.
+    pub fn record(&self, job: &str, binding: JobBinding) -> Result<&Record> {
+        let record = self
+            .records()?
+            .iter()
+            .find(|record| record.job == job)
+            .ok_or_else(|| invalid("unknown journal job"))?;
+        require(
+            record.binding == binding,
+            "journal submission or reservation binding differs",
+        )?;
+        Ok(record)
     }
 
     /// Host-only recovery observation. Do not expose records to a prior
