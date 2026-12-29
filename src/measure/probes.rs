@@ -142,24 +142,25 @@ impl Locations {
                                 .instruction(&I64Const(1))
                                 .instruction(&I64Add)
                                 .instruction(&GlobalSet(n));
-                            let grow = matches!(op, MemoryGrow(0));
-                            if grow {
-                                // Account for actual growth, including failed requests.
+                            let growth_pages = if let MemoryGrow(memory) = op {
+                                // Sample the selected memory on both sides. A failed grow adds zero.
                                 let pages = counter("pages");
                                 f.instruction(&GlobalGet(pages))
-                                    .instruction(&MemorySize(0))
+                                    .instruction(&MemorySize(memory))
                                     .instruction(&I64ExtendI32U)
                                     .instruction(&I64Sub)
                                     .instruction(&GlobalSet(pages));
                                 f.instruction(&op);
                                 f.instruction(&GlobalGet(pages))
-                                    .instruction(&MemorySize(0))
+                                    .instruction(&MemorySize(memory))
                                     .instruction(&I64ExtendI32U)
                                     .instruction(&I64Add)
                                     .instruction(&GlobalSet(pages));
+                                Some(0)
                             } else {
                                 f.instruction(&op);
-                            }
+                                None
+                            };
                             sites.push(Site {
                                 file: origin.file.clone(),
                                 name: origin.name.clone(),
@@ -168,7 +169,7 @@ impl Locations {
                                 column,
                                 offset,
                                 hits: 0,
-                                growth_pages: grow.then_some(0),
+                                growth_pages,
                                 exclusive: 0,
                                 inclusive: 0,
                             });

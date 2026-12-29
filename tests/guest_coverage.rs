@@ -719,6 +719,10 @@ fn compiler_source_lines() -> Result<()> {
         include_str!("tail-calls.watt.txt"),
         include_str!("../examples/compat/native.wat"),
         include_str!("../examples/compat/segments.wat"),
+        include_str!("multi-memory/pair.wat.txt"),
+        include_str!("multi-memory/vectors.wat.txt"),
+        include_str!("multi-memory/imported.wat.txt"),
+        include_str!("multi-memory/accounting/aliases.wat.txt"),
         include_str!("extended-const.wat.txt"),
         include_str!("extended-const-closed.wat.txt"),
         include_str!("../examples/compat/text.wat"),
@@ -730,6 +734,30 @@ fn compiler_source_lines() -> Result<()> {
         "(module (func (result f64) f64.const -1e-1101))",
     ] {
         run(wat, &build, 0, Host::Normal)?;
+    }
+    // Explicit memory zero keeps the short encoding for data and accesses.
+    run(
+        include_str!("multi-memory/scalar.wat.txt"),
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let implicit = fs::read(&output)?;
+    run(
+        include_str!("multi-memory/zero.wat.txt"),
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    assert_eq!(fs::read(&output)?, implicit);
+    // The existing record example needs storage in memory zero. A second
+    // declaration can neither shrink that bound nor supply missing pages.
+    for (first, second, status) in [(1, 0, 0), (0, 1, 2)] {
+        let records = include_str!("../examples/types/records.watt").replace(
+            r#"(memory (export "memory") 1)"#,
+            &format!(r#"(memory (export "memory") {first}) (memory {second})"#),
+        );
+        run(&records, &build, status, Host::Normal)?;
     }
     // Keep distinct type ID 123 available alongside the core vector type.
     let distinct = (1..=122)
@@ -766,6 +794,14 @@ fn compiler_source_lines() -> Result<()> {
         Host::Normal,
     )?;
     for text in [
+        include_str!("multi-memory/bad-zero.wat.txt"),
+        include_str!("multi-memory/bad-index.wat.txt"),
+        include_str!("multi-memory/bad-source.wat.txt"),
+        include_str!("multi-memory/bad-destination.wat.txt"),
+        include_str!("multi-memory/bad-segment.wat.txt"),
+        include_str!("multi-memory/bad-import.wat.txt"),
+        include_str!("multi-memory/bad-align.wat.txt"),
+        include_str!("multi-memory/bad-lane.wat.txt"),
         "(module (func $v (param v128)) (func i32.const 0 call $v))",
         "(module (func $v (param i32)) (func v128.const i64x2 0 0 call $v))",
         "(module (func (result v128) (v128.const i32x4 0 0 0 0 1)))",
@@ -4079,6 +4115,54 @@ fn measurement_driver_source_lines() -> Result<()> {
     );
     assert_eq!(observer.data(), &[16384 + 4, 3, 1, 2, 0, 32768]);
     assert_eq!(&arena.data(&store)[..tail.len()], tail);
+    for (index, value, sizes) in [(0u8, 17, [2u64, 1]), (1, 42, [1, 2])] {
+        // Change just the selected memory. Neither the two-byte offset nor
+        // the SIMD lane is a separate instruction in the trace.
+        let access = include_str!("multi-memory/accounting/profile-access.wat.txt")
+            .replace(" 1 offset=131", &format!(" {index} offset=131"));
+        let bytes = wat::parse_str(access)?;
+        arena.write(&mut store, 0, &bytes)?;
+        let n = trace.call(&mut store, bytes.len() as u32)? as usize;
+        assert_eq!(&arena.data(&store)[..bytes.len()], bytes);
+        let traced = Module::new(&engine, &arena.data(&store)[2097152..2097152 + n])?;
+        observer.data_mut().clear();
+        let copy = linker.instantiate(&mut observer, &traced)?;
+        for name in ["scalar", "vector", "lane"] {
+            let load = copy.get_typed_func::<(), i32>(&mut observer, name)?;
+            assert_eq!(load.call(&mut observer, ())?, value, "{name}");
+        }
+        assert_eq!(observer.data(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // Site 1 follows i32.const. Its page counter must describe actual
+        // growth of the selected memory even after the second request fails.
+        let grow = include_str!("multi-memory/accounting/profile-grow.wat.txt")
+            .replace("memory.grow 1", &format!("memory.grow {index}"));
+        let bytes = wat::parse_str(grow)?;
+        arena.write(&mut store, 0, &bytes)?;
+        let n = instrument.call(&mut store, bytes.len() as u32)? as usize;
+        let data = arena.data(&store);
+        assert_eq!(&data[..bytes.len()], bytes);
+        let site = 1_048_576 + 16;
+        let at = u32::from_le_bytes(data[site + 4..site + 8].try_into()?) as usize;
+        assert_eq!(&bytes[at..at + 2], &[0x40, index]);
+        let counted = Module::new(&engine, &data[2097152..2097152 + n])?;
+        let copy = wasmtime::Instance::new(&mut observer, &counted, &[])?;
+        let main = copy.get_typed_func::<(), i32>(&mut observer, "main")?;
+        let left = copy.get_memory(&mut observer, "left").unwrap();
+        let right = copy.get_memory(&mut observer, "right").unwrap();
+        let pages = copy
+            .get_global(&mut observer, &format!("__watt_pages_{at}"))
+            .unwrap();
+        let hits = copy
+            .get_global(&mut observer, &format!("__watt_hits_{at}"))
+            .unwrap();
+        for (result, calls) in [(1, 1), (-1, 2)] {
+            assert_eq!(main.call(&mut observer, ())?, result);
+            assert_eq!([left.size(&observer), right.size(&observer)], sizes);
+            assert_eq!(pages.get(&mut observer).i64(), Some(1));
+            assert_eq!(hits.get(&mut observer).i64(), Some(calls));
+        }
+    }
     let start = wat::parse_str("(module (func $f nop) (start $f))")?;
     arena.write(&mut store, 0, &start)?;
     assert!(trace.call(&mut store, start.len() as u32).is_err());
