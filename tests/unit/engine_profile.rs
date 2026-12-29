@@ -27,6 +27,10 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
             include_str!("../extended-const-closed.wat.txt"),
         ),
         ("tail call", "(module (func $f) (func return_call $f))"),
+        (
+            "typed calls",
+            include_str!("../typed-references/calls.wat.txt"),
+        ),
     ] {
         let bytes = wat::parse_str(source)?;
         crate::compiler::validate(&bytes)?;
@@ -37,8 +41,18 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
         }
     }
 
-    // Existing controls hold both typed call forms, typed locals, GC and
-    // relaxed SIMD outside the runtime. Neither a parse error nor a malformed
+    for source in include_str!("../typed-references/ordinary.txt").lines() {
+        let bytes = wat::parse_str(source)?;
+        crate::compiler::validate(&bytes)?;
+        for &(lane, engine) in engines {
+            Module::validate(engine, &bytes)
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("{lane} rejected typed reference {source}"))?;
+        }
+    }
+
+    // Existing controls hold GC, relaxed SIMD, memory64 and shared memory
+    // outside the runtime. Neither a parse error nor a malformed
     // binary counts as a rejection. Only the independent decoder opts in.
     let denied = include_str!("../references/disabled.txt")
         .lines()

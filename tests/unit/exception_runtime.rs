@@ -6,11 +6,10 @@ const HANDLERS: &str = include_str!("../exceptions.wat.txt");
 const INDICES: &str = include_str!("../exceptions-indices.wat.txt");
 
 fn exception_engine() -> Result<Engine> {
-    let mut config = runtime_config();
-    // gc-drc supplies the reference representation; do not enable GC,
-    // typed calls, legacy EH, threads, memory64 or relaxed SIMD.
-    config.wasm_features(wasmtime::WasmFeatures::EXCEPTIONS, true);
-    Ok(Engine::new(&config)?)
+    // Use the exception operator's exact profile, independent of typed calls.
+    Ok(Engine::new(&runtime_config_for(
+        ExecutionProfile::Exceptions,
+    ))?)
 }
 
 fn validated_module(engine: &Engine, bytes: &[u8]) -> Result<Module> {
@@ -152,6 +151,7 @@ fn private_exception_runtime_invalid_binaries_and_unrelated_proposals_stay_denie
     }
     for source in include_str!("../references/disabled.txt")
         .lines()
+        .chain(include_str!("../typed-references/ordinary.txt").lines())
         .chain(["(module (memory i64 1))", "(module (memory 1 1 shared))"])
     {
         let bytes = wat::parse_str(source)?;

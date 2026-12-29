@@ -27,8 +27,8 @@ thread_local! {
 fn load(bytes: &[u8], size: usize) -> Result<(Workload, String), Box<dyn std::error::Error>> {
     let (binary, harness) = bytes.split_at(size);
     let engine = interpreter();
-    let module = Module::new(&engine, binary)?;
-    let suite = Module::new(&engine, harness)?;
+    let module = interpreted_module(&engine, binary)?;
+    let suite = interpreted_module(&engine, harness)?;
     let metadata = suite
         .custom_sections()
         .find(|s| matches!(s.name(), "watt.bench.v1" | "watt.bench.v2"))

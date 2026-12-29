@@ -46,6 +46,8 @@ Use [extended constant expressions](bootstrap/compatibility.md#extended-constant
 
 Use `return_call` for direct tail recursion and `return_call_indirect` for dispatch through a function table. The [tail-call example](tests/tail-calls.watt.txt) runs both forms for 20,000 steps. Try `target/debug/watt test tests/tail-calls.watt.txt`.
 
+The [typed function reference profile](bootstrap/compatibility.md#typed-function-references) adds `call_ref` and `return_call_ref` to C0 and the guest compilers. In the [dispatch example](tests/typed-references/calls.wat.txt), the direct, table, typed and tail calls all return `42`. The deterministic profile runs typed calls on native Wasmtime with fuel enabled. WATT Studio's Wasmi interpreter cannot run them.
+
 The [native C0 compiler](bootstrap/seed.md#c0-profile) and the [guest compiler](bootstrap/compatibility.md) preserve explicit custom sections in ordinary WAT and remap [branch hints](tests/branch-hints.md) when linking. Other well-formed WAT annotations act as whitespace. Use [`build --strip-custom`](docs/cli.md#omit-custom-sections-from-one-build) to omit all custom sections from one validated production module.
 
 The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. For a local pure call or direct WASIp1 command, use the [operator-authorized exception profile](docs/relaxed-simd-profile.md#standard-exception-operator-profile-watt-066). Ordinary execution, WATTLE and Studio decline these modules. On Linux, the separate [native thread pair](docs/threads.md#explicit-native-pair) can run two selected exports against one fixed shared memory.

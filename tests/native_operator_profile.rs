@@ -605,6 +605,34 @@ fn operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_exec
         assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("table64 remains unsupported"));
         assert_eq!(p.read("raw.wasm"), before);
     }
+    // A wide entry retains the same canonical signatures when it links
+    // an ordinary library. Neither execution grant admits the combination.
+    p.put(
+        "provider.wat",
+        r#"(module
+          (type $T (func (result i32)))
+          (func $answer (export "answer") (type $T) i32.const 42)
+          (func (export "get") (result (ref $T)) ref.func $answer))"#,
+    );
+    p.put(
+        "wide.wat",
+        r#"(module
+          (type $unused (func))
+          (type $Reply (func (result i32)))
+          (import-source "provider.wat" "get" (func $get (result (ref $Reply))))
+          (memory i64 1)
+          (func (export "main") (result i32) call $get return_call_ref $Reply))"#,
+    );
+    let build = ["build", "wide.wat", "--no-cache", "-o", "raw.wasm"];
+    p.cli(&build, 0);
+    let linked = p.read("raw.wasm");
+    assert!(p
+        .cli(&["run", "raw.wasm"], 2)
+        .contains("memory64 is not supported"));
+    assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("unsupported memory64 operator feature"));
+    p.put("provider.wat", "(module (table i64 1 funcref))");
+    assert!(p.cli(&build, 2).contains("table64 remains unsupported"));
+    assert_eq!(p.read("raw.wasm"), linked);
     for source in [
         "(module (memory i64 1) (tag $e))",
         "(module (memory i64 1) (type $s (struct (field i32))))",

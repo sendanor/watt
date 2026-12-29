@@ -75,6 +75,7 @@ fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
 enum Host {
     Normal,
     CompileWideMemory,
+    CompileTypedReference,
     ReturningExit,
     ExpandedCases,
     WriteError,
@@ -153,13 +154,27 @@ fn compiler_annotation_lines(
 
 #[test]
 fn compiler_source_lines() -> Result<()> {
-    let (bytes, base, lines) = instrument(SOURCE)?;
+    // Extend only the test module, after all production instruction spans.
+    let mut source = SOURCE.to_owned();
+    source.insert_str(SOURCE.rfind("\n)").unwrap(), CANONICAL_EXPORTS);
+    let (bytes, base, lines) = instrument(&source)?;
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true))?;
     let module = Module::from_binary(&engine, &bytes)?;
     let dir = Scratch::new("coverage");
     let input = dir.0.join("input.watt");
     let output = dir.0.join("output.wasm");
     let mut missing = lines.clone();
+    {
+        let mut store = Store::new(&engine, WasiCtxBuilder::new().build_p1());
+        store.set_fuel(1_000_000_000)?;
+        let mut linker = Linker::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
+        let instance = linker.instantiate(&mut store, &module)?;
+        compiler_canonical_invariants(&mut store, instance)?;
+        compiler_hint_invariants(&mut store, instance)?;
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        missing.retain(|line| memory.data(&store)[base + line] == 0);
+    }
     let mut run = |source: &str, args: &[&str], status: i32, host: Host| -> Result<()> {
         fs::write(&input, source)?;
         if output.exists() {
@@ -234,6 +249,16 @@ fn compiler_source_lines() -> Result<()> {
                     use wasmparser::WasmFeatures;
                     Validator::new_with_features(
                         WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64,
+                    )
+                    .validate_all(&fs::read(&output)?)?;
+                } else if host == Host::CompileTypedReference {
+                    use wasmparser::WasmFeatures;
+                    Validator::new_with_features(
+                        WasmFeatures::WASM2
+                            | WasmFeatures::MULTI_MEMORY
+                            | WasmFeatures::FUNCTION_REFERENCES
+                            | WasmFeatures::TAIL_CALL
+                            | WasmFeatures::EXTENDED_CONST,
                     )
                     .validate_all(&fs::read(&output)?)?;
                 } else {
@@ -425,6 +450,7 @@ fn compiler_source_lines() -> Result<()> {
         }
     }
 
+    compiler_canonical_lines(&dir, &mut run)?;
     compiler_benchmark_lines(&dir, &mut run)?;
     run(square, &bench, 0, Host::Normal)?;
     let external = [
@@ -975,10 +1001,76 @@ fn compiler_source_lines() -> Result<()> {
     ] {
         run(wat, &["mapped", "input.watt", "-o", "output.wasm"], 0, Host::Normal)?;
     }
+    for wat in include_str!("typed-references/ordinary.txt")
+        .lines()
+        .chain([
+        include_str!("typed-references/calls.wat.txt"),
+        "(module (type $T (func)) (table 1 funcref) (elem (i32.const 0) funcref (ref.null $T)))",
+        r#"(module (type $T (func)) (func
+              block $f (result funcref) block $e (result externref) block $t (result (ref null $T))
+                unreachable br_table $e $f $t
+              end drop unreachable end drop unreachable end drop))"#,
+        include_str!("typed-references/branches.wat.txt"),
+        include_str!("typed-references/profile.wat.txt"),
+        // Exercise the same definite assignment, widening and multi-target
+        // paths as the C1/C3 execution tests with the compiler probes on.
+        r#"(module (type $T (func (result i32)))
+              (type $Maker (func (result (ref $T))))
+              (func $answer (type $T) i32.const 42)
+              (func $make (type $Maker) ref.func $answer)
+              (elem declare func $answer $make)
+              (func (result (ref null $T)) return_call $make)
+              (func (result i32) (local $r (ref $T))
+                block (result i32)
+                  ref.func $answer local.set $r local.get $r call_ref $T
+                end)
+              (func (param $which i32) (result i32)
+                block $outer (result i32 (ref null $T))
+                  block $inner (result i32 (ref $T))
+                    i32.const 5 ref.func $answer local.get $which br_table $inner $outer
+                  end
+                end call_ref $T i32.add))"#,
+        r#"(module (type $T (func (result i32)))
+              (type $Echo (func (param (ref extern)) (result (ref extern))))
+              (global $f (ref func) (ref.func $answer))
+              (global $nullable (ref null func) (ref.null func))
+              (func $answer (type $T) i32.const 42)
+              (func $echo (type $Echo) local.get 0)
+              (elem declare func $echo)
+              (func (result (ref func)) global.get $f)
+              (func (param externref) (result (ref extern))
+                local.get 0 ref.as_non_null ref.func $echo call_ref $Echo))"#,
+    ]) {
+        run(
+            wat,
+            &["mapped", "input.watt", "-o", "output.wasm"],
+            0,
+            Host::CompileTypedReference,
+        )?;
+    }
     for wat in include_str!("references/invalid.txt")
         .lines()
+        .chain(include_str!("typed-references/invalid.txt").lines())
+        .chain(include_str!("typed-references/invalid-branches.txt").lines())
         .chain(include_str!("references/disabled.txt").lines())
         .chain([
+            // Exercise the named direct argument diagnostic, including
+            // the expected and the actual non-null reference families.
+            "(module (func $take (param (ref func))) (func (param (ref extern)) local.get 0 call $take))",
+            "(module (func $take (param (ref exn))) (func i32.const 0 call $take))",
+            "(module (func block $o (result i64) block $i (result i32) unreachable br_table $i $o end drop unreachable end drop))",
+            "(module (type $T (func)) (func block $o (result externref (ref null $T)) block $i (result funcref (ref null $T)) unreachable br_table $i $o end drop drop unreachable end drop drop))",
+            "(module (type $T (func)) (func (local (ref $T)) local.get 0 drop))",
+            r#"(module (type $T (func)) (func $f (type $T))
+              (elem declare func $f)
+              (func (local (ref $T))
+                block ref.func $f local.set 0 end local.get 0 drop))"#,
+            "(module (func (param (ref extern)) (result (ref func)) local.get 0))",
+            "(module (func (param (ref func)) (result (ref exn)) local.get 0))",
+            r#"(module (type $T (func)) (func (param (ref null $T))
+              block $o (result (ref null $T)) block $i (result (ref $T))
+                local.get 0 i32.const 0 br_table $o $i
+              end end drop))"#,
             "(module (func (param funcref)) (func ref.null extern call 0))",
             "(module (func (param externref)) (func ref.null func call 0))",
             r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
@@ -1282,6 +1374,239 @@ fn compiler_source_lines() -> Result<()> {
     compiler_section_lines(&dir, &mut run)?;
     report("compiler.watt", SOURCE, &missing, lines.len());
     Ok(())
+}
+
+const CANONICAL_EXPORTS: &str = r#"
+  (export "__hint_open" (func $hint-open))
+  (export "__hint_push" (func $hint-push))
+  (export "__hint_row" (global $hint-row))
+  (export "__hint_base" (global $hint-buffer))
+  (export "__shadow_allocate" (func $shadow-allocate))
+  (export "__shadow_release" (func $shadow-release))
+  (export "__shadow_slot" (func $shadow-slot))
+  (export "__cell" (func $signature-cell-index))
+  (export "__canonical_type" (func $canonical-type))
+  (export "__canonical_match" (func $canonical-match-vector))
+  (export "__canonical_results" (func $canonical-write-results))
+  (export "__canonical_ref" (func $canonical-reference))
+  (export "__canonical_record" (func $canonical-record))"#;
+
+// Use a fresh instance, with the same packed signatures and intervening
+// allocation as scripts/check-compiler-arena-ownership.mjs.
+fn compiler_canonical_invariants(
+    store: &mut Store<p1::WasiP1Ctx>,
+    instance: wasmtime::Instance,
+) -> Result<()> {
+    let memory = instance.get_memory(&mut *store, "memory").unwrap();
+    let cell = instance.get_typed_func::<i32, i32>(&mut *store, "__cell")?;
+    let ty = instance.get_typed_func::<i32, i32>(&mut *store, "__canonical_type")?;
+    let matches = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "__canonical_match")?;
+    let results =
+        instance.get_typed_func::<(i32, i32, i32), ()>(&mut *store, "__canonical_results")?;
+    let reference = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "__canonical_ref")?;
+    let record = instance.get_typed_func::<i32, i32>(&mut *store, "__canonical_record")?;
+    let unreachable = |err: wasmtime::Error| {
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::UnreachableCodeReached)
+        );
+    };
+    assert_eq!(cell.call(&mut *store, 7_600_127)?, 540_927);
+    assert_eq!(cell.call(&mut *store, 7_800_000)?, 540_928);
+    unreachable(cell.call(&mut *store, 7_600_128).unwrap_err());
+
+    let sig = 3_276_800;
+    memory.write(&mut *store, sig as usize, &[0, 1, 127])?;
+    assert_eq!(reference.call(&mut *store, (sig, 0))?, 256);
+    assert_eq!(ty.call(&mut *store, 256)?, 256);
+    unreachable(ty.call(&mut *store, 258).unwrap_err()); // Not yet interned.
+    unreachable(ty.call(&mut *store, 129).unwrap_err()); // No scalar representation.
+
+    // One i32 result uses two 16-bit cells. A short predicted end
+    // must trap before the record can be published.
+    let out = 7_600_000;
+    memory.write(&mut *store, out as usize, &[0xa5; 5])?;
+    results.call(&mut *store, (sig + 1, out, out + 4))?;
+    unreachable(
+        results
+            .call(&mut *store, (sig + 1, out, out + 2))
+            .unwrap_err(),
+    );
+    assert_eq!(
+        &memory.data(&*store)[out as usize..][..5],
+        &[1, 0, 127, 0, 0xa5]
+    );
+
+    let first = record.call(&mut *store, 0)?;
+    let saved = memory.data(&*store)[first as usize..][..14].to_vec();
+    // Eight header bytes and an empty two-byte parameter vector precede results.
+    assert_eq!(matches.call(&mut *store, (sig + 1, first + 10))?, 1);
+    memory.write(&mut *store, sig as usize, &[0, 1, 126])?;
+    assert_eq!(matches.call(&mut *store, (sig + 1, first + 10))?, 0);
+
+    // Force more distinct identities than buckets and a new record chunk.
+    let other = memory.grow(&mut *store, 1)? as usize * PAGE;
+    memory.data_mut(&mut *store)[other..other + PAGE].fill(0xa5);
+    let mut signature = [7, 0, 0, 0, 0, 0, 0, 0, 0];
+    for n in 0..4096 {
+        for (i, code) in signature[1..8].iter_mut().enumerate() {
+            *code = 124 + ((n >> (2 * i)) & 3) as u8;
+        }
+        memory.write(&mut *store, sig as usize, &signature)?;
+        assert_eq!(reference.call(&mut *store, (sig, 0))?, 258 + 2 * n);
+    }
+    assert!(record.call(&mut *store, 4096)? as usize >= other + PAGE);
+    assert_eq!(record.call(&mut *store, 0)?, first);
+    assert_eq!(&memory.data(&*store)[first as usize..][..14], &saved);
+    assert!(memory.data(&*store)[other..other + PAGE]
+        .iter()
+        .all(|&b| b == 0xa5));
+    Ok(())
+}
+
+// Only the instrumented module exposes these internal operations. The
+// active row must survive a move, including a foreign page in the gap.
+fn compiler_hint_invariants(
+    store: &mut Store<p1::WasiP1Ctx>,
+    instance: wasmtime::Instance,
+) -> Result<()> {
+    let memory = instance.get_memory(&mut *store, "memory").unwrap();
+    let open = instance.get_typed_func::<(), ()>(&mut *store, "__hint_open")?;
+    let push = instance.get_typed_func::<u32, ()>(&mut *store, "__hint_push")?;
+    let base = instance.get_global(&mut *store, "__hint_base").unwrap();
+    let row = instance.get_global(&mut *store, "__hint_row").unwrap();
+    open.call(&mut *store, ())?;
+    let start = base.get(&mut *store).unwrap_i32() as usize;
+    assert_eq!(row.get(&mut *store).unwrap_i32() as usize, start + 4);
+    // First exercise the contiguous extension. Then make the second
+    // extension relocate the row without touching the intervening owner.
+    for i in 2..(PAGE / 2) {
+        push.call(&mut *store, i as u32)?;
+    }
+    let other = memory.grow(&mut *store, 1)? as usize * PAGE;
+    assert_eq!(other, start + 2 * PAGE);
+    memory.data_mut(&mut *store)[other..other + PAGE].fill(0xa5);
+    push.call(&mut *store, 0xabcd)?;
+    let moved = base.get(&mut *store).unwrap_i32() as usize;
+    assert!(moved >= other + PAGE);
+    assert_eq!(row.get(&mut *store).unwrap_i32() as usize, moved + 4);
+    let bytes = memory.data(&*store);
+    assert!(bytes[other..other + PAGE].iter().all(|&b| b == 0xa5));
+    assert_eq!(&bytes[moved..moved + 2 * PAGE], &bytes[start..other]);
+    assert_eq!(&bytes[moved + 2 * PAGE..][..4], &0xabcdu32.to_le_bytes());
+
+    // A module returns its page only after completing all hint lookups.
+    let allocate = instance.get_typed_func::<(), ()>(&mut *store, "__shadow_allocate")?;
+    let release = instance.get_typed_func::<(), ()>(&mut *store, "__shadow_release")?;
+    let slot = instance.get_typed_func::<u32, u32>(&mut *store, "__shadow_slot")?;
+    allocate.call(&mut *store, ())?;
+    let first = slot.call(&mut *store, 0)?;
+    memory.write(&mut *store, first as usize, &42u32.to_le_bytes())?;
+    release.call(&mut *store, ())?;
+    let err = slot.call(&mut *store, 0).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::UnreachableCodeReached)
+    );
+    allocate.call(&mut *store, ())?;
+    assert_eq!(slot.call(&mut *store, 0)?, first);
+    assert!(memory.data(&*store)[first as usize..][..PAGE]
+        .iter()
+        .all(|&b| b == 0));
+    Ok(())
+}
+
+fn compiler_canonical_lines(
+    dir: &Scratch,
+    run: &mut impl FnMut(&str, &[&str], i32, Host) -> Result<()>,
+) -> Result<()> {
+    let build = ["build", "input.watt", "-o", "output.wasm"];
+    let tests = ["test", "--emit-wasm", "input.watt", "-o", "output.wasm"];
+    // The raw equivalent of the two independently measured annotations in
+    // check-c1-typed-raw-hints.mjs. Offsets 12 and 65 refer to function 3.
+    let raw = r#"(module (@custom "metadata.code.branch_hint" (before code) "\01\03\02\0c\01\01\41\01\00")
+    (type $T (func (result i32))) (type $U (func (result i64))) (type $Alias (func (result i64)))
+    (import "env" "typed" (func $typed (param (ref null $T))))
+    (import "env" "f" (func $f (result i32)))
+    (table $t 1 (ref null $U))
+    (func $wide (type $U) i64.const 17)
+    (elem (i32.const 0) (ref $U) (ref.func $wide))
+    (func (export "main") (result i32)
+      (local $r (ref null $U)) (local $sum i32)
+      ref.func $wide local.set $r
+       (if (result i32) (i32.const 1) (then (i32.const 1)) (else (i32.const 0))) local.set $sum
+      block (result (ref null $U)) local.get $r end
+      ref.null $Alias i32.const 1 select (result (ref null $U))
+      call_ref $U i32.wrap_i64
+      i32.const 0 call_indirect $t (type $U) i32.wrap_i64 i32.add
+      call $f i32.add local.get $sum i32.add
+      block (result i32 i32) i32.const 1 i32.const 2 end i32.add i32.add local.set $sum
+       (if (result i32) (i32.const 1) (then (local.get $sum)) (else (i32.const -1)))))"#;
+    run(raw, &build, 0, Host::CompileTypedReference)?;
+    run(&raw.replace(r"\0c", r"\0d"), &build, 2, Host::Normal)?;
+    // The first use of $outer must also allocate its inner type in the
+    // raw module's index space, even before either one has a local use.
+    let dependency = r#"(module
+      (@custom "metadata.code.branch_hint" (before code) "\01\00\01\03\01\00")
+      (type $inner (func (result i32)))
+      (type $outer (func (param (ref null $inner))))
+      (func (param (ref null $outer)) i32.const 0 if end))"#;
+    run(dependency, &build, 0, Host::CompileTypedReference)?;
+    // The provider and caller use different indices for the same signature.
+    // The non-null result must still match in the linker's scratch slot.
+    fs::write(
+        dir.0.join("canonical.watt"),
+        r#"(module
+          (type $reply (func (result i32)))
+          (func $answer (export "answer") (type $reply) i32.const 42)
+          (func (export "get") (result (ref $reply)) ref.func $answer))"#,
+    )?;
+    let linked = r#"(module
+      (type $unused (func))
+      (type $entry (func (result i32)))
+      (import-source "canonical.watt" "get" (func $get (result (ref $entry))))
+      (func (export "main") (result i32) call $get return_call_ref $entry))"#;
+    run(linked, &build, 0, Host::CompileTypedReference)?;
+    // In the unlinked form the imported function precedes the body.
+    // A type returned by the alias participates in raw hint index replay.
+    let hinted = r#"(module
+      (@custom "metadata.code.branch_hint" (before code) "\01\01\01\03\01\00")
+      (type $entry (func (result i32)))
+      (import-source "canonical.watt" "get" (func $get (result (ref $entry))))
+      (func (export "main") (result i32)
+        i32.const 0 if end call $get return_call_ref $entry))"#;
+    run(hinted, &build, 0, Host::CompileTypedReference)?;
+    run(
+        &linked.replace("(ref $entry)", "(ref null $entry)"),
+        &build,
+        2,
+        Host::Normal,
+    )?;
+
+    // Each type-only link rolls back the provider's emitted indices.
+    let type_only = r#"(module
+      (type $wrong (func (result i64)))
+      (import-source "canonical.watt" "answer" (type $entry (func (result i32))))
+      (import-source "canonical.watt" "get" (type $Getter (func (result (ref $entry)))))
+      (func (export "main") (result i32) i32.const 11))"#;
+    run(type_only, &build, 0, Host::CompileTypedReference)?;
+    run(
+        &type_only.replace("ref $entry", "ref $wrong"),
+        &build,
+        2,
+        Host::Normal,
+    )?;
+
+    // Emit $base before $nested, then copy $nested from a declaration
+    // slot. Building the separate suite resets the output map.
+    let nested = r#"(module
+      (type $base (func (result i32)))
+      (type $nested (func (param (ref null $base) (ref extern)) (result (ref extern))))
+      (func (param (ref null $nested)) (result (ref null $nested)) local.get 0)
+      (func (type $nested) local.get 1)
+      (func (export "main") (result i32) (test (args) (expect 42)) i32.const 42))"#;
+    run(nested, &build, 0, Host::CompileTypedReference)?;
+    run(nested, &tests, 0, Host::CompileTypedReference)
 }
 
 fn compiler_benchmark_lines(
@@ -4993,6 +5318,143 @@ fn check_profile_hints(store: &mut Store<()>, driver: &wasmtime::Instance) -> Re
     Ok(())
 }
 
+fn check_typed_profile(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
+    use wasmparser::{Operator, Parser, Payload};
+
+    // Type 128 and both padded label indices occupy two bytes. In the
+    // trace copy the tick import moves the initializer target 127 to 128.
+    let text = include_str!("typed-references/profile.wat.txt")
+        .replacen(
+            "(module",
+            &format!("(module {}", "(type (func))".repeat(128)),
+            1,
+        )
+        .replacen(
+            "(func $value",
+            &format!("{}(func $value", "(func)".repeat(127)),
+            1,
+        )
+        .replace("br_on_null $missing", "br_on_null $missing nop")
+        .replace("br_on_non_null $ready", "br_on_non_null $ready nop");
+    let mut input = wat::parse_str(text)?;
+    for op in [0xd5, 0xd6] {
+        let at = input.windows(3).position(|w| w == [op, 0, 1]).unwrap();
+        input[at + 1..at + 3].copy_from_slice(&[0x80, 0]);
+    }
+    for op in [0x14, 0x15] {
+        assert!(input.windows(3).any(|w| w == [op, 0x80, 1]));
+    }
+    let allowed = wasmtime::WasmFeatures::WASM2
+        | wasmtime::WasmFeatures::FUNCTION_REFERENCES
+        | wasmtime::WasmFeatures::TAIL_CALL
+        | wasmtime::WasmFeatures::EXTENDED_CONST
+        | wasmtime::WasmFeatures::MULTI_MEMORY;
+    let engine = Engine::new(
+        wasmtime::Config::new()
+            .wasm_features(wasmtime::WasmFeatures::all() - allowed, false)
+            .wasm_features(allowed, true)
+            .wasm_branch_hinting(false)
+            .consume_fuel(true),
+    )?;
+    Module::validate(&engine, &input)?;
+    let mut offsets = vec![];
+    for payload in Parser::new(0).parse_all(&input) {
+        if let Payload::CodeSectionEntry(body) = payload? {
+            for item in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (op, at) = item?;
+                if !matches!(op, Operator::End | Operator::Else) {
+                    offsets.push(at);
+                }
+            }
+        }
+    }
+    assert_eq!(offsets.len(), 22);
+    let arena = driver.get_memory(&mut *store, "memory").unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap(
+        "watt",
+        "tick",
+        |mut caller: wasmtime::Caller<'_, Vec<i32>>, id: i32| {
+            caller.data_mut().push(id);
+        },
+    )?;
+    let mut bad = input.clone();
+    let select = bad
+        .windows(5)
+        .position(|w| w == [0x1c, 1, 0x63, 0x80, 1])
+        .unwrap();
+    bad[select + 1] = 2;
+    assert!(Module::validate(&engine, &bad).is_err());
+    for mode in ["instrument", "trace"] {
+        let rewrite = driver.get_typed_func::<u32, u32>(&mut *store, mode)?;
+        arena.write(&mut *store, 0, &bad)?;
+        assert!(rewrite.call(&mut *store, bad.len() as u32).is_err());
+        assert_eq!(&arena.data(&*store)[..bad.len()], bad);
+        arena.write(&mut *store, 0, &input)?;
+        let n = rewrite.call(&mut *store, input.len() as u32)? as usize;
+        let bytes = arena.data(&*store);
+        assert_eq!(&bytes[..input.len()], input);
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(4_001_200), offsets.len());
+        for (i, &offset) in offsets.iter().enumerate() {
+            assert_eq!(word(1_048_576 + 16 * i + 4), offset);
+        }
+        let copy = Module::new(&engine, &bytes[2_097_152..2_097_152 + n])?;
+        let mut observer = Store::new(&engine, Vec::<i32>::new());
+        observer.set_fuel(1_000_000)?;
+        let instance = linker.instantiate(&mut observer, &copy)?;
+        let main = instance.get_typed_func::<(), i32>(&mut observer, "main")?;
+        assert_eq!(main.call(&mut observer, ())?, 42);
+        if mode == "trace" {
+            // call_ref at 12 suspends main, return_call_ref at 3 replaces
+            // the tail frame. Only the two ordinary calls emit returns.
+            assert_eq!(
+                observer.data(),
+                &[
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    16384 + 12,
+                    0,
+                    32768,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    16384 + 20,
+                    1,
+                    2,
+                    3,
+                    0,
+                    32768,
+                    21,
+                ]
+            );
+        } else {
+            assert!(observer.data().is_empty());
+            for (i, offset) in offsets.iter().enumerate() {
+                let hits = instance
+                    .get_global(&mut observer, &format!("__watt_hits_{offset}"))
+                    .unwrap();
+                let count = match i {
+                    0 => 2,
+                    11 => 0,
+                    _ => 1,
+                };
+                assert_eq!(hits.get(&mut observer).i64(), Some(count), "site {i}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
@@ -5245,6 +5707,7 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     assert_eq!(capture.call(&mut store, (3, 1))?, 1);
     check_profile_hints(&mut store, &driver)?;
+    check_typed_profile(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(

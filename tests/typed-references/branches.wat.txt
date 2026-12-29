@@ -1,0 +1,36 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (type $T (func (result i32)))
+  (func $answer (type $T) i32.const 42)
+  (elem declare func $answer)
+  (func $on_null (param $r (ref null $T)) (result i32)
+    (block $none local.get $r br_on_null $none call_ref $T return)
+    i32.const -1)
+  (func $on_non_null (param $r (ref null $T)) (result i32)
+    (block $present (result (ref $T))
+      local.get $r br_on_non_null $present i32.const -1 return)
+    call_ref $T)
+  (func $prefix_null (param $r (ref null $T)) (result i32)
+    (block $missing (result i32)
+      i32.const 9 local.get $r br_on_null $missing
+      call_ref $T i32.add))
+  (func $prefix_non_null (param $r (ref null $T)) (result i32)
+    (block $present (result i32 (ref $T))
+      i32.const 5 local.get $r br_on_non_null $present
+      drop i32.const -1 return)
+    call_ref $T i32.add)
+  (func $assert (param $r (ref null $T)) (result i32)
+    local.get $r ref.as_non_null call_ref $T)
+  (func (export "null_taken") (result i32) ref.null $T call $on_null)
+  (func (export "null_fallthrough") (result i32) ref.func $answer call $on_null)
+  (func (export "nonnull_taken") (result i32) ref.func $answer call $on_non_null)
+  (func (export "nonnull_fallthrough") (result i32) ref.null $T call $on_non_null)
+  (func (export "prefix_null_taken") (result i32) ref.null $T call $prefix_null)
+  (func (export "prefix_null_fallthrough") (result i32) ref.func $answer call $prefix_null)
+  (func (export "prefix_nonnull_taken") (result i32) ref.func $answer call $prefix_non_null)
+  (func (export "prefix_nonnull_fallthrough") (result i32) ref.null $T call $prefix_non_null)
+  (func (export "nonnull_assert") (result i32) ref.func $answer call $assert)
+  (func (export "null_assert") (result i32) ref.null $T call $assert)
+  ;; Removing nullability does not infer a concrete function signature.
+  (func (export "abstract_assert") (param funcref) local.get 0 ref.as_non_null drop))
