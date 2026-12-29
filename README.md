@@ -23,7 +23,7 @@ For a persistent workspace, [open WATT Studio](https://studio.wattlang.site/) an
 
 ## Run locally
 
-Clone the repository. You need Git, Rust with Cargo and a native linker. Rustup reads the [pinned toolchain](rust-toolchain.toml). The first build downloads dependencies unless you use the [offline bundle](bootstrap/seed.md#verify-and-rebuild).
+Clone the repository. You need Git, Rust with Cargo and a native linker. Rustup reads the [pinned toolchain](rust-toolchain.toml). The first build downloads dependencies unless you use the [offline bundle](bootstrap/seed.md#verify-and-rebuild). The public C0 archive contains MIT sources and vendored crates, not the full Git project. Links to Studio, CI, PLAN.md, BACKLOG.md, CHANGELOG.md and CONTRIBUTING.md require a full checkout; the archive labels each such reference in `OFFLINE-SCOPE.md` and records its exact source and dependency manifest in `SEED-MANIFEST.json`.
 
 ```sh
 git clone --branch develop https://github.com/sendanor/watt.git

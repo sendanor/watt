@@ -151,12 +151,20 @@ The regular Cargo tests require 100% executable line coverage of the compiler, s
 
 The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-validate`) and Node.js. It assembles reference modules, validates C0 output, checks imports and exports and runs the same suite in a second engine. The expected results are `1,1,0`. Set `WATT` to an absolute executable path to check another build. The earlier check used Rust 1.98.1, Wasmtime 25.0.3, WABT 1.0.41 and Node.js 24. Repeat it with the [current engine pins](../Cargo.toml) before accepting the migration.
 
-Run `scripts/seed.sh` with registry access once to vendor the locked crates, test the vendored build and create `target/watt-c0.tar.gz`. The generated vendor tree and archive stay outside Git. Transfer the archive to a machine with the pinned Rust toolchain, a native linker and Node.js 24 for the tests. In a fresh directory, extract it and run these commands without registry access.
+At the separately authorized packaging gate, use Python 3.11 or newer and run `scripts/seed.sh` from a clean exact Git checkout. Its read-only manifest audit is `scripts/seed.sh --audit HEAD` (no Cargo or registry access); it checks direct pins, committed public inputs, literal Rust includes and inline Markdown destination paths. The actual packaging command vendors locked dependencies into a new private staging directory, builds the archive from committed public blobs only, checks every extracted byte against its manifest, and runs the frozen build and tests once in a separate empty extraction with a fresh Cargo home and registry access disabled. The optional native operator integration test is also required if its feature is present. It replaces `target/watt-c0.tar.gz` only after successful verification and retains logs and archive identity. A failed gate preserves its private scratch and the previous archive.
+
+The archive is the public MIT C0 source distribution, not a full Git checkout. `OFFLINE-SCOPE.md` labels each link to excluded Studio, CI, PLAN.md, BACKLOG.md, CHANGELOG.md and CONTRIBUTING.md files; `SEED-MANIFEST.json` records the Git revision, source and payload hashes, exact dependency pins and feature inventory. Studio retains its separate license. The separate full Git coverage gates above are not an extracted-archive check.
+
+Transfer the archive to a machine with the pinned Rust toolchain, a native linker and Node.js 24 for the tests. In a fresh directory, extract it and run these commands without registry access.
 
 ```sh
 cargo --config scripts/vendor.toml build --frozen
 cargo --config scripts/vendor.toml test --frozen
+# If SEED-MANIFEST.json lists native-operator-profiles:
+cargo --config scripts/vendor.toml test --frozen --features native-operator-profiles --test native-operator-profile
 ```
+
+Use a fresh Cargo home for an independent distribution proof. The operator companion is a separate explicitly selected local executable, not a default CLI grant; the private development JIT cache is not enabled by these commands.
 
 For the optional [host AI adapter](ai.md), run `cargo test --locked --test ai` and `scripts/agent.sh`. The latter also checks the provider bridge with synthetic credentials. Use `cargo test --locked --test ux` for help, diagnostics and disk previews.
 

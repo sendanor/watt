@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Prepare and verify the exact public C0 source distribution.
+
+No worktree file is copied into the archive. Cargo vendors from a private
+staging tree of committed public blobs. Only an extracted archive passing
+the frozen checks replaces the previous published local archive.
+"""
+import argparse
+from contextlib import contextmanager
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import urllib.parse
+
+ROOT_FILES = {"Cargo.toml", "Cargo.lock", "build.rs", ".cargo/config.toml",
+              "rust-toolchain.toml", "LICENSE", "README.md", "AGENTS.md"}
+PUBLIC_DIRS = {"src", "tests", "scripts", "examples", "bootstrap", "docs"}
+CHECKOUT_FILES = {"PLAN.md", "BACKLOG.md", "CHANGELOG.md", "CONTRIBUTING.md"}
+CHECKOUT_DIRS = {"studio", ".github"}
+MANIFEST = "SEED-MANIFEST.json"
+SCOPE = "OFFLINE-SCOPE.md"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe_name(name):
+    pure = PurePosixPath(name)
+    return (bool(pure.parts) and not pure.is_absolute() and pure.as_posix() == name
+            and all(part not in ("", ".", "..") for part in pure.parts)
+            and not any(ord(c) < 32 or ord(c) == 127 for c in name)
+            and "\\" not in name)
+
+
+def public(name):
+    parts = PurePosixPath(name).parts
+    return (name in ROOT_FILES or parts[0] in PUBLIC_DIRS
+            or len(parts) == 3 and parts[:2] == ("experiments", "simd-endian-hint")
+            and (name.endswith(".wat") or parts[2] == "endian-identity.watt"))
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args])
+
+
+def tracked(repo, rev):
+    result = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", rev).split(b"\0"):
+        if not entry:
+            continue
+        metadata, rawname = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.decode().split()
+        name = rawname.decode("utf-8")
+        require(safe_name(name) and name not in result, "invalid tracked path")
+        result[name] = (mode, kind, oid)
+    require(ROOT_FILES <= set(result), "required seed inputs missing")
+    return result
+
+
+def blob(repo, oid):
+    return git(repo, "cat-file", "blob", oid)
+
+
+def check_pins(cargo, lock):
+    manifest, locked = tomllib.loads(cargo.decode()), tomllib.loads(lock.decode())
+    packages = locked["package"]
+    root, = [p for p in packages if p["name"] == manifest["package"]["name"]
+             and p["version"] == manifest["package"]["version"] and "source" not in p]
+    registry = {}
+    for package in packages:
+        if package is root:
+            continue
+        require(package.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
+                and re.fullmatch(r"[a-f0-9]{64}", package.get("checksum", "")),
+                "nonregistry or unpinned locked dependency")
+        key = (package["name"], package["version"])
+        require(key not in registry, "duplicate locked registry package")
+        registry[key] = package["checksum"]
+    pins = {}
+    tables = [manifest, *manifest.get("target", {}).values()]
+    for table in tables:
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, spec in table.get(section, {}).items():
+                version = spec if isinstance(spec, str) else spec.get("version", "")
+                actual_name = name if isinstance(spec, str) else spec.get("package", name)
+                require(version.startswith("=") and (actual_name, version[1:]) in registry,
+                        f"direct dependency is not exact/locked: {name}")
+                require(actual_name in root["dependencies"] or
+                        f"{actual_name} {version[1:]}" in root["dependencies"],
+                        f"direct dependency missing from root lock: {name}")
+                require(name not in pins or pins[name] == version[1:], "inconsistent direct pin")
+                pins[name] = version[1:]
+    require(pins, "missing dependency pins")
+    return manifest, pins, registry
+
+
+def link_scope(sources, all_names):
+    # Inline Markdown destination paths; anchors within a bundled file stay
+    # local. The full-checkout target still must exist in the exact Git tree.
+    directories = {str(parent) for name in all_names for parent in PurePosixPath(name).parents}
+    bundled_dirs = {str(parent) for name in sources for parent in PurePosixPath(name).parents}
+    links = []
+    for name, content in sorted(sources.items()):
+        if not name.endswith(".md"):
+            continue
+        for line_no, line in enumerate(content.decode("utf-8").splitlines(), 1):
+            for match in re.finditer(r"\]\(([^ )]+)(?: +\"[^\"]*\")?\)", line):
+                raw = match.group(1).strip("<>")
+                url = urllib.parse.urlsplit(raw)
+                if url.scheme or url.netloc or not url.path:
+                    continue
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(name),
+                                                         urllib.parse.unquote(url.path)))
+                if target in sources or target in bundled_dirs:
+                    continue
+                require(target in all_names or target in directories,
+                        f"missing local documentation target {name}:{line_no}: {target}")
+                require(target in CHECKOUT_FILES or target.split("/")[0] in CHECKOUT_DIRS,
+                        f"unclassified omitted documentation target {name}:{line_no}: {target}")
+                links.append({"file": name, "line": line_no, "target": target})
+    return links
+
+
+def literal_includes(sources):
+    checked = 0
+    for name, data in sources.items():
+        if not name.endswith(".rs"):
+            continue
+        for match in re.finditer(rb'include_(?:str|bytes)!\(\s*"([^"\\]+)"', data):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(name),
+                                                     match.group(1).decode("utf-8")))
+            require(target in sources, f"unbundled literal Rust include: {name}: {target}")
+            checked += 1
+    return checked
+
+
+def collect(repo, rev):
+    all_files = tracked(repo, rev)
+    selected, info = {}, {}
+    for name, (mode, kind, oid) in all_files.items():
+        if not public(name):
+            continue
+        require(kind == "blob" and mode in ("100644", "100755"),
+                f"nonregular selected Git entry: {name}")
+        content = blob(repo, oid)
+        selected[name] = content
+        info[name] = {"sha256": sha(content), "git_blob": oid, "mode": int(mode[-3:], 8)}
+    manifest, pins, registry = check_pins(selected["Cargo.toml"], selected["Cargo.lock"])
+    for kind in ("bin", "test"):
+        for target in manifest.get(kind, []):
+            require(target.get("path") in selected, f"unbundled Cargo {kind}: {target}")
+            require(set(target.get("required-features", [])) <= set(manifest.get("features", {})),
+                    "unknown required Cargo feature")
+    links = link_scope(selected, set(all_files))
+    includes = literal_includes(selected)
+    return selected, info, pins, registry, manifest.get("features", {}), links, includes
+
+
+def scope_document(rev, links):
+    rows = ["# Offline source distribution", "",
+            f"Exact Git commit: `{rev}`.", "",
+            "This is the public MIT C0 source and vendored dependency distribution.",
+            "The following local references require a full Git checkout; Studio is not",
+            "bundled and keeps its separate license. Git history, CI workflows, development",
+            "plans, backlog and contribution policy are not required to build C0.", "",
+            "## Full-checkout links", ""]
+    for entry in links:
+        rows.append(f"- `{entry['file']}:{entry['line']}` → `{entry['target']}` (full checkout)")
+    return ("\n".join(rows) + "\n").encode()
+
+
+def write(stage, name, data, mode=0o644):
+    require(safe_name(name), "invalid output path")
+    path = stage / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        stream.write(data)
+    path.chmod(mode)
+
+
+def vendor_inventory(stage, registry):
+    vendor = stage / "vendor"
+    require(vendor.is_dir() and not vendor.is_symlink(), "missing private vendor tree")
+    expected_dirs = {f"{name}-{version}" for name, version in registry}
+    require({p.name for p in vendor.iterdir()} == expected_dirs, "vendor lock inventory differs")
+    for (name, version), checksum in registry.items():
+        directory = vendor / f"{name}-{version}"
+        require(directory.is_dir() and not directory.is_symlink(), "invalid vendored crate path")
+        check = json.loads((directory / ".cargo-checksum.json").read_text())
+        require(check["package"] == checksum, "vendored package checksum differs")
+        paths = {p.relative_to(directory).as_posix() for p in directory.rglob("*")
+                 if p.is_file() and p.relative_to(directory).as_posix() != ".cargo-checksum.json"}
+        require(paths == set(check["files"]), f"vendored file inventory differs: {name}")
+        for path, digest in check["files"].items():
+            require(safe_name(path) and sha((directory / path).read_bytes()) == digest,
+                    f"vendored file checksum differs: {name}/{path}")
+
+
+def file_inventory(root, *, extracted=False):
+    result = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        mode = path.lstat().st_mode
+        require(safe_name(name) and (stat.S_ISDIR(mode) or stat.S_ISREG(mode)),
+                f"unexpected nonregular archive input: {name}")
+        if stat.S_ISREG(mode):
+            data = path.read_bytes()
+            permissions = stat.S_IMODE(mode) if extracted else (0o755 if mode & 0o111 else 0o644)
+            result[name] = {"sha256": sha(data), "size": len(data), "mode": permissions}
+    return result
+
+
+def manifest_inventory(manifest):
+    # Pin the serialized payload, not a second scan that could silently accept
+    # a changed source. The manifest itself cannot contain its own digest.
+    expected = json.loads(manifest)["payload"]
+    require(MANIFEST not in expected, "recursive seed manifest")
+    expected[MANIFEST] = {"sha256": sha(manifest), "size": len(manifest), "mode": 0o644}
+    return expected
+
+
+def archive_sha(path):
+    require(stat.S_ISREG(path.lstat().st_mode), "nonregular seed archive")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_extraction(directory, inventory):
+    require(file_inventory(directory, extracted=True) == inventory, "extracted tree differs")
+
+
+def make_archive(stage, archive, inventory):
+    with archive.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                                                   mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as tar:
+            for name, item in sorted(inventory.items()):
+                path = stage / name
+                metadata = tarfile.TarInfo(name)
+                require(path.stat().st_size == item["size"], "archive input size changed")
+                metadata.size = item["size"]
+                metadata.mode = item["mode"]
+                metadata.mtime = 0
+                with path.open("rb") as stream:
+                    tar.addfile(metadata, stream)
+
+
+def extract_checked(archive, directory, inventory):
+    with tarfile.open(archive, "r:gz") as tar:
+        seen = set()
+        for member in tar:
+            require(member.isfile() and safe_name(member.name) and member.name in inventory
+                    and member.name not in seen, "unexpected archive entry")
+            entry = inventory[member.name]
+            require(member.size == entry["size"], "archive entry size differs")
+            data = tar.extractfile(member).read()
+            require(member.mode == entry["mode"] and sha(data) == entry["sha256"],
+                    f"archive payload differs: {member.name}")
+            write(directory, member.name, data, member.mode)
+            seen.add(member.name)
+        require(seen == set(inventory), "incomplete archive")
+    check_extraction(directory, inventory)
+
+
+def publish(archive, target, digest, evidence):
+    # The rename is the commit point. Flush all fallible output first.
+    print(f"Tested candidate SHA256={digest}; retained logs: {evidence}", flush=True)
+    require(archive_sha(archive) == digest, "archive changed after verification")
+    os.replace(archive, target / "watt-c0.tar.gz")
+
+
+@contextmanager
+def retained_work(target):
+    work = Path(tempfile.mkdtemp(prefix="seed-", dir=target))
+    try:
+        yield work
+    except BaseException:
+        print(f"Seed verification evidence retained: {work}", file=sys.stderr)
+        raise
+    else:
+        try:
+            shutil.rmtree(work)
+        except OSError as error:
+            # The verified archive already replaced the old one.
+            try:
+                print(f"Seed published, cleanup incomplete: {work}: {error}", file=sys.stderr)
+            except (OSError, ValueError):
+                pass
+
+
+def package(repo, revision, selected, info, pins, registry, features, links, includes):
+    require(not git(repo, "status", "--porcelain", "--untracked-files=no")
+            and all(line.startswith(b"H ") for line in git(repo, "ls-files", "-v").splitlines()),
+            "packaging requires a clean tracked checkout")
+    target = repo / "target"
+    target.mkdir(exist_ok=True)
+    require(target.is_dir() and target.resolve() == target, "unsafe target directory")
+    with retained_work(target) as work:
+        stage, extracted, home = [work / name for name in ("source", "extracted", "cargo-home")]
+        for directory in (stage, extracted, home):
+            directory.mkdir(mode=0o700)
+        for name, data in selected.items():
+            write(stage, name, data, info[name]["mode"])
+        subprocess.run(["cargo", "vendor", "--locked", "--quiet", "--versioned-dirs", "vendor"],
+                       cwd=stage, check=True)
+        # Reject every symlink/device before reading vendored checksum files.
+        inventory = file_inventory(stage)
+        vendor_inventory(stage, registry)
+        write(stage, SCOPE, scope_document(revision, links))
+        inventory = file_inventory(stage)
+        require(set(inventory) == set(selected) | {SCOPE} |
+                {name for name in inventory if name.startswith("vendor/")},
+                "unexpected generated stage entry")
+        require(all(inventory[name]["sha256"] == info[name]["sha256"]
+                    and inventory[name]["mode"] == info[name]["mode"] for name in selected),
+                "committed source bytes changed during vendoring")
+        receipt = {"commit": revision, "tree": git(repo, "rev-parse", revision + "^{tree}").decode().strip(),
+                   "direct_pins": pins, "cargo_features": sorted(features),
+                   "checkout_only_links": links, "literal_rust_includes": includes,
+                   "git_sources": info, "payload": inventory}
+        manifest = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode()
+        write(stage, MANIFEST, manifest)
+        archive = work / "watt-c0.tar.gz"
+        archive_inventory = manifest_inventory(manifest)
+        require(file_inventory(stage) == archive_inventory, "stage differs from seed manifest")
+        make_archive(stage, archive, archive_inventory)
+        digest = archive_sha(archive)
+        extract_checked(archive, extracted, archive_inventory)
+        # A fresh Cargo home prevents an existing registry cache from hiding
+        # a missing vendored crate. Keep generated output outside the extracted
+        # tree so every extracted input can be verified again after testing.
+        env = {key: value for key, value in os.environ.items()
+               if (key == "CARGO_BUILD_JOBS" or not key.startswith(("CARGO_", "WATT_", "RUSTC_")))
+               and key not in {"CARGO", "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS",
+                               "RUSTUP_TOOLCHAIN", "OPENAI_API_KEY", "OPENAI_API_TOKEN"}}
+        (work / "tmp").mkdir(mode=0o700)
+        env.update(CARGO_HOME=str(home), CARGO_NET_OFFLINE="true",
+                   CARGO_TARGET_DIR=str(work / "build"), TMPDIR=str(work / "tmp"))
+        toolchain = tomllib.loads((extracted / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        rustc = subprocess.check_output(["rustc", "--version"], cwd=extracted, env=env, text=True)
+        require(rustc.split()[:2] == ["rustc", toolchain], "pinned Rust toolchain unavailable")
+        cargo_version = subprocess.check_output(["cargo", "--version"], cwd=extracted, env=env, text=True)
+        base = ["cargo", "--config", "scripts/vendor.toml"]
+        commands = {"build": [*base, "build", "--frozen"],
+                    "ordinary": [*base, "test", "--frozen"]}
+        if "native-operator-profiles" in features:
+            commands["operator"] = [*base, "test", "--frozen", "--features",
+                                    "native-operator-profiles", "--test", "native-operator-profile"]
+        for name, command in commands.items():
+            print(f"Offline seed {name}: {' '.join(command)}", flush=True)
+            with (work / f"{name}.log").open("xb") as log:
+                subprocess.run(command, cwd=extracted, env=env, stdout=log,
+                               stderr=subprocess.STDOUT, check=True)
+        require(git(repo, "rev-parse", "HEAD").decode().strip() == revision
+                and not git(repo, "status", "--porcelain", "--untracked-files=no"),
+                "source changed during package verification")
+        check_extraction(extracted, archive_inventory)
+        evidence = Path(tempfile.mkdtemp(prefix=f"seed-evidence-{revision[:12]}-", dir=target))
+        for name in commands:
+            shutil.copyfile(work / f"{name}.log", evidence / f"{name}.log")
+        write(evidence, MANIFEST, manifest)
+        write(evidence, "result.json", (json.dumps({
+            "archive_sha256": digest, "commit": revision,
+            "rustc": rustc.strip(), "cargo": cargo_version.strip(),
+            "commands": commands, "status": {name: 0 for name in commands},
+            "cargo_net_offline": True,
+        }, sort_keys=True, indent=2) + "\n").encode())
+        publish(archive, target, digest, evidence)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit", metavar="REVISION", help="read-only committed source inventory")
+    args = parser.parse_args()
+    if args.audit is not None and not args.audit.strip():
+        parser.error("--audit requires a nonempty revision")
+    repo = Path(__file__).resolve().parents[1]
+    revision = git(repo, "rev-parse", "--verify", "--end-of-options",
+                   (args.audit or "HEAD") + "^{commit}").decode().strip()
+    selected, info, pins, registry, features, links, includes = collect(repo, revision)
+    if args.audit is not None:
+        print(json.dumps({"commit": revision, "files": len(info), "direct_pins": pins,
+                          "locked_registry_packages": len(registry), "features": sorted(features),
+                          "checkout_only_links": links, "literal_rust_includes": includes}, sort_keys=True))
+    else:
+        package(repo, revision, selected, info, pins, registry, features, links, includes)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print(f"Seed package: {error}", file=sys.stderr)
+        sys.exit(2)
