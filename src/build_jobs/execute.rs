@@ -115,7 +115,7 @@ pub(super) fn run(
         command.args(["-o", "../result.wasm"]);
     }
 
-    let outcome = thread::scope(|scope| -> Result<_> {
+    let (status, stdout, stderr) = thread::scope(|scope| -> Result<_> {
         // Set up both readers before spawning the child. Failure to create
         // either thread then closes the pipes without leaving a live job.
         let (out, to_out) = io::pipe()?;
@@ -134,6 +134,8 @@ pub(super) fn run(
         // On every error, including polling failures, reap it before joining.
         let watched = limits.monitor(&mut child);
         if watched.is_err() {
+            // The child may have exited since the last poll. Always wait,
+            // even if the request to terminate it lost that race.
             let _ = child.kill();
         }
         let status = child.wait().context("reap WATT job")?;
@@ -150,9 +152,9 @@ pub(super) fn run(
             .code()
             .context("WATT job terminated without an exit code")?;
         Ok((code, stdout, stderr))
-    });
+    })?;
+    // Report a failed wait before checking for late cancellation or timeout.
     limits.check()?;
-    let (status, stdout, stderr) = outcome?;
     let wasm = if status == 0 && matches!(recipe, Recipe::Build) {
         let file = File::open(work.join("result.wasm")).context("open WATT build output")?;
         Some(limits.collect(file)?)
