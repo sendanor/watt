@@ -283,9 +283,10 @@
   (global $hint-rows (mut i32) (i32.const 0))
   (global $hint-index (mut i32) (i32.const 0))
 
-  ;; The rewrite ABI traps on invalid input. No copy length or probes are
-  ;; published. The caller must report any source diagnostic before rewriting.
+  ;; The caller can identify a damaged known section after a rewrite trap.
+  ;; The offset names the original payload, even when its first row is absent.
   (func $invalid-branch-hint
+    (i32.store (i32.const 4001212) (global.get $hint-start))
     unreachable)
 
   ;; A hint may end just before a valid section with similar byte values.
@@ -315,8 +316,8 @@
         (then (return)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $match (i32.lt_u (local.get $i) (i32.const 25))))
-    (if (i32.or (local.get $after-code) (global.get $hint-end)) (then (call $invalid-branch-hint)))
     (global.set $hint-start (global.get $cursor))
+    (if (i32.or (local.get $after-code) (global.get $hint-end)) (then (call $invalid-branch-hint)))
     (global.set $hint-at (global.get $cursor))
     (global.set $hint-end (local.get $stop))
     (global.set $hint-rows (call $hint-u32))
@@ -905,7 +906,7 @@
 
   ;; Reset both passes so switching modes cannot retain previous probes.
   (func $rewrite (param $size i32) (result i32)
-    (memory.fill (i32.const 4001200) (i32.const 0) (i32.const 12))
+    (memory.fill (i32.const 4001200) (i32.const 0) (i32.const 16))
     (global.set $hint-at (i32.const 0))
     (global.set $hint-end (i32.const 0))
     (global.set $hint-rows (i32.const 0))

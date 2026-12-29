@@ -1924,6 +1924,48 @@ test("the bundled WATT driver counts a private copy and only successful growth",
   assert.throws(() => driver.instrument(1048577), WebAssembly.RuntimeError);
 });
 
+test("saved profiles check known branch hints before calling the export", async () => {
+  const owner = "profile-hint-errors";
+  const moduleWith = body => compile(modules.compiler, {
+    "main.watt": `(module (func (export "main") (result i32) ${body}))`,
+  }, "main.watt");
+  const code = moduleWith("i32.const 42");
+  const trap = moduleWith("unreachable");
+  const tag = Buffer.from("metadata.code.branch_hint");
+  const section = payload => Buffer.from([0, 1 + tag.length + payload.length, tag.length, ...tag, ...payload]);
+  const prepend = (binary, ...records) => Buffer.concat([binary.subarray(0, 8), ...records, binary.subarray(8)]);
+  const prior = section([0]);
+  const invalid = prepend(code, section([1, 0, 1, 1, 1, 0])); // i32.const cannot take a hint.
+  const payload = 8 + 3 + tag.length;
+  assert.deepEqual(collectCounters(modules, prepend(code, prior), "main", 1, true).results, [42]);
+  for (const [module, offset] of [
+    [invalid, payload],
+    [prepend(trap, section([])), payload],
+    [prepend(trap, prior, prior), payload + prior.length],
+    [Buffer.concat([trap, prior]), payload + trap.length - 8],
+  ]) {
+    assert.throws(() => collectCounters(modules, module, "main", 1),
+      { message: `Invalid metadata.code.branch_hint payload at byte ${offset}.` });
+  }
+  // An unrelated rewriter trap must retain its own diagnostic.
+  const unusable = new WebAssembly.Module(compile(modules.compiler, {
+    "bad.watt": '(module (memory (export "memory") 64) (func (export "instrument") (param i32) (result i32) unreachable))',
+  }, "bad.watt"));
+  assert.throws(() => collectCounters({ ...modules, measure: unusable }, code, "main", 1), WebAssembly.RuntimeError);
+
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {},
+    artifacts: { "bad.wasm": encode(invalid), "good.wasm": encode(code) } });
+  const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+  assert.equal((await cmd("run bad.wasm", 1)).output, "42");
+  const outputs = "--iterations 1 --report kept.json --pprof kept.pb";
+  const saved = await cmd("profile good.wasm " + outputs, 1);
+  assert.equal(saved.revision, 2, saved.error);
+  const before = await snapshot(env.DB, owner);
+  const failed = await cmd("profile bad.wasm " + outputs, 2);
+  assert.ok(failed.error.includes(`Invalid metadata.code.branch_hint payload at byte ${payload}.`), failed.error);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("the bundled WATT driver counts recursive, missing and empty stack frames", () => {
   const meter = new WebAssembly.Instance(modules.measure).exports;
   const frames = new Uint32Array([3, 1, 1, 0, 0, 2, 0xffffffff, 0, 1, 1]);
