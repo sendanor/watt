@@ -6204,11 +6204,15 @@ test("paired source tests keep user policy sections opaque and bind both outputs
   const before = await snapshot(env.DB, owner);
   for (const path of Object.keys(files)) {
     const expected = path === "strict.watt" ? "FAIL coverage 1/2 lines, missing [7]\nPASS test_main" : "PASS test_main";
-    const shell = await post({ action: "shell", raw: "test " + path, revision: 1 }, owner);
-    const direct = await operate(env, owner, "test", { path, revision: 1 }, modules);
-    for (const result of [shell, direct]) {
-      assert.equal(result.output, expected, path);
-      assert.equal(result.passed, path !== "strict.watt");
+    for (const coverage of [false, true]) {
+      const raw = "test " + path + (coverage ? " --coverage" : "");
+      const shell = await post({ action: "shell", raw, revision: 1 }, owner);
+      const direct = await operate(env, owner, "test", { path, revision: 1, coverage }, modules);
+      const measured = "PASS coverage 1/2 lines, missing [7]\nPASS test_main";
+      for (const result of [shell, direct]) {
+        assert.equal(result.output, coverage && path !== "strict.watt" ? measured : expected, raw);
+        assert.equal(result.passed, path !== "strict.watt");
+      }
     }
     assert.deepEqual(await snapshot(env.DB, owner), before);
   }

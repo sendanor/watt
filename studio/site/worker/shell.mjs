@@ -307,7 +307,12 @@ export async function shell(env, owner, body, modules) {
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
     const { writes, origin } = compileWith(modules, toolset, args, sources, outputs, override);
-    testOrigin = temporary || origin?.suite ? origin : undefined;
+    // The shell can request a probe or a separate suite between the
+    // implementation build and the test. Neither replaces that object.
+    // The final launch must still present the exact pending outputs.
+    const probes = temporary && args[1] === "cover";
+    const suiteOnly = temporary && testOrigin?.target && args[1] === "test" && !args.includes("--module");
+    if (!probes && !suiteOnly) testOrigin = temporary || origin?.suite ? origin : undefined;
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
       pending.set(path, bytes);
