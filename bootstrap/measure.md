@@ -213,6 +213,12 @@ target/debug/watt bench target/inline.wasm --target examples/measure/square.watt
 - **Environment** records runtime, engine, fuel, architecture, OS and available CPU model and flags. Compare the same host executable and machine settings. Keep the report and exact target together. A report is an observation supplied by its author and can be edited.
 - **Limits** allow up to 32 cases, 1 to 31 samples, 1 to 1,000,000 iterations and 10 million timed calls overall. Wasmtime gives each case 500 million fuel units by default. The host supplies no imports to the target. Missing allocator hooks leave allocations and bytes per operation unavailable.
 
+The native CLI and local WATTLE record `wasmtime-48.0.12` in
+`environment.runtime`. A saved `wasmtime-25.0.3` report still supports
+`--recheck`. Comparing its timings directly with a new run gives
+`ENVIRONMENT_CHANGED_OR_UNKNOWN`. Use `--baseline-target` to run the
+original implementation on the current engine.
+
 The Wasmtime CLI and local WATTLE accept positive decimal environment settings.
 `WATT_BENCH_SETUP_FUEL` covers setup before the first case (default 1000000).
 `WATT_BENCH_FUEL` covers each case including the fixture, warmup and timed
@@ -266,7 +272,7 @@ The CLI builds the ordinary module, adds counters to a private copy and checks t
 
 | Signal | How to read it |
 | --- | --- |
-| CPU | A timer requests Wasmtime stack samples every 200 microseconds, up to 4,096 ticks and 64 frames per stack. Epoch checks favor function entries and loop headers. A hot loop can therefore appear on the `loop` line. |
+| CPU | By default a timer requests Wasmtime stack samples every 200 microseconds for up to 4,096 ticks. The [sampling engine](../src/measure/profile.rs#L10) sets the capture depth to 64 frames per stack. Epoch checks favor function entries and loop headers. A hot loop can therefore appear on the `loop` line. |
 | Exclusive and inclusive | Exclusive counts samples at a leaf site. Inclusive counts stacks containing that site, including work in callees. Stacks list zero-based site indices from leaf to caller. Null frames lack a source mapping. Unmapped leaves count toward `unattributed`. |
 | Instructions | `hits` counts executions of each mapped operator, excluding `else` and `end` delimiters and compiler-generated guard wrappers. The counters also see a module start function. Instruction costs vary. |
 | Memory | At `memory.grow`, `hits` counts attempts and `growth_pages` measures the actual size difference. A failed request adds zero pages. Other sites have null growth. Allocation counts, allocated bytes, live and peak live bytes and host memory are unavailable. |

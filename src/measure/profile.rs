@@ -820,6 +820,6 @@ fn profile_sampling_preserves_deep_wasm_stack_frames() -> Result<()> {
     instance
         .get_typed_func::<i32, ()>(&mut store, "deep")?
         .call(&mut store, 80)?;
-    assert_eq!(*store.data(), (SAMPLE_STACK_FRAMES, true));
+    assert_eq!(*store.data(), (64, true));
     Ok(())
 }

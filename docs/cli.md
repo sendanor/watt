@@ -124,6 +124,10 @@ and traps outside expected passing tests are never saved as results.
 
 ## Use caches during development
 
+The [build cache](../src/build_cache.rs#L145) and [test cache](../src/test_cache.rs#L121)
+both include the full `Cargo.lock` in their keys. Rebuilding with Wasmtime
+48.0.12 invalidates hits from the 25.0.3 build. Older entries can stay on disk.
+
 Build the native CLI from the current worktree before using the helper. If
 you build with a separate Cargo target directory, point `WATT` to that
 worktree's current executable.
