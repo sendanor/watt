@@ -63,6 +63,16 @@ fn captures_the_saved_source_closure_once_including_type_imports_and_inline_test
     assert_eq!(saved.digest.len(), 64);
     fs::write(root.join("absent.watt"), [0xff])?;
     assert_eq!(saved, capture(root, entry, 5, bytes + 1)?);
+    // The other edge to right/lib.watt already uses its canonical name.
+    // Charge the library once, but seal the original spelling of each edge.
+    let dotted = main.replace("../right/lib.watt", "../right/./lib.watt");
+    fs::write(root.join(entry), &dotted)?;
+    let alternate = capture(root, entry, 4, bytes + 2)?;
+    let mut files = expected.clone();
+    files.insert("app/main.watt".to_owned(), dotted.into_bytes());
+    assert_eq!(alternate.files, files);
+    assert_ne!(alternate.digest, saved.digest);
+    fs::write(root.join(entry), main)?;
     for (count, budget, reason) in [
         (0, bytes, "file limit"),
         (3, bytes, "file limit"),
@@ -117,6 +127,7 @@ fn refuses_non_sources_traversal_and_links_at_every_boundary() -> Result<()> {
         "main.watt/",
         "a\nb.wat",
         "a//b.wat",
+        "a/./b.wat",
         "a:b.wat",
         "a\\b.wat",
         ".git/config.watt",
@@ -130,6 +141,13 @@ fn refuses_non_sources_traversal_and_links_at_every_boundary() -> Result<()> {
     }
     for path in [
         "../outside.watt",
+        "./../outside.watt",
+        "a/./../main.watt",
+        "a/.//b.wat",
+        "a/b.wat/.",
+        ".git/./config.watt",
+        "redirect/./outside.watt",
+        "redirect/./../main.watt",
         "redirect/../main.watt",
         "link.watt",
         "redirect/outside.watt",

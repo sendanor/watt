@@ -122,6 +122,12 @@ fn build_test_and_pull_use_saved_dependency_and_test_bytes() -> Result<()> {
     assert_ne!(d.snapshot, c.snapshot);
     let e = execute(&mut p, Recipe::Build, 0)?;
     assert_eq!(changed, p.get(&e.job, MODULE)?);
+    let entry = p.root.join("main.watt");
+    let dotted = fs::read_to_string(&entry)?.replace("lib/size.watt", "lib/./size.watt");
+    fs::write(&entry, dotted)?;
+    let alias = execute(&mut p, Recipe::Build, 0)?;
+    assert_ne!(alias.snapshot, e.snapshot);
+    assert_eq!(changed, p.get(&alias.job, MODULE)?);
     save(&p, 21, 42)?;
     let back = execute(&mut p, Recipe::Build, 0)?;
     assert_eq!(a.snapshot, back.snapshot);

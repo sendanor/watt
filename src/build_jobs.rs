@@ -5,6 +5,7 @@
 //! The first adapter keeps receipts for the lifetime of one local session.
 //! The caller serializes project writes with submission and publication.
 
+pub mod client;
 mod execute;
 mod snapshot;
 pub mod wire;
@@ -56,12 +57,103 @@ pub struct Identity {
     pub host_limits: HostLimits,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct Artifact {
     pub name: &'static str,
     pub media_type: &'static str,
     pub length: u64,
     pub sha256: String,
+}
+
+impl Artifact {
+    // Match the fixed products of Job::finish. Keep received names out of
+    // file paths and avoid interning arbitrary worker strings.
+    fn checked(name: &str, media_type: &str, length: u64, sha256: String) -> Result<Self> {
+        let (name, media_type) = Self::shape(name, media_type, length, &sha256)?;
+        Ok(Self {
+            name,
+            media_type,
+            length,
+            sha256,
+        })
+    }
+
+    fn shape(
+        name: &str,
+        media_type: &str,
+        length: u64,
+        sha256: &str,
+    ) -> Result<(&'static str, &'static str)> {
+        let shape = match name {
+            "module.wasm" => ("module.wasm", "application/wasm"),
+            "stdout" => ("stdout", "application/octet-stream"),
+            "stderr" => ("stderr", "application/octet-stream"),
+            _ => anyhow::bail!("unknown build artifact"),
+        };
+        ensure!(
+            media_type == shape.1
+                && length > 0
+                && (name != "module.wasm" || length >= 8)
+                && sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
+            "invalid artifact metadata"
+        );
+        Ok(shape)
+    }
+
+    fn check_listing(&self, name: &str, manifest: &[Artifact]) -> Result<()> {
+        let item = manifest
+            .iter()
+            .find(|item| item.name == name)
+            .context("missing build artifact")?;
+        ensure!(item == self, "artifact differs from manifest");
+        Ok(())
+    }
+
+    fn verify_bytes(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.length == bytes.len() as u64
+                && self.sha256 == format!("{:x}", Sha256::digest(bytes)),
+            "artifact length or digest mismatch"
+        );
+        ensure!(
+            self.name != "module.wasm" || bytes.starts_with(b"\0asm\x01\0\0\0"),
+            "expected a WebAssembly module"
+        );
+        Ok(())
+    }
+}
+
+fn check_manifest(receipt: &Receipt, manifest: &[Artifact], max_bytes: u64) -> Result<()> {
+    match (receipt.status, receipt.exit_code) {
+        (Status::Succeeded, Some(0)) => {}
+        (Status::Failed, Some(code)) if code != 0 => {}
+        (Status::Failed | Status::Cancelled, None) => {
+            ensure!(
+                manifest.is_empty(),
+                "unexpected products without a completed command"
+            );
+            return Ok(());
+        }
+        _ => anyhow::bail!("invalid artifact receipt"),
+    }
+    let mut remaining = max_bytes.min(receipt.identity.limits.output_bytes);
+    let mut names = std::collections::BTreeSet::new();
+    for item in manifest {
+        Artifact::shape(item.name, item.media_type, item.length, &item.sha256)?;
+        ensure!(names.insert(item.name), "duplicate build artifact");
+        remaining = remaining
+            .checked_sub(item.length)
+            .context("artifact manifest exceeds output limit")?;
+    }
+    let built = receipt.identity.recipe == Recipe::Build && receipt.status == Status::Succeeded;
+    ensure!(
+        names.contains("module.wasm") == built,
+        "unexpected build artifact manifest"
+    );
+    Ok(())
 }
 
 struct Product {
@@ -81,16 +173,12 @@ impl Product {
     }
 
     fn verified(&self) -> Result<&[u8]> {
-        ensure!(
-            self.info.length == self.bytes.len() as u64
-                && self.info.sha256 == format!("{:x}", Sha256::digest(&self.bytes)),
-            "artifact length or digest mismatch"
-        );
+        self.info.verify_bytes(&self.bytes)?;
         Ok(&self.bytes)
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub enum Status {
     Running,
     Cancelled,
@@ -98,7 +186,7 @@ pub enum Status {
     Succeeded,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Receipt {
     pub identity: Identity,
     pub status: Status,
@@ -204,6 +292,90 @@ fn materialize(work: &Path, snapshot: &snapshot::Snapshot) -> Result<()> {
     Ok(())
 }
 
+// A generation belongs to one local project session. Equal numbers on
+// different workers or a later return to identical bytes grant no access.
+struct Generation {
+    number: u64,
+    entry: String,
+    snapshot: String,
+}
+
+struct RemoteJob {
+    connection: Arc<()>,
+    job: String,
+    generation: u64,
+}
+
+/// Created before submission and bound once by the authenticated client.
+/// A peer cannot supply or reconstruct the local generation handle.
+pub struct RemoteSubmission {
+    project: String,
+    recipe: Recipe,
+    local: Arc<Generation>,
+    bound: Option<RemoteJob>,
+}
+
+impl RemoteSubmission {
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.local.entry
+    }
+
+    pub fn recipe(&self) -> Recipe {
+        self.recipe
+    }
+
+    pub fn snapshot(&self) -> &str {
+        &self.local.snapshot
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.bound.is_some()
+    }
+
+    fn check_input(&self, identity: &Identity) -> Result<()> {
+        ensure!(
+            identity.version == 1
+                && identity.project == self.project
+                && identity.recipe == self.recipe
+                && identity.entry == self.local.entry
+                && identity.snapshot == self.local.snapshot,
+            "remote submission input mismatch"
+        );
+        Ok(())
+    }
+
+    fn bind(&mut self, identity: &Identity, connection: &Arc<()>) -> Result<()> {
+        ensure!(!self.is_bound(), "remote submission already bound");
+        self.check_input(identity)?;
+        ensure!(
+            !identity.job.is_empty() && identity.generation > 0,
+            "missing remote job identity"
+        );
+        self.bound = Some(RemoteJob {
+            connection: connection.clone(),
+            job: identity.job.clone(),
+            generation: identity.generation,
+        });
+        Ok(())
+    }
+
+    fn check_job(&self, identity: &Identity, connection: &Arc<()>) -> Result<()> {
+        let submitted = self.bound.as_ref().context("missing remote submission")?;
+        self.check_input(identity)?;
+        ensure!(
+            Arc::ptr_eq(&submitted.connection, connection)
+                && identity.job == submitted.job
+                && identity.generation == submitted.generation,
+            "remote artifact belongs to another job"
+        );
+        Ok(())
+    }
+}
+
 /// Each authenticated host session owns its project handle and its job table.
 /// Looking up a job ID can never switch projects or select another session.
 pub struct Project {
@@ -218,7 +390,7 @@ pub struct Project {
     pin: String,
     limits: Limits,
     host_limits: HostLimits,
-    generation: u64,
+    current: Option<Arc<Generation>>,
     jobs: BTreeMap<String, Job>,
 }
 
@@ -285,7 +457,7 @@ impl Project {
             pin,
             limits,
             host_limits: HostLimits::read()?,
-            generation: 0,
+            current: None,
             jobs: BTreeMap::new(),
         })
     }
@@ -306,6 +478,40 @@ impl Project {
             "project root changed"
         );
         Ok(captured)
+    }
+
+    // Local and remote observations advance the same sequence. A test of
+    // the just-built source can precede pull, but A -> B -> A cannot
+    // reauthorize an earlier receipt, even with an identical digest.
+    fn generation_for(&self, snapshot: &snapshot::Snapshot) -> Result<Arc<Generation>> {
+        let mut number = 1;
+        if let Some(current) = &self.current {
+            if current.entry == snapshot.entry && current.snapshot == snapshot.digest {
+                return Ok(current.clone());
+            }
+            number = current
+                .number
+                .checked_add(1)
+                .context("generation exhausted")?;
+        }
+        Ok(Arc::new(Generation {
+            number,
+            entry: snapshot.entry.clone(),
+            snapshot: snapshot.digest.clone(),
+        }))
+    }
+
+    /// Observe the authorized local sources before asking the remote worker
+    /// to submit a job. This neither starts work nor materializes an output.
+    pub fn prepare_remote(&mut self, recipe: Recipe, entry: &Path) -> Result<RemoteSubmission> {
+        let local = self.generation_for(&self.capture(entry)?)?;
+        self.current = Some(local.clone());
+        Ok(RemoteSubmission {
+            project: self.id.clone(),
+            recipe,
+            local,
+            bound: None,
+        })
     }
 
     /// The local adapter admits one active worker per project. The external
@@ -335,22 +541,7 @@ impl Project {
             expected.is_none_or(|value| snapshot.digest == value),
             "source differs from authorized snapshot"
         );
-        // Generation identifies consecutive observations of an input, not a
-        // particular request. A test of the just-built source can precede
-        // pull, but A -> B -> A never reauthorizes A's old receipts.
-        let same_input = self.jobs.values().any(|job| {
-            let previous = &job.receipt.identity;
-            previous.generation == self.generation
-                && previous.entry == snapshot.entry
-                && previous.snapshot == snapshot.digest
-        });
-        let generation = if same_input {
-            self.generation
-        } else {
-            self.generation
-                .checked_add(1)
-                .context("generation exhausted")?
-        };
+        let local = self.generation_for(&snapshot)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("{}-{now}-{}", std::process::id(), self.jobs.len());
         ensure!(
@@ -365,7 +556,7 @@ impl Project {
             version: 1,
             project: self.id.clone(),
             job: name.clone(),
-            generation,
+            generation: local.number,
             recipe,
             entry: snapshot.entry.clone(),
             snapshot: snapshot.digest.clone(),
@@ -413,7 +604,7 @@ impl Project {
             worker: Some(worker),
             products: Vec::new(),
         };
-        self.generation = generation;
+        self.current = Some(local);
         self.jobs.insert(name, job);
         Ok(identity)
     }
@@ -475,11 +666,54 @@ impl Drop for Staged {
 }
 
 impl Project {
+    pub fn pull(&mut self, id: &str, name: &str, destination: &str) -> Result<()> {
+        let identity = &self.completed(id)?.receipt.identity;
+        let local = self
+            .current
+            .as_ref()
+            .filter(|input| {
+                input.number == identity.generation
+                    && input.entry == identity.entry
+                    && input.snapshot == identity.snapshot
+            })
+            .context("stale build generation")?;
+        let product = self.product(id, name)?;
+        self.install(id, local, &product.info, &product.bytes, destination)
+    }
+
+    /// Install one explicitly requested artifact. Listing or retrieving it
+    /// does not grant the worker a destination on this host.
+    pub fn pull_remote(
+        &mut self,
+        submission: &RemoteSubmission,
+        name: &str,
+        returned: &client::VerifiedArtifact,
+        destination: &str,
+    ) -> Result<()> {
+        let receipt = returned.receipt();
+        submission.check_job(&receipt.identity, returned.connection())?;
+        let manifest = returned.manifest();
+        check_manifest(receipt, manifest, self.limits.output_bytes)?;
+        let item = returned.info();
+        item.check_listing(name, manifest)?;
+        // Even a verified peer's job ID is never part of a local path.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let id = format!("remote-{}-{now}", std::process::id());
+        self.install(&id, &submission.local, item, returned.bytes(), destination)
+    }
+
     // The operator owns this private output directory and serializes
     // project edits through the same host lock. Pin the directory handle
     // even during staging. Link installs a fresh, verified file atomically
     // and fails if anything, including a symlink, already occupies the name.
-    pub fn pull(&mut self, id: &str, name: &str, destination: &str) -> Result<()> {
+    fn install(
+        &self,
+        id: &str,
+        local: &Arc<Generation>,
+        info: &Artifact,
+        bytes: &[u8],
+        destination: &str,
+    ) -> Result<()> {
         use std::os::fd::AsRawFd;
         ensure!(
             !destination.is_empty()
@@ -488,14 +722,13 @@ impl Project {
                 && !destination.contains(char::is_control),
             "expected one output file name"
         );
-        let job = self.completed(id)?;
-        let identity = &job.receipt.identity;
         ensure!(
-            identity.generation == self.generation,
+            self.current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, local)),
             "stale build generation"
         );
-        let product = self.product(id, name)?;
-        let bytes = product.verified()?;
+        info.verify_bytes(bytes)?;
         ensure!(
             directory(&self.output)? == self.output_id,
             "project output directory changed"
@@ -517,13 +750,12 @@ impl Project {
         file.write_all(bytes)?;
         file.sync_all()?;
         ensure!(
-            file.metadata()?.len() == product.info.length
-                && digest(&staged.0)? == product.info.sha256,
+            file.metadata()?.len() == info.length && digest(&staged.0)? == info.sha256,
             "staged artifact mismatch"
         );
-        let live = self.capture(Path::new(&identity.entry))?;
+        let live = self.capture(Path::new(&local.entry))?;
         ensure!(
-            live.digest == identity.snapshot,
+            live.digest == local.snapshot,
             "project changed since submission"
         );
         ensure!(
@@ -539,3 +771,7 @@ impl Project {
 #[cfg(test)]
 #[path = "../tests/unit/build_jobs.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/build_pull.rs"]
+mod pull_tests;

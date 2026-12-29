@@ -93,12 +93,13 @@ mod local {
         Ok(dir)
     }
 
-    fn source_name(name: &str) -> Result<()> {
+    fn source_name(name: &str, import: bool) -> Result<()> {
+        // Only imports may spell a directory as ".". The resolver drops
+        // that component, while snapshot entries must already be canonical.
         ensure!(
             name.split('/')
-                .all(|part| !part.is_empty() && !part.starts_with('.'))
-                && !name.contains([':', '\\'])
-                && !name.contains(char::is_control),
+                .all(|part| (import && part == ".") || (!part.is_empty() && !part.starts_with('.')))
+                && !name.contains([':', '\\']) && !name.contains(char::is_control),
             "expected a relative source path without hidden or ambiguous components"
         );
         ensure!(
@@ -115,7 +116,7 @@ mod local {
         while let Some(next) = rest.strip_prefix("../").or_else(|| rest.strip_prefix("./")) {
             rest = next;
         }
-        source_name(rest)?;
+        source_name(rest, true)?;
         let path = crate::compiler::snapshot_import(parent, module)
             .context("source import outside project")?;
         Ok(path
@@ -196,7 +197,7 @@ mod local {
             .to_str()
             .context("invalid UTF-8 source entry")?
             .to_owned();
-        source_name(&entry)?;
+        source_name(&entry, false)?;
         ensure!(max_files > 0, "snapshot file limit exceeded");
         let dir = project(root)?;
         let mut inputs = BTreeMap::new();
