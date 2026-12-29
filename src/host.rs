@@ -54,7 +54,7 @@ pub enum Workspace<'a> {
     // Resolve the executable outside the disposable child disk.
     Scoped(Disk, &'a [u8], Option<&'a str>),
 }
-
+// TODO WATT-142 Verify the locked LTS runtime, host capabilities and resource accounting.
 pub(crate) fn engine() -> Result<Engine> {
     cache::engine(false)
 }
