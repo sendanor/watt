@@ -124,3 +124,9 @@
   (call $assemble)
   (global.set $gc-probe-size (i32.sub (call $pos) (global.get $binary)))
   local.get $identity)
+
+;; Private end-to-end aggregate instruction source compiler. No public
+;; command reaches it. The complete checked source precedes any emission.
+(func (export "gc_instruction_source_probe") (param $length i32) (param $arena i32) (param $capacity i32) (result i32)
+  (call $reset)
+  (call $compile-gc-aggregate-fixture (call $gc-probe-scan (local.get $length)) (local.get $arena) (local.get $capacity)))

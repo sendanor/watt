@@ -57,3 +57,13 @@ tags, internal relative references and mutability, not source names or
 a digest alone. Its records survive compiler output reset and type-only
 member-index rollback. External canonical references, subtypes and
 function members remain outside this private aggregate slice.
+
+The private aggregate instruction fixture accepts a single recursion group
+and a single exported `main` with i32 result. It checks folded standard
+struct construction/access/mutation, array fixed construction/access/
+mutation/length, scalar constants, same-group refs and one nullable local;
+packed reads require the signed/unsigned opcode. It validates arity, kind,
+field bounds, mutability, exact group-member operand types and result before
+emitting a complete import-free module. Dynamic null/bounds traps are
+retained for the engine. No public source command calls this restricted
+fixture, and general expression/typed-reference integration is still open.
