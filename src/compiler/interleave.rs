@@ -186,6 +186,11 @@ fn schedule_body(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<()> {
+    // A window cannot cross a function boundary. A large data segment
+    // containing 0xfd bytes must not trigger a walk of every scalar body.
+    if matches!(policy, Policy::Auto) && !enough_prefixes(&input[body.range()]) {
+        return Ok(());
+    }
     for local in body.get_locals_reader()? {
         if !numeric(local?.1) {
             return Ok(());
@@ -220,16 +225,38 @@ fn schedule_body(
             window.flush(policy, input, output);
         }
         start = end;
-        expr = Expression::default();
+        // Preserve the bounded scratch allocation across assignments.
+        expr.reads.clear();
+        expr.depth = 0;
+        expr.operators = 0;
+        expr.simd = false;
     }
     // A validated function ends with an end operator, itself a barrier.
     Ok(())
 }
 
-pub(crate) fn apply(input: Vec<u8>, policy: &Policy) -> Result<Vec<u8>> {
-    super::validate_for_build(&input)?;
+fn enough_prefixes(bytes: &[u8]) -> bool {
+    bytes.iter().filter(|&&b| b == 0xfd).nth(13).is_some()
+}
+
+// The native linker, typed compiler and cache reader each validate the
+// returned bytes. The CLI separately validates stripped bytes. Reuse that
+// check for the original, but always validate an actual permutation.
+pub(crate) fn apply_validated(input: Vec<u8>, policy: &Policy) -> Result<Vec<u8>> {
+    // Auto needs at least 6 * 3 assignments and ceil(18 * 3/4) SIMD
+    // expressions. Each contains a distinct 0xfd opcode prefix. Every
+    // whitelisted vector op returns v128 and none reduce to scalar, so a
+    // completed vector expression needs a v128 (0x7b) local or parameter.
+    // Other sections and immediates can only cause extra work. Returning
+    // unchanged bytes preserves the build and cache validators upstream.
+    if matches!(policy, Policy::Auto) && (!input.contains(&0x7b) || !enough_prefixes(&input)) {
+        return Ok(input);
+    }
     let mut output = input.clone();
-    if schedule_module(&input, &mut output, policy)? && super::validate_for_build(&output).is_ok() {
+    if schedule_module(&input, &mut output, policy)?
+        && output != input
+        && super::validate_for_build(&output).is_ok()
+    {
         Ok(output)
     } else {
         Ok(input)

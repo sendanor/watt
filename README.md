@@ -42,7 +42,7 @@ Run `target/debug/watt --help` to find a command. Try `target/debug/watt help te
 
 The local toolchain accepts [fixed-width SIMD](bootstrap/compatibility.md) in standard WAT syntax. The [vector example](tests/simd.watt.txt) keeps its test interface scalar. Run it with `target/debug/watt test tests/simd.watt.txt --suite tests/simd-suite.watt.txt`.
 
-The native C0 [instruction interleaving experiment](docs/interleave.md) is off by default. Try `watt build tests/interleave/chains.wat --interleave=3 -o target/chains.wasm` after building the CLI.
+This branch tests automatic [instruction interleaving](docs/interleave.md) for deep, independent SIMD chains in ordinary native builds. Use `watt build program.wat --interleave=off -o program.wasm` to preserve the original order. Verified builds keep the original order automatically.
 
 Use [extended constant expressions](bootstrap/compatibility.md#extended-constant-expressions) in integer globals and segment offsets. Run `target/debug/watt run tests/extended-const-closed.wat.txt` to check wrapping arithmetic and initialization. It prints `42`. A separately deployed Studio or pinned compiler can have a different feature profile.
 

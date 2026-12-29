@@ -551,7 +551,9 @@ pub(super) fn run(
         command.env(key, value.to_string());
     }
     if matches!(recipe, Recipe::Build) {
-        command.args(["-o", "../result.wasm"]);
+        command
+            .env(super::generation_supervisor::KEEP_BUILD_ORDER, "1")
+            .args(["-o", "../result.wasm"]);
     }
 
     let (status, stdout, stderr) = run_monitored(

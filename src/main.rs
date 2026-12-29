@@ -185,6 +185,20 @@ impl RequestedWasmProfile {
     }
 }
 
+fn default_build_order(_args: &[String]) -> compiler::interleave::Policy {
+    // The marker only preserves the old order for the exact Linux worker
+    // recipe. It grants no permissions and never changes --no-cache alone.
+    #[cfg(target_os = "linux")]
+    if matches!(_args, [cmd, entry, rest @ ..] if cmd == "build" && entry.starts_with("./")
+        && rest == ["--root", ".", "--no-cache", "-o", "../result.wasm"])
+        && env::var_os(build_jobs::generation_supervisor::KEEP_BUILD_ORDER).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        return compiler::interleave::Policy::Off;
+    }
+    compiler::interleave::Policy::Auto
+}
+
 // TODO WATT-143 Admit build jobs against shared resource reservations before launch.
 fn cli(args: Vec<String>) -> Result<u8> {
     #[cfg(target_os = "linux")]
@@ -203,6 +217,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     if help::show(&args)? {
         return Ok(0);
     }
+    let default_order = default_build_order(&args);
     let mut args = args.into_iter();
     let command = args.next().context("missing command")?;
     if matches!(
@@ -392,9 +407,13 @@ fn cli(args: Vec<String>) -> Result<u8> {
         !verify_cache || image.is_none(),
         "--verify-cache requires native files"
     );
-    let interleave = interleave.unwrap_or_default();
+    // Certificates cover the exact unscheduled module. Resolve the implicit
+    // policy only after the proof commands have returned.
     ensure!(
-        !verifying || !interleave.enabled(),
+        !verifying
+            || !interleave
+                .as_ref()
+                .is_some_and(compiler::interleave::Policy::enabled),
         "--interleave cannot change the final Wasm covered by a certificate"
     );
     let path = input.context("missing input file")?;
@@ -569,8 +588,14 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 compiler::validate_for_build(&bytes)?;
                 bytes = compiler::hints::strip_custom(&bytes)?;
             }
+            // Only ordinary native builds use automatic scheduling. Keep
+            // the unscheduled artifact as the cache and verification input.
+            let interleave = interleave.unwrap_or(default_order);
             if interleave.enabled() {
-                bytes = compiler::interleave::apply(bytes, &interleave)?;
+                if strip_custom {
+                    compiler::validate_for_build(&bytes)?;
+                }
+                bytes = compiler::interleave::apply_validated(bytes, &interleave)?;
             }
             write(&output, &bytes)?;
         }

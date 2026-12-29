@@ -21,6 +21,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+// The fixed build recipe must keep its historical output, including with
+// older sealed CLIs that do not understand a scheduling option.
+pub(crate) const KEEP_BUILD_ORDER: &str = "WATT_INTERNAL_KEEP_BUILD_ORDER";
+
 type Result<T> = io::Result<T>;
 type Id = (u64, u64);
 fn invalid(message: &str) -> io::Error {

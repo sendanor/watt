@@ -83,14 +83,16 @@ fn auto_uses_true_depth_parallelism_and_simd_fraction() {
         (2, 6, 0, false),
     ] {
         let source = vectors(chains, depth, extra);
-        let plain = build(&p, &source, "");
+        let plain = build(&p, &source, "off");
+        assert_eq!(build(&p, &source, "1"), plain);
         let scheduled = build(&p, &source, "3");
         assert_ne!(plain, scheduled);
         run(&p, (depth * 7) as i32);
-        assert_eq!(
-            build(&p, &source, "auto"),
-            if accept { scheduled } else { plain }
-        );
+        let auto = build(&p, &source, "auto");
+        assert_eq!(plain.len(), auto.len());
+        assert_eq!(auto, if accept { scheduled } else { plain });
+        assert_eq!(build(&p, &source, ""), auto);
+        assert_eq!(build(&p, &source, ""), auto);
         run(&p, (depth * 7) as i32);
     }
 }
@@ -208,6 +210,7 @@ fn invalid_options_never_publish() {
         vec!["--interleave="],
         vec!["--interleave=off", "--interleave=auto"],
         vec!["--interleave=2", "--require-verified"],
+        vec!["--interleave=auto", "--require-verified"],
     ] {
         let mut command = vec!["build", "entry.wat", "-o", "out.wasm"];
         command.extend(args);
@@ -248,4 +251,134 @@ fn latest_reader_in_source_may_run_before_an_earlier_reader() {
     );
     assert_eq!(build(&p, &waw, "off"), build(&p, &waw, "3"));
     run(&p, 42);
+}
+
+#[test]
+fn implicit_policy_preserves_certificate_and_verified_output() {
+    let p = Project::new("schedule-certificate");
+    let source = include_str!("../../examples/proof/identity.wat");
+    p.put(
+        "spec.watt",
+        include_str!("../../examples/proof/identity-spec.watt"),
+    );
+    let plain = build(&p, source, "off");
+    p.cli(
+        &["prove", "entry.wat", "--claims", "spec.watt", "-o", "cert"],
+        0,
+    );
+    let certificate = p.read("cert");
+    let base = [
+        "build",
+        "entry.wat",
+        "--claims",
+        "spec.watt",
+        "--require-verified",
+        "--certificate",
+        "cert",
+        "-o",
+        "out.wasm",
+    ];
+    for option in [None, Some("--interleave=off"), Some("--interleave=1")] {
+        p.put("out.wasm", "unbuilt");
+        let mut args = base.to_vec();
+        args.extend(option);
+        p.cli(&args, 0);
+        assert_eq!(p.read("out.wasm"), plain);
+        assert_eq!(p.read("cert"), certificate);
+    }
+    p.cli(
+        &[
+            "verify",
+            "out.wasm",
+            "--claims",
+            "spec.watt",
+            "--certificate",
+            "cert",
+        ],
+        0,
+    );
+    for option in ["--interleave=auto", "--interleave=3"] {
+        let mut args = base.to_vec();
+        args.push(option);
+        assert!(p.cli(&args, 2).contains("covered by a certificate"));
+        assert_eq!(p.read("out.wasm"), plain);
+        assert_eq!(p.read("cert"), certificate);
+    }
+}
+
+#[test]
+fn default_auto_respects_metadata_and_control_boundaries() {
+    let p = Project::new("schedule-default-barriers");
+    let source = vectors(3, 6, 0);
+    let opaque = source.replace(
+        "(module",
+        r#"(module (@custom "offsets" (after code) "opaque")"#,
+    );
+    let ordered = build(&p, &source, "3");
+    let plain = build(&p, &opaque, "off");
+    assert_ne!(ordered, plain);
+    assert_eq!(build(&p, &opaque, ""), plain);
+    p.cli(
+        &["build", "entry.wat", "--strip-custom", "-o", "out.wasm"],
+        0,
+    );
+    assert_eq!(p.read("out.wasm"), ordered);
+    run(&p, 42);
+
+    // Each side has fewer than three complete chains. Moving through
+    // either boundary would incorrectly make the whole region eligible.
+    for barrier in [
+        "i32.const 0 i32.load drop",
+        "i32.const 1 i32.const 0 i32.div_s drop",
+    ] {
+        let split = source.replace("(module", "(module (memory 1)").replacen(
+            "(local.set 1 ",
+            &format!("{barrier}\n(local.set 1 "),
+            1,
+        );
+        assert_eq!(build(&p, &split, ""), build(&p, &split, "off"));
+        if barrier.contains("div_s") {
+            assert!(p.cli(&["run", "out.wasm"], 2).contains("divide by zero"));
+        } else {
+            run(&p, 42);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_marked_service_recipe_keeps_the_legacy_order() {
+    let p = Project::new("schedule-service");
+    let source = vectors(3, 6, 0);
+    let plain = build(&p, &source, "off");
+    let scheduled = build(&p, &source, "auto");
+    assert_ne!(scheduled, plain);
+    p.put("input/entry.wat", &source);
+    for (marker, entry, expected) in [
+        (None, "./entry.wat", &scheduled),
+        (Some("1"), "./entry.wat", &plain),
+        (Some("1"), "entry.wat", &scheduled),
+        (Some("0"), "./entry.wat", &scheduled),
+    ] {
+        let key = "WATT_INTERNAL_KEEP_BUILD_ORDER";
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_watt"));
+        command.current_dir(p.0.join("input")).env_remove(key);
+        if let Some(value) = marker {
+            command.env(key, value);
+        }
+        let result = command
+            .args([
+                "build",
+                entry,
+                "--root",
+                ".",
+                "--no-cache",
+                "-o",
+                "../result.wasm",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(&p.read("result.wasm"), expected);
+    }
 }

@@ -915,6 +915,7 @@ fn prepare_worker(request: &Request, worker: &Tool, check: Check<'_>) -> Result<
         .env_clear()
         .env("RAYON_NUM_THREADS", "1")
         .env("TMPDIR", &plan.work)
+        .env(KEEP_BUILD_ORDER, "1")
         .env("LLVM_PROFILE_FILE", plan.profiles.join("worker-%p.profraw"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
