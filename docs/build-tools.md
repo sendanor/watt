@@ -146,32 +146,69 @@ edit followed by restoration of the original bytes.
 
 ### Verify a capped worker service
 
-An operator may set `admission.host.service_unit` in the private
-configuration. Omit it to use the ordinary reservation policy. The object
-requires `path`, the absolute cgroup directory beneath `cgroup_root`,
-and `cpu_quota_us`, `cpu_period_us`, `memory_bytes`, `swap_bytes`,
-`tasks` and `volume_bytes`. Swap must be zero. These limits apply to the
-service as a whole, including its worker processes. At startup the
-observed unit and ancestor limits must fit one worker, the memory and
-PID floors, and a task slot for the supervisor. The verified volume
-must fit one worker's disk reservation. Temporary pressure, occupied
-memory or task slots, and current free space still determine queueing.
+The private `admission.host.service_unit` object is required for the
+supervised durable adapter. Ordinary reservation-only configurations may
+omit it. Set `path` to the absolute cgroup directory beneath `cgroup_root`.
+Specify `cpu_quota_us`, `cpu_period_us`, `memory_bytes`, `swap_bytes` (zero)
+and `tasks`. The service checks its live cgroup identity, membership,
+ancestor limits, CPU, memory and task headroom. It verifies the configured
+ceilings again during operation. CPU affinity controls placement. The
+quota limits aggregate CPU time.
 
-Start the service inside the approved non-delegated cgroup v2 domain.
-The worker checks membership and finite CPU, memory, swap and task
-ceilings. It rejects changes to the observed unit identity or controls
-after startup. The existing per-job affinity, host ledger, sampled
-limits and host headroom checks still apply.
+Choose one storage policy on the same pinned mount as the ledger, source,
+compiler, scratch and profile roots. An omitted `storage` selects `quota`.
+A null, unknown or incomplete selection fails before admission.
 
-The operator must provision a capped backing filesystem for the shared
-scratch and profile storage. The service verifies the total reported
-filesystem capacity on the same pinned mount and rejects a missing,
-zero, enlarged or replaced volume. The configured source, CLI and
-ledger retain the same mount requirement. It checks total capacity
-independently of free-space admission and sampled allocation. The
-verification relies on the operator's writable-mount restrictions and
-does not provision a quota or replace the supervisor's process-tree
-cleanup.
+| Operator selection | Required storage evidence |
+| --- | --- |
+| `"storage": "quota"` | Provide only `volume_bytes` in addition to the common fields. Use a dedicated volume. Its observed total capacity must be positive and at most this grant, within the host disk budget. Free space alone cannot satisfy this check. |
+| `"storage": "trusted-cooperative"` | Provide only `free_floor_bytes` in addition to the common fields. A positive floor and the entire aggregate reservation must fit the actual free bytes available to this user. Only an authorized cooperative worker may use this policy. |
+
+The service never creates a volume or changes its quota. In cooperative mode,
+check filesystem availability on the pinned mount before launch, during
+capture and before publication. Charge allocated blocks across the private
+work, profile and retained product trees, including simultaneous staging
+copies. The build runs with caching disabled. Any enabled writer, including
+a future cache, must have a reserved, monitored root. A retained product
+continues to consume its ledger charge across restart, even before a reader
+imports history. Do not assign intersecting writable roots to other jobs.
+
+Deny admission on insufficient space. Stop the identified generation on
+overuse or an uncertain observation, withhold publication and keep any
+unsettled reservation. A low-space condition must never prevent an
+authorized emergency stop. Sampling can miss transient peaks. It provides
+neither a hard disk limit nor isolation against a hostile program. The
+same-UID user manager is suitable only for cooperative tools. An untrusted
+worker needs an independently enforced identity and containment boundary
+as well as verified quota-backed storage. This adapter cannot grant it.
+
+### Restart an authorized source build service
+
+Use the existing `watt build serve --config FILE` invocation, dedicated
+supervisor pipe and private socket. Add the operator-only `durable` object
+to the configuration for a supervised source build. Set `immutable_source`
+to true, enable `build`, `read` and `cancel`, disable `test` and `pull`, and
+omit the saved pair. Never accept these settings from a submission.
+
+- Set `trust` to `cooperative-user-manager`. Provide `systemctl` and
+  `systemd_run` objects with canonical absolute `path` and lowercase
+  `sha256`. Pin the running CLI with `compiler_sha256`. The manager starts
+  that same sealed executable for each generation.
+- Provide separate private `journal` and `products` directories, a positive
+  `journal_bytes` budget, the generation's `cpu_percent` and bounded
+  `control_ms` and `stop_ms` within the job lifetime. Keep both directories
+  on the admission mount and outside all mutable work roots.
+- Select `action` as `initialize` only for a new journal with an empty product
+  store. Select `open` for the same verified worker and storage identity.
+  Read-only recovery requires a fresh session with `read` alone. It verifies
+  retained bytes and manifests before listing or retrieving products.
+  An unresolved generation cannot be converted into a successful job by
+  restarting the service.
+
+The [operator proof](../tests/build-service/containment/BROKER.md) compares
+the original producer's results with a separate reader after reaping.
+Keep the physical host reservation and the existing developer lock for the
+whole operation.
 
 ### Test a saved Wasm pair
 
@@ -561,7 +598,12 @@ The worker lists the target again under its reservation. An exact pretty
 listing and an exact successful report must agree with the registration,
 including the selected names and filtered count. Inventory and test outputs
 share the job's byte and time limits. They use separate profile filenames.
-Fetch the report through the ordinary authenticated list and get operations.
+The explicitly registered LLVM adapter requires separate discovery and
+test producer slots. Its manifest binds the executable, profile files,
+exact named cases, generation, successful exit, reaping and both pipe
+closures. A failed late exit or missing raw file invalidates the run.
+Fetch the report and the verified manifest through the authenticated list
+and get operations.
 It is not a source build product for installation. Keep the host supervisor
 and shared lease in place for containment of the whole process tree.
 
@@ -647,7 +689,7 @@ no fresh coverage.
 
 The host-only [profile manifest](../src/build_jobs/profile_manifest.rs)
 verifies the exact independently registered case and producer union. It
-is not yet attached to the broker or the coverage merger. An expected plan
+is available to the registered broker adapter. A separate coverage merger must validate the LLVM data. An expected plan
 binds the project, complete accepted submission, job and generation,
 admission/worker identity, snapshot, build, toolchain, adapter and
 instrumentation pins. The plan's canonical digest also covers the expected
@@ -1010,13 +1052,14 @@ ticket. An admission timeout requires a recorded wait at least as long
 as the original deadline. Immediate, legacy and remote launches remain
 closed for this queue.
 
-The separate [supervised source build](../src/build_jobs/durable_queue/worker.rs)
-is a synchronous host-only adapter. No wire request or public CLI enables
-it. The operator owns the cooperative user manager, the enclosing physical
-reservation and an independently enforced storage quota. The calling
+The [supervised source build](../src/build_jobs/durable_queue/worker.rs)
+is synchronous within the service worker thread. Only the operator's
+[durable configuration](#restart-an-authorized-source-build-service)
+enables it. The operator owns the cooperative user manager, the enclosing
+physical reservation and the [storage policy](#verify-a-capped-worker-service). The calling
 thread must use the exact reserved CPU affinity. The owner provides the
 pinned gate and compiler, explicit unit limits, a live cancellation flag
-and a mandatory grant and quota check. These checks complement the live
+and a mandatory grant and storage check. These checks complement the live
 ledger and configured service unit checks. The host must refuse activation
 without these prerequisites. Tests, saved pairs and instrumented workloads
 require separate producer evidence and cannot use this adapter.
@@ -1029,7 +1072,7 @@ manager, executable pins and work directory identity. Before dispatch the
 journal also stores the exact invocation, control group, device, inode,
 mounts, main PID and plan.
 The supervisor verifies the active leaf again, and the adapter rechecks
-its journal, authority, input snapshot, quota, cancellation and live claim
+its journal, authority, input snapshot, storage, cancellation and live claim
 before a single dispatch. A successful capture must include the child exit
 and both stream closures. The named generation must also retire under the
 same supervisor. A failed command can publish its bounded diagnostics,
@@ -1101,7 +1144,7 @@ as proof of whole-tree retirement.
 A supported production launcher needs one independently identified,
 non-delegated cgroup2 worker service leaf with the configured CPU set and
 memory/PID ceilings enforced by its trusted supervisor outside the leaf.
-Scratch/profile storage needs a verified quota or distinct reserved volume.
+The [storage policy](#verify-a-capped-worker-service) applies to all writes.
 Unprivileged work must not be able to migrate processes out of that leaf.
 The supervisor must retain exact ledger epoch/ticket, service/process identity
 and resource roots. On loss or cancellation it must stop the contained tree
@@ -1137,4 +1180,4 @@ mount identities even at the same path. A launched job retains its own
 profile directory even when the ordinary binary emitted no profiles.
 These checks cover the remote MCP route. The version 1 worker stream
 has separate loopback tests for framing, authorization and retrieval.
-Durable recovery, remote enrollment and enforced disk quotas remain open.
+These SSH checks predate the durable adapter. They do not prove recovery on a remote service or a physical storage quota.

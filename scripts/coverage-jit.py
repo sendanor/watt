@@ -55,6 +55,7 @@ DURABLE_PRODUCTION = {
     "src/build_jobs/journal.rs",
     "src/build_jobs/profile_manifest.rs",
     "src/build_jobs/retained_products.rs",
+    "src/build_jobs/server/activation.rs",
 }
 DURABLE_UNITS = {
     "src/build_jobs/generation_supervisor/tests.rs",

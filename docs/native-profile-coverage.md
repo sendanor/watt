@@ -6,7 +6,7 @@ test and evidence gate, or the feature-specific semantic tests. Until the
 combined gate calls it and validates all four scope receipts, a successful
 invocation is not a full coverage result.
 
-The reviewed source inventory has 94 tracked Rust source files,
+The baseline before the durable worker had 94 tracked Rust source files,
 89 ordinary mapped files (including the shared GC module), one JIT-only
 source, one operator-only source, two native-thread-only sources, and one
 include-only entrypoint. A future source change is classified and checked
@@ -17,11 +17,11 @@ Its include expands the existing main source, not a separately executable
 source body. Changing that file requires a new review. A new mapped test-only
 file belongs to the ordinary unit inventory; this is not a generic exclusion.
 
-With the durable queue, the joint inventory adds seven production files and
+With the durable queue, the joint inventory adds eight production files and
 three `#[cfg(test)]` modules under `src/build_jobs`. The latter belong to the
-ordinary unit object. The complete mapped sets then contain 99 ordinary,
-100 JIT, 100 operator and 101 thread sources. The include-only entrypoint
-brings the tracked union to 104 files. The preflight checks the named files
+ordinary unit object. The complete mapped sets then contain 100 ordinary,
+101 JIT, 101 operator and 102 thread sources. The include-only entrypoint
+brings the tracked union to 105 files. The preflight checks the named files
 and original baseline digest before any build. Keep separately compiled
 containment proofs outside the Rust production inventory.
 
