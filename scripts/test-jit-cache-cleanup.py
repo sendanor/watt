@@ -73,6 +73,50 @@ def unlockable(path):
         os.close(fd)
 
 
+def pidfd_alive(fd):
+    return not select.select([fd], [], [], 0)[0]
+
+
+def verified_pidfd(pid, parent, session, executable=None):
+    # Open a stable kernel process reference *before* inspecting the numeric
+    # PID. If it exits or ownership fails, close without retaining/signaling.
+    assert type(pid) is int and pid > 1
+    fd = os.pidfd_open(pid)
+    try:
+        assert pidfd_alive(fd), "process exited before ownership inspection"
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        assert fields[0] not in (b"Z", b"X", b"x")
+        assert tuple(map(int, fields[1:4])) == (parent, session, session), "unexpected process ancestry/session/group"
+        if executable is not None:
+            actual = Path(f"/proc/{pid}/exe").stat()
+            expected = executable.stat()
+            assert (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino), "unexpected process executable"
+        # A readable pidfd means the original reference exited; a numeric PID
+        # may already identify somebody else. Never retain that handle.
+        assert pidfd_alive(fd), "process exited during ownership inspection"
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def wait_launcher(run, timeout):
+    status = run["proc"].wait(timeout=timeout)
+    run["reaped"] = True
+    return status
+
+
+def signal_owned_group(run, signum):
+    # The direct launcher is still unreaped by this parent. Even if it exits
+    # between these checks and killpg, its PID/PGID cannot be recycled until
+    # wait_launcher (which is never called concurrently) reaps it.
+    fd = run["launcher_fd"]
+    pid = run["proc"].pid
+    assert fd is not None and not run["reaped"] and pidfd_alive(fd)
+    assert os.getsid(pid) == pid and os.getpgid(pid) == pid and pidfd_alive(fd)
+    os.killpg(pid, signum)
+
+
 def worker(work, cli, image):
     """The real CLI retains fd9 even if both launcher and controller die."""
     assert stat.S_IMODE(work.stat().st_mode) == 0o700 and work.resolve() == work
@@ -171,8 +215,10 @@ exit "$status"
 ''', "cleanup", SCRATCH, template, sys.executable, SCRIPT, cli, root / "image"],
                                 cwd=root, env=env, start_new_session=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        run = {"proc": proc, "pending": b"", "meta": None, "pidfds": {}}
+        run = {"proc": proc, "pending": b"", "meta": None, "pidfds": {},
+               "launcher_fd": None, "reaped": False}
         launched.append(run)
+        run["launcher_fd"] = verified_pidfd(proc.pid, os.getpid(), proc.pid)
         ready = False
         deadline = time.monotonic() + remaining()
         while not ready or run["meta"] is None:
@@ -187,10 +233,12 @@ exit "$status"
         work = Path(meta["work"])
         assert work.parent == root and re.fullmatch(r"jit-cache-run\..{8}", work.name)
         assert work.is_dir() and not work.is_symlink()
-        assert all(os.getpgid(meta[name]) == proc.pid for name in ("worker", "child"))
-        for name in ("worker", "child"):
-            run["pidfds"][name] = os.pidfd_open(meta[name])
-            assert not select.select([run["pidfds"][name]], [], [], 0)[0]
+        assert len({proc.pid, meta["worker"], meta["child"]}) == 3
+        assert not run["reaped"] and pidfd_alive(run["launcher_fd"])
+        run["pidfds"]["worker"] = verified_pidfd(meta["worker"], proc.pid, proc.pid,
+                                                  Path(sys.executable).resolve())
+        run["pidfds"]["child"] = verified_pidfd(meta["child"], meta["worker"], proc.pid, cli)
+        assert all(pidfd_alive(fd) for fd in run["pidfds"].values())
         lock = work / ".watt-test-lock"
         assert not unlockable(lock)
         # The guest readiness proves execution. Also require an actual compiled
@@ -229,17 +277,30 @@ printf '%s\\n' "$watt_tmp"
         foreign = root / (PREFIX + "foreign1")
         foreign.mkdir(mode=0o700)
         private(foreign / ".watt-test-owner", b"not-ours\n")
-        private(foreign / ".watt-test-lock", b"")
+        private(foreign / ".watt-test-lock", b"foreign lock\n")
         foreign_link = root / (PREFIX + "symlink1")
         foreign_link.symlink_to(foreign, target_is_directory=True)
+
+        def foreign_state():
+            paths = [foreign, foreign / ".watt-test-owner", foreign / ".watt-test-lock", foreign_link]
+            infos = [p.lstat() for p in paths]
+            assert stat.S_ISDIR(infos[0].st_mode) and stat.S_ISREG(infos[1].st_mode)
+            assert stat.S_ISREG(infos[2].st_mode) and stat.S_ISLNK(infos[3].st_mode)
+            owners = [(info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode) for info in infos]
+            return owners, paths[1].read_bytes(), paths[2].read_bytes(), os.readlink(foreign_link)
+
+        foreign_initial = foreign_state()
+        assert foreign_initial[1:] == (b"not-ours\n", b"foreign lock\n", str(foreign))
 
         run, work = start()
         # Actual TERM, not a simulated trap removal: all processes belong to
         # our new process group. The launcher's real EXIT trap must remove
         # its populated private cache without touching the foreign sibling.
-        os.killpg(run["proc"].pid, signal.SIGTERM)
-        assert run["proc"].wait(timeout=remaining()) == 143
-        assert not work.exists() and foreign.is_dir() and foreign_link.is_symlink()
+        signal_owned_group(run, signal.SIGTERM)
+        assert wait_launcher(run, remaining()) == 143
+        for fd in run["pidfds"].values():
+            assert select.select([fd], [], [], remaining())[0], "TERM descendant still alive"
+        assert not work.exists() and foreign_state() == foreign_initial
         print("PASS actual TERM cleaned the owned populated JIT run", flush=True)
 
         run, work = start()
@@ -247,20 +308,22 @@ printf '%s\\n' "$watt_tmp"
         # Kill the actual launcher and controller, not the live CLI. Its
         # inherited fd9 must retain the lock while the parent keeps stdin
         # open. SIGKILL prevents the launcher from executing the EXIT trap.
-        assert os.getpgid(meta["worker"]) == proc.pid
-        proc.kill()
+        assert not run["reaped"] and pidfd_alive(run["launcher_fd"])
+        assert all(pidfd_alive(fd) for fd in run["pidfds"].values())
+        signal.pidfd_send_signal(run["launcher_fd"], signal.SIGKILL)
         signal.pidfd_send_signal(run["pidfds"]["worker"], signal.SIGKILL)
-        assert proc.wait(timeout=remaining()) == -signal.SIGKILL
+        assert wait_launcher(run, remaining()) == -signal.SIGKILL
         # Wait for the worker itself to exit (not just delivery of SIGKILL).
         # Its pidfd stays bound to that process even if the numeric PID is reused.
         assert select.select([run["pidfds"]["worker"]], [], [], remaining())[0]
-        assert not select.select([run["pidfds"]["child"]], [], [], 0)[0]
-        assert os.getpgid(meta["child"]) == proc.pid
+        assert pidfd_alive(run["pidfds"]["child"])
+        assert os.getpgid(meta["child"]) == proc.pid and os.getsid(meta["child"]) == proc.pid
+        assert pidfd_alive(run["pidfds"]["child"])
         lock = work / ".watt-test-lock"
         assert not unlockable(lock)
         assert recover() != work and work.is_dir() and not unlockable(lock)
         assert cache_entries(work) == run["entries"]
-        assert foreign.is_dir() and foreign_link.is_symlink()
+        assert foreign_state() == foreign_initial
         print("PASS real CLI retained abandoned run lock; concurrent recovery preserved active code", flush=True)
 
         # Release only this deliberately blocked guest. The completion output
@@ -272,7 +335,7 @@ printf '%s\\n' "$watt_tmp"
         until_unlocked(lock)
         assert digest(work / "dev") == original and cache_entries(work) == run["entries"]
         assert recover() != work and not work.exists()
-        assert (foreign / ".watt-test-owner").read_bytes() == b"not-ours\n" and foreign_link.is_symlink()
+        assert foreign_state() == foreign_initial
         assert identity() == cli_identity and digest(cli) == expected, "feature CLI changed during control"
         print("PASS released CLI; next owned recovery collected stale cache without reuse or sibling loss")
     finally:
@@ -283,14 +346,29 @@ printf '%s\\n' "$watt_tmp"
         teardown_deadline = time.monotonic() + 4
         for run in launched:
             proc = run["proc"]
-            # While the original launcher is live, its newly created group
-            # is still ours. After its exit, use pidfds for any known survivors;
-            # never signal an arbitrary numeric PID or reused group ID.
-            if proc.poll() is None:
+            # If readiness/ownership failed before both descendants were
+            # identified, do not assume invisible children have exited, even
+            # when the launcher has already removed its lock pathname.
+            if set(run["pidfds"]) != {"worker", "child"}:
+                all_exited = False
+            # No poll/wait can reap the direct launcher while a group signal
+            # is pending. A launcher with no verified pidfd is killed only
+            # as our direct Popen child, and its scratch is preserved.
+            launcher_fd = run["launcher_fd"]
+            if launcher_fd is None:
+                all_exited = False
+                proc.kill()
+            elif not run["reaped"] and pidfd_alive(launcher_fd):
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    signal_owned_group(run, signal.SIGKILL)
+                except (AssertionError, OSError):
+                    # No unverified group signal; retain only the already
+                    # verified launcher pidfd and preserve its scratch.
+                    all_exited = False
+                    try:
+                        signal.pidfd_send_signal(launcher_fd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             for fd in run["pidfds"].values():
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
@@ -301,10 +379,12 @@ printf '%s\\n' "$watt_tmp"
                     print("Owned child has not exited; preserving scratch", file=sys.stderr)
                 os.close(fd)
             try:
-                proc.wait(timeout=max(0, teardown_deadline - time.monotonic()))
+                wait_launcher(run, max(0, teardown_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 all_exited = False
                 print("Owned launcher has not exited; preserving scratch", file=sys.stderr)
+            if launcher_fd is not None:
+                os.close(launcher_fd)
             try:
                 proc.stdin.close()
             except BrokenPipeError:
