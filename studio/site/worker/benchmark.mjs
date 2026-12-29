@@ -167,7 +167,24 @@ function evaluate(meter, report, max) {
 }
 
 async function saved(modules, meter, encoded) {
-  const report = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decode(encoded)), integer);
+  // A native report may carry u64 host measurements above the exact Number
+  // range. Preserve the decimal tokens on v2 recheck without changing v1.
+  const wide = [];
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(decode(encoded));
+  const report = JSON.parse(text, function (key, value, context) {
+    if (typeof value === "number" && !Number.isSafeInteger(value) &&
+        ["setup_fuel", "fuel_per_case", "source_build_ns", "cold_compile_ns", "instantiate_ns"].includes(key))
+      wide.push([this, key, context?.source]);
+    return integer(key, value, context);
+  });
+  if (report.format === fixedVersion) {
+    for (const [object, key, token] of wide) {
+      if (object !== report.build && object !== report.environment) continue;
+      if (!token || !/^\d{1,20}$/.test(token) || BigInt(token) > 0xffffffffffffffffn || !JSON.rawJSON)
+        throw Error("Invalid benchmark integer.");
+      object[key] = JSON.rawJSON(token);
+    }
+  }
   const { cases, iterations, samples, seed } = report.workload;
   if (!Array.isArray(cases) || !Array.isArray(report.runtime) || report.runtime.length !== cases.length ||
       iterations !== (iterations >>> 0) || samples !== (samples >>> 0) || typeof seed !== "string" ||

@@ -6828,8 +6828,17 @@ test("Studio binds C0 fixed and mixed benchmark wrappers before invoking any cas
     assert.equal(Number(checksum), Number(changed));
     corrupted[file] = encode(new TextEncoder().encode(saved.replace(token, '"checksum":' + changed)));
   }
-  await commit(env.DB, precision, { ...validRow, artifacts: { ...validRow.artifacts, ...corrupted } });
+  const native = saved.replace('"environment":{', '"environment":{"fuel_per_case":9007199254740993,')
+    .replace('"source_build_ns":null', '"source_build_ns":18446744073709551615');
+  const nativeRow = encode(new TextEncoder().encode(native));
+  await commit(env.DB, precision, {
+    ...validRow, artifacts: { ...validRow.artifacts, ...corrupted, "native.json": nativeRow },
+  });
   const original = await snapshot(env.DB, precision);
+  const nativeChecked = await probe("bench --recheck native.json --max-ns 1000000000 --json", original.revision);
+  assert.equal(nativeChecked.passed, true, nativeChecked.error);
+  assert.ok(nativeChecked.output.includes('"fuel_per_case":9007199254740993'));
+  assert.ok(nativeChecked.output.includes('"source_build_ns":18446744073709551615'));
   for (const command of [file => "bench --recheck " + file + " --max-ns 1000000000",
     file => wideRun + " --baseline " + file]) {
     const ok = await probe(command("row.json") + " --json", original.revision);
