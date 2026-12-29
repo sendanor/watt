@@ -7537,6 +7537,76 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
         assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
 
         if !directory {
+            // Replay the same six saved i64 rows on both hosts. An operator
+            // reducing the packed-result budget must also constrain rechecks.
+            p.put("saved.json", &saved);
+            let recheck = [
+                "bench",
+                "--recheck",
+                "saved.json",
+                "--max-ns",
+                "18446744073709551615",
+                "--json",
+                "--report",
+                "checked.json",
+            ];
+            let replay = |budget: &str| {
+                Command::new(env!("CARGO_BIN_EXE_watt"))
+                    .current_dir(&p.0)
+                    .env("WATT_BENCH_RESULT_BYTES", budget)
+                    .args(recheck)
+                    .output()
+                    .unwrap()
+            };
+            let ok = replay("48");
+            assert!(ok.status.success(), "{ok:?}");
+            let local: Value = serde_json::from_slice(&ok.stdout).unwrap();
+            let text = shell_benchmark_budget(&p, "48", &recheck, 0);
+            let disk: Value = serde_json::from_str(&text).unwrap();
+            for checked in [local, disk] {
+                assert_eq!(
+                    checked["runtime"][0]["results"],
+                    run["runtime"][0]["results"]
+                );
+                assert_eq!(
+                    checked["runtime"][0]["checksum"],
+                    run["runtime"][0]["checksum"]
+                );
+            }
+            let prior = p.read("checked.json");
+            let before = p.read("dev");
+            let short = replay("47");
+            assert_eq!(short.status.code(), Some(2));
+            assert!(short.stdout.is_empty());
+            let err = shell_benchmark_budget(&p, "47", &recheck, 2);
+            let reason = "benchmark results need 48 bytes, exceeding WATT_BENCH_RESULT_BYTES=47";
+            assert!(String::from_utf8_lossy(&short.stderr).contains(reason));
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(p.read("checked.json"), prior);
+            assert_eq!(p.read("dev"), before);
+
+            // A well-formed module with the wrong digest is rejected input.
+            // It must never be reported as a trap in the current workload.
+            let wrong = [
+                &args[..],
+                &[
+                    "--baseline",
+                    "saved.json",
+                    "--baseline-target",
+                    "suite.wasm",
+                    "--report",
+                    "checked.json",
+                ],
+            ]
+            .concat();
+            let err = shell_benchmark_budget(&p, "48", &wrong, 2);
+            assert_eq!(
+                err.lines().next(),
+                Some("error: baseline target digest mismatch")
+            );
+            assert!(!err.contains("wasm backtrace"), "{err}");
+            assert_eq!(p.read("dev"), before);
+
             // Flip only the lowest checksum bit. At this magnitude both
             // integers round to the same f64, but replay compares exact i64s.
             let checksum = run["runtime"][0]["checksum"].as_i64().unwrap();
