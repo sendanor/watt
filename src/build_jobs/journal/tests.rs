@@ -492,13 +492,35 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         limits: project.limits,
         host_limits: project.host_limits.clone(),
     };
+    let charged = pool.submit(
+        admission::Claim::isolated(
+            [cpu].into_iter().collect(),
+            50,
+            50,
+            &[(&compiler, &pin)],
+            &make("work")?,
+            &make("raw")?,
+        )?
+        .with_tasks(4)?,
+    )?;
+    let mut lease = pool
+        .try_start(
+            charged,
+            &admission::Available {
+                cpus: [cpu].into_iter().collect(),
+                tasks: 4,
+                disk: 100,
+                memory: 100,
+            },
+        )?
+        .unwrap();
     let ticket = JobBinding {
         generation: identity.generation,
         submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
             .chain_update(serde_json::to_vec(&identity)?)
             .finalize()
             .into(),
-        ticket: [8; 32],
+        ticket: charged.journal_digest(),
     };
     let receipt = Receipt {
         identity,
@@ -549,13 +571,44 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     let mut saved = next.clone();
     saved.binding = weak_binding;
     weak_journal.commit(saved)?;
-    unprotected.attach_durable_queue(&weak, weak_journal)?;
     assert!(unprotected
-        .restore_durable_history(&weak)
+        .attach_durable_queue(&weak, weak_journal)
         .unwrap_err()
         .to_string()
         .contains("enforced host reservation"));
     assert!(unprotected.jobs.is_empty());
+
+    // Both stages of a failed settlement prevent activation. Even after
+    // a successful rename, an unsynced absence is not retirement proof.
+    journal.commit(next.clone())?;
+    let mut blocked = new_project()?;
+    assert!(blocked
+        .attach_durable_queue(&policy, journal)
+        .unwrap_err()
+        .to_string()
+        .contains("remains in ledger"));
+    pool.inject_sync_failure(true);
+    assert!(admission::may_be_published(&lease.release().unwrap_err()));
+    let reopen = || Journal::open(&journal_root, epoch, LIMIT);
+    assert!(blocked
+        .attach_durable_queue(&policy, reopen()?)
+        .unwrap_err()
+        .to_string()
+        .contains("directory sync failure"));
+    pool.inject_sync_failure(false);
+    blocked.attach_durable_queue(&policy, reopen()?)?;
+    pool.inject_sync_failure(true);
+    assert!(blocked
+        .restore_durable_history(&policy)
+        .unwrap_err()
+        .to_string()
+        .contains("directory sync failure"));
+    assert!(blocked.jobs.is_empty());
+    pool.inject_sync_failure(false);
+    blocked.restore_durable_history(&policy)?;
+    assert_eq!(blocked.jobs.len(), 1);
+    drop(blocked);
+    let mut journal = reopen()?;
 
     // A canonical, correctly checksummed envelope carrying a different
     // snapshot still fails the original submission digest.

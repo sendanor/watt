@@ -876,8 +876,15 @@ pub struct Pool {
     namespace: Identity,
     mount: u64,
     budget: Budget,
+    #[cfg(test)]
+    fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Pool {
+    #[cfg(test)]
+    pub(super) fn inject_sync_failure(&self, fail: bool) {
+        self.fail_sync
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
     pub(super) fn journal_epoch_bytes(&self) -> Result<[u8; 56]> {
         Ok(Ticket {
             pool: self.identity,
@@ -906,7 +913,10 @@ impl Pool {
                     "historical reservation remains in ledger",
                 )?;
             }
-            Ok(())
+            // An earlier retirement may have renamed the ledger and
+            // failed its directory sync. Visible absence alone is not a
+            // durable release. Confirm it under the same ledger gate.
+            self.sync_root()
         })
     }
 
@@ -993,6 +1003,8 @@ impl Pool {
             namespace: namespace_id()?,
             mount: mount_probe(root, identity)?.1,
             budget,
+            #[cfg(test)]
+            fail_sync: Default::default(),
         };
         pool.mount_view()?;
         Ok(pool)
@@ -1162,6 +1174,10 @@ impl Pool {
         result
     }
     fn sync_root(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_sync.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("injected ledger directory sync failure"));
+        }
         let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
         check(meta.is_dir(), "admission root not a directory")?;
         // Reopen only the already-pinned directory, never a pathname

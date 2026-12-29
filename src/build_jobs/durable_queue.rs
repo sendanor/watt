@@ -263,6 +263,21 @@ impl Project {
         let durable = DurableQueue(Mutex::new(journal));
         durable.check_policy(self, policy)?;
         durable.ready()?;
+        // A crash between terminal journal replacement and ledger retirement
+        // must not activate a new queue even if the owner skips history import.
+        {
+            let journal = durable.journal()?;
+            let records = journal.records()?;
+            if records
+                .iter()
+                .any(|r| matches!(r.state, journal::State::WorkerTerminal { .. }))
+            {
+                policy.require_enforced()?;
+                let tickets = records.iter().map(|r| r.binding.ticket).collect();
+                policy.pool().check_retired(&tickets)?;
+                journal.records()?;
+            }
+        }
         self.durable = Some(durable);
         Ok(())
     }
