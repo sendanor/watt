@@ -571,12 +571,20 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let store = policy.retained_root()?;
         let root = store.join(format!("receipt-{}", records[1].job));
-        let saved = store.join("original");
-        let copy = store.join("denied-copy");
+        // A negative control must never become an uncharged extra product.
+        // Keep both the original and the refused copy outside the store
+        // whenever they do not occupy the one authorized generation path.
+        let parent = store.parent().context("missing proof parent")?;
+        let owner = checked_private_root(parent)?;
+        let control = parent.join("broker-control");
         ensure!(
-            !copy.try_exists()? && !saved.try_exists()?,
-            "unexpected proof path"
+            fd_mount_id(&pin_path(parent)?)? == mount && !control.starts_with(store),
+            "expected a private sibling on the admission mount"
         );
+        fs::DirBuilder::new().mode(0o700).create(&control)?;
+        policy.journal_separate(&control)?;
+        let saved = control.join("original");
+        let copy = control.join("denied-copy");
         drop(journal);
         fs::rename(&root, &saved)?;
         fs::DirBuilder::new().mode(0o700).create(&root)?;
@@ -587,7 +595,13 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
         let rejected = restore().err();
         fs::rename(&root, &copy)?;
         fs::rename(saved, &root)?;
+        ensure!(
+            checked_private_root(parent)? == owner,
+            "proof parent changed"
+        );
         File::open(store)?.sync_all()?;
+        File::open(control)?.sync_all()?;
+        File::open(parent)?.sync_all()?;
         ensure!(
             rejected.is_some_and(|e| e
                 .to_string()
