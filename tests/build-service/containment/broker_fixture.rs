@@ -26,27 +26,160 @@ fn tool(name: &str) -> Result<Tool> {
     Ok(Tool::open(&path, pin)?)
 }
 
-fn get(broker: &mut Broker, session: &Session, job: &str, name: &str) -> Result<Vec<u8>> {
-    let Response::Get { bytes, .. } = broker.dispatch(
+#[derive(Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Live {
+    job: String,
+    receipt: Vec<u8>,
+    manifest: Vec<u8>,
+    products: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Evidence {
+    producer: u32,
+    config: [u8; 32],
+    jobs: Vec<Live>,
+}
+
+fn read_all(
+    broker: &mut Broker,
+    session: &Session,
+    job: &str,
+) -> Result<(crate::build_jobs::Receipt, Live)> {
+    let Response::Result { receipt } = broker.dispatch(
         session,
-        Request::Get {
+        Request::Result {
             job: job.to_owned(),
-            artifact: name.into(),
-            offset: 0,
-            length: 65536,
         },
     )?
     else {
-        anyhow::bail!("missing product")
+        anyhow::bail!("missing job receipt")
     };
-    Ok(bytes)
+    ensure!(receipt.identity.job == job, "wrong receipt job");
+    let Response::List {
+        job: listed,
+        artifacts,
+    } = broker.dispatch(
+        session,
+        Request::List {
+            job: job.to_owned(),
+        },
+    )?
+    else {
+        anyhow::bail!("missing artifact list")
+    };
+    ensure!(listed == job, "wrong list job");
+    let mut products = std::collections::BTreeMap::new();
+    let get = |name: &str, offset| Request::Get {
+        job: job.to_owned(),
+        artifact: name.to_owned(),
+        offset,
+        length: 17,
+    };
+    for item in &artifacts {
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        while offset < item.length {
+            let Response::Get {
+                job: actual,
+                artifact,
+                offset: start,
+                bytes: chunk,
+            } = broker.dispatch(session, get(item.name, offset))?
+            else {
+                anyhow::bail!("missing artifact chunk")
+            };
+            ensure!(
+                actual == job
+                    && start == offset
+                    && artifact == *item
+                    && chunk.len() as u64 == 17_u64.min(item.length - offset),
+                "chunk binding or length differs"
+            );
+            bytes.extend_from_slice(&chunk);
+            offset += chunk.len() as u64;
+        }
+        assert!(broker.dispatch(session, get(item.name, offset)).is_err());
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), item.sha256);
+        ensure!(
+            products.insert(item.name.into(), bytes).is_none(),
+            "duplicate artifact"
+        );
+    }
+    for name in ["stdout", "stderr", "module.wasm"] {
+        if !products.contains_key(name) {
+            assert!(broker.dispatch(session, get(name, 0)).is_err());
+        }
+    }
+    let live = Live {
+        job: job.to_owned(),
+        receipt: serde_json::to_vec(&receipt)?,
+        manifest: serde_json::to_vec(&artifacts)?,
+        products,
+    };
+    Ok((receipt, live))
 }
 
-pub fn run() -> Result<()> {
+const WITNESS: &str = "WATT_BROKER_WITNESS ";
+
+fn opt_in() -> Result<()> {
     ensure!(
         env::var("WATT_BROKER_PROOF")? == "1",
         "missing explicit operator approval"
     );
+    Ok(())
+}
+
+pub fn produce() -> Result<()> {
+    opt_in()?;
+    let parent = env::var("WATT_BROKER_PARENT")?.parse::<u32>()?.to_string();
+    let status = fs::read_to_string("/proc/self/status")?;
+    ensure!(
+        status.lines().any(|row| row
+            .strip_prefix("PPid:")
+            .is_some_and(|p| p.trim() == parent)),
+        "producer requires the exact parent proof process"
+    );
+    exercise(None)
+}
+
+pub fn run() -> Result<()> {
+    use std::process::{Command, Stdio};
+    opt_in()?;
+    // Exec this same trusted test image. The producer owns the only live
+    // broker and has exited before this process opens any service root.
+    let child = Command::new("/proc/self/exe")
+        .args([
+            "--ignored",
+            "--exact",
+            "supervised_build_producer_on_verified_volume",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("WATT_BROKER_PARENT", std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let output = child.wait_with_output()?;
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    std::println!("{stdout}");
+    ensure!(
+        output.status.success() && pid != std::process::id(),
+        "broker producer failed"
+    );
+    let mut lines = stdout.lines().filter_map(|row| row.strip_prefix(WITNESS));
+    let live: Evidence = serde_json::from_str(lines.next().context("missing live evidence")?)?;
+    ensure!(
+        live.producer == pid && live.jobs.len() == 3 && lines.next().is_none(),
+        "wrong or duplicate live witness"
+    );
+    exercise(Some(live))
+}
+
+fn exercise(prior: Option<Evidence>) -> Result<()> {
     let module_pin = env::var("WATT_BROKER_MODULE_SHA256")?;
     ensure!(
         module_pin.len() == 64
@@ -114,8 +247,11 @@ pub fn run() -> Result<()> {
         &path,
     ] {
         ensure!(
-            !item.starts_with(&journal_root) && !journal_root.starts_with(item),
-            "journal path overlaps operator inputs"
+            !item.starts_with(&journal_root)
+                && !journal_root.starts_with(item)
+                && !item.starts_with(policy.retained_root()?)
+                && !policy.retained_root()?.starts_with(item),
+            "journal or product store path overlaps operator inputs"
         );
     }
     let mount = fd_mount_id(&pin_path(&config.scratch)?)?;
@@ -140,12 +276,6 @@ pub fn run() -> Result<()> {
         Ok(())
     };
     verify()?;
-    let manager = Supervisor::connect(
-        manager::Trust::CooperativeUserManager,
-        tool("WATT_SYSTEMCTL")?,
-        tool("WATT_SYSTEMD_RUN")?,
-        Duration::from_secs(6),
-    )?;
     let mut project = make()?;
     let accept = project.capture(Path::new("accept.watt"))?;
     let reject = project.capture(Path::new("reject.watt"))?;
@@ -162,127 +292,149 @@ pub fn run() -> Result<()> {
         bytes: 131072,
         jobs: 3,
     };
-    project.attach_durable_queue(&policy, Journal::initialize(&journal_root, binding, limit)?)?;
-    let mut broker = Broker::new(1, 2)?;
-    let session = session(&mut broker, &config, project)?;
-    let mut identities = Vec::new();
-    for (input, outcome) in [
-        (&accept, Status::Cancelled),
-        (&accept, Status::Succeeded),
-        (&reject, Status::Failed),
-    ] {
-        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-        verify()?;
-        let entry = &input.entry;
-        let identity = broker.submit_checked(
-            &session,
-            Recipe::Build,
-            Path::new(entry),
-            &policy,
-            None,
-            |id| {
-                ensure!(
-                    id.snapshot == input.digest && id.entry == input.entry,
-                    "wrong submitted snapshot"
-                );
-                verify()
-            },
-        )?;
-        let job = &identity.job;
-        if outcome == Status::Cancelled {
-            assert!(matches!(
-                broker.dispatch(&session, Request::Cancel { job: job.clone() })?,
-                Response::Cancel {
-                    status: Status::Cancelled,
-                    ..
-                }
-            ));
-        } else {
-            let mut authorize = |observed: &crate::build_jobs::Identity| -> Result<()> {
-                ensure!(
-                    serde_json::to_vec(observed)? == serde_json::to_vec(&identity)?,
-                    "submitted job changed"
-                );
-                ensure!(
-                    snapshot::capture(
-                        &config.source,
-                        Path::new(entry),
-                        config.limits.files,
-                        config.limits.input_bytes
-                    )? == *input,
-                    "operator snapshot changed"
-                );
-                verify()
-            };
-            let mut run = SupervisedBuild {
-                policy: &policy,
-                supervisor: &manager,
-                worker: &worker,
-                gate: &gate,
-                limits: manager::Limits {
-                    cpu_percent: 50,
-                    memory_bytes: worker_policy.memory_bytes,
-                    tasks: host.tasks,
-                    runtime: Duration::from_secs(60),
-                    stop: Duration::from_millis(1500),
-                },
-                cancelled: &cancelled,
-                check_grant_and_quota: &mut authorize,
-            };
-            ensure!(
-                broker.run_supervised_build(
-                    &session,
-                    job,
-                    &host.available(&budget, &config.scratch)?,
-                    &mut run
-                )?,
-                "worker unavailable under the actual host reservation"
-            );
-        }
-        let Response::Result { receipt } =
-            broker.dispatch(&session, Request::Result { job: job.clone() })?
-        else {
-            anyhow::bail!("missing live receipt")
-        };
-        assert_eq!(receipt.status, outcome);
-        assert!(receipt.queued_for.is_some());
-        assert_eq!(
-            serde_json::to_vec(&receipt.identity)?,
-            serde_json::to_vec(&identity)?
+    let config_hash: [u8; 32] = Sha256::digest(&original).into();
+    let (observed, old) = if let Some(prior) = prior {
+        ensure!(
+            prior.config == config_hash,
+            "service configuration changed across restart"
         );
-        if outcome == Status::Succeeded {
-            let bytes = get(&mut broker, &session, job, "module.wasm")?;
-            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), module_pin);
+        (prior, None)
+    } else {
+        ensure!(
+            fs::read_dir(policy.retained_root()?)?.next().is_none(),
+            "proof needs a fresh retained store"
+        );
+        let manager = Supervisor::connect(
+            manager::Trust::CooperativeUserManager,
+            tool("WATT_SYSTEMCTL")?,
+            tool("WATT_SYSTEMD_RUN")?,
+            Duration::from_secs(6),
+        )?;
+        project
+            .attach_durable_queue(&policy, Journal::initialize(&journal_root, binding, limit)?)?;
+        let mut broker = Broker::new(1, 2)?;
+        let session = session(&mut broker, &config, project)?;
+        let mut jobs = Vec::new();
+        for (input, outcome) in [
+            (&accept, Status::Cancelled),
+            (&accept, Status::Succeeded),
+            (&reject, Status::Failed),
+        ] {
+            let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+            verify()?;
+            let entry = &input.entry;
+            let identity = broker.submit_checked(
+                &session,
+                Recipe::Build,
+                Path::new(entry),
+                &policy,
+                None,
+                |id| {
+                    ensure!(
+                        id.snapshot == input.digest && id.entry == input.entry,
+                        "wrong submitted snapshot"
+                    );
+                    verify()
+                },
+            )?;
+            let job = &identity.job;
+            if outcome == Status::Cancelled {
+                assert!(matches!(
+                    broker.dispatch(&session, Request::Cancel { job: job.clone() })?,
+                    Response::Cancel {
+                        status: Status::Cancelled,
+                        ..
+                    }
+                ));
+            } else {
+                let mut authorize = |observed: &crate::build_jobs::Identity| -> Result<()> {
+                    ensure!(
+                        serde_json::to_vec(observed)? == serde_json::to_vec(&identity)?,
+                        "submitted job changed"
+                    );
+                    ensure!(
+                        snapshot::capture(
+                            &config.source,
+                            Path::new(entry),
+                            config.limits.files,
+                            config.limits.input_bytes
+                        )? == *input,
+                        "operator snapshot changed"
+                    );
+                    verify()
+                };
+                let mut run = SupervisedBuild {
+                    policy: &policy,
+                    supervisor: &manager,
+                    worker: &worker,
+                    gate: &gate,
+                    limits: manager::Limits {
+                        cpu_percent: 50,
+                        memory_bytes: worker_policy.memory_bytes,
+                        tasks: host.tasks,
+                        runtime: Duration::from_secs(60),
+                        stop: Duration::from_millis(1500),
+                    },
+                    cancelled: &cancelled,
+                    check_grant_and_quota: &mut authorize,
+                };
+                ensure!(
+                    broker.run_supervised_build(
+                        &session,
+                        job,
+                        &host.available(&budget, &config.scratch)?,
+                        &mut run
+                    )?,
+                    "worker unavailable under the actual host reservation"
+                );
+            }
+            let (receipt, live) = read_all(&mut broker, &session, job)?;
+            assert_eq!(receipt.status, outcome);
+            assert!(receipt.queued_for.is_some());
             assert_eq!(
-                get(&mut broker, &session, job, "stderr")?,
-                b"build cache: bypass (disabled)\n"
+                serde_json::to_vec(&receipt.identity)?,
+                serde_json::to_vec(&identity)?
             );
-        } else {
-            assert!(get(&mut broker, &session, job, "module.wasm").is_err());
-            if outcome == Status::Failed {
-                assert!(!get(&mut broker, &session, job, "stderr")?.is_empty());
+            if outcome == Status::Succeeded {
+                assert_eq!(live.products.len(), 2);
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(&live.products["module.wasm"])),
+                    module_pin
+                );
+                assert_eq!(live.products["stderr"], b"build cache: bypass (disabled)\n");
+            } else if outcome == Status::Failed {
+                assert_eq!(live.products.len(), 1);
+                assert!(!live.products["stderr"].is_empty());
             } else {
                 assert!(receipt.elapsed.is_zero());
-                assert!(get(&mut broker, &session, job, "stderr").is_err());
+                assert!(live.products.is_empty());
             }
+            assert_eq!(
+                receipt.exit_code,
+                match outcome {
+                    Status::Cancelled => None,
+                    Status::Succeeded => Some(0),
+                    Status::Failed => Some(2),
+                    _ => unreachable!(),
+                }
+            );
+            ensure!(
+                !config.scratch.join(job).try_exists()?
+                    && !config.profiles.join(job).try_exists()?,
+                "scratch or empty profile directory survived confirmed release"
+            );
+            jobs.push(live);
         }
-        assert!(get(&mut broker, &session, job, "stdout").is_err());
-        assert_eq!(
-            receipt.exit_code,
-            match outcome {
-                Status::Cancelled => None,
-                Status::Succeeded => Some(0),
-                Status::Failed => Some(2),
-                _ => unreachable!(),
-            }
-        );
-        ensure!(
-            !config.scratch.join(job).try_exists()? && !config.profiles.join(job).try_exists()?,
-            "scratch or empty profile directory survived confirmed release"
-        );
-        identities.push(receipt);
-    }
-    drop(broker);
+        drop(broker);
+        (
+            Evidence {
+                producer: std::process::id(),
+                config: config_hash,
+                jobs,
+            },
+            Some(session),
+        )
+    };
     check_empty(&scratch, &config.scratch)?;
     check_empty(&profiles, &config.profiles)?;
     verify()?;
@@ -322,9 +474,52 @@ pub fn run() -> Result<()> {
             serde_json::json!({"event":"retired", "leaf":leaf, "child":child_pid, "status":status})
         );
     }
-    let mut restarted = make()?;
-    restarted.attach_durable_queue(&policy, journal)?;
-    restarted.restore_durable_history(&policy)?;
+    ensure!(
+        records
+            .iter()
+            .map(|r| &r.job)
+            .eq(observed.jobs.iter().map(|r| &r.job)),
+        "wrong durable job inventory"
+    );
+    let restore = || -> Result<Project> {
+        let mut next = make()?;
+        next.attach_durable_queue(&policy, Journal::open(&journal_root, binding, limit)?)?;
+        next.restore_durable_history(&policy)?;
+        Ok(next)
+    };
+    if old.is_none() {
+        // Replace a single sealed generation with equal bytes under a new
+        // directory inode in our private store. Retain the original intact.
+        use std::os::unix::fs::DirBuilderExt;
+        let store = policy.retained_root()?;
+        let root = store.join(format!("receipt-{}", records[1].job));
+        let saved = store.join("original");
+        let copy = store.join("denied-copy");
+        ensure!(
+            !copy.try_exists()? && !saved.try_exists()?,
+            "unexpected proof path"
+        );
+        drop(journal);
+        fs::rename(&root, &saved)?;
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        for name in ["module.wasm", "stderr"] {
+            fs::copy(saved.join(name), root.join(name))?;
+            assert_eq!(fs::read(root.join(name))?, observed.jobs[1].products[name]);
+        }
+        let rejected = restore().err();
+        fs::rename(&root, &copy)?;
+        fs::rename(saved, &root)?;
+        File::open(store)?.sync_all()?;
+        ensure!(
+            rejected.is_some_and(|e| e
+                .to_string()
+                .contains("retained product directory replaced")),
+            "wrong retained generation did not trigger an identity refusal"
+        );
+    } else {
+        drop(journal);
+    }
+    let restarted = restore()?;
     let mut fresh = Broker::new(1, 1)?;
     fresh.register(restarted)?;
     let reader = fresh.authorize(
@@ -336,33 +531,15 @@ pub fn run() -> Result<()> {
             cancel: false,
         },
     )?;
-    for prior in identities {
-        let job = &prior.identity.job;
-        let result = || Request::Result { job: job.clone() };
-        assert!(fresh.dispatch(&session, result()).is_err());
-        let Response::Result { receipt } = fresh.dispatch(&reader, result())? else {
-            anyhow::bail!("missing restored receipt")
-        };
-        assert_eq!(serde_json::to_vec(&receipt)?, serde_json::to_vec(&prior)?);
-        let Response::List { artifacts, .. } =
-            fresh.dispatch(&reader, Request::List { job: job.clone() })?
-        else {
-            anyhow::bail!("missing restored manifest")
-        };
-        let success = prior.status == Status::Succeeded;
-        assert_eq!(artifacts.iter().any(|a| a.name == "module.wasm"), success);
-        let module = get(&mut fresh, &reader, job, "module.wasm");
-        if success {
-            assert_eq!(format!("{:x}", Sha256::digest(module?)), module_pin);
-        } else {
-            assert!(module.is_err());
+    for live in &observed.jobs {
+        let job = &live.job;
+        if let Some(session) = &old {
+            assert!(fresh
+                .dispatch(session, Request::Result { job: job.clone() })
+                .is_err());
         }
-        assert_eq!(artifacts.is_empty(), prior.status == Status::Cancelled);
-        for artifact in artifacts {
-            let bytes = get(&mut fresh, &reader, job, artifact.name)?;
-            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), artifact.sha256);
-            assert_eq!(bytes.len() as u64, artifact.length);
-        }
+        let (receipt, found) = read_all(&mut fresh, &reader, job)?;
+        assert_eq!(&found, live);
         assert!(fresh
             .dispatch(
                 &reader,
@@ -377,5 +554,16 @@ pub fn run() -> Result<()> {
     }
     verify()?;
     assert!(!config.output.join("stale.wasm").try_exists()?);
+    drop(fresh);
+    check_empty(&scratch, &config.scratch)?;
+    check_empty(&profiles, &config.profiles)?;
+    if old.is_some() {
+        std::println!("\n{WITNESS}{}", serde_json::to_string(&observed)?);
+    } else {
+        std::println!(
+            "{}",
+            serde_json::json!({"event":"restored", "producer":observed.producer, "reader":std::process::id()})
+        );
+    }
     Ok(())
 }

@@ -1,7 +1,8 @@
 # Supervised build and broker restart proof
 
 The [operator test](broker-proof.rs) sits outside ordinary Cargo discovery.
-It has an ignored entry point and a required explicit opt-in. The
+Both the entry point and its child test are ignored by default. Running
+the proof requires explicit opt-in. The
 [fixture](broker_fixture.rs) uses the real local broker, shared ledger,
 private journal, cooperative gate and sealed products. This proof targets a
 cooperative build host with an enforced **dedicated service volume**. It
@@ -34,8 +35,9 @@ settings and retain the original configuration for the whole run.
   for the sealed CLI, source, ledger, journal and retained products as well
   as the active worker. Keep the scratch and profile roots empty.
 - Set `WATT_BROKER_JOURNAL` and `WATT_BROKER_PRODUCTS` to separate fresh
-  mode-0700 directories on the same approved mount. Use fresh private output storage. Keep the journal,
-  ledger, tools, source, output and worker paths disjoint.
+  mode-0700 directories on the same approved mount. Use fresh private
+  output storage. Keep the journal, retained store, ledger, tools, source,
+  output and worker paths disjoint.
 - Set `WATT_SYSTEMCTL`, `WATT_SYSTEMD_RUN`, `WATT_BUILD_CLI` and `WATT_GATE`
   to the canonical approved executables, each with a matching variable
   ending in `_SHA256`. The CLI is the ordinary uninstrumented executable.
@@ -71,13 +73,24 @@ WATT_BROKER_PROOF=1 "$BROKER_PROOF" --ignored --exact \
   supervised_build_restart_on_verified_volume --nocapture --test-threads=1
 ```
 
-Require one executed test, zero failures and exit zero. The test checks a
-queued cancellation, a successful source build and a rejected build with
-exit 2 and no module. It checks the original terminal identities, removed
-scratch and empty profile directories, exact generation retirement receipts
-and rejected access with the previous session. It drops the original broker,
-reopens the journal and compares every restored receipt and artifact byte
-under a fresh read grant. The reader cannot install a result. Retain the
-private evidence, all pins and exact test output for independent review.
+The parent starts only `supervised_build_producer_on_verified_volume` in
+a child process using the same executable and service. Reserve capacity
+for both processes. Require one executed test and exit zero in **each**
+process. Keep the product bytes and logs private.
+
+The producer cancels a queued job, builds the accepted source and checks
+that the rejected source exits 2 with diagnostics and no module. It saves
+the live receipt, exact List and every Get byte, including stderr. Each
+17-byte chunk must have the right job, offset, artifact and remaining
+length. The producer checks generation retirement, empty scratch and
+profiles, reopens the journal under a fresh grant and rejects its old
+session. It sends this evidence to its parent over a private pipe.
+
+The parent verifies the producer PID and successful exit before opening
+the service roots. It rejects a copy with identical bytes under a different
+product directory inode, restores the original directory and reopens the
+journal and ledger. A fresh reader must recover exactly the live receipts,
+manifests and full bytes, including diagnostics. Installation must fail.
+Retain all pins and test output for independent review.
 An interrupted proof or an unmet prerequisite cannot count as success.
 Never reset an unsettled ledger or reuse the test's private directories.

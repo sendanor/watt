@@ -7,3 +7,9 @@ include!("../../../src/main.rs");
 fn supervised_build_restart_on_verified_volume() -> anyhow::Result<()> {
     build_jobs::server::broker_fixture::run()
 }
+
+#[test]
+#[ignore = "only the authorized broker restart test may invoke the live producer"]
+fn supervised_build_producer_on_verified_volume() -> anyhow::Result<()> {
+    build_jobs::server::broker_fixture::produce()
+}
