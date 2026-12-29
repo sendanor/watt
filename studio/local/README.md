@@ -139,6 +139,22 @@ bearer grants expire after 24 hours and remain independent of browser
 sessions. The local server has no OAuth discovery or callbacks for cloud
 clients. Do not forward the local port to the Internet.
 
+### Local program memory
+
+The local server reads `WATT_STUDIO_PROGRAM_MEMORY_BYTES` once at startup.
+Omit it to keep the 8 MiB Wasmi allowance. A positive decimal byte count
+up to 4,294,967,295 applies to each fresh program store for both the UI
+and MCP. For example, to allow one 64 KiB page, run
+
+```sh
+WATT_STUDIO_PROGRAM_MEMORY_BYTES=65536 node studio/local/server.mjs serve "$HOME/.watt-studio-local" target/studio-local 8787
+```
+
+An invalid value or an incompatible staged runtime stops startup before
+the server opens the database or listens. Restart to change the allowance.
+Requests cannot raise it. The [separate tool limits](../README.md#program-memory-grant)
+stay in effect. The optional native adapter accepts only memoryless programs.
+
 ### Opt in to supervised local runs
 
 The default server uses Wasmi 0.46.0. An operator can select the native
