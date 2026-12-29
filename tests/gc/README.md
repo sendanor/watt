@@ -61,3 +61,80 @@ Both exact names must be present in the test inventory. The original V8
 reference remains a separate required check when its input changes. Full GC
 acceptance still depends on WATT-061 type mapping and the normal integrated
 compiler/host/WATTLE/Studio and coverage gates.
+
+## Guest type-section layout prerequisite
+
+The guest compiler keeps emitted type member indices separate from the
+section's recursion-group count, including singleton function types, test
+suites, reset and type-only rollback. `guest-type-layout-probe.watt.txt`
+contains private test exports to append to an isolated compiler source copy.
+The probe emits a valid raw module with three group entries and four members,
+including a mutually recursive struct/array group and a following function.
+The private aggregate emitter validates complete member and field records
+before publication, including kind, count, internal relative references,
+mutability, storage tags, memory ranges and non-aliasing with output. It
+emits nullable/non-null references using the reserved raw member base.
+Invalid group sizes, arena-exceeding reservations or implicit multi-member groups trap. No probe export or
+GC source syntax is enabled in the shipping compiler; canonical recursive
+identity, source binding and instruction validation remain separate gates.
+
+The private parser probe recognizes a restricted explicit source recursion
+group of named struct/array members, one unnamed storage type per field,
+packed/scalar fields and nullable/non-null references to named members of
+the same group. It first reserves the complete source namespace, rejects
+duplicates/unknown names and invalid shapes, and normalizes into the
+validated emitter records in a caller-owned arena. External/numeric
+references, named fields, subtypes and function members are deliberately
+not accepted by this private slice. The ordinary compiler still rejects
+GC source.
+
+The private canonical aggregate interner owns immutable ordered records
+separately from existing canonical function IDs and each output's raw
+member indices. It compares all normalized kinds, field counts, storage
+tags, internal relative references and mutability, not source names or
+a digest alone. Its records survive compiler output reset and type-only
+member-index rollback. External canonical references, subtypes and
+function members remain outside this private aggregate slice.
+
+The private aggregate instruction fixture accepts a single recursion group
+and a single exported `main` with i32 result. It checks folded standard
+struct construction/access/mutation, array fixed construction/access/
+mutation/length, scalar constants, same-group refs and one nullable local;
+packed reads require the signed/unsigned opcode. It validates arity, kind,
+field bounds, mutability, exact group-member operand types and result before
+emitting a complete import-free module. Dynamic null/bounds traps are
+retained for the engine. No public source command calls this restricted
+fixture, and general expression/typed-reference integration is still open.
+
+The private multi-function probe validates all signatures and bodies before emission. It supports named direct calls, forward references, group-local nullable/non-null aggregate arguments and single results, i32/i64 values, defaultable numeric-index locals, and one main export. Imports and the public GC route remain denied.
+
+
+## Private guest command dispatch
+
+Run the [guest dispatch check](guest-dispatch.mjs) in an isolated checkout
+with the reviewed native seed CLI and Node.js 24.
+
+```sh
+WATT="$PWD/target/debug/watt" node tests/gc/guest-dispatch.mjs
+```
+
+The check assembles the checked-in compiler and a disposable copy with
+the immutable private GC constant enabled. The ordinary compiler has no
+CLI, source directive or exported switch for this capability. Both copies
+must self-host with identical C2 and C3 bytes within each profile. The
+test executes each C1 and C3 through WASI, checks matching ordinary scalar
+and typed function outputs and runs the aggregate result independently in V8.
+
+Only the private copy accepts an import-free entry starting with a single
+`rec` group under `build`. The usual workspace, scanner, full-input,
+assembly and publication checks apply. The private dispatcher owns two
+additional pages until assembly. One holds aggregate descriptors, names
+and fields. The other holds up to 431 function records of 152 bytes each.
+Canonical aggregate identity uses independent storage. The functions may
+only use the operations and signatures of the multi-function probe above.
+
+The guest refuses dependencies containing the group, external imports,
+annotations, coverage policy, effect contracts, test extraction and other
+command modes for this entry. No GC metadata or effect promise is synthesized.
+Failures must leave the previous output intact. This check grants no
+runtime access in WATTLE, Studio or the ordinary native runner.
