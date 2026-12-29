@@ -514,7 +514,9 @@ def main(work, receipt, args):
     # Recheck the live host and the inherited lease after the ordinary gate;
     # no feature compilation begins on stale admission evidence.
     preflight(work, receipt)
+    print("Coverage phase: jit-compile", time.monotonic_ns(), file=sys.stderr)
     paths = build(stage, work, args)
+    print("Coverage phase: jit-exercise", time.monotonic_ns(), file=sys.stderr)
     unit, cli = stage / "unit", stage / "cli"
     objects = {name: digest(stage / name) for name in paths}
     require(len(set(objects.values())) == 3 and set(objects.values()).isdisjoint(before.values()),

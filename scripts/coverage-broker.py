@@ -216,7 +216,9 @@ def run(work, receipt):
                       WATT_BROKER_PROOF="1", WATT_BROKER_STORAGE=plan["storage"],
                       WATT_BROKER_FREE_FLOOR_BYTES=str(plan["free_floor_bytes"]))
     root = work / "broker"
+    SHARDS["phase"]("broker-launch")
     PROOF["launch"](root, coverage=True)
+    SHARDS["phase"]("broker-verify")
     require(digest(binary) == unit["binary_sha256"], "broker test object changed")
     PROOF["save"](root / "approved.json", raw)
     records = verify(root, unit, plan["tree"])
@@ -239,8 +241,10 @@ def run(work, receipt):
     require(set(ordinary) == set(work.glob("*.profraw")) and len(ordinary) == len(set(ordinary)),
             "changed sharded inventory before broker merge")
     selected = [kept / "raw" / record["id"] for record in records.values()]
+    SHARDS["phase"]("ordinary-merge")
     subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *ordinary, *selected,
                     "-o", work / "merged"], check=True, pass_fds=(9,))
+    SHARDS["phase"]("ordinary-merged")
     require(profiles(kept, unit["discovery"], producer_records(kept, unit, str(binary))) == records,
             "changed broker profiles during merge")
 

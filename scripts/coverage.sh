@@ -19,6 +19,13 @@ command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
     echo 'Install llvm-tools-preview or matching LLVM tools on PATH.' >&2
     exit 1
 }
+# Use the shard dispatch clock. Diagnostics never enter Cargo JSON,
+# a producer's stdout or the classifier's checked result.
+coverage_phase() {
+    [ -n "${WATT_COVERAGE_SHARDS:-}" ] || return 0
+    python3 -IBS -c 'import sys,time; print("Coverage phase:", sys.argv[1], time.monotonic_ns(), file=sys.stderr)' "$1"
+}
+coverage_phase setup
 # Resume/finalize only an existing exact same-run seal; never start the
 # ordinary suite again for a pending case or delta review.
 coverage_resume() {
@@ -180,6 +187,7 @@ coverage_tests() {
     esac
 }
 
+coverage_phase ordinary-cargo
 if ! WATT_COVERAGE_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/coverage.sh" \
     WATT_TEST_SCRATCH="$work" LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \
     coverage_tests "$@" > "$work/tests.log" 2>&1
@@ -187,6 +195,7 @@ then
     cat "$work/tests.log" >&2
     exit 1
 fi
+coverage_phase ordinary-verify
 grep '^test result:' "$work/tests.log"
 for source in bootstrap/*.watt; do
     grep -F "${source##*/}: " "$work/tests.log"
@@ -220,6 +229,7 @@ fi
 rust_coverage() {
     llvm-cov "$@" "$CARGO_TARGET_DIR/debug/watt" -object "$unit" -instr-profile="$work/merged" src
 }
+coverage_phase ordinary-report
 rust_coverage report
 rust_coverage export -format=lcov > "$out/rust.lcov"
 rust_coverage show -show-instantiations=false > "$out/rust.txt"
@@ -231,6 +241,7 @@ if ! coverage_evidence_objects "$CARGO_TARGET_DIR/debug/watt" "$unit" \
     [ -z "${WATT_COVERAGE_SHARDS:-}" ] && [ "$jit_gate" = 0 ] || exit 2
 fi
 # Restore the normal binary so subsequent commands do not write raw profiles.
+coverage_phase ordinary-restore
 cargo build --locked "$@"
 
 find src -type f -name '*.rs' -print | LC_ALL=C sort > "$work/expected"
@@ -262,6 +273,7 @@ awk -F: '
 if [ "$jit_gate" = 1 ]; then
     printf '%s\n' "$gate" > "$coverage_evidence/ordinary.status"
     if [ "$gate" = 0 ]; then
+        coverage_phase jit-setup
         if python3 -IB scripts/coverage-jit.py "$work" "$coverage_evidence"; then
             # The supplement must prove exactly the one absent source and
             # record its independently verified object/profile manifest.
@@ -296,6 +308,7 @@ fi
 if [ "$four_gate" = 1 ]; then
     [ "$gate" = 0 ] || { echo "Ordinary/JIT coverage failed; evidence retained: $coverage_evidence" >&2; exit "$gate"; }
     export WATT_TEST_SCRATCH="$work"
+    coverage_phase seal-base
     python3 -IB scripts/coverage-joint.py seal "$work" "$coverage_evidence" \
         --inventory-sha "$WATT_COVERAGE_INVENTORY_SHA256" --shards "$WATT_COVERAGE_SHARDS"
     # Mandatory extra scope discovery. It does not execute any test case,

@@ -324,7 +324,9 @@ def prepare_scope(work, mode, root, base, warm=None):
                REGIONS.FEATURES[mode][0], "--bin", "watt", "--test", suite,
                "--message-format=json"]
     with (stage / "cargo.jsonl").open("xb") as log, (stage / "cargo.stderr").open("xb") as stderr:
+        SHARDS["phase"](mode + "-compile")
         subprocess.run(command, env=env, stdout=log, stderr=stderr, check=True, pass_fds=(LOCK,))
+        SHARDS["phase"](mode + "-discovery")
     events = [json.loads(line) for line in (stage / "cargo.jsonl").read_text().splitlines()]
     objects = cargo_artifacts(events, mode, target, root)
     object_hashes = {role: digest(path) for role, path in objects.items()}
@@ -423,7 +425,9 @@ def run_scope(work, receipt, mode, plan, root, base):
         directory = stage / ("run-" + kind)
         names = plan[kind]["run"]
         args = harness_command(objects, kind, names)
+        SHARDS["phase"](mode + "-" + kind)
         output = traced(args, env, directory, 600 * len(names))
+        SHARDS["phase"](mode + "-" + kind + "-verify")
         require(SHARDS["group_pass"](output, names, len(plan[kind]["all"]) - len(names)),
                 "actual exact test result differs from reviewed case plan")
         processes = trace_processes(directory, objects)
@@ -605,6 +609,7 @@ def main():
         else:
             base["modes"][mode] = run_scope(work, receipt, mode, plans[mode], root, base)
     REGIONS.identity(root, base)
+    SHARDS["phase"]("classify")
     return classify(receipt, base, args.reviewed_delta_sha256)
 
 
