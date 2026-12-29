@@ -2,9 +2,9 @@
 
 [WATT-070](../PLAN.md) · Source snapshot `390fb86` · WATT bootstrap guests, including the WATTLE shell
 
-A larger host memory grant alone cannot fit a larger source in the compiler. The compiler reserves adjacent regions at fixed addresses. Only its case table and report can allocate more pages. Among the other six guests, only the source tool grows memory, and only for an explanation request. A program compiled by these tools has its own memory declaration and its own host checks.
+A larger host memory grant alone cannot fit a larger source in the compiler. The compiler reserves adjacent regions at fixed addresses. At `390fb86`, only its case table and report could allocate more pages. See the [later measurements](#compiler-additions-after-the-original-inventory) for branch hints and exception tags. Among the other six guests, only the source tool grows memory, and only for an explanation request. A program compiled by these tools has its own memory declaration and its own host checks.
 
-This is a source and Git history review. The test links identify assertions in the repository. No new builds, test results or performance measurements are claimed here. The [bootstrap profile](../bootstrap/README.md), [type rules](../bootstrap/types.md) and [host settings](../bootstrap/mvp2.md) describe separate contracts. This review covers the guest side. The native CLI and WATT Studio deployment grants require their own evidence.
+This is a source and Git history review. The test links identify assertions in the repository. The original inventory is static. The dated supplement records separate checks. The [bootstrap profile](../bootstrap/README.md), [type rules](../bootstrap/types.md) and [host settings](../bootstrap/mvp2.md) describe separate contracts. This review covers the guest side. The native CLI and WATT Studio deployment grants require their own evidence.
 
 ## How to read the ledger
 
@@ -142,3 +142,44 @@ Use [square](../examples/measure/square.watt) and [profile](../examples/measure/
 2. First separate live storage from reused scratch. Use checked size and alignment arithmetic before converting a count or byte offset to i32. A full memory32 has 65,536 pages and its exclusive end is 4,294,967,296 bytes. Shifting that page count left by 16 in i32 would wrap to zero. Account for lookahead, sentinels, framing and concurrent live regions. Bound all probes even if previously guaranteed spare slots disappear.
 3. Prefer streaming for independent chunks. For retained data, reserve only actual demand, use relocatable offsets or distinct page ranges, and detect failed growth before changing live state. Refresh host views after growth. Preserve aliases, source locations, case identities, field authority and digest positions. Review packed addresses, hash slack, event IDs and both sides of each serialized format before changing widths or counts.
 4. Test the smallest usable allocation, one page less, exhaustion during expansion and recovery under the original grant. Require deterministic C2/C3 equality and the independent WASI rebuild, unchanged accepted outputs, located diagnostics on rejection and transaction rollback. Record narrower host outcomes separately. No grant, guest ABI or runtime behavior changes in this audit.
+
+## Compiler additions after the original inventory
+
+This supplement reviews two changes at `73ff24d`. The inventory above describes `390fb86`. As of `73ff24d`, the guest compiler has a third page allocation path in addition to the case table and report. Both boundaries below belong to the compiler instance. Neither determines the memory available to a program it produces.
+
+### Declared types and exception tags
+
+In `eed98ba`, [tag payloads](../bootstrap/compiler.watt#L4391) began sharing the [signature arena](../bootstrap/compiler.watt#L5591) with declared function types. Each live declaration consumes 128 bytes at `[7,800,000, 8,324,288)`, even when multiple payloads are equal. Only type declarations advance the visible type index. A [type-only dependency](../bootstrap/compiler.watt#L5652) restores the arena cursor on return. The [limit check](../bootstrap/compiler.watt#L122) rejects reservation 4,097 before advancing that cursor. It reports `compiler: capacity exceeded` and exits with status 2.
+
+Tag indices have their own 4,096 eight-byte slots at `[7,620,000, 7,652,768)`. The preceding section 13 storage begins at 7,602,176. The guest emits at most four bytes per defined tag there, including its type index. At 4,096 definitions that leaves at least 1,440 bytes before the first slot. The generic 256 KiB section guard alone would allow an overlap.
+
+### Branch hint records
+
+In `63e383d`, [branch hint storage](../bootstrap/compiler.watt#L6540) began at the end of the compiler's current memory. Each recorded function row takes two four-byte words for index and count, even for an explicit empty row. Each [recorded site](../bootstrap/compiler.watt#L6593) adds one four-byte word containing the emitted opcode offset shifted left by one bit and the hint value in the low bit. Type-only bodies add no runtime records. This layout is separate from the variable-length [encoded metadata](../bootstrap/compiler.watt#L6610).
+
+The guest requests one 65,536-byte page before the first word and before each word that crosses into a new page. A failed request exits with the same capacity error before storing that word. The [case table](../bootstrap/compiler.watt#L4908) and [report](../bootstrap/compiler.watt#L5372) use the later memory size. For one recorded row the first page holds exactly 16,382 sites.
+
+### Reproduce the two boundaries
+
+Use Node.js 24 and trusted, **uninstrumented** C1 and C3 binaries built from the same source. The [standalone probe](../scripts/check-guest-arenas.mjs) starts a fresh WASI instance per request. The second command requires V8's test process page ceiling. It changes no compiler bytes or deployment settings.
+
+```sh
+node --no-experimental-wasm-legacy-eh scripts/check-guest-arenas.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+node --no-experimental-wasm-legacy-eh --wasm-max-mem-pages=211 scripts/check-guest-arenas.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
+| Input in request order | Expected compiler behavior |
+| --- | --- |
+| One declared type with 4,094, 4,095 and 4,096 empty tags, then just 4,096 tags | Accept, accept, reject, accept. Removing the single type frees the last signature slot. All four stay at 210 pages. |
+| One raw hint row with 16,381, 16,382 and 16,383 sites | Accept all three. The records occupy 65,532, 65,536 and 65,540 bytes. The compiler finishes at 211, 211 and 212 pages. |
+| With a 211-page process ceiling, one row with 16,382, 16,383 and 1 site | Accept, reject the second page request, accept. All three finish at 211 pages. |
+
+The hint source repeats `i32.const 0 if end` in a single function with no locals. Each repetition emits five bytes, so the first `if` is at body offset 3 and successive sites are five bytes apart. A raw custom section keeps the source and token arenas below their limits. The probe checks the emitted body and every hint byte. It compares the two generations' outputs, checks the previous valid output after either rejection and uses the same output path for the next build. Recovery is a new compiler instance in the same private directory. On 29 December 2026 both runs matched these predictions with Node.js 24.24.0. All seven ordinary pairs and all three restricted pairs matched between C1 and C3. Rejection left the previous output intact and the next fresh instance succeeded. The valid hint cases used 211, 211 and 212 pages respectively. The 211-page process rejected the last case and accepted a single site on recovery.
+
+| Input | SHA-256 |
+| --- | --- |
+| Compiler source | `5a3164804db9b7e1b686144a850ab4656b9ebdc55c5a9635fd126f14d83266fc` |
+| C1 | `58a12773d2a2cbf08a9ac2be29740e53edcc0226874f63a107f40ff56e831b86` |
+| C3 | `fb3dbcd030653f37f224cda0055c5c9eef2cc1ee3ac4aad1080efeb2fff0d009` |
+
+Initial and final page counts do not measure host allocations, copying or resident memory.
