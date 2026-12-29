@@ -21,12 +21,21 @@ def record(path):
 
 class Admission(unittest.TestCase):
     def test_inventory(self):
-        stock = [shared] + [f"src/{i}.rs" for i in range(68)]
-        all_files = stock + [guard]
+        all_files = sorted(str(path) for path in Path("src").rglob("*.rs") if path.is_file())
+        stock = [path for path in all_files if path != guard]
+        self.assertEqual(len(gate["JOB_SOURCES"]), 16)
         gate["inventory"](all_files, stock)
         for invalid in (stock[:-1], all_files, stock[:-1] + [shared], stock[:-1] + [guard]):
             with self.assertRaises(ValueError):
                 gate["inventory"](all_files, invalid)
+        with self.assertRaises(ValueError):
+            gate["inventory"](stock, stock)
+        # Replacing a source in both the checkout and the measured paths
+        # must fail even though the counts and ordinary/guard split agree.
+        for path in all_files:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                changed = ["src/unexpected.rs" if p == path else p for p in all_files]
+                gate["inventory"](changed, [p for p in changed if p != guard])
 
     def test_both_files_need_full_counts(self):
         paths = {guard: True, shared: True}
