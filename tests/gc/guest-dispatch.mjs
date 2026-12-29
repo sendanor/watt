@@ -10,19 +10,23 @@ import { defaultHostEnv } from "../../scripts/default-host-env.mjs"
 import { guestSources } from "./guest-source.mjs"
 
 const cli = process.env.WATT
-assert.ok(cli && isAbsolute(cli), "set WATT to the absolute path of the reviewed seed CLI")
 const args = process.argv.slice(2)
 const operator = args[1]
-const keep = args[3]
+const keep = args[2] === "--keep-guest-pair" ? args[3] : undefined
+const saved = args[2] === "--guest-pair" ? args[3] : undefined
+const rejectionsOnly = args[4] === "--compare-rejections"
 if (args.length) {
-  assert.ok(args.length === 2 || args.length === 4)
+  assert.ok(args.length === 2 || args.length === 4 || (args.length === 5 && saved && rejectionsOnly))
   assert.equal(args[0], "--compare-operator")
   assert.ok(isAbsolute(operator), "use an absolute path to watt-native-profile")
-  if (args.length === 4) {
-    assert.equal(args[2], "--keep-guest-pair")
-    assert.ok(isAbsolute(keep), "use a new absolute directory for private compiler artifacts")
+  if (args.length >= 4) {
+    assert.ok(keep || saved, "expected --keep-guest-pair or --guest-pair")
+    assert.ok(isAbsolute(args[3]), "use an absolute directory for private compiler artifacts")
   }
 }
+if (!saved) assert.ok(cli && isAbsolute(cli), "set WATT to the absolute path of the reviewed seed CLI")
+const c1Digest = "d1a9a823d9d7e13e463cc74bab853dd76570489426c673c570e3268a7dc68a73"
+const c3Digest = "abd455a118582d34ab3971dc2a3c50d12f9a471392aa6e5477005a448951666a"
 const { source, privateSource, instrumented } = guestSources()
 const root = mkdtempSync(join(tmpdir(), "watt-gc-dispatch-"))
 const read = name => readFileSync(join(root, name))
@@ -30,7 +34,7 @@ const write = (name, data) => writeFileSync(join(root, name), data)
 const digest = data => createHash("sha256").update(data).digest("hex")
 const prior = Buffer.from("keep the last good output")
 
-function compile(compiler, input, status = 0, mode = "build") {
+function compile(compiler, input, status = 0, mode = "build", rejectionByte) {
   write("entry.watt", input)
   write("out.wasm", prior)
   const fd = openSync(join(root, "stderr"), "w")
@@ -45,7 +49,11 @@ function compile(compiler, input, status = 0, mode = "build") {
     const bytes = read("out.wasm")
     if (status) {
       assert.deepEqual(bytes, prior)
-      assert.match(error, /near byte [0-9]+|compiler: capacity exceeded/)
+      if (rejectionByte !== undefined) {
+        assert.equal(error, "entry.watt: compiler: invalid or unsupported source near byte " + rejectionByte + "\n")
+      } else {
+        assert.match(error, /near byte [0-9]+|compiler: capacity exceeded/)
+      }
     } else {
       assert.equal(error, "")
       assert.ok(WebAssembly.validate(bytes))
@@ -63,10 +71,10 @@ function generations(label, program) {
   assert.equal(build.status, 0, build.stderr.toString())
   const bytes = read(label + ".wasm")
   // Only the explicit comparison reuses the 443923d private compiler proof.
-  if (operator) assert.equal(digest(bytes), "d1a9a823d9d7e13e463cc74bab853dd76570489426c673c570e3268a7dc68a73")
+  if (operator) assert.equal(digest(bytes), c1Digest)
   const c1 = new WebAssembly.Module(bytes)
   const c2 = compile(c1, program)
-  if (operator) assert.equal(digest(c2), "abd455a118582d34ab3971dc2a3c50d12f9a471392aa6e5477005a448951666a")
+  if (operator) assert.equal(digest(c2), c3Digest)
   const c3 = compile(new WebAssembly.Module(c2), program)
   assert.deepEqual(c2, c3)
   console.log(label, "C1", digest(bytes), "C2=C3", digest(c3))
@@ -78,6 +86,16 @@ function generations(label, program) {
     }
   }
   return [c1, new WebAssembly.Module(c3)]
+}
+
+// Pin both files before instantiating either. The saved route never rebuilds.
+function savedCompilers() {
+  const c1 = readFileSync(join(saved, "c1.wasm"))
+  const c3 = readFileSync(join(saved, "c3.wasm"))
+  assert.equal(digest(c1), c1Digest)
+  assert.equal(digest(c3), c3Digest)
+  console.log("saved private C1", c1Digest, "C3", c3Digest)
+  return [new WebAssembly.Module(c1), new WebAssembly.Module(c3)]
 }
 
 // Compile the probe separately. Neither command compiler exposes these exports.
@@ -139,7 +157,14 @@ function compareOperator(compilers) {
     ["null-trap", nullTrap, "trap", /null reference/i],
     ["i31-cast", fixture("i31-cast"), "native-only"],
   ]
-  for (const [name, text, expected, reason] of cases) {
+  // These are the opening parentheses of array.set, ref.null and i31.get_s
+  // in the exact shared sources. A capacity failure is not a type rejection.
+  const sites = new Map([["immutable", 270], ["nullable", 176], ["i31-cast", 154]])
+  const selected = rejectionsOnly ? cases.filter(([name]) => sites.has(name)) : cases
+  assert.deepEqual(selected.map(([name]) => name), rejectionsOnly
+    ? ["immutable", "nullable", "i31-cast"]
+    : ["cells", "packed", "mutable", "immutable", "nullable", "null-trap", "i31-cast"])
+  for (const [name, text, expected, reason] of selected) {
     const file = name + ".watt"
     write(file, text)
     const result = spawnSync(operator, ["run", file, "--wasm-profile", "gc"], {
@@ -157,7 +182,8 @@ function compareOperator(compilers) {
     } else assert.equal(result.stderr, "", context)
 
     const denied = expected === "reject" || expected === "native-only"
-    const pair = compilers.map(c => compile(c, text, denied ? 2 : 0))
+    assert.equal(sites.has(name), denied)
+    const pair = compilers.map(c => compile(c, text, denied ? 2 : 0, "build", sites.get(name)))
     assert.deepEqual(pair[0], pair[1], name)
     if (!denied) {
       for (const bytes of pair) {
@@ -168,7 +194,7 @@ function compareOperator(compilers) {
       }
     }
     console.log("PASS", name, "source", digest(text), "C0", reason ? expected : "42",
-      "C1=C3", denied ? "reject" : expected, denied ? "prior preserved" : digest(pair[0]))
+      "C1=C3", denied ? "reject" : expected, denied ? "near byte " + sites.get(name) + ", prior preserved" : digest(pair[0]))
   }
 }
 
@@ -207,6 +233,6 @@ function checkDispatch() {
 }
 
 try {
-  if (operator) compareOperator(generations("private", privateSource))
+  if (operator) compareOperator(saved ? savedCompilers() : generations("private", privateSource))
   else checkDispatch()
 } finally { rmSync(root, { recursive: true, force: true }) }
