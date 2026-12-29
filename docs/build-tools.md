@@ -190,8 +190,19 @@ inventory. The worker acceptance still requires a complete profile union.
 
 Admit work by physical host. Count VMs on that host together. Check CPU
 placement, available memory, disk and pressure against the aggregate
-admitted jobs. A constrained host can use a conservative operator
-policy; do not impose an arbitrary universal worker count.
+admitted jobs. A constrained or unreserved shared host uses the conservative
+fallback in [AGENTS.md](../AGENTS.md) until cooperating workers have a
+verified common admission mechanism. On a dedicated or explicitly reserved
+worker (local or authorized SSH), size each phase to its actual reservation,
+not the fallback from another host. Bound the full process tree, including
+nested Cargo, libtest, Rayon and guest work, and account for their combined
+parallelism. Record configured and effective CPU placement, build jobs,
+test threads, memory and disk headroom, pressure, observed peak usage and
+wall time. Raise configurable budgets in measured steps when headroom and
+isolation are verified; reduce them or defer further admissions when pressure
+or limits are reached. Do not interrupt an active check merely to change its
+budget, lift a conflicting resource lease, impose an arbitrary universal
+worker count, or omit cases to improve timing.
 
 Distinguish a build or other mutable setup from a test of already sealed,
 read-only artifacts. The former leases only its actual mutable resources.
