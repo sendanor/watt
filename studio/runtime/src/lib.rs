@@ -878,6 +878,7 @@ fn interpreted_module(engine: &Engine, bytes: &[u8]) -> Result<Module, wasmi::Er
 
     Module::new(engine, bytes).map_err(|error| {
         let base = WasmFeatures::WASM2
+            | WasmFeatures::MEMORY64
             | WasmFeatures::MULTI_MEMORY
             | WasmFeatures::EXTENDED_CONST
             | WasmFeatures::TAIL_CALL;

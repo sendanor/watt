@@ -3748,6 +3748,22 @@
       (i32.and (i32.and (local.get $expected) (i32.const 1))
         (i32.eq (i32.or (local.get $actual) (i32.const 1)) (local.get $expected)))))
 
+  ;; Covariance applies to value flow, never to source signature identity.
+  ;; Return-call and implicit else results retain exact arity, nominal
+  ;; scalar identities and concrete canonical targets.
+  (func $vector-subtype (param $expected i32) (param $actual i32) (result i32) (local $i i32)
+    (if (call $same-types (local.get $expected) (local.get $actual)) (then (return (i32.const 1))))
+    (if (i32.ne (i32.load8_u (local.get $expected)) (i32.load8_u (local.get $actual)))
+      (then (return (i32.const 0))))
+    (loop $more
+      (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $expected)))
+        (then
+          (if (i32.eqz (call $value-matches (call $param-type (local.get $expected) (local.get $i))
+                  (call $param-type (local.get $actual) (local.get $i))))
+            (then (return (i32.const 0))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more))))
+    i32.const 1)
+
   ;; Require the next operand to match the expected type.
   (func $pop (param $type i32) (param $t i32) (local $v i32)
     (local.set $v (call $pop-any (local.get $t)))
@@ -3879,23 +3895,64 @@
     (i32.load offset=4 (call $slot (i32.const 3244032)
         (i32.sub (i32.sub (global.get $depth) (i32.const 1)) (local.get $i)))))
 
+  ;; Preserve the old exact ordinary and nominal branch constraints.
+  ;; When a concrete reference participates, labels of the same arity
+  ;; may differ in their ref types: every target must accept the actual
+  ;; operand stack independently (including polymorphic dead code).
+  (func $branch-vector-compatible (param $a i32) (param $b i32) (result i32)
+    (local $i i32) (local $x i32) (local $y i32)
+    (if (i32.ne (i32.load8_u (local.get $a)) (i32.load8_u (local.get $b))) (then (return (i32.const 0))))
+    (loop $more
+      (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $a)))
+        (then
+          (local.set $x (call $param-type (local.get $a) (local.get $i)))
+          (local.set $y (call $param-type (local.get $b) (local.get $i)))
+          (if (i32.and (i32.ne (local.get $x) (local.get $y))
+              (i32.eqz (i32.and (i32.and (i32.ge_u (local.get $x) (i32.const 252)) (i32.ge_u (local.get $y) (i32.const 252)))
+                (i32.or (i32.ge_u (local.get $x) (i32.const 256)) (i32.ge_u (local.get $y) (i32.const 256))))))
+            (then (return (i32.const 0))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more))))
+    i32.const 1)
+
   ;; A branch table has at least one label. Its final label is the default.
   ;; All targets must accept the same stack argument.
   (func $branch-table (param $t i32) (param $folded i32) (result i32)
     (local $p i32) (local $first i32) (local $n i32) (local $i i32) (local $ty i32)
+    (local $target i32) (local $mixed i32) (local $saved-sp i32) (local $remaining i32) (local $label i32)
     (local.set $first (call $next (local.get $t)))
     (local.set $p (local.get $first))
     (loop $labels
       (local.set $i (call $resolve (i32.const 3244032) (global.get $depth) (local.get $p)))
+      (local.set $target (call $branch-type (local.get $i)))
       (if (local.get $n)
-        (then (call $require (call $same-types (local.get $ty) (call $branch-type (local.get $i))) (local.get $p)))
-        (else (local.set $ty (call $branch-type (local.get $i)))))
+        (then
+          (if (i32.eqz (call $same-types (local.get $ty) (local.get $target)))
+            (then
+              (call $require (call $branch-vector-compatible (local.get $ty) (local.get $target)) (local.get $p))
+              (local.set $mixed (i32.const 1)))))
+        (else (local.set $ty (local.get $target))))
       (local.set $n (i32.add (local.get $n) (i32.const 1)))
       (local.set $p (call $next (local.get $p)))
       (br_if $labels (i32.or (call $id (local.get $p))
           (call $range (i32.load8_u (i32.load (local.get $p))) (i32.const 48) (i32.const 57)))))
     (if (local.get $folded) (then (call $seq (local.get $p)) (local.set $p (i32.const 0))))
     (call $pop (i32.const 127) (local.get $t))
+    (if (local.get $mixed)
+      (then
+        ;; consume only reads the operand words; restoring sp preserves
+        ;; exact producer tokens for the next competing label. The default
+        ;; is consumed once by the normal transfer below.
+        (local.set $saved-sp (global.get $sp))
+        (local.set $label (local.get $first))
+        (local.set $remaining (i32.sub (local.get $n) (i32.const 1)))
+        (loop $check-labels
+          (if (local.get $remaining)
+            (then
+              (call $consume (i32.const 0)
+                (call $branch-type (call $resolve (i32.const 3244032) (global.get $depth) (local.get $label))) (local.get $label))
+              (global.set $sp (local.get $saved-sp))
+              (local.set $label (call $next (local.get $label)))
+              (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1))) (br $check-labels))))))
     (call $effect (i32.const 12) (local.get $i) (local.get $t))
     (if (global.get $mapped) (then (call $map-site (local.get $t))))
     (call $probe (local.get $t))
@@ -3926,7 +3983,7 @@
           (then
             ;; Match the function's entire semantic result vector, even in
             ;; dead code. Earlier operands cannot supply missing results.
-            (call $check (call $same-types (call $results (local.get $sig)) (global.get $result))
+            (call $check (call $vector-subtype (global.get $result) (call $results (local.get $sig)))
               (i32.const 6300) (local.get $t))
             (call $end-path))
           (else (call $produce (local.get $t) (call $results (local.get $sig)))))
@@ -4230,7 +4287,7 @@
             (local.set $p (call $scope (call $after-marker (local.get $p) (local.get $label)) (local.get $sig))))))
       (else
         (if (local.get $if)
-          (then (call $require (call $same-types (local.get $sig) (local.get $out)) (local.get $label))))))
+          (then (call $require (call $vector-subtype (local.get $out) (local.get $sig)) (local.get $label))))))
     (if (i32.eqz (local.get $folded))
       (then
         (call $require (call $is (local.get $p) (i32.const 5710)) (local.get $p))
@@ -4388,7 +4445,7 @@
     (call $consume (i32.const 0) (local.get $sig) (local.get $t))
     (if (i32.eq (local.get $op) (i32.const 21))
       (then
-        (call $check (call $same-types (call $results (local.get $sig)) (global.get $result)) (i32.const 6300) (local.get $t))
+        (call $check (call $vector-subtype (global.get $result) (call $results (local.get $sig))) (i32.const 6300) (local.get $t))
         (call $end-path))
       (else (call $produce (local.get $t) (call $results (local.get $sig)))))
     (call $ensure-signature-type (local.get $ty))

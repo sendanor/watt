@@ -12,7 +12,7 @@ const compilerSource = readFileSync(new URL("../bootstrap/compiler.watt", import
 const work = mkdtempSync(join(tmpdir(), "watt-c1-typed-local-init-"))
 const put = (name, data) => writeFileSync(join(work, name), data)
 const read = name => readFileSync(join(work, name))
-function invoke(compiler, input, output, status = 0) {
+function invoke(compiler, input, output, status = 0, diagnostic = /near byte [0-9]+/) {
   const fd = openSync(join(work, "error.log"), "w")
   try {
     const wasi = new WASI({
@@ -22,16 +22,16 @@ function invoke(compiler, input, output, status = 0) {
     const code = wasi.start(new WebAssembly.Instance(compiler, wasi.getImportObject()))
     const error = read("error.log").toString()
     assert.equal(code, status, input + ": " + error)
-    if (status) assert.match(error, /near byte [0-9]+/)
+    if (status) assert.match(error, diagnostic)
   } finally { closeSync(fd) }
 }
-function compileBoth(compilers, source, status = 0, imports = {}, bytesOnly = false) {
+function compileBoth(compilers, source, status = 0, imports = {}, bytesOnly = false, diagnostic) {
   put("entry.watt", source)
   const outputs = []
   for (const [i, compiler] of compilers.entries()) {
     const out = "out" + i + ".wasm"
     const sentinel = Buffer.from("keep last good output")
-    put(out, sentinel); invoke(compiler, "entry.watt", out, status)
+    put(out, sentinel); invoke(compiler, "entry.watt", out, status, diagnostic)
     const actual = read(out)
     if (status) assert.deepEqual(actual, sentinel)
     else outputs.push(actual)
@@ -103,7 +103,7 @@ try {
   const capacity=`(module (type $T (func (result i32))) (func $f (type $T) i32.const 79)
     (elem declare func $f) (func (export "main") (result i32) ${locals} ${assignments} local.get 4095 call_ref $T))`
   assert.equal(compileBoth(compilers,capacity).main(),79)
-  compileBoth(compilers,capacity.replace(locals,locals+"(local (ref $T))"),2)
+  compileBoth(compilers,capacity.replace(locals,locals+"(local (ref $T))"),2,{},false,/^compiler: capacity exceeded\n$/)
   // Ordinary locals and typed defaultable locals retain prior bytes.
   const ordinary=[
     '(module (func (export "main") (param i32) (result i32) (local i32) local.get 0 local.set 1 local.get 1))',
