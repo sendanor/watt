@@ -20,14 +20,14 @@ request handlers. The compile-time binary identity separates entrypoints.
 The operating system controls access. Do not share the operator's OS
 account with an untrusted request-driven launcher.
 
-The [dispatcher](../src/native_operator.rs) accepts only `run` with one
-explicit operator profile. It checks the operation before reading input
+The [dispatcher](../src/native_operator.rs) accepts a single explicit operator profile.
+Use `run` for direct execution or `profile` for a saved Memory64 module on Linux. It checks the operation before reading input
 and binds a single-use grant to the operation, profile and exact bytes.
 The [native host](../src/host.rs) validates the exact bytes for that one
 profile and starts a fresh engine and store with fuel and memory limits.
 No profile implies another. A pure run invokes a zero-argument i32 export
 (`main` by default) without host imports. There is no fallback, test
-verdict reuse, proof, replay, coverage, benchmark or profiling transport.
+verdict reuse, proof, replay, coverage or benchmark transport.
 
 ## Relaxed SIMD operator profile (WATT-068)
 
@@ -53,6 +53,16 @@ declaration. Memory32 and memory64 may coexist. The validator rejects
 table64, shared memory, relaxed SIMD and exceptions. The
 [memory64 fixtures](../tests/memory64/README.md) describe the aggregate
 byte allowance, address checks and growth behavior.
+
+On Linux, use the separate measurement operation for a raw module.
+
+```sh
+watt-native-profile profile FILE.wasm --wasm-profile memory64 --invoke main
+```
+
+This operation uses an explicit input grant. No profile permission is
+inherited from a previous run. For output and error semantics see the
+[measurement checks](../tests/memory64/README.md#native-measurements).
 
 ## Standard exception operator profile (WATT-066)
 

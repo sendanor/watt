@@ -79,8 +79,8 @@ under the same byte grants.
 ## Studio raw execution
 
 The [Studio service controls](../../studio/test-memory64.mjs) pin the
-original source and C1 binary digests for access, mixed memories and the
-memory32 control. The shell runs saved binaries. For the two wide modules,
+original source digests, the C1 access and mixed-memory binaries, and
+the C0 memory32 control. The shell runs saved binaries. For the two wide modules,
 the existing MCP compiler override returns those same bytes. The memory32
 control uses the staged compiler. MCP still requires a source path.
 Both routes check results, traps and byte grants without changing the disk.
@@ -99,21 +99,40 @@ with `--no-check` for the expected rejection of its maximum by the wasm32
 runtime. Its minimum is zero. C0, the guest compiler and the native
 operator profile still reject table64.
 
-## Remaining checks
+## Native measurements
 
 The [native probes](../../src/measure/probes.rs) and [guest driver](../../bootstrap/measure.watt)
 extend the size of a memory32 to i64 when counting growth. For a wide
 memory the size is already i64. The [guest test](../guest_coverage.rs)
 uses the [growth fixture](profile-grow.wat.txt) to check successful growth,
-failed growth and a trap on a private copy. The companion exposes no profiling command.
-Verify measurements, denied growth and unchanged trap reports on each
-host before claiming profiling support.
+failed growth and a trap on a private copy. The optional companion accepts a saved pure module on Linux with procfs.
 
-The [recorded Studio probe](../../docs/wat-conformance.md#recorded-probes)
-ran an independently assembled one-page binary. Wasmi 0.46.0 enables
-memory64 by default and [Studio](../../studio/runtime/src/lib.rs) sets
-that flag explicitly. The wasm32 interpreter still requires representable byte
-sizes for allocation and growth. [Staging](../../studio/stage.mjs) builds
-the compiler from this checkout. Repeat source compilation and execution
-on a matching stage after integration, including grant boundaries and
-failed growth. The earlier binary probe does not establish those results.
+```sh
+watt-native-profile profile FILE.wasm --wasm-profile memory64 --invoke NAME
+```
+
+Specify typed inputs with `--arg`, request 1 to 100 iterations and use
+`--no-sampling` to omit the sampling pass. The raw profiler already uses
+a 1 MiB arena. Its input reader pins a regular file, checks the size
+against that arena, and verifies its identity and byte count before
+accepting the read. The compiler and normal run keep their own limits.
+The companion validates both original and instrumented modules with
+the selected profile. The rewriter uses its deterministic engine.
+Output is JSON on stdout only if results agree across all requested
+passes. Offsets refer to the raw module. Source locations are unavailable.
+This operation has no source, benchmark, WASI, disk, pprof or report file
+route. Other platforms reject the operation.
+
+## Verified Studio stage
+
+The [interpreter](../../studio/runtime/src/lib.rs) keeps the Wasmi 0.46.0
+memory64 flag explicitly enabled. The wasm32 host still requires
+representable sizes for allocation and growth. On the local stage
+at `86e0863`, C1 (`15e9fbd7`) and runtime `72e6314f` produced matching
+editor and MCP results. The `.wat` checks at `d4d06c4` used that same stage.
+Run the [stage builder](../../studio/stage.mjs) on a clean checkout, then
+select the tests with Node.js 24.
+
+```sh
+node --test-name-pattern='^Studio (raw (memory64|table64)|bundled compiler)' studio/test.mjs "$stage"
+```
