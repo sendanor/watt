@@ -2150,7 +2150,10 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     )?;
     assert!(std::str::from_utf8(&text)?.contains("v128.store"));
     for source in [
-        loop_add.replace("i32.load (local.get $p)", "i32.load offset=4 (local.get $p)"),
+        loop_add.replace(
+            "i32.load (local.get $p)",
+            "i32.load offset=4 (local.get $p)",
+        ),
         loop_add.replace("i32.load (local.get $p)", "i32.load (i32.const 16)"),
         loop_add.replace("(local.set $p (i32.add", "(local.set $q (i32.add"),
         loop_add.replace("i32.const -3", "i32.const -2147483649"),

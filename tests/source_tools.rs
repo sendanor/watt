@@ -409,10 +409,7 @@ fn narrow_store_advice_requires_exact_ranges_and_modular_lanes() {
         }
 
         p.put(file, &source.replace("(param $b i32)", "(param $b i64)"));
-        let invalid = parse(&p.cli(
-            &["lint", file, "--simd-hints", "--json", "--strict"],
-            1,
-        ));
+        let invalid = parse(&p.cli(&["lint", file, "--simd-hints", "--json", "--strict"], 1));
         assert_eq!(invalid["hints"], json!([]));
         assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
     }
@@ -461,11 +458,17 @@ fn array_update_advice_requires_an_exact_in_bounds_loop() {
         ),
         (
             "memarg.wat",
-            source.replace("i32.load (local.get $p)", "i32.load offset=4 (local.get $p)"),
+            source.replace(
+                "i32.load (local.get $p)",
+                "i32.load offset=4 (local.get $p)",
+            ),
         ),
         ("stride.wat", source.replace("i32.const 4", "i32.const 8")),
         ("signed.wat", source.replace("i32.lt_u", "i32.lt_s")),
-        ("identity.wat", source.replace("i32.const -3", "i32.const 0")),
+        (
+            "identity.wat",
+            source.replace("i32.const -3", "i32.const 0"),
+        ),
         (
             "effect.wat",
             source.replace(
