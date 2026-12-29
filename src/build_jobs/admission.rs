@@ -802,7 +802,7 @@ impl Pool {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(root)?;
         let mut pool = Self::checked(root, budget)?;
-        let (gate, created) = pool.lock(true)?;
+        let (gate, created) = pool.lock(true, LOCK_WAIT)?;
         check(created, "new admission gate already exists")?;
         pool.gate = Some(id(&gate.metadata()?));
         pool.epoch = Some(new_epoch()?);
@@ -827,7 +827,7 @@ impl Pool {
     /// are never interpreted as an empty pool, even after a controller crash.
     pub fn open(root: &Path, budget: Budget) -> Result<Self> {
         let mut pool = Self::checked(root, budget)?;
-        let (gate, _) = pool.lock(false)?;
+        let (gate, _) = pool.lock(false, LOCK_WAIT)?;
         pool.gate = Some(id(&gate.metadata()?));
         pool.epoch = Some(pool.load()?.epoch);
         drop(gate);
@@ -866,7 +866,7 @@ impl Pool {
         no_nested_mount(&self.root, &points)?;
         Ok(points)
     }
-    fn lock(&self, initialize: bool) -> Result<(File, bool)> {
+    fn lock(&self, initialize: bool, wait: std::time::Duration) -> Result<(File, bool)> {
         trusted_ancestors(&self.root)?;
         self.mount_view()?;
         check(
@@ -910,7 +910,7 @@ impl Pool {
             match f.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    if start.elapsed() >= LOCK_WAIT {
+                    if start.elapsed() >= wait {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
                             "admission transaction lock busy",
@@ -1006,7 +1006,14 @@ impl Pool {
         Ok(())
     }
     fn transaction<T>(&self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
-        let _gate = self.lock(false)?;
+        self.transaction_with(LOCK_WAIT, action)
+    }
+    fn transaction_with<T>(
+        &self,
+        wait: std::time::Duration,
+        action: impl FnOnce(&mut Ledger) -> Result<T>,
+    ) -> Result<T> {
+        let _gate = self.lock(false, wait)?;
         let mut ledger = self.load()?;
         let before = ledger.encode();
         let answer = action(&mut ledger)?;
@@ -1088,8 +1095,15 @@ impl Pool {
     }
     /// Cancel only a not-yet-started job. A running job must first be reaped.
     pub fn cancel(&self, ticket: Ticket) -> Result<()> {
+        self.cancel_with(ticket, LOCK_WAIT)
+    }
+    /// A maintenance tick never waits for a contended ledger gate.
+    pub fn cancel_now(&self, ticket: Ticket) -> Result<()> {
+        self.cancel_with(ticket, std::time::Duration::ZERO)
+    }
+    fn cancel_with(&self, ticket: Ticket, wait: std::time::Duration) -> Result<()> {
         let n = self.ticket(ticket)?;
-        self.transaction(|l| {
+        self.transaction_with(wait, |l| {
             check(
                 l.entries.get(&n).is_some_and(|e| !e.active),
                 "cannot cancel active/unknown reservation",
@@ -1111,11 +1125,18 @@ impl Lease {
     /// Call only after the actual owned process tree has been stopped/reaped
     /// and all writes and private profile flushes have ended.
     pub fn release(&mut self) -> Result<()> {
+        self.release_with(LOCK_WAIT)
+    }
+    /// Same exact lease and proof, but do not wait on a busy ledger gate.
+    pub fn release_now(&mut self) -> Result<()> {
+        self.release_with(std::time::Duration::ZERO)
+    }
+    fn release_with(&mut self, wait: std::time::Duration) -> Result<()> {
         if self.released {
             return Ok(());
         }
         let n = self.pool.ticket(self.ticket)?;
-        self.pool.transaction(|l| {
+        self.pool.transaction_with(wait, |l| {
             match l.entries.get(&n) {
                 Some(e) if e.active => {
                     l.entries.remove(&n);

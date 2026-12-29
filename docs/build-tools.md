@@ -298,10 +298,17 @@ operations complete before this proof permits release. A failed wait or panic
 leaves a durable reservation and preserves scratch evidence. A transient
 release error retains the same token for retry. The host can call
 `Broker::reap_finished` on a maintenance tick, including after a session
-expires. Both submission paths also perform this check across projects.
-They join only finished workers and retry durable release without a client
-poll or any extra read or cancellation grants. A standalone project performs
-the same check before its next submission.
+expires. A fair cursor visits at most one registered project and one reservation
+per tick, advancing even on an error and never waiting for a contended ledger
+gate. This bounds the number of lock/reap attempts independently of the queue;
+storage sync and OS calls are not strict real-time guarantees. Both submission
+paths also perform one such step. A retained unrelated orphan does not turn a
+reserved submission into a global broker error: its claims remain durable and
+are checked by the actual ledger, while the legacy unreserved path still
+requires all reservations retired. They join only finished workers and retry
+durable release without a client poll or extra read/cancellation grants. A
+standalone project performs a bounded retry for its own reservation before its
+next submission. The host still needs to schedule maintenance ticks.
 Terminal receipts, artifact reads and publication remain blocked until the
 lease is durably retired. Profiles are kept separately for the trusted operator;
 this pilot does not yet turn them into authenticated coverage receipts. A denied

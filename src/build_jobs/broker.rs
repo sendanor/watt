@@ -112,6 +112,7 @@ pub struct Broker {
     mounts: Mounts,
     mount: Option<u64>,
     reservation_pool: Option<super::admission::Pool>,
+    reap_cursor: Option<String>,
 }
 
 impl Broker {
@@ -130,6 +131,7 @@ impl Broker {
             mounts: Mounts::read()?,
             mount: None,
             reservation_pool: None,
+            reap_cursor: None,
         })
     }
 
@@ -238,15 +240,31 @@ impl Broker {
         self.sessions.get(&session.id).context("session denied")
     }
 
-    /// The host calls this on its maintenance tick even without a client.
-    /// No session, result read or live worker cancellation is involved.
-    /// A busy ledger leaves the proof and lease available for a later tick.
+    /// One fair host maintenance step, even without a client. Visit at most
+    /// one project and one reservation; no session, result read, live worker
+    /// cancellation or waiting on a contended ledger gate. An error is
+    /// visible to the host but the next tick advances to another project.
     pub fn reap_finished(&mut self) -> Result<()> {
-        let mut outcome = Ok(());
-        for project in self.projects.values_mut() {
-            outcome = outcome.and(project.retry_settled_reservations());
-        }
-        outcome
+        use std::ops::Bound::{Excluded, Unbounded};
+        let next = self
+            .reap_cursor
+            .as_ref()
+            .and_then(|cursor| {
+                self.projects
+                    .range((Excluded(cursor.clone()), Unbounded))
+                    .next()
+                    .map(|(id, _)| id.clone())
+            })
+            .or_else(|| self.projects.keys().next().cloned());
+        let Some(id) = next else {
+            self.reap_cursor = None;
+            return Ok(());
+        };
+        self.reap_cursor = Some(id.clone());
+        self.projects
+            .get_mut(&id)
+            .context("maintenance project unavailable")?
+            .reap_finished_now()
     }
 
     /// Host-only coordinated pilot. Never called by the wire/CLI/MCP
@@ -270,7 +288,11 @@ impl Broker {
         );
         let project_id = auth.project.clone();
         self.check_mounts(std::iter::empty())?;
-        self.reap_finished()?;
+        // An unrelated unreaped/orphaned reservation remains durable and is
+        // checked by the actual ledger below. A maintenance error does not
+        // authorize its release or turn it into a global broker admission ban.
+        // The owning host observes errors through its own maintenance tick.
+        let _ = self.reap_finished();
         // Never mix a pilot reservation with a legacy unreserved running job.
         ensure!(
             self.projects
@@ -316,7 +338,9 @@ impl Broker {
                 },
                 "recipe denied"
             );
-            self.reap_finished()?;
+            // Legacy jobs have no typed resource claims: they still cannot
+            // start while any reservation remains, including an orphan.
+            let _ = self.reap_finished();
             ensure!(
                 self.projects.values().all(|p| p.reservations.is_empty()
                     && p.jobs

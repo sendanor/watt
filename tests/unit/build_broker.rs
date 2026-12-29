@@ -366,6 +366,224 @@ fn broker_rejects_and_reaps_preexisting_active_worker() -> Result<()> {
     Ok(())
 }
 
+struct MaintenanceFixture {
+    root: Scratch,
+    compiler: std::path::PathBuf,
+    profiles: std::path::PathBuf,
+    pool: crate::build_jobs::admission::Pool,
+}
+impl MaintenanceFixture {
+    fn new() -> Result<Self> {
+        use crate::build_jobs::admission::{Budget, Pool};
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
+            .canonicalize()?
+            .join(format!(
+                "watt-broker-reap-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let cleanup = Scratch(root.clone());
+        let profiles = root.join("profiles");
+        DirBuilder::new().mode(0o700).create(&profiles)?;
+        let compiler = root.join("compiler");
+        fs::write(&compiler, b"#!/bin/sh\nprintf 'PASS fixture\\n'\n")?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+        let pool = Pool::initialize_new(
+            &root.join("ledger"),
+            Budget {
+                cpus: [0, 1].into_iter().collect(),
+                memory: 100,
+                disk: 100,
+                jobs: 32,
+            },
+        )?;
+        Ok(Self {
+            root: cleanup,
+            compiler,
+            profiles,
+            pool,
+        })
+    }
+    fn project(&self, id: &str) -> Result<Project> {
+        let base = self.root.0.join(id);
+        DirBuilder::new().mode(0o700).create(&base)?;
+        let root = base.join("source");
+        let storage = base.join("jobs");
+        let output = base.join("output");
+        for path in [&root, &storage, &output] {
+            DirBuilder::new().mode(0o700).create(path)?;
+        }
+        fs::write(root.join("short.watt"), "(module)")?;
+        Project::open_reserved(
+            id.into(),
+            root,
+            storage,
+            output,
+            Limits {
+                files: 2,
+                input_bytes: 4096,
+                output_bytes: 4096,
+                time: Duration::from_secs(8),
+                jobs: 8,
+            },
+            self.compiler.clone(),
+            &crate::build_jobs::digest(&self.compiler)?,
+        )
+    }
+    fn policy(&self, cpu: u32) -> Result<crate::build_jobs::reserved::Policy> {
+        crate::build_jobs::reserved::Policy::new(
+            self.pool.clone(),
+            [cpu].into_iter().collect(),
+            40,
+            40,
+            self.profiles.clone(),
+        )
+    }
+    fn available(&self) -> crate::build_jobs::admission::Available {
+        crate::build_jobs::admission::Available {
+            cpus: [0, 1].into_iter().collect(),
+            memory: 100,
+            disk: 100,
+        }
+    }
+    fn held(
+        &self,
+        p: &mut Project,
+        policy: &crate::build_jobs::reserved::Policy,
+        name: &str,
+        safe: bool,
+    ) -> Result<std::path::PathBuf> {
+        let dir = p.storage.join(name);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut reservation = policy.prepare(p, name, Scratch(dir.clone()))?;
+        assert!(reservation.start(&self.available())?);
+        // Deliberately withhold the no-process/reap proof for the orphan
+        // fixture. No actual child is launched by this helper.
+        if !safe {
+            reservation.before_spawn();
+        }
+        p.reservations.insert(name.into(), reservation);
+        Ok(dir)
+    }
+}
+
+#[test]
+fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() -> Result<()> {
+    let f = MaintenanceFixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    b.register(f.project("a")?)?;
+    b.register(f.project("b")?)?;
+    let p0 = f.policy(0)?;
+    let p1 = f.policy(1)?;
+    let a = f.held(b.projects.get_mut("a").unwrap(), &p0, "a-held", true)?;
+    let c = f.held(b.projects.get_mut("b").unwrap(), &p1, "b-held", true)?;
+    let gate = std::fs::File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let err = b.reap_finished().unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert!(a.is_dir() && c.is_dir());
+    drop(gate);
+    // Cursor advances after failed A, so B releases on the second tick only.
+    b.reap_finished()?;
+    assert!(a.is_dir() && !c.exists());
+    assert!(b.projects["a"].reservations.contains_key("a-held"));
+    b.reap_finished()?;
+    assert!(!a.exists());
+    assert!(b.projects["a"].reservations.is_empty());
+    Ok(())
+}
+
+#[test]
+fn retained_orphan_blocks_conflicts_and_legacy_but_not_disjoint_reserved_worker() -> Result<()> {
+    let f = MaintenanceFixture::new()?;
+    let mut b = Broker::new(2, 1)?;
+    b.register(f.project("a-orphan")?)?;
+    b.register(f.project("b-light")?)?;
+    let p0 = f.policy(0)?;
+    let p1 = f.policy(1)?;
+    let orphan = f.held(
+        b.projects.get_mut("a-orphan").unwrap(),
+        &p0,
+        "orphan",
+        false,
+    )?;
+    b.reservation_pool = Some(f.pool.clone());
+    let session = b.authorize(
+        "b-light",
+        Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        },
+    )?;
+    // First maintenance visits the older orphan and refuses release. Independent
+    // CPU1, same verified pool, must still be admitted by the real ledger.
+    let short = b.submit_reserved(
+        &session,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &p1,
+        &f.available(),
+    )?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if matches!(
+            b.dispatch(
+                &session,
+                Request::Status {
+                    job: short.job.clone()
+                }
+            )?,
+            Response::Status {
+                status: Status::Succeeded,
+                ..
+            }
+        ) {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "short reserved fixture timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(orphan.is_dir() && b.projects["a-orphan"].reservations.contains_key("orphan"));
+    let conflict = b
+        .submit_reserved(
+            &session,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &p0,
+            &f.available(),
+        )
+        .unwrap_err();
+    assert!(conflict.to_string().contains("host admission busy"));
+    assert!(
+        matches!(b.dispatch(&session,Request::Submit{recipe:Recipe::Test,entry:"short.watt".into()}),Err(err) if err.to_string()=="local broker worker busy")
+    );
+    assert!(orphan.is_dir());
+    // The test created this reservation without any child; now explicitly
+    // provide that no-launch proof and permit its own durable release.
+    b.projects
+        .get_mut("a-orphan")
+        .unwrap()
+        .reservations
+        .get_mut("orphan")
+        .unwrap()
+        .spawn_failed();
+    for _ in 0..2 {
+        b.reap_finished()?;
+    }
+    assert!(!orphan.exists());
+    Ok(())
+}
+
 #[test]
 fn broker_checks_successful_recipe_outputs_before_returning_a_result_or_list() -> Result<()> {
     for (recipe, missing) in [

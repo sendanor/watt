@@ -766,3 +766,31 @@ fn blocked_older_and_ranked_eligible_jobs_reserve_joint_future_capacity() {
 #[cfg(test)]
 #[path = "admission_processes.rs"]
 mod processes;
+
+#[test]
+fn nonblocking_maintenance_retains_active_and_pending_tokens_on_busy_gate() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let active = p.submit(f.heavy("active", &cache, &[0], 5, 5)).unwrap();
+    let mut lease = p.try_start(active, &free()).unwrap().unwrap();
+    let pending = p.submit(f.light("pending", &artifact, &[1], 5, 5)).unwrap();
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.lock().unwrap();
+    assert_eq!(
+        lease.release_now().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!lease.released);
+    assert_eq!(
+        p.cancel_now(pending).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(gate);
+    assert!(p.try_start(active, &free()).is_err());
+    lease.release_now().unwrap();
+    assert!(lease.released);
+    p.cancel_now(pending).unwrap();
+    assert!(p.try_start(pending, &free()).is_err());
+}

@@ -167,6 +167,12 @@ impl Reservation {
         self.safe.store(true, Ordering::Release);
     }
     pub(super) fn settle(&mut self) -> Result<()> {
+        self.settle_with(true)
+    }
+    pub(super) fn settle_now(&mut self) -> Result<()> {
+        self.settle_with(false)
+    }
+    fn settle_with(&mut self, wait: bool) -> Result<()> {
         ensure!(
             self.safe.load(Ordering::Acquire),
             "reserved worker not confirmed stopped and reaped"
@@ -175,10 +181,22 @@ impl Reservation {
             return Ok(());
         }
         match &mut self.state {
-            State::Pending { pool, ticket } => pool
-                .cancel(*ticket)
-                .context("cancel pending host admission")?,
-            State::Active(lease) => lease.release().context("release host admission")?,
+            State::Pending { pool, ticket } => {
+                let result = if wait {
+                    pool.cancel(*ticket)
+                } else {
+                    pool.cancel_now(*ticket)
+                };
+                result.context("cancel pending host admission")?;
+            }
+            State::Active(lease) => {
+                let result = if wait {
+                    lease.release()
+                } else {
+                    lease.release_now()
+                };
+                result.context("release host admission")?;
+            }
         }
         self.released = true;
         // The actual process and all output readers are done and the durable

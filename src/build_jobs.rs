@@ -408,6 +408,7 @@ pub struct Project {
     current: Option<Arc<Generation>>,
     jobs: BTreeMap<String, Job>,
     reservations: BTreeMap<String, reserved::Reservation>,
+    reservation_cursor: Option<String>,
 }
 
 fn directory(path: &Path) -> Result<(u64, u64)> {
@@ -498,6 +499,7 @@ impl Project {
             current: None,
             jobs: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            reservation_cursor: None,
         })
     }
 
@@ -582,34 +584,59 @@ impl Project {
     }
 
     fn settle_reservation(&mut self, id: &str) -> Result<()> {
+        self.settle_reservation_with(id, true)
+    }
+    fn settle_reservation_with(&mut self, id: &str, wait: bool) -> Result<()> {
         if let Some(reservation) = self.reservations.get_mut(id) {
-            reservation.settle()?;
+            if wait {
+                reservation.settle()?;
+            } else {
+                reservation.settle_now()?;
+            }
             self.reservations.remove(id);
         }
         Ok(())
     }
-
-    // A submitter need not have read or cancel permission. Join completed
-    // workers here as well as on a status read. The reservation still checks
-    // its separate child and pipe teardown proof before releasing anything.
-    fn retry_settled_reservations(&mut self) -> Result<()> {
-        let pending: Vec<_> = self.reservations.keys().cloned().collect();
-        let mut outcome = Ok(());
-        for id in pending {
-            if let Some(job) = self.jobs.get_mut(&id) {
-                if job
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| !worker.is_finished())
-                {
-                    continue;
-                }
-                job.finish(false);
+    // Advance a fair cursor before attempting exactly one reservation. Do not
+    // join a running worker, and do not release without separate reap proof.
+    // Even an orphan or repeated ledger error cannot monopolize later ticks.
+    fn retry_one_settled_reservation(&mut self, wait: bool) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let next = self
+            .reservation_cursor
+            .as_ref()
+            .and_then(|cursor| {
+                self.reservations
+                    .range((Excluded(cursor.clone()), Unbounded))
+                    .next()
+                    .map(|(id, _)| id.clone())
+            })
+            .or_else(|| self.reservations.keys().next().cloned());
+        let Some(id) = next else {
+            self.reservation_cursor = None;
+            return Ok(());
+        };
+        self.reservation_cursor = Some(id.clone());
+        if let Some(job) = self.jobs.get_mut(&id) {
+            if job
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+            {
+                return Ok(());
             }
-            // Keep the first error but attempt every independent release.
-            outcome = outcome.and(self.settle_reservation(&id));
+            job.finish(false);
         }
-        outcome
+        self.settle_reservation_with(&id, wait)
+    }
+    // The host maintenance path is nonblocking on the shared ledger. An
+    // explicit local submission keeps the original bounded wait for its own
+    // previously completed job; actual status/result/cancel are unchanged.
+    fn retry_settled_reservations(&mut self) -> Result<()> {
+        self.retry_one_settled_reservation(true)
+    }
+    fn reap_finished_now(&mut self) -> Result<()> {
+        self.retry_one_settled_reservation(false)
     }
 
     fn submit_inner(
