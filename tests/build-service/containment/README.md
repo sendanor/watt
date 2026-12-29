@@ -191,3 +191,19 @@ pipes and reaps its child before issuing a receipt. It stays alive until
 the controller retires the original generation. An error, cancellation,
 timeout, unexpected profile or incomplete receipt cannot certify output.
 This test uses no public service route or reusable job grant.
+
+For this build variant, the planned name is paired with a digest of the
+compiler, entry, snapshot, workspace and profile roots and identities,
+file and byte grants, and numeric host allowances. The supervisor hashes
+the materialized source tree using the original version-one snapshot
+format. The gate independently verifies the same tree and executable and
+confirms the digest of the length-delimited request before dispatch. It
+requires a separate affirmative byte. EOF at the end of the JSON request
+cannot start the compiler. Cancellation or a changed source after
+readiness prevents that byte. The operator must exclude other writers
+throughout the operation.
+
+The supervisor pins both its own cgroup mount ID and the gate's view
+through the authenticated process root. The underlying device and inode
+must agree. A private gate error frame carries at most 512 bytes of
+diagnostic text and cannot count as a successful receipt.
