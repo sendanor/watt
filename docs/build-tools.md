@@ -86,18 +86,34 @@ for independent features; workers may execute them concurrently on separately
 reserved resources. Keep queue, setup, execution and reporting receipts separate.
 Do not require a Git checkout, CI script, Nix or GitHub to select a WATT test.
 
-The local worker candidate already has a typed `test` recipe whose single
-project-relative `.watt` or `.wat` source is the selection boundary. It invokes
-the ordinary WATT test command on the sealed source snapshot without caching
-verdicts. A feature-specific test entry can use local imports to select its
-implementation and fixture closure. For example, with an authorized project
-session and a worker version supporting the existing build-job frontend:
+For a source test, the local worker candidate runs the ordinary test command
+on the sealed closure of a project-relative `.watt` or `.wat` entry. It does
+not cache verdicts. The launcher supplies each project's private socket.
+For parallel jobs use two separately authorized worktrees with disjoint
+scratch and output paths, a shared admission ledger and compatible grants.
+One project accepts only one unsettled reservation at a time.
 
 ```sh
-watt build submit --recipe test --source tests/feature-a.watt
-watt build submit --recipe test --source tests/feature-b.watt
-watt build status --job JOB_ID
-watt build result --job JOB_ID
+WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build submit --source tests/feature-a.watt --recipe test
+WATT_BUILD_SOCKET="$FEATURE_B_SOCKET" watt build submit --source tests/feature-b.watt --recipe test
+```
+
+Copy each returned job ID. Use the same socket for all queries about that
+job. Repeat the status check until the job reaches a terminal state.
+
+```sh
+WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build status --job JOB_A
+WATT_BUILD_SOCKET="$FEATURE_B_SOCKET" watt build status --job JOB_B
+```
+
+Read the receipt and list the available artifacts. For a successful test,
+read the full stdout artifact in chunks and check the cases against the
+reviewed inventory. Repeat with the other socket and job ID.
+
+```sh
+WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build result --job JOB_A
+WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build artifact list --job JOB_A
+WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build artifact get --job JOB_A --artifact stdout
 ```
 
 The same candidate MCP request uses `build_submit` with
@@ -123,10 +139,10 @@ sealed artifacts with independent mutable scratch and profile paths. Record
 the selected and actual IDs, command identity, exit codes, artifact digests,
 feature and dependency scope, and QA outcome. For example a split compiler
 semantic-type family is one reviewed profile with all its current exact test
-names, not a broad `cargo test` invocation for every edit. The current public
-WATT worker accepts only the native WATT entry-point recipe; a compiler Cargo
-profile is an adapter integration requirement, not an available public recipe.
-Do not add a free-form command or reinterpret an untrusted manifest as code.
+names, not a broad `cargo test` invocation for every edit. The local worker
+candidate supports typed WATT recipes. Its saved-test option requires the
+operator to pin both the suite and its target. A compiler Cargo profile
+still requires an adapter. Do not add a free-form command or reinterpret an untrusted manifest as code.
 
 For example, the following is an illustrative **adapter selection record**
 for the fixed-v2 benchmark regression family, with exact case names present
