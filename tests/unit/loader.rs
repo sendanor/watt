@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn target_policy_requires_the_original_compiler_files_and_launch_order() -> Result<()> {
+    let mut disk = Disk::new(std::path::Path::new(""))?;
+    disk.insert("compiler.wasm", crate::host::bundled_compiler().to_vec())?;
+    disk.insert("main.watt", b"(module)".to_vec())?;
+    disk.insert(
+        "app.wasm",
+        wat::parse_str(
+            r#"(module (@custom "watt.tests.v1" "{\22effects\22:{},\22traps\22:{},\22samples\22:{},\22minimum\22:100}"))"#,
+        )?,
+    )?;
+    disk.insert("cases.wasm", vec![1])?;
+    disk.insert("copy.wasm", vec![2])?;
+    let target = ["compiler.wasm", "target", "main.watt", "-o", "app.wasm"].map(String::from);
+    let cover = ["compiler.wasm", "cover", "main.watt", "-o", "copy.wasm"].map(String::from);
+    let produce = || origin::Product::after(None, &target, true, &disk, &disk);
+    let check = |product, files: &Disk, request: &[String]| {
+        origin::minimum(product, files, true, "cases.wasm", "app.wasm", request)
+    };
+    // Neither the cover vector nor an invocation on a different compiler
+    // can confer a policy role, even if the output has an identical shape.
+    assert!(check(None, &disk, &cover).is_err());
+    assert_eq!(check(produce(), &disk, &cover)?, Some(100));
+    let mut other = disk.clone();
+    other.insert("compiler.wasm", wat::parse_str("(module)")?)?;
+    assert!(origin::Product::after(None, &target, true, &other, &disk).is_none());
+    assert!(origin::Product::after(None, &target, false, &disk, &disk).is_none());
+    assert!(check(produce(), &other, &cover).is_err());
+    assert!(produce().and_then(origin::Product::into_scratch).is_none());
+    for path in ["main.watt", "app.wasm"] {
+        let mut changed = disk.clone();
+        let mut bytes = disk.get(path)?.to_vec();
+        *bytes.last_mut().unwrap() = b' ';
+        changed.insert(path, bytes)?;
+        assert!(check(produce(), &changed, &cover).is_err());
+    }
+
+    let extraction = [
+        "compiler.wasm",
+        "test",
+        "--emit-wasm",
+        "cases.watt",
+        "-o",
+        "cases.wasm",
+    ]
+    .map(String::from);
+    let extract = || origin::Product::after(produce(), &extraction, true, &disk, &disk);
+    let instrument = || origin::Product::after(extract(), &cover, true, &disk, &disk);
+    let request = ["copy.wasm".to_owned()];
+    assert_eq!(check(instrument(), &disk, &request)?, Some(100));
+    assert!(origin::Product::after(instrument(), &cover, true, &disk, &disk).is_none());
+    assert!(origin::Product::after(extract(), &extraction, true, &disk, &disk).is_none());
+    assert!(check(instrument(), &disk, &cover).is_err());
+    for path in ["copy.wasm", "cases.wasm"] {
+        let mut changed = disk.clone();
+        changed.insert(path, vec![3])?;
+        assert!(check(instrument(), &changed, &request).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn scalar_boundary_preserves_integer_limits_and_float_signs() -> Result<()> {
     let engine = crate::host::engine()?;
     let module = wasmtime::Module::from_binary(

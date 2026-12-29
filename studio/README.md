@@ -244,8 +244,11 @@ The Worker calls the bundled interpreter's `execute(moduleBytes, suiteBytes, mod
 
 Only a temporary `target` build may pass a line minimum with its implementation.
 For that exact result the Worker sets mask `0x04` on mode 0 or 1. It recognizes
-the bundled compiler and byte-identical copies. Coverage retries keep the object
-identity. A saved target carrying a section named `watt.tests.v1` runs normally,
+the bundled compiler and byte-identical copies. For a single `test --module`
+extraction it sets mask `0x08` instead, only while both the suite and the
+production module are the exact objects from that extraction. In this case
+the suite carries the minimum and production custom sections stay opaque.
+Coverage retries retain both identities. A saved target carrying a section named `watt.tests.v1` runs normally,
 but a test pair using it fails before interpreting the section. Supply source
 for an independent implementation. Only a selected suite with the expected
 test interface can declare traps.

@@ -14,7 +14,7 @@ import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, candidate, compile, executeWasi, invoke } from "./site/worker/wasm.mjs";
-import { build, dispatch, encode } from "./site/worker/toolset.mjs";
+import { build, buildWithOrigin, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
 const dir = process.argv[2] ?? "target/sites/watt-studio";
@@ -3487,7 +3487,7 @@ test("saved target metadata stays opaque and cannot request coverage", async () 
     assert.equal(invoke(modules.runtime, bytes), "42");
     // A copy must lose the temporary object's identity on replay.
     const noCover = () => assert.fail("unexpected coverage request");
-    const result = invoke(modules.runtime, bytes, suite, "", undefined, noCover, bytes.slice());
+    const result = invoke(modules.runtime, bytes, suite, "", undefined, noCover, { target: bytes.slice() });
     assert.match(result, /^Error: Ambiguous watt\.tests\.v1 in target/);
   }
   await commit(env.DB, owner, { revision: 0, directories: [], files: {}, artifacts });
@@ -6180,4 +6180,48 @@ test("Studio resolves table 1 for tail transfers and restricts external referenc
   assert.ok(rejected.error);
   assert.deepEqual(await snapshot(env.DB, owner), before);
   assert.equal((await cmd("run saved.wasm")).output, "42");
+});
+
+test("paired source tests keep user policy sections opaque and bind both outputs", async () => {
+  const owner = "custom-test-pair";
+  const policy = String.raw`(@custom "watt.tests.v1" "{\22effects\22:{},\22traps\22:{},\22samples\22:{},\22minimum\22:100}")`;
+  const source = field => [
+    "(module",
+    "  " + field,
+    '  (func (export "main") (result i32)',
+    "    (test (args) (expect 42))",
+    "    i32.const 42)",
+    '  (func (export "unused") (result i32)',
+    "    i32.const 13))",
+  ].join("\n");
+  const opaque = String.raw`(@custom "watt.tests.v1" "\ff")`;
+  const files = {
+    "lookalike.watt": source(policy),
+    "unknown.watt": source(opaque + opaque),
+    "strict.watt": source(opaque + " ;; @coverage lines >= 100%"),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+  const before = await snapshot(env.DB, owner);
+  for (const path of Object.keys(files)) {
+    const expected = path === "strict.watt" ? "FAIL coverage 1/2 lines, missing [7]\nPASS test_main" : "PASS test_main";
+    const shell = await post({ action: "shell", raw: "test " + path, revision: 1 }, owner);
+    const direct = await operate(env, owner, "test", { path, revision: 1 }, modules);
+    for (const result of [shell, direct]) {
+      assert.equal(result.output, expected, path);
+      assert.equal(result.passed, path !== "strict.watt");
+    }
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+  }
+  const path = "lookalike.watt";
+  const pinned = { paired: true, compiler: encode(modules.compilerBytes) };
+  const { binary, suite, origin } = buildWithOrigin(modules, pinned, files, path, true);
+  const run = (target, cases) => invoke(modules.runtime, target, cases, "", undefined,
+    () => assert.fail("production metadata requested coverage"), origin);
+  assert.equal(run(binary, suite), "PASS test_main");
+  for (const [target, cases] of [[binary.slice(), suite], [binary, suite.slice()]])
+    assert.match(run(target, cases), /^Error: Ambiguous watt\.tests\.v1 in target/);
+  const next = Uint8Array.from([...modules.compilerBytes, 0, 2, 1, 120]);
+  const different = buildWithOrigin(modules, null, files, path, true, next);
+  assert.equal(different.origin, undefined);
+  assert.match(invoke(modules.runtime, different.binary, different.suite), /^Error: Ambiguous watt\.tests\.v1 in target/);
 });

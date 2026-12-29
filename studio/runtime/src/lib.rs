@@ -166,6 +166,9 @@ const SHELL_ARGS: u32 = 2;
 // Only the Worker can identify the object returned by a temporary target
 // build. The bit is independent of whether probes have been requested.
 const COMPILER_TARGET: u32 = 4;
+// In a trusted paired extraction the suite carries the whole minimum.
+// The implementation is production Wasm and all its sections are user data.
+const SOURCE_PAIR: u32 = 8;
 
 // The -1 status asks the host for an instrumented build before any case runs.
 // Only the interpreter can return this status. Guest output is never a request.
@@ -176,7 +179,8 @@ pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
     } else {
         PolicyRole::SavedTarget
     };
-    let mode = mode & !COMPILER_TARGET;
+    let paired = mode == SOURCE_PAIR || mode == (SOURCE_PAIR | COVERAGE);
+    let mode = mode & !(COMPILER_TARGET | SOURCE_PAIR);
     let coverage = mode == COVERAGE;
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let (source, rest) = bytes.split_at(module);
@@ -191,7 +195,9 @@ pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
         let mut rules = Policy::default();
         if let Some(tests) = &suite {
             rules = policy(tests, PolicyRole::Suite)?;
-            rules.minimum = rules.minimum.max(policy(&module, target_role)?.minimum);
+            if !paired {
+                rules.minimum = rules.minimum.max(policy(&module, target_role)?.minimum);
+            }
         }
         let required = rules.minimum;
         if !coverage && required.is_some() {

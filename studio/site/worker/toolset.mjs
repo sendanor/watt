@@ -119,8 +119,20 @@ export function tool(modules, snapshot, name, args, files, outputs, names = [], 
 export function compiler(modules, snapshot, args, files, outputs, override) {
   const pinned = snapshot && (args[1] !== "bench" || snapshot.bench);
   const code = override ?? (pinned && decode(snapshot.compiler));
-  if (code) return candidate(modules.runtime, code, args, files, outputs);
-  return executeWasi(modules.compiler, args, files, "", null, { outputs });
+  const result = code
+    ? candidate(modules.runtime, code, args, files, outputs)
+    : executeWasi(modules.compiler, args, files, "", null, { outputs });
+  // The host knows which compiler actually ran. Keep the receipt on this
+  // invocation, never on a disk, a path or a user-controlled module.
+  const paired = args[1] === "test" && args[2] === "--emit-wasm" &&
+    args[4] === "-o" && args[6] === "--module";
+  if (!paired && args[1] !== "target") return result;
+  if (code && (code.length !== modules.compilerBytes?.length ||
+      !code.every((value, i) => value === modules.compilerBytes[i]))) return result;
+  const origin = paired
+    ? { binary: result.writes.get(args[7]), suite: result.writes.get(args[5]) }
+    : { target: result.writes.get(args[4]) };
+  return { ...result, origin };
 }
 
 export function cover(modules, snapshot, files, path, override) {
@@ -128,7 +140,12 @@ export function cover(modules, snapshot, files, path, override) {
   return compiler(modules, snapshot, args, files, ["cov.wasm"], override).writes.get("cov.wasm");
 }
 
-export function build(modules, snapshot, files, path, test = false, override, external) {
+export function build(...args) {
+  const { binary, suite } = buildWithOrigin(...args);
+  return { binary, suite };
+}
+
+export function buildWithOrigin(modules, snapshot, files, path, test = false, override, external) {
   if (test && snapshot && !snapshot.paired && !override && !external) {
     const { binary } = build(modules, snapshot, files, path);
     const args = ["compiler.wasm", "test", "--emit-wasm", path, "-o", "tests.wasm"];
@@ -140,8 +157,8 @@ export function build(modules, snapshot, files, path, test = false, override, ex
     : ["compiler.wasm", "build", path, "-o", "result.wasm"];
   if (external) args.push("--suite", external);
   const outputs = test ? ["tests.wasm", "result.wasm"] : ["result.wasm"];
-  const { writes } = compiler(modules, snapshot, args, files, outputs, override);
-  return { binary: writes.get("result.wasm"), suite: writes.get("tests.wasm") };
+  const { writes, origin } = compiler(modules, snapshot, args, files, outputs, override);
+  return { binary: writes.get("result.wasm"), suite: writes.get("tests.wasm"), origin };
 }
 
 // Neither reader receives private files. The reviewed guest authorizes an

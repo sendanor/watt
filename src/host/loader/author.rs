@@ -187,7 +187,13 @@ fn check(
         tests.push(compile(&disk, "test", path)?);
     }
     let target = compile(&disk, if independent { "target" } else { "build" }, path)?;
-    let policy = crate::host::policy::compiled_minimum(&target)?;
+    // Only the bundled compiler's disposable target carries policy.
+    // A build preserves arbitrary user sections, even under the same name.
+    let policy = if independent {
+        crate::host::policy::compiled_minimum(&target)?
+    } else {
+        None
+    };
     let mut probes = None;
     for test in tests {
         if probes.is_none() && policy.or(metadata(&test)?.minimum).is_some() {

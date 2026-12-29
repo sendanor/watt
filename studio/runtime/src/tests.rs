@@ -644,7 +644,10 @@ fn policy_sections_require_a_known_role_before_decoding() {
         INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], b"main"].concat());
         execute(bytes.len(), 0, 0);
         assert_eq!(OUTPUT.with_borrow(Clone::clone), "42");
-        for mode in [0, COVERAGE] {
+        INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], &suite].concat());
+        assert_ne!(execute(bytes.len(), suite.len(), SOURCE_PAIR), usize::MAX);
+        assert_eq!(OUTPUT.with_borrow(Clone::clone), "PASS test_f");
+        for mode in [0, COVERAGE, COMPILER_TARGET | SOURCE_PAIR] {
             INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], &suite].concat());
             assert_ne!(execute(bytes.len(), suite.len(), mode), usize::MAX);
             assert!(OUTPUT
