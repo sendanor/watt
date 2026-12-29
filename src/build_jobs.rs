@@ -943,7 +943,10 @@ impl Project {
             let mut child_safe = true;
             let outcome = (|| {
                 if let Some(policy) = &placement {
-                    policy.bind()?;
+                    policy.bind(
+                        &dir,
+                        profiles.as_deref().context("missing reserved profiles")?,
+                    )?;
                 }
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 // The logical input must fit the worker's allocation even

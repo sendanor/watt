@@ -2,13 +2,13 @@
 //! The operator controls the invocation, private configuration, fixed mounts,
 //! sealed CLI and shared ledger. Neither a request nor a workspace file can
 //! change the policy. Configuration changes require restarting the service.
-use super::admission::observations::{HostView, Pressure};
+use super::admission::observations::{HostView, Pressure, UnitLimits};
 use super::admission::{
     checked_private_root, descriptor, fd_mount_id, pin_path, Available, Budget, Pool,
 };
 use super::broker::{Broker, Grants, PendingObservationFailure, Session};
 use super::local::{Endpoint, Settings};
-use super::reserved::Policy;
+use super::reserved::{Policy, ServiceMinimum, ServiceUnit};
 use super::{snapshot, Limits, Project};
 use anyhow::{ensure, Context, Result};
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
@@ -235,6 +235,9 @@ impl Admission {
                 && self.worker.disk_bytes <= budget.disk,
             "worker reservation exceeds host budget"
         );
+        if let Some(unit) = &self.host.service_unit {
+            unit.check(&self.host, &self.worker, &budget)?;
+        }
         // Never bootstrap a private replacement for a missing shared ledger.
         let pool = Pool::open(&self.ledger, budget.clone())?;
         pool.check_epoch(&self.epoch)?;
@@ -388,6 +391,78 @@ struct Host {
     tasks: u64,
     #[serde(deserialize_with = "object")]
     pressure: Thresholds,
+    #[serde(default, deserialize_with = "service_unit_config")]
+    service_unit: Option<ServiceUnitConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceUnitConfig {
+    path: PathBuf,
+    cpu_quota_us: u64,
+    cpu_period_us: u64,
+    memory_bytes: u64,
+    swap_bytes: u64,
+    tasks: u64,
+    volume_bytes: u64,
+}
+
+fn service_unit_config<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<ServiceUnitConfig>, D::Error> {
+    object(input).map(Some)
+}
+
+impl ServiceUnitConfig {
+    fn check(&self, host: &Host, worker: &Worker, budget: &Budget) -> Result<()> {
+        ensure!(
+            host.cgroup_root.is_absolute()
+                && self.path.starts_with(&host.cgroup_root)
+                && self.path != host.cgroup_root
+                && self.path.components().all(|part| matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )),
+            "invalid build service unit path"
+        );
+        ensure!(
+            self.cpu_quota_us > 0
+                && self.cpu_period_us > 0
+                && u128::from(self.cpu_quota_us)
+                    <= budget.cpus.len() as u128 * u128::from(self.cpu_period_us)
+                && self.swap_bytes == 0
+                && self.memory_bytes <= budget.memory
+                && self.tasks <= budget.tasks
+                && self.volume_bytes <= budget.disk,
+            "build service unit ceilings exceed host budget or cannot fit the worker"
+        );
+        host.service_minimum(worker)?
+            .check(self.memory_bytes, self.tasks, self.volume_bytes)
+    }
+
+    fn capture(
+        &self,
+        host: &Host,
+        worker: &Worker,
+        scratch: &Path,
+        profiles: &Path,
+    ) -> Result<ServiceUnit> {
+        ServiceUnit::capture(
+            &host.cgroup_root,
+            &self.path,
+            UnitLimits {
+                cpu_quota_us: self.cpu_quota_us,
+                cpu_period_us: self.cpu_period_us,
+                memory_bytes: self.memory_bytes,
+                swap_bytes: self.swap_bytes,
+                tasks: self.tasks,
+            },
+            self.volume_bytes,
+            scratch,
+            profiles,
+            &host.service_minimum(worker)?,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -399,6 +474,36 @@ struct Thresholds {
 }
 
 impl Host {
+    fn service_minimum(&self, worker: &Worker) -> Result<ServiceMinimum> {
+        let memory = worker
+            .memory_bytes
+            .checked_add(self.memory_floor)
+            .context("service memory floor overflow")?;
+        let worker_tasks = self
+            .tasks
+            .checked_add(self.pid_floor)
+            .context("service PID floor overflow")?;
+        // At least the supervisor is present while a job runs. Configured
+        // PID headroom already describes available slots, so do not debit it
+        // twice. Live headroom below the static minimum is still queueable.
+        let tasks = worker_tasks
+            .checked_add(1)
+            .context("service task minimum overflow")?;
+        ensure!(
+            self.pid_headroom >= worker_tasks,
+            "host PID headroom cannot fit worker and floor"
+        );
+        ensure!(
+            self.scratch_available_bytes >= worker.disk_bytes,
+            "host scratch allowance cannot fit worker"
+        );
+        Ok(ServiceMinimum {
+            memory,
+            tasks,
+            disk: worker.disk_bytes,
+        })
+    }
+
     fn available(&self, budget: &Budget, scratch: &Path) -> Result<Available> {
         let volume = rustix::fs::fstatvfs(File::open(descriptor(&pin_path(scratch)?))?)?;
         let free = volume
@@ -576,14 +681,22 @@ pub fn serve(path: &Path) -> Result<()> {
     let compiler = std::env::current_exe()?;
     config.paths(path, &compiler)?;
     let project = config.project(compiler)?;
-    let (policy, budget) = config.admission.policy(&config.profiles)?;
+    let (mut policy, budget) = config.admission.policy(&config.profiles)?;
+    let host = &config.admission.host;
+    if let Some(unit) = &host.service_unit {
+        policy = policy.service_unit(unit.capture(
+            host,
+            &config.admission.worker,
+            &config.scratch,
+            &config.profiles,
+        )?)?;
+    }
     let policy = policy.enforce()?;
     let mut pipe = supervisor(io::stdin())?;
     ensure!(
         connected(&mut pipe)?,
         "build supervisor disconnected at startup"
     );
-    let host = &config.admission.host;
     host.available(&budget, &config.scratch)
         .context("check build host admission")?;
     run(

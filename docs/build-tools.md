@@ -144,6 +144,35 @@ editor can also authorize installation under its shared write lock and
 monotonic revision. A matching digest alone cannot detect an intervening
 edit followed by restoration of the original bytes.
 
+### Verify a capped worker service
+
+An operator may set `admission.host.service_unit` in the private
+configuration. Omit it to use the ordinary reservation policy. The object
+requires `path`, the absolute cgroup directory beneath `cgroup_root`,
+and `cpu_quota_us`, `cpu_period_us`, `memory_bytes`, `swap_bytes`,
+`tasks` and `volume_bytes`. Swap must be zero. These limits apply to the
+service as a whole, including its worker processes. At startup the
+observed unit and ancestor limits must fit one worker, the memory and
+PID floors, and a task slot for the supervisor. The verified volume
+must fit one worker's disk reservation. Temporary pressure, occupied
+memory or task slots, and current free space still determine queueing.
+
+Start the service inside the approved non-delegated cgroup v2 domain.
+The worker checks membership and finite CPU, memory, swap and task
+ceilings. It rejects changes to the observed unit identity or controls
+after startup. The existing per-job affinity, host ledger, sampled
+limits and host headroom checks still apply.
+
+The operator must provision a capped backing filesystem for the shared
+scratch and profile storage. The service verifies the total reported
+filesystem capacity on the same pinned mount and rejects a missing,
+zero, enlarged or replaced volume. The configured source, CLI and
+ledger retain the same mount requirement. It checks total capacity
+independently of free-space admission and sampled allocation. The
+verification relies on the operator's writable-mount restrictions and
+does not provision a quota or replace the supervisor's process-tree
+cleanup.
+
 ### Test a saved Wasm pair
 
 The operator can authorize one pair on a reserved local worker. Omit

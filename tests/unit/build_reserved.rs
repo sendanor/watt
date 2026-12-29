@@ -892,6 +892,7 @@ fn worker_diagnostic_only_uses_the_pinned_profile_directory_and_disk_grant() -> 
             memory: 1 << 20,
             tasks: 4,
             disk: 1,
+            service_unit: None,
         },
     };
     let record = br#"{"event":"worker_failure"}"#;
@@ -908,5 +909,30 @@ fn worker_diagnostic_only_uses_the_pinned_profile_directory_and_disk_grant() -> 
     DirBuilder::new().mode(0o700).create(profiles)?;
     assert!(audit(&placement).is_err());
     assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn capped_service_volume_uses_total_nonzero_blocks_without_overflow() -> Result<()> {
+    assert_eq!(volume_total(25, 4096, 25 * 4096)?, 25 * 4096);
+    assert!(volume_total(25, 4096, 25 * 4096 - 1).is_err());
+    assert!(volume_total(0, 4096, u64::MAX).is_err());
+    assert!(volume_total(4096, 0, u64::MAX).is_err());
+    assert!(volume_total(u64::MAX, 4096, u64::MAX).is_err());
+    Ok(())
+}
+
+#[test]
+fn actual_service_capacity_must_fit_the_worker_even_with_larger_declared_ceilings() -> Result<()> {
+    let minimum = ServiceMinimum {
+        memory: 41,
+        tasks: 10,
+        disk: 40,
+    };
+    minimum.check(41, 10, 40)?;
+    assert!(minimum.check(40, 10, 40).is_err());
+    assert!(minimum.check(41, 8, 40).is_err());
+    assert!(minimum.check(41, 9, 40).is_err());
+    assert!(minimum.check(41, 10, 39).is_err());
     Ok(())
 }
