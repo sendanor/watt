@@ -30,11 +30,11 @@ allocation without granting permission to share it. Neither the
 **Native execution.** [Cargo.toml](../Cargo.toml#L19) pins Wasmtime and
 `wasmtime-wasi` to 48.0.12 LTS with default features disabled. WATT requests
 `runtime`, `cranelift`, `std`, `gc-drc`, `anyhow` and `backtrace` for Wasmtime
-and `p1` for WASI. Neither requests `threads`. The [execution profile](../src/host.rs#L62)
+and `p1` for WASI. Neither requests `threads`. The [execution profile](../src/host.rs#L79)
 explicitly excludes threads for [cached engines](../src/host/cache.rs#L49)
-and [profiling](../src/measure/profile.rs#L12). Recheck Cargo feature
-unification before any change. [Pure run](../src/host.rs#L198) supplies
-no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L109).
+and [profiling](../src/measure/profile.rs#L27). Recheck Cargo feature
+unification before any change. [Pure run](../src/host.rs#L216) supplies
+no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L125).
 In 25.0.3 the [build feature](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L755-L776)
 set the [default](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L1821).
 
@@ -57,13 +57,13 @@ operator setting and evidence of need.
 
 * The [native host](../src/host.rs#L91) applies one optional `WATT_MEMORY_BYTES`
   grant to the program and any submitted test harness. If unset, the host
-  adds no byte cap. The [bundled measurement driver](../src/host.rs#L133) has a
+  adds no byte cap. The [bundled measurement driver](../src/host.rs#L149) has a
   separate scratch allowance.
 * Studio applies [one 8 MiB grant](../studio/runtime/src/lib.rs#L317) to
   the program and its submitted suite. The [private tool store](../studio/runtime/src/candidate.rs#L491)
   keeps its own 16 MiB limit. Guests cannot increase these grants.
 
-The [native limiter](../src/host/aggregate.rs#L27) and
+The [native limiter](../src/host/aggregate.rs#L26) and
 [Studio limiter](../studio/runtime/src/program.rs#L30) each track synchronous
 growth within a store. The [alias and growth checks](../tests/multi-memory/accounting/README.md)
 exercise unshared allocations. They do not prove accounting across workers.

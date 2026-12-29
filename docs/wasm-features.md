@@ -80,7 +80,7 @@ and `wasmtime-wasi` 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
 The WATT-142 candidate [pins both native crates](../Cargo.toml#L19) to
 [48.0.12](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12)
 on the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
-The [native execution profile](../src/host.rs#L62) enables `WASM2` plus
+The [native execution profile](../src/host.rs#L79) enables `WASM2` plus
 tail calls, extended constants and multiple memories. It disables branch
 hinting and keeps fuel accounting enabled. The [raw module checks](../tests/unit/engine_profile.rs)
 cover the command and profiling engines, including rejection of typed
@@ -245,7 +245,7 @@ checks those records and the exact candidate before integration. Keep the
 WATT-060 covers nullable function and external references in ordinary WAT.
 WATT-061 stays on hold pending its [separate execution checks](../tests/typed-references/README.md#native-experiment).
 The `gc-drc` feature of Wasmtime 48.0.12 supplies storage for `externref`.
-Both the [host](../src/host.rs#L62) and the [profiler](../src/measure/profile.rs#L12)
+Both the [host](../src/host.rs#L79) and the [profiler](../src/measure/profile.rs#L27)
 enable ordinary reference types and disable typed function references,
 Wasm GC and relaxed SIMD. Keep the [disabled proposals](../tests/references/disabled.txt)
 out of source builds and precompiled runs, including the profiler. Keep

@@ -44,7 +44,7 @@ validation error. No host configuration or WATT grant changes.
 ## Source inventory before activation
 
 These observations refer to the native and Studio lockfiles at `9a0afd4`.
-The [48.0.12 candidate](../../src/host.rs#L62) explicitly excludes memory64
+The [48.0.12 candidate](../../src/host.rs#L79) explicitly excludes memory64
 from ordinary and profiling engines.
 
 - Native `wat` 1.217.1 uses `wast` 217.0.1. Its `src/core/types.rs` limits
