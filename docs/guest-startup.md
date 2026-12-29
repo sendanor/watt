@@ -1,6 +1,6 @@
 # Where WATTLE startup time goes
 
-The [external report test](../tests/environment.rs#L4471) compares native and
+The [external report test](../tests/environment.rs#L4474) compares native and
 guest reports for four source layouts. It starts 24 direct shell sessions
 and 12 sessions that read commands from standard input. Four scripts must
 stop at the first rejection. No session inherits a previous store, disk
@@ -8,7 +8,7 @@ mutation, fuel grant or test verdict.
 
 ## Compiler selection on 29 December 2026
 
-The [host](../src/host.rs#L620) can run the compiler as a scoped checker or
+The [host](../src/host.rs#L1030) can run the compiler as a scoped checker or
 as a child of the WATTLE shell. At `7c17283` the checker already used the
 bundled engine. At `e91f297` the compiler child can also use it. Both engines
 validate modules and enforce fuel and deadlines. The bundled engine asks

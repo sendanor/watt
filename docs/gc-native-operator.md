@@ -1,7 +1,6 @@
-# WATT-067: native GC operator groundwork
+# WATT-067 native GC tests
 
-The proposed GC-specific host module is compiled only in tests on this
-candidate. It adds no executable, public profile request, production feature
+The GC-specific host module is compiled only in tests. It adds no executable, public profile request, production feature
 flag, capability or implicit resource allowance. The ordinary deterministic
 engine still rejects GC. It uses the previously verified raw Wasmtime 48
 reference and the same dependency/collector: deferred reference counting.
@@ -73,7 +72,16 @@ and requires its own reviewed resource/lifecycle proof.
   the other operator-only files, before accepting a combined campaign. Never
   remove the path from the inventory just because it is not publicly active.
 
-The current focused native unit test entry is the exact module filter
-`host::gc_profile::tests::gc_operator_` (four specific cases; check the
-actual exact names before executing). This is a source-only candidate, not an
-assertion that these tests or public GC are already accepted.
+## Reproduce the private checks
+
+Use a private working directory and the locked toolchain. Verify the four
+resource tests, two internal grant tests and one rejection test by name.
+
+```sh
+cargo test --locked --bin watt -- host::gc_profile::tests::gc_operator_
+cargo test --locked --features native-operator-profiles --bin watt -- native_operator::tests::gc_grant_
+cargo test --locked --features native-operator-profiles --test native-operator-profile -- --exact gc_is_not_selectable_or_inherited_by_other_operator_profiles
+```
+
+The [raw engine reference](../tests/gc/README.md) is a separate pair of
+tests. None of these commands grants public access to GC.
