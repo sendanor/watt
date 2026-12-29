@@ -20,6 +20,7 @@ import tomllib
 
 SHARDED = {"ai", "cli", "environment", "measure", "qa_regressions", "source_tools"}
 EXACT = runpy.run_path(str(Path(__file__).with_name("run-environment-exact.py")))
+OWNER = runpy.run_path(str(Path(__file__).with_name("coverage-owner.py")))
 STOP = threading.Event()
 PROGRESS = threading.Lock()
 LOCK = 9
@@ -341,6 +342,46 @@ def runtime_sha256(env):
     return hashlib.sha256(json.dumps(runtime).encode()).hexdigest()
 
 
+def collect_owner(work, command, identity, module, schema, tracer):
+    # The tracer has followed all descendants to exit. Require evidence
+    # for the exact libtest process and both waited-for children before
+    # adding owner read to either inode. The real leader keeps its PID.
+    require(type(tracer) is int and tracer > 0 and not STOP.is_set()
+            and os.getppid() == PARENT, "no completed restrictive group")
+    leader, expected, trace_sha = OWNER["proof"](work, command, module)
+    require(tracer not in {leader, *expected} and digest(command[0]) == identity,
+            "restrictive group producer changed")
+    prefix = OWNER["PREFIX"]
+    path = work / f"{prefix}-{module}-{leader}.profraw"
+    record = profile_record(path, prefix)
+    require(profile_schema(path) == schema and profile_record(path, prefix) == record,
+            "wrong unit leader before profile collection")
+    require(work_directory() == work and not STOP.is_set() and os.getppid() == PARENT,
+            "lost coverage run before restrictive collection")
+    items = OWNER["normalize"](work, prefix, module, expected, record["bytes"])
+    audit = {"tracer_pid": tracer, "trace_sha256": trace_sha, "profiles": items}
+    # Preserve the permission transition even if a later group fails.
+    write_json(work / "owner-collection.json", audit)
+    for row in items:
+        require(profile_schema(work / row["id"]) == schema, "wrong restrictive child counter schema")
+    return leader, audit
+
+
+def verify_owner(work, binary, group, leader):
+    audit = group["owner"]
+    require(json.loads(OWNER["trace_bytes"](work / "owner-collection.json"),
+                       object_pairs_hook=unique_pairs) == audit, "owner collection record changed")
+    pid, expected, trace_sha = OWNER["proof"](work, [binary, "--show-output", "--format", "pretty"],
+                                              leader["module"])
+    require(pid == leader["pid"] and trace_sha == audit["trace_sha256"]
+            and type(audit["tracer_pid"]) is int and audit["tracer_pid"] > 0
+            and audit["tracer_pid"] not in {pid, *expected}
+            and expected == {row["pid"]: row["case"] for row in audit["profiles"]}
+            and all(row["module"] == leader["module"] and row["bytes"] == leader["bytes"]
+                    for row in audit["profiles"]), "restrictive producer changed")
+    OWNER["verify"](work, audit["profiles"], group["profiles"])
+
+
 def verify_runtimes(work, receipts, slots):
     registrations = {p.stem.removeprefix("registered-"): p for p in work.glob("registered-*.json")}
     require(registrations.keys() == receipts.keys(), "missing or extra Cargo registrations")
@@ -407,6 +448,8 @@ def verify(work):
             records = group["profiles"]
             leader = leader_record(records, group["leader_pid"], reference["module"])
             require(leader["id"] == group["leader_profile"], "leader profile identity changed")
+            if OWNER["needed"](kind, group["names"]):
+                verify_owner(work, binary, group, leader)
             for record in records:
                 profile = record["id"]
                 require(Path(profile).name == profile and profile not in profiles
@@ -562,7 +605,9 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
         try:
             require(runtime_sha256(env) == runtime, "Cargo dispatch runtime changed")
             start = time.monotonic_ns()
-            status, output, pid = run(command, env, 600 * len(selected))
+            traced = OWNER["needed"](kind, selected)
+            actual = OWNER["trace"](work, command) if traced else command
+            status, output, pid = run(actual, env, 600 * len(selected))
             end = time.monotonic_ns()
         except (OSError, ValueError) as error:
             STOP.set()
@@ -570,7 +615,13 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
         try:
             require(status == 0 and group_pass(output, selected, len(names) - len(selected)),
                     "incomplete exact group verdict")
+            audit = {}
+            if traced:
+                pid, audit["owner"] = collect_owner(work, command, identity, discovery_record["module"],
+                                                    schema, pid)
             records = [profile_record(p, prefix) for p in sorted(work.glob(prefix + "-*.profraw"))]
+            if traced:
+                OWNER["verify"](work, audit["owner"]["profiles"], records)
             leader = leader_record(records, pid, discovery_record["module"])
             require(profile_schema(work / leader["id"]) == schema, "leader module schema differs from discovery")
             require(profile_record(work / leader["id"], prefix) == leader, "leader changed during decoding")
@@ -581,7 +632,7 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
                 print(f"Coverage dispatch: {kind}/{index} start_ns={start} finish_ns={end} "
                       f"leader={pid} status={status} verified_ns={time.monotonic_ns()} runtime_sha256={runtime} "
                       f"count={len(selected)} cases={','.join(selected)}", flush=True)
-            return True, output, {"index": index, "names": selected, "leader_pid": pid,
+            return True, output, {**audit, "index": index, "names": selected, "leader_pid": pid,
                                   "leader_profile": leader["id"], "profiles": records, "runtime_sha256": runtime}
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             STOP.set()

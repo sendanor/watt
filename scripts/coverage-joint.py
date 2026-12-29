@@ -191,6 +191,8 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
             prefix = f"group-{kind}-{index}"
             leader = SHARDS["leader_record"](group["profiles"], group["leader_pid"], reference["module"])
             require(leader["id"] == group["leader_profile"], "ordinary group producer differs")
+            if SHARDS["OWNER"]["needed"](kind, group["names"]):
+                SHARDS["verify_owner"](work, record["binary"], group, leader)
             for raw in group["profiles"]:
                 name = raw["id"]
                 require(Path(name).name == name and name not in all_profiles
