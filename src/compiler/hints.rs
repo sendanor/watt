@@ -4,13 +4,13 @@ use super::Indices;
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 use wasm_encoder::{reencode::Reencode, CustomSection, Encode, Function, Instruction, Module};
-use wasmparser::{BinaryReader, OperatorsReader};
+use wasmparser::{BinaryReader, FunctionBody, Operator, OperatorsReader};
 
 pub(crate) const NAME: &str = "metadata.code.branch_hint";
 
 #[derive(Default)]
 pub(crate) struct Section {
-    present: bool,
+    start: Option<usize>,
     rows: BTreeMap<u32, Vec<(u32, u8)>>,
 }
 
@@ -21,36 +21,92 @@ impl Section {
         code_started: bool,
         output: &mut Self,
     ) -> Result<()> {
+        self.decode(BinaryReader::new(data, 0), code_started)?;
+        output.start = self.start;
+        Ok(())
+    }
+
+    // A saved binary supplies absolute positions. Linking instead reports
+    // the original annotation and positions relative to its payload.
+    pub(crate) fn decode(
+        &mut self,
+        mut reader: BinaryReader<'_>,
+        code_started: bool,
+    ) -> Result<()> {
+        let start = reader.original_position();
         ensure!(
-            !code_started && !self.present,
-            "expected one branch hint section before code"
+            !code_started && self.start.is_none(),
+            "expected one branch hint section before code at byte {start}"
         );
         // The size in each record is a u32. wasmparser 0.217's typed
         // reader takes just one byte and rejects legal padded sizes.
-        let mut reader = BinaryReader::new(data, 0);
         for _ in 0..reader.read_var_u32()? {
+            let at = reader.original_position();
             let function = reader.read_var_u32()?;
             ensure!(
                 self.rows.keys().next_back() < Some(&function),
-                "unordered branch hint function {function}"
+                "unordered branch hint function {function} at byte {at}"
             );
             let mut sites = Vec::new();
             for _ in 0..reader.read_var_u32()? {
+                let at = reader.original_position();
                 let offset = reader.read_var_u32()?;
                 ensure!(
                     sites.last().map(|&(at, _)| at) < Some(offset),
-                    "unordered branch hint offset {offset}"
+                    "unordered branch hint offset {offset} in function {function} at byte {at}"
                 );
-                ensure!(reader.read_var_u32()? == 1, "expected one branch hint byte");
+                let at = reader.original_position();
+                ensure!(
+                    reader.read_var_u32()? == 1,
+                    "expected one branch hint byte in function {function} offset {offset} at byte {at}"
+                );
+                let at = reader.original_position();
                 let value = reader.read_u8()?;
-                ensure!(value <= 1, "invalid branch hint value {value}");
+                ensure!(
+                    value <= 1,
+                    "invalid branch hint value {value} in function {function} offset {offset} at byte {at}"
+                );
                 sites.push((offset, value));
             }
             self.rows.insert(function, sites);
         }
-        ensure!(reader.eof(), "trailing branch hint bytes");
-        self.present = true;
-        output.present = true;
+        ensure!(
+            reader.eof(),
+            "trailing branch hint bytes at byte {}",
+            reader.original_position()
+        );
+        self.start = Some(start);
+        Ok(())
+    }
+
+    // Check only referenced bodies before the profiling host runs the
+    // original module. A byte that looks like an opcode inside an immediate
+    // is never a valid target. Offsets start at the locals vector.
+    pub(crate) fn check_body(&mut self, function: u32, body: &FunctionBody<'_>) -> Result<()> {
+        let Some(row) = self.rows.remove(&function) else {
+            return Ok(());
+        };
+        let range = body.range();
+        let mut ops = body.get_operators_reader()?;
+        for (offset, _) in row {
+            ensure!(
+                (offset as usize) < range.len(),
+                "branch hint function {function} offset {offset} outside body at byte {}",
+                range.start
+            );
+            let at = range.start + offset as usize;
+            while !ops.eof() && ops.original_position() < at {
+                ops.read()?;
+            }
+            ensure!(
+                !ops.eof() && ops.original_position() == at,
+                "branch hint function {function} offset {offset} at byte {at} is not an instruction boundary"
+            );
+            ensure!(
+                matches!(ops.read()?, Operator::If { .. } | Operator::BrIf { .. }),
+                "branch hint function {function} offset {offset} at byte {at} requires if or br_if"
+            );
+        }
         Ok(())
     }
 
@@ -69,12 +125,17 @@ impl Section {
     }
 
     pub(crate) fn finish(self, code_started: bool) -> Result<()> {
+        let Some(start) = self.start else {
+            return Ok(());
+        };
         ensure!(
-            !self.present || code_started,
-            "branch hint section requires code"
+            code_started,
+            "branch hint section requires code (payload at byte {start})"
         );
         if let Some((index, _)) = self.rows.first_key_value() {
-            anyhow::bail!("branch hint for missing or imported function {index}");
+            anyhow::bail!(
+                "branch hint for missing or imported function {index} in section at byte {start}"
+            );
         }
         Ok(())
     }
@@ -94,7 +155,7 @@ impl Section {
     }
 
     pub(crate) fn emit(&self, module: &mut Module) {
-        if !self.present {
+        if self.start.is_none() {
             return;
         }
         module.section(&CustomSection {
