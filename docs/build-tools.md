@@ -113,8 +113,12 @@ reviewed inventory. Repeat with the other socket and job ID.
 ```sh
 WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build result --job JOB_A
 WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build artifact list --job JOB_A
-WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build artifact get --job JOB_A --artifact stdout
+WATT_BUILD_SOCKET="$FEATURE_A_SOCKET" watt build artifact get --job JOB_A --artifact stdout --json
 ```
+
+The first chunk starts at offset zero. Read the JSON `bytes` array.
+For each subsequent request add `--offset N`, where N is the total byte
+count already received. Stop at the listed length and verify the digest.
 
 The same candidate MCP request uses `build_submit` with
 `{"recipe":"test","source":"tests/feature-a.watt"}` and `build_result` with
