@@ -824,11 +824,7 @@ fn execute_command(
             // as a record, a scoped child or a standalone command.
             let bundled = (role == Role::Checker && bundled_tool(bytes, bundled_compiler()))
                 || bundled_tool(bytes, bundled_source());
-            let engine = if bundled {
-                cache::bundled_engine()?
-            } else {
-                cache::engine(true)?
-            };
+            let engine = cache::image_engine(bundled, !git && grant.is_none())?;
             let module = load(&engine, bytes)?;
             let mut mount = Mount::new(disk);
             mount.git = git;
