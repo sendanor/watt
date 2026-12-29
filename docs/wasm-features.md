@@ -26,8 +26,8 @@ with multiple inputs. Establish host budgets before adding memory features.
 Tail calls can use existing tables. Branch hints need instruction offsets
 and a narrowly defined annotation path before general metadata retention.
 Reference types precede typed calls and GC. Memory indices precede mixed
-address widths. Threads require a host and worker design before any shared
-execution. No feature grants a new import, tool permission or implicit runtime.
+address widths. The [Linux pair](threads.md) grants one fixed shared allocation
+to two supervised workers. No feature grants a new import, tool permission or implicit runtime.
 Changes to syntax, policy and ABI require a decision before implementation.
 
 ## Profile decisions of 28 December 2026
