@@ -49,6 +49,27 @@ ran one additional CLI test and replaced the unit results with a complete
 16,185 Rust lines, 1,524 functions and 11,675 executable WATT lines were
 covered. This records the supplement separately from the original failure.
 
+- [x] **WATT-059 · Branch hints** (Integrated) · `11476b2` · [Source](src/compiler.rs#L1406) · **DoD** Support the standard branch hint annotation and metadata.code.branch_hint section. Preserve hints by default. Validate and remap function indices and instruction offsets after linking and instrumentation. Reject a corrupt known hint at the original location and preserve the previous output. Reject malformed encodings, check unknown annotations against the selected WAT grammar and compare both branch outcomes with an unhinted module. Prove metadata retention independently of execution time. **Evidence** Local integration `11476b2` passed [62 C0, C1 and C3 checks](tests/branch-hints.mjs) and [four probe and trace checks](tests/profile-branch-hints.mjs). Independent review verified linked function references, both branch outcomes, offsets, failed rewrites and preserved output.
+- [x] **WATT-063 · Multiple memories** (Integrated) · `6739029` · [Source](src/compiler.rs#L1455) · **DoD** Select two distinct memories by name and index. Check cross-memory copies, data, SIMD loads, growth and effect ownership. Reject invalid indices and imports, trap on out-of-bounds access and verify isolation, aggregate limits and unchanged implicit memory zero. Count aliases once and prove growth accounting with a separate test driver budget as defined in WATT-070. **Evidence** Local integration `6739029` passed the [memory checks](tests/multi-memory/README.md) with C0, C1, C3 and both hosts. Independent review verified eight alias and isolation cases, an indexed SIMD load and 65536 bytes of growth in the selected memory.
+
+Independent QA verified both features on local `develop` at `0d1ab7e`.
+The [compatibility run](scripts/compat.sh) at `fbffe00` kept all 389 previous
+commands and added three. The separate bootstrap record verified source
+and tool identities and byte equality of C2 and C3. Only test files changed
+between that revision and the coverage checks.
+
+At `9e78fe6`, [coverage](scripts/coverage.sh) ran all 581 tests successfully
+but exited with status 1. Rust covered 17,677 of 17,695 lines. The test
+additions at `0d1ab7e` covered the missing paths. QA verified the combined
+evidence for 591 distinct tests, including the original 512 integration
+tests, all 78 unit tests from a fresh run and one new CLI test. The
+instrumented CLI matched the retained binary byte for byte. The combined
+profile kept its 8,324 original counters and added the new CLI observations.
+It used only the fresh unit profile. Independent reconstruction produced
+identical LCOV output across 66 Rust files, covering all 17,695 lines and
+1,664 functions. The seven unchanged WATT programs covered all 12,530
+executable lines in the original run.
+
 ## 27 December 2026 · Local verification
 
 The feature freeze brought the reviewed toolchain into local `develop` at `8e96b47`. Subsequent test changes through `74a2f25` reduced repeated setup and added an option to check two programs at a time. The full coverage run took longer. WATT-053 and WATT-054 record the separate measurements.
