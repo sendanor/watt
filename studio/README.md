@@ -203,9 +203,10 @@ Run `index` to list saved files and digests below the current directory. Use `in
 
 ## Build and host a copy
 
-For the Cloudflare-independent, loopback-only Node hosting groundwork, see
-[Host WATT Studio locally](local/README.md). Local UI and execution acceptance
-remain separate from the existing Sites deployment below.
+For a loopback-only Node installation with persistent SQLite and local
+owner authentication, see [Host WATT Studio locally](local/README.md).
+The [package comparison](local/README.md#package-verification) covers
+local execution and the offline Sites tests. Deployment is separate.
 
 Apply [migration 0003](site/drizzle/0003_disk_parts.sql) before using the indexed Worker. Back up the database first. Existing one-row workspaces stay readable and convert on the first successful save. After conversion, older Workers cannot read those workspaces. Restore the matching backup if rolling back the Worker. Each owner has a manifest and separately addressed source, artifact and toolset rows. A transactional batch checks the expected head and replaces changed rows only. Erasure removes both tables' owner records.
 

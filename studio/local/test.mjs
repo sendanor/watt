@@ -15,7 +15,7 @@ import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { serve } from "../site/worker/service.mjs";
 import { digest } from "../site/worker/access.mjs";
-// TODO WATT-134 Check the two staged entry points without changing the deployed host.
+// Check the two staged entry points without changing the deployed host.
 const origin = "http://127.0.0.1:8787";
 const migrations = new URL("../site/drizzle/", import.meta.url);
 
