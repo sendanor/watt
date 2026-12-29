@@ -223,18 +223,27 @@ pub(crate) fn unit_seal(cgroup_root: &Path, unit: &Path, limits: UnitLimits) -> 
     let pinned = pin_path(unit)?;
     let identity = pinned.metadata()?;
     check(identity.is_dir(), "expected worker cgroup directory")?;
-    let (mount, controls, (memory_capacity, task_capacity)) =
-        verify_unit_sample(cgroup_root, unit, limits, read_sample)?;
+    let sample = verify_unit_sample(cgroup_root, unit, limits, read_sample)?;
+    seal_unit_sample(unit, &pinned, &identity, sample)
+}
+
+fn seal_unit_sample(
+    unit: &Path,
+    pinned: &fs::File,
+    identity: &fs::Metadata,
+    sample: (u64, UnitLimits, (u64, u64)),
+) -> Result<UnitSeal> {
+    let (mount, controls, (memory_capacity, task_capacity)) = sample;
     let current = pin_path(unit)?;
     check(
-        fd_mount_id(&pinned)? == mount
+        fd_mount_id(pinned)? == mount
             && fd_mount_id(&current)? == mount
-            && id(&identity) == id(&current.metadata()?),
+            && id(identity) == id(&current.metadata()?),
         "worker cgroup changed during verification",
     )?;
     Ok(UnitSeal {
         mount,
-        directory: id(&identity),
+        directory: id(identity),
         controls,
         memory_capacity,
         task_capacity,

@@ -1349,3 +1349,153 @@ fn queued_rust_job_cannot_claim_profiles_before_the_worker_runs() -> Result<()> 
     assert!(!f.profiles.join(identity.job).try_exists()?);
     Ok(())
 }
+
+#[test]
+fn refused_thread_start_retires_the_unlaunched_lease() -> Result<()> {
+    use std::io::ErrorKind;
+    let f = Fixture::new()?;
+    let mut p = f.project("spawn")?;
+    let name = "never-started";
+    let work = p.storage.join(name);
+    DirBuilder::new().mode(0o700).create(&work)?;
+    let mut reservation = f
+        .policy(0)?
+        .prepare(&p, name, Scratch(work.clone()), false, None)?;
+    assert!(reservation.start(&available())?);
+    reservation.before_spawn();
+    p.reservations.insert(name.into(), reservation);
+    assert!(p.settle_reservation(name).is_err());
+    assert!(work.is_dir() && f.profiles.join(name).is_dir());
+    // Supply a thread creation error at the spawn boundary without changing
+    // process limits for unrelated tests.
+    let error = p
+        .record_spawn(name, Err(ErrorKind::WouldBlock.into()))
+        .err()
+        .context("unexpected worker")?;
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(p.reservations.is_empty());
+    assert!(!work.try_exists()? && !f.profiles.join(name).try_exists()?);
+    assert_eq!(
+        fs::read_to_string(f.root.0.join("ledger/ledger"))?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn deadline_crossed_during_admission_retires_the_active_lease() -> Result<()> {
+    use crate::build_jobs::{AdmissionMode, Input};
+    let f = Fixture::new()?;
+    let mut p = f.project("late")?;
+    let policy = f.policy(0)?;
+    let id = p.submit_inner(
+        Recipe::Test,
+        Input::Source(Path::new("short.watt")),
+        None,
+        Some((&policy, AdmissionMode::Queue(1))),
+        |_| Ok(()),
+    )?;
+    assert!(p
+        .reservations
+        .get_mut(&id.job)
+        .unwrap()
+        .start_now(&available())?);
+    let mut pending = p.pending.take().unwrap();
+    let limit = p.limits.time;
+    pending.since = Instant::now()
+        .checked_sub(limit)
+        .context("test monotonic clock")?;
+    p.launch_admitted(id.job.clone(), pending)?;
+    // Reading the result can itself settle a reservation. Check first.
+    assert!(p.reservations.is_empty());
+    assert!(!p.storage.join(&id.job).try_exists()? && !f.profiles.join(&id.job).try_exists()?);
+    let receipt = p.result(&id.job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("host admission wait deadline exceeded")
+    );
+    assert!(receipt.queued_for.is_some_and(|elapsed| elapsed >= limit));
+    assert_eq!(receipt.elapsed, Duration::ZERO);
+    assert!(receipt.exit_code.is_none());
+    assert!(p.jobs[&id.job].worker.is_none() && p.list(&id.job)?.is_empty());
+    assert!(p.reservations.is_empty());
+    assert!(!p.storage.join(&id.job).try_exists()? && !f.profiles.join(&id.job).try_exists()?);
+    assert_eq!(
+        fs::read_to_string(f.root.0.join("ledger/ledger"))?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_worker_distinguishes_empty_inventory_from_child_failure() -> Result<()> {
+    use crate::build_jobs::snapshot::{SavedPair, SUITE, TARGET};
+    for (source, code) in [
+        ("(module)", None),
+        (
+            r#"(module (func (export "test_one") (result i32) i32.const 1))"#,
+            Some(7),
+        ),
+    ] {
+        let f = Fixture::new()?;
+        fs::remove_file(&f.compiler)?;
+        fs::write(
+            &f.compiler,
+            br#"#!/bin/sh
+set -eu
+[ "$*" = "test ./suite.wasm --target ./target.wasm --no-cache" ] || exit 8
+exit 7
+"#,
+        )?;
+        fs::set_permissions(&f.compiler, fs::Permissions::from_mode(0o500))?;
+        let mut p = f.project("saved")?;
+        let suite = p.root.join(SUITE);
+        let target = p.root.join(TARGET);
+        for (path, module) in [(&suite, source), (&target, "(module)")] {
+            fs::write(path, wat::parse_str(module)?)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+        }
+        p.saved = Some(Arc::new(SavedPair::open(
+            &p.root,
+            [digest(&suite)?, digest(&target)?],
+            p.limits.input_bytes,
+        )?));
+        let id = p.submit_reserved(Recipe::Test, Path::new(SUITE), &f.policy(0)?, &available())?;
+        let receipt = p.result(&id.job)?;
+        assert_eq!(receipt.status, Status::Failed);
+        assert_eq!(receipt.exit_code, code);
+        assert_eq!(
+            receipt.error.as_deref(),
+            code.is_none().then_some("empty saved suite inventory")
+        );
+        assert!(p.list(&id.job)?.is_empty() && p.reservations.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_binding_rejects_non_unicode_store_without_ledger_change() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new()?;
+    let p = f.project("encoding")?;
+    let store = f.root.0.join(std::ffi::OsStr::from_bytes(b"products-\xff"));
+    DirBuilder::new().mode(0o700).create(&store)?;
+    let policy = f.policy(0)?.retained_products(store)?;
+    let ledger = f.root.0.join("ledger/ledger");
+    let before = fs::read(&ledger)?;
+    let error = policy
+        .journal_binding(&p)
+        .err()
+        .context("unexpected binding")?;
+    assert!(error.is::<serde_json::Error>());
+    assert_eq!(fs::read(ledger)?, before);
+    Ok(())
+}

@@ -509,3 +509,27 @@ fn pinned_control_read_requires_the_exact_mount_and_a_regular_file() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn unit_seal_rejects_a_different_directory_on_the_same_mount() -> Result<()> {
+    let path = Path::new("/proc").join(std::process::id().to_string());
+    let pinned = pin_path(&path)?;
+    let replacement = path.join("task");
+    let mount = fd_mount_id(&pinned)?;
+    assert_eq!(fd_mount_id(&pin_path(&replacement)?)?, mount);
+    let (_, controls, capacities) =
+        verify_unit_sample(Path::new(ROOT), Path::new(UNIT), UNIT_CEILINGS, read_unit)?;
+    // Only the final directory comparison is under test. No cgroup
+    // controls are changed and no successful seal is accepted here.
+    let result = seal_unit_sample(
+        &replacement,
+        &pinned,
+        &pinned.metadata()?,
+        (mount, controls, capacities),
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "worker cgroup changed during verification"
+    );
+    Ok(())
+}

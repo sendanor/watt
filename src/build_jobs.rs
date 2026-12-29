@@ -1115,22 +1115,7 @@ impl Project {
             }
             (start.elapsed(), result)
         });
-        let worker = match worker {
-            Ok(worker) => {
-                if let Some(r) = self.reservations.get_mut(&name) {
-                    r.spawned();
-                }
-                worker
-            }
-            Err(error) => {
-                if let Some(r) = self.reservations.get_mut(&name) {
-                    r.spawn_failed();
-                    self.settle_reservation(&name)
-                        .context("retain unsettled host admission after spawn failure")?;
-                }
-                return Err(error.into());
-            }
-        };
+        let worker = self.record_spawn(&name, worker)?;
         Ok(Job {
             receipt: Receipt {
                 identity: identity.clone(),
@@ -1144,6 +1129,29 @@ impl Project {
             worker: Some(worker),
             products: Vec::new(),
         })
+    }
+
+    fn record_spawn(
+        &mut self,
+        name: &str,
+        worker: std::io::Result<JoinHandle<Completion>>,
+    ) -> Result<JoinHandle<Completion>> {
+        match worker {
+            Ok(worker) => {
+                if let Some(r) = self.reservations.get_mut(name) {
+                    r.spawned();
+                }
+                Ok(worker)
+            }
+            Err(error) => {
+                if let Some(r) = self.reservations.get_mut(name) {
+                    r.spawn_failed();
+                    self.settle_reservation(name)
+                        .context("retain unsettled host admission after spawn failure")?;
+                }
+                Err(error.into())
+            }
+        }
     }
 
     // Expiry never depends on a valid resource observation. Detach the
@@ -1222,6 +1230,10 @@ impl Project {
             Ok(true) => {}
         }
         let pending = self.pending.take().context("missing queued snapshot")?;
+        self.launch_admitted(id, pending)
+    }
+
+    fn launch_admitted(&mut self, id: String, pending: PendingAdmission) -> Result<()> {
         let waited = pending.since.elapsed();
         if waited >= self.limits.time {
             // The durable start transaction may itself cross the wait bound.

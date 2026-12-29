@@ -1205,3 +1205,69 @@ fn stop_requires_manager_collection_and_an_empty_or_deleted_original_leaf() -> R
     assert_eq!(stop()?.identity(), &leaf);
     Ok(())
 }
+
+#[test]
+fn zero_grace_kills_only_the_owned_helper_and_allows_explicit_wait() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let scratch = Scratch::new()?;
+    // The parent holds the only writer. The child cannot finish its read
+    // before the helper receives the signal or the parent drops the pipe.
+    let helper = scratch.tool("read-pipe", "read -r input")?;
+    let mut child = Command::new(helper.path())
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    reap_helper(&mut child, Duration::ZERO);
+    let status = child.wait()?;
+    assert_eq!(status.signal(), Some(9));
+    assert_eq!(child.try_wait()?, Some(status));
+    Ok(())
+}
+
+#[test]
+fn gate_accept_propagates_a_socket_that_is_not_listening() -> Result<()> {
+    use rustix::net::{socket_with, AddressFamily, SocketFlags, SocketType};
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let listener = UnixListener::from(socket);
+    let error = accept_gate(&listener, Duration::from_secs(1)).unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::INVAL.raw_os_error())
+    );
+    Ok(())
+}
+
+#[test]
+fn collected_name_does_not_retire_a_leaf_behind_a_replaced_slice() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let manager = scratch.local_manager()?;
+    let mut leaf = scratch.local_leaf(&manager, &prepared())?;
+    let slice = manager.manager_path.join("app.slice");
+    fs::create_dir(&slice)?;
+    let nested = slice.join(&leaf.unit);
+    fs::rename(&leaf.cgroup, &nested)?;
+    leaf.cgroup = nested;
+    let held = pin_path(&leaf.cgroup)?;
+    assert_eq!(id(&held.metadata()?), (leaf.device, leaf.inode));
+    // The local manager reports collection. A non-directory ancestor is
+    // an observation error, never proof that the original leaf was deleted.
+    fs::rename(&slice, scratch.0.join("saved.slice"))?;
+    fs::write(&slice, b"unrelated")?;
+    let error = manager.stop_verified(&leaf, &held, LIMITS).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "expected pinned directory without symlinks"
+    );
+    assert_eq!(fs::read_to_string(scratch.0.join("stopped"))?, leaf.unit);
+    assert!(populated(&held, manager.mount)?);
+    assert_eq!(fs::read(slice)?, b"unrelated");
+    Ok(())
+}

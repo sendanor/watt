@@ -468,6 +468,27 @@ impl manager::Authorization for Approval<'_, '_> {
     }
 }
 
+// A prewrite refusal proves the old queue is still intact. Any other
+// journal write failure may have made the admission durable.
+fn record_admission(
+    recording: &mut bool,
+    journal: &mut journal::Journal,
+    id: &str,
+    binding: JobBinding,
+    submitted: Vec<u8>,
+) -> io::Result<()> {
+    *recording = true;
+    let result = journal.admitting(id, binding, submitted);
+    if result.as_ref().is_err_and(journal::rejected_before_write) {
+        *recording = false;
+    }
+    result
+}
+
+fn admission_requires_hold(recording: bool, error: &io::Error) -> bool {
+    recording || admission::may_be_published(error)
+}
+
 impl Project {
     /// Operator-only stop of a still-live original gate under exclusive
     /// ownership of the same journal and retained store. The host grants
@@ -724,24 +745,21 @@ impl Project {
             .context("missing pending lease")?;
         let submitted = serde_json::to_vec(&identity)?;
         let mut recording = false;
-        match reservation.start_recorded(available, || {
+        let result = reservation.start_recorded(available, || {
             // Refresh free space under the same ledger gate that verified
             // this job against the aggregate reservation and current peers.
             watch.observe()?;
             let mut journal = queue.journal().map_err(io::Error::other)?;
-            recording = true;
-            let result = journal.admitting(id, binding, submitted);
-            if result.as_ref().is_err_and(journal::rejected_before_write) {
-                recording = false;
-            }
-            result
-        }) {
+            record_admission(&mut recording, &mut journal, id, binding, submitted)
+        });
+        match result {
             Ok(false) => return Ok(false),
-            Err(e) if !recording && !admission::may_be_published(&e) => return Err(e.into()),
-            Err(e) => {
-                reservation.before_spawn();
-                self.pending = None;
-                return Err(e.into());
+            Err(error) => {
+                if admission_requires_hold(recording, &error) {
+                    reservation.before_spawn();
+                    self.pending = None;
+                }
+                return Err(error.into());
             }
             Ok(true) => {}
         }
@@ -945,6 +963,70 @@ fn only_completed_commands_have_a_build_terminal_status() -> Result<()> {
             completed_status(status).unwrap_err().to_string(),
             "missing completed build command"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_distinguishes_prewrite_refusal_from_unsettled_journal() -> Result<()> {
+    use crate::build_jobs::Scratch;
+    use journal::{Budget, Journal, State};
+    use sha2::{Digest, Sha256};
+
+    let home = PathBuf::from(std::env::var_os("HOME").context("private HOME")?);
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let root = home.join(format!(".watt-admission-test-{}", uuid.trim()));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let _scratch = Scratch(root.clone());
+    let owner = [7; 32];
+    let budget = Budget {
+        bytes: 16384,
+        jobs: 1,
+    };
+    let mut journal = Journal::initialize(&root, owner, budget)?;
+    let submission = br#"{"job":"attempt"}"#;
+    let binding = JobBinding {
+        generation: journal.allocate_generation()?,
+        ticket: [8; 32],
+        submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(submission)
+            .finalize()
+            .into(),
+    };
+    journal.queue("attempt", binding)?;
+    drop(journal);
+    let prior = fs::read(root.join("journal"))?;
+    let staged = root.join("journal.next");
+    for uncertain in [false, true] {
+        let bytes = if uncertain {
+            budget.bytes
+        } else {
+            prior.len() as u64
+        };
+        let mut journal = Journal::open(&root, owner, Budget { bytes, ..budget })?;
+        if uncertain {
+            fs::write(&staged, b"unfinished")?;
+        }
+        let mut recording = false;
+        let result = record_admission(
+            &mut recording,
+            &mut journal,
+            "attempt",
+            binding,
+            submission.to_vec(),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(admission_requires_hold(recording, &error), uncertain);
+        assert_eq!(recording, uncertain);
+        assert_eq!(fs::read(root.join("journal"))?, prior);
+        if uncertain {
+            assert_eq!(error.to_string(), "journal files are missing or unsettled");
+            assert_eq!(fs::read(&staged)?, b"unfinished");
+        } else {
+            assert_eq!(error.to_string(), "journal metadata byte budget exceeded");
+            assert_eq!(journal.record("attempt", binding)?.state, State::Queued);
+            assert!(!staged.try_exists()?);
+        }
     }
     Ok(())
 }

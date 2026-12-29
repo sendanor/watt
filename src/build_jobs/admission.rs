@@ -127,6 +127,9 @@ fn checked_pin(path: &Path, expected: Option<Identity>) -> Result<(File, fs::Met
             && expected.is_none_or(|value| value == id(&pinned)),
         "resource changed opening pinned identity",
     )?;
+    finish_pin(path, file, pinned)
+}
+fn finish_pin(path: &Path, file: File, pinned: fs::Metadata) -> Result<(File, fs::Metadata)> {
     trusted_ancestors(path)?;
     check(
         same_meta(&physical(path)?, &pinned),
@@ -151,6 +154,14 @@ fn parse_mount_id(info: &str) -> Result<u64> {
 fn mount_probe(path: &Path, expected: Identity) -> Result<(fs::Metadata, u64)> {
     let (file, pinned) = checked_pin(path, Some(expected))?;
     let mount = fd_mount_id(&file)?;
+    finish_mount_probe(path, &file, pinned, mount)
+}
+fn finish_mount_probe(
+    path: &Path,
+    file: &File,
+    pinned: fs::Metadata,
+    mount: u64,
+) -> Result<(fs::Metadata, u64)> {
     trusted_ancestors(path)?;
     check(
         same_meta(&physical(path)?, &pinned) && same_meta(&file.metadata()?, &pinned),
@@ -375,6 +386,13 @@ struct Resource {
     mode: Mode,
 }
 impl Resource {
+    fn recovery_input(&self, pin: &str) -> Result<(File, fs::Metadata)> {
+        let fd = sealed_input(&self.path, pin, true)?;
+        let metadata = fd.metadata()?;
+        check(id(&metadata) == self.identity, "recovery compiler changed")?;
+        Ok((fd, metadata))
+    }
+
     fn check_mode(meta: &fs::Metadata, mode: &Mode) -> Result<()> {
         let owner = uid()?;
         match mode {
@@ -609,6 +627,22 @@ struct Store {
     identity: Identity,
     owner: Option<[u8; 32]>,
     bytes: u64,
+}
+
+impl Store {
+    fn charge(&mut self, retention: &Retention<'_>, disk: u64) -> Result<()> {
+        check(
+            self.owner == Some(retention.owner)
+                && self.bytes == retention.previous
+                && retention.additional <= disk,
+            "retained storage grant differs from active claim",
+        )?;
+        self.bytes = self
+            .bytes
+            .checked_add(retention.additional)
+            .ok_or_else(|| invalid("retained storage overflow"))?;
+        Ok(())
+    }
 }
 
 pub(super) struct Retention<'a> {
@@ -1086,12 +1120,7 @@ impl Pool {
         let Mode::Read(pin) = &compiler.mode else {
             return Err(invalid("missing sealed recovery compiler"));
         };
-        let fd = sealed_input(&compiler.path, pin, true)?;
-        let metadata = fd.metadata()?;
-        check(
-            id(&metadata) == compiler.identity,
-            "recovery compiler changed",
-        )?;
+        let (fd, metadata) = compiler.recovery_input(pin)?;
         {
             use sha2::{Digest, Sha256};
             let mut hash = Sha256::new();
@@ -1209,23 +1238,26 @@ impl Pool {
         check(created, "new admission gate already exists")?;
         pool.gate = Some(id(&gate.metadata()?));
         pool.epoch = Some(new_epoch()?);
+        pool.initialize_locked(gate)
+    }
+    fn initialize_locked(self, gate: File) -> Result<Self> {
         check(
-            matches!(fs::symlink_metadata(root.join("ledger")),Err(e) if e.kind()==io::ErrorKind::NotFound),
+            matches!(fs::symlink_metadata(self.root.join("ledger")),Err(e) if e.kind()==io::ErrorKind::NotFound),
             "new admission ledger already exists",
         )?;
-        pool.store(&Ledger {
-            gate: pool.gate.unwrap(),
-            epoch: pool.epoch.unwrap(),
-            namespace: pool.namespace,
-            mount: pool.mount,
-            budget: pool.budget.clone(),
+        self.store(&Ledger {
+            gate: self.gate.unwrap(),
+            epoch: self.epoch.unwrap(),
+            namespace: self.namespace,
+            mount: self.mount,
+            budget: self.budget.clone(),
             next: 1,
             entries: BTreeMap::new(),
             stores: BTreeMap::new(),
         })?;
-        pool.load()?;
+        self.load()?;
         drop(gate);
-        Ok(pool)
+        Ok(self)
     }
     /// Reopen only an already-provisioned epoch. Missing or damaged controls
     /// are never interpreted as an empty pool, even after a controller crash.
@@ -1287,15 +1319,18 @@ impl Pool {
         Ok(identity)
     }
 
+    fn confirm_store(&self, store: &Store, identity: Identity) -> Result<()> {
+        check(
+            store.identity == identity,
+            "retained store identity differs",
+        )?;
+        self.sync_root()
+    }
     pub(super) fn protect_store(&self, root: &Path) -> Result<()> {
         self.transaction(|ledger| {
             let identity = self.retention_identity(root)?;
             if let Some(store) = ledger.stores.get(root) {
-                check(
-                    store.identity == identity,
-                    "retained store identity differs",
-                )?;
-                return self.sync_root();
+                return self.confirm_store(store, identity);
             }
             check(
                 !root.starts_with(&self.root)
@@ -1373,10 +1408,20 @@ impl Pool {
     fn lock(&self, initialize: bool, wait: std::time::Duration) -> Result<(File, bool)> {
         trusted_ancestors(&self.root)?;
         self.mount_view()?;
+        self.lock_after_mount(initialize, wait)
+    }
+    fn lock_after_mount(
+        &self,
+        initialize: bool,
+        wait: std::time::Duration,
+    ) -> Result<(File, bool)> {
         check(
             private_directory(&self.root)? == self.identity,
             "admission directory changed",
         )?;
+        self.lock_gate(initialize, wait)
+    }
+    fn lock_gate(&self, initialize: bool, wait: std::time::Duration) -> Result<(File, bool)> {
         let p = self.root.join("gate");
         // Exclusive creation avoids following an existing link. Reopen only
         // after checking the inode and control-file mode; recheck after lock.
@@ -1409,10 +1454,22 @@ impl Pool {
             (existing()?, false)
         };
         control(&f.metadata()?)?;
+        Self::wait_for_gate(&f, wait)?;
+        let m = fs::symlink_metadata(&p)?;
+        control(&m)?;
+        check(
+            id(&m) == id(&f.metadata()?)
+                && private_directory(&self.root)? == self.identity
+                && self.gate.is_none_or(|expected| expected == id(&m)),
+            "admission gate changed",
+        )?;
+        Ok((f, created))
+    }
+    fn wait_for_gate(f: &File, wait: std::time::Duration) -> Result<()> {
         let start = std::time::Instant::now();
         loop {
             match f.try_lock() {
-                Ok(()) => break,
+                Ok(()) => return Ok(()),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if start.elapsed() >= wait {
                         return Err(io::Error::new(
@@ -1425,15 +1482,6 @@ impl Pool {
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
         }
-        let m = fs::symlink_metadata(&p)?;
-        control(&m)?;
-        check(
-            id(&m) == id(&f.metadata()?)
-                && private_directory(&self.root)? == self.identity
-                && self.gate.is_none_or(|expected| expected == id(&m)),
-            "admission gate changed",
-        )?;
-        Ok((f, created))
     }
     fn load(&self) -> Result<Ledger> {
         let p = self.root.join("ledger");
@@ -1532,12 +1580,15 @@ impl Pool {
             return Err(io::Error::other("injected ledger directory sync failure"));
         }
         let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
+        Self::sync_pinned_directory(&pinned, &meta)
+    }
+    fn sync_pinned_directory(pinned: &File, meta: &fs::Metadata) -> Result<()> {
         check(meta.is_dir(), "admission root not a directory")?;
         // Reopen only the already-pinned directory, never a pathname
         // which could have been replaced by a FIFO/device.
-        let directory = File::open(descriptor(&pinned))?;
+        let directory = File::open(descriptor(pinned))?;
         check(
-            same_meta(&directory.metadata()?, &meta),
+            same_meta(&directory.metadata()?, meta),
             "admission directory changed opening for sync",
         )?;
         directory.sync_all()?;
@@ -1720,16 +1771,7 @@ impl Lease {
                     .stores
                     .get_mut(retention.root)
                     .ok_or_else(|| invalid("missing retained store at retirement"))?;
-                check(
-                    store.owner == Some(retention.owner)
-                        && store.bytes == retention.previous
-                        && retention.additional <= claim.disk,
-                    "retained storage grant differs from active claim",
-                )?;
-                store.bytes = store
-                    .bytes
-                    .checked_add(retention.additional)
-                    .ok_or_else(|| invalid("retained storage overflow"))?;
+                store.charge(retention, claim.disk)?;
             }
             // The final authority check and journal commit run with this
             // exact claim locked. An error keeps the reservation intact.

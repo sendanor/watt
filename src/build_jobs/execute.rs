@@ -435,7 +435,6 @@ pub(super) fn audit(
     profiles: &Path,
     record: &[u8],
 ) -> Result<()> {
-    use std::io::Write;
     let pin = &placement.audit_dir;
     let meta = pin.metadata()?;
     let current = pin_path(profiles)?.metadata()?;
@@ -460,21 +459,37 @@ pub(super) fn audit(
     let input = WatchedTree::new(work)?;
     tree_blocks(&input, &mut used, placement.limit.disk, &limits)?;
     tree_blocks(&output, &mut used, placement.limit.disk, &limits)?;
+    write_audit(
+        pin,
+        record,
+        ResourceMonitor {
+            work: input,
+            profiles: output,
+            budget: &placement.limit,
+        },
+        &limits,
+    )
+}
+
+// Retain the record only after rechecking both pinned trees with the
+// actual allocation. Removal stays relative to the original directory.
+fn write_audit(
+    pin: &File,
+    record: &[u8],
+    monitor: ResourceMonitor<'_>,
+    limits: &Limits<'_>,
+) -> Result<()> {
+    use std::io::Write;
     let path = descriptor(pin).join("worker-error.json");
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    let write = || -> Result<()> {
+    let mut write = || -> Result<()> {
         file.write_all(record)?;
         file.sync_data()?;
-        ResourceMonitor {
-            work: input,
-            profiles: output,
-            budget: &placement.limit,
-        }
-        .disk(&limits)
+        monitor.disk(limits)
     };
     if let Err(error) = write() {
         let _ = fs::remove_file(path);
@@ -1130,6 +1145,105 @@ mod tests {
     }
 
     #[test]
+    fn audit_removes_record_when_work_changes_after_preflight() -> Result<()> {
+        let temp = std::env::temp_dir().canonicalize()?;
+        let path = temp.join(format!(
+            "watt-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let root = super::super::Scratch(path);
+        let work = root.0.join("work");
+        let profiles = root.0.join("profiles");
+        for dir in [&work, &profiles] {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        let pin = pin_path(&profiles)?;
+        let record = br#"{"error":"test worker stopped"}"#;
+        let file = profiles.join("worker-error.json");
+        let budget = Resources {
+            memory: 1,
+            disk: 1 << 20,
+            tasks: 1,
+            service_unit: None,
+        };
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: budget.disk,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: &AtomicBool::new(false),
+        };
+        let watch = || -> Result<ResourceMonitor<'_>> {
+            Ok(ResourceMonitor {
+                work: WatchedTree::new(&work)?,
+                profiles: WatchedTree::new(&profiles)?,
+                budget: &budget,
+            })
+        };
+        let monitor = watch()?;
+        monitor.disk(&limits)?;
+        let original = root.0.join("original");
+        fs::rename(&work, &original)?;
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        let error = write_audit(&pin, record, monitor, &limits).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "WATT job directory changed during sampling"
+        );
+        assert!(!file.try_exists()?);
+        fs::remove_dir(&work)?;
+        fs::rename(&original, &work)?;
+        write_audit(&pin, record, watch()?, &limits)?;
+        assert_eq!(fs::read(&file)?, record.as_slice());
+        let conflict = write_audit(&pin, b"replacement", watch()?, &limits).unwrap_err();
+        assert_eq!(
+            conflict.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(file)?, record.as_slice());
+        Ok(())
+    }
+
+    fn wait_owned(child: &mut Child, end: Instant) -> Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("owned fixture did not stop after stdin EOF");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn stalled_fixture_is_reaped_on_cleanup_deadline() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        // Hold the only writer open so the shell cannot observe EOF before
+        // the deadline. The helper owns and waits for this child only.
+        let (reader, writer) = io::pipe()?;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "IFS= read -r line || :"])
+            .stdin(reader)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = wait_owned(&mut child, Instant::now());
+        drop(writer);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "owned fixture did not stop after stdin EOF"
+        );
+        assert_eq!(child.try_wait()?.unwrap().signal(), Some(9));
+        Ok(())
+    }
+
+    #[test]
     fn owned_child_keeps_pipe_open_until_explicitly_reaped() -> Result<()> {
         let cancelled = AtomicBool::new(false);
         let done = AtomicBool::new(true);
@@ -1163,17 +1277,7 @@ mod tests {
         // Always release the owned rendezvous and reap only this Child.
         drop(child.stdin.take());
         let end = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= end {
-                let _ = child.kill();
-                child.wait()?;
-                anyhow::bail!("owned fixture did not stop after stdin EOF");
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = wait_owned(&mut child, end)?;
         assert!(status.success());
         outcome
     }

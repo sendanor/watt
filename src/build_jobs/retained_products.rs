@@ -138,6 +138,21 @@ impl Verified {
     }
 }
 
+// A name can appear after the empty-directory check. Never truncate it.
+fn create_product(directory: &File, item: &Artifact, bytes: &[u8]) -> Result<FileIdentity> {
+    let mut file = File::from(openat(
+        directory,
+        item.name,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    file.write_all(bytes)?;
+    file.set_permissions(fs::Permissions::from_mode(0o400))?;
+    file.sync_all()?;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino(), fd_mount_id(&file)?))
+}
+
 /// The operator provisions a new empty directory per ticket, outside
 /// project trees. Create each fixed product once and leave partial state for
 /// reconciliation on failure. The enclosing journal is the publication
@@ -167,17 +182,7 @@ pub fn seal(
     );
     let mut created = Vec::with_capacity(products.len());
     for (item, bytes) in products {
-        let mut file = File::from(openat(
-            &directory,
-            item.name,
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(0o400))?;
-        file.sync_all()?;
-        let meta = file.metadata()?;
-        created.push((meta.dev(), meta.ino(), fd_mount_id(&file)?));
+        created.push(create_product(&directory, item, bytes)?);
     }
     directory.sync_all()?;
     parent_fd.sync_all()?;
@@ -409,6 +414,18 @@ mod tests {
             missing.downcast_ref::<rustix::io::Errno>(),
             Some(&rustix::io::Errno::NOENT)
         );
+        // An intervening writer claims the name after we pinned the empty directory.
+        let collision = path.join("module.wasm");
+        write(&collision, b"prior product")?;
+        let original = file_id(&fs::metadata(&collision)?);
+        let refused = create_product(&empty, module.info(), WASM).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::EXIST)
+        );
+        assert_eq!(fs::read(&collision)?, b"prior product");
+        assert_eq!(file_id(&fs::metadata(&collision)?), original);
+        fs::remove_file(collision)?;
         let sealed = seal(&path, &receipt, &products, 8)?;
         let file = path.join("module.wasm");
         let before = fs::metadata(&file)?;

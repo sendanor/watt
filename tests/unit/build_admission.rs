@@ -1844,3 +1844,153 @@ fn activation_staging_failure_never_commits_or_overwrites_a_collision() -> Resul
     assert!(!pool.root.join("other-operation").exists());
     Ok(())
 }
+
+#[test]
+fn compiler_replacement_invalidates_pin_mount_and_recovery() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let path = f.0.join("compiler");
+    let bytes = b"sealed executable";
+    let pin = format!("{:x}", Sha256::digest(bytes));
+    let install = || -> Result<()> {
+        fs::write(&path, bytes)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))
+    };
+    install()?;
+    let compiler = Resource::new(&path, Mode::Read(pin.clone()))?;
+    let (fd, meta) = checked_pin(&path, Some(compiler.identity))?;
+    let mount = fd_mount_id(&fd)?;
+    fs::rename(&path, f.0.join("original"))?;
+    install()?;
+    assert_ne!(id(&fs::metadata(&path)?), compiler.identity);
+    assert_eq!(
+        finish_mount_probe(&path, &fd, meta.clone(), mount)
+            .unwrap_err()
+            .to_string(),
+        "resource changed during mount probe"
+    );
+    assert_eq!(
+        finish_pin(&path, fd, meta).unwrap_err().to_string(),
+        "resource path changed after pin"
+    );
+    assert_eq!(
+        compiler.recovery_input(&pin).unwrap_err().to_string(),
+        "recovery compiler changed"
+    );
+    Ok(())
+}
+
+#[test]
+fn new_ledger_collision_after_gate_creation_preserves_file() -> Result<()> {
+    let f = Fixture::new();
+    let root = f.dir("ledger");
+    let mut pool = Pool::checked(&root, budget())?;
+    let (gate, created) = pool.lock(true, LOCK_WAIT)?;
+    assert!(created);
+    pool.gate = Some(id(&gate.metadata()?));
+    pool.epoch = Some(new_epoch()?);
+    let path = root.join("ledger");
+    fs::write(&path, b"prior contents")?;
+    let identity = id(&fs::metadata(&path)?);
+    assert_eq!(
+        pool.initialize_locked(gate).unwrap_err().to_string(),
+        "new admission ledger already exists"
+    );
+    assert_eq!(id(&fs::metadata(&path)?), identity);
+    assert_eq!(fs::read(path)?, b"prior contents");
+    Ok(())
+}
+
+#[test]
+fn gate_lock_reports_inaccessible_descriptor_and_missing_parent() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let path = pool.root.join("gate");
+    // O_PATH is valid for identity checks but not for flock (EBADF).
+    let pin = pin_path(&path)?;
+    assert_eq!(
+        Pool::wait_for_gate(&pin, LOCK_WAIT)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(9)
+    );
+    pool.mount_view()?;
+    fs::rename(&pool.root, f.0.join("saved"))?;
+    assert_eq!(
+        pool.lock_gate(true, LOCK_WAIT).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    f.dir("ledger");
+    assert_eq!(
+        pool.lock_after_mount(true, LOCK_WAIT)
+            .unwrap_err()
+            .to_string(),
+        "admission directory changed"
+    );
+    assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn changed_mode_after_pinning_rejects_directory_sync() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let (fd, meta) = checked_pin(&pool.root, Some(pool.identity))?;
+    fs::set_permissions(&pool.root, fs::Permissions::from_mode(0o500))?;
+    let result = Pool::sync_pinned_directory(&fd, &meta);
+    fs::set_permissions(&pool.root, meta.permissions())?;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "admission directory changed opening for sync"
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_directory_replacement_after_load_rejects_registration() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let path = f.dir("products");
+    pool.protect_store(&path)?;
+    let (gate, _) = pool.lock(false, LOCK_WAIT)?;
+    let ledger = pool.load()?;
+    fs::rename(&path, f.0.join("original"))?;
+    f.dir("products");
+    let identity = pool.retention_identity(&path)?;
+    assert_eq!(
+        pool.confirm_store(&ledger.stores[&path], identity)
+            .unwrap_err()
+            .to_string(),
+        "retained store identity differs"
+    );
+    drop(gate);
+    Ok(())
+}
+
+#[test]
+fn retained_charge_overflow_keeps_the_last_representable_total() -> Result<()> {
+    let f = Fixture::new();
+    let path = f.dir("products");
+    // Valid aggregate grants bound this sum before retirement. Exercise
+    // the store's independent arithmetic guard without forging a lease.
+    let mut store = Store {
+        identity: private_directory(&path)?,
+        owner: Some([7; 32]),
+        bytes: u64::MAX - 1,
+    };
+    let mut retention = Retention {
+        root: &path,
+        owner: [7; 32],
+        previous: store.bytes,
+        additional: 1,
+    };
+    store.charge(&retention, 1)?;
+    assert_eq!(store.bytes, u64::MAX);
+    retention.previous = store.bytes;
+    assert_eq!(
+        store.charge(&retention, 1).unwrap_err().to_string(),
+        "retained storage overflow"
+    );
+    assert_eq!(store.bytes, u64::MAX);
+    Ok(())
+}

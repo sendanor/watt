@@ -471,6 +471,16 @@ pub(super) struct Publication {
     previous: Option<(Identity, [u8; 32])>,
 }
 
+fn confirms_cancellation(
+    retired: &LeafIdentity,
+    capture: std::result::Result<&LeafIdentity, &io::Error>,
+) -> bool {
+    match capture {
+        Ok(identity) => identity == retired,
+        Err(error) => BuildCapture::cancelled_capture(error),
+    }
+}
+
 impl Journal {
     /// Provision exactly once in an empty private directory, not on restart.
     pub fn initialize(root: &Path, binding: Binding, budget: Budget) -> Result<Self> {
@@ -919,10 +929,7 @@ impl Journal {
         // Only a completed capture for this exact leaf or a typed stop
         // signal can be cancelled. A coincident I/O failure remains held.
         let cancelled = token.load(std::sync::atomic::Ordering::Acquire)
-            && match capture {
-                Ok(command) => command.identity() == retired.identity(),
-                Err(error) => BuildCapture::cancelled_capture(error),
-            };
+            && confirms_cancellation(retired.identity(), capture.as_ref().map(Captured::identity));
         self.record_stop(job, retired, capture.as_ref().ok(), cancelled)?;
         Ok(cancelled)
     }
@@ -1173,6 +1180,39 @@ impl Journal {
         self.usable()?;
         Ok(&self.contents.records)
     }
+}
+
+#[test]
+fn cancellation_evidence_distinguishes_reused_units_and_unrelated_io_errors() {
+    // Compare identity data only. This check grants no authority to retire a worker.
+    let identity = LeafIdentity {
+        binding: JobBinding {
+            generation: 1,
+            submission: [2; 32],
+            ticket: [3; 32],
+        },
+        unit: "generation.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/sys/fs/cgroup/generation.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 5,
+        plan: Some([6; 32]),
+    };
+    assert!(confirms_cancellation(&identity, Ok(&identity.clone())));
+    let mut reused = identity.clone();
+    reused.invocation = "b".repeat(32);
+    assert!(!confirms_cancellation(&identity, Ok(&reused)));
+    let mut next = identity.clone();
+    next.binding.generation += 1;
+    assert!(!confirms_cancellation(&identity, Ok(&next)));
+    let token = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = BuildCapture::check_cancelled(&token).unwrap_err();
+    assert!(confirms_cancellation(&identity, Err(&cancelled)));
+    let unrelated = io::Error::new(cancelled.kind(), cancelled.to_string());
+    assert!(!confirms_cancellation(&identity, Err(&unrelated)));
 }
 
 #[cfg(test)]

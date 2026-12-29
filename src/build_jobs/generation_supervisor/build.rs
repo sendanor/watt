@@ -1777,6 +1777,63 @@ esac"#,
     }
 
     #[test]
+    fn result_inode_replacement_after_open_refuses_identical_module_bytes() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let worker = scratch.tool(
+            "writer",
+            r"printf '\000asm\001\000\000\000' > ../result.wasm",
+        )?;
+        let mut job = request();
+        let plan = &mut job.plan;
+        plan.compiler = worker.digest();
+        plan.work = private(&scratch.0, "work")?;
+        plan.profiles = private(&scratch.0, "profiles")?;
+        plan.work_id = checked_private_root(&plan.work)?;
+        plan.profile_id = checked_private_root(&plan.profiles)?;
+        let input = private(&plan.work, "input")?;
+        fs::write(
+            input.join(&plan.entry),
+            b"(module (func (result i32) i32.const 42))",
+        )?;
+        plan.snapshot = "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794".into();
+        plan.check_start()?;
+        plan.verify_sources(&|| Ok(()))?;
+        job.leaf.plan = Some(plan.digest()?);
+
+        let module = b"\0asm\x01\0\0\0";
+        let result = plan.work.join("result.wasm");
+        let replacement = scratch.0.join("replacement");
+        fs::write(&replacement, module)?;
+        let replaced = std::cell::Cell::new(false);
+        let end = deadline(Duration::from_secs(5))?;
+        let check = || {
+            require(Instant::now() < end, "fixture deadline exceeded")?;
+            // Only the collector opens this file in our process. Ignore
+            // unrelated descriptors that close during enumeration.
+            if !replaced.get() {
+                for row in fs::read_dir("/proc/self/fd")? {
+                    let fd = row?.path();
+                    if fs::read_link(&fd).is_ok_and(|target| target == result) {
+                        let original = id(&fs::metadata(&fd)?);
+                        fs::rename(&replacement, &result)?;
+                        assert_ne!(original, id(&fs::metadata(&result)?));
+                        assert_eq!(fs::read(&fd)?, module);
+                        replaced.set(true);
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let command = worker_command(plan, &worker);
+        let error = run(command, &job, &worker, &check).err().unwrap();
+        assert_eq!(error.to_string(), "gated module changed during capture");
+        assert!(replaced.get());
+        assert_eq!(fs::read(result)?, module);
+        Ok(())
+    }
+
+    #[test]
     fn capture_distinguishes_blocked_closed_and_broken_descriptors() -> Result<()> {
         let (mut stream, mut peer) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
