@@ -13,6 +13,8 @@ preparation run. C's project must contain only copies of the two Wasms.
 The default source route does not certify the saved-artifact workload.
 With --natural --saved-test DIR use the same arguments but launch only A
 and C. No stop or resume signals are used. Missing overlap is inconclusive.
+With --worker-loss launch only A. Kill its PIDFD-verified CLI child, then
+verify release, failed artifact isolation and recovery on the same service.
 """
 import argparse
 import hashlib
@@ -169,6 +171,8 @@ def check_policies():
         for key in ("ledger", "epoch", "budget"):
             assert c["admission"][key] == admission[key]
         event("policy", service=k, sha256=digest(paths[k]), reservation=limits(k))
+    if worker_loss:
+        return
     if natural:
         assert budget["jobs"] >= 2
     else:
@@ -293,7 +297,7 @@ def live_long(phase):
     event("A-live", phase=phase, observed_ns=observed, pid=pid, start_ticks=start, state=mode, cpu=cpu)
 
 
-def observe(k):
+def observe(k, recovery=False):
     # Verify a post-exec direct child by pidfd, server PID, executable
     # identity of the already SHA-checked seal, argv and private job cwd.
     for pid in children_of(k):
@@ -329,10 +333,11 @@ def observe(k):
             workers[k] = (pid, fd, ticks)
             fd = None
             layout = ("AC", 2) if natural else ("AbC", 3)
-            snapshot("live-" + k, *{"A": ("A", 1), "C": layout, "B": ("B", 4)}[k])
+            if not recovery:
+                snapshot("live-" + k, *{"A": ("A", 1), "C": layout, "B": ("B", 4)}[k])
             event("worker", service=k, job=job, pid=pid, parent=parent, start_ticks=ticks,
                   start_observed_ns=start, last_cpu=cpu, cpus=allowed, argv=args, compiler_sha256=pin)
-            if k == "A" and barrier:
+            if k == "A" and (barrier or (worker_loss and not recovery)):
                 hold()
             return start
         finally:
@@ -370,8 +375,13 @@ def resume():
 def reap(k):
     pid, fd, ticks = workers[k]
     end = now() + timeout
+    if worker_loss:
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
     while not exited(fd):
         pause(end, f"{k} exit")
+        if worker_loss:
+            poll.poll(max(1, (end - now()) // 1_000_000))
     if natural and k == "C":
         live_long("exit")
     event("exit", service=k, pid=pid)
@@ -423,7 +433,7 @@ def mcp_reply(raw):
     return result["structuredContent"]
 
 
-def call(k, *args, code=0):
+def call(k, *args, code=0, declined=False, recovery=False):
     if interrupted:
         raise InterruptedError(interrupted[0])
     started = now()
@@ -440,7 +450,7 @@ def call(k, *args, code=0):
         hot_until = 0
         while k not in workers:
             try:
-                seen = observe(k)
+                seen = observe(k, recovery=recovery)
             except (ProcessLookupError, FileNotFoundError) as err:
                 if short:
                     raise RuntimeError("inconclusive: lost direct C observation") from err
@@ -471,16 +481,24 @@ def call(k, *args, code=0):
             b"Cancellation unconfirmed. Check the job with 'watt build status --job ID'.\n"
         )
         return None
+    if declined:
+        assert p.returncode == 1, (key, p.returncode)
+        assert (evidence / (key + ".out")).read_bytes() == b""
+        assert (evidence / (key + ".err")).read_bytes() == (
+            b"error: build operation declined\n"
+            b"Check WATT_BUILD_SOCKET, your grant and the job identifier.\n"
+        )
+        return None
     assert p.returncode == code, (key, p.returncode)
     assert not (evidence / (key + ".err")).stat().st_size, key
     raw = (evidence / (key + ".out")).read_bytes()
     return mcp_reply(raw) if via_mcp else json.loads(raw)
 
 
-def submit(k):
+def submit(k, recovery=False):
     recipe = "test" if k == "C" else "build"
     entry = fixtures[k]["entry"]
-    answer = call(k, "submit", "--source", entry, "--recipe", recipe)
+    answer = call(k, "submit", "--source", entry, "--recipe", recipe, recovery=recovery)
     item = answer["identity"]
     assert answer["op"] == "submit" and item["recipe"] == recipe.title()
     assert item["entry"] == entry and item["compiler_sha256"] == pin
@@ -553,7 +571,8 @@ def finish(k, reaped=False):
     end = now() + timeout
     while status(k, outcome, "Queued" if cancelled else "Running") != outcome:
         pause(end, "terminal " + k)
-        sleep(0.08)
+        if not worker_loss:
+            sleep(0.08)
     result = call(k, "result", "--job", jobs[k], code=int(cancelled))["receipt"]
     assert result["identity"] == receipts[k] and result["status"] == outcome
     assert result["exit_code"] == (None if cancelled else 0) and result["error"] is None
@@ -573,8 +592,66 @@ def finish(k, reaped=False):
     event("profiles", service=k, job=jobs[k], files=files)
 
 
+def exercise_worker_loss():
+    global stopped
+    k = "A"
+    submit(k)
+    status(k, "Running")
+    lost = jobs[k]
+    receipt = receipts[k]
+    pid, fd, ticks = workers[k]
+    server = servers[k]
+    assert state(pid)[:3] == ("T", server.pid, ticks) and not exited(fd)
+    assert identity(Path(f"/proc/{pid}/exe")) == seal
+    assert not os.path.lexists(Path(cfg[k]["scratch"]) / lost / "result.wasm")
+    signal.pidfd_send_signal(fd, signal.SIGKILL)
+    stopped = False
+    event("worker-killed", service=k, job=lost, pid=pid, start_ticks=ticks)
+    reap(k)
+
+    end = now() + timeout
+    while True:
+        row = call(k, "status", "--job", lost)
+        assert row["op"] == "status" and row["job"] == lost
+        assert row["project"] == cfg[k]["project"] and row["worker"] == "local"
+        if row["status"] == "Failed":
+            break
+        assert row["status"] == "Running", row
+        pause(end, "worker loss settlement")
+    result = call(k, "result", "--job", lost, code=1)["receipt"]
+    assert result["identity"] == receipt and result["status"] == "Failed"
+    assert result["exit_code"] is None and result["error"] == "build worker failure"
+    assert call(k, "artifact", "list", "--job", lost) == []
+    get_lost = ("artifact", "get", "--job", lost, "--artifact", "module.wasm",
+                "--offset", "0", "--length", "8")
+    call(k, *get_lost, declined=True)
+    audit = Path(cfg[k]["profiles"]) / lost / "worker-error.json"
+    assert stat.S_ISREG(audit.lstat().st_mode) and stat.S_IMODE(audit.lstat().st_mode) == 0o600
+    raw = audit.read_bytes()
+    record = json.loads(raw)
+    assert record["event"] == "worker_failure" and record["job"] == lost
+    assert record["reaped_or_not_started"] is True
+    assert "WATT job terminated without an exit code" in record["causes"]
+    save("lost-worker.audit.json", raw)
+    assert server.poll() is None and not children_of(k)
+    assert not any(Path(cfg[k]["scratch"]).iterdir())
+    assert not any(Path(cfg[k]["output"]).iterdir())
+    snapshot("loss-released", "", 1)
+
+    os.close(fd)
+    del workers[k], jobs[k], receipts[k]
+    submit(k, recovery=True)
+    assert jobs[k] != lost and receipts[k]["snapshot"] == receipt["snapshot"]
+    finish(k)
+    call(k, *get_lost, declined=True)
+    assert server.poll() is None
+    snapshot("idle", "", 2)
+    event("worker-loss-recovered", lost=lost, recovery=jobs[k], server_pid=server.pid)
+
+
 def exercise():
-    event("parameters", short_mcp=short_mcp, natural=natural, barrier=barrier, wait_ms=args.wait_ms, compiler_sha256=pin)
+    event("parameters", short_mcp=short_mcp, natural=natural, barrier=barrier,
+          worker_loss=worker_loss, wait_ms=args.wait_ms, compiler_sha256=pin)
     check_policies()
     snapshot("before", "", 0)
     for k in cfg:
@@ -590,6 +667,9 @@ def exercise():
                 pass
             pause(end, k + " socket")
         event("ready", service=k, pid=servers[k].pid)
+    if worker_loss:
+        exercise_worker_loss()
+        return
     submit("A")
     if natural:
         # submit(A) has witnessed its worker exec. Start C immediately.
@@ -677,9 +757,28 @@ def main():
         check_source(k)
     if saved:
         assert saved_fixture(saved) == fixtures["C"]
+    if worker_loss:
+        # Rebuild against the same immutable manifest after the service has
+        # drained. Use the actual host settings sealed in the job receipt.
+        reference = evidence / "A.reference.wasm"
+        request = receipts["A"]
+        env = dict(RAYON_NUM_THREADS="1", TMPDIR=str(evidence))
+        env.update({key: str(value) for key, value in request["host_limits"].items()})
+        assert identity(cli) == seal
+        out = subprocess.run(
+            [cli, "build", "./" + request["entry"], "--root", ".", "--no-cache", "-o", reference],
+            cwd=cfg["A"]["source"], env=env, capture_output=True, timeout=args.wait_ms / 1000,
+        )
+        save("A.reference.out", out.stdout)
+        save("A.reference.err", out.stderr)
+        event("reference-exit", status=out.returncode)
+        assert out.returncode == 0 and out.stdout == b""
+        assert out.stderr == b"build cache: bypass (disabled)\n"
+        assert reference.read_bytes() == (evidence / "A.module.wasm").read_bytes()
+        event("recovery-reference", compiler_sha256=pin, sha256=digest(reference))
     # Independent correctness outside the overlap interval, using only
     # artifacts from these fixed inputs and the same sealed executable.
-    for k in ("A" if natural else "AB"):
+    for k in ("A" if natural or worker_loss else "AB"):
         path = evidence / (k + ".module.wasm")
         assert identity(cli) == seal
         env = os.environ.copy()
@@ -690,8 +789,11 @@ def main():
         event("verified-run", service=k, status=out.returncode)
         assert out.returncode == 0 and not out.stderr
         assert out.stdout == (b"4096\n" if fixtures[k] is manifest["long"] else b"42\n")
-    event("pass", jobs=jobs, natural=natural, barrier=barrier, saved_test=bool(saved), compiler_sha256=pin)
-    if natural:
+    event("pass", jobs=jobs, natural=natural, barrier=barrier, worker_loss=worker_loss,
+          saved_test=bool(saved), compiler_sha256=pin)
+    if worker_loss:
+        print("PASS owned CLI child lost and reaped, no failed output, same service recovered")
+    elif natural:
         print("PASS natural saved test C completed and reaped while A was live, both reaped")
     else:
         print(f"PASS barrier={barrier}, C completed before A, D cancelled, B followed A, all reaped")
@@ -709,14 +811,17 @@ if __name__ == "__main__":
     parser.add_argument("--natural", action="store_true", help="run only A and saved C without a barrier")
     parser.add_argument("--short-mcp", action="store_true", help="submit only natural C through MCP stdio")
     parser.add_argument("--barrier", action="store_true", help="hold A during the correctness exercise")
+    parser.add_argument("--worker-loss", action="store_true", help="verify recovery after losing only A's CLI child")
     args = parser.parse_args()
-    barrier, saved, natural = args.barrier, args.saved_test, args.natural
+    barrier, saved, natural, worker_loss = args.barrier, args.saved_test, args.natural, args.worker_loss
+    if worker_loss and (barrier or natural or args.short_mcp or saved):
+        parser.error("--worker-loss runs A only and excludes --barrier, --natural, --short-mcp and --saved-test")
     if natural and (barrier or not saved):
         parser.error("--natural requires --saved-test and excludes --barrier")
     short_mcp = args.short_mcp
     if short_mcp and not natural:
         parser.error("--short-mcp requires --natural")
-    order = "AC" if natural else "ABCD"
+    order = "A" if worker_loss else ("AC" if natural else "ABCD")
     manifest = json.loads(Path(__file__).with_name("scheduler").joinpath("manifest.json").read_bytes())["projects"]
     fixtures = {}
     cli, evidence = args.cli, args.evidence

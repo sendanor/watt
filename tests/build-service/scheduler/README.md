@@ -173,6 +173,20 @@ If phase 2/3/4 cannot be observed within one real long build, do not claim
 success from separate nonoverlapping runs or fake a duration. Keep the
 first exact evidence and adjust only the next legitimate fixture run.
 
+## Recover a failed direct worker
+
+Use a fresh private ledger, the same four config paths and an empty
+evidence directory. Replace the natural test options with `--worker-loss`.
+Only A starts. The observer stops and terminates the confirmed direct
+build child through its pidfd before any output exists. It checks the
+job's failure receipt, private diagnostic, denied artifact read, reaping
+and empty ledger. A second job on the same server must obtain a fresh
+ticket and return a module identical to the independent uncached build.
+The failed job must still have no retrievable module.
+
+This exercise covers loss of one direct child with a live supervisor.
+Server loss, descendants and host restart require separate evidence.
+
 ## Required evidence, not just status strings
 
 For each submitted job, retain job/project/snapshot/recipe/compiler and
