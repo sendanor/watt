@@ -643,6 +643,59 @@ and function and WATT line coverage. Keep the diagnostic JIT experiment
 limited to its own eligible cases. A reused development result supplies
 no fresh coverage.
 
+### Exact coverage producer manifest prerequisite (candidate)
+
+The host-only [profile manifest](../src/build_jobs/profile_manifest.rs)
+verifies the exact independently registered case and producer union. It
+is not yet attached to the broker or the coverage merger. An expected plan
+binds the project, complete accepted submission, job and generation,
+admission/worker identity, snapshot, build, toolchain, adapter and
+instrumentation pins. The plan's canonical digest also covers the expected
+producer slots, their case identities and explicit byte budget. Neither
+the test output nor a requesting peer defines this plan.
+
+The trusted adapter registers each instrumented logical process, its exact
+object digest and its fresh raw output slots. A process ID from a filename
+is not an identity. A process may have one execution-result or discovery
+owner and additional explicitly declared support slots with the same object.
+Discovery and support slots cannot satisfy any case result. The execution
+owners must partition the independently verified Rust, WATT, WATTLE and
+Studio case identities exactly, with Rust cases for one target per libtest
+execution. A nested producer must be recorded in the independently
+authenticated spawn roster before its output can be considered expected;
+never infer missing roster entries from directory listings or accept
+arbitrary extra profiles. Distinct slots may legitimately have identical
+bytes, but cannot share a physical file identity or logical slot ID.
+
+The adapter provides actual observed job, process, slot, object, format,
+file identity, profile length and digest and freshly parsed case outcomes.
+The verifier rejects incomplete, duplicated, mismatched, failed, cancelled
+or skipped inventories before opening profiles. Its private directory reader
+uses generated slot names (not case or project names), a pinned directory
+and `openat` with non-following O_PATH. It refuses unexpected files,
+symlinks, hardlinks, crossed mounts, changed or nonregular files, and hashes
+actual output bytes with a bounded read. The collector must already have
+verified that the exact contained worker tree has retired and the outputs
+are immutable; the manifest is not a process-tree proof or sandbox against
+a malicious same-UID local writer.
+
+Only after successful exact verification may the broker seal the canonical
+manifest and its domain-separated digest alongside the durable terminal
+receipt and actual immutable products. Confirm the directory, profile
+writers, artifact flushes and exact generation-specific reservation
+retirement before atomic terminal publication. On restart or transfer,
+reauthorize the request, compare against the original independently trusted
+plan and origin manifest, verify retained product/profile bytes before
+merging, and use the exact recorded origin/transfer identity rather than
+mistaking a copied file's inode for its original producer. A digest alone
+is not an authentication signature or authority to publish. The collector
+and verified transport, not a peer-supplied record, establish authenticity.
+This component does not parse LLVM or WATT coverage payloads, establish
+coverage counters, convert failed runs to success or permit cached receipts
+as fresh coverage. Keep the existing exact-object tool compatibility and
+100% Rust/WATT coverage gates. Real two-worker producer collection and the
+atomic broker/terminal integration still require independent acceptance.
+
 ## Opt-in grouped coverage sharding
 
 Default coverage remains serial. With an explicit physical-host admission

@@ -16,6 +16,7 @@ pub mod frontend;
 pub mod journal;
 pub mod local;
 mod product;
+pub mod profile_manifest;
 pub mod reserved;
 mod rpc;
 pub mod server;
