@@ -138,3 +138,13 @@ annotations, coverage policy, effect contracts, test extraction and other
 command modes for this entry. No GC metadata or effect promise is synthesized.
 Failures must leave the previous output intact. This check grants no
 runtime access in WATTLE, Studio or the ordinary native runner.
+
+The private path binds one immutable aggregate group before resolving
+signatures. Reference equality uses the interned member identity and a
+nullability tag. A local ordinal is recovered only for the active group.
+The separate probe checks two groups with the same local member numbering
+and a single changed field permission, then restores the original group.
+The instruction checker handles prefix `0xfb` and its subcode separately
+from ordinary numeric and bulk instructions. The guest still refuses
+`mapped`, `bound` and `cover` for aggregate entries. Profiling and replay
+require independent recursion-group support in the measurement reader.

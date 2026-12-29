@@ -60,6 +60,21 @@ function generations(label, program) {
   return [c1, new WebAssembly.Module(c3)]
 }
 
+// Compile the probe separately. Neither command compiler exposes these exports.
+function checkIdentities(compilers) {
+  const probes = readFileSync(new URL("guest-type-layout-probe.watt.txt", import.meta.url), "utf8")
+  const end = privateSource.lastIndexOf("\n)")
+  assert.ok(end > 0)
+  const instrumented = privateSource.slice(0, end) + "\n" + probes + privateSource.slice(end)
+  const copies = compilers.map(c => compile(c, instrumented))
+  assert.deepEqual(copies[0], copies[1])
+  const wasm = new WebAssembly.Module(copies[0])
+  const wasi = new WASI({ version: "preview1", returnOnExit: true })
+  const { exports } = new WebAssembly.Instance(wasm, wasi.getImportObject())
+  assert.equal(exports.gc_canonical_reference_probe(), 2)
+  console.log("PASS canonical A/B/A identities, nullability and raw remapping", digest(copies[0]))
+}
+
 const entry = `(module
   (rec (type $Cell (struct (field (mut i32))))
        (type $Cells (array (ref $Cell))))
@@ -81,6 +96,11 @@ const typed = `(module (type $F (func (result i32)))
   (func (export "main") (result i32) ref.func $answer call_ref $F))`
 const answer = bytes => assert.equal(new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.main(), 42)
 const invalid = [
+  packed.replace("array.get_u", "array.get"),
+  packed.replace("(mut i8)", "(mut i32)"),
+  entry.replace("struct.get $Cell 0", "struct.get $Cell 1"),
+  entry.replace("struct.get $Cell 0", "struct.get $Cells 0"),
+  entry.replace("struct.get $Cell 0", "array.len"),
   entry.replace("(i32.const 42)", "(i64.const 42)"),
   entry.replace("(ref $Cells)", "(ref $Cell)"),
   entry.replace("(struct.new $Cell (i32.const 42))", "(ref.null $Cell)"),
@@ -98,6 +118,7 @@ const invalid = [
 try {
   const ordinary = generations("ordinary", source)
   const authorized = generations("private", privateSource)
+  checkIdentities(authorized)
   for (const program of [scalar, typed]) {
     const results = [...ordinary, ...authorized].map(c => compile(c, program))
     for (const bytes of results) assert.deepEqual(bytes, results[0])
@@ -108,7 +129,10 @@ try {
   const dependent = '(module (import-source "aggregate.watt" "main" (func $read (result i32))))'
   const outputs = []
   const packedOutputs = []
+  const length = packed.replace("(array.get_u $A (local.get 0) (i32.const 0))",
+    "(i32.add (array.len (local.get 0)) (i32.const 41))")
   for (const c of authorized) {
+    answer(compile(c, length))
     const bytes = compile(c, packed)
     answer(bytes)
     packedOutputs.push(bytes)
