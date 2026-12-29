@@ -224,7 +224,7 @@ fn environment(setup_fuel: u64, fuel_per_case: u64) -> Value {
             .find(|(k, _)| k.trim() == key)
             .map(|(_, v)| v.trim())
     };
-    json!({"runtime":"wasmtime-25.0.3","engine":"cranelift","fuel":true,"setup_fuel":setup_fuel,"fuel_per_case":fuel_per_case,
+    json!({"runtime":"wasmtime-48.0.12","engine":"cranelift","fuel":true,"setup_fuel":setup_fuel,"fuel_per_case":fuel_per_case,
         "arch":std::env::consts::ARCH,"os":std::env::consts::OS,"cpu":field("model name"),
         "features":field("flags"),"generator":"lcg64-v1","warmup_calls":32})
 }

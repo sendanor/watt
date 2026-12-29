@@ -105,16 +105,16 @@ pub(super) fn run(bytes: &[u8], view: &Snapshot, text: &str) -> Result<Patch> {
     let engine = host::engine()?;
     let module = Module::from_binary(&engine, bytes)?;
     let mut linker = Linker::new(&engine);
-    linker.func_wrap(ABI, "find", |caller, ptr, len| {
+    linker.func_wrap(ABI, "find", |caller: Caller<'_, State>, ptr, len| {
         find(caller, ptr, len).map_err(wasmtime::Error::from_anyhow)
     })?;
-    linker.func_wrap(ABI, "read", |caller, id, ptr, cap| {
+    linker.func_wrap(ABI, "read", |caller: Caller<'_, State>, id, ptr, cap| {
         read(caller, id, ptr, cap).map_err(wasmtime::Error::from_anyhow)
     })?;
-    linker.func_wrap(ABI, "release", |caller, id| {
+    linker.func_wrap(ABI, "release", |caller: Caller<'_, State>, id| {
         release(caller, id).map_err(wasmtime::Error::from_anyhow)
     })?;
-    linker.func_wrap(ABI, "replace", |caller, id, ptr, len| {
+    linker.func_wrap(ABI, "replace", |caller: Caller<'_, State>, id, ptr, len| {
         replace(caller, id, ptr, len).map_err(wasmtime::Error::from_anyhow)
     })?;
     let mut store = Store::new(

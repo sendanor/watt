@@ -614,6 +614,11 @@ fn compare_only_matching_results_and_environments() {
         "10",
     ];
     let mut old = json_run(&p, &args);
+    let runtime = old["environment"]["runtime"].as_str().unwrap();
+    let version = runtime.strip_prefix("wasmtime-").unwrap();
+    let mut lock = include_str!("../Cargo.lock").lines();
+    assert!(lock.any(|line| line == r#"name = "wasmtime""#));
+    assert_eq!(lock.next().unwrap(), format!(r#"version = "{version}""#));
     let compare = |v: &Value| {
         p.put("old", &v.to_string());
         let mut cli = args.to_vec();
@@ -632,8 +637,12 @@ fn compare_only_matching_results_and_environments() {
         assert_eq!(result["cases"][0]["status"], "inconclusive");
         assert_eq!(result["cases"][1]["status"], "result_changed");
     }
-    old["environment"]["runtime"] = json!("other");
-    assert_eq!(compare(&old)["reason"], "ENVIRONMENT_CHANGED_OR_UNKNOWN");
+    // A prior engine's observations remain readable but cannot be timed
+    // against this engine as if the two had the same runtime.
+    old["environment"]["runtime"] = json!("wasmtime-25.0.3");
+    let older = compare(&old);
+    assert_eq!(older["status"], "incomparable");
+    assert_eq!(older["reason"], "ENVIRONMENT_CHANGED_OR_UNKNOWN");
     p.cli(
         &["bench", "square.watt", "--samples", "1", "--report", "one"],
         0,

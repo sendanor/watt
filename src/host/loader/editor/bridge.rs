@@ -240,16 +240,24 @@ pub(super) fn run(
     tool.limiter(|s| &mut s.limits);
     tool.set_fuel(1_000_000)?;
     let mut linker = Linker::new(engine);
-    linker.func_wrap(ABI, "find", |caller, ptr, n| {
+    linker.func_wrap(ABI, "find", |caller: Caller<'_, Session>, ptr, n| {
         find(caller, ptr, n).map_err(host_error)
     })?;
-    linker.func_wrap(ABI, "read", |caller, handle, ptr, capacity| {
-        read(caller, handle, ptr, capacity).map_err(host_error)
-    })?;
-    linker.func_wrap(ABI, "replace", |caller, handle, ptr, n| {
-        replace(caller, handle, ptr, n).map_err(host_error)
-    })?;
-    linker.func_wrap(ABI, "release", |caller, handle| {
+    linker.func_wrap(
+        ABI,
+        "read",
+        |caller: Caller<'_, Session>, handle, ptr, capacity| {
+            read(caller, handle, ptr, capacity).map_err(host_error)
+        },
+    )?;
+    linker.func_wrap(
+        ABI,
+        "replace",
+        |caller: Caller<'_, Session>, handle, ptr, n| {
+            replace(caller, handle, ptr, n).map_err(host_error)
+        },
+    )?;
+    linker.func_wrap(ABI, "release", |caller: Caller<'_, Session>, handle| {
         release(caller, handle).map_err(host_error)
     })?;
     let instance = instantiate(&linker, &mut tool, code)?;
