@@ -74,6 +74,7 @@ fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
 #[derive(Clone, Copy, PartialEq)]
 enum Host {
     Normal,
+    CompileWideMemory,
     ReturningExit,
     ExpandedCases,
     WriteError,
@@ -229,7 +230,15 @@ fn compiler_source_lines() -> Result<()> {
                 assert_eq!(&stdout.contents()[..], b"CD");
                 assert!(!output.exists());
             } else {
-                Validator::new().validate_all(&fs::read(&output)?)?;
+                if host == Host::CompileWideMemory {
+                    use wasmparser::WasmFeatures;
+                    Validator::new_with_features(
+                        WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64,
+                    )
+                    .validate_all(&fs::read(&output)?)?;
+                } else {
+                    Validator::new().validate_all(&fs::read(&output)?)?;
+                }
             }
         } else {
             let err = result.unwrap_err();
@@ -889,6 +898,22 @@ fn compiler_source_lines() -> Result<()> {
         .chain(include_str!("extended-const-invalid.txt").lines())
     {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
+    }
+    // Memory64 compilation is separate from the ordinary runtime profile.
+    for wat in [
+        "(module (memory i64 1))",
+        "(module (memory i64 0 281474976710656))",
+        include_str!("memory64/access.wat.txt"),
+        include_str!("memory64/mixed.wat.txt"),
+        "(module (memory 1) (memory $wide i64 1) (func (result v128) v128.load $wide offset=18446744073709551615 (i64.const 0)))",
+    ] {
+        run(wat, &build, 0, Host::CompileWideMemory)?;
+    }
+    for wat in include_str!("memory64/invalid.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(";;"))
+    {
+        run(wat, &build, 2, Host::Normal)?;
     }
     // wasmparser validates the output. The pinned host runs only the compiler.
     for wat in [

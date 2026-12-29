@@ -1266,14 +1266,6 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
         .lines()
         .chain(include_str!("extended-const-invalid.txt").lines())
     {
-        // Memory64 is now a C0 build-only case, not a malformed module.
-        // Keep the original C1 rejection until its own compiler gate.
-        if invalid == "(module (memory i64 1))" {
-            p.put("input.wat", invalid);
-            p.guest("c1.wasm", &["build", "input.wat", "-o", "keep.wasm"], 2);
-            assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");
-            continue;
-        }
         p.put("input.wat", invalid);
         p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
         assert_eq!(p.read("keep.wasm"), b"original", "{invalid}");
@@ -1375,6 +1367,94 @@ fn memory64_c0_rejects_width_mismatches_and_table64_without_overwriting_output()
             error.contains("table64 remains unsupported"),
             "{source}: {error}"
         );
+        assert_eq!(p.read("keep.wasm"), b"original", "{source}");
+    }
+}
+
+// WATT-065 staged guest build proof; executing a generated wide module is
+// deliberately outside the unchanged ordinary host feature profile.
+#[test]
+fn memory64_c1_build_preserves_selected_widths_and_unsigned_offsets() {
+    use wasmparser::{Operator, Parser, Payload, Validator, WasmFeatures};
+    let p = semantic_workspace("memory64-c1-build");
+    let profile = WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64;
+    for (name, source, expected_offset) in [
+        ("previously-gated", "(module (memory i64 1))", None),
+        (
+            "access",
+            include_str!("memory64/access.wat.txt"),
+            Some(4294967296u64),
+        ),
+        ("mixed", include_str!("memory64/mixed.wat.txt"), None),
+        (
+            "imported",
+            r#"(module (import "env" "mem" (memory $wide i64 1 2)) (memory 1) (func (result i64 i32) memory.size $wide memory.size 1))"#,
+            None,
+        ),
+        ("ceiling", "(module (memory i64 0 281474976710656))", None),
+        (
+            "simd",
+            "(module (memory 1) (memory $wide i64 1) (func (result v128) v128.load $wide offset=18446744073709551615 (i64.const 0)))",
+            Some(u64::MAX),
+        ),
+    ] {
+        p.put("input.wat", source);
+        p.guest("c1.wasm", &["build", "input.wat", "-o", "wide.wasm"], 0);
+        let bytes = p.read("wide.wasm");
+        Validator::new_with_features(profile)
+            .validate_all(&bytes)
+            .unwrap();
+        if let Some(expected) = expected_offset {
+            let mut offsets = Vec::new();
+            for item in Parser::new(0).parse_all(&bytes) {
+                if let Payload::CodeSectionEntry(body) = item.unwrap() {
+                    for op in body.get_operators_reader().unwrap() {
+                        match op.unwrap() {
+                            Operator::I32Store8 { memarg } | Operator::V128Load { memarg } => {
+                                offsets.push(memarg.offset)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(offsets.contains(&expected), "{name}: {offsets:?}");
+        }
+        if name != "ceiling" {
+            let error = p.cli(&["run", "wide.wasm"], 2);
+            assert!(
+                error.contains("memory64 is not supported"),
+                "{name}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn memory64_c1_rejects_width_mismatches_limits_and_table64() {
+    let p = semantic_workspace("memory64-c1-invalid");
+    p.put("keep.wasm", "original");
+    let inputs = include_str!("memory64/invalid.txt");
+    let mut count = 0;
+    for source in inputs
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(";;"))
+    {
+        count += 1;
+        p.put("input.wat", source);
+        p.guest("c1.wasm", &["build", "input.wat", "-o", "keep.wasm"], 2);
+        assert_eq!(p.read("keep.wasm"), b"original", "{source}");
+    }
+    assert_eq!(count, 13);
+    for source in [
+        "(module (memory i64 1) (func (result v128) v128.load (i32.const 0)))",
+        "(module (memory i64 1) (func (result i32) i32.load offset=18446744073709551616 (i64.const 0)))",
+        "(module (table i64 1 funcref))",
+        "(module (import \"env\" \"t\" (table i64 1 funcref)))",
+        "(module (memory i64 1) (table i64 1 funcref))",
+    ] {
+        p.put("input.wat", source);
+        p.guest("c1.wasm", &["build", "input.wat", "-o", "keep.wasm"], 2);
         assert_eq!(p.read("keep.wasm"), b"original", "{source}");
     }
 }

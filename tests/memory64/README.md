@@ -117,3 +117,25 @@ validation, grant and measurement checks; no new browser execution path.
 The C0 candidate has not been compiled or run. Do not merge it into the
 shared profile or change the public feature status before C1/C3 and the
 native/portable host checks satisfy their own acceptance gates.
+
+## Staged guest compiler candidate
+
+The next source candidate uses the memory slot's impossible memory32
+minimum (-1) as the wide marker, with no expanded arena and no loss of
+memory32 borrow bounds. Declarations encode unsigned 64-bit limits, and
+scalar, fixed SIMD, size/grow, bulk memory and active segment widths are
+selected by the actual memory index. Wide offsets use unsigned LEB64;
+narrow offsets retain the existing u32 parser bound. Memory64 lexical
+borrows and inline `(memory i64 (data ...))` abbreviation are not enabled
+by this slice. Table64 remains rejected, and no engine feature gate is
+changed. The formerly unsupported valid declaration moves from the shared
+negative corpus to explicit positive compile-only cases; it is replaced
+with an actual result-width mismatch, keeping the negative row count.
+
+The new C1 controls validate emitted binaries independently, inspect wide
+scalar/SIMD offsets, preserve output on invalid input, and verify ordinary
+runtime refusal. The existing guest coverage runner exercises the new
+branches using the compiler only. The new source is uncompiled and must
+pass those focused checks and C2=C3, followed by the independent C3 build
+and portable/native measurement and host acceptance described above.
+No claim is made about shared execution or the WATTLE/Studio profiles.
