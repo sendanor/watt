@@ -1248,6 +1248,7 @@ fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
     });
     let index = match ty {
         TypeRef::Memory(memory) => {
+            // TODO WATT-065 Check the same page ceilings and mixed widths on every supported host.
             // Memory64 uses the whole unsigned 64-bit byte address space;
             // its core maximum is 2^48 standard 64 KiB pages.
             let max_pages = if memory.memory64 {

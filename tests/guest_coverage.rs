@@ -5378,7 +5378,9 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     assert_eq!(wide_offsets.len(), 2);
     let mut reference_config = wasmtime::Config::new();
-    reference_config.wasm_features(wasmtime::WasmFeatures::MEMORY64, true).consume_fuel(true);
+    reference_config
+        .wasm_features(wasmtime::WasmFeatures::MEMORY64, true)
+        .consume_fuel(true);
     let reference = Engine::new(&reference_config)?;
     let counted = Module::new(&reference, wide_copy)?;
     let mut target = Store::new(&reference, ());
@@ -5393,13 +5395,20 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(grow64.call(&mut target, ())?, i64::from(result));
         assert_eq!([left.size(&target), right.size(&target)], [2, 2]);
         for &(_, at) in &wide_offsets {
-            let pages = copy.get_global(&mut target, &format!("__watt_pages_{at}")).unwrap();
-            let hits = copy.get_global(&mut target, &format!("__watt_hits_{at}")).unwrap();
+            let pages = copy
+                .get_global(&mut target, &format!("__watt_pages_{at}"))
+                .unwrap();
+            let hits = copy
+                .get_global(&mut target, &format!("__watt_hits_{at}"))
+                .unwrap();
             assert_eq!(pages.get(&mut target).i64(), Some(1));
             assert_eq!(hits.get(&mut target).i64(), Some(calls));
         }
     }
-    assert!(copy.get_typed_func::<(), i32>(&mut target, "far")?.call(&mut target, ()).is_err());
+    assert!(copy
+        .get_typed_func::<(), i32>(&mut target, "far")?
+        .call(&mut target, ())
+        .is_err());
     // Reusing the same driver must not inherit the previous width table.
     let memory32 = wat::parse_str(include_str!("multi-memory/accounting/profile-grow.wat.txt"))?;
     arena.write(&mut store, 0, &memory32)?;

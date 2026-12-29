@@ -1,92 +1,63 @@
-# Explicit WebAssembly profile selection (WATT-068)
-
-A requested profile is not permission. The closed request values are
-`deterministic` (default when absent), `relaxed-simd` and `exceptions`. Reject unknown,
-duplicate or conflicting selections and incompatible operations before loading
-input or opening a mutable workspace. No request may derive a selection from
-module metadata, source text, the environment or engine defaults.
+# Explicit WebAssembly profile selection
 
 ## Native CLI transport
 
-This delivery parses `watt run FILE --wasm-profile PROFILE`. Explicit
-deterministic selection uses the existing native run path. Relaxed selection
-is restricted to a saved native `.wasm` with no WASI, disk, host root, shell,
-Git or AI grants, and is refused because the ordinary CLI has no independently
-established operator capability. Neither a request argument nor an additional
-request-supplied flag can create the operator grant. Other commands retain
-their ordinary profile and reject this option; proof, replay, result reuse,
-benchmark/profile and coverage are not relaxed execution transports.
+`watt run FILE` defaults to `deterministic`. Explicit
+`--wasm-profile deterministic` uses that same path. The ordinary CLI
+recognizes `relaxed-simd`, `exceptions` and `memory64` but refuses to
+authorize them, even when built with the optional feature. It rejects
+unknown and repeated selections. Neither a request argument, an environment
+variable nor a module can enable a profile.
 
-## Separate local operator entrypoint (candidate)
+## Separate local operator entrypoint
 
-The optional `native-operator-profiles` Cargo feature builds
-`watt-native-profile`. Installation and invocation are controlled by the local
-host operator, separately from any ordinary CLI, agent, worker or Studio/MCP
-request. Install it only for the authorized local operator, in a private
-directory (for example mode 0700 on Unix) with private executable access.
-Do not install it in a hosted service account, share the operator's OS account
-with an untrusted request-driven launcher, or expose the executable to such a
-launcher. Anyone able to execute this binary as the operator could request a
-relaxed run; the compiled identity separates entrypoints but is not OS
-authentication. The identity is not derived from its filename, argv,
-environment or a module, nor does the Cargo feature grant authority to
-`watt`. A closed request is still required:
+Build the companion with
+`cargo build --locked --features native-operator-profiles --bin watt-native-profile`.
+Keep it private to the authorized operator, for example in a directory
+with mode 0700 on Unix. Anyone able to run that executable can select
+these profiles. Keep it out of hosted service accounts and untrusted
+request handlers. The compile-time binary identity separates entrypoints.
+The operating system controls access. Do not share the operator's OS
+account with an untrusted request-driven launcher.
+
+The [dispatcher](../src/native_operator.rs) accepts only `run` with one
+explicit operator profile. It checks the operation before reading input
+and binds a single-use grant to the operation, profile and exact bytes.
+The [native host](../src/host.rs) validates the exact bytes for that one
+profile and starts a fresh engine and store with fuel and memory limits.
+No profile implies another. A pure run invokes a zero-argument i32 export
+(`main` by default) without host imports. There is no fallback, test
+verdict reuse, proof, replay, coverage, benchmark or profiling transport.
+
+## Relaxed SIMD operator profile (WATT-068)
 
 ```sh
 watt-native-profile run FILE.wasm --wasm-profile relaxed-simd --invoke main
 ```
 
-This path consumes one in-process authority bound to the exact raw binary and
-selected export. It grants no host, disk, WASI, Git or AI capabilities, uses the
-existing native memory and fuel budgets, and starts a fresh engine and store.
-Even a stable-only module uses this uncached profile when explicitly selected.
-The ordinary `watt` executable still refuses relaxed requests even when both
-executables are compiled with the feature. Unknown or repeated options and all
-other commands are rejected before the input is read. There is no profile
-fallback, persistent result reuse, proof, coverage, benchmark or profiling
-transport. Additional operator profiles require their own closed variant,
-validated authority and engine checks. This candidate is not a public release
-or a permission for Studio or MCP; actual native controls require QA.
+This profile accepts only a saved pure module. It permits relaxed results
+even when an instruction has several valid outcomes. The
+[lane checks](../tests/unit/relaxed_simd.rs) exercise swizzle and Q15.
+The selected operation bypasses the ordinary module and result caches even
+when the module uses only stable instructions. Ordinary WATT source
+compilation still rejects relaxed instructions.
 
-## Host authority and later transports
+## Memory64 operator profile
 
-Enable relaxed native execution only after its private engine and allowed
-result-set controls pass independent QA, and an operator-controlled host
-initialization supplies a compatible, non-serializable capability directly
-to the trusted dispatcher. The capability is independent of request input,
-nonambient and bound to the exact operation, host/engine identity and allowed
-profile. The authorization method must be part of the reviewed host trust
-boundary, not a path or environment value chosen by the request. The dispatcher
-checks both the closed requested profile and the operator grant before
-validating/instantiating; if either is missing or incompatible, refuse instead
-of retrying under another profile. Use fresh stores, existing fuel and resource
-limits, unchanged import grants, and no deterministic artifact/proof/replay
-or test verdict reuse, even for an opt-in module with stable instructions.
+```sh
+watt-native-profile run FILE.wasm --wasm-profile memory64 --invoke main
+```
 
-For MCP/Studio use a closed optional `wasmProfile` enum in the typed operation
-schema, defaulting to deterministic. The authenticated request cannot bring its
-own host capability or widen it across delegation, child invocations or
-another workspace. A trusted controller selects the authorized worker and
-binds the profile to immutable operation/engine identity, validates before
-dispatch, and carries the selected profile in the result provenance. Unknown
-values, incompatible operations, missing capability, and unsupported engines
-are explicit errors. WATTLE, C1/C3, Wasmi Studio, remote build workers,
-measurement and cache/proof paths stay deterministic until each matching
-compiler/validator/engine/report transport and associated rejection controls
-are independently accepted. No implicit engine swap or fallback is authorized.
-
-The private native engine pilot and actual positive execution gates are
-separate. Parser/denial acceptance alone does not close WATT-068.
-
+Use a saved pure module without imports and with at least one memory64
+declaration. Memory32 and memory64 may coexist. The validator rejects
+table64, shared memory, relaxed SIMD and exceptions. The
+[memory64 fixtures](../tests/memory64/README.md) describe the aggregate
+byte allowance, address checks and growth behavior.
 
 ## Standard exception operator profile (WATT-066)
 
-The same local operator-only companion also has the closed `exceptions`
-profile; it does not authorize relaxed SIMD or any other disabled proposal.
-An ordinary `watt` request cannot establish either capability, even if the
-optional companion feature is built. No new per-feature executable or public
-service is used. Native exception requests accept a pure source or saved
-module, or a separately selected saved WASI Preview 1 command:
+The `exceptions` profile accepts pure source or saved modules. Only this
+profile can also run a saved WASI Preview 1 command.
 
 ```sh
 watt-native-profile run FILE.wat --wasm-profile exceptions --invoke caught
@@ -94,20 +65,30 @@ watt-native-profile run FILE.wasm --wasm-profile exceptions --invoke main
 watt-native-profile run COMMAND.wasm --wasm-profile exceptions --wasi -- arg
 ```
 
-Source compilation is the existing deterministic compiler with the current
-workspace as root; only its exact emitted Wasm bytes are authorized for the
-fresh exception engine. The direct WASI route executes the exact bytes read
-once by the companion, uses the pinned ordinary Preview 1 import allowlist,
-fuel, memory and command deadline, but has no filesystem preopens, disk,
-shell, child, Git or AI authority. Guest arguments after `--` remain data, not
-operator flags. Pure results retain the usual scalar output; WASI exit
-status is preserved. Uncaught standard exceptions retain their owning
-store's typed signal, not an ordinary trap or a WASI process exit.
-The feature remains outside Studio/MCP, WATTLE, ordinary test/coverage,
-benchmark/profile and proof/replay until each route is separately reviewed.
+The companion compiles source with the existing compiler rooted at the
+current workspace. It authorizes only the emitted bytes. The direct WASI
+route uses the ordinary Preview 1 import allowlist, fuel, memory and
+command deadline. It has no filesystem preopens, disk, shell, child,
+Git or AI grants. Arguments after `--` are guest data. The host
+distinguishes an uncaught exception from a trap and a WASI process exit.
 
-Compile-time companion identity is route separation, not OS authentication.
-Keep executable access private to the authorized operator as specified above.
-The exact 066 private raw and semantic probe sources are retained for
-coverage and independent review. This combined delivery needs its own
-coordinated native operator acceptance; it does not claim Studio support.
+## Checks and other hosts
+
+Run `cargo test --locked --features native-operator-profiles --test native-operator-profile`
+for the [companion and ordinary CLI controls](../tests/native_operator_profile.rs).
+The tests cover invalid requests, allowed outcomes, unavailable grants
+and rejection of unrelated proposals. The [exception host tests](../tests/unit/exception_native_host.rs)
+also check the owning store and trap diagnostics.
+
+WATTLE, Studio, MCP and build workers receive no operator capability.
+Any later transport needs a separate reviewed host grant bound to the
+operation, engine, profile and immutable input. Keep nested requests
+deterministic. Before enabling a new route, verify rejected requests,
+isolation, profile-specific results and the absence of deterministic
+verdict reuse on that host.
+
+The proposed Studio and MCP field `wasmProfile` would be a closed enum
+defaulting to deterministic. An authenticated client could select a
+profile but could not authorize it. A trusted controller would select the worker, verify a separate
+grant and record the selected profile in the result. No such transport is
+enabled here.

@@ -52,7 +52,7 @@ The [C0 validator](seed.md#c0-profile) enables direct and indirect tail calls an
 | [Tail calls](../tests/tail-calls.watt.txt) | Use `return_call` with a function identifier or index and `return_call_indirect` with the same table and signature operands as `call_indirect`. Both accept flat and folded WAT. The callee must supply the caller's full result sequence in order, even in unreachable code. The transfer discards the current frame. |
 | [Numbers](../examples/compat/floats.wat) | Scalar arithmetic, comparisons, conversions, reinterpretation, sign extension and saturating truncation. Decimal and hexadecimal literals, separators, exponents, infinities and NaNs with optional payload. The guest rounds to nearest with ties to even. Limit floating literals to 768 mantissa digits and exponent magnitudes to 4096. |
 | [Fixed-width SIMD](../tests/simd.watt.txt) | Standard `v128` parameters, results, locals, globals and block types. Use the same flat or folded instructions as WAT. All six constant shapes, lane indices, shuffles, memory operations and vector arithmetic use standard immediates. |
-| [State](../tests/extended-const.wat.txt) | Mutable and immutable numeric, vector or reference globals. Initialize with a constant or an immutable imported global of the same type. Integer initializers also accept extended constant expressions. Up to 100 memory32 declarations and 100 `funcref` or `externref` tables under the pinned validator, each with a minimum and optional maximum. Execution has separate [host limits](seed.md#c0-profile). Active data and element segments accept an `i32` constant expression as the offset. |
+| [State](../tests/extended-const.wat.txt) | Mutable and immutable numeric, vector or reference globals. Initialize with a constant or an immutable imported global of the same type. Integer initializers also accept extended constant expressions. Up to 100 memory declarations across both widths and 100 `funcref` or `externref` tables under the pinned validator, each with a minimum and optional maximum. Execution has separate [host limits](seed.md#c0-profile). Active data offsets use the selected memory's address type. Element offsets use `i32`. |
 | [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. Select a [memory](../tests/multi-memory/README.md) by name or number. Omitting a selector still means memory zero. In `memory.copy` the destination selector precedes the source. |
 | [Table](../examples/compat/segments.wat) | Active, passive and declarative segments with function indices or reference expressions. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls use a `funcref` table with a type use or inline signature. See the [reference candidate](#reference-types-and-tables). |
 | [Tests](../examples/compat/report.watt) | Place tests after the function's inline exports, type use, parameters and results, before the first instruction. Local declarations may precede or follow a test. Use numeric arguments with one numeric result or an [expected trap](../examples/contracts/numbers.watt). The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
@@ -64,7 +64,9 @@ The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64 and components fall outside this shared profile.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC and components fall outside this shared source profile.
+
+For [memory64](../tests/memory64/README.md), use an explicit declaration such as `(memory $wide i64 1 2)`. C0 and the guest compiler encode wide addresses, offsets, size and growth. A mixed-width `memory.copy` uses each memory's address type and an i32 length. The guest still requires memory32 for inline data abbreviations and lexical borrows. Table64 remains disabled. Ordinary native execution rejects wide modules. The [local operator profile](../docs/relaxed-simd-profile.md#memory64-operator-profile) accepts a saved pure module.
 
 The compilers recognize `@custom` and `@metadata.code.branch_hint`. Other well-formed [WAT annotations](https://webassembly.github.io/spec/core/text/lexical.html#annotations) act as whitespace, including between instructions and their operands. Write `(@note "text")` with no gap after the opening parenthesis. A quoted annotation ID must decode to a UTF-8 name. Balance nested forms and close all comments and strings. Code, declarations and directives inside ignored annotations have no effect. An explicit `@custom "name"` section keeps its payload.
 
@@ -124,11 +126,13 @@ a signature and an import, so by itself it cannot anchor `(before tag)`
 or `(after tag)`.
 
 Use native `build` and `check` for ordinary WAT or invoke a guest compiler's
-`build` via WASI. The pinned Wasmtime host rejects a valid exception module
-before execution, even when the selected function uses only scalar
+`build` via WASI. Ordinary `watt run` rejects a valid exception module
+before invocation, even when the selected function uses only scalar
 instructions. A failed launch cannot satisfy a trap expectation. Paths that
 require an executable module still reject these outputs, including native
 typed compilation. WATT Studio's pinned Wasmi interpreter cannot run them.
+The [local exception profile](../docs/relaxed-simd-profile.md#standard-exception-operator-profile-watt-066)
+can run a pure module or a saved WASI command without filesystem preopens.
 
 With WABT 1.0.41 (including `wasm-objdump`) and Node.js 24, the [independent check](../scripts/check-exceptions.mjs)
 validates compiler output and runs it separately in V8. It checks tag

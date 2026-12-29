@@ -6,6 +6,11 @@ documents the accepted syntax. The [plan](../PLAN.md) tracks work that still
 needs acceptance. A proposal's standardization, the ability to parse its text
 and support for running it are separate questions.
 
+The [local operator profiles](relaxed-simd-profile.md) are separate from
+the ordinary CLI column. The matrix preserves the results at the stated
+revision. See [current boundaries](#independent-checks-and-remaining-gaps)
+for changes since then.
+
 ## Recorded probes
 
 The snapshot is local revision `87ef23e`. The 36 probe names below come from
@@ -72,8 +77,9 @@ and feature-specific checks separate. For the legacy corpus it validates
 with `--disable-reference-types`. That deliberate restriction also tests
 that ordinary programs still work without the extension. It does not define
 the production profile. The [native validator](../src/compiler.rs) uses
-`WASM2 | TAIL_CALL | EXTENDED_CONST | MULTI_MEMORY` for execution. Ordinary
-WAT builds and checks also admit standard `EXCEPTIONS`. The [guest](../bootstrap/README.md#supported-input)
+`WASM2 | TAIL_CALL | EXTENDED_CONST | MULTI_MEMORY` for ordinary execution.
+Ordinary WAT builds and checks also admit standard exceptions and
+memory64 while rejecting table64. The [guest](../bootstrap/README.md#supported-input)
 checks its own source subset. Validate emitted bytes independently.
 
 | Area | Independent check | Host and tooling boundary |
@@ -82,11 +88,11 @@ checks its own source subset. Validate emitted bytes independently.
 | Fixed-width SIMD · WATT-057 | [SIMD check](../scripts/check-simd.mjs) compares 236 operations in flat and folded WAT with WABT, including instruction bodies and memory. | [Native CLI](../tests/cli.rs), [both WATTLE disk formats](../tests/environment.rs) and [local Studio](../studio/test.mjs) use scalar entries. [Profiling](../tests/measure.rs) must skip lane and memory immediates. [Test reuse](../src/test_cache.rs) excludes vectors. |
 | Tail calls · WATT-058 | [Direct and indirect calls](../scripts/check-tail-calls.mjs) with WABT `--enable-tail-call` | Deep transfers and indirect traps are tested. Studio checks sampled frames. Typed `return_call_ref` depends on WATT-061. |
 | Extended constants · WATT-062 | [Initializers and offsets](../scripts/check-extended-const.mjs) with WABT `--enable-extended-const` and a disabled control | Check wrapping, immutable imported globals and instantiation traps. Studio checks the original offset and preserved output on failure. |
-| Nullable references and tables · WATT-060 | [Reference checks](../scripts/check-references.mjs) enable tail calls and extended constants for the combined fixture. Disable references separately and retain the legacy segment control. | [Host tests](../tests/references.rs) distinguish table limits from syntax. Wasmtime's `gc-drc` crate feature supplies storage. The [native engine](../src/host.rs#L79) and [profiler](../src/measure/profile.rs) disable Wasm GC and typed function references. Studio tests dispatch through table 1 and rejects non-scalar command arguments. |
+| Nullable references and tables · WATT-060 | [Reference checks](../scripts/check-references.mjs) enable tail calls and extended constants for the combined fixture. Disable references separately and retain the legacy segment control. | [Host tests](../tests/references.rs) distinguish table limits from syntax. Wasmtime's `gc-drc` crate feature supplies storage. The [native engine](../src/host.rs) and [profiler](../src/measure/profile.rs) disable Wasm GC and typed function references. Studio tests dispatch through table 1 and rejects non-scalar command arguments. |
 | Hints and annotations · WATT-059, WATT-069 | [Compare original sections](../tests/branch-hints.mjs) and [instrumented offsets](../tests/profile-branch-hints.mjs) independently of execution. | The compilers preserve explicit user sections. Tests check the origin of internal policy data and reject ambiguous saved targets. Explicit removal remains open. |
-| Multiple memories and memory64 · WATT-063, WATT-065 | [Select distinct memories](../scripts/check-multi-memory.mjs) and check aliasing, growth and traps. | Studio charges distinct program memories against one [program budget](resource-boundaries.md). The memory64 binary runs in the interpreter. The source compilers and native host still reject it. |
-| Typed references, GC and relaxed SIMD · WATT-061, WATT-067, WATT-068 | [Disabled controls](../tests/references/disabled.txt) include typed tail calls, GC and relaxed instructions. | Check rejection through source, precompiled execution and profiling. Enabling ordinary references or stable SIMD must preserve those boundaries. |
-| Threads and exceptions · WATT-064, WATT-066 | Shared memory needs actual worker synchronization tests. Exception tests must distinguish a catch, a trap and an unavailable runtime. | The compilers reject shared-memory input and [assemble standard exception handlers](../bootstrap/compatibility.md#exception-handling). The CLI and Studio reject both at execution. |
+| Multiple memories and memory64 · WATT-063, WATT-065 | [Select distinct memories](../scripts/check-multi-memory.mjs) and check aliasing, growth and traps. | Studio charges distinct program memories against one [program budget](resource-boundaries.md). [C0 and the guest compiler](../tests/memory64/README.md) can now emit memory64. Ordinary native execution rejects it. The local companion can run saved pure modules. The recorded Wasmi result covers a binary only. Recheck source builds and execution on a matching Studio stage. |
+| Typed references, GC and relaxed SIMD · WATT-061, WATT-067, WATT-068 | [Disabled controls](../tests/references/disabled.txt) include typed tail calls, GC and relaxed instructions. | Keep the ordinary source, execution and profiling refusals. Only the local companion can select relaxed SIMD on a saved pure module. Verify [allowed lane results](../tests/unit/relaxed_simd.rs). |
+| Threads and exceptions · WATT-064, WATT-066 | Shared memory needs actual worker synchronization tests. Exception tests must distinguish a catch, a trap and an unavailable runtime. | The compilers reject shared-memory input and [assemble standard exception handlers](../bootstrap/compatibility.md#exception-handling). Ordinary native execution and Studio reject both. The local companion can run exceptions in pure modules and saved WASI commands. |
 
 The [Studio shell tests](../studio/test.mjs) check source builds and saved
 binaries separately from the interpreter probes. The [runtime tests](../studio/runtime/src/tests.rs)

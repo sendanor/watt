@@ -375,7 +375,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "--verify-cache requires native files"
     );
     let path = input.context("missing input file")?;
-    // TODO WATT-068 The ordinary CLI still has no trusted operator capability.
+    // The ordinary CLI has no operator capability.
     // The separately built operator executable uses its own closed entrypoint.
     // Reject incompatible routes and missing authority before reading input,
     // creating a disk, compiling, or entering any deterministic cache.

@@ -320,6 +320,30 @@ fn operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_gra
         ("WATT_COMMAND_FUEL", "1000000"),
         ("WATT_COMMAND_TIMEOUT_MS", "5000"),
     ];
+    // A module initializer can exit before the command entry point. Calling
+    // the export as well would turn both cases into a trap.
+    for (status, expected) in [(42, 42), (256, 2)] {
+        let image = put(
+            &p,
+            &format!(
+                r#"(module
+                  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                  (memory (export "memory") 1) (tag $value)
+                  (func $init i32.const {status} call $exit) (start $init)
+                  (func (export "_start") unreachable))"#
+            ),
+        );
+        let diagnostic = operator(&p, EX, expected, &grants);
+        if expected == 2 {
+            assert!(
+                diagnostic.contains("invalid command exit status"),
+                "{diagnostic}"
+            );
+        } else {
+            assert!(diagnostic.is_empty(), "{diagnostic}");
+        }
+        assert_eq!(p.read("raw.wasm"), image);
+    }
     let before = command("(block $caught (result i32) (try_table (catch $value $caught) (throw $value (i32.const 42))) unreachable) call $exit");
     let mut args = EX.to_vec();
     args.extend(["--", "--wasm-profile", "guest-data"]);

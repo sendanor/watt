@@ -1198,9 +1198,24 @@ fn execute_command_with_profile(
     // Bound the wall clock by the host allowance, never by guest arguments.
     let _cancel = deadline(&mut store, timeout)?;
     let budget_error = fuel.on_error();
-    let instance = linker
-        .instantiate(&mut store, &module)
-        .map_err(|error| budget_error(execution_error(profile, &mut store, error)))?;
+    let instance = match linker.instantiate(&mut store, &module) {
+        Ok(instance) => instance,
+        Err(error) => {
+            // A WASI module can exit from its start section before _start
+            // exists as a callable export. Only the grant-free exception
+            // profile accepts this status here. Keep normal loader semantics.
+            #[cfg(any(test, feature = "native-operator-profiles"))]
+            if profile == ExecutionProfile::Exceptions {
+                if let Some(code) = error.downcast_ref::<I32Exit>() {
+                    return Ok((
+                        u8::try_from(code.0).context("invalid command exit status")?,
+                        store.into_data().mount,
+                    ));
+                }
+            }
+            return Err(budget_error(execution_error(profile, &mut store, error)));
+        }
+    };
     // A compiler opts into the case grant through a mutable i32 export.
     // Keep ordinary commands and older compiler binaries unchanged.
     if let Some(setting) = instance.get_global(&mut store, "watt_test_cases") {
