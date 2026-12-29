@@ -1,0 +1,32 @@
+;; Append only in a private compiler fixture, before the final module `)`.
+;; The shipping compiler does not export these test-only functions.
+(func (export "gc_type_layout_probe") (result i32)
+  (call $reset)
+  (if (i32.ne (call $type-group-item (i32.const 1) (i32.const 0)) (i32.const 0)) (then unreachable))
+  ;; Implicit function type at raw index 0.
+  (call $byte (i32.const 96)) (call $byte (i32.const 0)) (call $byte (i32.const 0))
+  (if (i32.ne (call $type-group-item (i32.const 2) (i32.const 1)) (i32.const 1)) (then unreachable))
+  ;; Explicit group raw indices 1 and 2, mutually recursive struct/array:
+  ;; struct(field (ref null 2)), array(field (ref null 1)), immutable fields.
+  (call $byte (i32.const 95)) (call $byte (i32.const 1))
+  (call $byte (i32.const 99)) (call $sleb (i64.const 2)) (call $byte (i32.const 0))
+  (call $byte (i32.const 94)) (call $byte (i32.const 99))
+  (call $sleb (i64.const 1)) (call $byte (i32.const 0))
+  ;; A later implicit function is raw index 3, not group ordinal 2.
+  (if (i32.ne (call $type-group-item (i32.const 1) (i32.const 0)) (i32.const 3)) (then unreachable))
+  (call $byte (i32.const 96)) (call $byte (i32.const 0)) (call $byte (i32.const 1)) (call $byte (i32.const 127))
+  (if (i32.ne (call $count (i32.const 1)) (i32.const 3)) (then unreachable))
+  (if (i32.ne (global.get $emitted-type-members) (i32.const 4)) (then unreachable))
+  (call $assemble)
+  (i32.sub (call $pos) (global.get $binary)))
+
+;; Invalid private helper inputs must trap without adding an output group.
+(func (export "gc_type_layout_bad_group") (param $members i32) (param $explicit i32)
+  (call $reset)
+  (drop (call $type-group-item (local.get $members) (local.get $explicit))))
+
+;; The raw member index must not wrap even if internal state is corrupted.
+(func (export "gc_type_layout_overflow")
+  (call $reset)
+  (global.set $emitted-type-members (i32.const -1))
+  (drop (call $type-group-item (i32.const 1) (i32.const 0))))

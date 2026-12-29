@@ -1770,6 +1770,32 @@
     (call $select (local.get $id))
     (i32.store offset=4 (call $descriptor (local.get $id))
       (i32.add (call $count (local.get $id)) (i32.const 1))))
+  ;; The type-section vector counts recursion groups, while a binary type
+  ;; index counts every member. Keep these coordinates separate even when
+  ;; every ordinary type is an implicit singleton. An explicit group caller
+  ;; reserves all its raw indices before emitting any member's references.
+  ;; This private helper does not grant source or execution GC authority.
+  (global $emitted-type-members (mut i32) (i32.const 0))
+  (func $type-group-item (param $members i32) (param $explicit i32) (result i32)
+    (local $base i32) (local $end i32)
+    (if (i32.or (i32.eqz (local.get $members)) (i32.gt_u (local.get $explicit) (i32.const 1))) (then unreachable))
+    (if (i32.and (i32.eqz (local.get $explicit)) (i32.ne (local.get $members) (i32.const 1))) (then unreachable))
+    (local.set $base (global.get $emitted-type-members))
+    (local.set $end (i32.add (local.get $base) (local.get $members)))
+    (if (i32.lt_u (local.get $end) (local.get $base)) (then unreachable))
+    ;; Each member needs at least one byte in the existing type arena.
+    ;; Refuse an impossible explicit reservation before publishing its count.
+    (if (local.get $explicit)
+      (then
+        (if (i32.gt_u (local.get $members)
+            (i32.sub (i32.add (call $base (i32.const 1)) (i32.const 262144))
+              (i32.load (call $descriptor (i32.const 1))))) (then unreachable))))
+    (call $item (i32.const 1))
+    (if (local.get $explicit)
+      (then (call $byte (i32.const 78)) (call $uleb (local.get $members))))
+    (global.set $emitted-type-members (local.get $end))
+    local.get $base)
+
   ;; Read the next write address in the selected section.
   (func $pos (result i32)
     (i32.load (call $descriptor (global.get $section))))
@@ -3545,10 +3571,10 @@
             (i32.sub (local.get $missing) (i32.const 1)))
           (local.set $n (i32.add (local.get $n) (i32.const 1)))
           (br $more)))
-      (call $item (i32.const 1)) (call $byte (i32.const 96))
+      (drop (call $type-group-item (i32.const 1) (i32.const 0))) (call $byte (i32.const 96))
       (call $canonical-output-vector (local.get $params))
       (call $canonical-output-vector (call $canonical-vector-end (local.get $params)))
-      (i32.store (call $canonical-map-slot (local.get $next)) (call $count (i32.const 1)))
+      (i32.store (call $canonical-map-slot (local.get $next)) (global.get $emitted-type-members))
       (local.set $n (i32.sub (local.get $n) (i32.const 1)))
       (br_if $more (local.get $n)))
     (call $select (local.get $old-section))
@@ -5348,15 +5374,15 @@
   ;; Emit the core function type for a checked signature and return its
   ;; actual binary index. Callers must never infer that index from a
   ;; function ordinal or the ambient section cursor.
-  (func $types (param $sig i32) (result i32)
+  (func $types (param $sig i32) (result i32) (local $index i32)
     (if (global.get $signature-wide-base)
       (then
         (call $ensure-vector-types (local.get $sig))
         (call $ensure-vector-types (call $results (local.get $sig)))))
-    (call $item (i32.const 1)) (call $byte (i32.const 96))
+    (local.set $index (call $type-group-item (i32.const 1) (i32.const 0))) (call $byte (i32.const 96))
     (call $emit-vector (local.get $sig)) (call $emit-vector (call $results (local.get $sig)))
     (if (global.get $shadow-site) (then (call $shadow-append)))
-    (i32.sub (call $count (i32.const 1)) (i32.const 1)))
+    local.get $index)
 
   ;; A leading declared type starts an unnamed group, as in
   ;; (param $UserId $FileId). Other leading identifiers name a single slot.
@@ -5923,6 +5949,7 @@
   ;; Clear module state before another compilation pass.
   (func $reset (local $id i32)
     (call $canonical-reset-map)
+    (global.set $emitted-type-members (i32.const 0))
     (global.set $needs-count (i32.const 0))
     (global.set $hint-rows (i32.const 0))
     (memory.fill (i32.const 39200) (i32.const 0) (i32.const 224))
@@ -6553,7 +6580,7 @@
             (call $copy (i32.const 30900) (i32.const 64))
             (call $text (i32.const 31300))))))
     ;; Type zero is the test ABI, () -> i32.
-    (call $item (i32.const 1))
+    (drop (call $type-group-item (i32.const 1) (i32.const 0)))
     (call $byte (i32.const 96)) (call $byte (i32.const 0))
     (call $byte (i32.const 1)) (call $byte (i32.const 127))
     (if (global.get $standalone) (then (call $suite-tests) (return)))
@@ -6844,6 +6871,8 @@
   (func $dependency (param $path i32) (param $t i32)
     (local $base i32) (local $count i32) (local $top i32) (local $source-file i32) (local $saved-types i32)
     (local $saved-sites i32) (local $cache i32) (local $n i32) (local $f i32) (local $e i32) (local $only i32)
+    (local $saved-emitted-members i32)
+    (local.set $saved-emitted-members (global.get $emitted-type-members))
     (local.set $base (global.get $type-base))
     (local.set $count (global.get $type-count))
     (local.set $top (global.get $type-top))
@@ -6873,7 +6902,8 @@
         (global.set $type-only-depth (i32.sub (global.get $type-only-depth) (i32.const 1)))
         (call $reference (local.get $t))
         (memory.copy (i32.const 16384) (local.get $cache) (i32.const 96))
-        (call $canonical-rollback-map (call $count (i32.const 1)))
+        (global.set $emitted-type-members (local.get $saved-emitted-members))
+        (call $canonical-rollback-map (global.get $emitted-type-members))
         (global.set $semantic (local.get $saved-types))
         (global.set $type-top (local.get $top))
         (global.set $locations (local.get $saved-sites))

@@ -23,3 +23,15 @@ Both validators must reject an incompatible field value, writes to an
 immutable field or array, and a nullable element for a non-nullable array.
 These checks run independently of WATT and Studio. The existing
 [disabled cases](../references/disabled.txt) still test the host boundary.
+
+## Guest type-section layout prerequisite
+
+The guest compiler keeps emitted type member indices separate from the
+section's recursion-group count, including singleton function types, test
+suites, reset and type-only rollback. `guest-type-layout-probe.watt.txt`
+contains private test exports to append to an isolated compiler source copy.
+The probe emits a valid raw module with three group entries and four members,
+including a mutually recursive struct/array group and a following function.
+Invalid group sizes, arena-exceeding reservations or implicit multi-member groups trap. No probe export or
+GC source syntax is enabled in the shipping compiler; canonical recursive
+identity, source binding and instruction validation remain separate gates.
