@@ -166,9 +166,11 @@ export function collectCounters(modules, binary, name, iterations, requested = f
   const memory = new Uint8Array(sampler.memory.buffer);
   memory.set(binary);
   const length = sampler.trace(binary.length);
+  // Report the trace rewriter's count independently from the counted copy.
+  const sampledSites = new DataView(memory.buffer).getUint32(4001200, true);
   const sampled = run(memory.subarray(2097152, 2097152 + length), 2, sampler);
   const sampledMatch = sameValues(values, sampled.values);
-  const completed = meter.profile_step(cooperativePass, sampled.values.results.length, Number(sampledMatch), sites.length, stacks.length);
+  const completed = meter.profile_step(cooperativePass, sampled.values.results.length, Number(sampledMatch), sampledSites, stacks.length);
   if (!sampledMatch) throw Error("Sampled results differ.");
   requirePass(completed, ready);
   cpu.enabled = true;

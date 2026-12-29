@@ -2086,6 +2086,49 @@ test("Studio profile publication requires the expected driver transitions", t =>
   assert.equal(sampled.cpu.samples, 0);
 });
 
+test("Studio compares independent profile site counts before replacing saved reports", async () => {
+  const owner = "profile-site-count";
+  const source = `(module
+    (func (export "main") (result i32) (local i32 i32)
+      (local.set 0 (i32.const 12))
+      (local.set 1 (i32.const 5))
+      (i32.sub (local.get 0) (local.get 1))))`;
+  await post({ action: "install", entries: [["demo.wat", source]], revision: 0 }, owner);
+  const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+  const built = await cmd("build demo.wat demo.wasm", 1);
+  assert.equal(built.revision, 2, built.error);
+  const bytes = Buffer.from(built.download.wasm, "base64");
+  const firstGet = bytes.lastIndexOf(Buffer.from([0x20, 0, 0x20, 1, 0x6b, 0x0b]));
+  assert.ok(firstGet >= 0);
+  const raw = "profile demo.wasm --iterations 1 --json --report kept.json --pprof kept.pb";
+  const saved = await cmd(raw, 2);
+  assert.equal(saved.revision, 3, saved.error);
+  const report = JSON.parse(saved.output);
+  assert.deepEqual(report.results, [7]);
+  assert.equal(report.cpu.enabled, true);
+  const reads = report.sites.filter(({ offset }) => bytes[offset] === 0x20);
+  assert.deepEqual(reads.map(({ offset, hits }) => [offset, bytes[offset + 1], hits]),
+    [[firstGet, 0, 1], [firstGet + 2, 1, 1]]);
+
+  // Only the trace's metadata count changes. Its bytes, result, and events
+  // are the same, so the driver must reject the count before publication.
+  const original = read("bootstrap/measure.watt", "utf8");
+  const rewrite = "(global.set $tracing (i32.const 1))\n    (call $rewrite (local.get $size)))";
+  assert.ok(original.includes(rewrite));
+  const changed = original.replace(rewrite, `(local $length i32)
+    (global.set $tracing (i32.const 1))
+    (local.set $length (call $rewrite (local.get $size)))
+    (i32.store (i32.const 4001200)
+      (i32.add (i32.load (i32.const 4001200)) (i32.const 1)))
+    (local.get $length))`);
+  const measure = new WebAssembly.Module(compile(modules.compiler, { "measure.watt": changed }, "measure.watt"));
+  const before = await snapshot(env.DB, owner);
+  await assert.rejects(runShell(env, owner, { raw, revision: 3 }, { ...modules, measure }),
+    /Profile driver rejected the pass sequence/);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  assert.equal((await cmd(raw, 3)).revision, 4);
+});
+
 test("saved profiles check known branch hints before calling the export", async () => {
   const owner = "profile-hint-errors";
   const moduleWith = body => compile(modules.compiler, {
