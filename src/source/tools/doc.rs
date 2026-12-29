@@ -1,5 +1,9 @@
 use super::*;
 
+fn lint_policy_line(line: &str) -> bool {
+    line.trim_start_matches([' ', '\t']).starts_with("@lint-ignore")
+}
+
 fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str)> {
     let raw = t.src(tree.text);
     let block = t.kind == TokenKind::BlockComment;
@@ -36,7 +40,7 @@ fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str
                 }
             }
             // Policy comments are never editable prose or documentation.
-            if !block && line.trim_start_matches([' ', '\t']).starts_with("@lint-ignore") {
+            if !block && lint_policy_line(line) {
                 return None;
             }
             let text = text.trim_end();
@@ -184,7 +188,8 @@ pub(super) fn bind(
         // A directive used to occupy a description ID. Reserve that ID
         // across the wrapper and its function so saved edits stay aligned.
         if t.kind == TokenKind::LineComment
-            && t.src(tree.text)[2..].split_whitespace().next() == Some("@coverage")
+            && (t.src(tree.text)[2..].split_whitespace().next() == Some("@coverage")
+                || lint_policy_line(&t.src(tree.text)[2..]))
         {
             description += 1;
             continue;

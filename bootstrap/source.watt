@@ -3157,8 +3157,14 @@
   ;; and closing lines. Leading stars are optional on each line.
   (func $lines (param $comment i32) (local $p i32) (local $end i32) (local $block i32)
     (local $level i32) (local $hidden i32) (local $start i32) (local $last i32) (local $pair i32) (local $n i32)
-    ;; A lint policy is not documentation, even when placed at a stale site.
-    (if (call $ignore_parse (local.get $comment)) (then (return)))
+    ;; A lint policy is not editable prose. Reserve its former description
+    ;; ordinal exactly like @coverage so saved edits of identical comments
+    ;; continue to address the original source span after a tool upgrade.
+    (if (call $ignore_parse (local.get $comment))
+      (then
+        (if (i32.and (global.get $json) (i32.eqz (global.get $pass)))
+          (then (i32.store (i32.const 53200) (i32.add (i32.load (i32.const 53200)) (i32.const 1)))))
+        (return)))
     (local.set $p (i32.load (local.get $comment)))
     (local.set $block (i32.eq (i32.load8_u (local.get $p)) (i32.const 40)))
     (local.set $end (i32.sub (i32.load offset=4 (local.get $comment)) (i32.mul (local.get $block) (i32.const 2))))

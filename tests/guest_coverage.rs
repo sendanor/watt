@@ -1465,6 +1465,36 @@ fn documentation_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     assert_eq!(fields[0]["value"], "Drop the value.");
     assert_eq!(view["symbols"][1]["fields"][1]["span"]["line"], 6);
 
+    // Keep a policy's former ordinal reserved when the two remaining
+    // descriptions contain identical words and the saved revision is unchanged.
+    let source = "(module\r\n  ;; @lint-ignore SIMD_I64_PAIR: reason\r\n  ;; Same words.\r\n  ;; Same words.\r\n  (func $f))";
+    fs::write(&file, source)?;
+    let view: serde_json::Value = serde_json::from_slice(&run(&["query", "example"], "", 0)?)?;
+    let fields = view["symbols"][0]["fields"].as_array().unwrap();
+    let offsets: Vec<_> = source.match_indices("Same words.").map(|(at, _)| at).collect();
+    assert_eq!(fields.len(), 2);
+    for (i, field) in fields.iter().enumerate() {
+        assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
+        assert_eq!(field["span"]["start"], offsets[i]);
+    }
+    let revision = &view["revision"];
+    let edit = dir.0.join("lint-ordinal-edit");
+    let removed = serde_json::json!({"revision":revision,"edits":[{"id":"f/doc/description/0","old":"@lint-ignore SIMD_I64_PAIR: reason","value":"removed"}]});
+    fs::write(&edit, removed.to_string())?;
+    run(&["patch-plan", "example", "lint-ordinal-edit", "--json"], "", 2)?;
+    assert_eq!(fs::read_to_string(&file)?, source);
+    for (i, at) in offsets.into_iter().enumerate() {
+        let saved = serde_json::json!({"revision":revision,"edits":[{"id":format!("f/doc/description/{}",i+1),"old":"Same words.","value":"Edited."}]});
+        fs::write(&edit, saved.to_string())?;
+        let output = run(&["patch-plan", "example", "lint-ordinal-edit", "--json"], "", 0)?;
+        let output = std::str::from_utf8(&output)?;
+        let candidate: String = serde_json::from_str(output.lines().next().unwrap())?;
+        let mut expected = source.to_owned();
+        expected.replace_range(at..at + "Same words.".len(), "Edited.");
+        assert_eq!(candidate, expected);
+        assert_eq!(fs::read_to_string(&file)?, source);
+    }
+
     fs::write(&file, "(module\n;; @since {release} 1.0\n(func $add))")?;
     let view: serde_json::Value = serde_json::from_slice(&run(&["query", "example"], "", 0)?)?;
     let since = &view["symbols"][0]["fields"][0];

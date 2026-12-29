@@ -5347,6 +5347,44 @@ fn shared_patch_previews_and_publishes_only_checked_revisions() {
         shell(&p, &write, 2);
         assert_eq!(before, p.read("dev"));
     }
+    // A stored patch from the same source revision must not retarget a later
+    // equal description when a formerly editable lint marker becomes policy.
+    let duplicate = "(module\r\n  ;; @lint-ignore SIMD_I64_PAIR: reason\r\n  ;; Same words.\r\n  ;; Same words.\r\n  (func $f))";
+    let file = "duplicate-doc.wat";
+    put(&p, file, duplicate);
+    p.put(file, duplicate);
+    let view = parse(&p.cli(&["query", file], 0));
+    assert_eq!(view, parse(&shell(&p, &["query", file], 0)));
+    let fields = view["symbols"][0]["fields"].as_array().unwrap();
+    let offsets: Vec<_> = duplicate.match_indices("Same words.").map(|(at, _)| at).collect();
+    assert_eq!(fields.len(), 2);
+    for (i, field) in fields.iter().enumerate() {
+        assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
+        assert_eq!(field["span"]["start"], offsets[i]);
+    }
+    let revision = &view["revision"];
+    let removed = serde_json::json!({"revision":revision,"edits":[{"id":"f/doc/description/0","old":"@lint-ignore SIMD_I64_PAIR: reason","value":"removed"}]});
+    put(&p, "duplicate.json", &removed.to_string());
+    p.put("duplicate.json", &removed.to_string());
+    let before = p.read("dev");
+    shell(&p, &["patch", file, "duplicate.json", "--write"], 2);
+    p.cli(&["patch", file, "duplicate.json", "--write"], 2);
+    assert_eq!(p.read("dev"), before);
+    assert_eq!(p.read(file), duplicate.as_bytes());
+    for (i, at) in offsets.into_iter().enumerate() {
+        put(&p, file, duplicate);
+        p.put(file, duplicate);
+        let saved = serde_json::json!({"revision":revision,"edits":[{"id":format!("f/doc/description/{}",i+1),"old":"Same words.","value":"Edited."}]});
+        put(&p, "duplicate.json", &saved.to_string());
+        p.put("duplicate.json", &saved.to_string());
+        let args = ["patch", file, "duplicate.json", "--write", "--json"];
+        assert_eq!(parse(&shell(&p, &args, 0)), parse(&p.cli(&args, 0)));
+        let mut expected = duplicate.to_owned();
+        expected.replace_range(at..at + "Same words.".len(), "Edited.");
+        assert_eq!(p.read(file), expected.as_bytes());
+        assert_eq!(p.cli(&["disk", "cat", "dev", file], 0).as_bytes(), expected.as_bytes());
+    }
+    put(&p, "a.watt", source);
     // A replacement guest can fail between proposing and checking a patch.
     // The failed second invocation must roll back even an explicit write.
     put(&p, "edit.patch.json", patch);

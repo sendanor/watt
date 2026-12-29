@@ -878,6 +878,39 @@ fn documentation_edits_cannot_remove_a_coverage_minimum() {
 }
 
 #[test]
+fn lint_policy_keeps_saved_duplicate_documentation_ordinals() {
+    let p = Project::new("lint-policy-description");
+    let file = "same.wat";
+    let source = "(module\r\n  ;; @lint-ignore SIMD_I64_PAIR: reason\r\n  ;; Same words.\r\n  ;; Same words.\r\n  (func $f))";
+    p.put(file, source);
+    let report = parse(&p.cli(&["query", file], 0));
+    let revision = &report["revision"];
+    let fields = report["symbols"][0]["fields"].as_array().unwrap();
+    let offsets: Vec<_> = source.match_indices("Same words.").map(|(at, _)| at).collect();
+    assert_eq!(fields.len(), 2);
+    for (i, field) in fields.iter().enumerate() {
+        assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
+        assert_eq!(field["value"], "Same words.");
+        assert_eq!(field["span"]["start"], offsets[i]);
+    }
+    let removed = request(revision, "f/doc/description/0", "@lint-ignore SIMD_I64_PAIR: reason", "removed");
+    p.put("edit.json", &removed.to_string());
+    for mode in ["--json", "--write"] {
+        p.cli(&["patch", file, "edit.json", mode], 2);
+        assert_eq!(p.read(file), source.as_bytes());
+    }
+    for (i, at) in offsets.into_iter().enumerate() {
+        p.put(file, source);
+        let saved = request(revision, &format!("f/doc/description/{}", i + 1), "Same words.", "Edited.");
+        p.put("edit.json", &saved.to_string());
+        p.cli(&["patch", file, "edit.json", "--write"], 0);
+        let mut expected = source.to_owned();
+        expected.replace_range(at..at + "Same words.".len(), "Edited.");
+        assert_eq!(p.read(file), expected.as_bytes());
+    }
+}
+
+#[test]
 fn quoted_parameter_docs_bind_to_the_export_without_changing_its_name() {
     let p = Project::new("external-quoted-param");
     let source = r#"(module $shop
