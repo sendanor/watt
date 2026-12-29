@@ -124,6 +124,74 @@ try {
     (elem declare func $answer $make $nullable) (table $m 1 funcref) (elem (i32.const 0) $nullable)
     ${bad})`,2)
   console.log("PASS C2=C3, concrete tail direct/indirect/ref and multi-result covariance; implicit else, both branch-table target orders and mixed prefix; 12 denials including nominal/scalar/arity and rollback")
+
+  function checkReferenceTable(source, status) {
+    const guest = compileBoth(compilers, source, status, {}, true)
+    const sentinel = Buffer.from("preserve reference module")
+    put("c0.wasm", sentinel)
+    const native = spawnSync(cli, ["build", "entry.watt", "--no-cache", "-o", "c0.wasm"], {
+      cwd: work, env: defaultHostEnv, timeout: 15000,
+    })
+    if (native.error) throw native.error
+    assert.equal(native.status, status, source + ": " + native.stderr.toString())
+    if (status) assert.deepEqual(read("c0.wasm"), sentinel)
+    else {
+      assert.ok(WebAssembly.validate(read("c0.wasm")))
+      return [guest, read("c0.wasm")]
+    }
+  }
+
+  // Dead code supplies a polymorphic operand. A reachable ref.null $T cannot
+  // satisfy the externref label, even if the constant selector skips it.
+  const orders = ["$t $e $f", "$e $t $f", "$f $e $t", "$e $f $t", "$f $t $e", "$t $f $e"]
+  const depths = { $t: 0, $e: 1, $f: 2 }
+  for (const type of ["(ref null $T)", "(ref func)"]) {
+    for (const order of orders) {
+      const table = operation => `(module (type $T (func))
+    (func
+      block $f (result funcref)
+        block $e (result externref)
+          block $t (result ${type})
+            ${operation} br_table ${order}
+          end drop unreachable
+        end drop unreachable
+      end drop))`
+      const outputs = checkReferenceTable(table("unreachable"), 0)
+      // Check both explicit depths and the default. Sorting the emitted
+      // targets would also validate but would change the branch destination.
+      const vector = Buffer.from([0x0e, 2, ...order.split(" ").map(label => depths[label]), 0x0b])
+      for (const bytes of outputs) assert.ok(bytes.includes(vector), type + " br_table " + order)
+      checkReferenceTable(table("ref.null $T i32.const 0"), 2)
+    }
+  }
+
+  // At an unreachable stack floor a missing operand fits abstract
+  // reference labels too. A known operand above that floor still has a type.
+  for (const order of ["$i $o", "$o $i", "$i $o $i"]) {
+    const plain = operand => `(module (func
+      block $o (result externref) block $i (result funcref)
+        ${operand} i32.const 0 br_table ${order}
+      end drop unreachable end drop))`
+    checkReferenceTable(plain("unreachable"), 0)
+    checkReferenceTable(plain("ref.null func"), 2)
+    checkReferenceTable(plain("unreachable ref.null func"), 2)
+  }
+
+  // The guest still requires exact scalar slots beside typed references.
+  for (const order of ["$i $o", "$o $i"]) {
+    for (const [inner, outer, drops] of [
+      ["i32", "i64", "drop"],
+      ["i32 (ref func)", "i64 funcref", "drop drop"],
+    ]) {
+      compileBoth(compilers, `(module (func
+        block $o (result ${outer})
+          block $i (result ${inner})
+            unreachable br_table ${order}
+          end ${drops} unreachable
+        end ${drops}))`, 2)
+    }
+  }
+  console.log("PASS br_table all six target orders for two typed references, 3 abstract tables, 18 known-operand and 4 guest scalar denials with rollback")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
