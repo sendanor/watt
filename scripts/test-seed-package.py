@@ -158,15 +158,25 @@ class ManifestTests(unittest.TestCase):
                 seed.reviewed_inventory(altered, seed.sha(altered), "tree", selected)
 
     def test_private_environment_starts_empty_and_excludes_host_settings(self):
+        excluded = (
+            "WATT", "WATT_BUILD_CLI", "WATT_BUILD_SOCKET", "WATT_MODEL", "OPENAI_API_KEY",
+            "WATT_OPENAI_BASE_URL", "CODEX_HOME", "WATT_MCP_PORT", "WATT_MCP_TOKEN", "NODE_OPTIONS",
+            "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "LLVM_PROFILE_FILE", "WATT_COVERAGE_LEASE_ROOT", "WATT_COVERAGE_SHARDS", "WATT_TEST_SCRATCH",
+            "WATT_COVERAGE_INVENTORY_SHA256", "WATT_COVERAGE_RUST_LEAF", "WATT_TEST_RUST_LEAF",
+            "WATT_TEST_RUST_LEAF_SHA256", "WATT_TEST_JIT_CACHE_DIR", "WATT_TEST_JIT_CACHE_TOKEN",
+        )
         with tempfile.TemporaryDirectory(dir="/tmp") as work, patch.dict(seed.os.environ, {
             "PATH": "/bin", "CARGO_HOME": "/stale", "CARGO_TARGET_DIR": "/old",
             "CARGO_BUILD_JOBS": "1", "RUST_TEST_THREADS": "1", "RAYON_NUM_THREADS": "1",
             "RUSTC_WRAPPER": "bad", "HTTPS_PROXY": "bad", "WATT_TEST_CACHE_DIR": "bad",
             "WATT_BUILD_CACHE_DIR": "bad", "SSH_AUTH_SOCK": "bad", "TOKEN": "bad",
+            **dict.fromkeys(excluded, "bad"),
         }, clear=True):
             env = seed.isolated_environment(Path(work))
             self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
             self.assertNotIn("bad", env.values())
+            self.assertTrue(set(excluded).isdisjoint(env))
             directories = [Path(env[key]) for key in
                            ("HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "TMPDIR", "XDG_CACHE_HOME")]
             self.assertEqual(len(set(directories)), 5)
@@ -207,6 +217,35 @@ class ManifestTests(unittest.TestCase):
                 products = offline.products(root, mode, cargo)
                 self.assertEqual(set(products), {"watt", companion})
                 self.assertEqual(products["watt"]["sha256"], seed.sha(b"changed"))
+
+    def test_shell_and_socket_probes_fail_before_cargo(self):
+        with tempfile.TemporaryDirectory() as work:
+            for outputs, error in [
+                (["", "bad"], "PATH sh"),
+                (["", "seed-ok", "bad"], "/bin/sh"),
+            ]:
+                with patch.object(offline, "output", side_effect=outputs):
+                    with self.assertRaisesRegex(ValueError, error):
+                        offline.host_probes(Path(work))
+            with patch.object(offline, "output", side_effect=["", "seed-ok", "seed-ok"]), \
+                    patch.object(offline, "unix_peer", side_effect=[None, PermissionError()]) as check:
+                with self.assertRaises(PermissionError):
+                    offline.host_probes(Path(work))
+                self.assertTrue(check.call_args_list[0].args[0].endswith("/peer.sock"))
+                self.assertTrue(check.call_args_list[1].args[0].startswith(b"\x00"))
+            self.assertFalse(any(Path(work).iterdir()))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Unix peer credentials required")
+    def test_linux_worker_shells_and_unix_peers(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as work:
+            probes = offline.host_probes(Path(work))
+            self.assertEqual(probes["shell_probes"], ["sh", "/bin/sh"])
+            self.assertEqual(probes["unix_peer_credentials"], ["pathname", "abstract"])
+            self.assertTrue(probes["mkfifo"])
+            self.assertFalse(any(Path(work).iterdir()))
+            with patch.object(offline.os, "getpid", return_value=-1):
+                with self.assertRaisesRegex(ValueError, "unexpected Unix socket peer"):
+                    offline.unix_peer(str(Path(work) / "wrong.sock"))
 
     def test_network_fails_closed_before_cargo(self):
         with patch.object(offline.os, "readlink", return_value="inside"), \
@@ -377,9 +416,17 @@ def smoke(scratch):
         fixture = fresh / "fixture"
         seed.write(fixture, "Cargo.toml", b'[package]\nname="seed-smoke"\nversion="0.0.1"\nedition="2021"\n')
         seed.write(fixture, "Cargo.lock", b'version=4\n[[package]]\nname="seed-smoke"\nversion="0.0.1"\n')
-        seed.write(fixture, "src/main.rs", b"fn main() {}\n#[test] fn unit_probe() {}\n")
-        seed.write(fixture, "tests/named-case.rs",
-                   b'#[test] #[should_panic] fn rejection_probe() { panic!("intentional"); }\n')
+        seed.write(fixture, "src/main.rs", b'fn main() { print!("seed-smoke"); }\n#[test] fn unit_probe() {}\n')
+        seed.write(fixture, "tests/named-case.rs", b"""
+#[test]
+#[should_panic(expected = "intentional rejection")]
+fn rejection_probe() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_seed-smoke")).output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(output.stdout, b"seed-smoke");
+    panic!("intentional rejection");
+}
+""")
         for name in ("scripts/vendor.toml", "scripts/seed-offline.py", "rust-toolchain.toml"):
             seed.write(fixture, name, (here.parent / name).read_bytes())
         (fixture / "vendor").mkdir()

@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -47,6 +49,38 @@ def network(plan):
             "network must have only loopback and no external routes")
     return {"network_namespace": identity, "interfaces": interfaces, "uid_map": uid_map,
             "gid_map": gid_map, "effective_capabilities": 0, "external_routes": False}
+
+
+def unix_peer(address):
+    # Match the local service path and the supervisor's Linux abstract gate.
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+        listener.settimeout(5)
+        client.settimeout(5)
+        listener.bind(address)
+        listener.listen(1)
+        client.connect(address)
+        with listener.accept()[0] as peer:
+            cred = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+            require(struct.unpack("iII", cred) == (os.getpid(), os.getuid(), os.getgid()),
+                    "unexpected Unix socket peer in the private namespace")
+
+
+def host_probes(home):
+    # Run inside the final user and network namespaces on the actual scratch
+    # filesystem. On Nix, keep the selected sh and its /bin/sh shebang path.
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        root = Path(tmp)
+        script = root / "probe"
+        script.write_text("#!/bin/sh\nset -eu\n[ -p \"$1\" ] && printf 'seed-ok'\n")
+        script.chmod(0o500)
+        fifo = root / "ready"
+        output("mkfifo", fifo)
+        require(output("sh", script, fifo) == "seed-ok", "PATH sh probe failed")
+        require(output(script, fifo) == "seed-ok", "/bin/sh script probe failed")
+        unix_peer(str(root / "peer.sock"))
+        unix_peer(b"\x00watt-seed-" + os.urandom(16))
+    return {"shell_probes": ["sh", "/bin/sh"], "mkfifo": True,
+            "unix_peer_credentials": ["pathname", "abstract"]}
 
 
 def listed(data, expected):
@@ -118,6 +152,7 @@ def run(plan, pin):
         listener.listen(1)
         with socket.create_connection(listener.getsockname(), timeout=5):
             listener.accept()[0].close()
+    probes = host_probes(Path(os.environ["HOME"]))
     for key in ("HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "TMPDIR", "XDG_CACHE_HOME"):
         require(not any(Path(os.environ[key]).iterdir()), f"nonempty {key}")
     tools = {name: output(name, "--version") for name in ("cargo", "rustc", "git", "node", "cc")}
@@ -127,7 +162,7 @@ def run(plan, pin):
     host = re.search(r"^host: ([\w-]+)$", output("rustc", "-vV"), re.MULTILINE)[1]
     require("linux" in host, "Linux host required")
     runner = "CARGO_TARGET_" + host.upper().replace("-", "_") + "_RUNNER"
-    save(evidence / "platform.json", {**identity, **tools, "host": host, "kernel": os.uname().release,
+    save(evidence / "platform.json", {**identity, **probes, **tools, "host": host, "kernel": os.uname().release,
          "affinity": sorted(os.sched_getaffinity(0)), "build_jobs": os.environ["CARGO_BUILD_JOBS"],
          "test_threads": os.environ["RUST_TEST_THREADS"], "rayon_threads": os.environ["RAYON_NUM_THREADS"]})
     cargo = tomllib.loads(Path("Cargo.toml").read_text())
