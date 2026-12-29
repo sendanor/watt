@@ -36,7 +36,9 @@ fn instantiate_driver<T>(
         Some(module) => module,
         None => compiled.insert(Module::from_binary(store.engine(), bytes)?),
     };
-    linker.instantiate(store, module)
+    linker
+        .instantiate(store, module)
+        .map_err(anyhow::Error::from)
 }
 
 /// Only the host can supply this immutable single-file query scope.
