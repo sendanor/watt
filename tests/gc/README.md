@@ -67,3 +67,5 @@ field bounds, mutability, exact group-member operand types and result before
 emitting a complete import-free module. Dynamic null/bounds traps are
 retained for the engine. No public source command calls this restricted
 fixture, and general expression/typed-reference integration is still open.
+
+The private multi-function probe validates all signatures and bodies before emission. It supports named direct calls, forward references, group-local nullable/non-null aggregate arguments and single results, i32/i64 values, defaultable numeric-index locals, and one main export. Imports and the public GC route remain denied.

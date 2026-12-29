@@ -130,3 +130,8 @@
 (func (export "gc_instruction_source_probe") (param $length i32) (param $arena i32) (param $capacity i32) (result i32)
   (call $reset)
   (call $compile-gc-aggregate-fixture (call $gc-probe-scan (local.get $length)) (local.get $arena) (local.get $capacity)))
+
+(func (export "gc_multifunc_source_probe") (param $length i32) (param $arena i32) (param $capacity i32)
+    (param $functions i32) (param $fcap i32) (result i32)
+  (call $reset)
+  (call $compile-gc-multifunc-fixture (call $gc-probe-scan (local.get $length)) (local.get $arena) (local.get $capacity) (local.get $functions) (local.get $fcap)))
