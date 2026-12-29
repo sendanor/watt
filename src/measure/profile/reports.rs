@@ -1,4 +1,4 @@
-//! Publish both local profile artifacts after execution and serialization.
+//! Stage paired profile artifacts or a streamed benchmark report before publication.
 //! The caller has already checked the resolved destinations against every input.
 use super::{write, Options};
 use anyhow::{ensure, Context, Result};
@@ -25,6 +25,21 @@ pub(super) fn save(options: &Options, outputs: &[PathBuf], pb: &[u8], json: &str
     Ok(())
 }
 
+// V2 observations can be much larger than the packed run. Stream directly
+// to the staged file and propagate the final flush before the single rename.
+pub(in crate::measure) fn stream(
+    path: &Path,
+    encode: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    Pending::stage_with(path, |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        encode(&mut writer)?;
+        writer.flush()?;
+        Ok(())
+    })?
+    .install()
+}
+
 struct Pending<'a> {
     path: &'a Path,
     directory: PathBuf,
@@ -34,6 +49,13 @@ struct Pending<'a> {
 
 impl<'a> Pending<'a> {
     fn stage(path: &'a Path, bytes: &[u8]) -> Result<Self> {
+        Self::stage_with(path, |file| {
+            file.write_all(bytes)?;
+            Ok(())
+        })
+    }
+
+    fn stage_with(path: &'a Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<Self> {
         let prior = if path.try_exists()? {
             ensure!(
                 path.symlink_metadata()?.is_file(),
@@ -66,7 +88,7 @@ impl<'a> Pending<'a> {
             replace: prior.is_some(),
         };
         let mut staged = File::create_new(&pending.file)?;
-        staged.write_all(bytes)?;
+        fill(&mut staged)?;
         #[cfg(unix)]
         if let Some(metadata) = prior {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};

@@ -2552,3 +2552,53 @@ fn profile_publishes_both_files_after_staging_each_report() {
     check_pprof(&p.read("counts.pb"), &report);
     assert_eq!(std::fs::read_dir(&p.0).unwrap().count(), 3);
 }
+
+#[test]
+fn benchmark_v2_reserves_the_resolved_report_before_publication() {
+    let p = Project::new("bench-report");
+    p.put("target.wat", VALUES);
+    p.put("suite.watt", ADDITION);
+    p.put("result.json", "prior benchmark");
+    let dest = p.0.canonicalize().unwrap().join("result.json");
+    let key = Sha256::digest(dest.as_os_str().as_encoded_bytes());
+    let busy = format!(".watt-{key:x}.writing");
+    let keep = format!("{busy}/keep");
+    p.put(&keep, "other writer");
+    #[cfg(unix)]
+    let name = {
+        std::os::unix::fs::symlink("result.json", p.0.join("alias")).unwrap();
+        "alias"
+    };
+    #[cfg(not(unix))]
+    let name = "result.json";
+    let args = [
+        "bench",
+        "target.wat",
+        "--suite",
+        "suite.watt",
+        "--iterations",
+        "1",
+        "--samples",
+        "1",
+        "--report",
+        name,
+        "--json",
+    ];
+    let error = p.cli(&args, 2);
+    assert!(error.contains("reserve") && error.contains(name), "{error}");
+    assert_eq!(p.read("result.json"), b"prior benchmark");
+    assert_eq!(p.read(&keep), b"other writer");
+    std::fs::remove_file(p.0.join(&keep)).unwrap();
+    std::fs::remove_dir(p.0.join(&busy)).unwrap();
+    let output = p.cli(&args, 0);
+    assert_eq!(
+        p.read("result.json"),
+        output.strip_suffix('\n').unwrap().as_bytes()
+    );
+    assert!(!p.0.join(&busy).exists());
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_link(p.0.join(name)).unwrap(),
+        std::path::Path::new("result.json")
+    );
+}

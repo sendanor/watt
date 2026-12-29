@@ -1,20 +1,24 @@
 use super::*;
 
-#[test]
-fn restores_the_first_file_if_the_second_install_fails() -> Result<()> {
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
+}
 
+fn scratch(name: &str) -> Result<Scratch> {
     let root = std::env::var_os("WATT_TEST_SCRATCH")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!("watt-report-pair-{}", std::process::id()));
+    let path = root.join(format!("watt-report-{name}-{}", std::process::id()));
     fs::create_dir(&path)?;
-    let scratch = Scratch(path);
+    Ok(Scratch(path))
+}
+
+#[test]
+fn restores_the_first_file_if_the_second_install_fails() -> Result<()> {
+    let scratch = scratch("pair")?;
     let dir = &scratch.0;
     let pb = dir.join("profile.pb");
     let json = dir.join("profile.json");
@@ -43,5 +47,30 @@ fn restores_the_first_file_if_the_second_install_fails() -> Result<()> {
         }
     }
     assert_eq!(fs::read_dir(dir)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn benchmark_v2_aborted_stream_preserves_the_previous_report() -> Result<()> {
+    let scratch = scratch("stream")?;
+    let dir = &scratch.0;
+    let path = dir.join("benchmark.json");
+    let prior = br#"{"sentinel":-1}"#;
+    for replace in [false, true] {
+        if replace {
+            fs::write(&path, prior)?;
+        }
+        let error = stream(&path, |out| {
+            out.write_all(br#"{"runtime":["#)?;
+            out.flush()?;
+            anyhow::bail!("interrupted benchmark report")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted benchmark report");
+        assert_eq!(fs::read_dir(dir)?.count(), usize::from(replace));
+        if replace {
+            assert_eq!(fs::read(&path)?, prior);
+        }
+    }
     Ok(())
 }

@@ -529,7 +529,7 @@ impl Report {
         Ok(())
     }
 
-    fn finish(&self, o: &Options) -> Result<u8> {
+    fn finish(&self, o: &Options, outputs: &[PathBuf]) -> Result<u8> {
         if self.format.is_none() {
             o.print(self)?;
         } else {
@@ -537,11 +537,14 @@ impl Report {
             // an extra in-memory JSON copy, especially in text-only mode.
             use std::io::{BufWriter, Write};
             if let Some(path) = &o.report {
-                let file = std::fs::File::create(path)
-                    .with_context(|| format!("write {}", path.display()))?;
-                let mut out = BufWriter::new(file);
-                serde_json::to_writer_pretty(&mut out, self)?;
-                out.flush()?;
+                // A timing run or a recheck reserves only the report.
+                // Use the resolved target so an output symlink survives.
+                let dest = outputs.first().context("missing reserved report path")?;
+                profile::reports::stream(dest, |out| {
+                    serde_json::to_writer_pretty(out, self)?;
+                    Ok(())
+                })
+                .with_context(|| format!("write {}", path.display()))?;
             }
             if o.json {
                 let mut out = BufWriter::new(std::io::stdout().lock());
@@ -676,7 +679,7 @@ pub(super) fn run(
         let old_passed = r.passed;
         r.evaluate();
         r.compare_policy(old, old_passed);
-        return r.finish(o);
+        return r.finish(o, workspace.outputs);
     }
     let path = input.context("missing benchmark input")?;
     let mut built = None;
@@ -739,5 +742,5 @@ pub(super) fn run(
             workspace,
         )?;
     }
-    report.finish(o)
+    report.finish(o, workspace.outputs)
 }

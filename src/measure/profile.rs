@@ -215,7 +215,7 @@ impl ProfileSources {
     }
 }
 
-mod reports;
+pub(super) mod reports;
 
 pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");

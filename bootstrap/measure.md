@@ -74,6 +74,13 @@ Rechecking validates every shape, applicable expectation and checksum before
 applying the new limit. Timing comparisons check the recorded rows as well
 as the initial result and checksum.
 
+For native v2 runs and rechecks, the CLI streams a requested report to a
+private staging directory next to the resolved output. It flushes and
+syncs the file before replacing the destination with one rename. An error
+while writing leaves the previous report intact. The same directory,
+ownership and permission checks apply as for [paired profile reports](#export-a-counter-profile).
+A single benchmark report requires no temporary hard link.
+
 ## Reuse one benchmark across implementations
 
 When an inline benchmark and its explicit `--target` name the same source file, the native CLI compiles it once. Saving a new version during the run cannot pair the old fixture with the new implementation. Use a separate target file to compare implementations.
