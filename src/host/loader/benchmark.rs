@@ -81,9 +81,11 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
     } else {
         Some(json_path(report)?)
     };
-    let room = output
+    // Keep the reservation and its destination together. A display-only
+    // request must never receive a writer that silently drops a report.
+    let destination = output
         .as_deref()
-        .map(|name| mount.disk.replacement_budget(name));
+        .map(|path| (path, mount.disk.replacement_budget(path)));
     let read = |name: &str| -> Result<&[u8]> {
         let path = json_path(name)?;
         ensure!(
@@ -168,15 +170,14 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
             [iterations, samples, seed, limit],
             base,
             before.as_deref(),
-            (room, format == "json"),
+            (destination.map(|(_, room)| room), format == "json"),
         )?
     };
-    result.publish_guest(format == "json", room, |bytes| {
-        if let Some(path) = output {
-            save_output(&mut mount.disk, &path, bytes)?;
-        }
-        Ok(())
-    })
+    let save = destination.map(|(path, room)| {
+        let write = move |bytes| save_output(&mut mount.disk, path, bytes);
+        (room, write)
+    });
+    result.publish_guest(format == "json", save)
 }
 
 pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {

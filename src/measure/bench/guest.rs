@@ -282,14 +282,17 @@ impl std::io::Write for ReportBuffer {
 impl Report {
     // A shell threshold failure displays the observations but keeps the
     // previous file. A rejected write must not show a successful verdict.
-    pub(crate) fn publish_guest(
+    pub(crate) fn publish_guest<F>(
         &self,
         json: bool,
-        room: Option<usize>,
-        save: impl FnOnce(Vec<u8>) -> Result<()>,
-    ) -> Result<u32> {
+        destination: Option<(usize, F)>,
+    ) -> Result<u32>
+    where
+        F: FnOnce(Vec<u8>) -> Result<()>,
+    {
+        let destination = destination.filter(|_| self.passed);
         if self.format.is_some() {
-            if let Some(remaining) = room.filter(|_| self.passed) {
+            if let Some((remaining, save)) = destination {
                 use std::io::Write;
                 let mut out = ReportBuffer {
                     bytes: Vec::new(),
@@ -306,7 +309,7 @@ impl Report {
             }
         } else {
             let text = serde_json::to_string_pretty(self)?;
-            if self.passed && room.is_some() {
+            if let Some((_, save)) = destination {
                 save(text.as_bytes().to_vec())?;
             }
             if json {

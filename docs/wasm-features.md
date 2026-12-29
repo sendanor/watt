@@ -77,7 +77,7 @@ unavailable launch and a trap. The [36 probes](wat-conformance.md) record
 the compiler and host results separately. That comparison used Wasmtime
 and `wasmtime-wasi` 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
 
-The WATT-142 candidate [pins both native crates](../Cargo.toml#L19) to
+The WATT-142 candidate [pins both native crates](../Cargo.toml#L23) to
 [48.0.12](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12)
 on the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
 The [native execution profile](../src/host.rs#L62) enables `WASM2` plus

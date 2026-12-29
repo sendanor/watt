@@ -2567,6 +2567,15 @@ fn benchmark_v2_checks_every_call_and_rejects_bad_bindings_before_start() {
         error.contains("incompatible benchmark signature"),
         "{error}"
     );
+    // A missing binding must be rejected before the target's start trap.
+    p.put("bad.wat", "(module (func $stop unreachable) (start $stop))");
+    let error = p.cli(&saved, 2);
+    assert!(
+        error.contains("failed to find function export `sum`"),
+        "{error}"
+    );
+    assert!(!error.contains("unreachable"), "{error}");
+    assert_eq!(p.read("out"), prior);
     let mut corrupted = p.read("saved.wasm");
     let at = corrupted
         .windows(10)
