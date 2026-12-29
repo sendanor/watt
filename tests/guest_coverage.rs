@@ -1471,7 +1471,10 @@ fn documentation_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     fs::write(&file, source)?;
     let view: serde_json::Value = serde_json::from_slice(&run(&["query", "example"], "", 0)?)?;
     let fields = view["symbols"][0]["fields"].as_array().unwrap();
-    let offsets: Vec<_> = source.match_indices("Same words.").map(|(at, _)| at).collect();
+    let offsets: Vec<_> = source
+        .match_indices("Same words.")
+        .map(|(at, _)| at)
+        .collect();
     assert_eq!(fields.len(), 2);
     for (i, field) in fields.iter().enumerate() {
         assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
@@ -1481,12 +1484,20 @@ fn documentation_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     let edit = dir.0.join("lint-ordinal-edit");
     let removed = serde_json::json!({"revision":revision,"edits":[{"id":"f/doc/description/0","old":"@lint-ignore SIMD_I64_PAIR: reason","value":"removed"}]});
     fs::write(&edit, removed.to_string())?;
-    run(&["patch-plan", "example", "lint-ordinal-edit", "--json"], "", 2)?;
+    run(
+        &["patch-plan", "example", "lint-ordinal-edit", "--json"],
+        "",
+        2,
+    )?;
     assert_eq!(fs::read_to_string(&file)?, source);
     for (i, at) in offsets.into_iter().enumerate() {
         let saved = serde_json::json!({"revision":revision,"edits":[{"id":format!("f/doc/description/{}",i+1),"old":"Same words.","value":"Edited."}]});
         fs::write(&edit, saved.to_string())?;
-        let output = run(&["patch-plan", "example", "lint-ordinal-edit", "--json"], "", 0)?;
+        let output = run(
+            &["patch-plan", "example", "lint-ordinal-edit", "--json"],
+            "",
+            0,
+        )?;
         let output = std::str::from_utf8(&output)?;
         let candidate: String = serde_json::from_str(output.lines().next().unwrap())?;
         let mut expected = source.to_owned();
@@ -2007,9 +2018,14 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         assert_eq!(fs::read_to_string(&file)?, source);
         if lanes > 4 {
             let start = hints[0]["span"]["start"].as_u64().unwrap() as usize;
-            let annotated = format!("{};; @lint-ignore {code}: measured cost\n    {}", &source[..start], &source[start..]);
+            let annotated = format!(
+                "{};; @lint-ignore {code}: measured cost\n    {}",
+                &source[..start],
+                &source[start..]
+            );
             fs::write(&file, annotated)?;
-            let report: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+            let report: Value =
+                serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
             assert_eq!(report["hints"], json!([]));
             assert_eq!(report["lint_ignores"][0]["code"], code);
             assert_eq!(report["lint_ignores"][0]["status"], "suppressed");
@@ -2030,7 +2046,8 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
             1,
         );
         fs::write(&file, annotated.as_bytes())?;
-        let report: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let report: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(report["hints"], json!([]));
         assert_eq!(report["lint_ignores"][0]["code"], code);
         assert_eq!(report["lint_ignores"][0]["status"], "suppressed");
@@ -2068,12 +2085,17 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
             1,
         );
         fs::write(&file, annotated.replace("@lint-ignore", "@lint-offset"))?;
-        let active: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let active: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         fs::write(&file, &annotated)?;
-        let dismissed: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let dismissed: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(dismissed["hints"], json!([]));
         assert_eq!(dismissed["lint_ignores"][0]["code"], rule);
-        assert_eq!(dismissed["lint_ignores"][0]["target"], active["hints"][0]["span"]);
+        assert_eq!(
+            dismissed["lint_ignores"][0]["target"],
+            active["hints"][0]["span"]
+        );
     }
     let compiler = include_str!("../bootstrap/compiler.watt");
     let start = compiler.find("  (func $equal ").unwrap();
@@ -2084,12 +2106,16 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     assert_eq!(active["hints"][0]["code"], "SIMD_BYTE_EQUAL");
     for rejected in [
         block.replace("$done", "$more"),
-        byte.replace("(local.get $b) (local.get $n)", "(local.get $b) (local.get $a)"),
+        byte.replace(
+            "(local.get $b) (local.get $n)",
+            "(local.get $b) (local.get $a)",
+        ),
         include_str!("../experiments/simd-endian-hint/negative-import-source.wat").to_owned(),
         include_str!("../experiments/simd-endian-hint/negative-partial-write-trap.wat").to_owned(),
     ] {
         fs::write(&file, rejected)?;
-        let report: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let report: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(report["hints"], json!([]));
     }
     let stores_function = stores.trim_end().split_once("(func").unwrap().1;
@@ -2233,9 +2259,14 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         )?;
         assert!(std::str::from_utf8(&text)?.contains(code));
         let start = hints[0]["span"]["start"].as_u64().unwrap() as usize;
-        let annotated = format!("{};; @lint-ignore {code}: measured cost\n    {}", &source[..start], &source[start..]);
+        let annotated = format!(
+            "{};; @lint-ignore {code}: measured cost\n    {}",
+            &source[..start],
+            &source[start..]
+        );
         fs::write(&file, annotated)?;
-        let report: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let report: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(report["hints"], json!([]));
         assert_eq!(report["lint_ignores"][0]["code"], code);
         assert_eq!(report["lint_ignores"][0]["status"], "suppressed");
@@ -2263,9 +2294,14 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         assert_eq!(hints.as_array().unwrap().len(), 1);
         assert_eq!(hints[0]["code"], "SIMD_I32_ARRAY_ADD");
         assert_eq!(hints[0]["span"]["start"], source.find("(loop").unwrap());
-        let annotated = source.replacen("(loop", ";; @lint-ignore SIMD_I32_ARRAY_ADD: measured cost\n    (loop", 1);
+        let annotated = source.replacen(
+            "(loop",
+            ";; @lint-ignore SIMD_I32_ARRAY_ADD: measured cost\n    (loop",
+            1,
+        );
         fs::write(&file, annotated)?;
-        let report: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let report: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(report["hints"], json!([]));
         assert_eq!(report["lint_ignores"][0]["code"], "SIMD_I32_ARRAY_ADD");
         assert_eq!(report["lint_ignores"][0]["status"], "suppressed");

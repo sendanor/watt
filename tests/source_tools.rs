@@ -886,14 +886,22 @@ fn lint_policy_keeps_saved_duplicate_documentation_ordinals() {
     let report = parse(&p.cli(&["query", file], 0));
     let revision = &report["revision"];
     let fields = report["symbols"][0]["fields"].as_array().unwrap();
-    let offsets: Vec<_> = source.match_indices("Same words.").map(|(at, _)| at).collect();
+    let offsets: Vec<_> = source
+        .match_indices("Same words.")
+        .map(|(at, _)| at)
+        .collect();
     assert_eq!(fields.len(), 2);
     for (i, field) in fields.iter().enumerate() {
         assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
         assert_eq!(field["value"], "Same words.");
         assert_eq!(field["span"]["start"], offsets[i]);
     }
-    let removed = request(revision, "f/doc/description/0", "@lint-ignore SIMD_I64_PAIR: reason", "removed");
+    let removed = request(
+        revision,
+        "f/doc/description/0",
+        "@lint-ignore SIMD_I64_PAIR: reason",
+        "removed",
+    );
     p.put("edit.json", &removed.to_string());
     for mode in ["--json", "--write"] {
         p.cli(&["patch", file, "edit.json", mode], 2);
@@ -901,7 +909,12 @@ fn lint_policy_keeps_saved_duplicate_documentation_ordinals() {
     }
     for (i, at) in offsets.into_iter().enumerate() {
         p.put(file, source);
-        let saved = request(revision, &format!("f/doc/description/{}", i + 1), "Same words.", "Edited.");
+        let saved = request(
+            revision,
+            &format!("f/doc/description/{}", i + 1),
+            "Same words.",
+            "Edited.",
+        );
         p.put("edit.json", &saved.to_string());
         p.cli(&["patch", file, "edit.json", "--write"], 0);
         let mut expected = source.to_owned();
@@ -4831,17 +4844,31 @@ fn byte_equality_advice_requires_exact_control_and_scalar_fallback() {
     assert_eq!(hint["op"], "i32.load8_u");
     assert_eq!(hint["lanes"], 16);
     assert_eq!(hint["file"], file);
-    assert_eq!(hint["span"], json!({
-        "line":4,"column":13,
-        "start":source.find("(loop $more").unwrap(),
-        "end":source.find("\r\n    i32.const 1").unwrap()
-    }));
+    assert_eq!(
+        hint["span"],
+        json!({
+            "line":4,"column":13,
+            "start":source.find("(loop $more").unwrap(),
+            "end":source.find("\r\n    i32.const 1").unwrap()
+        })
+    );
     let message = hint["message"].as_str().unwrap();
-    for term in ["v128.load", "i8x16.eq", "in bounds", "non-wrapping", "scalar remainder", "traps", "early mismatch"] {
+    for term in [
+        "v128.load",
+        "i8x16.eq",
+        "in bounds",
+        "non-wrapping",
+        "scalar remainder",
+        "traps",
+        "early mismatch",
+    ] {
         assert!(message.contains(term));
     }
     assert_eq!(p.read(file), source.as_bytes());
-    assert_eq!(p.cli(&["lint", file, "--simd-hints"], 0), format!("{file}:4:13 SIMD_BYTE_EQUAL {message}\n"));
+    assert_eq!(
+        p.cli(&["lint", file, "--simd-hints"], 0),
+        format!("{file}:4:13 SIMD_BYTE_EQUAL {message}\n")
+    );
     let annotated = source.replace(
         "    (; θ ;) (loop $more",
         "    (; θ ;)\r\n    ;; @lint-ignore SIMD_BYTE_EQUAL: packing measured slower\r\n    (loop $more",
@@ -4853,17 +4880,35 @@ fn byte_equality_advice_requires_exact_control_and_scalar_fallback() {
     assert_eq!(suppressed["hints"], json!([]));
     assert_eq!(suppressed["lint_ignores"][0]["code"], "SIMD_BYTE_EQUAL");
     assert_eq!(suppressed["lint_ignores"][0]["status"], "suppressed");
-    assert_eq!(suppressed["lint_ignores"][0]["target"], active["hints"][0]["span"]);
-    assert_eq!(suppressed["lint_ignores"][0]["target"]["start"], annotated.find("(loop $more").unwrap());
-    assert_eq!(suppressed["lint_ignores"][0]["target"]["end"], annotated.find("\r\n    i32.const 1").unwrap());
+    assert_eq!(
+        suppressed["lint_ignores"][0]["target"],
+        active["hints"][0]["span"]
+    );
+    assert_eq!(
+        suppressed["lint_ignores"][0]["target"]["start"],
+        annotated.find("(loop $more").unwrap()
+    );
+    assert_eq!(
+        suppressed["lint_ignores"][0]["target"]["end"],
+        annotated.find("\r\n    i32.const 1").unwrap()
+    );
     assert_eq!(p.read(file), annotated.as_bytes());
     let compiler = include_str!("../bootstrap/compiler.watt");
     let start = compiler.find("  (func $equal ").unwrap();
     let end = compiler[start..].find("\n\n").unwrap() + start;
-    p.put(file, &format!("(module (memory 1) {})", &compiler[start..end]));
-    assert_eq!(parse(&p.cli(&args, 0))["hints"][0]["code"], "SIMD_BYTE_EQUAL");
+    p.put(
+        file,
+        &format!("(module (memory 1) {})", &compiler[start..end]),
+    );
+    assert_eq!(
+        parse(&p.cli(&args, 0))["hints"][0]["code"],
+        "SIMD_BYTE_EQUAL"
+    );
     // A valid but shadowed label branches to the loop, not the outer block.
-    let shadowed = format!("(module (memory 1) {})", compiler[start..end].replace("$done", "$more"));
+    let shadowed = format!(
+        "(module (memory 1) {})",
+        compiler[start..end].replace("$done", "$more")
+    );
     p.put(file, &shadowed);
     assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
     assert_eq!(p.read(file), shadowed.as_bytes());
@@ -4871,9 +4916,15 @@ fn byte_equality_advice_requires_exact_control_and_scalar_fallback() {
     for changed in [
         source.replace("(i32.const 1)))", "(i32.const 2)))"),
         source.replace("i32.ne", "i32.eq"),
-        source.replace("(local.get $b) (local.get $n)", "(local.get $b) (local.get $a)"),
+        source.replace(
+            "(local.get $b) (local.get $n)",
+            "(local.get $b) (local.get $a)",
+        ),
         source.replace("i32.load8_u", "i32.load8_u offset=1"),
-        source.replace("(br $more)", "(i32.store8 (local.get $a) (i32.const 1)) (br $more)"),
+        source.replace(
+            "(br $more)",
+            "(i32.store8 (local.get $a) (i32.const 1)) (br $more)",
+        ),
         source.replace("(memory 1)", "(memory 1) (memory 1)"),
     ] {
         p.put(file, &changed);
@@ -4895,9 +4946,15 @@ fn native_lint_ignores_keep_extended_rule_ranges_and_other_findings() {
     let wides = include_str!("simd-lanes.wat.txt");
     let narrow = |bits, count, width| {
         let stores = (0..count)
-            .map(|lane| format!("(i32.store{bits} offset={} (i32.const 65520) (local.get {}))",
-                lane * width, if lane % 2 == 0 { "$a" } else { "$b" }))
-            .collect::<Vec<_>>().join("\r\n    ");
+            .map(|lane| {
+                format!(
+                    "(i32.store{bits} offset={} (i32.const 65520) (local.get {}))",
+                    lane * width,
+                    if lane % 2 == 0 { "$a" } else { "$b" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n    ");
         format!("(module (memory 1 1)\n  (func (param $a i32) (param $b i32)\n    (; λ ;) {stores}\n    (nop)))")
     };
     let bytes = narrow(8, 16, 1);
@@ -4913,7 +4970,11 @@ fn native_lint_ignores_keep_extended_rule_ranges_and_other_findings() {
     ];
     let mut names = Vec::new();
     for (i, (source, marker, code, _)) in cases.iter().enumerate() {
-        let decorated = source.replacen(*marker, &format!(";; @lint-ignore {code}: verified λ\n    {marker}"), 1);
+        let decorated = source.replacen(
+            *marker,
+            &format!(";; @lint-ignore {code}: verified λ\n    {marker}"),
+            1,
+        );
         let active = format!("active-{i}.wat");
         let dismissed = format!("dismissed-{i}.wat");
         p.put(&active, &decorated.replace("@lint-ignore", "@lint-offset"));
@@ -4923,10 +4984,19 @@ fn native_lint_ignores_keep_extended_rule_ranges_and_other_findings() {
     let refs: Vec<_> = names.iter().map(String::as_str).collect();
     let reports = lint_simd_batch(&p, &refs);
     for ((_, _, code, remaining), pair) in cases.iter().zip(reports.chunks_exact(2)) {
-        let active = pair[0]["hints"].as_array().unwrap().iter().find(|hint| hint["code"] == *code).unwrap();
+        let active = pair[0]["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hint| hint["code"] == *code)
+            .unwrap();
         let dismissed = &pair[1];
         assert_eq!(dismissed["hints"].as_array().unwrap().len(), *remaining);
-        assert!(!dismissed["hints"].as_array().unwrap().iter().any(|hint| hint["code"] == *code));
+        assert!(!dismissed["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hint| hint["code"] == *code));
         assert_eq!(dismissed["lint_ignores"][0]["code"], *code);
         assert_eq!(dismissed["lint_ignores"][0]["status"], "suppressed");
         assert_eq!(dismissed["lint_ignores"][0]["target"], active["span"]);

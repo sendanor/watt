@@ -1,7 +1,8 @@
 use super::*;
 
 fn lint_policy_line(line: &str) -> bool {
-    line.trim_start_matches([' ', '\t']).starts_with("@lint-ignore")
+    line.trim_start_matches([' ', '\t'])
+        .starts_with("@lint-ignore")
 }
 
 fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str)> {

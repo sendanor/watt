@@ -5356,7 +5356,10 @@ fn shared_patch_previews_and_publishes_only_checked_revisions() {
     let view = parse(&p.cli(&["query", file], 0));
     assert_eq!(view, parse(&shell(&p, &["query", file], 0)));
     let fields = view["symbols"][0]["fields"].as_array().unwrap();
-    let offsets: Vec<_> = duplicate.match_indices("Same words.").map(|(at, _)| at).collect();
+    let offsets: Vec<_> = duplicate
+        .match_indices("Same words.")
+        .map(|(at, _)| at)
+        .collect();
     assert_eq!(fields.len(), 2);
     for (i, field) in fields.iter().enumerate() {
         assert_eq!(field["id"], format!("f/doc/description/{}", i + 1));
@@ -5382,7 +5385,10 @@ fn shared_patch_previews_and_publishes_only_checked_revisions() {
         let mut expected = duplicate.to_owned();
         expected.replace_range(at..at + "Same words.".len(), "Edited.");
         assert_eq!(p.read(file), expected.as_bytes());
-        assert_eq!(p.cli(&["disk", "cat", "dev", file], 0).as_bytes(), expected.as_bytes());
+        assert_eq!(
+            p.cli(&["disk", "cat", "dev", file], 0).as_bytes(),
+            expected.as_bytes()
+        );
     }
     put(&p, "a.watt", source);
     // A replacement guest can fail between proposing and checking a patch.
@@ -7050,13 +7056,25 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
     p.put("annotated.wat", &annotated);
     let before = p.read("dev");
     let native: serde_json::Value = serde_json::from_str(&p.cli(
-        &["lint", "annotated.wat", "--simd-hints", "--json", "--strict"],
+        &[
+            "lint",
+            "annotated.wat",
+            "--simd-hints",
+            "--json",
+            "--strict",
+        ],
         0,
     ))
     .unwrap();
     let guest: serde_json::Value = serde_json::from_str(&shell(
         &p,
-        &["lint", "annotated.wat", "--simd-hints", "--json", "--strict"],
+        &[
+            "lint",
+            "annotated.wat",
+            "--simd-hints",
+            "--json",
+            "--strict",
+        ],
         0,
     ))
     .unwrap();
@@ -7072,7 +7090,11 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
     );
     assert_eq!(
         p.cli(&["lint", "annotated.wat", "--simd-hints", "--strict"], 0),
-        shell(&p, &["lint", "annotated.wat", "--simd-hints", "--strict"], 0)
+        shell(
+            &p,
+            &["lint", "annotated.wat", "--simd-hints", "--strict"],
+            0
+        )
     );
     let ordinary: serde_json::Value = serde_json::from_str(&shell(
         &p,
