@@ -1880,7 +1880,7 @@ fn durable_queue_never_publishes_or_recovers_after_terminal_write_budget_failure
 fn durable_queue_capacity_refusal_retires_only_the_unpublished_ticket() -> Result<()> {
     use crate::build_jobs::journal::{Budget, JobBinding, Journal, TerminalStatus};
     for full in ["records", "bytes"] {
-        let fixture = MaintenanceFixture::new()?;
+        let fixture = MaintenanceFixture::with_capacity(1)?;
         let mut project = fixture.project("full-journal")?;
         let policy = fixture.policy(0)?;
         let root = fixture.root.0.join("journal");
@@ -1924,26 +1924,28 @@ fn durable_queue_capacity_refusal_retires_only_the_unpublished_ticket() -> Resul
         } else {
             "journal metadata byte budget exceeded"
         };
-        let error = broker
-            .submit_checked(
-                &session,
-                Recipe::Test,
-                Path::new("short.watt"),
-                &policy,
-                None,
-                |_| Ok(()),
-            )
-            .unwrap_err();
-        assert_eq!(error.to_string(), expected);
-        let after = fs::read_to_string(&ledger)?;
-        let sequence = |data: &str| data.trim_end().rsplit('\t').next().unwrap().parse::<u64>();
-        assert_eq!(after.lines().count(), 1);
-        assert_eq!(sequence(&after)?, sequence(&before)? + 1);
-        let project = &broker.projects["full-journal"];
-        assert!(project.reservations.is_empty() && project.jobs.is_empty());
-        assert_eq!(fs::read_dir(&project.storage)?.count(), 0);
-        assert_eq!(fs::read_dir(&fixture.profiles)?.count(), 0);
-        assert!(!broker.has_pending(&session)?);
+        for attempt in 1..=2 {
+            let error = broker
+                .submit_checked(
+                    &session,
+                    Recipe::Test,
+                    Path::new("short.watt"),
+                    &policy,
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            let after = fs::read_to_string(&ledger)?;
+            let sequence = |data: &str| data.trim_end().rsplit('\t').next().unwrap().parse::<u64>();
+            assert_eq!(after.lines().count(), 1);
+            assert_eq!(sequence(&after)?, sequence(&before)? + attempt);
+            let project = &broker.projects["full-journal"];
+            assert!(project.reservations.is_empty() && project.jobs.is_empty());
+            assert_eq!(fs::read_dir(&project.storage)?.count(), 0);
+            assert_eq!(fs::read_dir(&fixture.profiles)?.count(), 0);
+            assert!(!broker.has_pending(&session)?);
+        }
         drop(broker);
         assert_eq!(Journal::open(&root, binding, budget)?.records()?, records);
     }

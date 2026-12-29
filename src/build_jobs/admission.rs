@@ -283,7 +283,10 @@ pub fn checked_private_root(path: &Path) -> Result<Identity> {
 }
 fn control(meta: &fs::Metadata) -> Result<()> {
     check(
-        meta.is_file() && meta.uid() == uid()? && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1,
+        meta.is_file()
+            && meta.uid() == uid()?
+            && meta.mode() & 0o7777 == 0o600
+            && meta.nlink() == 1,
         "invalid admission control file",
     )
 }
@@ -1123,15 +1126,38 @@ impl Pool {
             })
             .ok_or_else(|| invalid("cannot reserve admission ledger"))??;
         let result = (|| {
+            use std::os::unix::fs::PermissionsExt;
+            // Creation modes are masked, even when replacing a previously
+            // usable ledger. Correct only the descriptor we just created.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
+            let meta = file.metadata()?;
+            control(&meta)?;
+            let mut observed = Vec::new();
+            File::open(descriptor(&file))?
+                .take(MAX_LEDGER + 1)
+                .read_to_end(&mut observed)?;
+            let named = fs::symlink_metadata(&temp)?;
+            control(&named)?;
+            check(
+                same_meta(&meta, &named)
+                    && named.len() == text.len() as u64
+                    && observed == text.as_bytes()
+                    && private_directory(&self.root)? == self.identity,
+                "staged admission ledger changed",
+            )?;
             fs::rename(&temp, self.root.join("ledger"))?;
             self.sync_root()
                 .map_err(|e| io::Error::other(Published(e)))?;
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(temp);
+            if let (Ok(opened), Ok(named)) = (file.metadata(), fs::symlink_metadata(&temp)) {
+                if id(&opened) == id(&named) {
+                    let _ = fs::remove_file(temp);
+                }
+            }
         }
         result
     }

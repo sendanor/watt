@@ -953,3 +953,55 @@ fn pending_cancel_retries_same_ticket_without_reusing_or_changing_active_tickets
     assert!(pool.cancel_now(future).is_err());
     lease.release().unwrap();
 }
+
+#[test]
+fn restrictive_umask_preserves_cancelled_ledger_and_next_ticket() -> Result<()> {
+    const CHILD: &str = "WATT_UMASK_LEDGER_FIXTURE";
+    let mut limit = budget();
+    limit.jobs = 1;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let ledger = root.join("ledger");
+        for number in 1..=2 {
+            let pool = Pool::open(&ledger, limit.clone())?;
+            let claim = Claim::isolated(
+                cpu(&[0]),
+                10,
+                10,
+                &[(&root.join("sealed"), PIN)],
+                &root.join("scratch"),
+                &root.join("profiles"),
+            )?;
+            let ticket = pool.submit(claim)?;
+            assert_eq!(ticket.number, number);
+            let fresh = Pool::open(&ledger, limit.clone())?;
+            assert!(fresh.same_epoch(&pool));
+            fresh.cancel(ticket)?;
+            let reopened = Pool::open(&ledger, limit.clone())?;
+            let state = reopened.load()?;
+            assert!(state.entries.is_empty());
+            assert_eq!(state.next, number + 1);
+            assert_eq!(fs::metadata(ledger.join("ledger"))?.mode() & 0o7777, 0o600);
+        }
+        return Ok(());
+    }
+
+    // Provision the host first. Only the independently launched controller
+    // has a restrictive umask, never another thread in this test process.
+    let f = Fixture::new();
+    f.artifact("sealed");
+    f.dir("scratch");
+    f.dir("profiles");
+    let pool = Pool::initialize_new(&f.0.join("ledger"), limit)?;
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 777; exec \"$@\"", "watt-ledger-umask"])
+        .arg(std::env::current_exe()?)
+        .args(["--exact", "build_jobs::admission::tests::restrictive_umask_preserves_cancelled_ledger_and_next_ticket"])
+        .env(CHILD, &f.0)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let state = pool.load()?;
+    assert!(state.entries.is_empty());
+    assert_eq!(state.next, 3, "the child must exercise both tickets");
+    Ok(())
+}
