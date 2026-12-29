@@ -168,6 +168,12 @@ def main():
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     cli_identity = identity()
+    # A launcher such as a Nix Python environment can leave sys.executable
+    # pointing to the wrapper. Launch the running Linux interpreter directly
+    # and keep the live parent image as the reference for the worker inode.
+    interpreter = Path("/proc/self/exe")
+    worker_exe = interpreter.resolve(strict=True)
+    assert worker_exe.samefile(interpreter) and os.access(worker_exe, os.X_OK)
     print(json.dumps({"feature_cli_sha256": expected, "wait_source_sha256": hashlib.sha256(WAIT.encode()).hexdigest()}), flush=True)
     assert hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "Linux pidfds required"
     # In a supported single-UID namespace the cache must be under the actual
@@ -212,7 +218,7 @@ watt_testdir "$2"
 status=0
 "$3" "$4" --worker "$watt_tmp" "$5" "$6" || status=$?
 exit "$status"
-''', "cleanup", SCRATCH, template, sys.executable, SCRIPT, cli, root / "image"],
+''', "cleanup", SCRATCH, template, worker_exe, SCRIPT, cli, root / "image"],
                                 cwd=root, env=env, start_new_session=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         run = {"proc": proc, "pending": b"", "meta": None, "pidfds": {},
@@ -236,7 +242,7 @@ exit "$status"
         assert len({proc.pid, meta["worker"], meta["child"]}) == 3
         assert not run["reaped"] and pidfd_alive(run["launcher_fd"])
         run["pidfds"]["worker"] = verified_pidfd(meta["worker"], proc.pid, proc.pid,
-                                                  Path(sys.executable).resolve())
+                                                  interpreter)
         run["pidfds"]["child"] = verified_pidfd(meta["child"], meta["worker"], proc.pid, cli)
         assert all(pidfd_alive(fd) for fd in run["pidfds"].values())
         lock = work / ".watt-test-lock"

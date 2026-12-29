@@ -125,7 +125,16 @@ scripts/mcp.sh
 scripts/agent.sh
 export WATT_COVERAGE_EVIDENCE_DIR="$(mktemp -d)/receipt"
 scripts/coverage.sh
-(cd "$WATT_COVERAGE_EVIDENCE_DIR" && test -f COMPLETE && sha256sum -c SHA256SUMS && cat outcome.txt)
+(
+  set -eu
+  cd "$WATT_COVERAGE_EVIDENCE_DIR"
+  test -f COMPLETE
+  sha256sum -c SHA256SUMS
+  (cd jit && sha256sum -c SHA256SUMS)
+  test "$(cat ordinary.status)" = 0
+  test "$(cat jit.status)" = 0
+  grep -Fx 'coverage_gate_exit=0' outcome.txt
+)
 ```
 
 Run the coverage gate from a clean Git checkout on Linux. Use a new absolute receipt path outside the tracked sources. Keep this directory private because logs may include local paths. The gate requires `sha256sum`, matching `llvm-cov` and `llvm-profdata` for rustc, and the [private JIT check prerequisites](../docs/ephemeral-jit-cache-experiment.md). Install the LLVM tools with `rustup component add llvm-tools-preview` or put matching tools on PATH.
