@@ -550,6 +550,12 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
         }
         if bad == "4 drop" {
             assert_eq!(validator.message, "invalid lane index");
+            // Preserve the public binary diagnostic separately from the
+            // raw message and exact binary offset used for source mapping.
+            assert_eq!(
+                validator.to_string(),
+                format!("invalid lane index (at offset 0x{at:x})")
+            );
             // A decoding failure can only identify its own invalid immediate.
             assert_eq!(source::binary_location(&raw, &bytes, at - 1), None);
         }
