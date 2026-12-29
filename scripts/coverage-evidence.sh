@@ -125,7 +125,12 @@ coverage_evidence_finish() {
         printf 'coverage_gate_exit=%s\n' "$joint_status" > outcome.txt || exit 1
         set --
         if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
-            set -- reviewed-inventory.json shard-receipts.json
+            set -- reviewed-inventory.json shard-receipts.json build-profile-receipts.json
+            for profile in build-profiles/*.profraw; do
+                [ -f "$profile" ] || continue
+                [ ! -L "$profile" ] || exit 1
+                set -- "$@" "$profile"
+            done
         fi
         if [ "${jit_gate:-0}" = 1 ]; then
             set -- "$@" ordinary.status jit.status

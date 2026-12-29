@@ -76,7 +76,12 @@ coverage_tests() {
             if printenv "$runner" >/dev/null 2>&1; then
                 echo 'Sharded coverage does not replace an existing target runner.' >&2; return 2
             fi
-            env "$runner=$PWD/scripts/coverage-shards.py" cargo test --locked -- --show-output ;;
+            # Build-script instrumentation is not suite execution. Keep its
+            # raw records in a separate retained directory, never in the merge.
+            mkdir -m 700 "$work/build-profiles" || return 2
+            env "$runner=$PWD/scripts/coverage-shards.py" \
+                LLVM_PROFILE_FILE="$work/build-profiles/%m-%p.profraw" \
+                cargo test --locked -- --show-output ;;
     esac
 }
 
@@ -103,11 +108,14 @@ if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
     unit=$(cat "$work/unit-object")
     cp "$work/reviewed-inventory.json" "$coverage_evidence/reviewed-inventory.json"
     cp "$work/shard-receipts.json" "$coverage_evidence/shard-receipts.json"
+    cp "$work/build-profile-receipts.json" "$coverage_evidence/build-profile-receipts.json"
+    cp -a "$work/build-profiles" "$coverage_evidence/build-profiles"
+    python3 scripts/coverage-shards.py --verify-excluded "$coverage_evidence"
 else
     unit=$(sed -n 's/^ *Running unittests src\/main.rs (\(.*\))$/\1/p' "$work/tests.log")
 fi
 test -f "$unit"
-llvm-profdata merge -sparse "$work"/*.profraw -o "$work/merged"
+llvm-profdata merge -failure-mode=any -sparse "$work"/*.profraw -o "$work/merged"
 rust_coverage() {
     llvm-cov "$@" "$CARGO_TARGET_DIR/debug/watt" -object "$unit" -instr-profile="$work/merged" src
 }
