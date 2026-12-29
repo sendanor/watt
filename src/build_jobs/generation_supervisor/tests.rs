@@ -377,3 +377,357 @@ fn recovery_rechecks_authority_and_deadline_after_inspection() -> Result<()> {
     }
     Ok(())
 }
+
+impl Scratch {
+    // All manager commands in these tests are pinned local scripts. Their
+    // arguments select only the manager metadata below, never a real unit.
+    fn local_manager(&self) -> Result<Supervisor> {
+        let mut manager = self.manager()?;
+        fs::create_dir(&manager.manager_path)?;
+        manager.manager_pin = pin_path(&manager.manager_path)?;
+        manager.systemctl = self.tool(
+            "manager-control",
+            r#"
+[ "$1" = --user ] || exit 3
+case "$2" in
+    list-units)
+        if [ -f "$XDG_RUNTIME_DIR/listed" ]; then printf 'present'; fi
+        if [ -f "$XDG_RUNTIME_DIR/reuse" ]; then printf 1 > "$XDG_RUNTIME_DIR/listed"; fi ;;
+    show)
+        while IFS= read -r line; do printf '%s\n' "$line"; done < "$XDG_RUNTIME_DIR/props" ;;
+    stop)
+        printf '%s' "$3" > "$XDG_RUNTIME_DIR/stopped" ;;
+    *) exit 4 ;;
+esac"#,
+        )?;
+        manager.systemd_run = self.tool(
+            "manager-launch",
+            r#"
+printf '%s\n' "$@" > "$XDG_RUNTIME_DIR/launched"
+exit 5"#,
+        )?;
+        Ok(manager)
+    }
+
+    fn local_leaf(&self, manager: &Supervisor, plan: &Prepared) -> Result<LeafIdentity> {
+        let cgroup = manager.manager_path.join(&plan.unit);
+        fs::create_dir(&cgroup)?;
+        for (name, value) in [
+            ("cpu.max", "50000 100000"),
+            ("memory.max", "67108864"),
+            ("memory.swap.max", "0"),
+            ("pids.max", "8"),
+            ("cgroup.events", "populated 1"),
+            ("cgroup.procs", "1"),
+        ] {
+            fs::write(cgroup.join(name), value)?;
+        }
+        let (device, inode) = id(&fs::metadata(&cgroup)?);
+        Ok(LeafIdentity {
+            binding: plan.binding(),
+            unit: plan.unit().to_owned(),
+            invocation: "1".repeat(32),
+            cgroup,
+            device,
+            inode,
+            mount: manager.mount,
+            gate_mount: manager.mount,
+            main_pid: std::process::id(),
+            plan: plan.plan(),
+        })
+    }
+}
+
+#[test]
+fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    #[derive(Default)]
+    struct Grant {
+        recorded: Option<String>,
+        cancel: bool,
+    }
+    impl Authorization for Grant {
+        fn record_running(&mut self, prepared: &Prepared) -> Result<()> {
+            BuildCapture::check_cancelled(&AtomicBool::new(self.cancel))?;
+            self.recorded = Some(prepared.unit().to_owned());
+            Ok(())
+        }
+        fn bind_leaf(&mut self, _: &LeafIdentity) -> Result<()> {
+            unreachable!()
+        }
+        fn authorize_dispatch(&mut self, _: &LeafIdentity) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    let scratch = Scratch::new()?;
+    let manager = scratch.local_manager()?;
+    let gate = scratch.tool("gate", "exit 1")?;
+    for limits in [
+        Limits {
+            cpu_percent: 0,
+            ..LIMITS
+        },
+        Limits {
+            memory_bytes: 0,
+            ..LIMITS
+        },
+        Limits { tasks: 0, ..LIMITS },
+        Limits {
+            stop: Duration::ZERO,
+            ..LIMITS
+        },
+        Limits {
+            runtime: Duration::from_secs(1),
+            ..LIMITS
+        },
+    ] {
+        assert!(manager.prepare(BINDING, limits).is_err());
+    }
+    assert!(manager
+        .prepare(
+            JobBinding {
+                generation: 0,
+                ..BINDING
+            },
+            LIMITS
+        )
+        .is_err());
+    assert_eq!(timespan("1h 2min 3.004s 5ms 6us")?, 3_723_009_006);
+    for invalid in [
+        "0s",
+        "1.1us",
+        "2.1234567s",
+        "18446744073709551615h",
+        "18446744073709551615us 1us",
+        "2.3.4s",
+        "1",
+    ] {
+        assert!(timespan(invalid).is_err(), "{invalid}");
+    }
+    let mut grant = Grant::default();
+    let launch =
+        |plan, grant: &mut Grant| manager.start(plan, &gate, &scratch.0, grant).err().unwrap();
+    assert_eq!(
+        launch(prepared(), &mut grant).to_string(),
+        "different supervisor generation"
+    );
+    let listed = scratch.0.join("listed");
+    fs::write(&listed, b"")?;
+    assert_eq!(
+        launch(manager.prepare(BINDING, LIMITS)?, &mut grant).to_string(),
+        "generation unit already exists"
+    );
+    fs::remove_file(listed)?;
+    grant.cancel = true;
+    let cancelled = launch(manager.prepare(BINDING, LIMITS)?, &mut grant);
+    assert!(BuildCapture::cancelled_capture(&cancelled));
+    assert!(!BuildCapture::cancelled_capture(&invalid(
+        &cancelled.to_string()
+    )));
+    assert!(!BuildCapture::cancelled_capture(&invalid(
+        "truncated build receipt"
+    )));
+    assert!(grant.recorded.is_none());
+    let log = scratch.0.join("launched");
+    assert!(!log.try_exists()?);
+    grant.cancel = false;
+    let error = launch(manager.prepare(BINDING, LIMITS)?, &mut grant);
+    assert_eq!(error.to_string(), "systemd manager command failed");
+    let args = fs::read_to_string(log)?;
+    for arg in [
+        format!("--unit={}", grant.recorded.unwrap()),
+        "--setenv=WATT_GENERATION_RUNTIME_MS=25000".into(),
+        "--property=CPUQuota=50%".into(),
+        "--property=MemoryMax=67108864".into(),
+        "--property=TasksMax=8".into(),
+        "--watt-generation-gate".into(),
+    ] {
+        assert_eq!(
+            args.lines().filter(|line| *line == arg.as_str()).count(),
+            1,
+            "{arg}"
+        );
+    }
+    assert!(!scratch.0.join("stopped").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn gate_poll_rejects_timeout_short_identity_and_nonaffirmative_release() -> Result<()> {
+    use std::net::Shutdown;
+    let address = SocketAddr::from_abstract_name(
+        fs::read_to_string("/proc/sys/kernel/random/uuid")?
+            .trim()
+            .as_bytes(),
+    )?;
+    let listener = UnixListener::bind_addr(&address)?;
+    assert_eq!(
+        accept_gate(&listener, Duration::from_millis(15))
+            .unwrap_err()
+            .to_string(),
+        "worker gate connection timed out"
+    );
+    for length in [0, 1, 31, 32] {
+        let mut client = UnixStream::connect_addr(&address)?;
+        client.write_all(&[b'a'; 32][..length])?;
+        client.shutdown(Shutdown::Write)?;
+        let result = accept_gate(&listener, Duration::from_secs(1));
+        if length == 32 {
+            let (mut peer, identity) = result?;
+            assert_eq!(identity, [b'a'; 32]);
+            assert_eq!(
+                wait_for_go(&mut peer).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "worker gate closed before authorization"
+            );
+        }
+    }
+    for permit in [0, 2, 255] {
+        let (mut sender, mut receiver) = UnixStream::pair()?;
+        sender.write_all(&[permit])?;
+        assert_eq!(
+            wait_for_go(&mut receiver).unwrap_err().to_string(),
+            "no permission to dispatch worker"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn main_pid_must_match_the_peer_on_start_and_again_before_retirement() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let manager = scratch.local_manager()?;
+    let mut plan = prepared();
+    plan.manager = manager.manager.clone();
+    let leaf = scratch.local_leaf(&manager, &plan)?;
+    let dir = pin_path(&leaf.cgroup)?;
+    for invalid in ["", "50000", "0 1", "2 0", "1 2 3"] {
+        fs::write(leaf.cgroup.join("cpu.max"), invalid)?;
+        assert!(manager.check_limits(&plan, &dir).is_err(), "{invalid}");
+    }
+    fs::write(leaf.cgroup.join("cpu.max"), "50000 100000")?;
+    manager.check_limits(&plan, &dir)?;
+    let template = format!(
+        "Id={}
+LoadState=loaded
+Transient=yes
+ActiveState=active
+Type=exec
+ExitType=cgroup
+KillMode=control-group
+Restart=no
+Delegate=no
+NoNewPrivileges=yes
+SendSIGKILL=yes
+MemoryMax=67108864
+MemorySwapMax=0
+TasksMax=8
+CPUQuotaPerSecUSec=500ms
+TimeoutStopUSec=1.5s
+RuntimeMaxUSec=25s
+InvocationID={}
+ControlGroup=/manager/{}
+",
+        plan.unit, leaf.invocation, plan.unit
+    );
+    let properties = scratch.0.join("props");
+    let wrong = format!("MainPID={}\n", std::process::id() + 1);
+    for (pid, reason) in [
+        ("", "missing manager property"),
+        ("MainPID=invalid\n", "invalid gate PID"),
+        ("MainPID=0\n", "different supervisor peer"),
+        (wrong.as_str(), "different supervisor peer"),
+    ] {
+        fs::write(&properties, format!("{template}{pid}"))?;
+        let (channel, _other) = UnixStream::pair()?;
+        assert_eq!(
+            manager
+                .observe(prepared(), channel)
+                .err()
+                .unwrap()
+                .to_string(),
+            reason
+        );
+    }
+    let (channel, _other) = UnixStream::pair()?;
+    let active = Active {
+        prepared: plan,
+        identity: leaf.clone(),
+        pin: pin_path(&leaf.cgroup)?,
+        channel,
+        control: None,
+    };
+    let mut different = leaf.clone();
+    different.main_pid += 1;
+    assert_eq!(
+        manager
+            .retire(&active, &different)
+            .err()
+            .unwrap()
+            .to_string(),
+        "retirement differs from recorded generation"
+    );
+    assert_eq!(
+        manager.retire(&active, &leaf).err().unwrap().to_string(),
+        "stale worker invocation or leaf"
+    );
+    assert!(!scratch.0.join("stopped").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn stop_requires_manager_collection_and_an_empty_or_deleted_original_leaf() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let manager = scratch.local_manager()?;
+    let plan = prepared();
+    let leaf = scratch.local_leaf(&manager, &plan)?;
+    let held = pin_path(&leaf.cgroup)?;
+    let stop = || manager.stop_verified(&leaf, &held, LIMITS);
+    let listed = scratch.0.join("listed");
+    fs::write(&listed, b"")?;
+    assert_eq!(
+        stop().err().unwrap().to_string(),
+        "unit still present after stop"
+    );
+    assert_eq!(fs::read_to_string(scratch.0.join("stopped"))?, leaf.unit);
+    fs::remove_file(listed)?;
+    // Even populated=0 cannot override a remaining process.
+    fs::write(leaf.cgroup.join("cgroup.events"), "populated 0")?;
+    assert_eq!(
+        stop().err().unwrap().to_string(),
+        "worker tree retirement remains uncertain"
+    );
+    fs::write(leaf.cgroup.join("cgroup.procs"), "")?;
+    assert_eq!(stop()?.identity(), &leaf);
+    // A unit name reappearing after the first empty observation also
+    // invalidates the apparent completion.
+    let reuse = scratch.0.join("reuse");
+    fs::write(&reuse, b"")?;
+    assert_eq!(
+        stop().err().unwrap().to_string(),
+        "worker generation name reused"
+    );
+    fs::remove_file(reuse)?;
+    fs::remove_file(scratch.0.join("listed"))?;
+    let moved = scratch.0.join("moved");
+    fs::rename(&leaf.cgroup, &moved)?;
+    assert_eq!(
+        stop().err().unwrap().to_string(),
+        "worker leaf moved without retirement"
+    );
+    fs::create_dir(&leaf.cgroup)?;
+    assert_eq!(
+        stop().err().unwrap().to_string(),
+        "worker leaf replaced after stop"
+    );
+    fs::remove_dir(&leaf.cgroup)?;
+    fs::rename(moved, &leaf.cgroup)?;
+    fs::remove_dir_all(&leaf.cgroup)?;
+    assert_eq!(stop()?.identity(), &leaf);
+    Ok(())
+}
