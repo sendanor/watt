@@ -321,9 +321,48 @@ with empty stdout, unchanged input and intact prior output. A fresh
 instance then compiled the scalar control under the same ceiling.
 Those 20 recoveries count toward the 48 successes. Every successful
 module validated and returned 41 for the scalar or 42 for a typed case.
-The counts measure 64 KiB pages. Further canonical table growth under
-concurrent arena pressure, memory64 segment encoding, physical copy
-volume and host memory usage remain separate questions.
+The counts measure 64 KiB pages. Full memory64 segment encoding, physical copy
+volume and host memory usage are separate from these page counts.
+
+### Canonical record growth
+
+The [separate canonical record probe](../tests/studio-io/typed-compiler-page-ceiling.mjs)
+ran 42 requests (34 successes, eight expected denials) in 0.696 s overall
+on the same C1 and C3 artifacts, including the dynamic record-growth boundary.
+
+| External ceiling (pages) | Scalar | First typed reference | Canonical 186/187-record chain |
+| --- | --- | --- | --- |
+| 242 | 210 | Denied at 210 | — |
+| 243 or 246 | 210 | Denied at 243 | — |
+| 247 | 210 | 247 | 186 fits at 247, 187 denied at 247 |
+| 248 | 210 | 247 | 186 at 247, 187 at 248 |
+
+The lazy signature cells consume 33 pages, followed by four initial
+canonical pages containing a 49,152-byte record area. The constructed
+root record uses 14 bytes and each dependent record 264 bytes.
+The two chains require 49,118 and 49,382 bytes respectively.
+The rejected 187-chain left the valid 186-chain output byte-identical.
+Both chains that fit validated and returned 1 for an explicitly null
+reference. Ordinary and typed compilations recovered in new instances.
+C1 and C3 matched status, initial and final pages, diagnostics and
+output bytes for every case. The sealed run manifest SHA-256 is
+`335c75cc0cb0ab9776951f287e30940992a1f756f7470d1140f0c2f8b8a33c4a`.
+The `cap-247.jsonl` and `cap-248.jsonl` receipts have SHA-256 values
+`75004684e4eb73462fdc109cd8f6a5f7a3a68bcd91b514f4c9ff76b08adf9c65`
+and `1f72511512230fa0345b2b89c496409552ce6f27996748bec1e707e6b971bff0`.
+
+To repeat this measurement, use the exact compiler revision for
+`PIN`, its two compiler paths for `C1` and `C3` and a private empty
+directory for `SCRATCH`.
+
+```sh
+for cap in 242 243 246 247 248; do
+    mkdir -m 700 "$SCRATCH/cap-$cap"
+    timeout -k 1s 5s node --wasm-max-mem-pages="$cap" \
+      tests/studio-io/typed-compiler-page-ceiling.mjs "$PIN" "$C1" "$C3" \
+      "$SCRATCH/cap-$cap" > "$SCRATCH/cap-$cap.jsonl" || exit 1
+done
+```
 
 ## Measured command and source limits
 
