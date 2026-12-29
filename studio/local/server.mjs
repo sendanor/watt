@@ -13,7 +13,7 @@ import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { privateDirectory, privateFile, readPrivateFile, secureAncestors } from "./ui/paths.mjs";
 import { checkInputs, inventory, sameInventory, sha, stageFile } from "./ui/integrity.mjs";
-
+// TODO WATT-133 Gate native local execution on host controls and the fixed-memory worker proof.
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const migrations = join(root, "studio/site/drizzle");
 const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];

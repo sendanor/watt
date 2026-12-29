@@ -1901,7 +1901,7 @@
   (data (i32.const 64860) "\22,\22op\22:\22i32.store\22,\22lanes\22:4,\22message\22:\22\00")
   (data (i32.const 64905) "Four contiguous i32 stores fit in initial memory. Consider v128.store with packed lanes.\00")
 
-  ;; TODO WATT-073 Independently verify all eleven implemented advisory
+  ;; TODO WATT-131 Independently verify all eleven implemented advisory
   ;; rules and exact audit spans in CLI/WATTLE/Studio and current coverage.
   ;; Advisory suppression is deliberately tied to the next original token.
   ;; Comment text is obtained from the existing scanner, never from strings

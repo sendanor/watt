@@ -258,7 +258,7 @@ async function browser(body, env, owner, modules, audience) {
   return operate(env, owner, action, body, modules);
 }
 
-// TODO WATT-074 Verify the independent local host with the same owner, disk, command and MCP contracts.
+// TODO WATT-132 Verify local isolation, denied capabilities and cancellation through both entry points.
 // Sites supplies its authenticated header at the deployed Worker boundary.
 // The separate local listener supplies a server-verified identity explicitly.
 export async function serve(request, env, modules, localIdentity) {
