@@ -19,10 +19,10 @@ The first seven operations use the local broker. Queue position, detailed progre
 
 | Operation | Purpose |
 | --- | --- |
-| Submit | Project, selected profile and optional resource limit. Return job and immutable snapshot IDs |
-| Status | Queue position, worker, lifecycle, progress and errors |
+| Submit | Send only a source entry and recipe. The operator fixes the project, profile and limits. Return job and snapshot IDs |
+| Status | Show the job ID, project, worker, status and queue duration |
 | Cancel | Cancel an authorized job and eventually confirm terminal state |
-| Result | Exact completed build/test receipt, failures, reports and artifact IDs |
+| Result | Read the completed job receipt, including its outcome. List products separately |
 | Artifact list | List the authorized job's published artifact names, media types, sizes and digests |
 | Artifact get | Read one authorized artifact by job and artifact ID |
 | Artifact pull | Stage and verify a chosen artifact at an authorized destination on explicit request |
@@ -106,7 +106,7 @@ directories. Access to a socket conveys its entire grant set.
 | Required configuration | Operator responsibility |
 | --- | --- |
 | `project`, `source`, `scratch`, `output`, `profiles`, `socket` | Give a project name and absolute paths. Use distinct private roots on one mount, empty scratch and a fresh socket name. |
-| `compiler_sha256` | Pin the exact sealed executable running the service. Run it from a protected location outside the project. |
+| `compiler_sha256` | Pin the exact executable. Keep it sealed outside all five roots on the same mount as the source, scratch, output, profiles and admission ledger. |
 | `immutable_source`, `grants` | Supply a boolean and explicit booleans for `build`, `test`, `read`, `cancel` and `pull`. |
 | `limits` | Set positive `files`, `input_bytes`, `output_bytes`, `time_ms` and `jobs`. The latter bounds retained jobs for this session. |
 | `transport` | Set `message_bytes`, `clients` and `timeout_ms` for the private socket. |
@@ -190,8 +190,12 @@ case budget before starting the CLI. It binds that list to this job,
 project generation, snapshot, compiler and limits. A successful child must
 produce exactly one passing result per export in module order. Missing,
 extra or ambiguous lines prevent publication of a successful result.
-The operator can inspect the private cause of a failed check. The client
-cannot select a command, phase or case subset.
+The worker makes a best-effort attempt to record a private diagnostic
+in the pinned profile directory. A missing diagnostic cannot turn the
+failure into success. The client cannot select a command, phase or case
+subset. The source report identifies cases by ID. The worker checks the
+ordered export names and emitted bytes, so retain the source report and
+both file digests to relate those names to the reviewed case IDs.
 
 ### Submit and retrieve a job
 
@@ -325,9 +329,10 @@ files supplied by the WATT compiler repository. Read the actual case inventory
 and result, not just the successful submission or process exit. This is a
 selection of one WATT test source, not a new public case-filter API. A worker
 must fail or report an explicitly empty inventory instead of accepting it as
-feature proof. The candidate does not yet authenticate exact case inventories
-in its native receipt; until that is implemented, verify them independently
-against the sealed entry and its actual output. Do not claim that a public
+feature proof. For source jobs, compare the selected cases independently with the sealed
+entry and actual output. The [saved pair](#test-a-saved-wasm-pair) also
+checks all suite exports against the reaped process's result. The general
+compiler profile selector remains internal. Do not claim that a public
 deployed worker already supports this workflow where the frontend is absent.
 
 For compiler development, the reusable internal adapter must select an
@@ -766,10 +771,12 @@ at a FIFO rendezvous, a separate short fixture worker admitted while the long
 worker remains live, a conflicting request denied before launch, wrong compiler
 identity and ledger epoch denial, terminal read blocked on a held ledger gate,
 exact release retry and absent-reap proof. These fixture profiles are synthetic
-and not counted as production coverage. The owning service must still implement
-and verify actual CPU affinity, physical-host/VM capacity accounting, native
-memory/disk enforcement, verified process-tree containment/recovery, queue
-persistence and real profile collection. Do not expose the pilot as a public
+and not counted as production coverage. The socket service binds worker CPU affinity before launching the CLI.
+It samples memory, task counts and allocated disk blocks. The
+[direct worker checks](../tests/build-service/scheduler/README.md) observed both workers on their
+assigned CPUs. Physical host and VM accounting, hard resource limits,
+process-tree containment and recovery, queue persistence and real profile
+collection still need independent acceptance. Do not expose the pilot as a public
 operation or bypass current run locks until those gates and all cooperating
 controllers are migrated.
 
