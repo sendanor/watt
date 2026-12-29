@@ -5,6 +5,7 @@
 //! The first adapter keeps receipts for the lifetime of one local session.
 //! The caller serializes project writes with submission and publication.
 
+pub mod broker;
 pub mod client;
 mod execute;
 mod snapshot;

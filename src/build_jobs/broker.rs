@@ -1,0 +1,297 @@
+//! Transport-independent local job routing for one owner-operated service.
+//! The operator, not a wire request, registers native projects and authorizes
+//! authenticated sessions. CLI and MCP adapters must retain the same Broker
+//! instead of recreating a Project for each request.
+use super::{Artifact, Identity, Project, Receipt, Recipe, Status};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Independent grants, deliberately unrelated to the virtual disk MCP
+/// execute permission. An adapter may only issue these after owner approval.
+#[derive(Clone, Copy)]
+pub struct Grants {
+    pub build: bool,
+    pub test: bool,
+    pub read: bool,
+    pub cancel: bool,
+}
+
+struct Authorization {
+    project: String,
+    grants: Grants,
+}
+
+/// An in-process capability, never deserialized or sent as a client token.
+/// The transport owns its authenticated connection's capability and revokes
+/// it when the session closes. Two authorized transports can share a project.
+pub struct Session {
+    broker: Arc<()>,
+    id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Submit {
+        recipe: Recipe,
+        entry: String,
+    },
+    Status {
+        job: String,
+    },
+    Cancel {
+        job: String,
+    },
+    Result {
+        job: String,
+    },
+    List {
+        job: String,
+    },
+    Get {
+        job: String,
+        artifact: String,
+        offset: u64,
+        length: u32,
+    },
+    Pull {
+        job: String,
+        artifact: String,
+        destination: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Response {
+    Submit {
+        identity: Identity,
+    },
+    Status {
+        job: String,
+        status: Status,
+    },
+    Cancel {
+        job: String,
+        status: Status,
+    },
+    Result {
+        receipt: Receipt,
+    },
+    List {
+        job: String,
+        artifacts: Vec<Artifact>,
+    },
+    Get {
+        job: String,
+        artifact: Artifact,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+}
+
+const CHUNK_BYTES: u32 = 64 * 1024;
+
+/// Lives for the service lifetime, not a request lifetime. Dropping it
+/// reaps the owned jobs. Disconnect/revoke alone does not cancel jobs.
+/// TODO WATT-076 Persist terminal receipts and generations across restart;
+/// connect authenticated CLI/MCP and independently authorized SSH adapters;
+/// enforce shared physical-host admission and the workspace mutation guard.
+pub struct Broker {
+    identity: Arc<()>,
+    projects: BTreeMap<String, Project>,
+    sessions: BTreeMap<u64, Authorization>,
+    next: u64,
+    max_projects: usize,
+    max_sessions: usize,
+}
+
+impl Broker {
+    pub fn new(max_projects: usize, max_sessions: usize) -> Result<Self> {
+        ensure!(
+            max_projects > 0 && max_sessions > 0,
+            "missing broker capacity"
+        );
+        Ok(Self {
+            identity: Arc::new(()),
+            projects: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            next: 1,
+            max_projects,
+            max_sessions,
+        })
+    }
+
+    /// Owner-only registration. Project::open checks canonical root,
+    /// owner-private storage and output, compiler identity and host limits.
+    /// No client request can register a path or supply host grants.
+    pub fn register(&mut self, project: Project) -> Result<()> {
+        ensure!(
+            self.projects.len() < self.max_projects,
+            "project capacity exhausted"
+        );
+        ensure!(
+            !self.projects.contains_key(&project.id),
+            "project already registered"
+        );
+        let paths = [&project.root, &project.storage, &project.output];
+        for other in self.projects.values() {
+            for a in paths {
+                for b in [&other.root, &other.storage, &other.output] {
+                    ensure!(
+                        !a.starts_with(b) && !b.starts_with(a),
+                        "registered project paths overlap"
+                    );
+                }
+            }
+        }
+        self.projects.insert(project.id.clone(), project);
+        Ok(())
+    }
+
+    /// Only the trusted transport calls this after authenticating the
+    /// principal and checking the configured local project authorization.
+    pub fn authorize(&mut self, project: &str, grants: Grants) -> Result<Session> {
+        ensure!(self.projects.contains_key(project), "unknown project");
+        ensure!(
+            self.sessions.len() < self.max_sessions,
+            "session capacity exhausted"
+        );
+        let id = self.next;
+        self.next = id.checked_add(1).context("session sequence exhausted")?;
+        self.sessions.insert(
+            id,
+            Authorization {
+                project: project.into(),
+                grants,
+            },
+        );
+        Ok(Session {
+            broker: self.identity.clone(),
+            id,
+        })
+    }
+
+    pub fn revoke(&mut self, session: &Session) -> Result<()> {
+        self.authorization(session)?;
+        self.sessions.remove(&session.id);
+        Ok(())
+    }
+
+    fn authorization(&self, session: &Session) -> Result<&Authorization> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &session.broker),
+            "session denied"
+        );
+        self.sessions.get(&session.id).context("session denied")
+    }
+
+    pub fn dispatch(&mut self, session: &Session, request: Request) -> Result<Response> {
+        let auth = self.authorization(session)?;
+        let project_id = auth.project.clone();
+        let grants = auth.grants;
+
+        // A broker does not create multiple concurrent local native jobs.
+        // Host-wide admission across cooperating processes remains external.
+        if let Request::Submit { recipe, .. } = &request {
+            ensure!(
+                match recipe {
+                    Recipe::Build => grants.build,
+                    Recipe::Test => grants.test,
+                },
+                "recipe denied"
+            );
+            ensure!(
+                self.projects.values().all(|p| p
+                    .jobs
+                    .values()
+                    .all(|j| j.worker.as_ref().is_none_or(|worker| worker.is_finished()))),
+                "local broker worker busy"
+            );
+        }
+        let p = self
+            .projects
+            .get_mut(&project_id)
+            .context("project unavailable")?;
+        Ok(match request {
+            Request::Submit { recipe, entry } => Response::Submit {
+                identity: p.submit(recipe, Path::new(&entry))?,
+            },
+            Request::Status { job } => {
+                ensure!(grants.read, "read denied");
+                let status = p.status(&job)?;
+                Response::Status { job, status }
+            }
+            Request::Cancel { job } => {
+                ensure!(grants.cancel, "cancel denied");
+                let status = p.cancel(&job)?;
+                Response::Cancel { job, status }
+            }
+            Request::Result { job } => {
+                ensure!(grants.read, "read denied");
+                terminal(p, &job)?;
+                Response::Result {
+                    receipt: p.result(&job)?.clone(),
+                }
+            }
+            Request::List { job } => {
+                ensure!(grants.read, "read denied");
+                terminal(p, &job)?;
+                let artifacts = p.list(&job)?.into_iter().cloned().collect();
+                Response::List { job, artifacts }
+            }
+            Request::Get {
+                job,
+                artifact,
+                offset,
+                length,
+            } => {
+                ensure!(grants.read, "read denied");
+                ensure!(
+                    length > 0 && length <= CHUNK_BYTES,
+                    "invalid artifact chunk size"
+                );
+                terminal(p, &job)?;
+                let product = p.product(&job, &artifact)?;
+                // Check the whole immutable artifact, not only the requested
+                // slice. Bound encoded response size before copying any part.
+                let bytes = product.verified()?;
+                ensure!(offset < bytes.len() as u64, "invalid artifact offset");
+                let offset_usize = usize::try_from(offset)?;
+                let size = usize::min(length as usize, bytes.len() - offset_usize);
+                let bytes = bytes[offset_usize..offset_usize + size].to_vec();
+                Response::Get {
+                    job,
+                    artifact: product.info.clone(),
+                    offset,
+                    bytes,
+                }
+            }
+            Request::Pull {
+                job: _,
+                artifact: _,
+                destination: _,
+            } => {
+                // A broker mutex does not serialize edits performed by the
+                // host's editor. Until the owner registers their common
+                // workspace write guard, do not expose Project::pull here.
+                anyhow::bail!("artifact pull requires the authorized workspace write guard")
+            }
+        })
+    }
+}
+
+/// Project::result joins running jobs; never invoke it from a status or read
+/// operation until the worker has finished. The actor can then serve polling
+/// requests from both clients without waiting for compilation to complete.
+fn terminal(p: &mut Project, job: &str) -> Result<()> {
+    ensure!(p.status(job)? != Status::Running, "job still running");
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/build_broker.rs"]
+mod tests;
