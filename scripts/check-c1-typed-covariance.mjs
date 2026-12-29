@@ -125,8 +125,8 @@ try {
     ${bad})`,2)
   console.log("PASS C2=C3, concrete tail direct/indirect/ref and multi-result covariance; implicit else, both branch-table target orders and mixed prefix; 12 denials including nominal/scalar/arity and rollback")
 
-  function checkReferenceTable(source, status) {
-    const guest = compileBoth(compilers, source, status, {}, true)
+  function checkReferenceTable(source, status, guestStatus = status) {
+    const guest = compileBoth(compilers, source, guestStatus, {}, true)
     const sentinel = Buffer.from("preserve reference module")
     put("c0.wasm", sentinel)
     const native = spawnSync(cli, ["build", "entry.watt", "--no-cache", "-o", "c0.wasm"], {
@@ -165,20 +165,25 @@ try {
     }
   }
 
-  // At an unreachable stack floor a missing operand fits abstract
-  // reference labels too. A known operand above that floor still has a type.
+  // C0 accepts dead abstract operands. Preserve the narrower guest rule
+  // for ordinary slots, even beside a typed slot in the same vector.
   for (const order of ["$i $o", "$o $i", "$i $o $i"]) {
     const plain = operand => `(module (func
       block $o (result externref) block $i (result funcref)
         ${operand} i32.const 0 br_table ${order}
       end drop unreachable end drop))`
-    checkReferenceTable(plain("unreachable"), 0)
+    checkReferenceTable(plain("unreachable"), 0, 2)
     checkReferenceTable(plain("ref.null func"), 2)
     checkReferenceTable(plain("unreachable ref.null func"), 2)
   }
 
   // The guest still requires exact scalar slots beside typed references.
   for (const order of ["$i $o", "$o $i"]) {
+    checkReferenceTable(`(module (type $T (func))
+      (func block $o (result externref (ref null $T))
+        block $i (result funcref (ref null $T))
+          unreachable br_table ${order}
+        end drop drop unreachable end drop drop))`, 0, 2)
     for (const [inner, outer, drops] of [
       ["i32", "i64", "drop"],
       ["i32 (ref func)", "i64 funcref", "drop drop"],
@@ -191,7 +196,7 @@ try {
         end ${drops}))`, 2)
     }
   }
-  console.log("PASS br_table all six target orders for two typed references, 3 abstract tables, 18 known-operand and 4 guest scalar denials with rollback")
+  console.log("PASS br_table all six target orders for two typed references, 5 positional guest denials, 18 known-operand and 4 guest scalar denials with rollback")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
