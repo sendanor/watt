@@ -4741,3 +4741,42 @@ fn memory32_offset_errors_keep_priority_over_a_later_simd_lane() {
     p.cli(&build, 0);
     assert_eq!(p.read("saved.wasm"), saved);
 }
+
+#[test]
+fn lint_reports_no_partial_json_on_an_invalid_limit_or_exhausted_hint_budget() {
+    let p = Project::new("lint-limits");
+    let file = "stores.wat";
+    let source = include_str!("simd-writes.wat.txt");
+    p.put(file, source);
+    for (setting, value, hints, reason) in [
+        (
+            "WATT_LINT_DIAGNOSTICS",
+            "-1",
+            false,
+            "WATT_LINT_DIAGNOSTICS",
+        ),
+        (
+            "WATT_COMMAND_FUEL",
+            "1",
+            true,
+            "fuel limit 1, set WATT_COMMAND_FUEL",
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .args(["lint", file, "--json", "--strict"])
+            .env(setting, value);
+        if hints {
+            cmd.arg("--simd-hints");
+        }
+        let result = cmd.output().unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(2), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(p.read(file), source.as_bytes());
+    }
+    let report = parse(&p.cli(&["lint", file, "--json", "--strict", "--simd-hints"], 0));
+    assert_eq!(report["hints"][0]["code"], "SIMD_I32_STORE_QUAD");
+    assert_eq!(p.read(file), source.as_bytes());
+}
