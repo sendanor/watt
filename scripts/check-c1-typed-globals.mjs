@@ -92,6 +92,42 @@ try {
     (func (export "main") (result i32)
       global.get $copy call_ref $T global.get $exact call_ref $T i32.add))`
   assert.equal(compileBoth(compilers, consumer, 0, { env: provider }).main(), 102)
+  // An indexed null and an immutable imported function reference both
+  // widen to funcref. The same check applies to global and element values.
+  for (const kind of ["global", "elem"]) {
+    const source = (init, imported = "", target = "funcref") => `(module
+      (type $Unused (func)) (type $T (func (result i32)))
+      ${imported}
+      ${kind === "global" ? `(global $value ${target} (${init}))`
+        : `(table $t 1 ${target}) (elem (i32.const 0) ${target} (${init}))`}
+      (func (export "empty") (result i32)
+        ${kind === "global" ? "global.get $value" : "i32.const 0 table.get $t"} ref.is_null))`
+    const imported = '(import "env" "value" (global $g (ref $T)))'
+    for (const [wat, status, expected] of [
+      [source("ref.null $T"), 0, 1],
+      [source("global.get $g", imported), 0, 0],
+      [source("ref.null extern"), 2],
+      [source("global.get $g", imported.replace("(ref $T)", "(mut (ref $T))")), 2],
+      [source("ref.null func", "", "(ref null $T)"), 2],
+    ]) {
+      const imports = { env: provider }
+      const result = compileBoth(compilers, wat, status, imports)
+      const sentinel = Buffer.from("preserve reference module")
+      put("c0.wasm", sentinel)
+      const native = spawnSync(cli, ["build", "entry.watt", "--no-cache", "-o", "c0.wasm"], {
+        cwd: work, env: defaultHostEnv, timeout: 15000,
+      })
+      if (native.error) throw native.error
+      assert.equal(native.status, status, wat + ": " + native.stderr.toString())
+      if (status) assert.deepEqual(read("c0.wasm"), sentinel)
+      else {
+        const c0 = new WebAssembly.Instance(new WebAssembly.Module(read("c0.wasm")), imports)
+        assert.equal(c0.exports.empty(), expected)
+        assert.equal(result.empty(), expected)
+      }
+    }
+  }
+  console.log("PASS C0/C1/C3 global and element widening, 4 values and 6 rejections with rollback")
   for (const bad of [
     '(global (ref $T) (ref.null $T))',
     '(global (ref null $T) (ref.null $U))',

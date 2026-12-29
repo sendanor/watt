@@ -5216,13 +5216,15 @@
     (call $item (i32.const 8)) (call $uleb (local.get $i)))
 
   ;; Literal initializers keep their declared representation. A global read
-  ;; must name an immutable import. Only concrete references may refine
-  ;; from non-null to nullable within the same canonical signature.
+  ;; must name an immutable import. An indexed ref.null names a heap type,
+  ;; never a function declaration. Check its actual type before widening
+  ;; to funcref, including in an ordinary element segment.
   (func $init-leaf (param $site i32) (param $ty i32) (param $op i32) (param $arg i32)
     (local $i i32) (local $actual i32)
     (if (call $range (local.get $op) (i32.const 226) (i32.const 227))
       (then
-        (if (i32.ge_u (local.get $ty) (i32.const 256))
+        (if (i32.or (i32.ge_u (local.get $ty) (i32.const 256))
+              (i32.and (i32.eq (local.get $op) (i32.const 226)) (call $index-token (local.get $arg))))
           (then
             (if (i32.eq (local.get $op) (i32.const 227))
               (then
