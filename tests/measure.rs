@@ -2180,7 +2180,7 @@ fn benchmark_signed_and_hexadecimal_operands_keep_the_same_v1_harness() {
 
 const VALUES: &str = include_str!("measurement-args.wat.txt");
 const ADDITION: &str = include_str!("measurement-bench.wat.txt");
-// TODO WATT-141 Replay the same benchmark contract on all three hosts.
+// WATT-141 Replay the same benchmark contract on all three hosts.
 #[test]
 fn benchmark_v2_roundtrips_typed_inputs_and_observations() {
     let p = Project::new("bench-sum");
