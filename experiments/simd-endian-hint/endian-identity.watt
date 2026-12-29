@@ -1,0 +1,1 @@
+(module (func (export "identity") (param $v i32) (result i32) local.get $v))
