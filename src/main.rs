@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 // The standard printing macros panic on a closed stream. Route CLI text
 // through the same checked writer as raw output and protocol replies.
 macro_rules! print {
@@ -24,6 +22,8 @@ mod host;
 mod library;
 mod local_cache;
 mod measure;
+#[cfg(feature = "native-operator-profiles")]
+mod native_operator;
 mod output;
 mod proof;
 mod source;
@@ -159,6 +159,30 @@ fn module_name(path: &Path) -> Result<&str> {
     ensure!(binary(path), "disk execution requires a .wasm module");
     path.to_str().context("invalid module path")
 }
+// Selecting a profile is a request, never host authorization. This closed
+// transport type is intentionally separate from the trusted execution profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestedWasmProfile {
+    Deterministic,
+    RelaxedSimd,
+    Exceptions,
+    Memory64,
+}
+
+impl RequestedWasmProfile {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "deterministic" => Ok(Self::Deterministic),
+            "relaxed-simd" => Ok(Self::RelaxedSimd),
+            "exceptions" => Ok(Self::Exceptions),
+            "memory64" => Ok(Self::Memory64),
+            _ => {
+                bail!("expected --wasm-profile deterministic, relaxed-simd, exceptions or memory64")
+            }
+        }
+    }
+}
+
 // TODO WATT-143 Admit build jobs against shared resource reservations before launch.
 fn cli(args: Vec<String>) -> Result<u8> {
     #[cfg(target_os = "linux")]
@@ -227,6 +251,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     let mut image = None;
     let mut input = None;
     let mut root = None;
+    let mut wasm_profile = RequestedWasmProfile::Deterministic;
     let mut wasi = false;
     let mut shell = false;
     let mut git = false;
@@ -289,6 +314,9 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 image = Some(PathBuf::from(value()?))
             }
             "--root" => root = Some(PathBuf::from(value()?)),
+            "--wasm-profile" if command == "run" => {
+                wasm_profile = RequestedWasmProfile::parse(&value()?)?;
+            }
             "--wasi" if command == "run" && !wasi => wasi = true,
             "--allow-git" if command == "run" => git = true,
             "--allow-ai" if command == "run" && ai.is_none() => ai = Some(value()?),
@@ -347,6 +375,49 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "--verify-cache requires native files"
     );
     let path = input.context("missing input file")?;
+    // TODO WATT-068 The ordinary CLI still has no trusted operator capability.
+    // The separately built operator executable uses its own closed entrypoint.
+    // Reject incompatible routes and missing authority before reading input,
+    // creating a disk, compiling, or entering any deterministic cache.
+    if wasm_profile == RequestedWasmProfile::RelaxedSimd {
+        ensure!(
+            binary(&path)
+                && image.is_none()
+                && root.is_none()
+                && !wasi
+                && !shell
+                && !git
+                && ai.is_none()
+                && ai_command.is_none()
+                && requests.is_none(),
+            "relaxed-simd requires a pure native .wasm run without host or disk grants"
+        );
+        bail!("relaxed-simd is not authorized by the native host operator");
+    }
+    if wasm_profile == RequestedWasmProfile::Memory64 {
+        ensure!(
+            binary(&path)
+                && image.is_none()
+                && root.is_none()
+                && !wasi
+                && !shell
+                && !git
+                && ai.is_none()
+                && ai_command.is_none()
+                && requests.is_none(),
+            "memory64 requires a pure native .wasm run without host or disk grants"
+        );
+        bail!("memory64 is not authorized by the native host operator");
+    }
+    if wasm_profile == RequestedWasmProfile::Exceptions {
+        ensure!(
+            image.is_none() && root.is_none() && !shell && !git && ai.is_none()
+                && ai_command.is_none() && requests.is_none()
+                && (!wasi || (binary(&path) && invoke.is_none())),
+            "exceptions require a native pure run or direct WASI command without host or disk grants"
+        );
+        bail!("exceptions are not authorized by the native host operator");
+    }
     ensure!(
         requests.is_none() || matches!(ai_command.as_deref(), Some("generate" | "optimize")),
         "--ai-requests requires --ai-command generate or optimize"
@@ -497,6 +568,10 @@ fn cli(args: Vec<String>) -> Result<u8> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "native-operator-profiles")]
+    if env!("CARGO_BIN_NAME") == "watt-native-profile" {
+        return native_operator::main();
+    }
     let mut args = env::args_os().skip(1).peekable();
     let hint = args
         .peek()

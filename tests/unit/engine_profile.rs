@@ -42,15 +42,24 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
     // binary counts as a rejection. Only the independent decoder opts in.
     let denied = include_str!("../references/disabled.txt")
         .lines()
-        .chain(["(module (memory i64 1))", "(module (memory 1 1 shared))"]);
+        .chain(["(module (memory 1 1 shared))"]);
     let exceptions = [
         include_str!("../exceptions.wat.txt"),
         "(module (type (func (param exnref))))",
         "(module (func try_table nop end))",
     ];
     for (source, build_only) in denied
-        .map(|s| (s, false))
-        .chain(exceptions.map(|s| (s, true)))
+        .map(|s| (s, None))
+        .chain(exceptions.map(|s| {
+            (
+                s,
+                Some("WebAssembly exception handling is not supported by the Wasmtime runtime"),
+            )
+        }))
+        .chain([(
+            "(module (memory i64 1))",
+            Some("WebAssembly memory64 is not supported by the Wasmtime runtime"),
+        )])
     {
         let bytes = wat::parse_str(source)?;
         Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::MEMORY64)
@@ -62,13 +71,10 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
             );
         }
         let error = crate::compiler::validate(&bytes).unwrap_err();
-        if build_only {
+        if let Some(expected) = build_only {
             crate::compiler::validate_for_build(&bytes)?;
             assert!(error.is::<crate::host::Rejection>(), "{error:#}");
-            assert_eq!(
-                error.to_string(),
-                "WebAssembly exception handling is not supported by the Wasmtime runtime"
-            );
+            assert_eq!(error.to_string(), expected);
         } else {
             assert_eq!(
                 error.to_string(),

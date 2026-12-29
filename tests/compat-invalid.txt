@@ -31,7 +31,7 @@
 (module (func (export "\u{d800}")))
 (module (func (export "\u{110000}")))
 (module (type $record (struct (field i32))))
-(module (memory i64 1))
+(module (memory i64 1) (func (result i32) memory.size))
 (module (func (result v128) v128.const i32x4 0 0 0))
 (module (func (param v128) (result i32) local.get 0 i32x4.extract_lane 4))
 (module (func (param v128) (result i32) local.get 0 i8x16.extract_lane_s -1))

@@ -1244,17 +1244,21 @@ fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
     let mut operands = field.children.iter().skip(1).skip_while(|c| {
         c.text.starts_with('$')
             || matches!(c.head(), "import" | "export")
-            || matches!(c.text, "i32" | "shared")
+            || matches!(c.text, "i32" | "i64" | "shared")
     });
     let index = match ty {
-        // TODO WATT-065 Check 64-bit addresses and page limits without narrowing them to memory32.
-        TypeRef::Memory(memory) if !memory.memory64 => {
-            // A memory32 holds up to 2^16 standard 64 KiB pages.
-            const MAX_PAGES: u64 = 1 << 16;
+        TypeRef::Memory(memory) => {
+            // Memory64 uses the whole unsigned 64-bit byte address space;
+            // its core maximum is 2^48 standard 64 KiB pages.
+            let max_pages = if memory.memory64 {
+                1u64 << 48
+            } else {
+                1u64 << 16
+            };
             match memory.maximum {
                 Some(max) if max < memory.initial => 1,
-                _ if memory.initial > MAX_PAGES => 0,
-                Some(max) if max > MAX_PAGES => 1,
+                _ if memory.initial > max_pages => 0,
+                Some(max) if max > max_pages => 1,
                 _ => return field.start,
             }
         }
